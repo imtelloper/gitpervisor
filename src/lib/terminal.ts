@@ -8,7 +8,7 @@ import { pathKey, SESSION_ID } from "../components/sessions/session-history";
 import { currentMessages } from "../i18n/ui-language";
 import { useUi } from "../stores/ui";
 import { copyFailMessage, copyText, readClipboardText } from "./clipboard";
-import { type ClaudeResumeRec, errorMessage } from "./ipc";
+import { type AgentResumeRec, errorMessage, type SessionAgent } from "./ipc";
 import { isMac } from "./platform";
 import { forgetPtyInput } from "./prompt-capture";
 import { noteTerminalOutput } from "./terminal-perf-log";
@@ -39,6 +39,9 @@ export interface TermInstance {
    *  PTY의 출력 소비자는 하나뿐이라(term_attach가 sink를 교체) 다른 창이 가져갔다 돌려줄 때
    *  같은 채널로 붙여야 기존 xterm이 그대로 이어진다. 엔진이 생성 직후 채운다. */
   channel?: Channel<ArrayBuffer>;
+  /** 붙으며 받은 이전 출력을 되그리는 중(`writeTerminalReplay`). 그동안 xterm 이 내는 것 — 옛 출력 속
+   *  질의(DA1·커서 위치)에 대한 자동응답, OSC 52 복사 — 은 **이미 한 번 처리된 것**이라 버린다. */
+  replaying?: boolean;
   /** WebGL 렌더러 획득/반납 — **보이는 터미널만** 컨텍스트를 쥐게 한다(태스크 69 §3).
    *  `attachTerminal`이 acquire, `unmountTerminalView`가 1.5초 뒤 release 한다. 둘 다 멱등이고,
    *  WebKit 웹뷰(Linux WebKitGTK·macOS WKWebView)에서는 no-op이다(WebGL을 아예 쓰지 않는다 — 엔진 주석). */
@@ -68,11 +71,20 @@ export const registry = new Map<string, TermInstance>();
  *
  * 페이로드는 `ArrayBuffer`다 — Rust가 `Channel<tauri::ipc::Response>`(= Raw)로 보내므로
  * JSON 숫자 배열을 거치지 않는다(태스크 63 §4 P0). 인덱스 카운터 계약은 그대로다.
+ *
+ * `replayFirst` — `term_attach` 에 `replay: true` 를 같이 넘길 때만 참으로 준다. 그러면 첫 메시지가
+ * 출력이 아니라 되그리기 프레임이다(`writeTerminalReplay`).
  */
-export function attachOutputChannel(inst: TermInstance): Channel<ArrayBuffer> {
+export function attachOutputChannel(inst: TermInstance, replayFirst = false): Channel<ArrayBuffer> {
   const ch = new Channel<ArrayBuffer>();
+  let replayPending = replayFirst;
   ch.onmessage = (bytes) => {
     try {
+      if (replayPending) {
+        replayPending = false;
+        writeTerminalReplay(inst, bytes);
+        return;
+      }
       // 파싱 완료 콜백은 **에코 측정이 대기 중일 때만** 돌아온다 — 평소엔 콜백 없는 기존
       // 호출 그대로다(메시지마다 클로저를 만들면 여기가 출력 경로에서 가장 뜨겁다).
       const onParsed = noteTerminalOutput(inst.id, bytes.byteLength);
@@ -85,6 +97,47 @@ export function attachOutputChannel(inst: TermInstance): Channel<ArrayBuffer> {
   };
   inst.channel = ch;
   return ch;
+}
+
+/**
+ * 살아 있는 PTY 에 **새 xterm** 이 붙을 때 그동안의 화면을 되살린다 — `term_attach(replay)` 의 첫 메시지
+ * `[cols u16 LE][rows u16 LE] + 최근 원시 출력`(Rust `TermTail::replay_frame`).
+ *
+ * 이게 없던 동안은 붙은 창이 빈 화면이었다: PTY 는 이미 찍은 프롬프트를 다시 보내지 않으므로 사용자가
+ * Enter 를 쳐야 뭔가 보였다(2026-11-25 — 화면 새로고침·플로팅 분리·모아보기 별도 창 모두 같은 경로).
+ *
+ * 먼저 xterm 을 **PTY 크기**로 맞춘다 — 새 xterm 은 80x24 로 태어나는데 그 크기에 되그리면 커서 행이
+ * PTY 와 어긋나 뒤이은 출력이 엉뚱한 줄에 찍힌다. 창 크기에 맞추는 일은 그 뒤 `attachTerminal` 의 fit 이 한다.
+ */
+function writeTerminalReplay(inst: TermInstance, frame: ArrayBuffer): void {
+  if (frame.byteLength < 4) return;
+  const head = new DataView(frame);
+  const cols = head.getUint16(0, true);
+  const rows = head.getUint16(2, true);
+  // 0x0 = 크기를 못 읽음. 2x1 같은 값은 최소화된 창이 PTY 를 줄여 놓은 것 — 그 폭에 되그리면 전부 접힌다.
+  if (cols > 2 && rows > 1) inst.term.resize(cols, rows);
+  // 되그린 뒤에는 **다시 창 크기에 맞춘다.** 이 프레임은 대개 `attachTerminal` 의 첫 fit 보다 늦게 와서, 위
+  // resize 가 그 fit 을 PTY 의 옛 크기로 되돌려 놓는다. ResizeObserver 는 컨테이너가 변할 때만 뜨므로 여기서
+  // 안 맞추면 화면이 창과 다른 크기로 굳는다(e2e 13 이 잡았다 — 120x37 창에 80x24). 아직 DOM 에 안 붙었으면
+  // 곧 올 `attachTerminal` 이 맞춘다.
+  const refitToWindow = () => {
+    if (inst.host.isConnected) fitTerminal(inst.id);
+  };
+  if (frame.byteLength === 4) {
+    refitToWindow();
+    return;
+  }
+  inst.replaying = true;
+  try {
+    inst.term.write(new Uint8Array(frame, 4), () => {
+      inst.replaying = false;
+      refitToWindow();
+    });
+  } catch (e) {
+    // write 가 던지면 콜백이 영영 안 온다 — 깃발이 남으면 이 터미널의 키 입력이 전부 버려진다.
+    inst.replaying = false;
+    throw e;
+  }
 }
 
 /** 이미 알린 터미널 — 50MB 초과는 청크마다 다시 던지므로 그대로 두면 로그가 그 한 줄로 찬다. */
@@ -189,7 +242,20 @@ export interface LaunchSpec {
   exe: string;
   env: Record<string, string>;
 }
-export type InitialInput = string | LaunchSpec;
+/** 세션 기록 대화상자의 "새 탭에서 이어서" — `cd` 줄의 따옴표가 셸마다 달라 `LaunchSpec` 처럼 open 응답의 `shell` 을 보고
+ *  `formatAgentResume` 이 만든다. `startDir` = 그 탭의 셸이 시작할 폴더(같으면 이동하지 않는다). */
+export interface ResumeSpec {
+  resume: Pick<AgentResumeRec, "agent" | "sessionId" | "cwd">;
+  startDir: string;
+}
+export type InitialInput = string | LaunchSpec | ResumeSpec;
+
+/** 예약 입력 → 실제로 뜬 셸의 한 줄. 셸 한 줄로 못 옮기는 재개(null)는 아무것도 안 보낸다. */
+export function formatInitialInput(input: InitialInput, shell: string): string | null {
+  if (typeof input === "string") return input;
+  if ("exe" in input) return formatLaunch(input, shell);
+  return formatAgentResume(input.resume, shell, input.startDir);
+}
 
 /** 셸 종류별 한 줄 명령. 경로에 공백이 있다(macOS `Application Support`) — 반드시 따옴표로 감싼다.
  *  - pwsh/powershell: 따옴표 문자열만 쓰면 **문자열 값을 출력**할 뿐이라 `&`가 필요하다. `'`는 `''`.
@@ -213,38 +279,59 @@ export function formatLaunch(spec: LaunchSpec, shell: string): string {
   return `${sets}${q(spec.exe)}\r`;
 }
 
-/** 재시작 뒤 그 터미널의 Claude 세션을 다시 여는 입력(태스크 78 D2) — `formatLaunch` 처럼 **실제로 뜬 셸** 문법.
+/** 세션을 이어서 여는 명령(끝에 Enter `\r`) — id 는 호출부가 UUID 로 검사한 뒤에만 넣는다. 세션 기록 대화상자도
+ *  cwd 가 없는 세션·안내 문구에 쓴다. */
+export function resumeCommand(agent: SessionAgent, sessionId: string): string {
+  switch (agent) {
+    case "claude":
+      return `claude --resume ${sessionId}\r`;
+    case "codex":
+      return `codex resume ${sessionId}\r`;
+    default: {
+      const never: never = agent;
+      throw new Error(`unknown agent ${String(never)}`);
+    }
+  }
+}
+
+/** 재시작 뒤 그 터미널의 Claude·Codex 세션을 다시 여는 입력(태스크 78 D2) — `formatLaunch` 처럼 **실제로 뜬 셸** 문법.
  *  `claude --resume` 은 다른 폴더에서 열면 거절하므로("different directory") 셸이 시작한 폴더(`startDir`, 프로젝트
- *  루트)와 다르면 먼저 이동한다. 따옴표로 막을 수 없는 경로는 null — 아무것도 안 보낸다(엉뚱한 명령보다 빈 셸이 낫다).
+ *  루트)와 다르면 먼저 이동한다. `codex resume <id>` 가 다른 폴더를 거절하는지는 확인 못 했다 — 같은 규칙으로 이동한다
+ *  (Codex 피커가 cwd 로 거르고, `tui.resume_cwd` 설정과 무관하게 같은 결과가 된다).
+ *  따옴표로 막을 수 없는 경로는 null — 아무것도 안 보낸다(엉뚱한 명령보다 빈 셸이 낫다).
+ *  이동과 재개는 **한 줄**이고 이동이 실패하면 재개하지 않는다 — 두 줄로 보내면 폴더가 사라졌거나 cmd 가 UNC 로 못 갈 때
+ *  엉뚱한 폴더에서 세션을 열었다(검토 6번).
  *  - pwsh/powershell: 작은따옴표 문자열은 `'` 말고도 ‘ ’ ‚ ‛ 를 따옴표로 읽는다 → 넷 다 두 번 써서 닫히지 않게.
- *    `-LiteralPath` 라 `[ ]` 가 와일드카드로 안 읽힌다.
- *  - cmd: `"` 는 못 넣고 `%`(변수)·`!`(지연 확장)는 따옴표 안에서도 펼쳐진다 → 있으면 null.
- *  - 그 외: `'` 는 `'\''`, `--` 로 `-` 로 시작하는 경로가 옵션이 되지 않게. */
-export function formatClaudeResume(
-  rec: Pick<ClaudeResumeRec, "sessionId" | "cwd">,
+ *    `-LiteralPath` 라 `[ ]` 가 와일드카드로 안 읽힌다. 실패는 종료되지 않는 오류라 `$?` 로 잇는다.
+ *  - cmd: `"` 는 못 넣고 `%`(변수)·`!`(지연 확장)는 따옴표 안에서도 펼쳐진다 → 있으면 null. UNC(`\\srv\share`)로는
+ *    `cd` 를 못 한다 → null.
+ *  - 그 외: `'` 는 `'\''`, `--` 로 `-` 로 시작하는 경로가 옵션이 되지 않게. fish 는 `&&` 대신 `; and`(3.0 전에는 `&&` 가 없다). */
+export function formatAgentResume(
+  rec: Pick<AgentResumeRec, "agent" | "sessionId" | "cwd">,
   shell: string,
   startDir: string,
 ): string | null {
   if (!SESSION_ID.test(rec.sessionId)) return null;
   const cwd = rec.cwd;
   if (!cwd || /[\x00-\x1f\x7f]/.test(cwd)) return null;
-  const resume = `claude --resume ${rec.sessionId}\r`;
+  const resume = resumeCommand(rec.agent, rec.sessionId);
   if (startDir && pathKey(cwd) === pathKey(startDir)) return resume;
+  const cmd = resume.replace(/\r$/, "");
   const base = (shell.split(/[\\/]/).pop() ?? "").toLowerCase().replace(/\.exe$/, "");
   if (base === "pwsh" || base === "powershell") {
     // 정규식에 따옴표 글자를 직접 쓰지 않는다 — 다국어 가드 스캐너(e2e 66)가 문자열 시작으로 읽는다.
-    return `Set-Location -LiteralPath '${cwd.replace(/[\x27\u2018-\u201b]/g, "$&$&")}'\r${resume}`;
+    return `Set-Location -LiteralPath '${cwd.replace(/[\x27‘-‛]/g, "$&$&")}'; if ($?) { ${cmd} }\r`;
   }
   if (base === "cmd") {
-    if (/[\x22%!]/.test(cwd)) return null;
-    return `cd /d "${cwd}"\r${resume}`;
+    if (/[\x22%!]/.test(cwd) || /^[\\/]{2}/.test(cwd)) return null;
+    return `cd /d "${cwd}" && ${cmd}\r`;
   }
   if (base === "fish") {
     // fish 의 작은따옴표는 `\'`·`\\` 를 이스케이프로 읽는다 — POSIX 식 `'\''` 를 쓰면 `a\'` 같은 폴더 이름이 따옴표를 닫고
     // 뒤를 명령으로 실행한다(검토에서 재현). fish 는 작은따옴표 안의 백슬래시 이스케이프를 허용하므로 둘 다 앞에 `\`.
-    return `cd -- '${cwd.replace(/[\x5c\x27]/g, "\\$&")}'\r${resume}`;
+    return `cd -- '${cwd.replace(/[\x5c\x27]/g, "\\$&")}'; and ${cmd}\r`;
   }
-  return `cd -- '${cwd.split("'").join("'\\''")}'\r${resume}`;
+  return `cd -- '${cwd.split("'").join("'\\''")}' && ${cmd}\r`;
 }
 
 /** 예약된 초기 입력 — `paneId → {명령, 예약시각}`.
@@ -384,6 +471,22 @@ export function unmountTerminalView(id: string, container: HTMLElement): void {
   );
 }
 
+/**
+ * xterm 을 컨테이너에 맞춘다 — 단 FitAddon 이 **바닥값(2열·1행)** 을 내면 건너뛴다.
+ *
+ * 그 값은 컨테이너가 사실상 0크기라는 뜻이다. 최소화된 창은 뷰포트가 144×18 로 줄어드는데 문서는 hidden 이
+ * 아니라서 ResizeObserver 가 그대로 돈다. 그 크기를 PTY 에 보내면 ConPTY 가 화면 전체를 2칸 폭으로 다시
+ * 내보내고 복원해도 되돌려 주지 않는다 — 한가한 셸의 프롬프트가 "PS" 두 글자로 잘리고 두 글자짜리 줄이
+ * 수백 개 쌓였다. 그 출력은 꼬리에도 남아 나중에 붙는 창(`writeTerminalReplay`)까지 더럽힌다
+ * (2026-11-25 dev 앱 실측). 건너뛰면 xterm·PTY 가 마지막 정상 크기로 남고, 창이 돌아오면
+ * ResizeObserver 가 다시 맞춘다.
+ */
+function fitTerminalToContainer(inst: TermInstance): void {
+  const dims = inst.fit.proposeDimensions();
+  if (!dims || dims.cols <= 2 || dims.rows <= 1) return;
+  inst.fit.fit();
+}
+
 /** host를 컨테이너에 붙이고 맞춘다. 탭 활성화 시 호출. */
 export function attachTerminal(id: string, container: HTMLElement) {
   const inst = registry.get(id);
@@ -396,7 +499,7 @@ export function attachTerminal(id: string, container: HTMLElement) {
   // 레이아웃 반영 후 fit + 포커스 (숨겨졌다 보이는 탭은 크기 측정이 늦다)
   requestAnimationFrame(() => {
     try {
-      inst.fit.fit();
+      fitTerminalToContainer(inst);
       inst.term.focus();
     } catch {
       /* 컨테이너가 아직 0크기일 수 있다 — 다음 ResizeObserver가 보정 */
@@ -412,7 +515,7 @@ export function fitTerminal(id: string) {
   const inst = registry.get(id);
   if (!inst) return;
   try {
-    inst.fit.fit();
+    fitTerminalToContainer(inst);
   } catch {
     /* noop */
   }

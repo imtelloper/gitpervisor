@@ -4,6 +4,8 @@
 // UI 가 멈춘다. (2) 릴리스의 문서 CSP 에 'wasm-unsafe-eval' 이 없어 메인 스레드의 WASM 컴파일은 **거절된다**
 // (2026-11-24 프로덕션 번들 + 같은 CSP 로 WebView2 에서 확인 — DOCS/memo-todo-category-image-design.md §7.5).
 // 같은 출처 파일로 만든 전용 Worker 는 자기 응답 헤더로 정책을 만들어 그 CSP 를 물려받지 않는다.
+// 이게 깨지면 릴리스에서만 조용히 죽는다(v0.16.8 까지 "AVIF로 변환"이 그랬다) — dev·전체 e2e 로는 안 보이고
+// `node tests/e2e/shard.mjs prod`(72-avif-convert.mjs)가 잰다. 이 파일·Worker 를 고치면 그것을 돌려라.
 
 import type { AvifWorkerRequest, AvifWorkerResponse } from "./avif-encode.worker";
 

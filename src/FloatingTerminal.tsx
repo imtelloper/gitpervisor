@@ -15,7 +15,7 @@ import { SessionHistoryDialog } from "./components/sessions/SessionHistoryDialog
 import { FileTreeDialog } from "./components/tree/FileTreeDialog";
 import { currentMessages, useMessages } from "./i18n/ui-language";
 import { PaneTreeRoot } from "./components/workspace/PaneTree";
-import { PromptHistoryButton } from "./components/workspace/TermSessionControls";
+import { AgentModelChip, PromptHistoryButton, SshChip, StatusIcon } from "./components/workspace/TermSessionControls";
 import { splitPaneWith, useStartAgent } from "./lib/agent-launch";
 import { ipc } from "./lib/ipc";
 import {
@@ -25,6 +25,7 @@ import {
   refreshTerminalThemes,
 } from "./lib/terminal";
 import { useSettings } from "./queries";
+import { useAgentActivity, useAgentScanner } from "./stores/agentActivity";
 import { collectPanes, sendTerminalsCmd, useTerminals } from "./stores/terminals";
 
 const FONT = 13;
@@ -93,6 +94,17 @@ export function FloatingTerminal({ paneId }: { paneId: string }) {
   return <FloatWorkspace tabId={tabId} projectId={projectId} ownPaneId={paneId} />;
 }
 
+function SinglePaneBadges({ paneId }: { paneId: string }) {
+  const status = useAgentActivity((s) => s.byTerminal[paneId]);
+  return (
+    <div className="flex shrink-0 items-center gap-1.5 px-2">
+      {status && <StatusIcon status={status} />}
+      <AgentModelChip termId={paneId} />
+      <SshChip termId={paneId} />
+    </div>
+  );
+}
+
 function FloatWorkspace({
   tabId,
   projectId,
@@ -114,6 +126,10 @@ function FloatWorkspace({
   const startAgent = useStartAgent();
   const agentRef = useRef(startAgent);
   agentRef.current = startAgent;
+
+  // AI 작업 감지 — 이 창으로 떼어 낸 터미널의 버퍼는 여기에만 있다. 여기서 스캔해 칸 헤더에 표시하고 메인에도 보낸다
+  // (사이드바·상태 줄·완료 알림은 메인 몫). 예전엔 플로팅 창의 세션은 어디에도 작업 중으로 안 잡혔다(2026-11-25).
+  useAgentScanner(true);
 
   // 타이틀에 프로젝트명 표시
   useEffect(() => {
@@ -166,12 +182,12 @@ function FloatWorkspace({
   }, [tab]);
 
   if (!tab) return null;
+  const panes = collectPanes(tab.layout); // 이 창에서 분할로 늘린 pane까지 전부
 
   /** 이 창의 터미널을 PTY를 살린 채 메인 창으로 넘긴다(되돌리기). */
   const redock = async () => {
     if (redocking.current) return;
     redocking.current = true;
-    const panes = collectPanes(tab.layout); // 이 창에서 분할로 늘린 pane까지 전부
     // **창을 닫기 전에 반드시 완료돼야 한다.** 이 호출이 Rust에 "이 세션은 창이 파괴돼도
     // 죽이지 말라"고 등록하는 일이라(Destroyed 훅의 PTY kill 우회), 등록 전에 창이 닫히면
     // 되돌릴 세션이 이미 없다. 실패하면 아무것도 건드리지 않고 멈춘다 — 진행하면 PTY가 죽는다.
@@ -202,6 +218,8 @@ function FloatWorkspace({
         title={title ?? msg.windows.floatingTerminal.defaultTitle}
         actions={
           <>
+            {/* 칸이 하나면 칸 헤더가 없다(PaneTreeRoot paneHeaders) — 작업 중·모델·ssh 표시를 여기 타이틀바에 둔다. */}
+            {panes.length === 1 && <SinglePaneBadges paneId={panes[0]} />}
             {/* 이 창의 pane 전체(분할로 늘린 것 포함) 프롬프트 컬럼 마스터 토글. useTerminals가
                 창별 독립 스토어라(stores/terminals ROLE float) 대상은 저절로 이 창의 pane만이다 —
                 메인·다른 플로팅 창의 컬럼 상태는 바뀌지 않는다. */}

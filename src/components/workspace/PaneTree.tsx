@@ -2,7 +2,9 @@ import { AppWindow } from "lucide-react";
 import { useEffect } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
+import { removePane } from "../../lib/pane-tree";
 import { useProjectColors } from "../../lib/project-color";
+import { zoomWidthFrac } from "../../lib/zoom-width";
 import { useProjects } from "../../queries";
 import { useAgentActivity } from "../../stores/agentActivity";
 import { useBrowsers } from "../../stores/browser";
@@ -19,18 +21,20 @@ import { PaneControls } from "./PaneControls";
 import { SplitView } from "./SplitView";
 import {
   AgentLaunchButton,
-  ClaudeModelChip,
+  AgentModelChip,
   FileTreeButton,
   GitDialogButton,
   PromptLogButton,
   SessionHistoryButton,
   SessionTitle,
   SessionTitleChip,
+  SshChip,
   StaticPageButton,
   StatusIcon,
   ThemeButton,
 } from "./TermSessionControls";
 import { TerminalPane } from "./TerminalPane";
+import { UnzoomPill } from "./ZoomWidthMenu";
 
 interface ViewProps {
   node: Pane;
@@ -57,13 +61,14 @@ export function PaneTreeRoot({
   paneHeaders?: boolean;
 }) {
   const multi = collectPanes(tab.layout).length > 1;
+  const zoomWidth = useTerminals((s) => s.paneZoomWidth);
   // 최대화 중에도 단다 — 헤더의 최대화 버튼이 되돌리는 손잡이이고, 어느 칸을 키웠는지도 말해 준다.
   const headers = paneHeaders && multi;
   if (tab.maximizedPaneId) {
     // 최대화된 리프를 트리에서 찾아 그 content 그대로 렌더
     const leaf = findLeaf(tab.layout, tab.maximizedPaneId);
-    if (leaf)
-      return (
+    if (leaf) {
+      const zoomed = (
         <LeafView
           leaf={leaf}
           tab={tab}
@@ -73,6 +78,33 @@ export function PaneTreeRoot({
           headers={headers}
         />
       );
+      // 1/3·1/2 확대 — 확대 칸은 제 쪽 가장자리에 세로 꽉 찬 한 열, 나머지 칸은 그 칸만 뺀 같은 분할 그대로 남은 폭에
+      // 둔다(모아보기의 나란히 확대와 같다). 저장된 분할 트리는 건드리지 않아 확대를 풀면 그대로 돌아간다.
+      const frac = zoomWidthFrac(zoomWidth);
+      const rest = frac < 1 ? removePane(tab.layout, leaf.paneId) : null;
+      if (!rest) return zoomed;
+      return (
+        <div
+          className={`flex h-full w-full gap-px bg-edge ${
+            leafOnLeft(tab.layout, leaf.paneId) ? "" : "flex-row-reverse"
+          }`}
+        >
+          <div className="min-w-0 bg-base" style={{ flex: `${frac} 1 0` }}>
+            {zoomed}
+          </div>
+          <div className="min-w-0 bg-base" style={{ flex: `${1 - frac} 1 0` }}>
+            <PaneView
+              node={rest}
+              tab={tab}
+              projectId={projectId}
+              fontSize={fontSize}
+              multi={collectPanes(rest).length > 1}
+              headers={headers}
+            />
+          </div>
+        </div>
+      );
+    }
   }
   return (
     <PaneView
@@ -89,6 +121,14 @@ export function PaneTreeRoot({
 function findLeaf(node: Pane, paneId: string): Extract<Pane, { kind: "leaf" }> | null {
   if (node.kind === "leaf") return node.paneId === paneId ? node : null;
   return findLeaf(node.a, paneId) ?? findLeaf(node.b, paneId);
+}
+
+/** 나란히 확대에서 확대 칸을 세울 쪽 — 원래 자리가 왼쪽이면 왼쪽(모아보기와 같은 규칙). 트리를 내려가다 처음 만나는
+ *  좌우 분할에서 어느 쪽 가지인지로 정한다. 좌우 분할이 없으면(위아래로만 쌓임) 왼쪽. */
+function leafOnLeft(node: Pane, paneId: string): boolean {
+  if (node.kind === "leaf") return true;
+  const inA = findLeaf(node.a, paneId) !== null;
+  return node.dir === "row" ? inA : leafOnLeft(inA ? node.a : node.b, paneId);
 }
 
 // 순수 분기 — 훅 없음 (리프↔분할 전환 시 훅 개수 변동 방지)
@@ -180,9 +220,15 @@ function LeafView({
 
   // 헤더가 있으면 컨트롤은 거기 늘 보이게 두고 호버 오버레이는 끈다(같은 버튼이 두 벌 뜨지 않게).
   if (headers) {
+    const zoomed = tab.maximizedPaneId === leaf.paneId;
     return (
-      <div className="group/pane relative flex h-full w-full flex-col">
-        <PaneHeader tab={tab} paneId={leaf.paneId}>
+      // 확대 중인 칸은 테두리로도 알린다(모아보기 셀의 border-accent 와 짝 — 헤더 가운데 축소 버튼과 함께).
+      <div
+        className={`group/pane relative flex h-full w-full flex-col ${
+          zoomed ? "outline outline-1 -outline-offset-1 outline-accent" : ""
+        }`}
+      >
+        <PaneHeader tab={tab} paneId={leaf.paneId} zoomed={zoomed}>
           {sessionButtons}
         </PaneHeader>
         <div className="min-h-0 flex-1">
@@ -215,21 +261,39 @@ function LeafView({
 
 /** 칸 헤더 — 모아보기 셀 헤더(AggregateTerminals `AggregateCell`)와 같은 꼴: 활동 표시 · 로고 · 프로젝트 · 모델 칩
  *  · 가운데 세션 제목(클릭 편집) · 세션 버튼과 칸 버튼. 바탕은 모아보기와 같은 프로젝트 색이다. */
-function PaneHeader({ tab, paneId, children }: { tab: TermTab; paneId: string; children: React.ReactNode }) {
+function PaneHeader({
+  tab,
+  paneId,
+  zoomed,
+  children,
+}: {
+  tab: TermTab;
+  paneId: string;
+  zoomed: boolean;
+  children: React.ReactNode;
+}) {
   const msg = useMessages();
   const { data: projects } = useProjects();
   const colors = useProjectColors();
   const status = useAgentActivity((s) => s.byTerminal[paneId]);
+  const toggleMaximize = useTerminals((s) => s.toggleMaximize);
   const projName = projects?.find((p) => p.id === tab.projectId)?.name ?? msg.app.aggregate.fallbackProjectName;
   return (
     <div
       style={{ backgroundColor: colors.get(projName)?.bg }}
-      className="flex h-6 shrink-0 items-center gap-1.5 border-b border-edge px-2 text-[11px] text-fg-muted"
+      // 작업 중·완료는 헤더 색으로도 알린다 — 모아보기 셀 헤더와 같다.
+      className={`relative flex h-6 shrink-0 items-center gap-1.5 border-b border-edge px-2 text-[11px] text-fg-muted ${
+        status === "working" ? "ai-working" : status === "done" ? "ai-done" : ""
+      }`}
     >
+      {zoomed && (
+        <UnzoomPill onClick={() => toggleMaximize(tab.id, paneId)} title={msg.git.paneControls.maximizeRestore} />
+      )}
       {status && <StatusIcon status={status} />}
       <ProjectLogo projectId={tab.projectId} size={14} />
       <span className="min-w-0 shrink truncate font-medium text-fg">{projName}</span>
-      <ClaudeModelChip termId={paneId} />
+      <AgentModelChip termId={paneId} />
+      <SshChip termId={paneId} />
       <SessionTitle termId={paneId} />
       {children}
     </div>

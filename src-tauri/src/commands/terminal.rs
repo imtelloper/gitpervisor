@@ -249,6 +249,24 @@ impl TermTail {
         self.0.drain(..over);
         self.0.extend(data);
     }
+
+    /// `term_attach(replay)` 의 첫 메시지 — `[cols u16 LE][rows u16 LE]` + 최근 원시 출력
+    /// (받는 쪽: `lib/terminal.ts` 의 `writeTerminalReplay`).
+    /// 크기를 같이 싣는 이유: 새 창의 xterm 은 80x24 로 태어난다. 그 크기에 되그리면 줄바꿈·커서 행이
+    /// PTY 와 어긋나, 뒤이어 오는 셸의 절대 좌표 출력이 엉뚱한 줄에 찍힌다.
+    fn replay_frame(&self, cols: u16, rows: u16) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(4 + self.0.len());
+        frame.extend_from_slice(&cols.to_le_bytes());
+        frame.extend_from_slice(&rows.to_le_bytes());
+        // 링이 찼으면 맨 앞은 이스케이프·UTF-8 글자 한가운데일 수 있다 — 첫 줄바꿈 뒤부터 보낸다.
+        let cut = if self.0.len() >= TAIL_BYTES {
+            self.0.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1)
+        } else {
+            0
+        };
+        frame.extend(self.0.iter().skip(cut));
+        frame
+    }
 }
 
 /// MCP 도구가 보는 터미널 한 개 — 전역 세션 락 밖에서 만든 사본이다.
@@ -417,11 +435,17 @@ pub fn term_open(
                 }
                 let n = buf.len();
                 let chunk = std::mem::replace(buf, Vec::with_capacity(MAX_CHUNK));
-                tail.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk);
-                if let Some(ch) = sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    // 창이 닫혀 send가 실패해도 루프를 끊지 않는다 — 플로팅 분리 중
-                    // (detach↔attach 사이)의 짧은 공백을 위해서다.
-                    let _ = ch.send(Response::new(chunk));
+                {
+                    // 꼬리에 넣기와 보내기를 **같은 sink 락 안에서** 한다 — `term_attach(replay)` 가 이 락을
+                    // 쥐고 꼬리를 읽어 새 창에 보낸다. 둘이 따로면 그 순간의 청크가 새 창에 두 번 그려지거나
+                    // 빠진다. 아래 속도 제한의 sleep 은 락 밖이어야 한다(블록으로 가둔 이유).
+                    let out = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    tail.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk);
+                    if let Some(ch) = out.as_ref() {
+                        // 창이 닫혀 send가 실패해도 루프를 끊지 않는다 — 플로팅 분리 중
+                        // (detach↔attach 사이)의 짧은 공백을 위해서다.
+                        let _ = ch.send(Response::new(chunk));
+                    }
                 }
                 // 속도 제한(Pacer 주석 참고) — 넘치면 여기서 잠깐 잔다. 그동안 리더는 큐가
                 // 차면 막히고, PTY 버퍼가 차고, 셸의 write가 막힌다(역압 경로는 예전 그대로).
@@ -604,18 +628,42 @@ pub fn term_write(
 }
 
 /// 살아있는 PTY의 출력 sink를 새 웹뷰 Channel로 교체 — 별도 OS 창(플로팅)이 기존 세션에 재연결.
-/// PTY/프로세스는 그대로 유지되고 출력만 새 창으로 흐른다(스크롤백은 옮겨지지 않음).
+/// PTY/프로세스는 그대로 유지되고 출력만 새 창으로 흐른다.
+///
+/// `replay` — 그 창이 이 터미널을 **처음 그리는** xterm 이면 true. 첫 메시지로 `TermTail::replay_frame`
+/// (PTY 크기 + 최근 출력)을 받아 화면을 되살린다. 이게 없던 동안은 새 창(플로팅 분리·모아보기 별도 창·
+/// 화면 새로고침)이 빈 화면으로 붙어, 셸이 다음 출력을 낼 때까지 — 사용자가 Enter 를 칠 때까지 —
+/// 프롬프트조차 안 보였다(2026-11-25). 이미 화면을 쥔 xterm 을 되붙일 때(`reattachAllTerminals`)는
+/// 주지 않는다 — 같은 내용이 두 번 그려진다.
 #[tauri::command]
 pub fn term_attach(
     state: State<'_, AppState>,
     term_id: String,
+    replay: Option<bool>,
     on_data: Channel<Response>,
 ) -> Result<(), IpcError> {
-    let terms = state.terminals.lock().unwrap_or_else(|e| e.into_inner());
-    let session = terms
-        .get(&term_id)
-        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_git_net::terminal_session_not_found()))?;
-    *session.sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_data);
+    // 전역 락은 Arc 복제까지만 — 꼬리(최대 256KB) 복사·전송을 그 아래에서 하지 않는다.
+    let (sink, tail, master) = {
+        let terms = state.terminals.lock().unwrap_or_else(|e| e.into_inner());
+        let session = terms
+            .get(&term_id)
+            .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_git_net::terminal_session_not_found()))?;
+        (Arc::clone(&session.sink), Arc::clone(&session.tail), Arc::clone(&session.master))
+    };
+    // 크기를 못 읽으면 0x0 — 받는 쪽이 xterm 크기를 건드리지 않고 그대로 그린다.
+    let size = master.lock().unwrap_or_else(|e| e.into_inner()).get_size().ok();
+    // sink 락을 쥔 채 꼬리를 보내고 바꾼다 — 펌프도 이 락 안에서 꼬리에 넣고 보내므로(term_open 의 flush)
+    // 그 순간의 출력이 새 창에서 빠지지도, 두 번 그려지지도 않는다.
+    let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
+    if replay == Some(true) {
+        let frame = tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay_frame(size.map_or(0, |s| s.cols), size.map_or(0, |s| s.rows));
+        // 실패(창이 그새 닫힘)는 흘린다 — 교체는 그대로 해야 다음 attach 가 정상으로 돈다.
+        let _ = on_data.send(Response::new(frame));
+    }
+    *sink = Some(on_data);
     Ok(())
 }
 
@@ -1390,5 +1438,25 @@ mod tail_tests {
         assert_eq!(t.0.len(), TAIL_BYTES);
         assert_eq!(t.0.back(), Some(&b'z'));
         assert!(t.0.iter().all(|&b| b != b'x'));
+    }
+
+    #[test]
+    fn replay_frame_is_size_header_then_tail_without_a_cut_first_line() {
+        let mut t = TermTail::default();
+        t.push(b"PS> echo hi\r\nhi\r\n");
+        let frame = t.replay_frame(120, 30);
+        assert_eq!(&frame[..4], &[120, 0, 30, 0]);
+        assert_eq!(&frame[4..], b"PS> echo hi\r\nhi\r\n");
+        // 아직 아무 출력이 없어도 머리(크기)는 간다 — 받는 쪽이 첫 메시지를 늘 프레임으로 읽는다.
+        assert_eq!(TermTail::default().replay_frame(80, 24), vec![80, 0, 24, 0]);
+
+        // 링이 차면 맨 앞 줄은 이스케이프 한가운데서 잘린 것일 수 있다 — 첫 줄바꿈 뒤부터 보낸다.
+        let cut_line = b"8;2;1;2;3mcut\n";
+        let mut full = TermTail::default();
+        full.push(cut_line);
+        full.push(&vec![b'k'; TAIL_BYTES - cut_line.len()]);
+        let frame = full.replay_frame(80, 24);
+        assert_eq!(frame.len(), 4 + TAIL_BYTES - cut_line.len());
+        assert!(frame[4..].iter().all(|&b| b == b'k'));
     }
 }

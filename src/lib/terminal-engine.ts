@@ -20,8 +20,8 @@ import {
   attachOutputChannel,
   copyTerminalText,
   ensureExitListener,
-  formatClaudeResume,
-  formatLaunch,
+  formatAgentResume,
+  formatInitialInput,
   pasteIntoTerminal,
   registry,
   takeInitialInput,
@@ -525,7 +525,7 @@ function isHomePane(paneId: string): boolean {
     .terminals.some((t) => t.home === true && collectPanes(t.layout).includes(paneId));
 }
 
-// 셸이 시작하는 폴더 = term_open 이 쓰는 프로젝트 경로. 모르면 "" — formatClaudeResume 이 그때는 늘 이동한다(맞되 한 줄 더).
+// 셸이 시작하는 폴더 = term_open 이 쓰는 프로젝트 경로. 모르면 "" — formatAgentResume 이 그때는 늘 이동한다(맞되 한 줄 더).
 async function projectRootOf(projectId: string): Promise<string> {
   try {
     return (await ipc.listProjects()).find((p) => p.id === projectId)?.path ?? "";
@@ -663,6 +663,8 @@ export function createTerminalImpl(opts: {
   // 읽기 요청("?")에는 **응답하지 않는다**: 터미널에 뜬 아무 프로그램이나 사용자 클립보드를 훔쳐
   // 가는 통로가 된다. 쓰기만 받는다.
   term.parser.registerOscHandler(52, (data) => {
+    // 되그리는 중의 52 는 예전에 이미 복사된 것 — 다시 넣으면 사용자의 지금 클립보드를 옛 내용으로 덮는다.
+    if (inst.replaying) return true;
     // 페이로드는 `<selection>;<base64>` — selection(c/p/s…)이 무엇이든 클립보드로 본다.
     const semi = data.indexOf(";");
     if (semi < 0) return true;
@@ -1004,11 +1006,12 @@ export function createTerminalImpl(opts: {
   // 출력: Channel(raw bytes) → xterm. 멀티바이트 경계 안전을 위해 바이트 그대로 write.
   // 채널 생성은 코어의 attachOutputChannel 한 곳에서만 한다 — 재연결도 같은 함수를 쓴다.
   // **채널 재사용 금지**의 이유가 그 함수 주석에 있다(재사용하면 출력이 영구히 멎는다).
-  const channel = attachOutputChannel(inst);
+  // attach 는 이 xterm 이 빈 채로 살아 있는 PTY 에 붙는 것 — 첫 메시지로 그동안의 화면을 받는다(replay).
+  const channel = attachOutputChannel(inst, !!opts.attach);
 
   // attach=새 창이 살아있는 PTY 출력만 이어받음(term_attach), 아니면 새 PTY spawn(term_open).
   const startCmd = opts.attach
-    ? invoke("term_attach", { termId: opts.id, onData: channel })
+    ? invoke("term_attach", { termId: opts.id, replay: true, onData: channel })
     : invoke("term_open", {
         termId: opts.id,
         projectId: opts.projectId,
@@ -1049,7 +1052,7 @@ export function createTerminalImpl(opts: {
   // spawn 직후 `\x1b[?9001h`를 무조건 보낸다(:238-243). 그 발화에 보내면 우리가 피하려던
   // 극초기 구간 그대로다. 그래서 **화면에 글자가 생겼는지**로 판정한다.
   // 입력은 **실제로 뜬 셸**의 문법으로 만든다 — term_open이 폴백으로 다른 셸을 골랐을 수 있어
-  // 예약 시점엔 알 수 없다(lib/terminal.ts formatLaunch·formatClaudeResume). null이면 안 보낸다.
+  // 예약 시점엔 알 수 없다(lib/terminal.ts formatInitialInput·formatAgentResume). null이면 안 보낸다.
   const sendAfterPrompt = (compose: (shell: string) => string | null) => {
     let off: { dispose: () => void } | null = null;
     let timer = 0;
@@ -1096,26 +1099,29 @@ export function createTerminalImpl(opts: {
 
   // 예약된 초기 입력("Claude Code 세션으로 새 터미널" — lib/terminal.ts queueInitialInput)을
   // 이 창이 소비한다. attach는 남의 세션을 이어받는 것뿐이라 소비하지 않는다 — open한 창이 보낸다.
-  // 재개(지난 실행에서 이 터미널에 떠 있던 Claude — 태스크 78)도 같은 규칙: open한 창이 한 번만 꺼낸다.
+  // 재개(지난 실행에서 이 터미널에 떠 있던 Claude·Codex — 태스크 78)도 같은 규칙: open한 창이 한 번만 꺼낸다.
   const initial = opts.attach ? null : takeInitialInput(opts.id);
   if (initial) {
-    sendAfterPrompt((shell) =>
-      typeof initial === "string" ? initial : formatLaunch(initial, shell),
-    );
+    sendAfterPrompt((shell) => {
+      const line = formatInitialInput(initial, shell);
+      if (!line)
+        warnResume(`셸 한 줄로 못 옮기는 세션이라 건너뜀 term=${opts.id.slice(0, 8)} shell=${shell}`); // i18n-ok: 로그
+      return line;
+    });
     // 방금 사용자가 명시적으로 띄운 것이 이긴다 — 남은 재개는 버린다(다음 open에서 엉뚱하게 살아나지 않게).
-    void ipc.claudeResumeForget(opts.id).catch((e: unknown) =>
+    void ipc.agentResumeForget(opts.id).catch((e: unknown) =>
       warnResume(`forget 실패 term=${opts.id.slice(0, 8)}: ${errorMessage(e)}`), // i18n-ok: 로그
     );
   } else if (!opts.attach) {
     void ipc
-      .claudeResumeTake(opts.id)
+      .agentResumeTake(opts.id)
       .then(async (rec) => {
         // 그 사이 닫힌 터미널이면 보낼 곳이 없다(닫기가 dropPane → forget 으로 백엔드 기록도 지운다).
         if (!rec || registry.get(opts.id) !== inst) return;
-        // 홈 탭은 셸이 프로젝트 폴더에서 시작하지 않는다 — "" 면 formatClaudeResume 이 늘 이동한다.
+        // 홈 탭은 셸이 프로젝트 폴더에서 시작하지 않는다 — "" 면 formatAgentResume 이 늘 이동한다.
         const root = isHomePane(opts.id) ? "" : await projectRootOf(opts.projectId);
         sendAfterPrompt((shell) => {
-          const line = formatClaudeResume(rec, shell, root);
+          const line = formatAgentResume(rec, shell, root);
           if (!line)
             warnResume(`셸 한 줄로 못 옮기는 세션이라 건너뜀 term=${opts.id.slice(0, 8)} shell=${shell}`); // i18n-ok: 로그
           return line;
@@ -1131,7 +1137,11 @@ export function createTerminalImpl(opts: {
   // (커서위치 \x1b[?..R, DA, 포커스 \x1b[I/O, 마우스 리포트)이 상시 흐른다(TUI/프롬프트가 초당
   // 수십 회 질의). 제어바이트 매칭으로 리셋하면 한글 조합 도중 미러+textarea가 계속 지워져
   // 입력이 깨진다(자모 파편·중복). 리셋은 keydown 목록/ASCII input/blur가 담당한다.
-  term.onData((data) => ptyWrite(opts.id, data));
+  // 되그리는 동안(inst.replaying)은 보내지 않는다 — 옛 출력 속 질의(ConPTY 시작 때의 DA1 등)에 xterm 이
+  // 또 답하면 그 응답이 셸 입력줄에 글자로 찍힌다. 수십 ms 라 그 사이의 키 입력을 잃는 건 감수한다.
+  term.onData((data) => {
+    if (!inst.replaying) ptyWrite(opts.id, data);
+  });
   // 리사이즈 → ConPTY. 체인을 open으로 시드해 **term_open 완료 뒤부터** 나가게 한다(위 주석의
   // "PTY가 80x24로 박제" 레이스). 순서 보장·정리 규칙은 ptyResize가 맡는다.
   resizeChains.set(opts.id, opened);

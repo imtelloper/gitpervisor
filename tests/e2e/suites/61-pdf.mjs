@@ -25,25 +25,12 @@
 // 창 리로드가 끼면(워크트리 파일 저장 · 폼 GET 제출) 수치는 무효다 — performance.timeOrigin 불변을 단언한다.
 //
 // ── prod 모드(C7) 실행법 ─────────────────────────────────────────────────────────────────────────
-//   dev 앱과 데이터 디렉터리·CDP 포트가 섞이지 않게 한다(CLAUDE.md '개발 실행' 의 사고 유형):
-//   1) 두 워크트리(F:/gitpervisor · F:/gitpervisor-pdf)의 dev 앱이 모두 꺼져 있는지 **포트 소유 PID** 로 확인한다.
-//        Get-NetTCPConnection -State Listen -LocalPort 29222,39090 -ErrorAction SilentlyContinue |
-//          ForEach-Object { Get-Process -Id $_.OwningProcess | Select-Object Id, Path }
-//      아무것도 안 나와야 한다. 다른 dev 앱이 29222 를 쥐고 있으면 러너가 그 앱에 붙어 dev 모드로 판정되고
-//      C7 은 조용히 빠진다. 두 dev 앱은 identifier `.dev` 를 공유하므로 둘 다 꺼야 한다.
-//   2) scratchpad 에 identifier 만 덮는 한 줄 설정을 둔다 — tauri.dev.conf.json(.dev)을 쓰면 dev 앱들과
-//      projects.json·settings.json·session.json 을 공유한다:
-//        {"identifier":"com.greathoon.gitpervisor.e2eprod"}   → <scratchpad>/tauri.e2eprod.conf.json
-//   3) CARGO_TARGET_DIR=<레포 절대경로>/src-tauri/target/e2e-prod npm run tauri build -- --debug --no-bundle --config <그 파일의 절대경로>
-//      (/target/ 아래라 .gitignore 에 걸린다 · 기준 디렉터리 해석에 기대지 않게 절대경로로 준다)
-//      --debug: CDP 포트(29222)는 debug_assertions 전용이다. 비-dev(custom-protocol)라 origin 이
-//      http://tauri.localhost 이고 security.csp 가 걸린다. target 을 분리해야 target/debug/gitpervisor.exe 가
-//      custom-protocol 판으로 덮이지 않는다(덮이면 다음 dev:app 이 통째로 재빌드된다).
-//      beforeBuildCommand(npm run build → prebuild)가 dist 와 public/pdfjs 를 새로 만든다 — 아래 누출 grep 대상.
-//   4) src-tauri/target/e2e-prod/debug/gitpervisor.exe 를 띄운다. 데이터 디렉터리가 비어 있어도 러너가
-//      add_project 로 픽스처를 직접 등록한다(run.mjs).
-//   5) GPV_E2E_PORT=29222 GPV_E2E_ONLY=61 node tests/e2e/run.mjs   (포트 필수 — 러너는 스캔하지 않는다)
-//   끝나면 그 exe 를 끄고 dev 앱을 다시 띄운다.
+//   node tests/e2e/shard.mjs prod            (이 스위트만: GPV_E2E_ONLY=61 node tests/e2e/shard.mjs prod)
+//   드라이버가 custom-protocol 디버그 빌드(프로덕션 번들 + security.csp · target/e2e-prod)를 굽고, 데이터 디렉터리·
+//   WebView2 폴더·CDP 포트를 가른 앱을 띄워 prod 블록이 있는 스위트만 돌린다 — dev 앱을 끌 필요가 없다
+//   (shard.mjs 머리 주석 「prod 모드」). 빌드가 dist 와 public/pdfjs 를 새로 만든다 — 아래 누출 grep 대상.
+//   예전엔 identifier 를 손으로 바꿔 빌드하고 dev 앱을 전부 끈 뒤 러너를 붙이는 수동 절차였고, 그래서 릴리스 때
+//   돌지 않았다 — AVIF 변환이 릴리스에서만 전부 실패하던 것을 넉 달 동안 못 본 이유다(2026-11-25 · 72-avif-convert.mjs).
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";

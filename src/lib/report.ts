@@ -5,7 +5,7 @@
 
 import { currentMessages } from "../i18n/ui-language";
 import { fnv16 } from "./floating";
-import type { Commit, Project, PromptItem } from "./ipc";
+import type { Commit, Project, PromptItem, SessionAgent } from "./ipc";
 import type { ChatMsg } from "./llm";
 import { langName } from "./llm";
 
@@ -245,6 +245,26 @@ export function activeSources(sources: ReportSource[]): ReportSource[] {
   return sources.filter((s) => s.commits.length > 0 || s.prompts.length > 0);
 }
 
+/**
+ * 근거 줄의 에이전트 표시 — Codex 요청만 `(Codex) ` 를 붙인다. Claude 는 Codex 를 들이기 전부터 유일한 출처라 붙이지
+ * 않는다: 붙이면 Codex 를 안 쓰는 사용자의 근거 블록까지 모두 바뀌고 줄마다 글자 예산만 먹는다.
+ */
+function promptAgentMark(agent: SessionAgent): string {
+  switch (agent) {
+    case "claude":
+      return "";
+    case "codex":
+      return "(Codex) ";
+    default: {
+      // 타입상 올 수 없지만 **런타임에는 온다** — agent 필드가 생기기 전에 만들어진 항목(옛 캐시, 손으로 만든 입력)은
+      // 값이 없다. 그때 문자열로 바꿔 붙이면 근거 줄에 "undefined" 가 찍힌다(e2e 48 ⑧ 이 잡았다). Claude 처럼 표시 없음.
+      const never: never = agent;
+      void never;
+      return "";
+    }
+  }
+}
+
 /** 병합 커밋 — 제목이 "Merge branch 'main' of …" 뿐이라 한 일을 말하지 않는다. 근거 자리만 먹는다. */
 const MERGE_SUBJECT = /^Merge (branch|remote-tracking branch|pull request|tag) /;
 
@@ -318,7 +338,7 @@ function evidenceBlock(args: {
       prompts.push({
         date: at.date,
         ms: at.ms,
-        line: `- ${tag}[${at.hm}] ${clip(text, PROMPT_CHARS)}`,
+        line: `- ${tag}[${at.hm}] ${promptAgentMark(p.agent)}${clip(text, PROMPT_CHARS)}`,
       });
     }
   }

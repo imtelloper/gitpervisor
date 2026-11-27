@@ -409,6 +409,13 @@ File/바이트 ─ 디코드(메인, loadImage) ─ 긴 변 2560 초과면 축�
     막힌다 — 즉 이 기능은 "Tauri 가 CSP 를 HTML 에만 붙인다"에 기대고, 그건 소스로 확인했다
     (`tauri-2.11.2/src/manager/mod.rs:436`의 `is_html`). **실제 릴리스 빌드로 돌려 본 것은 아니다**(릴리스에는 CDP 가 없다).
     Tauri 를 올릴 때 이 동작이 바뀌면 이미지가 릴리스에서만 조용히 죽는다 — 그때는 위 `'wasm-unsafe-eval'`.
+  - **실제 Tauri 창에서 확인(2026-11-25).** 설치본 v0.16.8 에서 4032×3024 JPG 25장의 "AVIF로 일괄 변환"이 전부 실패했다는
+    보고로 다시 봤다. prod 모드(프로덕션 번들을 품고 security.csp 가 걸린 custom-protocol 디버그 빌드, origin
+    `http://tauri.localhost`)에서: 메인 스레드 `WebAssembly.compile` 은 **거절**되고(문구: *violates the following Content
+    Security policy directive because 'unsafe-eval' is not an allowed source*) — v0.3.1(CSP 도입)~v0.16.8 이 코덱을 메인
+    스레드에서 불렀으니 릴리스에서는 AVIF 변환이 넉 달 동안 한 번도 안 됐던 것이다 — Worker 경로(v0.17.0)는 **같은 25장을
+    전부 변환했다**(237초, 장당 ≈9.5초 · 실패 0). 이제 `node tests/e2e/shard.mjs prod` 가 릴리스 전에 이것을 잰다
+    (`tests/e2e/suites/72-avif-convert.mjs`).
 - **표시.** WebView2·WKWebView는 AVIF `<img>`를 그린다. WebKitGTK는 AVIF가 빌드 옵션이고 배포판 패키지에서 미지원
   보고가 있다(`favorites.rs:605` 주석과 일치). → `img` `onerror`에서 Worker로 `@jsquash/avif/decode` → RGBA → canvas →
   PNG blob URL로 바꿔 끼운다. 범위에 포함.

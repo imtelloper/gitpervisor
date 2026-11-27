@@ -48,6 +48,7 @@ import { AGGREGATE_ZOOM_KEY } from "../lib/aggregate-window";
 import { agentOf, runWithAgent, type TerminalAgent } from "../lib/agent-launch";
 import { openDbWindow } from "../lib/floating";
 import { translateRequest } from "../lib/translate";
+import { readZoomWidth, type ZoomWidth, zoomWidthFrac } from "../lib/zoom-width";
 import {
   FavoritesButton,
   GlobalMemoButton,
@@ -64,6 +65,7 @@ import {
   terminalLabel,
   useTerminals,
 } from "../stores/terminals";
+import { useTermTitles } from "../stores/termTitles";
 import { useOccludesWebview } from "../stores/occlusion";
 import { type AggregateLayout, useUi } from "../stores/ui";
 import { EmptyState } from "./common/EmptyState";
@@ -74,7 +76,7 @@ import { ProjectLogo } from "./common/ProjectLogo";
 import { BrowserPane } from "./workspace/BrowserPane";
 import {
   AgentLaunchButton,
-  ClaudeModelChip,
+  AgentModelChip,
   FileTreeButton,
   GitDialogButton,
   HoverActionButton,
@@ -83,11 +85,13 @@ import {
   PromptSidePanel,
   SessionHistoryButton,
   SessionTitle,
+  SshChip,
   StaticPageButton,
   StatusIcon,
   ThemeButton,
 } from "./workspace/TermSessionControls";
 import { MenuItem, TermClipboardItems } from "./workspace/TerminalPane";
+import { UnzoomPill, useDelayedClose, ZoomWidthMenu } from "./workspace/ZoomWidthMenu";
 
 // 모아보기 토글 단축키 라벨 — mac은 심볼 관례(⌘⇧A), 그 외는 Ctrl+Shift+A
 const hotkeyLabel = isMac ? `${modLabel}⇧A` : `${modLabel}+Shift+A`;
@@ -226,19 +230,8 @@ const MOVE_THRESHOLD = 4;
 const HIDDEN_KEY = "gp:aggregate-hidden";
 const ZOOM_KEY = AGGREGATE_ZOOM_KEY;
 
-// 확대 폭 — 세로는 늘 꽉 차고 폭만 고른다. 넓은 화면에서 "전체"면 Claude TUI 줄이 짧아 오른쪽이 텅 빈다
-// (2026-11-06 사용자 지적). 1/3·1/2 는 나머지 칸을 남은 폭으로 줄여 나란히 둔다(sideBySideLayout).
-type ZoomWidth = "third" | "half" | "full";
-const ZOOM_WIDTHS: { width: ZoomWidth; frac: number }[] = [
-  { width: "third", frac: 1 / 3 },
-  { width: "half", frac: 1 / 2 },
-  { width: "full", frac: 1 },
-];
+// 확대 폭(lib/zoom-width.ts) — 1/3·1/2 는 나머지 칸을 남은 폭으로 줄여 나란히 둔다(sideBySideLayout).
 const ZOOM_WIDTH_KEY = "gp:aggregate-zoom-width";
-function readZoomWidth(): ZoomWidth {
-  const v = localStorage.getItem(ZOOM_WIDTH_KEY);
-  return v === "third" || v === "half" ? v : "full";
-}
 
 /** 마운트 때 한 번 읽는다. hidden=null 은 "기록 없음" — 그때만 Claude 활동 기준으로 고른다. */
 function readRestoredCells(): { hidden: ReadonlySet<string> | null; zoom: string | null } {
@@ -258,19 +251,6 @@ function initialSelection(all: readonly CellMeta[], hidden: ReadonlySet<string> 
   if (hidden) return new Set(all.filter((c) => !hidden.has(c.id)).map((c) => c.id));
   const active = all.filter((t) => t.status).map((t) => t.id);
   return new Set(active.length ? active : all.map((t) => t.id));
-}
-
-/** hover 팝오버 지연 닫기 — 트리거→팝오버로 건너뛰는 4px 공백에서 닫히지 않게 ms 유예.
- *  묶음 칩 드롭다운과 자동배치 팝오버가 같은 로직을 쓴다. 언마운트 시 타이머 정리. */
-function useDelayedClose(close: () => void, ms = 150) {
-  const timer = useRef<number | undefined>(undefined);
-  const hold = () => window.clearTimeout(timer.current);
-  const schedule = () => {
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(close, ms);
-  };
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  return { hold, schedule };
 }
 
 // 자동배치 모드 선택 팝오버의 항목 — 아이콘은 lucide, 클래스(lucide-grid-2x2 / lucide-columns-3)가
@@ -314,6 +294,7 @@ export function AggregateTerminals() {
   const askConfirm = useUi((s) => s.askConfirm);
   const openTranslate = useUi((s) => s.openTranslate);
   const byTerminal = useAgentActivity((s) => s.byTerminal);
+  const sessionTitles = useTermTitles((s) => s.byTerminal);
   const browserItems = useBrowsers((s) => s.items);
   const browserTabIds = useBrowsers((s) => s.tabIds);
   const openBrowserTab = useBrowsers((s) => s.openBrowser);
@@ -360,7 +341,8 @@ export function AggregateTerminals() {
           tabId: tab.id,
           projectId: tab.projectId,
           projName: projName(tab.projectId),
-          title: tab.title,
+          // 세션 제목이 있으면 그것 — "터미널 n"으로는 어느 세션인지 구분이 안 됐다(2026-11-25 지적).
+          title: sessionTitles[paneId] ?? tab.title,
           status: byTerminal[paneId],
         });
       }
@@ -399,7 +381,7 @@ export function AggregateTerminals() {
       const slot = spread.get(c.projName);
       return { ...c, color: slot === undefined ? NO_COLOR : pal[slot] };
     });
-  }, [terminals, projects, byTerminal, browserItems, browserTabIds, pal, slots, msg]);
+  }, [terminals, projects, byTerminal, sessionTitles, browserItems, browserTabIds, pal, slots, msg]);
 
   // 선택 집합 — 지난번에 숨긴 칸만 빼고 연다(initialSelection). 칸이 아직 없으면 생길 때 정한다(아래 효과).
   const [restored] = useState(readRestoredCells);
@@ -412,7 +394,7 @@ export function AggregateTerminals() {
   const [zoomed, setZoomed] = useState<string | null>(() =>
     restored.zoom && selected.has(restored.zoom) ? restored.zoom : null,
   );
-  const [zoomWidth, setZoomWidth] = useState<ZoomWidth>(readZoomWidth);
+  const [zoomWidth, setZoomWidth] = useState<ZoomWidth>(() => readZoomWidth(ZOOM_WIDTH_KEY));
   const initedRef = useRef(all.length > 0);
   useEffect(() => {
     if (initedRef.current || all.length === 0) return;
@@ -581,7 +563,7 @@ export function AggregateTerminals() {
   const { cols, rows, rowLens } = shapeFor(layout, n);
   // 1/3·1/2 확대면 나란히 배치(전체 확대는 아래 렌더에서 그리드를 덮는다). 확대 칸은 원래 열이 왼쪽 절반이면 왼쪽에.
   const zoomIdx = zoomedId ? shown.findIndex((t) => t.id === zoomedId) : -1;
-  const zoomFrac = ZOOM_WIDTHS.find((z) => z.width === zoomWidth)?.frac ?? 1;
+  const zoomFrac = zoomWidthFrac(zoomWidth);
   const sideBySide =
     zoomedId && zoomFrac < 1
       ? sideBySideLayout(
@@ -952,7 +934,7 @@ export function AggregateTerminals() {
             </button>
           </span>
         )}
-        {/* 아래 넷은 **별도 창에만 둔다.** 메인 안 모아보기는 바로 위 TitleBar에 같은 버튼이
+        {/* 아래 버튼들은 **별도 창에만 둔다.** 메인 안 모아보기는 바로 위 TitleBar에 같은 버튼이
             있어 한 화면에 두 개가 보이면 안 된다. 별도 창은 TitleBar가 없어서, 없으면 이 창에서
             스크린샷 경로를 집거나 메모를 열려고 메인 창으로 건너가야 한다 — 모아보기를 따로
             띄우는 이유(터미널 벽을 한 화면에 두는 것) 자체를 깨는 왕복이다.
@@ -1299,36 +1281,18 @@ export function AggregateTerminals() {
       {/* 확대 폭 팝오버 — 고르면 그 칸을 그 폭으로 확대(이미 확대 중이면 폭만 바꾼다). 고른 폭은 다음 확대
           (아이콘 클릭·칩 메뉴)에도 그대로 쓴다. 자동배치 팝오버처럼 아이콘 아래 우측 정렬. */}
       {zoomMenu && shown.some((t) => t.id === zoomMenu.id) && (
-        <div
-          className="fixed z-50 flex items-center gap-1 rounded-md border border-edge bg-panel p-1 shadow-xl"
-          style={{ right: zoomMenu.right, top: zoomMenu.top }}
+        <ZoomWidthMenu
+          right={zoomMenu.right}
+          top={zoomMenu.top}
+          active={zoomedId === zoomMenu.id ? zoomWidth : null}
+          onPick={(width) => {
+            setZoomWidth(width);
+            setZoomed(zoomMenu.id);
+            setZoomMenu(null);
+          }}
           onMouseEnter={holdZoomMenu}
           onMouseLeave={scheduleZoomMenuClose}
-        >
-          {ZOOM_WIDTHS.map(({ width, frac }) => (
-            <button
-              key={width}
-              data-agg-zoom-width={width}
-              title={msg.app.aggregate.zoomWidthTitle[width]}
-              onClick={() => {
-                setZoomWidth(width);
-                setZoomed(zoomMenu.id);
-                setZoomMenu(null);
-              }}
-              className={`flex items-center gap-1.5 rounded px-1.5 py-1 text-[11px] ${
-                zoomedId === zoomMenu.id && zoomWidth === width
-                  ? "bg-raised text-accent"
-                  : "text-fg-muted hover:bg-raised hover:text-fg"
-              }`}
-            >
-              <svg width="16" height="11" viewBox="0 0 16 11" aria-hidden className="shrink-0">
-                <rect x="0.5" y="0.5" width="15" height="10" rx="1.5" fill="none" stroke="currentColor" opacity="0.5" />
-                <rect x="2" y="2" width={12 * frac} height="7" rx="0.5" fill="currentColor" />
-              </svg>
-              {msg.app.aggregate.zoomWidthLabel[width]}
-            </button>
-          ))}
-        </div>
+        />
       )}
 
       {dbMenu && (
@@ -2001,29 +1965,27 @@ function AggregateCell({
     <div
       className={`group/cell relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden rounded border ${
         zoomed ? "border-accent" : "border-edge"
-      } ${
-        status === "working"
-          ? "ai-working"
-          : status === "done"
-            ? "ai-done"
-            : ""
       }`}
     >
+      {/* 작업 중·완료 표시는 헤더가 입는다(사이드바 프로젝트 행처럼 프로젝트 색 위에 무지개·초록). 셀 전체에 입히면
+          xterm 이 덮지 못하는 맨 아래 자투리(행 높이 미만)에만 색 띠로 드러나, 그만큼 화면을 빼앗긴 것처럼 보였다
+          (2026-11-25 사용자 지적). */}
       <div
         style={{ backgroundColor: meta.color.bg }}
         onPointerDown={onMoveStart}
         data-agg-cell-header
         className={`relative flex h-6 shrink-0 items-center gap-1.5 border-b border-edge px-2 text-[11px] text-fg-muted ${
           zoomed ? "" : "cursor-grab"
-        }`}
+        } ${status === "working" ? "ai-working" : status === "done" ? "ai-done" : ""}`}
       >
-        {zoomed && <UnzoomPill onClick={onZoom} />}
+        {zoomed && <UnzoomPill onClick={onZoom} title={msg.app.aggregate.unzoomCellTitle} />}
         {/* 대기 중 회색 점·"· 터미널 n"은 뺐다 — 정보가 없었다(사용자 지적 2026-11-17). 그 자리에 모델·effort. */}
         {status && <StatusIcon status={status} />}
         {/* h-6 헤더라 14px — 16px은 빡빡하다(태스크 54). */}
         <ProjectLogo projectId={meta.projectId} size={14} />
         <span className="min-w-0 shrink truncate font-medium text-fg">{meta.projName}</span>
-        <ClaudeModelChip termId={meta.id} />
+        <AgentModelChip termId={meta.id} />
+        <SshChip termId={meta.id} />
         {/* 가운데 — 세션 제목(제목 버튼만 클릭 편집, 나머지 칸은 드래그 손잡이). */}
         <SessionTitle termId={meta.id} />
         <AgentLaunchButton termId={meta.id} />
@@ -2120,7 +2082,7 @@ function BrowserCell({
           zoomed ? "" : "cursor-grab"
         }`}
       >
-        {zoomed && <UnzoomPill onClick={onUnzoom} />}
+        {zoomed && <UnzoomPill onClick={onUnzoom} title={msg.app.aggregate.unzoomCellTitle} />}
         <Globe size={11} className="shrink-0 text-accent" />
         <ProjectLogo projectId={meta.projectId} size={14} />
         <span className="min-w-0 flex-1 truncate">
@@ -2145,23 +2107,6 @@ function BrowserCell({
         onResizeStart={onResizeStart}
       />
     </div>
-  );
-}
-
-/** 확대 중인 셀 헤더 한가운데의 축소 버튼 — 오른쪽 끝 12px 아이콘 하나로는 지금이 확대 상태인지도,
- *  어디를 눌러 돌아가는지도 눈에 안 띄었다(2026-10-27 사용자 지적). 셀 테두리 강조와 짝이다. */
-function UnzoomPill({ onClick }: { onClick: () => void }) {
-  const msg = useMessages();
-  return (
-    <button
-      onClick={onClick}
-      title={msg.app.aggregate.unzoomCellTitle}
-      data-agg-unzoom
-      className="absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 items-center gap-1 whitespace-nowrap rounded-full bg-accent px-2.5 py-px text-[11px] font-medium text-on-accent shadow hover:brightness-110"
-    >
-      <Minimize2 size={11} />
-      {msg.app.aggregate.zoomedPill}
-    </button>
   );
 }
 

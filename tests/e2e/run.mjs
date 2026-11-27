@@ -84,6 +84,9 @@ const SUITES = [
   "./suites/70-video-fragmented.mjs",
   // 할 일 패널 — 전역 메모 팝오버를 열고 닫는다. 자기 id 로만 만들고 지우며 localStorage 키는 되돌린다.
   "./suites/71-todos.mjs",
+  // 트리 이미지 → AVIF 일괄 변환. 훅 없이(DOM·디스크) 돌아 prod 모드(shard.mjs prod — 릴리스 번들 + CSP)에서도 같은 단언이 돈다.
+  "./suites/72-avif-convert.mjs",
+  "./suites/73-agent-resume.mjs",
   // 잔디·요약. 자기 전용 레포를 따로 만들어 쓴다(공유 픽스처엔 앞선 스위트의 오늘 커밋이 쌓인다).
   "./suites/48-report.mjs",
   // 번역 본문 단언은 LLM(런타임+모델)이 준비된 경우에만 — 아니면 그 부분만 skip 한다.

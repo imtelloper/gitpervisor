@@ -200,6 +200,11 @@ curl -s https://gitpervisor.aickyway.com | grep -oE 'https://github.com/[^"]*\.(
 - **태그 전에 전체 e2e** — `node tests/e2e/shard.mjs`(3샤드 ≈5분, CLAUDE.md「검증」). 같은 트리를 쓰는
   세션이 있으면 SendMessage 로 `src/`·`tests/` 저장 정지를 합의하고 돌린다(저장 한 번이 vite 리로드로
   회차를 통째로 오염시킨다). 화면이 잠겨 있으면 클립보드 스위트(52·60)가 환경 탓으로 빨갛다.
+- **그다음 prod 모드** — `node tests/e2e/shard.mjs prod`(처음 10분+, 그 뒤 ≈5분). 위의 전체 e2e 는 **dev 창**에서 돈다:
+  CSP 가 없고 번들도 아니다. 그래서 "릴리스에서만 깨지는 것"은 전체 e2e 가 초록이어도 그대로 나간다 — AVIF 변환이
+  v0.3.1~v0.16.8 내내 설치본에서 전부 실패하고 있었다(코덱 WASM 을 CSP 가 거절, 2026-11-25 사용자 보고로 발견).
+  prod 모드는 프로덕션 번들 + `security.csp` 가 걸린 실제 Tauri 창에서 그런 동선만 잰다(`tests/e2e/shard.mjs` 머리 주석).
+  **빨가면 태그를 만들지 않는다.** 빌드가 `public/pdfjs` 에서 막히면 dev 앱(vite)을 껐다 켠다.
 - **태그 생성과 푸시는 각각 한 줄짜리 별도 호출**로 한다(`git tag -a v<NEW> -m … <sha>` /
   `git push origin v<NEW>`). `&&` 로 묶으면 권한 검사가 통째로 막아 로컬 태그조차 안 생긴 적이 있다.
   사용자가 릴리스를 명시하지 않았으면 태그 푸시는 사용자에게 그 한 줄을 부탁한다.

@@ -1,16 +1,20 @@
 import {
   Globe,
   Maximize2,
+  Minimize2,
   SplitSquareHorizontal,
   SplitSquareVertical,
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
+import { useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { splitPaneWith, useStartAgent } from "../../lib/agent-launch";
 import { useBrowsers } from "../../stores/browser";
-import { type PaneKind, useTerminals } from "../../stores/terminals";
+import { useOccludesWebview } from "../../stores/occlusion";
+import { collectPanes, type PaneKind, useTerminals } from "../../stores/terminals";
+import { useDelayedClose, ZoomWidthMenu } from "./ZoomWidthMenu";
 
 /**
  * 패널 컨트롤 버튼들 — 웹↔터미널 전환 / 우·하 분할 / 최대화 / 닫기.
@@ -36,6 +40,19 @@ export function PaneControls({
   const projectId = useTerminals(
     (s) => s.terminals.find((t) => t.id === tabId)?.projectId ?? "",
   );
+  // 확대 — 모아보기 셀과 같은 꼴(사용자 요청 2026-11-25): 아이콘 클릭은 지난번 폭으로 확대/복원, 아이콘에 올리면
+  // 폭(1/3·1/2·전체)을 고르는 팝오버. 칸이 하나뿐이면 고를 폭이 없어 팝오버를 열지 않는다.
+  const zoomed = useTerminals((s) => s.terminals.find((t) => t.id === tabId)?.maximizedPaneId === paneId);
+  const multi = useTerminals((s) => {
+    const t = s.terminals.find((x) => x.id === tabId);
+    return !!t && collectPanes(t.layout).length > 1;
+  });
+  const zoomWidth = useTerminals((s) => s.paneZoomWidth);
+  const zoomPane = useTerminals((s) => s.zoomPane);
+  const [zoomMenu, setZoomMenu] = useState<{ right: number; top: number } | null>(null);
+  const { hold: holdZoomMenu, schedule: scheduleZoomMenuClose } = useDelayedClose(() => setZoomMenu(null));
+  // 이웃 브라우저 칸의 네이티브 webview 가 팝오버를 덮는다 — 열린 동안 숨긴다(모아보기와 같다).
+  useOccludesWebview(!!zoomMenu);
 
   const toggleType = () => {
     if (content === "terminal") {
@@ -71,9 +88,40 @@ export function PaneControls({
       >
         <SplitSquareVertical size={13} />
       </TBtn>
-      <TBtn title={msg.git.paneControls.maximizeRestore} onClick={() => toggleMaximize(tabId, paneId)}>
-        <Maximize2 size={13} />
-      </TBtn>
+      {/* hover 는 래퍼 span 이 받는다 — 버튼→팝오버로 건너가는 공백의 leave 를 유예해야 한다(모아보기 확대 아이콘과 같다). */}
+      <span
+        className="flex shrink-0"
+        onMouseEnter={(e) => {
+          if (!multi) return;
+          holdZoomMenu();
+          const r = e.currentTarget.getBoundingClientRect();
+          setZoomMenu({ right: window.innerWidth - r.right, top: r.bottom + 4 });
+        }}
+        onMouseLeave={scheduleZoomMenuClose}
+      >
+        <TBtn
+          title={msg.git.paneControls.maximizeRestore}
+          onClick={() => {
+            setZoomMenu(null);
+            toggleMaximize(tabId, paneId);
+          }}
+        >
+          {zoomed ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+        </TBtn>
+      </span>
+      {zoomMenu && multi && (
+        <ZoomWidthMenu
+          right={zoomMenu.right}
+          top={zoomMenu.top}
+          active={zoomed ? zoomWidth : null}
+          onPick={(width) => {
+            zoomPane(tabId, paneId, width);
+            setZoomMenu(null);
+          }}
+          onMouseEnter={holdZoomMenu}
+          onMouseLeave={scheduleZoomMenuClose}
+        />
+      )}
       <TBtn title={msg.git.paneMenu.closePane} danger onClick={() => closePane(tabId, paneId)}>
         <X size={13} />
       </TBtn>

@@ -23,8 +23,8 @@ import {
 export type TerminalAgent = "claude" | "codex" | "opencode";
 
 /** 설정값 → 에이전트. 빈값·모르는 값은 null(셸만). */
-export function agentOf(v: string | null | undefined) {
-  return v === "claude" || v === "opencode" ? v : null;
+export function agentOf(v: string | null | undefined): TerminalAgent | null {
+  return v === "claude" || v === "codex" || v === "opencode" ? v : null;
 }
 
 /** 설정 "새 터미널 시작" — 종류를 고르지 않고 여는 곳이 따른다. */

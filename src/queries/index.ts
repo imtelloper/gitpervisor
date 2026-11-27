@@ -1463,14 +1463,26 @@ export function useRenamePath(projectId: string) {
   });
 }
 
-/** 터미널별 Claude 모델·effort — 모든 칸 헤더가 이 쿼리 하나를 나눠 쓴다(IPC 는 창마다 주기당 1번).
- *  /model·/effort 는 다음 응답부터 전사에 찍히므로 그보다 촘촘히 볼 이유가 없다. */
-export function useClaudeTermModels() {
+/** 터미널별 Claude·Codex 모델·effort — 모든 칸 헤더가 이 쿼리 하나를 나눠 쓴다(IPC 는 창마다 주기당 1번).
+ *  Claude 의 /model·/effort 는 다음 응답부터 전사에 찍히므로 그보다 촘촘히 볼 이유가 없다.
+ *  작업 감지(stores/agentActivity)도 이 결과로 그 칸이 Codex 인지 가른다. */
+export function useAgentTermModels() {
   return useQuery({
-    queryKey: ["claude-term-models"],
-    queryFn: ipc.claudeTermModels,
+    queryKey: ["agent-term-models"],
+    queryFn: ipc.agentTermModels,
     refetchInterval: 15_000,
     staleTime: 10_000,
+  });
+}
+
+/** 터미널별 ssh 접속 대상 — 칸 헤더의 SSH 칩이 이 쿼리 하나를 나눠 쓴다(모델 칩과 같은 꼴). 백엔드가 프로세스 표를
+ *  한 번 훑는 일이라 촘촘히 돌리지 않는다 — 접속·종료가 칩에 보이기까지 최대 이만큼 늦는다. */
+export function useTermSshSessions() {
+  return useQuery({
+    queryKey: ["term-ssh-sessions"],
+    queryFn: ipc.termSshSessions,
+    refetchInterval: 8_000,
+    staleTime: 5_000,
   });
 }
 
@@ -1703,7 +1715,7 @@ export function useActivities(
 /** 리포트 입력 쿼리 정의 — 카드 훅과 요약 대기열(stores/reportJobs, 화면 밖에서 직접 fetchQuery)이 같은 키·캐시를 쓴다. */
 export const promptDumpQuery = (p: Project, since: string, until: string) => ({
   queryKey: ["prompts", p.path, since, until] as const,
-  queryFn: () => ipc.claudePrompts(p.path, since, until),
+  queryFn: () => ipc.agentPrompts(p.path, since, until),
   staleTime: REPORT_STALE_MS,
 });
 export const commitsBetweenQuery = (p: Project, since: string, until: string, mine: boolean) => ({
@@ -1751,7 +1763,7 @@ export function useCommitsBetweenMany(
 export function usePrompts(projectPath: string, since: string, until: string) {
   return useQuery({
     queryKey: ["prompts", projectPath, since, until] as const,
-    queryFn: () => ipc.claudePrompts(projectPath, since, until),
+    queryFn: () => ipc.agentPrompts(projectPath, since, until),
     staleTime: REPORT_STALE_MS,
   });
 }

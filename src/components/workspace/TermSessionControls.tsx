@@ -16,6 +16,7 @@ import {
   Loader2,
   MessagesSquare,
   Palette,
+  Server,
   Sparkles,
   Tag,
   Trash2,
@@ -34,7 +35,7 @@ import { relativeTime } from "../../lib/format";
 import { errorMessage, ipc } from "../../lib/ipc";
 import { classifyMode } from "../../stores/browser";
 import { TERM_SCHEMES } from "../../lib/term-color-schemes";
-import { prefetchGitDialog, useClaudeTermModels } from "../../queries";
+import { prefetchGitDialog, useAgentTermModels, useTermSshSessions } from "../../queries";
 import { GitDialogBody } from "../git/GitDialog";
 import { prefetchSessionList, SessionHistoryBody } from "../sessions/SessionHistoryDialog";
 import { FileTreePanel } from "../tree/FileTreePanel";
@@ -749,19 +750,38 @@ const EFFORT_COLOR: Record<string, string> = {
   max: "text-red-400",
 };
 
-/** 이 터미널에서 도는 Claude 의 모델·effort. Claude 가 없거나 첫 응답 전이면 안 그린다. */
-export function ClaudeModelChip({ termId }: { termId: string }) {
+/** 이 터미널에서 도는 Claude·Codex 의 모델·effort. 에이전트가 없거나 Claude 첫 응답 전·Codex 세션을 못 정했으면 안 그린다. */
+export function AgentModelChip({ termId }: { termId: string }) {
   const msg = useMessages();
-  const m = useClaudeTermModels().data?.[termId];
+  const m = useAgentTermModels().data?.[termId];
   if (!m) return null;
   return (
     <span
-      title={msg.git.termSession.claudeModelTitle(m.modelId, m.effort)}
+      title={msg.git.termSession.agentModelTitle(m.agent, m.modelId, m.effort)}
       className="flex shrink-0 items-center gap-1 rounded bg-black/20 px-1 font-mono text-[10px] leading-4"
     >
       <span className="text-fg">{m.model}</span>
       {m.effort && <span className={EFFORT_COLOR[m.effort] ?? "text-fg-dim"}>{m.effort}</span>}
       {m.ultracode && <span className="text-fuchsia-400">ultracode</span>}
+    </span>
+  );
+}
+
+/** 이 터미널 셸에서 ssh 로 원격에 붙어 있으면 그 대상 — 화면은 로컬 세션과 똑같아 보여도 명령은 다른 머신에서 돈다
+ *  (사용자 요청 2026-11-25). ssh 가 없으면 안 그린다. */
+export function SshChip({ termId }: { termId: string }) {
+  const msg = useMessages();
+  const dest = useTermSshSessions().data?.[termId];
+  if (dest === undefined) return null;
+  return (
+    <span
+      title={msg.git.termSession.sshChipTitle(dest)}
+      data-term-ssh={termId}
+      className="flex shrink-0 items-center gap-1 rounded bg-black/20 px-1 font-mono text-[10px] leading-4 text-warn"
+    >
+      <Server size={10} className="shrink-0" />
+      SSH
+      {dest && <span className="max-w-[160px] truncate text-fg">{dest}</span>}
     </span>
   );
 }

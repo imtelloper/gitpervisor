@@ -56,6 +56,7 @@ import {
 import { openDocWindow, openFolderWindow } from "../../lib/floating";
 import { formatBytes } from "../../lib/format";
 import { errorMessage, ipc, isIpcError } from "../../lib/ipc";
+import { logFatal } from "../../lib/logging";
 import type { ChangeKind, DirEntry, FileChange, RepoStatus, TreeKindFile } from "../../lib/ipc";
 import { isHtml, isImage, isVideo } from "../../lib/language-map";
 import { joinPath, parentDir, validateEntryName } from "../../lib/path";
@@ -1452,6 +1453,14 @@ export function FileTreePanel({
     let ok = 0;
     let fail = 0;
     let done = 0;
+    // 실패는 건너뛰되 **사유는 남긴다** — 첫 사유는 끝의 토스트에, 전부는 로그 파일에. 예전엔 개수만 셌다: 릴리스에서
+    // AVIF 가 한 장도 안 되는데(CSP 가 코덱 WASM 을 거절) 화면엔 "실패 24"뿐이라 넉 달 동안 원인을 알 길이 없었다(2026-11-25).
+    let firstFailure = "";
+    const failed = (p: string, e: unknown) => {
+      fail++;
+      logFatal(`[image-convert] ${p} → ${formatLabelOf(fmt)}:`, e);
+      if (!firstFailure) firstFailure = `${p.split("/").pop() ?? p}: ${errorMessage(e)}`;
+    };
     const jobId = startImageConvertJob(formatLabelOf(fmt), todo.length);
     let next = 0;
     const worker = async () => {
@@ -1466,14 +1475,15 @@ export function FileTreePanel({
           } catch (e) {
             if (isIpcError(e) && e.code === "ALREADY_EXISTS")
               conflicts.push({ target, base64 });
-            else fail++;
+            else failed(p, e);
           }
-        } catch {
-          fail++; // 디코드/인코드 실패(손상·미지원) — 건너뛴다
+        } catch (e) {
+          failed(p, e); // 디코드/인코드 실패(손상·미지원·코덱 로드 실패)
         }
         updateImageConvertJob(jobId, { done: ++done, failed: fail });
       }
     };
+    const failureNote = () => (firstFailure ? msg.tree.toast.batchFirstFailure(firstFailure) : "");
     try {
       await Promise.all(Array.from({ length: Math.min(CONVERT_PARALLEL, todo.length) }, worker));
     } finally {
@@ -1483,7 +1493,7 @@ export function FileTreePanel({
     if (conflicts.length) {
       pushToast(
         "info",
-        msg.tree.toast.batchConvertedWithConflicts(ok, conflicts.length, dup, fail),
+        msg.tree.toast.batchConvertedWithConflicts(ok, conflicts.length, dup, fail) + failureNote(),
       );
       askConfirm({
         title: msg.tree.dialog.overwriteTitle,
@@ -1507,7 +1517,7 @@ export function FileTreePanel({
         },
       });
     } else {
-      pushToast(fail ? "error" : "success", msg.tree.toast.batchConverted(ok, dup, fail));
+      pushToast(fail ? "error" : "success", msg.tree.toast.batchConverted(ok, dup, fail) + failureNote());
     }
   }
 

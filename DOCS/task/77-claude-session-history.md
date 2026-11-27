@@ -22,7 +22,7 @@
 ## 3. 설계
 
 ### D1. 백엔드 `src-tauri/src/claude_sessions.rs`(신규)
-- **`claude_sessions_list() -> ClaudeSessionList`** (`#[tauri::command(async)]`, blocking 풀):
+- **`agent_sessions_list() -> ClaudeSessionList`** (`#[tauri::command(async)]`, blocking 풀):
   `{ sessions: ClaudeSession[], scannedFiles: u32, scannedAtMs: i64 }`
   ```
   ClaudeSession { id, projectDir /* 인코딩 폴더 이름 */, title?: string, cwd?: string, gitBranch?: string, model?: string,
@@ -37,10 +37,10 @@
   - **캐시**: (경로, mtime, 크기) → 결과. 프로세스 메모리(static). 다시 열 때 바뀐 파일만 다시 읽는다(진행 중 세션만).
   - 빈 파일·사람 프롬프트 0개(시스템만 있는 세션)는 뺀다. e2e 임시 폴더(`gpv-e2e-…`)·스크래치패드 세션도 그대로 둔다(사용자 범위
     필터가 가른다).
-- **`claude_session_detail(projectDir, id) -> ClaudeSessionDetail`**:
+- **`agent_session_detail(projectDir, id) -> ClaudeSessionDetail`**:
   `{ firstPrompt: string /* ≤4000자 */, recent: { role: "user"|"assistant", text, timestampMs? }[] /* 끝에서 텍스트 있는 대화
   8개, 각 ≤1500자 */, cwd?, gitBranch?, accountUuid?, subagents: { id, description? }[] /* meta.json */ }`.
-- **`claude_session_reveal(projectDir, id)`**: 기록 파일을 탐색기에서 보여 준다(`open.rs reveal`).
+- **`agent_session_reveal(projectDir, id)`**: 기록 파일을 탐색기에서 보여 준다(`open.rs reveal`).
 - **보안**: `projectDir`·`id` 는 성분 하나여야 한다(구분자·`..` 거부, id 는 UUID 모양) — 경로는 서버가 `projects` 아래로만 조립.
 - 사용자 문구는 `crate::i18n::text_*`. 테스트: 픽스처 jsonl(임시 폴더)로 목록·상세·캐시 무효화·잡음 태그 걷기·경로 성분 거부.
 

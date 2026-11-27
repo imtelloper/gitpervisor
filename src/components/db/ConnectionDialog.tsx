@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { useMessages } from "../../i18n/ui-language";
 import type { DbConnection, DbEngine } from "../../lib/ipc";
 import { useDeleteConnection, useSaveConnection } from "../../queries";
-import { useDb } from "../../stores/db";
+import { lastDbEngine, rememberDbEngine, useDb } from "../../stores/db";
 
 const ENGINES: { value: DbEngine; label: string; port: number }[] = [
   { value: "mongodb", label: "MongoDB", port: 27017 },
@@ -68,12 +68,15 @@ export function ConnectionDialog() {
     }
     setPassword("");
     if (dialog === "new") {
+      // 마지막에 접속·저장한 엔진으로 연다. 저장값이 모르는 엔진이면(없거나 깨짐) 목록 첫째.
+      const recent = lastDbEngine();
+      const engine = ENGINES.find((e) => e.value === recent) ?? ENGINES[0];
       setForm({
         id: crypto.randomUUID(),
         name: "",
-        engine: "mongodb",
+        engine: engine.value,
         host: "localhost",
-        port: 27017,
+        port: engine.port,
         database: null,
         username: "",
         options: null,
@@ -111,7 +114,12 @@ export function ConnectionDialog() {
     };
     save.mutate(
       { connection: cleaned, password: password || null },
-      { onSuccess: () => closeDialog() },
+      {
+        onSuccess: () => {
+          if (isNew) rememberDbEngine(cleaned.engine);
+          closeDialog();
+        },
+      },
     );
   }
 

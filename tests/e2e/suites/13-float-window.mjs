@@ -83,8 +83,10 @@ export async function run({ cdp, report: r, fix, port }) {
   const TID_N = "gpv-e2e-noredock"; // 회귀 가드 — 미등록이면 기존대로 PTY 종료
   const TID_H = "gpv-e2e-float-hist"; // 히스토리 마스터 토글·토스트 호스트
   const TID_S = "gpv-e2e-float-size"; // PTY 크기 자가 복구
+  const TID_A = "gpv-e2e-float-agg"; // 모아보기 별도 창이 붙는 PTY
   const opened = new Set(); // finally 정리용(실패로 빠져나가도 창을 남기지 않는다)
   let redockTabId = null;
+  let aggTabId = null;
 
   const arr = (v) => (Array.isArray(v) ? v : []);
   const labels = () =>
@@ -142,13 +144,14 @@ export async function run({ cdp, report: r, fix, port }) {
 
   const openPty = async (termId) => {
     const ch = await cdp.openChannel();
-    return cdp.try("term_open", {
+    const res = await cdp.try("term_open", {
       termId,
       projectId: fix.projectId,
       cols: 80,
       rows: 24,
       onData: ch.ref,
     });
+    return { ...res, ch };
   };
 
   const poll = async (fn, ok, tries = 20, ms = 300) => {
@@ -284,9 +287,94 @@ export async function run({ cdp, report: r, fix, port }) {
       }
     }
 
+    // ── 모아보기 별도 창(label="aggregate") — 살아 있는 PTY 에 새 xterm 이 붙는 또 하나의 경로 ──
+    // 플로팅 분리와 같은 `createTerminal → term_attach(replay)` 를 타지만 진입점이 다르다(AggregateTerminals 의 셀).
+    // 셀이 빈 화면이면 사용자는 Enter 를 쳐야 프롬프트를 본다(2026-11-25 보고의 그 증상).
+    const openA = await openPty(TID_A);
+    if (r.check("term_open: 모아보기 창용 PTY 생성", openA.ok, openA.code || "")) {
+      await cdp.invoke("term_write", { termId: TID_A, data: "echo GPV_REPLAY_AGG\r" });
+      let beforeAgg = "";
+      await poll(
+        async () => (beforeAgg += await openA.ch.text()),
+        (t) => /GPV_REPLAY_AGG/.test(t || ""),
+        60,
+      );
+      // 메인 스토어에 탭으로 편입한다(redock 과 같은 경로) — 모아보기 창은 영속 스토어에서 탭 목록을 읽는다.
+      await cdp.eval(
+        `(async()=>{ const m=await import(${J(EVT_API)});
+           await m.emitTo("main","terminals://cmd",{op:"openTerminal",projectId:${J(fix.projectId)},paneId:${J(TID_A)}}); })()`,
+      );
+      aggTabId = await poll(
+        () =>
+          cdp.eval(`(()=>{ const t=window.__gpv.terminals.getState().terminals||[];
+            const f=t.find(x=>JSON.stringify(x.layout).includes(${J(TID_A)})); return f?f.id:null; })()`),
+        (v) => !!v,
+      );
+      const aggOrigin = await cdp.eval(`window.location.origin`);
+      const aggOpen = await cdp.try("open_aggregate_window", { origin: aggOrigin, geom: null });
+      const aggUp = await poll(labels, (ls) => arr(ls).includes("aggregate"), 30, 500);
+      if (arr(aggUp).includes("aggregate")) opened.add("aggregate");
+      const acdp = arr(aggUp).includes("aggregate") ? await attachFloat("aggregate") : null;
+      if (!r.check("모아보기 별도 창이 떴다", aggOpen.ok && !!aggTabId && !!acdp, `open=${aggOpen.ok} tab=${aggTabId} cdp=${!!acdp}`)) {
+        acdp?.close();
+      } else {
+        try {
+          const aggScreen = () =>
+            acdp.eval(`(()=>{ const i = window.__gpv?.term?.get(${J(TID_A)}); if(!i) return null;
+              const b=i.term.buffer.active; let out='';
+              for(let y=0;y<b.length;y++) out+=(b.getLine(y)?.translateToString(true)||'')+'\\n';
+              return out; })()`);
+          const aggText = (await poll(aggScreen, (v) => /GPV_REPLAY_AGG/.test(v || ""), 40, 500)) ?? null;
+          r.check(
+            "모아보기 별도 창(attach): 붙기 전에 찍힌 출력이 셀에 그려져 있다 — 빈 화면이 아니다",
+            /GPV_REPLAY_AGG/.test(aggText || ""),
+            aggText == null ? "셀이 이 터미널을 마운트하지 않았다" : `화면 ${aggText.trim().length}자`,
+          );
+        } finally {
+          acdp.close();
+        }
+      }
+      // 창을 닫고 메인이 터미널을 되찾을 때까지 기다린다 — 아래 플로팅 검사들이 "모아보기 창 없음"을 전제한다.
+      if (opened.has("aggregate")) {
+        await closeLabel("aggregate");
+        if (await gone("aggregate")) opened.delete("aggregate");
+        await poll(
+          () => cdp.eval(`window.__gpv.ui.getState().aggregateWindowOpen`),
+          (v) => v === false,
+          20,
+        );
+      }
+      if (aggTabId) {
+        await cdp.eval(`window.__gpv.terminals.getState().closeTab(${J(aggTabId)})`);
+        aggTabId = null;
+      }
+    }
+
     // ── 히스토리 마스터 토글 + 토스트 호스트(태스크 25) ──
     const openH = await openPty(TID_H);
     if (r.check("term_open: 히스토리용 PTY 생성", openH.ok, openH.code || "")) {
+      // ── 되그리기 중 자동응답 누출 검사의 준비(Windows·PowerShell 만) ──
+      // 되그린 출력 속 DA1 질의(ESC[c)에 xterm 이 또 답하면 그 응답(ESC[?1;2c)이 셸 입력줄에 "[?1;2c" 로 찍힌다
+      // (2026-11-25 dev 앱 셸 5개에서 실제로 봤다). ConPTY 는 **첫** DA1 응답만 자기 것으로 삼키므로 먼저 한 번
+      // 답해 둔다 — 이 준비 없이는 누출이 있어도 삼켜져 단언이 늘 초록이다(처음 넣은 판이 그랬다).
+      const shellH = await cdp.try("term_shell", { termId: TID_H });
+      const leakTestable =
+        /Windows/i.test(await cdp.eval(`navigator.userAgent`)) && /pwsh|powershell/i.test(String(shellH.r || ""));
+      if (leakTestable) {
+        await cdp.invoke("term_write", { termId: TID_H, data: "\x1b[?1;2c" });
+        await sleep(800);
+        // 꼬리에 DA1 질의가 확실히 남게 셸이 직접 찍는다(원시 채널이라 지금은 아무도 답하지 않는다).
+        await cdp.invoke("term_write", { termId: TID_H, data: 'Write-Host "$([char]27)[c"\r' });
+      }
+      // 창을 띄우기 **전에** 화면에 흔적을 남긴다 — 아래 "붙은 창이 빈 화면이 아니다" 단언의 재료.
+      await cdp.invoke("term_write", { termId: TID_H, data: "echo GPV_REPLAY_13\r" });
+      let beforeFloat = "";
+      await poll(
+        async () => (beforeFloat += await openH.ch.text()),
+        (t) => /GPV_REPLAY_13/.test(t || ""),
+        60,
+      );
+      r.check("사전: 플로팅 창을 띄우기 전 PTY 가 표식을 찍었다", /GPV_REPLAY_13/.test(beforeFloat), `${beforeFloat.length}B`);
       const fh = await openFloat(TID_H);
       const fcdp = fh.label ? await attachFloat(fh.label) : null;
       if (!fcdp)
@@ -307,6 +395,104 @@ export async function run({ cdp, report: r, fix, port }) {
             (n) => n === 1,
           );
           r.check("플로팅 창: 로컬 스토어 시드", seeded === 1, `tabs=${seeded}`);
+          // **붙은 창이 빈 화면이면 안 된다.** PTY 는 이미 찍은 것을 다시 보내지 않아서, 예전엔 새 창(플로팅
+          // 분리·모아보기 별도 창·화면 새로고침)이 빈 화면으로 붙고 Enter 를 쳐야 프롬프트가 보였다(2026-11-25).
+          // `term_attach(replay)` 가 그동안의 출력을 첫 메시지로 주고 xterm 이 그것을 되그린다.
+          const floatScreen = () =>
+            fcdp.eval(`(()=>{ const s=window.__gpv.terminals.getState(); const t=s.terminals[0];
+              const i = t && window.__gpv.term.get(t.activePaneId); if(!i) return null;
+              const b=i.term.buffer.active; let out='';
+              for(let y=0;y<b.length;y++) out+=(b.getLine(y)?.translateToString(true)||'')+'\\n';
+              return out; })()`);
+          const replayedScreen = (await poll(floatScreen, (v) => /GPV_REPLAY_13/.test(v || ""))) || "";
+          r.check(
+            "플로팅 창(attach): 붙기 전에 찍힌 출력이 새 창 화면에 그려져 있다 — 빈 화면이 아니다",
+            /GPV_REPLAY_13/.test(replayedScreen),
+            `화면 ${replayedScreen.trim().length}자`,
+          );
+          const lastLineOf = (s) => (s || "").trim().split("\n").filter((l) => l.trim()).pop()?.trim() ?? "";
+          if (!leakTestable) {
+            r.skip("되그리기 중 자동응답 누출", "Windows·PowerShell 이 아니다 — ConPTY 가 첫 DA1 응답만 삼킨다는 전제가 없다");
+          } else {
+            await sleep(1000); // 누출이 있었다면 입력줄에 찍힐 시간
+            const afterReplay = (await floatScreen()) || "";
+            r.check(
+              "전제: 미리 보낸 첫 DA1 응답은 ConPTY 가 삼켰다(입력줄에 안 찍혔다)",
+              !/\?1;2c/.test(beforeFloat),
+              `${beforeFloat.length}B`,
+            );
+            r.check(
+              "플로팅 창(attach): 되그리는 동안 xterm 자동응답(DA1)이 셸 입력줄에 새지 않는다",
+              !/\?1;2c/.test(afterReplay),
+              lastLineOf(afterReplay),
+            );
+            // 양성 대조 — 같은 조건에서 **차단 밖**으로 같은 질의에 답하게 하면 실제로 찍힌다는 것을 보인다.
+            // 이게 안 찍히면 위 단언은 아무것도 재지 못한 것이다(소스를 고장 내는 변이 대신 런타임으로 잰다 —
+            // 소스 변이는 같은 vite 를 쓰는 dev 앱 셸에 그대로 새 나갔다).
+            await fcdp.eval(`(()=>{ const s=window.__gpv.terminals.getState(); const t=s.terminals[0];
+              window.__gpv.term.get(t.activePaneId).term.write('\\x1b[c'); })()`);
+            const leaked = (await poll(floatScreen, (v) => /\?1;2c/.test(v || ""), 20, 300)) || "";
+            r.check(
+              "양성 대조: 차단 밖에서 같은 질의에 답하면 입력줄에 찍힌다(위 단언이 잴 수 있는 조건)",
+              /\?1;2c/.test(leaked),
+              lastLineOf(leaked),
+            );
+            // 입력줄을 비운다(Esc = PSReadLine RevertLine) — 대조가 남긴 글자가 뒤 검사에 섞이지 않게.
+            await cdp.invoke("term_write", { termId: TID_H, data: "\x1b" });
+            await sleep(600);
+          }
+
+          // ── 0크기 컨테이너(= 최소화된 창)에서는 xterm·PTY 를 줄이지 않는다 ──
+          // 최소화된 창은 뷰포트가 144×18 로 줄고 문서는 hidden 이 아니라 ResizeObserver 가 그대로 돈다. 예전엔
+          // FitAddon 의 바닥값(2열·1행)이 그대로 PTY 로 가 ConPTY 가 화면을 2칸 폭으로 다시 내보냈고, 복원해도
+          // 프롬프트가 "PS" 두 글자로 남았다(2026-11-25 dev 앱 실측). 창 최소화 대신 컨테이너를 직접 줄여 잰다.
+          const fitGuard = await fcdp.eval(`(async()=>{ const s=window.__gpv.terminals.getState(); const t=s.terminals[0];
+            const i = window.__gpv.term.get(t.activePaneId); const box = i.host.parentElement;
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const size = () => ({ cols: i.term.cols, rows: i.term.rows });
+            const saved = box.style.cssText;
+            const before = size();
+            const fitsWindow = i.fit.proposeDimensions() || null;
+            box.style.cssText = saved + ';width:320px;height:160px;flex:none;';
+            await wait(700);
+            const small = size();
+            box.style.cssText = saved + ';width:6px;height:4px;flex:none;';
+            await wait(700);
+            const proposal = i.fit.proposeDimensions() || null;
+            const degenerate = size();
+            box.style.cssText = saved;
+            await wait(900);
+            return { before, fitsWindow, small, proposal, degenerate, after: size() }; })()`);
+          const dim = (d) => (d ? `${d.cols}x${d.rows}` : "없음");
+          // 되그리기는 xterm 을 먼저 PTY 크기(이 PTY 는 80x24)로 맞춘다. 그 뒤 창 크기로 **다시** 안 맞추면 화면이
+          // 옛 크기에 굳는다 — 프레임이 첫 fit 보다 늦게 오는 경합이라 평소엔 안 보이고 크기가 다른 창에서만 드러난다.
+          r.check(
+            "플로팅 창(attach): 되그린 뒤 xterm 이 이 창 크기에 맞춰져 있다(PTY 의 옛 크기에 머물지 않는다)",
+            !!fitGuard.fitsWindow &&
+              fitGuard.before.cols === fitGuard.fitsWindow.cols &&
+              fitGuard.before.rows === fitGuard.fitsWindow.rows,
+            `xterm ${dim(fitGuard.before)} · 창에 맞는 크기 ${dim(fitGuard.fitsWindow)}`,
+          );
+          r.check(
+            "대조: 유효한 크기 변화에는 xterm 이 따라 줄어든다(ResizeObserver→fit 경로가 살아 있다)",
+            fitGuard.small.cols < fitGuard.before.cols,
+            `${dim(fitGuard.before)} → ${dim(fitGuard.small)}`,
+          );
+          r.check(
+            "전제: 6×4px 컨테이너에서 FitAddon 제안이 바닥값(2열 또는 1행)이다",
+            !!fitGuard.proposal && (fitGuard.proposal.cols <= 2 || fitGuard.proposal.rows <= 1),
+            dim(fitGuard.proposal),
+          );
+          r.check(
+            "0크기 컨테이너에서는 xterm 크기를 줄이지 않는다 — 최소화가 화면을 2칸 폭으로 뭉개지 않는다",
+            fitGuard.degenerate.cols === fitGuard.small.cols && fitGuard.degenerate.rows === fitGuard.small.rows,
+            `직전 ${dim(fitGuard.small)} → 0크기 중 ${dim(fitGuard.degenerate)}`,
+          );
+          r.check(
+            "컨테이너가 돌아오면 원래 크기로 다시 맞춘다",
+            fitGuard.after.cols === fitGuard.before.cols && fitGuard.after.rows === fitGuard.before.rows,
+            `${dim(fitGuard.before)} → ${dim(fitGuard.after)}`,
+          );
           // **분리한 창에서도 Shift/Alt+Enter 가 같은 바이트로 나가야 한다.** 이 창의 xterm 은
           // 살아 있는 PTY 에 `term_attach` 로 붙어 ConPTY 시작 프리앰블(`\x1b[?9001h`)을 다시 못
           // 본다 — 감지에만 기대면 Windows 에서 win32Input 이 false 로 남아 `\x1b\r` 폴백을 타고,
@@ -499,11 +685,11 @@ export async function run({ cdp, report: r, fix, port }) {
   } finally {
     // 잔여 창/탭/세션 정리 — 다음 실행·사용자 화면에 흔적 안 남기기(이미 정리됐어도 무해).
     for (const label of opened) await closeLabel(label);
-    if (redockTabId)
+    for (const tabId of [redockTabId, aggTabId].filter(Boolean))
       await cdp
-        .eval(`window.__gpv?.terminals?.getState().closeTab(${J(redockTabId)})`)
+        .eval(`window.__gpv?.terminals?.getState().closeTab(${J(tabId)})`)
         .catch(() => {});
     await sleep(300);
-    for (const id of [TID, TID_R, TID_N, TID_H, TID_S]) await cdp.try("term_close", { termId: id });
+    for (const id of [TID, TID_R, TID_N, TID_H, TID_S, TID_A]) await cdp.try("term_close", { termId: id });
   }
 }

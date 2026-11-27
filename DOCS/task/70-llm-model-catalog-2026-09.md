@@ -342,7 +342,7 @@ E2B는 최소 Q4가 2.62GB라 **저사양 티어를 못 채우고** 기본 티�
 **카드를 재사용하지 못한 이유**: `ReportCard.generate()` 는 react-query 훅
 (`useCommitsBetweenMany`·`usePromptDumps`)에 매여 있어 그 카드가 마운트돼 있어야 돈다.
 예약은 리포트 화면을 열지 않은 동안에도 돌아야 하므로 `lib/report-schedule.ts` 가 같은 IPC
-커맨드(`commits_between`·`claude_prompts`)를 직접 불러 근거를 조립한다. 프롬프트·토큰 상한·
+커맨드(`commits_between`·`agent_prompts`)를 직접 불러 근거를 조립한다. 프롬프트·토큰 상한·
 해시·모델 문자열은 **모두 lib/report.ts 의 같은 함수**를 쓰므로 카드와 갈라지지 않는다.
 
 **중복 방지에 새 상태를 두지 않았다** — 이미 그 키(`reportKey(scopeKey([p]), "week", since)`)에

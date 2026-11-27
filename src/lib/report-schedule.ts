@@ -44,7 +44,7 @@ export function lastWeekRange(todayYmd: string): { since: string; until: string 
 async function fetchSource(p: Project, since: string, until: string, mine: boolean): Promise<ReportSource> {
   const [commits, prompts] = await Promise.all([
     ipc.commitsBetween(p.id, since, until, mine),
-    ipc.claudePrompts(p.path, since, until),
+    ipc.agentPrompts(p.path, since, until),
   ]);
   return { project: p, commits, prompts: prompts.items };
 }

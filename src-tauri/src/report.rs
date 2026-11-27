@@ -9,10 +9,11 @@ use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
 
-use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Local, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use crate::claude_resume::SessionAgent;
 use crate::claude_usage::{encode_project_dir, home_dir};
 use crate::commands::project_path;
 use crate::error::{ErrorCode, IpcError};
@@ -39,9 +40,11 @@ pub struct DayCount {
 /// 사용자 프롬프트 1건.
 #[derive(Debug, Clone, Serialize)]
 pub struct PromptItem {
-    /// 전사의 원본 timestamp(UTC ISO 8601) — 프론트가 시각 표시·입력 해시에 쓴다.
+    /// 전사의 원본 timestamp(UTC ISO 8601) — 프론트가 시각 표시·입력 해시에 쓴다. Codex 는 unix 초를 같은 꼴로 바꾼 값.
     pub at: String,
     pub text: String,
+    /// 어느 에이전트에게 한 요청인가 — 요약 근거에서 Codex 요청을 갈라 적는다.
+    pub agent: SessionAgent,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -365,7 +368,7 @@ fn collect_prompts(dir: &Path, since: NaiveDate, until: NaiveDate) -> PromptDump
                 continue;
             }
             *by_day.entry(date.to_string()).or_insert(0) += 1;
-            items.push(PromptItem { at, text });
+            items.push(PromptItem { at, text, agent: SessionAgent::Claude });
         }
     }
 
@@ -380,9 +383,46 @@ fn collect_prompts(dir: &Path, since: NaiveDate, until: NaiveDate) -> PromptDump
     }
 }
 
-/// Claude Code 전사(`~/.claude/projects/<encoded>/*.jsonl`)의 사용자 프롬프트 + 날짜별 개수.
+/// Codex `history.jsonl` 의 (unix 초, 원문) → 기간(로컬 날짜) 안의 것만. `at` 은 Claude 전사와 같은 UTC ISO 꼴이라 둘을 섞어
+/// 문자열로 정렬해도 시간순이다.
+fn codex_items(prompts: Vec<(i64, String)>, since: NaiveDate, until: NaiveDate) -> Vec<PromptItem> {
+    prompts
+        .into_iter()
+        .filter_map(|(ts, text)| {
+            let at = DateTime::<Utc>::from_timestamp(ts, 0)?.to_rfc3339_opts(SecondsFormat::Millis, true);
+            let date = local_date(&at)?;
+            (date >= since && date <= until).then(|| PromptItem {
+                at,
+                text: text.trim().chars().take(PROMPT_CHARS).collect(),
+                agent: SessionAgent::Codex,
+            })
+        })
+        .collect()
+}
+
+/// Claude 결과에 Codex 프롬프트를 더한다. Claude 쪽이 이미 최근 [`PROMPT_LIMIT`] 건으로 잘렸어도 합친 뒤 다시 자르면 합집합을
+/// 자른 것과 같다(잘려 나간 Claude 줄은 남은 Claude 줄보다 오래됐다).
+fn merge_prompts(dump: PromptDump, extra: Vec<PromptItem>) -> PromptDump {
+    if extra.is_empty() {
+        return dump;
+    }
+    let mut by_day: HashMap<String, u32> = dump.days.into_iter().map(|d| (d.date, d.count)).collect();
+    for date in extra.iter().filter_map(|p| local_date(&p.at)) {
+        *by_day.entry(date.to_string()).or_insert(0) += 1;
+    }
+    let mut items = dump.items;
+    items.extend(extra);
+    items.sort_by(|a, b| a.at.cmp(&b.at));
+    if items.len() > PROMPT_LIMIT {
+        items.drain(..items.len() - PROMPT_LIMIT);
+    }
+    PromptDump { items, days: sorted_days(by_day) }
+}
+
+/// 프로젝트의 사용자 프롬프트 + 날짜별 개수 — Claude Code 전사(`~/.claude/projects/<encoded>/*.jsonl`)와 Codex
+/// (`history.jsonl` ↔ rollout cwd, codex_sessions::project_prompts).
 #[tauri::command]
-pub async fn claude_prompts(
+pub async fn agent_prompts(
     project_path: String,
     since: String,
     until: String,
@@ -404,9 +444,13 @@ pub async fn claude_prompts(
             crate::i18n::text_db::report_home_dir_not_found(),
         ));
     };
+    let codex_home = crate::codex_sessions::codex_home();
     // 전사 전체 스캔은 수백 MB가 될 수 있다 — 블로킹 풀로 보낸다(logo.rs와 같은 이유).
-    tokio::task::spawn_blocking(move || collect_prompts(&dir, since_d, until_d))
-        .await
+    tokio::task::spawn_blocking(move || {
+        let codex = codex_home.map_or_else(Vec::new, |h| crate::codex_sessions::project_prompts(&h, &project_path));
+        merge_prompts(collect_prompts(&dir, since_d, until_d), codex_items(codex, since_d, until_d))
+    })
+    .await
         .map_err(|e| IpcError::new(ErrorCode::Io, crate::i18n::text_db::report_transcript_scan_failed(e)))
 }
 
@@ -641,6 +685,32 @@ mod tests {
         let line = r#"{"type":"user","message":{"content":"<command-message>sc:analyze</command-message> <command-name>/sc:analyze</command-name> <command-args>워커 기동이 느린 이유</command-args>"},"timestamp":"2026-09-07T01:00:00.000Z"}"#;
         let (_, text) = parse_user_prompt(line).unwrap();
         assert_eq!(text, "/sc:analyze 워커 기동이 느린 이유");
+    }
+
+    /// Codex 프롬프트(unix 초)는 로컬 날짜로 기간을 거르고, Claude 것과 시간순으로 섞이며 agent 로 갈린다.
+    #[test]
+    fn codex_prompts_merge_by_time_with_agent_marks() {
+        let day = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let ts = |iso: &str| DateTime::parse_from_rfc3339(iso).unwrap().timestamp();
+        let local = |iso: &str| local_date(iso).unwrap();
+        let (a, b, c) = ("2026-11-20T12:00:00.000Z", "2026-11-20T13:00:00.000Z", "2026-11-25T12:00:00.000Z");
+        let codex = codex_items(
+            vec![(ts(b), "  codex one  ".into()), (ts(c), "out of range".into()), (ts("2026-11-01T12:00:00Z"), "too old".into())],
+            local(a),
+            local(b),
+        );
+        assert_eq!(codex.len(), 1);
+        assert_eq!((codex[0].at.as_str(), codex[0].text.as_str(), codex[0].agent), (b, "codex one", SessionAgent::Codex));
+        let claude = PromptDump {
+            items: vec![PromptItem { at: a.into(), text: "claude one".into(), agent: SessionAgent::Claude }],
+            days: vec![DayCount { date: local(a).to_string(), count: 1 }],
+        };
+        let merged = merge_prompts(claude, codex);
+        let got: Vec<_> = merged.items.iter().map(|p| (p.text.as_str(), p.agent)).collect();
+        assert_eq!(got, [("claude one", SessionAgent::Claude), ("codex one", SessionAgent::Codex)]);
+        assert_eq!(merged.days.iter().map(|d| d.count).sum::<u32>(), 2);
+        assert_eq!(serde_json::to_value(&merged.items[1]).unwrap()["agent"], "codex");
+        assert!(codex_items(vec![(ts(a), "x".into())], day("2030-01-01"), day("2030-01-02")).is_empty());
     }
 
     /// 긴 프롬프트는 500자로 자른다 — **문자** 단위여야 한글이 깨지지 않는다.

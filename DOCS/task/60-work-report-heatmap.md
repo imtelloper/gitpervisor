@@ -55,13 +55,13 @@
 #[tauri::command] pub async fn commits_between(state, project_id, since, until, mine: bool) -> Result<Vec<Commit>, IpcError>
 /// Claude Code 전사에서 사용자 프롬프트 — 파일 mtime ≥ since인 *.jsonl만 열고, type=="user"·텍스트 블록만·tool_result 제외·
 /// timestamp 범위 필터. 캡 2,000건·각 500자. 함께 날짜별 개수도 돌려준다(히트맵 두 번째 시리즈).
-#[tauri::command] pub async fn claude_prompts(project_path, since, until) -> Result<PromptDump{items: Vec<{at, text}>, days: Vec<DayCount>}, IpcError>
+#[tauri::command] pub async fn agent_prompts(project_path, since, until) -> Result<PromptDump{items: Vec<{at, text}>, days: Vec<DayCount>}, IpcError>
 ```
 - `mine`의 이메일: `git config user.email`(레포 우선, 없으면 전역) — `git_activity`가 1회 조회해 `--author=<email>`(정확 일치가 아니라
   git의 부분 일치 — 같은 이메일 도메인 오매칭은 수용). 이메일이 없으면 `mine`은 무시(전체).
 - 시각은 `%aI`(작성자 로컬 오프셋 포함) → 날짜 버킷은 **그 오프셋의 날짜**(`chrono` 파싱 후 `date_naive`). 전사 `timestamp`는 UTC(`Z`) →
   **로컬 시간대로 변환** 후 날짜(CLAUDE.md의 UTC/KST 함정 — 두 소스를 같은 날짜계로).
-- `claude_prompts`는 `home_dir()/.claude/projects/<encode_project_dir(path)>/` — `claude_usage.rs`의 함수를 `pub(crate)`로 승격해 재사용.
+- `agent_prompts`는 `home_dir()/.claude/projects/<encode_project_dir(path)>/` — `claude_usage.rs`의 함수를 `pub(crate)`로 승격해 재사용.
   파일이 수백 MB일 수 있어 `BufRead::lines`로 스트리밍, 줄 파싱 실패는 skip.
 - 세 커맨드 모두 `spawn_blocking`/`git::runner` 관례, 입력 날짜는 `YYYY-MM-DD` 정규식 검증(셸 인젝션 방지).
 
@@ -98,7 +98,7 @@ user:   "프로젝트: {name} ({since}~{until})\n\n### 커밋 {n}건\n- {sha7} {
   셀 `title="9월 3일 · 커밋 4 · 프롬프트 12"`(네이티브 title — 26의 호버 카드는 과함). 클릭 → 기준일 = 그 날, 기간은 현재 세그먼트
   유지. 오늘 셀 `ring-1 ring-accent`. 월 라벨 상단·요일 라벨 좌측(월·수·금만).
   데이터: `useQueries` — 프로젝트별 `git_activity`(`["activity", id, since, mine]`, staleTime 5분, `["log"]` 무효화 시 함께) +
-  `claude_prompts(days만 사용 — items는 텍스트라 별도 키로 기간 요청 시에만)`.
+  `agent_prompts(days만 사용 — items는 텍스트라 별도 키로 기간 요청 시에만)`.
   `ponytail:` 프롬프트 days는 전사를 전부 읽는다(1년치) — 느리면 파일 mtime 캐시.
 - **카드**(`ReportCard.tsx`, 선택 기간 × 프로젝트): 헤더 `<ProjectLogo/>` + 이름 + 색 스트라이프(36 `color.stripe`) + "커밋 12 · 프롬프트
   38" · [요약 생성]/[다시 생성](입력 해시 불일치 뱃지)/[취소] · 생성 시각·모델. 본문 `MarkdownView`로 스트리밍 텍스트. 입력 0건이면
@@ -115,7 +115,7 @@ user:   "프로젝트: {name} ({since}~{until})\n\n### 커밋 {n}건\n- {sha7} {
 
 | 파일 | 변경 | 규모 |
 |---|---|---|
-| `src-tauri/src/commands/report.rs` | `git_activity`·`commits_between`·`claude_prompts` + `report_get_all/set/delete` | ≈ +260 |
+| `src-tauri/src/commands/report.rs` | `git_activity`·`commits_between`·`agent_prompts` + `report_get_all/set/delete` | ≈ +260 |
 | `src-tauri/src/claude_usage.rs` | `encode_project_dir`·`home_dir` `pub(crate)` | 2줄 |
 | `src-tauri/src/state.rs`, `lib.rs` | `reports` 로드/세이브(`notes` 복제), 등록 6 | ≈ +30 |
 | `src/lib/ipc.ts`, `src/queries/index.ts` | 바인딩·쿼리 훅 | ≈ +90 |
@@ -131,7 +131,7 @@ user:   "프로젝트: {name} ({since}~{until})\n\n### 커밋 {n}건\n- {sha7} {
 1. 픽스처 레포에 날짜를 조작한 커밋 3개(`GIT_AUTHOR_DATE`: 오늘, 3일 전, 40일 전; 작성자 이메일은 러너 설정값) →
    `git_activity(since=1y)` → 3일(각 1), `mine=true`에서 다른 이메일 커밋(1개 추가)은 제외.
 2. 가짜 전사: `~/.claude/projects/<encode(fixturePath)>/e2e.jsonl`에 `type:"user"` 3줄(오늘 2·어제 1, `tool_result` 블록 1줄은
-   제외돼야) → `claude_prompts` items 3·days 2. **finally에서 그 파일만 삭제**(사용자 전사 보호 — 디렉토리는 남긴다).
+   제외돼야) → `agent_prompts` items 3·days 2. **finally에서 그 파일만 삭제**(사용자 전사 보호 — 디렉토리는 남긴다).
 3. `__gpv.ui.getState().toggleReport()` → 히트맵 `[data-day]` 셀 365개, 오늘 셀 `data-level ≥ 1`, title에 "커밋 1 · 프롬프트 2".
 4. 오늘 셀 클릭 → 카드 "커밋 1 · 프롬프트 2". LLM 준비 시(47과 같은 게이트) [요약 생성] → 본문에 `## 한 줄 요약` 등장 폴링 120s,
    `report_get_all`에 키 존재. 미준비면 이유 문구 존재 단언 후 skip.
@@ -171,7 +171,7 @@ user:   "프로젝트: {name} ({since}~{until})\n\n### 커밋 {n}건\n- {sha7} {
 **구현 완료 · e2e 통과(미커밋).** 설계대로 — 프롬프트 입력은 Claude Code 전사, 잔디는 표시 전용(자동 커밋 없음).
 
 - Rust `src-tauri/src/report.rs`(**최상위 모듈** — 피어 세션이 소유한 `commands/mod.rs`를 피했다):
-  `git_activity`·`commits_between`·`claude_prompts` + `report_get_all/set/delete`, `reports.json`.
+  `git_activity`·`commits_between`·`agent_prompts` + `report_get_all/set/delete`, `reports.json`.
   `claude_usage.rs`의 `home_dir`·`encode_project_dir`를 `pub(crate)`로 재사용.
 - 프론트: `lib/report.ts`(기간 계산·토큰 예산·입력 해시) · `components/report/{ReportView,Heatmap,ReportCard}.tsx`
   · 타이틀바 `ReportButton` · `events.ts`가 `["log"]` 무효화에 `["activity"]` 동반 · e2e 48.

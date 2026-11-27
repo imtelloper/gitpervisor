@@ -1,7 +1,22 @@
 // Git 작업 — 변경·diff·워크스페이스·로그·Git 대화상자.
 
+import type { SessionAgent } from "../lib/ipc";
 import { defineText } from "./define-text";
 import { fmtInt, plural } from "./format-locale";
+
+/** 제품 이름이라 두 언어가 같다. 세션 기록(text-sessions)도 쓴다. */
+export function agentName(agent: SessionAgent): string {
+  switch (agent) {
+    case "claude":
+      return "Claude";
+    case "codex":
+      return "Codex";
+    default: {
+      const never: never = agent;
+      return String(never);
+    }
+  }
+}
 
 const ko = {
   changes: {
@@ -233,8 +248,10 @@ const ko = {
     staticPageTitle: "이 프로젝트의 index.html 을 브라우저 새 창으로 열기(빌드 결과·정적 페이지)",
     staticPageNoneTitle: "정적으로 열 수 있는 index.html 이 이 프로젝트에 없습니다",
     staticPageNone: "정적으로 열 수 있는 index.html 이 없습니다 — 번들러 원본(src/main.tsx 를 부르는 것)은 빌드한 뒤 열 수 있습니다",
-    claudeModelTitle: (modelId: string, effort?: string) =>
-      effort ? `Claude 모델 ${modelId} · effort ${effort}` : `Claude 모델 ${modelId}`,
+    agentModelTitle: (agent: SessionAgent, modelId: string, effort?: string) =>
+      `${agentName(agent)} 모델 ${modelId}${effort ? ` · effort ${effort}` : ""}`,
+    sshChipTitle: (dest: string) =>
+      dest ? `ssh 접속 중 — ${dest} (이 터미널의 명령은 원격에서 실행됩니다)` : "ssh 접속 중 — 이 터미널의 명령은 원격에서 실행됩니다",
     agentLaunchTitle: "이 터미널에서 AI 세션 시작 — Claude Code · Codex · OpenCode",
     agentLaunchClaude: "Claude Code 세션 시작",
     agentLaunchCodex: "Codex 세션 시작",
@@ -514,7 +531,9 @@ export const gitText = defineText(ko, {
       staticPageNoneTitle: "This project has no index.html that can be opened as a static page",
       staticPageNone: "No index.html can be opened as a static page — bundler sources (the ones loading src/main.tsx) open after a build",
       agentLaunchTitle: "Start an AI session in this terminal — Claude Code · Codex · OpenCode",
-      claudeModelTitle: (modelId, effort) => (effort ? `Claude model ${modelId} · effort ${effort}` : `Claude model ${modelId}`),
+      agentModelTitle: (agent, modelId, effort) => `${agentName(agent)} model ${modelId}${effort ? ` · effort ${effort}` : ""}`,
+      sshChipTitle: (dest) =>
+        dest ? `Connected over ssh — ${dest} (commands in this terminal run on the remote)` : "Connected over ssh — commands in this terminal run on the remote",
       agentLaunchClaude: "Start Claude Code session",
       agentLaunchCodex: "Start Codex session",
       agentLaunchOpenCode: "Start OpenCode session",

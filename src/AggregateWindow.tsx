@@ -15,6 +15,7 @@ import { useMessages } from "./i18n/ui-language";
 import { announceAggregateWindow, persistAggregateWindowGeom } from "./lib/aggregate-window";
 import { refreshTerminalThemes } from "./lib/terminal";
 import { useSettings } from "./queries";
+import { useAgentScanner } from "./stores/agentActivity";
 
 /**
  * 터미널 모아보기 전용 창(label="aggregate") — 보조 모니터에 띄우는 터미널 벽.
@@ -46,6 +47,9 @@ export function AggregateWindow() {
 
   // 위치·크기·최대화를 적어 둔다 — 다음에 열 때(재시작 포함) 같은 모니터·같은 자리로 연다(태스크 78 D3).
   useEffect(() => persistAggregateWindowGeom(), []);
+
+  // AI 작업 감지 — 이 창이 터미널을 가져온 동안 버퍼는 여기에만 있다. 여기서 스캔해 셀·칩을 물들이고 메인에도 보낸다.
+  useAgentScanner(true);
 
   // 이 창에도 저장된 테마 적용 — attach된 xterm은 생성 시 테마가 박제라 확정값으로 재적용한다.
   useEffect(() => {

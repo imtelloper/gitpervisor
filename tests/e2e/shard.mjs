@@ -60,15 +60,38 @@
 //
 // 샤드 출력을 섞어 흘리면 읽을 수 없다. 각자 로그 파일로 받고 끝나면 샤드별 요약만 모은다.
 // 실패 줄은 함께 낸다 — "어느 샤드의 어느 스위트"가 곧 재현 명령이다.
+//
+// ## prod 모드 — `node tests/e2e/shard.mjs prod` (릴리스 전 필수 · `.claude/skills/release/SKILL.md`)
+//
+// 위의 회차는 전부 **dev 창**에서 돈다: vite 가 내주는 풀어 놓은 모듈, 그리고 **CSP 없음**(dev 창은 devUrl 을
+// 직접 로드하고, Tauri 는 자기가 내주는 html 응답에만 security.csp 를 붙인다). 그래서 "릴리스에서만 깨지는 것"은
+// 이 회차가 원리상 못 본다 — 2026-11-25 에 그 구멍으로 사고가 드러났다: AVIF 변환이 v0.3.1~v0.16.8 내내 설치본에서
+// 전부 실패하고 있었다(코덱 WASM 을 메인 스레드에서 컴파일 → CSP 가 거절). 전체 e2e 는 그동안 계속 초록이었다.
+//
+// prod 모드는 **프로덕션 번들을 품고 CSP 가 걸린 실제 Tauri 창**을 띄워, 훅 없이 도는 단언(PROD_SUITES)을 돌린다.
+// 릴리스와 같은 것: `vite build` 번들 · tauri 자산 서빙(http://tauri.localhost) · security.csp. 다른 것: Rust 최적화
+// 프로필뿐이다 — 디버그라야 CDP 포트와 위의 격리 환경변수 넷이 열린다(둘 다 debug_assertions 전용).
+// 빌드가 `dist/` 와 `public/pdfjs/` 를 새로 쓴다(beforeBuildCommand) — 다른 회차가 도는 중엔 돌리지 마라.
+// 처음엔 의존성 전체를 디버그로 다시 굽느라 10분 넘게 걸리고, 그 뒤로는 번들+앱 크레이트만이라 몇 분이다.
+// **릴리스에서만 깨질 수 있는 것**(CSP·WASM·Worker·번들 경로·자산 MIME)을 고치거나 새로 넣으면 그 동선을
+// 훅 없이(DOM·디스크로) 재는 단언을 prod 블록으로 붙이고 번호를 PROD_SUITES 에 넣어라.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdtempSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO = fileURLToPath(new URL("../..", import.meta.url));
 const RUNNER = fileURLToPath(new URL("./run.mjs", import.meta.url));
-const APP_EXE = join(REPO, "src-tauri", "target", "debug", "gitpervisor.exe");
+const PROD = process.argv[2] === "prod";
+const DEV_EXE = join(REPO, "src-tauri", "target", "debug", "gitpervisor.exe");
+/** prod 모드 빌드는 target 을 가른다 — 같은 곳에 구우면 dev exe 가 custom-protocol 판으로 덮여 다음 dev:app 이
+ *  통째로 재빌드되고, dev 앱이 떠 있으면 exe 가 잠겨 빌드가 실패한다. `/target/` 아래라 gitignore 에 걸린다. */
+const PROD_TARGET = join(REPO, "src-tauri", "target", "e2e-prod");
+const PROD_EXE = join(PROD_TARGET, "debug", "gitpervisor.exe");
+const APP_EXE = PROD ? PROD_EXE : DEV_EXE;
+/** prod 모드에서 도는 스위트 — **훅 없이 도는 단언**(prod 블록)이 있는 것만. 나머지는 훅이 없어 통째로 skip 한다. */
+const PROD_SUITES = "61,72";
 const VITE_JS = join(REPO, "node_modules", "vite", "bin", "vite.js");
 const VITE_URL = "http://localhost:39090/";
 /** 샤드별 CDP 포트. 29222(기본 dev 앱)·29223(다른 세션 관례)을 피해서 시작한다. */
@@ -84,12 +107,15 @@ const MIN_AVAIL_PCT = Number(process.env.GPV_E2E_MIN_AVAIL_PCT || 8);
 // 기본 3 — 벽시계의 바닥은 1번 샤드에 묶인 전역 자원 스위트 묶음(클립보드·캡처, 실측 ≈229s)이라
 // 4샤드로 늘려도 안 빨라지고 앱만 하나 더 떠 설치본을 누른다(2026-09-17 suite-times 기준 예상:
 // 3샤드 229/135/135s · 4샤드 229/90/90/90s). 더 줄이려면 그 묶음을 쪼개야 한다(클립보드 구간 교차 잠금).
-const shards = Number(process.argv[2] || 3);
+const shards = PROD ? 1 : Number(process.argv[2] || 3);
 const keep = process.env.GPV_E2E_KEEP === "1";
 if (!Number.isInteger(shards) || shards < 1 || shards > 12) {
-  console.error(`샤드 수가 이상합니다: ${process.argv[2]} (1~12)`);
+  console.error(`샤드 수가 이상합니다: ${process.argv[2]} (1~12 또는 prod)`);
   process.exit(2);
 }
+/** 인스턴스 번호 — prod 는 9 하나(포트 29239 · 로그 이름이 같은 때 도는 dev 샤드 1~3 과 겹치지 않게). */
+const INSTANCES = PROD ? [9] : Array.from({ length: shards }, (_, k) => k + 1);
+const shardName = (i) => (PROD ? "prod" : `샤드 ${i}/${shards}`);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
@@ -278,7 +304,9 @@ function sweepStale() {
         ["-NoProfile", "-Command", `(Get-Process -Id ${Number(owner.app)} -ErrorAction SilentlyContinue).Path`],
         { encoding: "utf8" },
       );
-      if ((r.stdout || "").trim().toLowerCase() === APP_EXE.toLowerCase()) killTree(owner.app);
+      // dev·prod 어느 모드가 남긴 것이든 우리 디버그 exe 다.
+      const path = (r.stdout || "").trim().toLowerCase();
+      if (path === DEV_EXE.toLowerCase() || path === PROD_EXE.toLowerCase()) killTree(owner.app);
     }
     rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
     console.log(`죽은 회차의 잔여물 정리: ${name}`);
@@ -317,6 +345,41 @@ function ensureDevBinary() {
   }
   // 빌드는 실패했지만 기존 exe 는 dev 다(dev 앱이 떠 있어 exe 가 잠긴 경우) — Rust 변경이 빠졌을 수 있다.
   if (!built) console.error("  기존 dev 바이너리로 진행합니다 — 최신 Rust 변경이 반영되지 않았을 수 있습니다.");
+}
+
+/** prod 모드 바이너리 — `tauri build --debug --no-bundle`: 프런트를 `vite build` 로 굽고(beforeBuildCommand)
+ *  custom-protocol 로 exe 에 심는다. 그래야 창이 http://tauri.localhost 에서 뜨고 security.csp 가 걸린다.
+ *
+ *  **빌드가 실패하면 멈춘다**(dev 모드처럼 기존 exe 로 넘어가지 않는다) — 여기서 재는 것은 "지금 트리의 번들"이라
+ *  옛 번들을 품은 exe 로 초록을 내면 그게 바로 이 모드가 막으려는 가짜 초록이다. exe 가 이번에 새로 쓰였는지도 본다. */
+function ensureProdBinary() {
+  const t0 = Date.now();
+  console.log(`prod 모드 바이너리 빌드(프로덕션 번들 + CSP · ${DEV_IDENTIFIER}) — 처음엔 10분 넘게 걸립니다…`);
+  // npm·.cmd 심을 거치지 않고 CLI 진입 파일을 node 로 직접 부른다(Windows 에서 셸 없이 spawn 하려고).
+  const r = spawnSync(
+    process.execPath,
+    [join(REPO, "node_modules", "@tauri-apps", "cli", "tauri.js"), "build", "--debug", "--no-bundle", "--config", DEV_CONF],
+    {
+      cwd: REPO,
+      // cargo 는 기본 PATH 에 없다(CLAUDE.md 「빌드」).
+      env: { ...process.env, CARGO_TARGET_DIR: PROD_TARGET, PATH: `${join(homedir(), ".cargo", "bin")}${delimiter}${process.env.PATH}` },
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+    },
+  );
+  const log = join(tmpdir(), "gpv-shard-prod-build.log");
+  writeFileSync(log, `${r.stdout || ""}${r.stderr || ""}${r.error ? String(r.error) : ""}`);
+  const fresh = existsSync(PROD_EXE) && statSync(PROD_EXE).mtimeMs >= t0 - 1000;
+  if (r.status !== 0 || !fresh) {
+    const tail = strip(`${r.stdout || ""}${r.stderr || ""}`).trim().split("\n").slice(-8).join("\n  ");
+    console.error(`  빌드 실패(exit ${r.status}${fresh ? "" : " · exe 가 새로 쓰이지 않음"}) — ${log}\n  ${tail}`);
+    process.exit(2);
+  }
+  if (!readFileSync(PROD_EXE).includes(Buffer.from(DEV_IDENTIFIER))) {
+    console.error(`prod 모드 바이너리에 ${DEV_IDENTIFIER} 가 없습니다 — 설치본 identifier 로는 띄우지 않습니다.`);
+    process.exit(2);
+  }
+  console.log(`  완료 ${((Date.now() - t0) / 1000).toFixed(0)}s`);
 }
 
 /** pdf.js 정적 자산(`public/pdfjs/`)이 있는지 보장한다 — 없으면 `scripts/copy-pdfjs-assets.mjs` 를 돌린다.
@@ -455,7 +518,8 @@ function startWatch(onAbort) {
 
 async function main() {
   sweepStale();
-  ensureDevBinary();
+  if (PROD) ensureProdBinary();
+  else ensureDevBinary();
   startWatch((reason) => {
     console.error(`\n⛔ 회차 중단 — ${reason}. 샤드 앱·러너를 거둡니다.`);
     if (watchStats.dumps.length) console.error(`   덤프: ${watchStats.dumps.join(" ")}`);
@@ -463,10 +527,13 @@ async function main() {
     process.exit(3);
   });
 
-  ensurePdfjsAssets();
+  // prod 모드는 번들을 exe 가 품고 있다 — vite 도, public/pdfjs(빌드의 prebuild 가 채웠다)도 필요 없다.
+  if (!PROD) ensurePdfjsAssets();
 
   // ── vite: 이미 떠 있으면 그걸 쓰고, **우리가 안 띄웠으면 끝나도 안 끈다** ──
-  if (await alive(VITE_URL)) {
+  if (PROD) {
+    /* vite 없음 */
+  } else if (await alive(VITE_URL)) {
     console.log("vite 이미 실행 중 — 그대로 씁니다(끝나도 안 끕니다)");
   } else {
     console.log("vite 기동 중…");
@@ -479,14 +546,14 @@ async function main() {
 
   // ── 샤드별 앱 인스턴스 ──
   const inst = [];
-  for (let i = 1; i <= shards; i++) {
+  for (const i of INSTANCES) {
     const port = PORT_BASE + i;
     const dataDir = mkdtempSync(join(tmpdir(), `gpv-shard${i}-`));
     dataDirs.push(dataDir);
     // UI 언어를 한국어로 못 박는다 — 한국어 문구를 기대하는 단언 249줄이 머신의 OS 언어와 무관해야 한다
     // (DOCS/i18n-design.md §5.4). 빠진 필드는 기본값으로 채워진다(Settings 는 serde(default)).
     writeFileSync(join(dataDir, "settings.json"), JSON.stringify({ settings: { uiLanguage: "ko" } }));
-    console.log(`샤드 ${i}/${shards}: CDP ${port} · 데이터 ${dataDir}`);
+    console.log(`${shardName(i)}: CDP ${port} · 데이터 ${dataDir}`);
     const app = launch(
       APP_EXE,
       [],
@@ -503,7 +570,7 @@ async function main() {
 
   for (const s of inst) {
     const ok = await waitFor(
-      `샤드 ${s.i} 앱(CDP ${s.port}) 프론트 로드`,
+      `${shardName(s.i)} 앱(CDP ${s.port}) 프론트 로드`,
       () => appReady(s.port),
       120,
       1000,
@@ -513,28 +580,32 @@ async function main() {
       const entry = spawned.find((x) => x.tag === `app${s.i}`);
       if (entry?.log && existsSync(entry.log)) {
         const tail = readFileSync(entry.log, "utf8").split("\n").slice(-12).join("\n");
-        console.error(`  --- 샤드 ${s.i} 앱 로그 꼬리 (${entry.log}) ---\n${tail}`);
+        console.error(`  --- ${shardName(s.i)} 앱 로그 꼬리 (${entry.log}) ---\n${tail}`);
       } else {
-        console.error(`  (샤드 ${s.i} 앱이 아무 출력도 남기지 않았다)`);
+        console.error(`  (${shardName(s.i)} 앱이 아무 출력도 남기지 않았다)`);
       }
       cleanup();
       process.exit(2);
     }
   }
-  console.log(`\n앱 ${shards}개 준비 완료 — 러너 시작\n`);
+  console.log(`\n앱 ${shards}개 준비 완료 — 러너 시작${PROD ? `(prod 모드 · 스위트 ${PROD_SUITES})` : ""}\n`);
 
   // ── 러너 N개 동시 실행 ──
   const t0 = Date.now();
   const results = await Promise.all(
     inst.map(async (s) => {
-      const r = await runCollect(process.execPath, [RUNNER], {
-        GPV_E2E_SHARD: `${s.i}/${shards}`,
-        GPV_E2E_PORT: String(s.port),
-      });
+      const r = await runCollect(
+        process.execPath,
+        [RUNNER],
+        PROD
+          ? // 하나만 다시 볼 때: GPV_E2E_ONLY=72 node tests/e2e/shard.mjs prod
+            { GPV_E2E_ONLY: process.env.GPV_E2E_ONLY || PROD_SUITES, GPV_E2E_PORT: String(s.port) }
+          : { GPV_E2E_SHARD: `${s.i}/${shards}`, GPV_E2E_PORT: String(s.port) },
+      );
       const log = join(tmpdir(), `gpv-shard${s.i}-run.log`);
       writeFileSync(log, strip(r.text));
       const secs = (Date.now() - t0) / 1000;
-      console.log(`  샤드 ${s.i}/${shards} 종료 (exit ${r.code}) — ${secs.toFixed(0)}s`);
+      console.log(`  ${shardName(s.i)} 종료 (exit ${r.code}) — ${secs.toFixed(0)}s`);
       return { ...s, ...r, log, secs };
     }),
   );
@@ -558,7 +629,7 @@ async function main() {
       const ratio = est && r.secs ? r.secs / est : 0;
       if (ratio > slowest) slowest = ratio;
       console.log(
-        `  샤드 ${r.i}/${shards}  ${m[1]} pass / ${m[2]} fail / ${m[3]} skip` +
+        `  ${shardName(r.i)}  ${m[1]} pass / ${m[2]} fail / ${m[3]} skip` +
           (ratio ? `   계획 ${est}s → ${r.secs.toFixed(0)}s (${ratio.toFixed(1)}배)` : "") +
           `   → ${r.log}`,
       );
@@ -570,7 +641,7 @@ async function main() {
     } else {
       // **요약이 없으면 러너가 시작도 못 한 것이다.** 0으로 세면 "전부 통과"로 보인다.
       fail += 1;
-      console.log(`  샤드 ${r.i}/${shards}  ✗ 요약 없음(exit ${r.code}) — ${r.log}`);
+      console.log(`  ${shardName(r.i)}  ✗ 요약 없음(exit ${r.code}) — ${r.log}`);
     }
     for (const line of t.split("\n").filter((l) => l.includes("FAIL")))
       console.log(`      ${line.trim().slice(0, 170)}`);

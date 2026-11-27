@@ -1,5 +1,6 @@
 //! Claude Code 세션 기록(태스크 77, DOCS/task/77-claude-session-history.md) — `<CLAUDE_CONFIG_DIR 또는 ~/.claude>/projects/
 //! <인코딩된 cwd>/<id>.jsonl` 을 훑어 지난 세션 목록·상세를 만든다. 프런트는 고른 세션을 `claude --resume <id>` 로 연다.
+//! Codex 세션(rollout)도 같은 목록에 합친다 — 형식이 전혀 달라 읽기는 codex_sessions.rs 가 하고, 여기는 행 구조와 커맨드만 공유한다.
 //!
 //! 전사는 이 기계에서 56개 1.1GB(최대 40MB)다(2026-11-05). 줄마다 JSON 을 파싱하지 않고 `"type":"…"` 를 바이트로 찾아
 //! 줄 종류만 가린다 — 문자열 값 안의 따옴표는 `\"` 로 이스케이프되므로 맨 따옴표 `"type":"user"` 는 JSON 구조에만
@@ -16,22 +17,25 @@ use memchr::memmem;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::claude_resume::SessionAgent;
 use crate::claude_usage::{claude_config_dir, scan_lines_from_end};
+use crate::codex_sessions;
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_tools;
 
-const LIST_PROMPT_CHARS: usize = 300;
-const LIST_AGENT_CHARS: usize = 400;
-const TITLE_FROM_PROMPT_CHARS: usize = 80;
-const DETAIL_FIRST_PROMPT_CHARS: usize = 4000;
-const DETAIL_RECENT_COUNT: usize = 8;
-const DETAIL_RECENT_CHARS: usize = 1500;
+pub(crate) const LIST_PROMPT_CHARS: usize = 300;
+pub(crate) const LIST_AGENT_CHARS: usize = 400;
+pub(crate) const TITLE_FROM_PROMPT_CHARS: usize = 80;
+pub(crate) const DETAIL_FIRST_PROMPT_CHARS: usize = 4000;
+pub(crate) const DETAIL_RECENT_COUNT: usize = 8;
+pub(crate) const DETAIL_RECENT_CHARS: usize = 1500;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ClaudeSession {
+pub struct AgentSession {
     pub id: String,
-    /// `projects` 아래 인코딩된 폴더 이름 — 상세·위치 열기에서 그대로 돌려받는다.
+    pub agent: SessionAgent,
+    /// `projects` 아래 인코딩된 폴더 이름 — 상세·위치 열기에서 그대로 돌려받는다. Codex 는 빈 문자열(id 로 찾는다).
     pub project_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -60,23 +64,23 @@ pub struct ClaudeSession {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ClaudeSessionList {
-    pub sessions: Vec<ClaudeSession>,
+pub struct AgentSessionList {
+    pub sessions: Vec<AgentSession>,
     pub scanned_files: u32,
     pub scanned_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ClaudeSessionRole {
+pub enum AgentSessionRole {
     User,
     Assistant,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ClaudeSessionMessage {
-    pub role: ClaudeSessionRole,
+pub struct AgentSessionMessage {
+    pub role: AgentSessionRole,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp_ms: Option<i64>,
@@ -92,9 +96,9 @@ pub struct ClaudeSubagent {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ClaudeSessionDetail {
+pub struct AgentSessionDetail {
     pub first_prompt: String,
-    pub recent: Vec<ClaudeSessionMessage>,
+    pub recent: Vec<AgentSessionMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// 작업 경로 폴더가 지금도 있는가 — 없으면 프런트가 이어서 하기를 막는다(D2).
@@ -110,37 +114,57 @@ struct CachedSession {
     modified: SystemTime,
     size: u64,
     /// None = 사람 프롬프트가 없는 세션 — 목록에서 빠지지만 다시 읽지 않도록 캐시는 한다.
-    session: Option<ClaudeSession>,
+    session: Option<AgentSession>,
 }
 
 /// 경로 → 마지막으로 읽은 결과. 목록 호출 전체가 이 락을 쥔다 — 동시에 두 번 열려도 GB 단위 스캔은 한 번만 돈다.
 static LIST_CACHE: Mutex<BTreeMap<PathBuf, CachedSession>> = Mutex::new(BTreeMap::new());
 
+/// Claude·Codex 세션을 한 목록으로(최근 활동순).
 #[tauri::command(async)]
-pub async fn claude_sessions_list() -> Result<ClaudeSessionList, IpcError> {
+pub async fn agent_sessions_list() -> Result<AgentSessionList, IpcError> {
     let root = projects_root()?;
+    let codex_home = codex_sessions::codex_home();
     tokio::task::spawn_blocking(move || {
-        let mut cache = LIST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        list_in(&root, &mut cache)
+        let mut list = {
+            let mut cache = LIST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            list_in(&root, &mut cache)?
+        };
+        if let Some(home) = codex_home {
+            let (codex, scanned) = codex_sessions::history_sessions(&home);
+            list.sessions.extend(codex);
+            list.scanned_files += scanned;
+            list.sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        }
+        Ok(list)
     })
     .await
-    .map_err(|e| IpcError::new(ErrorCode::Io, text_tools::claude_sessions_scan_failed(&e)))?
+    .map_err(|e| IpcError::new(ErrorCode::Io, text_tools::agent_sessions_scan_failed(&e)))?
+}
+
+/// `project_dir` 은 Claude 만 쓴다 — Codex 는 id 로 rollout 을 찾는다.
+#[tauri::command(async)]
+pub async fn agent_session_detail(agent: SessionAgent, project_dir: String, id: String) -> Result<AgentSessionDetail, IpcError> {
+    tokio::task::spawn_blocking(move || match agent {
+        SessionAgent::Claude => detail_in(&projects_root()?, &project_dir, &id),
+        SessionAgent::Codex => codex_sessions::history_detail_in(&codex_root()?, &id),
+    })
+    .await
+    .map_err(|e| IpcError::new(ErrorCode::Io, text_tools::agent_sessions_scan_failed(&e)))?
 }
 
 #[tauri::command(async)]
-pub async fn claude_session_detail(project_dir: String, id: String) -> Result<ClaudeSessionDetail, IpcError> {
-    let root = projects_root()?;
-    tokio::task::spawn_blocking(move || detail_in(&root, &project_dir, &id))
-        .await
-        .map_err(|e| IpcError::new(ErrorCode::Io, text_tools::claude_sessions_scan_failed(&e)))?
-}
-
-#[tauri::command(async)]
-pub fn claude_session_reveal(project_dir: String, id: String) -> Result<(), IpcError> {
-    let path = session_path(&projects_root()?, &project_dir, &id)?;
-    if !path.is_file() {
-        return Err(IpcError::new(ErrorCode::NotFound, text_tools::claude_session_not_found(&id)));
-    }
+pub fn agent_session_reveal(agent: SessionAgent, project_dir: String, id: String) -> Result<(), IpcError> {
+    let path = match agent {
+        SessionAgent::Claude => {
+            let path = session_path(&projects_root()?, &project_dir, &id)?;
+            if !path.is_file() {
+                return Err(IpcError::new(ErrorCode::NotFound, text_tools::claude_session_not_found(&id)));
+            }
+            path
+        }
+        SessionAgent::Codex => codex_sessions::history_rollout(&codex_root()?, &id)?.path,
+    };
     crate::commands::reveal(&path)
 }
 
@@ -148,6 +172,10 @@ fn projects_root() -> Result<PathBuf, IpcError> {
     claude_config_dir()
         .map(|d| d.join("projects"))
         .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_tools::claude_config_dir_not_found()))
+}
+
+fn codex_root() -> Result<PathBuf, IpcError> {
+    codex_sessions::codex_home().ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_tools::codex_home_not_found()))
 }
 
 // ── 경로 성분 검증 ──────────────────────────────────────────────────────────
@@ -161,8 +189,8 @@ fn is_path_component(s: &str) -> bool {
         && !s.ends_with(' ')
 }
 
-/// Claude Code 세션 id 는 하이픈 넣은 UUID(8-4-4-4-12) 꼴이다.
-fn is_session_id(s: &str) -> bool {
+/// Claude Code 세션 id 는 하이픈 넣은 UUID(8-4-4-4-12) 꼴이다. Codex 세션 id 도 같은 꼴이라 codex_sessions 가 함께 쓴다.
+pub(crate) fn is_session_id(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
@@ -214,7 +242,7 @@ fn timestamp_ms(v: &Value) -> Option<i64> {
     parse_rfc3339_ms(v.get("timestamp")?.as_str()?)
 }
 
-fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp_millis())
 }
 
@@ -322,12 +350,12 @@ fn remove_spans(s: &str, open: &str, close: &str) -> String {
     out
 }
 
-fn collapse_ws(s: &str) -> String {
+pub(crate) fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// 말줄임표를 포함해 `max` 자 이하.
-fn truncate_chars(s: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().nth(max).is_none() {
         return s.to_string();
     }
@@ -358,7 +386,7 @@ struct Transcript {
     modified: SystemTime,
 }
 
-fn list_in(root: &Path, cache: &mut BTreeMap<PathBuf, CachedSession>) -> Result<ClaudeSessionList, IpcError> {
+fn list_in(root: &Path, cache: &mut BTreeMap<PathBuf, CachedSession>) -> Result<AgentSessionList, IpcError> {
     let found = find_transcripts(root)?;
     // 바뀐 것(새 파일·mtime·크기)만 다시 읽는다. 큰 것부터 나눠 줘야 마지막 스레드 하나가 큰 파일을 붙잡고 늦지 않는다.
     let mut stale: Vec<&Transcript> = found
@@ -366,7 +394,7 @@ fn list_in(root: &Path, cache: &mut BTreeMap<PathBuf, CachedSession>) -> Result<
         .filter(|t| !cache.get(&t.path).is_some_and(|c| c.modified == t.modified && c.size == t.size))
         .collect();
     stale.sort_by_key(|t| std::cmp::Reverse(t.size));
-    for (t, read) in read_parallel(&stale) {
+    for (t, read) in read_parallel(&stale, |t| read_session(&t.path, &t.id, &t.project_dir, t.modified, t.size)) {
         match read {
             Ok(session) => {
                 cache.insert(t.path.clone(), CachedSession { modified: t.modified, size: t.size, session });
@@ -394,7 +422,7 @@ fn list_in(root: &Path, cache: &mut BTreeMap<PathBuf, CachedSession>) -> Result<
     // 지워진 전사의 캐시는 버린다.
     *cache = fresh;
     sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-    Ok(ClaudeSessionList {
+    Ok(AgentSessionList {
         sessions,
         scanned_files: found.len() as u32,
         scanned_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -449,8 +477,8 @@ fn find_transcripts(root: &Path) -> Result<Vec<Transcript>, IpcError> {
 }
 
 /// 파일별로 나눠 병렬로 읽는다. 첫 스캔은 GB 단위다 — 실측(2026-11-05, 1.2GB·56개, OS 캐시 따뜻함): 한 스레드로
-/// 디버그 빌드 5.6s, 그중 4.2s 가 줄 종류 찾기 CPU 였다(같은 파일 `cat` 은 0.34s).
-fn read_parallel<'a>(todo: &[&'a Transcript]) -> Vec<(&'a Transcript, std::io::Result<Option<ClaudeSession>>)> {
+/// 디버그 빌드 5.6s, 그중 4.2s 가 줄 종류 찾기 CPU 였다(같은 파일 `cat` 은 0.34s). Codex rollout 목록도 이걸 쓴다.
+pub(crate) fn read_parallel<'a, T: Sync, R: Send>(todo: &[&'a T], read: impl Fn(&T) -> R + Sync) -> Vec<(&'a T, R)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(todo.len());
@@ -460,7 +488,7 @@ fn read_parallel<'a>(todo: &[&'a Transcript]) -> Vec<(&'a Transcript, std::io::R
                 s.spawn(|| {
                     let mut out = Vec::new();
                     while let Some(&t) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        out.push((t, read_session(&t.path, &t.id, &t.project_dir, t.modified, t.size)));
+                        out.push((t, read(t)));
                     }
                     out
                 })
@@ -481,7 +509,7 @@ fn read_session(
     project_dir: &str,
     modified: SystemTime,
     size: u64,
-) -> std::io::Result<Option<ClaudeSession>> {
+) -> std::io::Result<Option<AgentSession>> {
     let mut rd = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
     let mut line = Vec::new();
     let (mut message_count, mut human_prompt_count) = (0u32, 0u32);
@@ -547,8 +575,9 @@ fn read_session(
 
     let newest = last.as_ref().unwrap_or(&first);
     let first_prompt = collapse_ws(&first.text);
-    Ok(Some(ClaudeSession {
+    Ok(Some(AgentSession {
         id: id.to_string(),
+        agent: SessionAgent::Claude,
         project_dir: project_dir.to_string(),
         // `/rename` 이 남기는 custom-title 은 사용자가 고른 이름이다(옛 버전은 자동 제목도 이 키로 썼다) — ai-title 보다 앞선다.
         title: custom_title.or(ai_title).or_else(|| Some(truncate_chars(&first_prompt, TITLE_FROM_PROMPT_CHARS))),
@@ -582,7 +611,7 @@ fn count_subagents(dir: &Path) -> u32 {
 
 // ── 상세 ────────────────────────────────────────────────────────────────────
 
-fn detail_in(root: &Path, project_dir: &str, id: &str) -> Result<ClaudeSessionDetail, IpcError> {
+fn detail_in(root: &Path, project_dir: &str, id: &str) -> Result<AgentSessionDetail, IpcError> {
     let path = session_path(root, project_dir, id)?;
     let read_err = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => IpcError::new(ErrorCode::NotFound, text_tools::claude_session_not_found(id)),
@@ -612,7 +641,7 @@ fn detail_in(root: &Path, project_dir: &str, id: &str) -> Result<ClaudeSessionDe
     // 가장 오래된 칸과 바꾼다(실측: 이 기계에서 가장 긴 세션의 끝 8개가 전부 Claude 였다).
     let mut recent = Vec::new();
     let mut has_user = false;
-    let mut last_user: Option<ClaudeSessionMessage> = None;
+    let mut last_user: Option<AgentSessionMessage> = None;
     let (mut cwd, mut git_branch) = (None, None);
     let _: Option<()> = scan_lines_from_end(&path, |l| {
         let k = line_kinds(l.as_bytes());
@@ -629,11 +658,11 @@ fn detail_in(root: &Path, project_dir: &str, id: &str) -> Result<ClaudeSessionDe
             cwd = str_field(&v, "cwd");
         }
         let (role, text) = if k.assistant {
-            (ClaudeSessionRole::Assistant, assistant_text(&v)?.1)
+            (AgentSessionRole::Assistant, assistant_text(&v)?.1)
         } else {
-            (ClaudeSessionRole::User, human_prompt(&v)?.text)
+            (AgentSessionRole::User, human_prompt(&v)?.text)
         };
-        let msg = ClaudeSessionMessage {
+        let msg = AgentSessionMessage {
             role,
             text: truncate_chars(&text, DETAIL_RECENT_CHARS),
             timestamp_ms: timestamp_ms(&v),
@@ -642,7 +671,7 @@ fn detail_in(root: &Path, project_dir: &str, id: &str) -> Result<ClaudeSessionDe
             last_user = Some(msg);
             return Some(());
         }
-        has_user |= role == ClaudeSessionRole::User;
+        has_user |= role == AgentSessionRole::User;
         recent.push(msg);
         (recent.len() >= DETAIL_RECENT_COUNT && has_user).then_some(())
     });
@@ -654,7 +683,7 @@ fn detail_in(root: &Path, project_dir: &str, id: &str) -> Result<ClaudeSessionDe
 
     let first_prompt = first.as_ref().map_or_else(String::new, |p| truncate_chars(&p.text, DETAIL_FIRST_PROMPT_CHARS));
     let cwd = first.and_then(|p| p.cwd).or(cwd);
-    Ok(ClaudeSessionDetail {
+    Ok(AgentSessionDetail {
         first_prompt,
         recent,
         cwd_exists: cwd.as_deref().is_some_and(|c| Path::new(c).is_dir()),
@@ -831,7 +860,8 @@ mod tests {
 
         // 직렬화 키는 DOCS/task/77 D1 의 계약 그대로, 없는 값은 키째 빠진다.
         let j = serde_json::to_value(a).unwrap();
-        for key in ["id", "projectDir", "title", "cwd", "gitBranch", "model", "version", "firstPrompt", "lastPrompt",
+        assert_eq!(j["agent"], "claude");
+        for key in ["id", "agent", "projectDir", "title", "cwd", "gitBranch", "model", "version", "firstPrompt", "lastPrompt",
             "lastAgentText", "messageCount", "humanPromptCount", "subagentCount", "startedAtMs", "updatedAtMs", "sizeBytes"] {
             assert!(j.get(key).is_some(), "{key} 없음: {j}");
         }
@@ -905,7 +935,7 @@ mod tests {
         assert!(d.first_prompt.starts_with("첫첫") && d.first_prompt.ends_with('…'));
         assert_eq!(d.recent.len(), DETAIL_RECENT_COUNT);
         let got: Vec<_> = d.recent.iter().map(|m| (m.role, m.text.chars().take(4).collect::<String>())).collect();
-        use ClaudeSessionRole::{Assistant as As, User as Us};
+        use AgentSessionRole::{Assistant as As, User as Us};
         let want: Vec<_> = [(Us, "질문 2"), (As, "답 2"), (Us, "질문 3"), (As, "답 3"), (Us, "질문 4"), (As, "답 4"), (Us, "질문 5"), (As, "답답답답")]
             .iter()
             .map(|(r, t)| (*r, t.to_string()))

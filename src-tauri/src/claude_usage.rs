@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::claude_resume::SessionAgent;
+
 /// 한 사용량 창(5시간·주간·모델별 등) — 사용률%와 리셋 시각(epoch초).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -335,20 +337,29 @@ fn snippet(s: &str) -> String {
 /// **async + 끝에서부터 읽기.** 예전엔 동기 커맨드(= UI 스레드)가 트랜스크립트를 통째로 읽었다 —
 /// 파일이 11~32MB 라 에이전트가 끝날 때마다 UI 스레드가 수십 MB 를 할당·파싱했고, 메모리가 빠듯하면
 /// 창 응답이 멈출 수 있었다(2026-09-17 설치본 멈춤 조사에서 후보로 꼽힘). 답은 거의 항상 마지막 몇 줄이다.
+///
+/// 어느 에이전트가 끝났는지는 프런트가 안다(`lastAgentKind`) — 그 에이전트의 기록만 읽는다. 예전처럼 수정 시각으로 고르면
+/// 같은 프로젝트에서 둘이 같이 돌 때 남의 마지막 말을 알림에 실었다(검토 4번). Codex 기록이 없으면(TUI 를 하위 폴더에서 띄움 등)
+/// Claude 전사로 돌아가지 않고 None — 기본 문구가 남의 말보다 낫다.
 #[tauri::command(async)]
-pub fn last_agent_message(project_path: String) -> Option<String> {
-    let dir = home_dir()?
-        .join(".claude")
-        .join("projects")
-        .join(encode_project_dir(&project_path));
-    // 이 프로젝트의 세션 중 가장 최근에 수정된 트랜스크립트(방금 끝난 세션).
-    let newest = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |x| x == "jsonl"))
-        .max_by_key(|e| e.metadata().ok().and_then(|m| m.modified().ok()))?
-        .path();
-    scan_lines_from_end(&newest, assistant_snippet)
+pub fn last_agent_message(agent: SessionAgent, project_path: String) -> Option<String> {
+    match agent {
+        SessionAgent::Codex => {
+            let r = crate::codex_sessions::newest_rollout_for_cwd(&crate::codex_sessions::codex_home()?, &project_path)?;
+            crate::codex_sessions::last_agent_message_in(&r.path).map(|t| snippet(&t))
+        }
+        SessionAgent::Claude => {
+            // 이 프로젝트의 세션 중 가장 최근에 수정된 트랜스크립트(방금 끝난 세션).
+            let dir = home_dir()?.join(".claude").join("projects").join(encode_project_dir(&project_path));
+            let (_, newest) = std::fs::read_dir(dir)
+                .ok()?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().map_or(false, |x| x == "jsonl"))
+                .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                .max_by_key(|(t, _)| *t)?;
+            scan_lines_from_end(&newest, assistant_snippet)
+        }
+    }
 }
 
 /// 트랜스크립트 한 줄이 텍스트가 있는 assistant 메시지면 그 요약.
@@ -383,6 +394,17 @@ fn assistant_snippet(line: &str) -> Option<String> {
 /// 블록과 이어 붙인 뒤에야 넘긴다(한 줄이 수 MB 인 tool_result 도 온전히 한 줄로 본다).
 pub(crate) fn scan_lines_from_end<T>(
     path: &std::path::Path,
+    f: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    scan_lines_from_end_capped(path, u64::MAX, f)
+}
+
+/// [`scan_lines_from_end`] 와 같되 끝에서 `max_bytes` 넘게(블록 하나만큼 넘칠 수 있다) 거슬러 읽지 않는다 — 콜백의 바이트 세기와
+/// 달리 **건너뛴 초대형 줄까지** 센다. Codex rollout 은 한 줄 수 MB 짜리 이미지·compact 가 이어져 답이 없으면 파일(실측 155MB)
+/// 전체를 읽게 된다.
+pub(crate) fn scan_lines_from_end_capped<T>(
+    path: &std::path::Path,
+    max_bytes: u64,
     mut f: impl FnMut(&str) -> Option<T>,
 ) -> Option<T> {
     use std::io::{Read, Seek, SeekFrom};
@@ -391,12 +413,16 @@ pub(crate) fn scan_lines_from_end<T>(
     // 늘고, 프론트 시한(3s)이 지나도 Rust 쪽은 계속 돈다. assistant 텍스트 줄은 이만큼 크지 않다.
     const MAX_LINE: usize = 8 * 1024 * 1024;
     let mut file = std::fs::File::open(path).ok()?;
-    let mut pos = file.metadata().ok()?.len();
+    let len = file.metadata().ok()?.len();
+    let mut pos = len;
     // 아직 줄머리를 못 본 조각(파일의 더 뒤쪽 바이트). 줄바꿈이 없음이 보장된다.
     let mut carry: Vec<u8> = Vec::new();
     // 너무 긴 줄의 앞부분을 버리는 중 — 그 줄의 머리(앞 줄바꿈)를 찾을 때까지 바이트를 모으지 않는다.
     let mut skipping = false;
     loop {
+        if len - pos >= max_bytes {
+            return None;
+        }
         let start = pos.saturating_sub(BLOCK);
         let mut buf = vec![0u8; (pos - start) as usize];
         file.seek(SeekFrom::Start(start)).ok()?;

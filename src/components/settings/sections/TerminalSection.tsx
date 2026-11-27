@@ -1,4 +1,4 @@
-// 터미널 설정 (태스크 18) — 셸·폰트 크기·새 터미널 시작 에이전트·재시작 뒤 Claude 이어서 열기(태스크 78).
+// 터미널 설정 (태스크 18) — 셸·폰트 크기·새 터미널 시작 에이전트·재시작 뒤 Claude·Codex 이어서 열기(태스크 78).
 import { useMessages } from "../../../i18n/ui-language";
 import type { Settings } from "../../../lib/ipc";
 import { Field, Hl, inputCls, type SectionProps } from "./shared";
@@ -32,6 +32,7 @@ export function TerminalSection({ form, update, hl }: SectionProps) {
           >
             <option value="">{msg.settings.terminal.startAgentShell}</option>
             <option value="claude">{msg.settings.terminal.startAgentClaude}</option>
+            <option value="codex">{msg.settings.terminal.startAgentCodex}</option>
             <option value="opencode">{msg.settings.terminal.startAgentOpenCode}</option>
           </select>
         </Field>

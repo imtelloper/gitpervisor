@@ -20,19 +20,21 @@ import {
 import { Fragment, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { fmtDate, fmtDateTime } from "../../i18n/format-locale";
+import { agentName } from "../../i18n/text-git";
 import { currentMessages, useMessages } from "../../i18n/ui-language";
 import { copyText } from "../../lib/clipboard";
 import { formatBytes, relativeTime } from "../../lib/format";
 import {
   errorMessage,
   ipc,
-  type ClaudeSession,
-  type ClaudeSessionDetail,
-  type ClaudeSessionTurn,
+  type AgentSession,
+  type AgentSessionDetail,
+  type AgentSessionTurn,
   type Project,
+  type SessionAgent,
 } from "../../lib/ipc";
 import { isMod, modLabel } from "../../lib/platform";
-import { getTerminal, queueInitialInput } from "../../lib/terminal";
+import { formatAgentResume, getTerminal, queueInitialInput, resumeCommand } from "../../lib/terminal";
 import { useProjects } from "../../queries";
 import { IS_AGGREGATE_WINDOW, useTerminals } from "../../stores/terminals";
 import { useUi } from "../../stores/ui";
@@ -61,12 +63,12 @@ import {
 
 type Opener = { termId: string; projectId: string };
 
-const LIST_KEY = ["claude-sessions"] as const;
+const LIST_KEY = ["agent-sessions"] as const;
 // 열 때마다 다시 훑되(진행 중인 세션이 자란다) 헤더 버튼 호버 프리페치 직후 연 것까지 두 번 훑지는 않는다.
 const LIST_STALE_MS = 15_000;
 const listQuery = {
   queryKey: LIST_KEY,
-  queryFn: ipc.claudeSessionsList,
+  queryFn: ipc.agentSessionsList,
   staleTime: LIST_STALE_MS,
   // 첫 스캔은 몇 초짜리라 재시도·포커스 재조회가 그만큼을 또 태운다 — 새로 고침은 버튼으로.
   retry: false,
@@ -79,7 +81,7 @@ export function prefetchSessionList(qc: QueryClient): void {
 }
 
 const SCOPES: SessionScope[] = ["project", "registered", "all"];
-const EMPTY: ClaudeSession[] = [];
+const EMPTY: AgentSession[] = [];
 const HL_OPTS = { regex: true, caseSensitive: false };
 const DAY_MS = 86_400_000;
 
@@ -93,7 +95,7 @@ function ago(ms: number, now: number): string {
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * Claude Code 세션 기록(태스크 77) — 터미널 세션 헤더의 세션 기록 버튼이 연다. 상태는 창별 `useUi`라
+ * Claude Code·Codex 세션 기록(태스크 77) — 터미널 세션 헤더의 세션 기록 버튼이 연다. 상태는 창별 `useUi`라
  * 메인 창과 모아보기 별도 창이 각자 이 호스트를 마운트한다(GitDialog 와 같은 구조).
  */
 export function SessionHistoryDialog() {
@@ -119,7 +121,8 @@ export function SessionHistoryDialog() {
 }
 
 // 키에 mtime 을 넣는다 — 진행 중 세션이 자라면 새 키라 다시 읽고, 그대로면 다시 펼쳐도 캐시다.
-const detailKey = (s: ClaudeSession) => ["claude-session-detail", s.projectDir, s.id, s.updatedAtMs] as const;
+const detailKey = (s: AgentSession) =>
+  ["agent-session-detail", s.agent, s.projectDir, s.id, s.updatedAtMs] as const;
 
 export function SessionHistoryBody({
   opener,
@@ -186,25 +189,41 @@ export function SessionHistoryBody({
     sc === "project" ? t.scopeProject : sc === "registered" ? t.scopeRegistered : t.scopeAll;
   const openerPath = projectList.find((p) => p.id === opener.projectId)?.path ?? "";
 
-  const resume = (s: ClaudeSession, target: ResumeTarget) => {
+  const resume = async (s: AgentSession, target: ResumeTarget) => {
     const plan = planResume(s, target, opener.projectId, projectList);
     if (plan.kind === "badId") return void pushToast("error", t.badSessionId(s.id));
-    if (plan.kind === "unsafeCwd") return void pushToast("error", t.unsafeCwd(s.cwd ?? ""));
+    const command = resumeCommand(s.agent, s.id);
+    const unsafe = () => void pushToast("error", t.unsafeCwd(s.cwd ?? "", command.trim()));
+    if (plan.kind === "unsafeCwd") return unsafe();
     // 펼쳐 본 세션만 안다(상세가 캐시에 있을 때) — Ctrl+Enter 는 펼치지 않고도 오므로 여기서도 막는다.
-    if (qc.getQueryData<ClaudeSessionDetail>(detailKey(s))?.cwdExists === false)
+    if (qc.getQueryData<AgentSessionDetail>(detailKey(s))?.cwdExists === false)
       return void pushToast("error", t.cwdGone(s.cwd ?? ""));
+    // cd 줄은 재시작 재개와 같은 셸별 따옴표 규칙(formatAgentResume)으로 만든다 — cwd 를 모르면 이동 없이 재개만.
+    const rec = s.cwd ? { agent: s.agent, sessionId: s.id, cwd: s.cwd } : null;
     if (target === "thisTerminal") {
+      if (getTerminal(opener.termId)?.status !== "live") return void pushToast("error", t.resumeHereGone);
+      let line: string | null = command;
+      if (rec) {
+        try {
+          // 이 PTY 가 실제로 띄운 셸을 묻는다 — 별도 창은 attach 라 open 응답의 셸을 모른다(launchAgentInTerminal 과 같다).
+          line = formatAgentResume(rec, await ipc.termShell(opener.termId), "");
+        } catch (e) {
+          return void pushToast("error", errorMessage(e));
+        }
+      }
+      if (!line) return unsafe();
       const inst = getTerminal(opener.termId);
       if (inst?.status !== "live") return void pushToast("error", t.resumeHereGone);
       // 키 입력과 같은 경로(onData → ptyWrite)라 순서·프롬프트 기록이 그대로다(launchAgentInTerminal 과 같다).
-      inst.term.input(plan.input);
+      inst.term.input(line);
       inst.term.focus();
       onClose();
       return;
     }
-    // 예약 → 마운트 순서: openTerminal 은 스토어를 동기로 갱신하고 PTY spawn 은 다음 커밋이라 같은 틱의 예약이 먼저다.
+    // 예약 → 마운트 순서: openTerminal 은 스토어를 동기로 갱신하고 PTY spawn 은 다음 커밋이라 같은 틱의 예약이 먼저다
+    // (이 갈래에는 await 가 없어야 한다). 셸은 아직 모르니 줄은 open 응답을 받은 뒤 formatInitialInput 이 만든다.
     const { paneId } = useTerminals.getState().openTerminal(plan.projectId);
-    queueInitialInput(paneId, plan.input);
+    queueInitialInput(paneId, rec ? { resume: rec, startDir: plan.startDir } : command);
     // 메인 창 작업 화면은 선택된 프로젝트의 탭만 그린다 — 다른 프로젝트에 열었으면 그리로 옮겨야 보인다.
     // 모아보기(메인 안·별도 창)는 새로 생긴 터미널을 저절로 그리드에 넣는다(AggregateTerminals 의 편입 효과).
     const ui = useUi.getState();
@@ -244,7 +263,7 @@ export function SessionHistoryBody({
     } else if (e.key === "Enter" && active) {
       if (isMod(e)) {
         e.preventDefault();
-        resume(active.s, "newTab");
+        void resume(active.s, "newTab");
         return;
       }
       if (tag === "BUTTON" || tag === "SELECT") return; // 그 버튼 자신의 동작
@@ -342,7 +361,7 @@ export function SessionHistoryBody({
                 active={a === active}
                 expanded={expandedId === a.s.id}
                 termLive={termLive}
-                onResume={resume}
+                onResume={(s, target) => void resume(s, target)}
                 onClick={() => {
                   setActiveId(a.s.id);
                   toggleExpand(a.s.id);
@@ -509,7 +528,7 @@ function SessionRow({
   active: boolean;
   expanded: boolean;
   termLive: boolean;
-  onResume: (s: ClaudeSession, target: ResumeTarget) => void;
+  onResume: (s: AgentSession, target: ResumeTarget) => void;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -556,6 +575,7 @@ function SessionRow({
           </div>
         )}
         <div className="flex w-full flex-wrap items-center gap-1 text-[10px]">
+          <Chip title={t.agentBadgeTitle(agentName(s.agent))}>{agentName(s.agent)}</Chip>
           {model && (
             <Chip tone="accent" title={t.modelTitle}>
               {model}
@@ -615,7 +635,7 @@ function SessionDetail({
   opener,
   projects,
 }: {
-  s: ClaudeSession;
+  s: AgentSession;
   hlRe: string;
   now: number;
   opener: Opener;
@@ -625,7 +645,7 @@ function SessionDetail({
   const pushToast = useUi((st) => st.pushToast);
   const detail = useQuery({
     queryKey: detailKey(s),
-    queryFn: () => ipc.claudeSessionDetail(s.projectDir, s.id),
+    queryFn: () => ipc.agentSessionDetail(s.agent, s.projectDir, s.id),
     staleTime: Infinity,
     retry: false,
     refetchOnWindowFocus: false,
@@ -638,7 +658,7 @@ function SessionDetail({
   const copy = (text: string, done: string) =>
     void copyText(text).then((ok) => pushToast(ok ? "success" : "error", ok ? done : t.copyFailed));
   const reveal = () =>
-    void ipc.claudeSessionReveal(s.projectDir, s.id).catch((e) => pushToast("error", errorMessage(e)));
+    void ipc.agentSessionReveal(s.agent, s.projectDir, s.id).catch((e) => pushToast("error", errorMessage(e)));
   // 목록의 첫 프롬프트(≤300자)를 바로 보여 주고, 상세(≤4000자)가 오면 바꾼다 — 펼치자마자 읽을 거리가 있다.
   const firstPrompt = d?.firstPrompt || s.firstPrompt || "";
   const cwd = d?.cwd || s.cwd;
@@ -661,7 +681,7 @@ function SessionDetail({
       ) : plan.kind === "ok" && (
         <div className="-mt-1.5 truncate text-[11px] text-fg-dim">
           → {plan.cd ? t.planCd(planName) : t.planInProject(planName)}
-          <span className="ml-1.5 font-mono text-fg-muted">claude --resume {s.id}</span>
+          <span className="ml-1.5 font-mono text-fg-muted">{resumeCommand(s.agent, s.id).trim()}</span>
         </div>
       )}
 
@@ -699,7 +719,7 @@ function SessionDetail({
         ) : d && d.recent.length > 0 ? (
           <div className="flex flex-col gap-1.5">
             {d.recent.map((turn, i) => (
-              <Bubble key={i} turn={turn} hlRe={hlRe} now={now} />
+              <Bubble key={i} turn={turn} agent={s.agent} hlRe={hlRe} now={now} />
             ))}
           </div>
         ) : (
@@ -717,7 +737,7 @@ function SessionDetail({
             value={`${s.startedAtMs ? fmtDateTime(new Date(s.startedAtMs)) : "?"} → ${fmtDateTime(new Date(s.updatedAtMs))}`}
           />
           {d?.accountUuid && <Meta label={t.account} value={d.accountUuid} mono />}
-          {s.version && <Meta label={t.version} value={s.version} mono />}
+          {s.version && <Meta label={t.version(s.agent)} value={s.version} mono />}
           <Meta label={t.sessionId} value={s.id} mono />
         </dl>
         {d && d.subagents.length > 0 && (
@@ -739,7 +759,17 @@ function SessionDetail({
   );
 }
 
-function Bubble({ turn, hlRe, now }: { turn: ClaudeSessionTurn; hlRe: string; now: number }) {
+function Bubble({
+  turn,
+  agent,
+  hlRe,
+  now,
+}: {
+  turn: AgentSessionTurn;
+  agent: SessionAgent;
+  hlRe: string;
+  now: number;
+}) {
   const t = useMessages().sessions;
   const user = turn.role === "user";
   return (
@@ -751,7 +781,7 @@ function Bubble({ turn, hlRe, now }: { turn: ClaudeSessionTurn; hlRe: string; no
       >
         <div className={`mb-0.5 flex items-center gap-1.5 text-[10px] text-fg-dim ${user ? "justify-end" : ""}`}>
           <span className={`font-semibold ${user ? "text-accent" : "text-fg-muted"}`}>
-            {user ? t.roleUser : t.roleAssistant}
+            {user ? t.roleUser : t.roleAssistant(agent)}
           </span>
           {turn.timestampMs != null && (
             <span title={fmtDateTime(new Date(turn.timestampMs))}>{ago(turn.timestampMs, now)}</span>

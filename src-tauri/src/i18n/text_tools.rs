@@ -558,9 +558,25 @@ pub fn claude_session_read_failed(path: &str, err: &dyn Display) -> String {
     }
 }
 
-pub fn claude_sessions_scan_failed(err: &dyn Display) -> String {
+pub fn agent_sessions_scan_failed(err: &dyn Display) -> String {
     match lang() {
-        Lang::Ko => format!("Claude 세션 기록 스캔 실패: {err}"),
-        Lang::En => format!("Failed to scan Claude sessions: {err}"),
+        Lang::Ko => format!("세션 기록 스캔 실패: {err}"),
+        Lang::En => format!("Failed to scan session history: {err}"),
+    }
+}
+
+// ── codex_sessions.rs — Codex 세션 기록 ──────────────────────────────────────
+
+pub fn codex_home_not_found() -> &'static str {
+    match lang() {
+        Lang::Ko => "Codex 데이터 폴더를 찾을 수 없습니다 — 홈 디렉토리를 알 수 없습니다",
+        Lang::En => "Codex data folder not found — home directory is unknown",
+    }
+}
+
+pub fn codex_session_bad_id(id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("잘못된 Codex 세션 ID입니다 — UUID 꼴이어야 합니다: {id}"),
+        Lang::En => format!("Invalid Codex session ID — it must be a UUID: {id}"),
     }
 }

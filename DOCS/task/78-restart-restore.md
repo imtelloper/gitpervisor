@@ -51,9 +51,9 @@
 - `pending` 은 14일 지나면 버린다(닫힌 터미널의 찌꺼기 상한).
 
 **커맨드**
-- `claude_resume_take(term_id) -> Option<ResumeRec>` (`#[tauri::command(async)]`, 상태 변경이라 TS 는 `callMutating`): `pending` 에서 꺼내 `inflight` 로 옮기고 돌려준다. 단 다음이면 None(꺼내기는 한다):
+- `agent_resume_take(term_id) -> Option<ResumeRec>` (`#[tauri::command(async)]`, 상태 변경이라 TS 는 `callMutating`): `pending` 에서 꺼내 `inflight` 로 옮기고 돌려준다. 단 다음이면 None(꺼내기는 한다):
   설정 `resume_claude_on_restart` 꺼짐 · 같은 sessionId 가 **지금 다른 Claude 프로세스에서 살아 있음**(레지스트리 + 신원 확인) · `cwd` 가 폴더가 아님.
-- `claude_resume_forget(term_id)` (`callMutating`): 터미널을 영구히 닫을 때(`dropPane`) pending·inflight 에서 지운다.
+- `agent_resume_forget(term_id)` (`callMutating`): 터미널을 영구히 닫을 때(`dropPane`) pending·inflight 에서 지운다.
 - 설정: `Settings.resume_claude_on_restart: bool`, 기본 **true**(`git/types.rs`, serde default — 마이그레이션 불필요).
 - 로그(UTC): 부팅 때 `pending N개`, 스냅샷 쓸 때 개수, take 결과(이어서 엶/건너뜀+이유). 사용자 문구는 없다(로그는 i18n 예외).
 - 테스트(`#[cfg(test)]`, 순수 함수로 뗀다): 레지스트리 파싱·kind 거르기·신원 확인 판정·사슬 걷기(가짜 프로세스 표)·중복 sessionId·스냅샷 합치기 규칙·

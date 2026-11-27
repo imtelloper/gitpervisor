@@ -120,10 +120,24 @@ export async function run({ cdp, report: r, fix }) {
       // `before`는 위 reorder_projects가 쓰는 이름이라 가린다 — 다른 이름으로 둔다.
       const oldChOut = await waitFor(ch1, /ATTACH_BEFORE/);
       r.check("term_attach 전: ch1으로 출력 수신", /ATTACH_BEFORE/.test(oldChOut), `${oldChOut.length}B`);
+      // 위는 **명령 에코**만 보고도 통과한다. 출력 줄까지 다 나온 뒤에 붙여야 한다 — 아니면 그 출력이 새 채널로
+      // 흘러 아래 "replay 없음: 다시 보내지 않는다"가 제품과 무관하게 빨개진다.
+      if (!/ATTACH_BEFORE[\s\S]*ATTACH_BEFORE/.test(oldChOut)) await waitFor(ch1, /ATTACH_BEFORE/, 5000);
+      await sleep(500);
 
       const ch2 = await cdp.openChannel();
       const att = await cdp.try("term_attach", { termId: TID, onData: ch2.ref });
       r.check("term_attach: 싱크 교체 성공", att.ok, att.code || "");
+      // replay 를 안 주면 이전 출력은 다시 오지 않는다 — 이미 화면을 쥔 xterm 을 되붙이는 경로
+      // (reattachAllTerminals)가 같은 내용을 두 번 그리지 않게 하는 계약이다. **아무것도 치기 전에** 잰다 —
+      // 다음 명령을 친 뒤에 보면 PSReadLine 의 히스토리 제안이 앞 명령(…BEFORE)을 회색으로 그려 넣는다.
+      await sleep(500);
+      const idleAfterAttach = await ch2.text();
+      r.check(
+        "term_attach(replay 없음): 붙기 전 출력을 다시 보내지 않는다",
+        !/ATTACH_BEFORE/.test(idleAfterAttach),
+        `${idleAfterAttach.length}B`,
+      );
 
       await ch1.drain();
       await cdp.invoke("term_write", {
@@ -134,6 +148,26 @@ export async function run({ cdp, report: r, fix }) {
       const oldCh = await ch1.text();
       r.check("term_attach 후: ch2(새 채널) 출력 수신", /ATTACH_AFTER/.test(newCh));
       r.check("term_attach 후: ch1(옛 채널) 출력 안 받음", !/ATTACH_AFTER/.test(oldCh));
+
+      // replay: 이 터미널을 **처음 그리는** 창이 붙을 때 그동안의 화면을 준다 — 첫 메시지 =
+      // [cols u16 LE][rows u16 LE] + 최근 원시 출력. 이게 없던 동안 붙은 창(플로팅 분리·모아보기 별도 창·
+      // 화면 새로고침)은 빈 화면이라 Enter 를 쳐야 프롬프트가 보였다(2026-11-25).
+      const ch3 = await cdp.openChannel();
+      const rep = await cdp.try("term_attach", { termId: TID, replay: true, onData: ch3.ref });
+      let frame = [];
+      for (const end = Date.now() + 5000; frame.length < 4 && Date.now() < end; await sleep(100))
+        frame = frame.concat(await ch3.drain());
+      const replayed = Buffer.from(frame.slice(4)).toString("utf8");
+      r.check(
+        "term_attach(replay): 첫 메시지 머리가 PTY 크기(80x24)",
+        rep.ok && frame.slice(0, 4).join() === "80,0,24,0",
+        rep.ok ? `머리=${frame.slice(0, 4).join()}` : rep.code || "",
+      );
+      r.check(
+        "term_attach(replay): 붙기 전에 찍힌 출력이 다시 온다 — 새로 붙은 창이 빈 화면이 아니다",
+        /ATTACH_BEFORE/.test(replayed) && /ATTACH_AFTER/.test(replayed),
+        `${replayed.length}B`,
+      );
 
       const ghost = await cdp.openChannel();
       const gat = await cdp.try("term_attach", {

@@ -1,11 +1,27 @@
-// Claude Code 세션 기록 대화상자(태스크 77) — 터미널 세션 헤더의 세션 기록 버튼이 연다.
+// Claude·Codex 세션 기록 대화상자(태스크 77) — 터미널 세션 헤더의 세션 기록 버튼이 연다.
 
+import type { SessionAgent } from "../lib/ipc";
 import { defineText } from "./define-text";
 import { fmtInt, plural } from "./format-locale";
+import { agentName } from "./text-git";
+
+/** 세부 정보의 버전 칸 이름 — 제품 이름이라 두 언어가 같다. */
+function cliName(agent: SessionAgent): string {
+  switch (agent) {
+    case "claude":
+      return "Claude Code";
+    case "codex":
+      return "Codex CLI";
+    default: {
+      const never: never = agent;
+      return String(never);
+    }
+  }
+}
 
 const ko = {
-  buttonTitle: "Claude 세션 기록 — 지난 세션을 찾아 이어서 작업",
-  title: "Claude 세션 기록",
+  buttonTitle: "Claude·Codex 세션 기록 — 지난 세션을 찾아 이어서 작업",
+  title: "Claude·Codex 세션 기록",
   summary: (sessions: number, files: number) =>
     `세션 ${fmtInt(sessions)}개 · 파일 ${fmtInt(files)}개 스캔`,
   refresh: "다시 스캔",
@@ -16,7 +32,7 @@ const ko = {
   scopeAll: "전체",
   scopeProjectTitle: (path: string) => `작업 경로가 ${path} 안인 세션`,
   scopeRegisteredTitle: "앱에 등록된 프로젝트 안에서 연 세션",
-  scopeAllTitle: "이 컴퓨터의 모든 Claude Code 세션",
+  scopeAllTitle: "이 컴퓨터의 모든 Claude Code·Codex 세션",
   searchPlaceholder: "제목·프롬프트·대화·브랜치·경로·ID 검색 (띄어 쓰면 모두 포함)",
   sortTitle: "정렬",
   sortUpdated: "최근 활동순",
@@ -33,6 +49,7 @@ const ko = {
   messagesTitle: (human: number, total: number) =>
     `직접 입력한 프롬프트 ${fmtInt(human)}개 · 대화 줄 ${fmtInt(total)}개`,
   subagents: (n: number) => `서브에이전트 ${fmtInt(n)}`,
+  agentBadgeTitle: (name: string) => `${name} 세션`,
   modelTitle: "마지막 응답 모델",
   branchTitle: "Git 브랜치",
   sizeTitle: "기록 파일 크기",
@@ -50,7 +67,7 @@ const ko = {
   copy: "복사",
   recent: "최근 대화",
   roleUser: "나",
-  roleAssistant: "Claude",
+  roleAssistant: agentName,
   showMore: "더 보기",
   showLess: "접기",
   noRecent: "글자로 된 대화가 없습니다",
@@ -60,7 +77,7 @@ const ko = {
   model: "모델",
   period: "기간",
   account: "계정",
-  version: "Claude Code",
+  version: cliName,
   sessionId: "세션 ID",
   subagentsHeading: (n: number) => `서브에이전트 ${fmtInt(n)}개`,
   detailLoading: "대화를 읽는 중…",
@@ -69,8 +86,9 @@ const ko = {
   loadingTitle: "세션 기록을 훑는 중…",
   loadingDesc: "처음 한 번은 기록 파일 전체를 읽어 몇 초 걸립니다. 다음부터는 바뀐 파일만 다시 읽습니다.",
   loadFailed: "세션 기록을 읽지 못했습니다",
-  emptyAllTitle: "Claude Code 세션 기록이 없습니다",
-  emptyAllDesc: "Claude Code 로 대화하면 ~/.claude/projects 에 기록이 쌓이고 여기에 나타납니다.",
+  emptyAllTitle: "Claude Code·Codex 세션 기록이 없습니다",
+  emptyAllDesc:
+    "Claude Code·Codex 로 대화하면 ~/.claude/projects·~/.codex/sessions 에 기록이 쌓이고 여기에 나타납니다.",
   emptyScopeTitle: (scope: string) => `${scope}에서 연 세션이 없습니다`,
   emptySearchTitle: (q: string) => `‘${q}’ 와 일치하는 세션이 없습니다`,
   showInScope: (scope: string, n: number) => `${scope}에서 ${fmtInt(n)}개 보기`,
@@ -82,15 +100,15 @@ const ko = {
   promptCopied: "첫 프롬프트를 복사했습니다",
   copyFailed: "복사에 실패했습니다",
   badSessionId: (id: string) => `세션 ID 형식이 올바르지 않아 이어서 열 수 없습니다: ${id}`,
-  unsafeCwd: (cwd: string) =>
-    `작업 경로에 셸 명령으로 안전하게 넘길 수 없는 문자가 있습니다. 직접 이동해 claude --resume 을 실행하세요: ${cwd}`,
+  unsafeCwd: (cwd: string, command: string) =>
+    `작업 경로에 셸 명령으로 안전하게 넘길 수 없는 문자가 있습니다. 직접 이동해 ${command} 를 실행하세요: ${cwd}`,
   cwdGone: (cwd: string) => `작업 경로가 더 이상 없어 이어서 열 수 없습니다(옮겼거나 지운 폴더): ${cwd}`,
 };
 
 export const sessionsText = defineText(ko, {
   en: {
-    buttonTitle: "Claude session history — find a past session and resume it",
-    title: "Claude session history",
+    buttonTitle: "Claude & Codex session history — find a past session and resume it",
+    title: "Claude & Codex session history",
     summary: (sessions, files) =>
       `${fmtInt(sessions)} ${plural(sessions, "session", "sessions")} · ${fmtInt(files)} ${plural(files, "file", "files")} scanned`,
     refresh: "Rescan",
@@ -101,7 +119,7 @@ export const sessionsText = defineText(ko, {
     scopeAll: "All",
     scopeProjectTitle: (path) => `Sessions whose working directory is inside ${path}`,
     scopeRegisteredTitle: "Sessions started inside a project registered in the app",
-    scopeAllTitle: "Every Claude Code session on this computer",
+    scopeAllTitle: "Every Claude Code and Codex session on this computer",
     searchPlaceholder: "Search title, prompts, replies, branch, path, ID (space = all words)",
     sortTitle: "Sort",
     sortUpdated: "Recent activity",
@@ -118,6 +136,7 @@ export const sessionsText = defineText(ko, {
     messagesTitle: (human, total) =>
       `${fmtInt(human)} typed ${plural(human, "prompt", "prompts")} · ${fmtInt(total)} conversation ${plural(total, "line", "lines")}`,
     subagents: (n) => `${fmtInt(n)} ${plural(n, "subagent", "subagents")}`,
+    agentBadgeTitle: (name) => `${name} session`,
     modelTitle: "Model of the last reply",
     branchTitle: "Git branch",
     sizeTitle: "Transcript file size",
@@ -135,7 +154,7 @@ export const sessionsText = defineText(ko, {
     copy: "Copy",
     recent: "Recent conversation",
     roleUser: "You",
-    roleAssistant: "Claude",
+    roleAssistant: agentName,
     showMore: "Show more",
     showLess: "Show less",
     noRecent: "No text messages",
@@ -145,7 +164,7 @@ export const sessionsText = defineText(ko, {
     model: "Model",
     period: "Period",
     account: "Account",
-    version: "Claude Code",
+    version: cliName,
     sessionId: "Session ID",
     subagentsHeading: (n) => `${fmtInt(n)} ${plural(n, "subagent", "subagents")}`,
     detailLoading: "Reading the conversation…",
@@ -154,8 +173,9 @@ export const sessionsText = defineText(ko, {
     loadingTitle: "Scanning session history…",
     loadingDesc: "The first scan reads every transcript and takes a few seconds. Later scans only reread changed files.",
     loadFailed: "Couldn't read the session history",
-    emptyAllTitle: "No Claude Code sessions yet",
-    emptyAllDesc: "Conversations with Claude Code are recorded under ~/.claude/projects and show up here.",
+    emptyAllTitle: "No Claude Code or Codex sessions yet",
+    emptyAllDesc:
+      "Conversations with Claude Code and Codex are recorded under ~/.claude/projects and ~/.codex/sessions and show up here.",
     emptyScopeTitle: (scope) => `No sessions in ${scope}`,
     emptySearchTitle: (q) => `No sessions match ‘${q}’`,
     showInScope: (scope, n) => `Show ${fmtInt(n)} in ${scope}`,
@@ -167,8 +187,8 @@ export const sessionsText = defineText(ko, {
     promptCopied: "First prompt copied",
     copyFailed: "Copy failed",
     badSessionId: (id) => `The session ID isn't in the expected format, so it can't be resumed: ${id}`,
-    unsafeCwd: (cwd) =>
-      `The working directory contains characters that can't be passed to a shell safely. cd there yourself and run claude --resume: ${cwd}`,
+    unsafeCwd: (cwd, command) =>
+      `The working directory contains characters that can't be passed to a shell safely. cd there yourself and run ${command}: ${cwd}`,
     cwdGone: (cwd) => `The working directory no longer exists (moved or deleted), so the session can't be resumed: ${cwd}`,
   },
 });

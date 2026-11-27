@@ -40,9 +40,11 @@ import {
 } from "./lib/floating";
 import { ipc } from "./lib/ipc";
 import { opensInOwnViewer } from "./lib/language-map";
+import { planResume } from "./components/sessions/session-history";
 import { buildMessages, chatMessages, scopeKey } from "./lib/report";
 import { keys, logQueryOptions } from "./queries";
 import {
+  formatAgentResume,
   getTerminal,
   installTerminalCopyFallback,
   reattachAllTerminals,
@@ -212,6 +214,8 @@ if (import.meta.env.DEV) {
     openLogWindow, // git 로그 창 — 사이드바 우클릭 메뉴가 부르는 것과 같은 계약
     // 리포트 프롬프트 조립 e2e 48 ⑧ — LLM 없이 "무엇을 보내는가"만 잰다(순수 함수).
     report: { buildMessages, chatMessages, scopeKey },
+    // 세션 이어서 열기 줄 조립 e2e 73 — 셸별 따옴표·거절 규칙은 보안 경계인데 TS 단위 테스트 러너가 없다(순수 함수).
+    agentResume: { formatAgentResume, planResume },
   };
 }
 

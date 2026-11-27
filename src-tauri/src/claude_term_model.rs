@@ -1,6 +1,7 @@
-//! 터미널마다 지금 도는 Claude 의 모델·effort — 칸 헤더 칩(사용자 요청 2026-11-17: 상태줄을 꺼도 세션마다 보이게).
-//! 어느 터미널의 어느 세션인지는 `claude_resume` 의 프로세스 계보 매핑을 그대로 쓰고, 모델·effort 는 전사 끝쪽
-//! assistant 줄(`message.model`·`effort`)에서 읽는다. ultracode 는 전사의 전환 마커(없으면 settings 시드)로 effort 와 따로 판정한다.
+//! 터미널마다 지금 도는 Claude·Codex 의 모델·effort — 칸 헤더 칩(사용자 요청 2026-11-17: 상태줄을 꺼도 세션마다 보이게,
+//! 2026-11-25: Codex 도 같게). 어느 터미널의 어느 세션인지는 `claude_resume` 의 프로세스 계보 매핑을 그대로 쓴다.
+//! Claude 는 전사 끝쪽 assistant 줄(`message.model`·`effort`)에서 읽고, ultracode 는 전사의 전환 마커(없으면 settings 시드)로
+//! effort 와 따로 판정한다. Codex 는 rollout 끝쪽 설정 줄(없으면 config.toml)에서 읽는다(`codex_sessions::codex_model`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::State;
 
+use crate::claude_resume::{LiveAgent, SessionAgent};
 use crate::claude_usage::{claude_config_dir, scan_lines_from_end};
+use crate::codex_sessions::{self, CodexPick};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -22,28 +25,47 @@ const MODEL_TAIL_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ClaudeTermModel {
-    /// `Opus 5.5` 꼴.
+pub struct AgentTermModel {
+    pub agent: SessionAgent,
+    /// `Opus 5.5`·`GPT-6.2-Astra` 꼴.
     pub model: String,
     pub model_id: String,
-    /// `low`…`max` — 전사에 적힌 그대로. 옛 Claude 는 전사에 안 적는다.
+    /// `low`…`max` — 기록에 적힌 그대로. 옛 Claude 는 전사에 안 적는다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// effort 와 따로 — ultracode 는 effort 가 high 여도 켜져 있다(2026-11-19 사용자 지적: 예전엔 xhigh 일 때만 effort 자리에
-    /// `ultracode` 로 바꿔 써서 high 세션은 ultracode 가 안 보였고, xhigh 세션은 effort 가 안 보였다).
+    /// `ultracode` 로 바꿔 써서 high 세션은 ultracode 가 안 보였고, xhigh 세션은 effort 가 안 보였다). Codex 는 늘 false.
     pub ultracode: bool,
 }
 
-/// termId → 그 터미널에서 지금 도는 Claude 의 모델. Claude 가 없거나 아직 응답 전이면 키가 없다.
+/// termId → 그 터미널에서 지금 도는 에이전트의 모델. 에이전트가 없거나, Claude 가 아직 응답 전이거나, Codex 스레드를 하나로
+/// 못 정했으면(같은 cwd 에 TUI 둘) 키가 없다. 막 띄운 Codex(기록 전)는 config.toml 기본값을 보인다.
 #[tauri::command(async)]
-pub fn claude_term_models(state: State<'_, AppState>) -> Result<BTreeMap<String, ClaudeTermModel>, IpcError> {
-    let live = crate::claude_resume::live_claude_by_term(&crate::commands::term_shell_pids(state.inner()));
-    let Some(root) = claude_config_dir().filter(|_| !live.is_empty()) else { return Ok(BTreeMap::new()) };
-    let seed = ultracode_seed(&root);
-    let projects = root.join("projects");
+pub fn agent_term_models(state: State<'_, AppState>) -> Result<BTreeMap<String, AgentTermModel>, IpcError> {
+    let live = crate::claude_resume::live_agents_by_term(&crate::commands::term_shell_pids(state.inner()));
+    if live.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let claude_root = claude_config_dir();
+    let seed = claude_root.as_deref().is_some_and(ultracode_seed);
+    let codex_home = codex_sessions::codex_home();
     Ok(live
         .into_iter()
-        .filter_map(|(term, rec)| Some((term, read_tail(&transcript_path(&projects, &rec.session_id)?, seed)?)))
+        .filter_map(|(term, agent)| {
+            let model = match agent {
+                LiveAgent::Claude(rec) => read_tail(&transcript_path(&claude_root.as_ref()?.join("projects"), &rec.session_id)?, seed)?,
+                LiveAgent::Codex(pick, start) => {
+                    let rollout = match &pick {
+                        CodexPick::Thread(t) => Some(t.rollout.as_path()),
+                        CodexPick::Fresh => None,
+                        CodexPick::Unknown => return None,
+                    };
+                    let m = codex_sessions::codex_model(codex_home.as_deref()?, rollout, &start)?;
+                    AgentTermModel { agent: SessionAgent::Codex, model: m.model, model_id: m.model_id, effort: m.effort, ultracode: false }
+                }
+            };
+            Some((term, model))
+        })
         .collect())
 }
 
@@ -65,7 +87,7 @@ fn ultracode_seed(root: &Path) -> bool {
         .is_some_and(|v| v["ultracode"] == Value::Bool(true))
 }
 
-fn read_tail(path: &Path, seed: bool) -> Option<ClaudeTermModel> {
+fn read_tail(path: &Path, seed: bool) -> Option<AgentTermModel> {
     let (mut seen, mut found, mut ultra) = (0usize, None, None);
     scan_lines_from_end(path, |line| {
         seen += line.len() + 1;
@@ -102,8 +124,8 @@ fn ultra_marker(line: &str) -> Option<bool> {
     }
 }
 
-fn term_model(model_id: String, effort: Option<String>, ultracode: bool) -> ClaudeTermModel {
-    ClaudeTermModel { model: display_model(&model_id), model_id, effort, ultracode }
+fn term_model(model_id: String, effort: Option<String>, ultracode: bool) -> AgentTermModel {
+    AgentTermModel { agent: SessionAgent::Claude, model: display_model(&model_id), model_id, effort, ultracode }
 }
 
 /// `claude-opus-5-5` → `Opus 5.5`, `claude-sonnet-4-5-20250929` → `Sonnet 4.5`. 모르는 꼴은 id 그대로.

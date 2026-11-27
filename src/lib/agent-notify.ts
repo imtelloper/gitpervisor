@@ -111,10 +111,12 @@ export function useAgentNotifications() {
     const title = currentMessages().lib.agentNotify.doneTitle(projectName(pid));
     let body = fallback;
     const path = projectPath(pid);
-    // 트랜스크립트는 Claude Code 것뿐이다 — OpenCode 턴이면 기본 문구로 둔다(lastAgentKind 주석).
-    if (path && lastAgentKind(key) !== "opencode") {
+    // 끝난 에이전트의 기록만 읽는다 — 같은 프로젝트에서 Claude·Codex 가 같이 돌면 남의 말을 싣게 된다. OpenCode 기록은 못 읽으니
+    // 그 턴이면 기본 문구로 둔다(lastAgentKind 주석). 종류를 못 봤으면(작업 중 표시를 놓침) 예전처럼 Claude 로 본다.
+    const kind = lastAgentKind(key) ?? "claude";
+    if (path && kind !== "opencode") {
       try {
-        const msg = await ipc.lastAgentMessage(path);
+        const msg = await ipc.lastAgentMessage(kind, path);
         if (msg && msg.trim()) body = msg.trim();
       } catch {
         /* 트랜스크립트 못 읽음 — 기본 문구 유지 */

@@ -15,6 +15,7 @@ import {
   type SplitDir,
 } from "../lib/pane-tree";
 import { detachTerminalKeepPty, disposeTerminal, onTermExit } from "../lib/terminal";
+import { readZoomWidth, type ZoomWidth } from "../lib/zoom-width";
 import { usePromptHistory } from "./promptHistory";
 import { useTermThemes } from "./termThemes";
 import { useTermTitles } from "./termTitles";
@@ -23,8 +24,8 @@ import { useTermTitles } from "./termTitles";
  *  잔재가 쌓이지 않게). 셸만 되살리는 "재시작"은 disposeTerminal만 부르므로 셋 다 남는다(의도). */
 function dropPane(paneId: string): void {
   disposeTerminal(paneId);
-  // 영영 닫은 터미널의 "재시작하면 이어서 열 Claude 세션"도 버린다(태스크 78) — 실패해도 닫기는 그대로 진행한다.
-  void ipc.claudeResumeForget(paneId).catch((e: unknown) =>
+  // 영영 닫은 터미널의 "재시작하면 이어서 열 Claude·Codex 세션"도 버린다(태스크 78) — 실패해도 닫기는 그대로 진행한다.
+  void ipc.agentResumeForget(paneId).catch((e: unknown) =>
     console.warn(`[claude-resume] forget 실패 term=${paneId.slice(0, 8)}: ${errorMessage(e)}`),
   );
   usePromptHistory.getState().clear(paneId);
@@ -100,6 +101,8 @@ export interface TermTab {
 }
 
 type PaneStatus = "live" | "exited";
+
+const PANE_ZOOM_WIDTH_KEY = "gp:pane-zoom-width";
 
 // ---- 레이아웃 트리 헬퍼 ----
 // 순수 함수(collectPanes·splitAt·replaceLeaf·removePane·setRatioAt)는 lib/pane-tree.ts로
@@ -211,6 +214,11 @@ interface TerminalsState {
   closePane: (tabId: string, paneId: string) => void;
   setActivePane: (tabId: string, paneId: string) => void;
   toggleMaximize: (tabId: string, paneId: string) => void;
+  /** 분할 칸 확대 폭 — 1/3·1/2 면 확대 칸 옆에 나머지 칸을 나란히 둔다(PaneTreeRoot). 모아보기 셀 확대와 같은 선택지고,
+   *  고른 폭은 다음 확대(아이콘 클릭·우클릭 메뉴)에도 그대로 쓴다. localStorage 영속(창마다 시작 시 읽는다). */
+  paneZoomWidth: ZoomWidth;
+  /** 이 칸을 그 폭으로 확대한다 — 이미 확대 중이면 폭만 바뀐다. */
+  zoomPane: (tabId: string, paneId: string, width: ZoomWidth) => void;
   setRatio: (tabId: string, splitId: string, ratio: number) => void;
   setPaneStatus: (paneId: string, status: PaneStatus) => void;
   /** 리프 패널의 내용을 터미널↔브라우저로 전환 */
@@ -514,6 +522,15 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
           : t,
       ),
     })),
+
+  paneZoomWidth: readZoomWidth(PANE_ZOOM_WIDTH_KEY),
+  zoomPane: (tabId, paneId, width) => {
+    localStorage.setItem(PANE_ZOOM_WIDTH_KEY, width);
+    set((s) => ({
+      paneZoomWidth: width,
+      terminals: s.terminals.map((t) => (t.id === tabId ? { ...t, maximizedPaneId: paneId } : t)),
+    }));
+  },
 
   setRatio: (tabId, splitId, ratio) =>
     set((s) => ({

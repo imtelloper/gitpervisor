@@ -28,6 +28,7 @@ const ko = {
       `변환 ${ok}개 완료 · 기존 파일 ${held}개 보류${dup ? `, 이름 충돌 ${dup}개 건너뜀` : ""}${fail ? `, 실패 ${fail}` : ""}`,
     batchConverted: (ok: number, dup: number, fail: number) =>
       `변환 ${ok}개 완료${dup ? `, 이름 충돌 ${dup}개 건너뜀` : ""}${fail ? `, 실패 ${fail}` : ""}`,
+    batchFirstFailure: (reason: string) => ` — 첫 실패: ${reason}`,
     batchOverwritten: (n: number) => `덮어쓰기 ${n}개 완료`,
     copyPathDone: "경로를 복사했습니다",
     copyRelPathDone: "상대 경로를 복사했습니다",
@@ -136,6 +137,7 @@ export const treeText = defineText(ko, {
         `Converted ${ok} · ${held} existing ${plural(held, "file", "files")} on hold${dup ? `, skipped ${dup} name ${plural(dup, "conflict", "conflicts")}` : ""}${fail ? `, ${fail} failed` : ""}`,
       batchConverted: (ok, dup, fail) =>
         `Converted ${ok} ${plural(ok, "image", "images")}${dup ? `, skipped ${dup} name ${plural(dup, "conflict", "conflicts")}` : ""}${fail ? `, ${fail} failed` : ""}`,
+      batchFirstFailure: (reason) => ` — first failure: ${reason}`,
       batchOverwritten: (n) => `Overwrote ${n} ${plural(n, "file", "files")}`,
       copyPathDone: "Path copied",
       copyRelPathDone: "Relative path copied",

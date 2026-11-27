@@ -275,10 +275,11 @@ export interface Settings {
   terminalShell: string | null; // null/빈값 = 자동(pwsh→powershell→cmd / $SHELL)
   terminalFontSize: number;
   /** 종류를 고르지 않고 여는 새 터미널이 띄울 에이전트 — "" = 셸만 (lib/agent-launch.ts) */
-  terminalStartAgent: "" | "claude" | "opencode";
+  terminalStartAgent: "" | "claude" | "codex" | "opencode";
   /** OpenCode가 처음 고를 모델 — "local"은 설정 › AI의 로컬 모델(llm/relay.rs 중계) */
   opencodeModel: "free" | "local";
-  /** 앱을 다시 켜면 터미널마다 지난번 Claude 세션을 `claude --resume` 으로 다시 연다(DOCS/task/78). 기본 true */
+  /** 앱을 다시 켜면 터미널마다 지난번 Claude·Codex 세션을 `claude --resume`·`codex resume` 으로 다시 연다(DOCS/task/78).
+   *  기본 true. 이름은 Codex 이전 그대로(저장된 설정 키). */
   resumeClaudeOnRestart: boolean;
   notifyMode: NotifyMode;
   // ---- AI 완료 외부 알림 (Slack 웹훅 / SMTP email) ----
@@ -1097,11 +1098,12 @@ export interface AgentUsage {
   updatedAt: number; // 마지막으로 받은 epoch초 (오래되면 숨김)
 }
 
-// ---- Claude Code 세션 기록(claude_sessions.rs · DOCS/task/77) ----
+// ---- Claude·Codex 세션 기록(claude_sessions.rs·codex_sessions.rs · DOCS/task/77) ----
 // 선택 필드는 Rust Option — 직렬화 설정에 따라 빠지거나 null 로 오므로 둘 다 받는다.
-export interface ClaudeSession {
+export interface AgentSession {
   id: string;
-  /** `~/.claude/projects` 아래 인코딩된 폴더 이름 — 상세·위치 열기의 경로 성분. */
+  agent: SessionAgent;
+  /** `~/.claude/projects` 아래 인코딩된 폴더 이름 — 상세·위치 열기의 경로 성분. Codex 는 빈 문자열. */
   projectDir: string;
   title?: string | null;
   cwd?: string | null;
@@ -1118,19 +1120,19 @@ export interface ClaudeSession {
   updatedAtMs: number; // 파일 mtime
   sizeBytes: number;
 }
-export interface ClaudeSessionList {
-  sessions: ClaudeSession[];
+export interface AgentSessionList {
+  sessions: AgentSession[];
   scannedFiles: number;
   scannedAtMs: number;
 }
-export interface ClaudeSessionTurn {
+export interface AgentSessionTurn {
   role: "user" | "assistant";
   text: string; // ≤1500자
   timestampMs?: number | null;
 }
-export interface ClaudeSessionDetail {
+export interface AgentSessionDetail {
   firstPrompt: string; // ≤4000자
-  recent: ClaudeSessionTurn[]; // 끝에서 텍스트 있는 대화 8개, 오래된 것부터
+  recent: AgentSessionTurn[]; // 끝에서 텍스트 있는 대화 8개, 오래된 것부터
   cwd?: string | null;
   gitBranch?: string | null;
   accountUuid?: string | null;
@@ -1139,22 +1141,27 @@ export interface ClaudeSessionDetail {
   cwdExists: boolean;
 }
 
-// ---- 재시작 뒤 Claude 세션 이어서 열기(claude_resume.rs · DOCS/task/78) ----
-// 지난 실행에서 그 터미널(termId = paneId)에 떠 있던 Claude 세션. cwd = Claude 를 띄운 위치.
-export interface ClaudeResumeRec {
+// ---- 재시작 뒤 Claude·Codex 세션 이어서 열기(claude_resume.rs · DOCS/task/78) ----
+/** 세션을 기록·재개하는 에이전트 — Rust `SessionAgent`. */
+export type SessionAgent = "claude" | "codex";
+
+// 지난 실행에서 그 터미널(termId = paneId)에 떠 있던 세션. cwd = 에이전트를 띄운 위치.
+export interface AgentResumeRec {
   sessionId: string;
+  agent: SessionAgent;
   cwd: string;
   name?: string | null;
   updatedAtMs: number;
 }
 
-// 터미널에서 지금 도는 Claude 의 모델·effort(claude_term_model.rs) — 칸 헤더 칩.
-export interface ClaudeTermModel {
+// 터미널에서 지금 도는 에이전트의 모델·effort(claude_term_model.rs) — 칸 헤더 칩.
+export interface AgentTermModel {
+  agent: SessionAgent;
   model: string;
   modelId: string;
-  /** low…max. 외부(Claude Code 전사) 값이라 유니온으로 좁히지 않는다. */
+  /** low…max. 외부(Claude 전사·Codex rollout) 값이라 유니온으로 좁히지 않는다. */
   effort?: string;
-  /** effort 와 따로 — high 에서도 켜져 있을 수 있다. */
+  /** effort 와 따로 — high 에서도 켜져 있을 수 있다. Codex 는 늘 false. */
   ultracode: boolean;
 }
 
@@ -2396,28 +2403,31 @@ export const ipc = {
     ),
   codexUsage: () =>
     call<AgentUsage | null>("codex_usage", {}, { lane: "background", attempts: 1, timeoutMs: 12_000 }),
-  // 작업 완료 알림 본문용 — 프로젝트 최신 세션 트랜스크립트의 마지막 AI 텍스트(없으면 null).
-  lastAgentMessage: (projectPath: string) =>
+  // 작업 완료 알림 본문용 — 그 에이전트(Claude 전사·Codex rollout)의 프로젝트 최신 세션 마지막 AI 텍스트(없으면 null).
+  lastAgentMessage: (agent: SessionAgent, projectPath: string) =>
     call<string | null>(
       "last_agent_message",
-      { projectPath },
+      { agent, projectPath },
       { lane: "background", attempts: 1, timeoutMs: 3000 },
     ),
-  // Claude Code 세션 기록 — 첫 스캔은 기록 전체(GB 단위)를 훑어 몇 초 걸린다(이후는 바뀐 파일만).
+  // Claude·Codex 세션 기록 — 첫 스캔은 기록 전체(GB 단위)를 훑어 몇 초 걸린다(이후는 바뀐 파일만).
   // 재시도는 백엔드 스캔을 두 번 돌리므로 1회.
-  claudeSessionsList: () =>
-    call<ClaudeSessionList>("claude_sessions_list", {}, { attempts: 1, timeoutMs: 90_000 }),
-  claudeSessionDetail: (projectDir: string, id: string) =>
-    call<ClaudeSessionDetail>("claude_session_detail", { projectDir, id }, { attempts: 1, timeoutMs: 20_000 }),
+  agentSessionsList: () =>
+    call<AgentSessionList>("agent_sessions_list", {}, { attempts: 1, timeoutMs: 90_000 }),
+  // projectDir 은 Claude 만 쓴다 — Codex 는 백엔드가 id 로 rollout 을 찾는다.
+  agentSessionDetail: (agent: SessionAgent, projectDir: string, id: string) =>
+    call<AgentSessionDetail>("agent_session_detail", { agent, projectDir, id }, { attempts: 1, timeoutMs: 20_000 }),
   // 탐색기를 띄우는 부작용이 있다 — 재시도하면 창이 두 번 뜬다(revealPath 와 같은 이유).
-  claudeSessionReveal: (projectDir: string, id: string) =>
-    callMutating<void>("claude_session_reveal", { projectDir, id }),
+  agentSessionReveal: (agent: SessionAgent, projectDir: string, id: string) =>
+    callMutating<void>("agent_session_reveal", { agent, projectDir, id }),
   // 꺼내면 백엔드가 지운다(1회성) — 재시도하면 두 번째는 null 이라 이어서 열기를 잃는다.
-  claudeResumeTake: (termId: string) =>
-    callMutating<ClaudeResumeRec | null>("claude_resume_take", { termId }),
-  claudeResumeForget: (termId: string) =>
-    callMutating<void>("claude_resume_forget", { termId }),
-  claudeTermModels: () => call<Record<string, ClaudeTermModel>>("claude_term_models"),
+  agentResumeTake: (termId: string) =>
+    callMutating<AgentResumeRec | null>("agent_resume_take", { termId }),
+  agentResumeForget: (termId: string) =>
+    callMutating<void>("agent_resume_forget", { termId }),
+  agentTermModels: () => call<Record<string, AgentTermModel>>("agent_term_models"),
+  /** termId → 그 터미널 셸에서 지금 도는 ssh 의 접속 대상(`user@host` 꼴, 못 읽었으면 빈 문자열). ssh 가 없으면 키가 없다. */
+  termSshSessions: () => call<Record<string, string>>("term_ssh_sessions"),
 
   // ---- 변경 커맨드 (재시도 없음) ----
   stageFiles: (projectId: string, paths: string[]) =>
@@ -2673,9 +2683,9 @@ export const ipc = {
       attempts: 1,
       timeoutMs: 20_000,
     }),
-  // Claude Code 전사 스캔 — 프로젝트에 따라 수백 MB를 훑을 수 있어 넉넉히(설계 §5.2 실기 대상).
-  claudePrompts: (projectPath: string, since: string, until: string) =>
-    call<PromptDump>("claude_prompts", { projectPath, since, until }, {
+  // Claude Code 전사 + Codex 기록 스캔 — 프로젝트에 따라 수백 MB를 훑을 수 있어 넉넉히(설계 §5.2 실기 대상).
+  agentPrompts: (projectPath: string, since: string, until: string) =>
+    call<PromptDump>("agent_prompts", { projectPath, since, until }, {
       lane: "background",
       attempts: 1,
       timeoutMs: 60_000,
@@ -2948,10 +2958,11 @@ export interface DayCount {
   count: number;
 }
 
-/** Claude Code 전사의 사용자 프롬프트 1건(at = 전사 원본 UTC ISO). */
+/** 사용자 프롬프트 1건 — Claude Code 전사 또는 Codex history.jsonl(at = UTC ISO). */
 export interface PromptItem {
   at: string;
   text: string;
+  agent: SessionAgent;
 }
 
 export interface PromptDump {

@@ -6,7 +6,7 @@
 //
 // 지키는 계약 열둘(⑦~⑪ 은 태스크 67 — 다중 프로젝트 종합 · AI 채팅 · 별도 창):
 //   ① `git_activity` 가 **작성자 날짜**로 버킷하고, `mine=true` 는 다른 이메일 커밋을 뺀다.
-//   ② `claude_prompts` 가 전사에서 사용자 프롬프트만 뽑는다(`tool_result` 줄 제외) + 날짜별 개수.
+//   ② `agent_prompts` 가 Claude 전사에서 사용자 프롬프트만 뽑는다(`tool_result` 줄 제외) + 날짜별 개수.
 //   ③ 리포트 뷰의 잔디가 365칸이고 오늘 칸이 값·툴팁을 갖는다.
 //   ④ 오늘 칸 클릭 → 그 날 카드가 같은 카운트를 보여준다. LLM 준비 시 요약이 스트리밍되고 저장된다.
 //   ⑤ 커밋을 추가하면 `repo://changed` → `["activity"]` 무효화로 칸이 갱신된다.
@@ -194,9 +194,9 @@ export async function run({ cdp, report: r }) {
     const bad = await cdp.try("git_activity", { projectId, since: "2026-9-7 --all", until: today, mine: false });
     r.check("① 잘못된 날짜 형식 거절", bad.ok === false, `${bad.code || ""} ${bad.message || ""}`);
 
-    // ── ② claude_prompts ──
+    // ── ② agent_prompts ──
     const dump = await cdp.invoke(
-      "claude_prompts",
+      "agent_prompts",
       { projectPath: repo, since: yearAgo, until: today },
       { timeoutMs: 30000 },
     );
@@ -292,7 +292,9 @@ export async function run({ cdp, report: r }) {
         const map = await cdp.invoke("report_get_all", {}, { timeoutMs: 10000 });
         const key = Object.keys(map || {}).find((k) => k.startsWith(`${projectId}|day|`));
         return key ? { key, rec: map[key] } : null;
-      }, 20000);
+        // 저장은 **생성이 끝난 뒤**다. 위 단언은 첫 머리글이 보이면 통과하므로 여기서 나머지 생성 시간을 기다린다 —
+        // GPU 를 다른 작업(Blender·다른 LLM)이 쓰는 날엔 4B 모델도 20초를 넘겼다(2026-11-25 두 번 연속 빨강).
+      }, 90000);
       generatedKey = saved?.key ?? null;
       r.check("④ reports.json 에 저장(키·해시·모델)", !!saved?.rec?.text && !!saved.rec.inputHash, J(saved?.key));
     }
@@ -486,7 +488,8 @@ export async function run({ cdp, report: r }) {
       const mk = (id, name, commits, prompts) => ({ project: { id, name, path: "/"+id }, commits, prompts });
       const two = [
         mk("p1", "알파", [c("aaaaaaa1111", "알파 커밋")], [{ at: AT, text: "알파 프롬프트" }]),
-        mk("p2", "베타", [c("bbbbbbb2222", "베타 커밋")], []),
+        // agent 가 없는 항목(위)은 옛 캐시와 같은 모양이다 — 표시 없이 실려야 한다. Codex 요청만 표시가 붙는다.
+        mk("p2", "베타", [c("bbbbbbb2222", "베타 커밋")], [{ at: AT, text: "베타 코덱스 요청", agent: "codex" }]),
       ];
       const base = { period: "week", since: ${J(today)}, until: ${J(today)}, language: "ko" };
       const m2 = R.buildMessages({ ...base, sources: two });
@@ -529,6 +532,11 @@ export async function run({ cdp, report: r }) {
         asm.user2.includes("- [알파] 알파 커밋") &&
           asm.user2.includes("- [베타] 베타 커밋") &&
           asm.user2.includes("- [알파] [12:00] 알파 프롬프트"),
+        J(asm.user2.slice(0, 400)),
+      );
+      r.check(
+        "⑧ Codex 요청에만 (Codex) 표시 — agent 가 없는 옛 항목·Claude 요청은 그대로",
+        asm.user2.includes("- [베타] [12:00] (Codex) 베타 코덱스 요청") && !asm.user2.includes("undefined"),
         J(asm.user2.slice(0, 400)),
       );
       r.check(

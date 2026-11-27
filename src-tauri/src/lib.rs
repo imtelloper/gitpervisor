@@ -1,7 +1,9 @@
 mod claude_resume;
 mod claude_sessions;
 mod claude_term_model;
+mod term_ssh;
 mod claude_usage;
+mod codex_sessions;
 mod codex_usage;
 mod commands;
 mod db;
@@ -1618,12 +1620,13 @@ pub fn run() {
             claude_usage::claude_usage,
             codex_usage::codex_usage,
             claude_usage::last_agent_message,
-            claude_sessions::claude_sessions_list,
-            claude_sessions::claude_session_detail,
-            claude_sessions::claude_session_reveal,
-            claude_resume::claude_resume_take,
-            claude_resume::claude_resume_forget,
-            claude_term_model::claude_term_models,
+            claude_sessions::agent_sessions_list,
+            claude_sessions::agent_session_detail,
+            claude_sessions::agent_session_reveal,
+            claude_resume::agent_resume_take,
+            claude_resume::agent_resume_forget,
+            claude_term_model::agent_term_models,
+            term_ssh::term_ssh_sessions,
             db::db_list_connections,
             db::db_save_connection,
             db::db_delete_connection,
@@ -1672,7 +1675,7 @@ pub fn run() {
             // 작업 리포트(태스크 60) — 히트맵·요약 입력·요약 저장.
             report::git_activity,
             report::commits_between,
-            report::claude_prompts,
+            report::agent_prompts,
             report::report_get_all,
             report::report_set,
             report::report_delete,
@@ -2039,12 +2042,13 @@ mod tests {
             ("claude_usage.rs", "last_agent_message"),
             ("claude_usage.rs", "claude_usage"), // 네트워크(계정 사용량 API)
             // 태스크 77 — 세션 기록 전체(GB 단위)를 훑는다.
-            ("claude_sessions.rs", "claude_sessions_list"),
-            ("claude_sessions.rs", "claude_session_detail"),
-            ("claude_sessions.rs", "claude_session_reveal"),
-            // 태스크 78 — 레지스트리 읽기 + 프로세스 표(Toolhelp·OpenProcess).
-            ("claude_resume.rs", "claude_resume_take"),
-            ("claude_resume.rs", "claude_resume_forget"),
+            ("claude_sessions.rs", "agent_sessions_list"),
+            ("claude_sessions.rs", "agent_session_detail"),
+            ("claude_sessions.rs", "agent_session_reveal"),
+            // 태스크 78 — 레지스트리 읽기 + 프로세스 표(Toolhelp·OpenProcess) + Codex rollout 목록·꼬리 읽기.
+            ("claude_resume.rs", "agent_resume_take"),
+            ("claude_resume.rs", "agent_resume_forget"),
+            ("claude_term_model.rs", "agent_term_models"),
             ("commands/terminal.rs", "term_paste"),
             ("proc_icons.rs", "get_process_icons"),
             ("notifications.rs", "notify_os"),
