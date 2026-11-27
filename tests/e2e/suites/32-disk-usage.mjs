@@ -2,7 +2,7 @@
 // 격리된 임시 픽스처 폴더를 스캔해 합산 정확성·자식 목록·Top 파일·경로 가드·취소를 검증한다.
 // 사용자 데이터는 읽지도 쓰지도 않는다(픽스처는 os.tmpdir 아래, 끝나면 제거).
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -189,6 +189,56 @@ export async function run({ cdp, report: r }) {
     // ── 미존재 폴더 ──
     const missing = await cdp.try("disk_children", { rel: "no-such-dir" }, { timeoutMs: 5000 });
     r.check("가드: 스캔 결과에 없는 폴더 거부", !missing.ok && missing.code !== "E2E_TIMEOUT");
+
+    // ── 우클릭 삭제(disk_delete_entry) — 휴지통은 사용자 휴지통에 흔적이 남아 여기서 부르지 않는다 ──
+    const del = (path) =>
+      cdp.try("disk_delete_entry", { path, mode: "permanent" }, { timeoutMs: 20000 });
+    const outside = mkdtempSync(join(tmpdir(), "gpv-e2e-disk-outside-"));
+    try {
+      writeFileSync(join(outside, "keep.bin"), Buffer.alloc(KB));
+      const outRes = await del(join(outside, "keep.bin"));
+      r.check(
+        "삭제 가드: 스캔 루트 밖 거부 + 파일 그대로",
+        !outRes.ok && outRes.code !== "E2E_TIMEOUT" && existsSync(join(outside, "keep.bin")),
+        outRes.ok ? "지워짐" : `${outRes.code} ${outRes.message ?? ""}`,
+      );
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+    const selfRes = await del(root);
+    r.check(
+      "삭제 가드: 스캔 루트 자신 거부",
+      !selfRes.ok && selfRes.code !== "E2E_TIMEOUT" && existsSync(join(root, "a.bin")),
+      selfRes.ok ? "지워짐" : `${selfRes.code}`,
+    );
+    // path.join 은 ".." 를 접어 버린다 — 문자열로 붙인다.
+    const dotRes = await del(`${root}/sub/../a.bin`);
+    r.check(
+      "삭제 가드: '..' 섞인 경로 거부",
+      !dotRes.ok && dotRes.code !== "E2E_TIMEOUT" && existsSync(join(root, "a.bin")),
+      dotRes.ok ? "지워짐" : `${dotRes.code}`,
+    );
+    const innerPath = join(root, "sub", "inner");
+    const delRes = await del(innerPath);
+    r.check(
+      "영구 삭제(sub/inner): 성공 + 디스크에서 사라짐 + 비운 크기 300K",
+      delRes.ok && !existsSync(innerPath) && delRes.r?.bytes === 300 * KB,
+      delRes.ok ? `bytes=${delRes.r?.bytes}` : `${delRes.code} ${delRes.message ?? ""}`,
+    );
+    const afterDel = await cdp.invoke("disk_scan_status", {}, { timeoutMs: 5000 });
+    r.check(
+      "영구 삭제: 스캔 합계가 그만큼 준다(300K·파일 2·폴더 1)",
+      afterDel.bytes === 300 * KB && afterDel.files === 2 && afterDel.dirs === 1,
+      `bytes=${afterDel.bytes} files=${afterDel.files} dirs=${afterDel.dirs}`,
+    );
+    const subAfter = await cdp.invoke("disk_children", { rel: "sub" }, { timeoutMs: 10000 });
+    const topAfter = await cdp.invoke("disk_children", { rel: "" }, { timeoutMs: 10000 });
+    r.check(
+      "영구 삭제: 트리에서 inner 가 빠지고 sub=200K",
+      !subAfter.dirs.some((d) => d.name === "inner") &&
+        topAfter.dirs.find((d) => d.name === "sub")?.bytes === 200 * KB,
+      `sub.dirs=${subAfter.dirs.map((d) => d.name).join(",")} sub=${topAfter.dirs.find((d) => d.name === "sub")?.bytes}`,
+    );
 
     // ── 취소 — 재스캔 직후 취소해도 상태가 종결(cancelled 또는 done)로 수렴해야 한다 ──
     const ch2 = await progressChannel(cdp, "__gpvDiskProg2");

@@ -100,6 +100,14 @@ pub fn service_stopped_after_start(name: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+pub fn service_batch_no_result(name: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("{name}: 관리자 권한 작업의 결과를 받지 못했습니다 — 목록에서 상태를 확인하세요"),
+        Lang::En => format!("{name}: no result came back from the administrator task — check its status in the list"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn services_systemctl_missing() -> &'static str {
     match lang() {

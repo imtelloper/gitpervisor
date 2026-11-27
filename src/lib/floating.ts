@@ -3,6 +3,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 import { currentMessages } from "../i18n/ui-language";
 import type { BrowserItem } from "../stores/browser";
+import type { ErdRoute } from "./erd-types";
 import { isPdf } from "./language-map";
 
 /**
@@ -80,6 +81,8 @@ export interface DocTarget {
   log?: string;
   /** 있으면 이 창은 **DB 작업 공간**(연결 트리 + 쿼리 + 결과)이다. 위 필드들과 같은 이유로 옵셔널. */
   db?: true;
+  /** 있으면 이 창은 **ERD 화면**(목록 또는 편집기)이다. 위 필드들과 같은 이유로 옵셔널. */
+  erd?: ErdRoute;
   /**
    * 있으면 이 창은 **분리한 브라우저 탭**이다(탭 우클릭 → 새 창으로 분리). 메인 탭의 항목을 그대로
    * 싣는다 — 같은 id라 네이티브 webview가 이 창으로 옮겨 붙어 페이지가 새로 고쳐지지 않는다
@@ -267,6 +270,22 @@ export function openDbWindow(): void {
     size: [1240, 820],
   }).catch((e) => {
     console.error("DB 창 생성 실패:", e);
+  });
+}
+
+/** ERD 화면을 **별도 OS 창**으로 연다(DOCS/erd-design.md §2.1). 목록은 고정 id, 편집기는 프로젝트마다
+ *  결정적 id — 같은 대상을 다시 열면 Rust 싱글턴 분기가 기존 창에 포커스만 준다(openLogWindow 와 같은 규칙). */
+export function openErdWindow(route: ErdRoute): void {
+  const id = route.kind === "list" ? "erd" : fnv16(`erd:${route.projectId}`);
+  const title = currentMessages().erd.entry.windowTitle;
+  putDocTarget(id, { projectId: "", path: title, erd: route });
+  void invoke("open_doc_window", {
+    docId: id,
+    title,
+    origin: window.location.origin,
+    size: [1280, 860],
+  }).catch((e) => {
+    console.error("ERD 창 생성 실패:", e);
   });
 }
 

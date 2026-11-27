@@ -836,3 +836,85 @@ mount | grep /Volumes                                                 # 외장 �
 
 디스크를 정리한 뒤에도 앱을 끌 때마다 `E`로 남는다면 그때는 앱 종료 경로(`shutdown_children`, 파일 감시 해제)를
 다시 본다.
+
+---
+
+## 17. 메모 이미지가 안 들어간다 — "note_image_put: 이미지 바이트(raw 본문)가 필요합니다"
+
+### 증상
+
+2026-11-27 설치본(v0.17.0). 메모장에 이미지를 붙여 넣으면 토스트에
+`이미지를 넣지 못했습니다(<uuid>): note_image_put: 이미지 바이트(raw 본문)가 필요합니다`가 뜨고 자리표시만 남는다.
+한 번 이렇게 되면 **그 창을 닫거나 새로 고칠 때까지** 계속 실패한다. 같은 원인으로 PDF 저장(`write_file_raw`)과
+파일 트리로 끌어 놓기(`tree_import_chunk`)도 `raw 본문이 필요합니다`로 실패한다.
+
+### 원인 — Tauri 의 IPC 폴백이 바이트를 JSON 숫자 배열로 바꾼다
+
+- Tauri 가 창에 주입하는 `scripts/ipc-protocol.js`(tauri 2.11.2)는 IPC 를 커스텀 프로토콜(fetch `http://ipc.localhost/<cmd>`)로
+  보낸다. 그 fetch 가 **한 번이라도** 거절되면 `customProtocolIpcFailed = true` 로 굳고, 그 창의 이후 IPC 는 전부
+  `window.ipc.postMessage` 로 간다. 되돌리는 길은 페이지 새로 고침뿐이다.
+- 그 경로는 페이로드를 `JSON.stringify` 하면서 `Uint8Array` 를 `Array.from` 으로 바꾼다(`process-ipc-message-fn.js`).
+  Rust 에는 `InvokeBody::Raw` 가 아니라 `InvokeBody::Json([..숫자..])` 로 도착한다. 헤더(`x-gpv-note-image-id`)는
+  `options.headers` 로 그대로 온다(`src/ipc/protocol.rs` `handle_ipc_message`).
+- `note_image_put`·`write_file_raw`·`tree_import_chunk` 가 `let InvokeBody::Raw(body) = request.body() else { 오류 }` 로
+  Raw 만 받고 있었다 → 폴백 창에서는 늘 오류.
+- 반대 방향도 바뀐다: 폴백 창(`customProtocolIpcBlocked`)에서는 `ipc::Response` 의 raw 바이트가 ArrayBuffer 가 아니라
+  JSON 숫자 배열로 돌아온다(`note_image_get`·`read_file_raw`·`font_read_raw`).
+- fetch 가 왜 한 번 거절됐는지는 **확인하지 못했다.** Tauri 는 그 이유를 `console.warn("IPC custom protocol failed, …")`
+  로만 남기는데, 당시에는 웹뷰 콘솔이 로그 파일로 가지 않았다(설치본 로그에 흔적 없음). 오래 켜 둔 창에서 웹뷰
+  네트워크 서비스가 재시작되는 경우 등이 후보다.
+- 실측으로 **배제한 것**(2026-11-27, 격리 디버그 앱): 본문 크기(0.5~7.9MB 전부 정상), 8MB 상한 초과로 Rust 가 거절한 호출,
+  200KB 30건 동시 호출, CDP 의 오프라인 에뮬레이션(`Network.emulateNetworkConditions offline`) — 어느 것도 창을 폴백으로
+  굳히지 않았다. **재현되는 것**: `window.fetch` 가 한 번 거절되면 즉시 굳는다(`ipc.localhost` 요청을 일부러 거절해 확인),
+  그리고 요청이 날아가는 중에 페이지가 이동·새로 고침되면 `TypeError: Failed to fetch` 로 같은 경고가 찍힌다(그 창은
+  어차피 사라지므로 무해). 폴백 상태에서 이미지 넣기·읽기(1MB 포함)가 되는 것까지 그 앱에서 확인했다.
+
+### 해결
+
+- raw 본문은 `commands/raw_file.rs` 의 `request_body_bytes` 한 곳에서만 꺼낸다 — `Raw` 는 그대로, `Json` 이 0..=255 정수
+  배열이면 바이트로 받고, 그 밖은 거절. 세 커맨드를 전부 이 헬퍼로 보냈다. 폴백 형태를 처음 받으면 `[ipc] raw body
+  arrived as a JSON number array` 경고를 한 번 남긴다.
+- raw 응답은 `src/lib/ipc.ts` 의 `rawResponseBytes` 가 숫자 배열이면 ArrayBuffer 로 바꾼다.
+- 웹뷰의 Tauri 경고 한 줄을 로그 파일로 보낸다(`src/lib/logging.ts`, `[ipc-fallback] <창 주소> IPC custom protocol failed …`).
+  다음에 재현되면 이 줄의 시각·사유부터 본다(로그 시각은 UTC).
+
+### 재발 방지
+
+- `raw_file.rs` 의 `request_body_bytes_accepts_raw_and_postmessage_byte_arrays_only`(형태별 수락·거절)와
+  `raw_body_goes_through_request_body_bytes`(소스를 훑어 헬퍼 밖에서 `InvokeBody` 의 바이트 변형을 직접 매칭하는
+  코드가 없음을 단언). 새로 raw 본문 커맨드를 만들 때 Raw 를 직접 매칭하면 이 테스트가 빨개진다.
+
+### 당장 우회
+
+그 창을 닫았다 열거나(모아보기·문서 창) 앱을 다시 시작한다 — 새 페이지는 커스텀 프로토콜부터 다시 쓴다.
+
+---
+
+## 18. dev 앱 첫 화면이 2분쯤 비어 있다 · e2e 가 "프론트 로드: 120초 안에 준비되지 않음" — Tailwind 가 `src-tauri/target` 을 훑는다
+
+### 증상
+
+2026-11-27. `npm run dev:app`·e2e 샤드 앱이 뜨긴 하는데 창이 1~2분 비어 있다(`about:blank`, `window.__gpv` 없음). e2e 는
+`샤드 N 앱 프론트 로드: 120초 안에 준비되지 않음` 으로 죽거나, 늦게 뜬 샤드에서 훅을 쓰는 스위트가 무더기로 건너뛴다
+(`앱 dev 훅이 덜 떴다 — {"gpv":false,"monaco":false}`). vite 를 켠 지 몇 분 지난 뒤에 띄운 앱은 멀쩡해서 간헐로 보인다.
+
+### 원인
+
+- vite 를 **새로 띄운 직후** `src/styles.css`(Tailwind v4) 변환 한 번이 100~130초 걸리고, 동기 작업이라 그동안 vite 가
+  다른 요청(`/`·모듈)에도 답하지 못한다. `vite --debug` 로그의 `vite:transform 102447ms /src/styles.css` 가 그것이다.
+- 시간을 쓰는 곳은 클래스 스캔이 아니라 **감시용 폴더 목록 단계**(`@tailwindcss/oxide` 의 `scanner.globs`)다. 기본값(저장소
+  루트 자동 탐지)에서는 이 단계가 `.gitignore` 로 빠진 폴더까지 구조를 훑는다. `src-tauri/target` 이 181GB(항목 수십만 개,
+  exFAT)로 불어난 날 133,553ms 가 됐다. 같은 스캐너의 `scan()` 은 0.5초다.
+
+### 해결
+
+- `src/styles.css` 를 `@import "tailwindcss" source("./");` 로 — 탐지 기준을 `src` 로 못 박는다. `scanner.globs` 133,553ms → 39ms,
+  콜드 vite 의 `styles.css` 응답 102초 → 1.3초. Tailwind 클래스는 `src` 안에서만 쓴다(index.html·Rust 에는 없다). **`src` 밖에
+  클래스를 쓰는 파일을 번들에 넣게 되면 `@source` 로 그 경로를 더해야 한다** — 안 그러면 그 클래스의 CSS 가 안 만들어진다.
+
+### 다시 느려지면
+
+1. 콜드 vite 에 직접 물어 잰다: `curl -s -o /dev/null -w "%{time_total}s" http://localhost:39090/src/styles.css`.
+2. 수 초를 넘으면 `node node_modules/vite/bin/vite.js --port 39111 --strictPort --debug` 로그에서 `vite:transform` 이 큰 줄을 찾는다.
+3. `src-tauri/target` 크기도 본다 — 타깃 폴더(`e2e-prod`·`claude-test`·교차 타깃·`debug/incremental` 100여 개)가 쌓여 181GB 였다.
+   리소스 모니터 › 디스크의 우클릭 "영구 삭제…"(v0.17.0 이후)나 `cargo clean` 으로 비운다(다음 빌드는 처음부터).

@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
-use tauri::ipc::{InvokeBody, Request};
+use tauri::ipc::Request;
 use tauri::State;
 
 use super::projects::project_path;
@@ -98,10 +98,9 @@ pub async fn tree_import_chunk(request: Request<'_>) -> Result<(), IpcError> {
     let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let id = get("x-gpv-upload").unwrap_or_default();
     let offset: u64 = get("x-gpv-offset").and_then(|s| s.parse().ok()).ok_or_else(|| missing_upload(&id))?;
-    let InvokeBody::Raw(body) = request.body() else {
+    let Some(body) = super::raw_file::request_body_bytes(request.body()) else {
         return Err(IpcError::new(ErrorCode::Io, text_files::raw_body_required()));
     };
-    let body = body.clone();
     let mut up = take(&id)?;
     let r = tokio::task::spawn_blocking(move || {
         let res = if offset != up.written || up.written + body.len() as u64 > up.size {

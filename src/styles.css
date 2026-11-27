@@ -1,4 +1,8 @@
-@import "tailwindcss";
+/* source("./") — 클래스 탐지 기준을 이 폴더(src)로 못 박는다. 기본값(저장소 루트 자동 탐지)은 변경 감시용 폴더 목록을
+   만들면서 .gitignore 로 빠진 src-tauri/target 까지 폴더 구조를 훑는다. target 이 181GB 로 불어난 날(2026-11-27)
+   그 단계가 133초 걸려 vite 가 켜진 직후 2분쯤 응답이 멎었다 — dev 앱 첫 화면이 비고 e2e 가 "프론트 로드 120초
+   초과"로 죽었다(실측: scanner.globs 133,553ms → 39ms). 클래스는 전부 src 안에서만 쓴다(index.html·Rust 에는 없다). */
+@import "tailwindcss" source("./");
 
 /* 누를 수 있는 곳은 전부 손가락 커서 — Tailwind v4 preflight 는 button 을 cursor: default 로 둔다(2026-11-24 요청).
    base 레이어라 요소별 cursor-* 유틸리티(리사이즈 손잡이·cursor-not-allowed 등)가 그대로 이긴다. */

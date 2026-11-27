@@ -19,6 +19,7 @@ import {
   Plus,
   Sparkles,
   Terminal as TerminalIcon,
+  Workflow,
   X,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -46,7 +47,7 @@ import {
 } from "../lib/terminal";
 import { AGGREGATE_ZOOM_KEY } from "../lib/aggregate-window";
 import { agentOf, runWithAgent, type TerminalAgent } from "../lib/agent-launch";
-import { openDbWindow } from "../lib/floating";
+import { openDbWindow, openErdWindow } from "../lib/floating";
 import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { translateRequest } from "../lib/translate";
 import { readZoomWidth, type ZoomWidth, zoomWidthFrac } from "../lib/zoom-width";
@@ -69,11 +70,13 @@ import {
 } from "../stores/terminals";
 import { useTermTitles } from "../stores/termTitles";
 import { useOccludesWebview } from "../stores/occlusion";
+import { useErd } from "../stores/erd";
 import { type AggregateLayout, useUi } from "../stores/ui";
 import { EmptyState } from "./common/EmptyState";
 import { ReportView } from "./report/ReportView";
 /** lazy — 쿼리 편집기가 Monaco 를 끌고 온다. WorkspaceTabs 와 같은 모듈이라 청크를 나눠 쓴다. */
 const DbWorkspace = lazy(() => import("./db/DbWorkspace").then((m) => ({ default: m.DbWorkspace })));
+const ErdWorkspace = lazy(() => import("./erd/ErdWorkspace").then((m) => ({ default: m.ErdWorkspace })));
 import { ProjectLogo } from "./common/ProjectLogo";
 import { BrowserPane } from "./workspace/BrowserPane";
 import {
@@ -321,14 +324,31 @@ export function AggregateTerminals() {
   // 모아보기를 닫으면 같이 사라진다 — 연결은 백엔드가 들고 있어 다시 열면 그대로다.
   const [dbTab, setDbTab] = useState(false);
   const [dbFront, setDbFront] = useState(false);
-  const dbActive = dbTab && dbFront && !reportActive;
+  // ERD 탭 — DB 와 같은 자리. 상태는 스토어(stores/erd.ts)에 둔다: DB 사이드바의 "ERD 보기"가 이 탭을 연다.
+  const erdTab = useErd((s) => s.tabOpen);
+  const erdActive = useErd((s) => s.tabOpen && s.front) && !reportActive;
+  const setErdFront = useErd((s) => s.setFront);
+  const closeErdTab = useErd((s) => s.closeTab);
+  const openErdRoute = useErd((s) => s.openRoute);
+  // 이 화면이 마운트된 동안만 ERD 를 탭으로 그린다 — 닫히면 "ERD 보기"는 ERD 창을 연다.
+  useEffect(() => {
+    useErd.setState({ host: "tab" });
+    return () => useErd.setState({ host: "none" });
+  }, []);
+  const dbActive = dbTab && dbFront && !reportActive && !erdActive;
   const showDb = () => {
     setReportActive(false);
+    setErdFront(false);
     setDbTab(true);
     setDbFront(true);
   };
+  const showErd = () => {
+    setReportActive(false);
+    setDbFront(false);
+    setErdFront(true);
+  };
   // 브라우저 셀의 네이티브 webview 는 DOM 위에 그려져 리포트를 가린다 — 리포트가 앞인 동안 숨긴다.
-  useOccludesWebview(reportActive || dbActive);
+  useOccludesWebview(reportActive || dbActive || erdActive);
 
   // 모든 셀 메타 (스토어 기준 — 반응형): 탭별 터미널·브라우저 pane + 독립 브라우저 탭.
   const all = useMemo<CellMeta[]>(() => {
@@ -463,9 +483,10 @@ export function AggregateTerminals() {
   /** 리포트가 앞일 때 칩을 누르면 **터미널로 돌아가기만** 한다 — 보이지 않는 그리드의 선택을
    *  바꾸면, 돌아왔을 때 방금 누른 프로젝트가 사라져 있어 고장으로 보인다. */
   const backToGridIfReport = () => {
-    if (!reportActive && !dbActive) return false;
+    if (!reportActive && !dbActive && !erdActive) return false;
     setReportActive(false);
     setDbFront(false);
+    setErdFront(false);
     return true;
   };
 
@@ -521,6 +542,7 @@ export function AggregateTerminals() {
   // 칩 우클릭 메뉴 — fixed 메뉴가 브라우저 셀의 네이티브 webview에 가려지지 않게 점유 등록.
   const [chipMenu, setChipMenu] = useState<{ x: number; y: number; cell: CellMeta } | null>(null);
   const [dbMenu, setDbMenu] = useState<{ x: number; y: number } | null>(null);
+  const [erdMenu, setErdMenu] = useState<{ x: number; y: number } | null>(null);
   const togglePanel = usePromptHistory((s) => s.togglePanel);
   // 열린 메뉴의 셀 하나만 구독한다 — openPanels 전체를 구독하면 어느 셀을 토글하든
   // 그리드 컨테이너가 통째로 리렌더된다(셀마다 이미 자기 상태를 구독한다).
@@ -778,6 +800,7 @@ export function AggregateTerminals() {
               <button
                 onClick={() => {
                   setDbFront(false);
+                  setErdFront(false);
                   setReportActive(!reportActive);
                 }}
                 title={
@@ -832,6 +855,44 @@ export function AggregateTerminals() {
                 onClick={() => setDbTab(false)}
                 title={msg.app.aggregate.dbTabClose}
                 aria-label={msg.app.aggregate.dbTabClose}
+                className="rounded p-1 hover:text-fg"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+          {erdTab && (
+            <div
+              data-aggregate-erd-tab
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setErdMenu({ x: e.clientX, y: e.clientY });
+              }}
+              className={`flex shrink-0 items-center rounded text-[11px] ${
+                erdActive
+                  ? "bg-raised text-accent ring-1 ring-accent"
+                  : "text-fg-muted hover:bg-raised hover:text-fg"
+              }`}
+            >
+              <button
+                onClick={() => (erdActive ? setErdFront(false) : showErd())}
+                title={erdActive ? msg.app.aggregate.reportTabBackToTerminals : msg.erd.entry.tabShow}
+                className="flex items-center gap-1 py-1 pl-2 pr-1"
+              >
+                <Workflow size={12} /> {msg.erd.entry.tab}
+              </button>
+              <button
+                onClick={() => openErdWindow(useErd.getState().route)}
+                title={msg.erd.entry.tabOpenWindow}
+                aria-label={msg.erd.entry.tabOpenWindow}
+                className="rounded p-1 hover:text-fg"
+              >
+                <ExternalLink size={11} />
+              </button>
+              <button
+                onClick={closeErdTab}
+                title={msg.erd.entry.tabClose}
+                aria-label={msg.erd.entry.tabClose}
                 className="rounded p-1 hover:text-fg"
               >
                 <X size={11} />
@@ -905,6 +966,7 @@ export function AggregateTerminals() {
           onCreateTerminal={addTerminal}
           onCreateBrowser={addBrowser}
           onOpenDb={showDb}
+          onOpenErd={() => openErdRoute({ kind: "list" })}
         />
         {/* 셀 크기 균등 복구 + 모드 선택. 클릭은 지금 모드로 균등 정렬(드래그로 흐트러진 fr 비율과
             확대 상태를 함께 되돌린다 — 확대를 안 풀면 눌러도 화면이 그대로라 고장으로 보인다),
@@ -1160,6 +1222,17 @@ export function AggregateTerminals() {
           </Suspense>
         </div>
       )}
+      {/* ERD — DB 와 같은 이유로 덮기만 하고, 탭을 닫기 전까지 마운트를 유지한다(편집 중 상태·되돌리기 스택 보존). */}
+      {erdTab && (
+        <div
+          data-aggregate-erd
+          className={`absolute inset-x-0 bottom-0 top-10 z-40 flex min-h-0 flex-col bg-base ${erdActive ? "" : "invisible"}`}
+        >
+          <Suspense fallback={null}>
+            <ErdWorkspace />
+          </Suspense>
+        </div>
+      )}
 
       {/* 묶음 칩 호버 드롭다운 — 그 프로젝트의 탭을 개별 칩으로 편다. 칩 바가 overflow-x라
           absolute면 잘리므로 fixed. 마우스가 칩→드롭다운으로 건너올 수 있게 지연 닫기와 짝. */}
@@ -1309,6 +1382,19 @@ export function AggregateTerminals() {
             setDbTab(false);
           }}
           onCloseTab={() => setDbTab(false)}
+        />
+      )}
+      {erdMenu && (
+        <DbChipMenu
+          x={erdMenu.x}
+          y={erdMenu.y}
+          closeLabel={msg.erd.entry.tabClose}
+          onClose={() => setErdMenu(null)}
+          onFloat={() => {
+            openErdWindow(useErd.getState().route);
+            closeErdTab();
+          }}
+          onCloseTab={closeErdTab}
         />
       )}
       {chipMenu && (
@@ -1571,12 +1657,15 @@ function ChipMenu({
 function DbChipMenu({
   x,
   y,
+  closeLabel,
   onClose,
   onFloat,
   onCloseTab,
 }: {
   x: number;
   y: number;
+  /** ERD 칩도 같은 메뉴를 쓴다 — 닫기 문구만 다르다(기본 = DB 탭 닫기). */
+  closeLabel?: string;
   onClose: () => void;
   onFloat: () => void;
   onCloseTab: () => void;
@@ -1606,7 +1695,12 @@ function DbChipMenu({
       onContextMenu={(e) => e.preventDefault()}
     >
       <MenuItem icon={<ExternalLink size={14} />} label={msg.app.aggregate.floatToWindow} onClick={run(onFloat)} />
-      <MenuItem icon={<X size={14} />} label={msg.app.aggregate.dbTabClose} danger onClick={run(onCloseTab)} />
+      <MenuItem
+        icon={<X size={14} />}
+        label={closeLabel ?? msg.app.aggregate.dbTabClose}
+        danger
+        onClick={run(onCloseTab)}
+      />
     </div>
   );
 }
@@ -1710,13 +1804,15 @@ function NewCellButton({
   onCreateTerminal,
   onCreateBrowser,
   onOpenDb,
+  onOpenErd,
 }: {
   projects: Project[] | undefined;
   /** home=true 면 프로젝트 폴더 대신 사용자 홈에서 연다 — projectId 는 칩 묶음용. */
   onCreateTerminal: (projectId: string, initialInput?: InitialInput, home?: boolean) => void;
   onCreateBrowser: (projectId: string) => void;
-  /** DB 는 프로젝트에 속하지 않아 프로젝트 고르기를 거치지 않는다. */
+  /** DB 는 프로젝트에 속하지 않아 프로젝트 고르기를 거치지 않는다. ERD 도 같다. */
   onOpenDb: () => void;
+  onOpenErd: () => void;
 }) {
   const msg = useMessages();
   const selectedProjectId = useUi((s) => s.selectedProjectId);
@@ -1822,6 +1918,14 @@ function NewCellButton({
                   onClick={() => {
                     close();
                     onOpenDb();
+                  }}
+                />
+                <MenuRow
+                  icon={<Workflow size={14} />}
+                  label={msg.erd.entry.tab}
+                  onClick={() => {
+                    close();
+                    onOpenErd();
                   }}
                 />
               </>

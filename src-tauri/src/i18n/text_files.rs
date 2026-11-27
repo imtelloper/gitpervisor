@@ -692,6 +692,13 @@ pub fn size_calc_failed(err: impl Display) -> String {
     }
 }
 
+pub fn size_calc_cancelled() -> &'static str {
+    match lang() {
+        Lang::Ko => "용량 계산을 멈췄습니다",
+        Lang::En => "Size calculation was stopped",
+    }
+}
+
 pub fn path_not_found() -> &'static str {
     match lang() {
         Lang::Ko => "경로를 찾을 수 없습니다",
@@ -752,6 +759,73 @@ pub fn disk_scan_no_completed_scan() -> &'static str {
     match lang() {
         Lang::Ko => "완료된 스캔이 없습니다 — 먼저 스캔하세요",
         Lang::En => "No completed scan — run a scan first",
+    }
+}
+
+pub fn disk_delete_scan_running() -> &'static str {
+    match lang() {
+        Lang::Ko => "스캔이 진행 중이라 지울 수 없습니다 — 스캔이 끝난 뒤 다시 시도하세요",
+        Lang::En => "Cannot delete while a scan is running — try again after it finishes",
+    }
+}
+
+pub fn disk_delete_invalid_path(path: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("절대 경로가 아니거나 '..'이 섞인 경로라 지우지 않았습니다: {path}"),
+        Lang::En => format!("Not deleted — not an absolute path or contains '..': {path}"),
+    }
+}
+
+pub fn disk_delete_outside_scan(path: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("스캔한 폴더 안쪽 항목만 지울 수 있습니다: {path}"),
+        Lang::En => format!("Only items inside the scanned folder can be deleted: {path}"),
+    }
+}
+
+pub fn disk_delete_fs_root(path: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("드라이브·파일시스템 루트는 지울 수 없습니다: {path}"),
+        Lang::En => format!("A drive or filesystem root cannot be deleted: {path}"),
+    }
+}
+
+pub fn disk_delete_protected(path: &str, protected: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("보호된 위치({protected})라 지우지 않았습니다: {path}"),
+        Lang::En => format!("Not deleted — protected location ({protected}): {path}"),
+    }
+}
+
+pub fn disk_delete_not_found(path: &str, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("지울 항목을 찾을 수 없습니다({err}): {path}"),
+        Lang::En => format!("Item to delete not found ({err}): {path}"),
+    }
+}
+
+pub fn disk_delete_failed(path: &str, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("삭제 실패({err}): {path}"),
+        Lang::En => format!("Failed to delete ({err}): {path}"),
+    }
+}
+
+pub fn disk_delete_partial(path: &str, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!(
+            "삭제가 중간에 실패해 일부만 지워졌을 수 있습니다({err}): {path} — 다시 스캔하면 실제 크기가 보입니다"
+        ),
+        Lang::En => format!(
+            "Deletion failed partway; some items may already be gone ({err}): {path} — scan again to see the actual size"
+        ),
+    }
+}
+
+pub fn disk_delete_trash_failed(path: &str, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("휴지통으로 보내지 못했습니다({err}): {path}"),
+        Lang::En => format!("Failed to move to Trash ({err}): {path}"),
     }
 }
 

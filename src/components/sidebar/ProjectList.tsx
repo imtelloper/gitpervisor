@@ -3,6 +3,7 @@ import { isMac, isMod } from "../../lib/platform";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDownUp,
+  ArrowUpToLine,
   Copy,
   Download,
   FolderOpen,
@@ -16,6 +17,8 @@ import {
   RefreshCw,
   Settings as SettingsIcon,
   StickyNote,
+  Tag,
+  Tags,
   Terminal,
   Trash2,
   Upload,
@@ -44,6 +47,7 @@ import { useOccludesWebview } from "../../stores/occlusion";
 import { useUi } from "../../stores/ui";
 import { ResizeHandle } from "../common/ResizeHandle";
 import { ProjectItem } from "./ProjectItem";
+import { ProjectTagsDialog } from "./ProjectTagsDialog";
 
 interface MenuState {
   x: number;
@@ -51,21 +55,51 @@ interface MenuState {
   project: Project;
 }
 
+interface ProjectTagGroup {
+  /** null = 태그 없음 묶음 */
+  tag: string | null;
+  projects: Project[];
+}
+
+/** 첫 태그로 묶는다 — 묶음은 태그 이름순, 태그 없음은 맨 아래, 묶음 안은 들어온 순서 그대로. */
+function groupProjectsByFirstTag(list: Project[]): ProjectTagGroup[] {
+  const byTag = new Map<string, Project[]>();
+  const untagged: Project[] = [];
+  for (const p of list) {
+    const tag = p.tags[0];
+    if (tag === undefined) {
+      untagged.push(p);
+      continue;
+    }
+    const bucket = byTag.get(tag);
+    if (bucket) bucket.push(p);
+    else byTag.set(tag, [p]);
+  }
+  const groups: ProjectTagGroup[] = [...byTag]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([tag, projects]) => ({ tag, projects }));
+  if (untagged.length > 0) groups.push({ tag: null, projects: untagged });
+  return groups;
+}
+
 function MenuItem({
   icon: Icon,
   label,
   danger,
+  disabled,
   onClick,
 }: {
   icon: typeof FolderOpen;
   label: string;
   danger?: boolean;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
     <button
       onClick={onClick}
-      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-raised ${
+      disabled={disabled}
+      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-raised disabled:pointer-events-none disabled:opacity-40 ${
         danger ? "text-danger" : "text-fg-muted hover:text-fg"
       }`}
     >
@@ -88,6 +122,8 @@ export function ProjectList() {
   const selectProject = useUi((s) => s.selectProject);
   const sortByChanges = useUi((s) => s.projectSortByChanges);
   const toggleProjectSort = useUi((s) => s.toggleProjectSort);
+  const groupByTag = useUi((s) => s.projectGroupByTag);
+  const toggleProjectGroupByTag = useUi((s) => s.toggleProjectGroupByTag);
   const projectColorsOn = useUi((s) => s.projectColorsOn);
   const toggleProjectColors = useUi((s) => s.toggleProjectColors);
   const { width, startResize } = usePanelWidth("gp:projects-width", 240, 170, 440);
@@ -103,8 +139,9 @@ export function ProjectList() {
   useAgentScanner();
 
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [tagsFor, setTagsFor] = useState<Project | null>(null);
   // 우클릭 메뉴가 워크스페이스 영역으로 넘어가면 네이티브 webview에 가린다 — 열린 동안 숨긴다.
-  useOccludesWebview(!!menu);
+  useOccludesWebview(!!menu || !!tagsFor);
 
   // 변경/활동 우선 정렬: 작업트리 변경 있는 프로젝트 → push/pull 대기 → 깨끗한 순.
   // 같은 등급 안에서는 변경 수 많은 순, 그 다음 등록 순서(order)로 안정 정렬.
@@ -140,6 +177,17 @@ export function ProjectList() {
       return a.order - b.order;
     });
   }, [projects, statuses, sortByChanges]);
+
+  // 태그별 보기는 위 정렬(수동 또는 변경 우선) 결과를 묶기만 한다 — 묶음 안 순서는 그대로다.
+  const tagGroups = useMemo(
+    () => (groupByTag ? groupProjectsByFirstTag(orderedProjects) : null),
+    [groupByTag, orderedProjects],
+  );
+  // 화면에 보이는 순서 그대로 — Ctrl+Shift+↑/↓ 이동이 묶음 순서를 따라가야 한다.
+  const displayedProjects = useMemo(
+    () => (tagGroups ? tagGroups.flatMap((g) => g.projects) : orderedProjects),
+    [tagGroups, orderedProjects],
+  );
 
   // ── 드래그 순서 정렬 (포인터 기반) ──
   // HTML5 drag&drop은 WebView2(Windows)에서 OS 드래그-드롭 가로채기·user-select 등으로 불안정하다.
@@ -211,8 +259,8 @@ export function ProjectList() {
   // Ctrl+Shift+↑/↓ 로 프로젝트 선택을 위/아래로 이동 (표시 순서 기준, 양끝 wrap-around).
   // 최신 목록/선택을 ref로 참조해 리스너를 1회만 등록한다(KeyboardShortcuts와 동일 패턴).
   // 터미널 포커스 중에도 동작하도록 xterm은 이 조합을 PTY로 보내지 않고 흘려보낸다(terminal-engine).
-  const navRef = useRef({ orderedProjects, selectedProjectId });
-  navRef.current = { orderedProjects, selectedProjectId };
+  const navRef = useRef({ orderedProjects: displayedProjects, selectedProjectId });
+  navRef.current = { orderedProjects: displayedProjects, selectedProjectId };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!isMod(e) || !e.shiftKey) return;
@@ -333,6 +381,16 @@ export function ProjectList() {
     setMenu(null);
   }
 
+  // 수동 순서(order)의 맨 앞으로 — 드래그 재정렬과 같은 커맨드다. 태그별 보기에서는 그 묶음의 맨 위가 된다.
+  // 변경 우선 정렬이 켜져 있으면 드래그와 똑같이 끈다(안 끄면 눌러도 위치가 안 바뀌어 보인다).
+  const manualTopId = projects?.[0]?.id;
+  function handleMoveToTop(project: Project) {
+    setMenu(null);
+    const rest = (projects ?? []).map((p) => p.id).filter((id) => id !== project.id);
+    if (useUi.getState().projectSortByChanges) useUi.getState().toggleProjectSort();
+    reorderMutate([project.id, ...rest]);
+  }
+
   function handleCopyPath(project: Project) {
     copyWithToast(project.path, msg.shell.projectList.pathCopied);
     setMenu(null);
@@ -379,7 +437,7 @@ export function ProjectList() {
       className="relative flex h-full shrink-0 flex-col border-r border-edge bg-panel"
     >
       <div className="flex items-center justify-between px-3 pb-1 pt-3">
-        <span className="text-[11px] font-semibold tracking-widest text-fg-dim">
+        <span className="min-w-0 truncate text-[11px] font-semibold tracking-widest text-fg-dim">
           PROJECTS
         </span>
         <div className="flex items-center gap-0.5">
@@ -429,26 +487,56 @@ export function ProjectList() {
           >
             <ArrowDownUp size={13} />
           </button>
+          <button
+            onClick={toggleProjectGroupByTag}
+            title={
+              groupByTag
+                ? msg.shell.projectList.groupByTagOffTitle
+                : msg.shell.projectList.groupByTagOnTitle
+            }
+            aria-pressed={groupByTag}
+            className={`shrink-0 rounded p-1 ${
+              groupByTag
+                ? "text-accent"
+                : "text-fg-dim hover:bg-raised hover:text-fg"
+            }`}
+          >
+            <Tags size={13} />
+          </button>
         </div>
       </div>
 
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto">
-        {orderedProjects.map((p) => (
-          <ProjectItem
-            key={p.id}
-            project={p}
-            selected={p.id === selectedProjectId}
-            onSelect={selectProject}
-            onRemove={handleRemove}
-            onContextMenu={handleItemContextMenu}
-            isOver={overId === p.id && dragId !== p.id}
-            isDragging={dragId === p.id}
-            onPointerDownDrag={beginDrag}
-            // 색 구분을 끄면 여기서 NO_COLOR로 갈아 끼운다. ProjectItem은 받은 색을 그리기만
-            // 하므로 그쪽도 project-color.ts도 건드릴 필요가 없다(계산은 계속 돌지만 Map 조회
-            // 하나라 무시할 비용이고, 껐다 켤 때 재계산 깜빡임이 없다).
-            color={projectColorsOn ? (colors.get(p.name) ?? NO_COLOR) : NO_COLOR}
-          />
+        {(tagGroups ?? [{ tag: null, projects: orderedProjects }]).map((g) => (
+          <div key={g.tag ?? ""}>
+            {tagGroups && (
+              <div className="flex items-center gap-1 px-3 pb-0.5 pt-2 text-[11px] font-semibold text-fg-dim">
+                <Tag size={11} className="shrink-0" />
+                <span className="truncate">
+                  {g.tag ?? msg.shell.projectList.untaggedGroup}
+                </span>
+              </div>
+            )}
+            {g.projects.map((p) => (
+              <ProjectItem
+                key={p.id}
+                project={p}
+                selected={p.id === selectedProjectId}
+                onSelect={selectProject}
+                onRemove={handleRemove}
+                onContextMenu={handleItemContextMenu}
+                isOver={overId === p.id && dragId !== p.id}
+                isDragging={dragId === p.id}
+                // 태그별 보기에서는 끌어서 정렬을 끈다 — 묶음을 넘는 드롭이 태그를 바꾸는지 순서만
+                // 바꾸는지 모호하다. 순서는 "맨 위로 올리기"나 묶음을 끈 뒤 끌어서 바꾼다.
+                onPointerDownDrag={tagGroups ? undefined : beginDrag}
+                // 색 구분을 끄면 여기서 NO_COLOR로 갈아 끼운다. ProjectItem은 받은 색을 그리기만
+                // 하므로 그쪽도 project-color.ts도 건드릴 필요가 없다(계산은 계속 돌지만 Map 조회
+                // 하나라 무시할 비용이고, 껐다 켤 때 재계산 깜빡임이 없다).
+                color={projectColorsOn ? (colors.get(p.name) ?? NO_COLOR) : NO_COLOR}
+              />
+            ))}
+          </div>
         ))}
         {/* 맨 끝에 삽입할 때의 표시선 */}
         {dragId && overId === null && (
@@ -486,8 +574,8 @@ export function ProjectList() {
           style={{
             left: Math.min(menu.x, window.innerWidth - 190),
             // 항목이 늘면 이 상수도 같이 늘려야 한다 — 안 그러면 마지막 항목이 화면 밖으로 나간다
-            // (항목 하나 ≈ 30px · 지금 11~12개 + 구분선 3개).
-            top: Math.min(menu.y, window.innerHeight - 340),
+            // (항목 하나 ≈ 30px · 지금 13~14개 + 구분선 3개).
+            top: Math.min(menu.y, window.innerHeight - 400),
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -516,6 +604,20 @@ export function ProjectList() {
             icon={StickyNote}
             label={msg.shell.projectList.menuNotes}
             onClick={() => handleMemo(menu.project)}
+          />
+          <MenuItem
+            icon={Tag}
+            label={msg.shell.projectList.menuTags}
+            onClick={() => {
+              setTagsFor(menu.project);
+              setMenu(null);
+            }}
+          />
+          <MenuItem
+            icon={ArrowUpToLine}
+            label={msg.shell.projectList.menuMoveToTop}
+            disabled={manualTopId === menu.project.id && !sortByChanges}
+            onClick={() => handleMoveToTop(menu.project)}
           />
           <div className="my-1 border-t border-edge" />
           <MenuItem
@@ -573,6 +675,14 @@ export function ProjectList() {
             }}
           />
         </div>
+      )}
+
+      {tagsFor && (
+        <ProjectTagsDialog
+          project={tagsFor}
+          allProjects={projects ?? []}
+          onClose={() => setTagsFor(null)}
+        />
       )}
 
       <ResizeHandle onMouseDown={startResize} />

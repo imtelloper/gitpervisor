@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::ipc::{Request, Response};
 use tauri::AppHandle;
 
 use super::favorites::ftyp_is_avif;
@@ -21,7 +21,7 @@ use crate::error::{ErrorCode, IpcError};
 use crate::i18n::{text_files, text_git_net};
 use crate::state;
 
-const NOTE_IMAGES_DIR: &str = "note-images";
+pub(super) const NOTE_IMAGES_DIR: &str = "note-images";
 const ORPHAN_DIR: &str = "orphan";
 const MAX_NOTE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const ORPHAN_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -50,7 +50,7 @@ fn save_err(e: impl std::fmt::Display) -> IpcError {
     IpcError::new(ErrorCode::Io, text_git_net::data_save_failed(text_git_net::data_label_note_image(), e))
 }
 
-/// 본문은 `InvokeBody::Raw`(AVIF 바이트), id 는 헤더 — `write_file_raw` 와 같은 방식.
+/// 본문은 AVIF 바이트(`request_body_bytes`), id 는 헤더 — `write_file_raw` 와 같은 방식.
 #[tauri::command]
 pub async fn note_image_put(app: AppHandle, request: Request<'_>) -> Result<(), IpcError> {
     let id = request
@@ -60,10 +60,9 @@ pub async fn note_image_put(app: AppHandle, request: Request<'_>) -> Result<(), 
         .unwrap_or_default()
         .to_owned();
     checked_id(&id)?;
-    let InvokeBody::Raw(body) = request.body() else {
+    let Some(body) = super::raw_file::request_body_bytes(request.body()) else {
         return Err(IpcError::new(ErrorCode::Io, text_git_net::note_image_body_required()));
     };
-    let body = body.clone();
     let dir = images_dir(&app)?;
     tokio::task::spawn_blocking(move || put_note_image_at(&dir, &id, &body))
         .await

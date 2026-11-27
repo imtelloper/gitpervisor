@@ -14,6 +14,7 @@ import {
   Table2,
   Trash2,
   Unplug,
+  Workflow,
   Zap,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -31,6 +32,7 @@ import {
   useTableMeta,
 } from "../../queries";
 import { dbKey, useDb } from "../../stores/db";
+import { useErd } from "../../stores/erd";
 import { useUi } from "../../stores/ui";
 import { ResizeHandle } from "../common/ResizeHandle";
 import { MenuItem } from "../workspace/TerminalPane";
@@ -322,10 +324,12 @@ function CollNode({
 
 function DatabaseNode({
   connId,
+  connName,
   database,
   engine,
 }: {
   connId: string;
+  connName: string;
   database: string;
   engine: DbEngine;
 }) {
@@ -336,7 +340,8 @@ function DatabaseNode({
   const dropTables = useDropDbTables(connId, database);
   const [sel, setSel] = useState<Set<string>>(() => new Set());
   const anchor = useRef<string | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  // tables = 테이블 우클릭(삭제), db = DB 행 우클릭(ERD 보기·추가)
+  const [menu, setMenu] = useState<{ x: number; y: number; kind: "tables" | "db" } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -378,9 +383,14 @@ function DatabaseNode({
         anchor.current = coll;
         setSel(new Set([coll]));
       }
-      setMenu({ x: e.clientX, y: e.clientY });
+      setMenu({ x: e.clientX, y: e.clientY, kind: "tables" });
     },
   });
+
+  const openErd = (mode: "view" | "add") => {
+    setMenu(null);
+    void useErd.getState().openFromDb({ id: connId, name: connName }, database, mode);
+  };
 
   const confirmDrop = () => {
     setMenu(null);
@@ -402,6 +412,15 @@ function DatabaseNode({
     <>
       <div
         onClick={() => toggleDb(connId, database, engine)}
+        // ERD 는 테이블·FK 가 있는 SQL 엔진만 — Mongo·Redis 는 메뉴 자체를 띄우지 않는다.
+        onContextMenu={
+          isSqlEngine(engine)
+            ? (e) => {
+                e.preventDefault();
+                setMenu({ x: e.clientX, y: e.clientY, kind: "db" });
+              }
+            : undefined
+        }
         style={{ paddingLeft: 24 }}
         className="flex cursor-pointer items-center gap-1 whitespace-nowrap py-0.5 pr-2 hover:bg-raised"
       >
@@ -433,15 +452,22 @@ function DatabaseNode({
       {menu && (
         <div
           ref={menuRef}
-          style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - 48) }}
+          style={{ left: Math.min(menu.x, window.innerWidth - 220), top: Math.min(menu.y, window.innerHeight - (menu.kind === "db" ? 76 : 48)) }}
           className="fixed z-50 min-w-[180px] rounded border border-edge bg-panel py-1 text-[12px] shadow-lg"
         >
-          <MenuItem
-            icon={<Trash2 size={13} />}
-            label={msg.db.sidebar.dropTables(sel.size)}
-            danger
-            onClick={confirmDrop}
-          />
+          {menu.kind === "db" ? (
+            <>
+              <MenuItem icon={<Workflow size={13} />} label={msg.erd.entry.dbMenuView} onClick={() => openErd("view")} />
+              <MenuItem icon={<Plus size={13} />} label={msg.erd.entry.dbMenuAdd} onClick={() => openErd("add")} />
+            </>
+          ) : (
+            <MenuItem
+              icon={<Trash2 size={13} />}
+              label={msg.db.sidebar.dropTables(sel.size)}
+              danger
+              onClick={confirmDrop}
+            />
+          )}
         </div>
       )}
       {expanded && isSqlEngine(engine) && (
@@ -576,6 +602,7 @@ function ConnNode({ conn }: { conn: DbConnection }) {
             <DatabaseNode
               key={db}
               connId={conn.id}
+              connName={conn.name}
               database={db}
               engine={conn.engine}
             />

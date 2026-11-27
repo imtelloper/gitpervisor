@@ -4,15 +4,18 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsLeft,
+  ClipboardCopy,
   ClipboardPaste,
   Copy,
   CopyPlus,
+  Database,
   ExternalLink,
   FilePlus,
   FolderPlus,
   Globe,
   Image as ImageIcon,
   ImageDown,
+  Info,
   Link,
   Pencil,
   PencilLine,
@@ -35,7 +38,7 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { fmtDate, fmtDateTime, fmtInt } from "../../i18n/format-locale";
 import { currentMessages, useMessages } from "../../i18n/ui-language";
-import { copyWithToast } from "../../lib/clipboard";
+import { copyFilesWithToast, copyWithToast } from "../../lib/clipboard";
 import { fileIcon, folderIcon } from "../../lib/file-icon";
 import {
   bytesToBase64,
@@ -60,6 +63,7 @@ import { logFatal } from "../../lib/logging";
 import type { ChangeKind, DirEntry, FileChange, RepoStatus, TreeKindFile } from "../../lib/ipc";
 import { isHtml, isImage, isVideo } from "../../lib/language-map";
 import { joinPath, parentDir, validateEntryName } from "../../lib/path";
+import { isSqliteFileName, openSqliteFile } from "../../lib/sqlite-file";
 import { collectDropped, droppedSources, importDropped, type DroppedItem, type ImportResult } from "../../lib/treeImport";
 import { usePanelCollapsed, usePanelHeight, usePanelWidth } from "../../lib/use-panel-width";
 import {
@@ -94,6 +98,7 @@ import { CollapsedPanelStrip } from "../common/CollapsedPanelStrip";
 import { DragGhost, type DragGhostHandle } from "../common/DragGhost";
 import { ProjectLogo } from "../common/ProjectLogo";
 import { ResizeHandle } from "../common/ResizeHandle";
+import { PathPropertiesDialog, type PropsTarget, usePathProperties } from "./PathPropertiesDialog";
 
 const INDENT = 12;
 
@@ -595,11 +600,14 @@ function MenuItem({
   label,
   onClick,
   danger,
+  hint,
 }: {
   icon: typeof Copy;
   label: string;
   onClick: () => void;
   danger?: boolean;
+  /** 오른쪽 끝의 흐린 글씨(예: 속성 옆 파일 크기). */
+  hint?: string;
 }) {
   return (
     <button
@@ -612,6 +620,7 @@ function MenuItem({
     >
       <Icon size={14} className="shrink-0" />
       {label}
+      {hint && <span className="ml-auto pl-4 text-[11px] tabular-nums text-fg-dim">{hint}</span>}
     </button>
   );
 }
@@ -668,6 +677,12 @@ export function FileTreePanel({
   const pasteInto = (m: { path: string; isDir: boolean }) => pasteFiles.mutate(m.isDir ? m.path : parentDir(m.path));
   const pasteRef = useRef(pasteInto);
   pasteRef.current = pasteInto;
+  // 붙여넣기는 OS 클립보드의 파일 목록을 읽는다 — 트리에 "파일로 복사"가 없어서 트리에서 Ctrl+C 한 파일을 붙이면
+  // 클립보드에 파일이 없어 실패했다(사용자 제보 2026-11-27). 폴더 창 ⌘C 와 같은 문으로 파일을 올린다.
+  const copyFilesOf = (m: { path: string }) => copyFilesWithToast(deleteTargetsOf(m.path, treeSel).map(absOf));
+  const copyRef = useRef(copyFilesOf);
+  copyRef.current = copyFilesOf;
+  const [propsTarget, setPropsTarget] = useState<PropsTarget | null>(null);
   const saveImage = useSaveImage(projectId);
   const setLogo = useSetProjectLogo();
   const qc = useQueryClient();
@@ -766,10 +781,16 @@ export function FileTreePanel({
     };
     const onKey = (e: KeyboardEvent) => {
       // Ctrl/⌘+V = 탐색기에서 복사한 파일을 마지막으로 누른 행(폴더면 그 안, 파일이면 같은 폴더)에 붙여넣기 — F2 와 같은 판정.
-      const paste = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === "KeyV";
-      if ((!paste && e.key !== "F2") || (!paste && (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)) || e.defaultPrevented) return;
+      // Ctrl/⌘+C = 그 행(멀티선택에 들어 있으면 선택 전체)을 파일로 클립보드에.
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
+      const paste = mod && e.code === "KeyV";
+      const copyKey = mod && e.code === "KeyC";
+      const chord = paste || copyKey;
+      if ((!chord && e.key !== "F2") || (!chord && (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)) || e.defaultPrevented) return;
       const t = e.target instanceof HTMLElement ? e.target : null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      // 화면 글자를 끌어 고른 채라면 그 글자 복사가 먼저다.
+      if (copyKey && window.getSelection()?.toString()) return;
       if (selectBlockingOverlay(useUi.getState())) return;
       const r = lastRowRef.current;
       // 그사이 목록이 바뀌어 그 행이 사라졌으면(삭제·폴더 접힘) 옛 경로를 고치지 않는다.
@@ -778,6 +799,7 @@ export function FileTreePanel({
       if (!(treeRef.current?.querySelector(sel) || kindRef.current?.querySelector(sel))) return;
       e.preventDefault();
       if (paste) pasteRef.current(r);
+      else if (copyKey) copyRef.current(r);
       else renameRef.current(r);
     };
     // 캡처 — 행의 onPointerDown(드래그 시작)이 막아도 "누른 곳"은 기록돼야 한다.
@@ -1540,6 +1562,8 @@ export function FileTreePanel({
     [treeSel],
   );
   const menuDeleteCount = menu && !menu.root ? deleteTargetsOf(menu.path, treeSel).length : 1;
+  // 파일 크기는 메뉴를 여는 순간 stat 한 번 — 폴더 합계는 비싸서 속성 대화상자에서만 걷는다.
+  const menuProps = usePathProperties(projectId, menu && !menu.isDir && !menu.root ? menu.path : null);
   const showBatch =
     !!menu &&
     !menu.isDir &&
@@ -1736,6 +1760,18 @@ export function FileTreePanel({
                   setMenu(null);
                 }}
               />
+              {!menu.isDir && isSqliteFileName(menu.name) && (
+                <MenuItem
+                  icon={Database}
+                  label={msg.tree.menu.openAsSqlite}
+                  onClick={() => {
+                    void openSqliteFile(qc, projectId, absOf(menu.path));
+                    setMenu(null);
+                    // 모달 트리 뒤에 DB 탭이 열리므로 모달을 닫아 보이게 한다(패널 변형엔 onClose 가 없다).
+                    onClose?.();
+                  }}
+                />
+              )}
               <div className="my-1 border-t border-edge/60" />
               {showBatch && (
                 <>
@@ -1817,6 +1853,14 @@ export function FileTreePanel({
                 onClick={() => newFolder(menu)}
               />
               <MenuItem
+                icon={ClipboardCopy}
+                label={menuDeleteCount > 1 ? msg.tree.menu.copyMany(menuDeleteCount) : msg.tree.menu.copy}
+                onClick={() => {
+                  copyFilesOf(menu);
+                  setMenu(null);
+                }}
+              />
+              <MenuItem
                 icon={ClipboardPaste}
                 label={msg.tree.menu.paste}
                 onClick={() => {
@@ -1859,9 +1903,22 @@ export function FileTreePanel({
                 label={msg.tree.menu.copyName}
                 onClick={() => copy(menu.name, msg.tree.toast.copyNameDone)}
               />
+              <div className="my-1 border-t border-edge/60" />
+              <MenuItem
+                icon={Info}
+                label={msg.tree.menu.properties}
+                hint={!menu.isDir && menuProps.data ? formatBytes(menuProps.data.size) : undefined}
+                onClick={() => {
+                  setPropsTarget({ path: menu.path, name: menu.name, isDir: menu.isDir });
+                  setMenu(null);
+                }}
+              />
             </>
           )}
         </div>
+      )}
+      {propsTarget && (
+        <PathPropertiesDialog projectId={projectId} target={propsTarget} onClose={() => setPropsTarget(null)} />
       )}
     </div>
   );

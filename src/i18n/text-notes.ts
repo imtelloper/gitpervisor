@@ -37,6 +37,10 @@ const ko = {
     imageMissing: "이미지 없음",
     imageTooLarge: (maxMb: number) => `이미지가 너무 큽니다(최대 ${maxMb}MB)`,
     imageInsertFailed: (id: string, reason: string) => `이미지를 넣지 못했습니다(${id}): ${reason}`,
+    rowMenuSetCategory: "카테고리 지정",
+    rowMenuCopyLink: "메모 링크 복사",
+    rowMenuDelete: "삭제",
+    linkCopied: "메모 링크를 복사했습니다 — Claude Code·Codex 에 붙여 넣으면 메모를 읽고 작업합니다",
   },
   globalMemo: {
     scopeLabel: "전역 메모",
@@ -97,6 +101,10 @@ export const notesText = defineText(ko, {
       imageMissing: "Image missing",
       imageTooLarge: (maxMb: number) => `The image is too large (max ${maxMb}MB)`,
       imageInsertFailed: (id: string, reason: string) => `Could not insert the image (${id}): ${reason}`,
+      rowMenuSetCategory: "Set category",
+      rowMenuCopyLink: "Copy note link",
+      rowMenuDelete: "Delete",
+      linkCopied: "Copied the note link — paste it into Claude Code or Codex to have it read the note",
     },
     globalMemo: {
       scopeLabel: "Global notes",

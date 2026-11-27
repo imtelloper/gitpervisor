@@ -1,4 +1,4 @@
-import { attachConsole, error as logError } from "@tauri-apps/plugin-log";
+import { attachConsole, error as logError, warn as logWarn } from "@tauri-apps/plugin-log";
 
 let installed = false;
 
@@ -10,6 +10,15 @@ export function setupErrorLogging() {
   if (installed) return;
   installed = true;
   void attachConsole().catch(() => {});
+
+  // Tauri 는 커스텀 프로토콜 IPC 가 한 번 실패하면 그 창을 postMessage 로 영구 전환하고, 이유를 console.warn 으로만 남긴다
+  // (raw 바이트 IPC 가 숫자 배열로 바뀌는 원인 — DOCS/TROUBLESHOOTING.md). 그 한 줄을 로그 파일로도 보낸다.
+  const consoleWarn = console.warn.bind(console);
+  console.warn = (...args: unknown[]) => {
+    consoleWarn(...args);
+    if (typeof args[0] === "string" && args[0].startsWith("IPC custom protocol failed"))
+      void logWarn(`[ipc-fallback] ${location.href}${args.map(String).join(" ")}`).catch(() => {});
+  };
 
   window.addEventListener("error", (e) => {
     const stack = (e.error as { stack?: string } | undefined)?.stack ?? "";

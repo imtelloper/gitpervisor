@@ -14,6 +14,25 @@ const DRAG_IDS = { a: "gpv-e2e-memo-a", b: "gpv-e2e-memo-b", c: "gpv-e2e-memo-c"
 const NEW_ID = "gpv-e2e-memo-d";
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
+// 메모 링크(write_memo_link) — memo-links/<id>.md 의 절대 경로. id 가 곧 파일 이름이라 UUID 만 받는다.
+async function memoLinkBlock({ cdp, r, fix }) {
+  const LINK_ID = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+  try {
+    await cdp.invoke("add_memo", { projectId: fix.projectId, memoId: LINK_ID });
+    await cdp.invoke("update_memo", { projectId: fix.projectId, memoId: LINK_ID, text: "link e2e" });
+    const path = await cdp.invoke("write_memo_link", { projectId: fix.projectId, memoId: LINK_ID });
+    r.check(
+      "write_memo_link: memo-links/<id>.md 절대 경로",
+      typeof path === "string" && /[\\/]memo-links[\\/]/.test(path) && path.endsWith(`${LINK_ID}.md`),
+      path,
+    );
+    const bad = await cdp.try("write_memo_link", { projectId: fix.projectId, memoId: "../gpv-e2e-escape" });
+    r.check("write_memo_link: UUID 가 아닌 id 는 거절", bad?.ok === false, JSON.stringify(bad));
+  } finally {
+    await cdp.try("delete_memo", { projectId: fix.projectId, memoId: LINK_ID });
+  }
+}
+
 export async function run({ cdp, report: r, fix }) {
   try {
   // ── add_memo ──
@@ -39,6 +58,7 @@ export async function run({ cdp, report: r, fix }) {
     await cdp.try("delete_memo", { projectId: fix.projectId, memoId: MEMO_ID });
   }
 
+  await memoLinkBlock({ cdp, r, fix });
   await reorderBlock({ cdp, r, fix });
   await mdModeBlock({ cdp, r, fix });
   await sortCategoryBlock({ cdp, r, fix });

@@ -45,6 +45,20 @@ const ko = {
   controlDone: (action: string, name: string) => `${name}: ${action} 완료`,
   startTypeDone: (name: string, type: string) => `${name}: 시작 유형을 '${type}'(으)로 바꿨습니다`,
   retryElevated: "관리자 권한으로 다시 시도",
+  columnTags: "태그",
+  tagFilterAll: "전체",
+  assignTags: "태그 지정…",
+  assignTagsTitle: (n: number) => (n === 1 ? "태그 지정" : `서비스 ${n}개 태그 지정`),
+  assignTagsLabel: "쉼표로 구분합니다. 고른 서비스에 공통으로 붙은 태그를 이 값으로 바꿉니다(비우면 지움).",
+  assignTagsPlaceholder: "예: 개발, DB",
+  tagsSaveFailed: (err: string) => `태그를 저장하지 못했습니다: ${err}`,
+  selectedCount: (n: number) => `${n}개 선택`,
+  clearSelection: "선택 해제",
+  confirmBatch: (action: string, n: number) => `서비스 ${n}개를 ${action}할까요?`,
+  batchMore: (n: number) => `…외 ${n}개`,
+  batchDone: (action: string, n: number) => `서비스 ${n}개: ${action} 완료`,
+  batchFailed: (action: string, failed: number, total: number) =>
+    `${action}: ${total}개 중 ${failed}개 실패`,
 };
 
 export const pccareServicesText = defineText(ko, {
@@ -91,5 +105,20 @@ export const pccareServicesText = defineText(ko, {
     controlDone: (action: string, name: string) => `${name}: ${action} done`,
     startTypeDone: (name: string, type: string) => `${name}: startup type set to '${type}'`,
     retryElevated: "Retry as administrator",
+    columnTags: "Tags",
+    tagFilterAll: "All",
+    assignTags: "Set tags…",
+    assignTagsTitle: (n: number) => (n === 1 ? "Set tags" : `Set tags on ${n} services`),
+    assignTagsLabel:
+      "Comma-separated. Replaces the tags shared by the selected services (leave empty to remove them).",
+    assignTagsPlaceholder: "e.g. dev, DB",
+    tagsSaveFailed: (err: string) => `Failed to save tags: ${err}`,
+    selectedCount: (n: number) => `${n} selected`,
+    clearSelection: "Clear selection",
+    confirmBatch: (action: string, n: number) => `${action} ${n} services?`,
+    batchMore: (n: number) => `…and ${n} more`,
+    batchDone: (action: string, n: number) => `${n} services: ${action} done`,
+    batchFailed: (action: string, failed: number, total: number) =>
+      `${action}: ${failed} of ${total} failed`,
   },
 });

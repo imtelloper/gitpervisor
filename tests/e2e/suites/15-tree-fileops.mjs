@@ -1,6 +1,6 @@
 // 트리 파일 작업 커맨드 — create_dir(새 폴더) / delete_path(삭제) / write_file_bytes(이미지
 // 변환·편집 저장). 픽스처 레포에서 invoke + 디스크 반영/경로 탈출 차단을 단언하고, 잔여는 정리한다.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const name =
@@ -503,6 +503,46 @@ export async function run({ cdp, report: r, fix }) {
     await sleep(300);
     const pn = await cdp.eval(`window.__gpv.ui.getState().prompt`);
     r.check("F2: 트리 밖을 누른 뒤에는 창이 열리지 않는다", pn === null, J(pn));
+
+    // ── Ctrl+C → 같은 자리 Ctrl+V = 새 이름 사본, 원본 그대로 (사용자 제보 2026-11-27) ──
+    // 트리에 "파일로 복사"가 없어 클립보드에 파일이 안 올라가고, 붙여넣기는 "클립보드에 파일이 없습니다"로 끝났다.
+    // 실제 OS 클립보드를 탄다(fav_copy_files → paste_clipboard_files) — 화면이 잠겨 있으면 클립보드가 막혀 빨갛다(52 와 같은 조건).
+    const BYTES = "same-bytes\r\n";
+    const COPY = `${DIR}/target - 복사본.txt`;
+    await cdp.try("write_file", { ...P(FILE), content: BYTES });
+    const chord = (code) =>
+      cdp.eval(`(()=>{ document.body.dispatchEvent(new KeyboardEvent('keydown', { key: ${J(code.slice(3).toLowerCase())}, code: ${J(code)}, ctrlKey: true, bubbles: true, cancelable: true }));
+        return true; })()`);
+    await press(FILE_ROW);
+    await chord("KeyC");
+    await sleep(600);
+    await chord("KeyV");
+    let copied = false;
+    for (let i = 0; i < 25 && !copied; i++) {
+      copied = has(COPY);
+      if (!copied) await sleep(200);
+    }
+    r.check(
+      "Ctrl+C → 같은 폴더 Ctrl+V: 'target - 복사본.txt' 생성 · 원본·사본 바이트 그대로",
+      copied && readFileSync(join(fix.repo, FILE), "utf8") === BYTES && readFileSync(join(fix.repo, COPY), "utf8") === BYTES,
+      copied ? "(생성됨)" : "(사본 없음)",
+    );
+
+    // ── 속성 (path_properties / path_dir_stats) ──
+    const prop = await cdp.try("path_properties", P(FILE));
+    r.check(
+      "path_properties: 파일 크기·종류",
+      prop.ok && prop.r.size === BYTES.length && !prop.r.isDir && typeof prop.r.modifiedMs === "number",
+      prop.ok ? J(prop.r) : prop.code,
+    );
+    const propEsc = await cdp.try("path_properties", P("../escape.txt"));
+    r.check("path_properties: '..' 경로 거부", !propEsc.ok, propEsc.code || "(ok?)");
+    const stats = await cdp.try("path_dir_stats", { ...P(DIR), job: 7 });
+    r.check(
+      "path_dir_stats: 하위 파일 수·합계",
+      stats.ok && stats.r.files === (copied ? 2 : 1) && stats.r.dirs === 0 && stats.r.bytes === BYTES.length * (copied ? 2 : 1),
+      stats.ok ? J(stats.r) : stats.code,
+    );
   } finally {
     await closePromptSafe(cdp);
     await cdp.try("delete_path", P(DIR));

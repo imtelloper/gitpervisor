@@ -1,6 +1,7 @@
 // DB 탐색기 — db_list/save/delete_connection + connect 오류분류(죽은 포트). 서버 불필요 경로 우선.
 // SQLite(파일 기반)는 서버 없이 실통합 검증한다. 로컬 MongoDB(27017)/MSSQL(1433) 가 떠 있으면
 // connect→databases 까지 추가 검증(없으면 SKIP).
+import { writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 
@@ -117,6 +118,51 @@ export async function run({ cdp, report: r, fix }) {
     await cdp.try("db_disconnect", { id: SQLITE_ID });
   }
   await cdp.invoke("db_delete_connection", { id: SQLITE_ID });
+
+  // ── 파일 트리 우클릭 "SQLite로 열기"(src/lib/sqlite-file.ts) — 메뉴가 부르는 함수를 페이지에서 import 해 부른다.
+  //    같은 파일은 몇 번 눌러도(구분자·대소문자가 달라도) 접속 하나 · 읽기 전용 · 테이블이 조회된다 ·
+  //    SQLite 가 아닌 .db 는 방금 만든 접속이 남지 않는다. prod 창엔 vite 모듈이 없어 건너뛴다.
+  if (await cdp.eval("!!window.__gpv?.ui").catch(() => false)) {
+    const J = JSON.stringify;
+    const norm = (p) => p.replace(/\\/g, "/").toLowerCase();
+    const forFile = async (abs) =>
+      ((await cdp.invoke("db_list_connections")) || []).filter((c) => c.engine === "sqlite" && norm(c.database || "") === norm(abs));
+    const openFile = (abs) =>
+      cdp.eval(
+        `(async()=>{ try { const m = await import("/src/lib/sqlite-file.ts"); await m.openSqliteFile(window.__gpv.queryClient, ${J(fix.projectId)}, ${J(abs)}); return "ok"; } catch (e) { return "ERR " + (e?.message || e); } })()`,
+        { timeoutMs: 60000 },
+      );
+    const notDb = join(fix.repo, "e2e-not-sqlite.db");
+    writeFileSync(notDb, "this is not a sqlite database\n".repeat(40));
+    try {
+      const o1 = await openFile(dbFile);
+      // 두 번째는 구분자(와 Windows 면 대소문자)를 바꿔 부른다 — 같은 파일로 알아봐야 한다.
+      const alt = dbFile.replace(/\\/g, "/");
+      const o2 = await openFile(process.platform === "win32" ? alt.toUpperCase() : alt);
+      const conns = await forFile(dbFile);
+      r.check("SQLite로 열기: 두 번 눌러도 접속 하나", o1 === "ok" && o2 === "ok" && conns.length === 1, J({ o1, o2, n: conns.length }));
+      const c = conns[0];
+      r.check("SQLite로 열기: 새 접속은 읽기 전용 · 이름 = 파일 이름", !!c && c.readOnly === true && c.name.startsWith("e2e-sqlite.db"), J(c));
+      if (c) {
+        const tb = await cdp.try("db_tables", { id: c.id, database: "main" }, { timeoutMs: 12000 });
+        r.check("SQLite로 열기: 테이블 조회", tb.ok && (tb.r || []).includes("t"), J(tb.r ?? tb.code));
+        const st = await cdp.eval(
+          `(async()=>{ const { useDb } = await import("/src/stores/db.ts"); const s = useDb.getState(); return { connected: s.connectedIds.includes(${J(c.id)}), expanded: s.expandedConns.includes(${J(c.id)}), db: s.expandedDbs.some((k) => k.startsWith(${J(c.id)}) && k.endsWith("main")) }; })()`,
+        );
+        r.check("SQLite로 열기: 사이드바에 접속·main 이 펼쳐진다", st?.connected && st?.expanded && st?.db, J(st));
+        await cdp.try("db_disconnect", { id: c.id });
+        await cdp.invoke("db_delete_connection", { id: c.id });
+        await cdp.eval(`(async()=>{ const { useDb } = await import("/src/stores/db.ts"); useDb.getState().onConnectionRemoved(${J(c.id)}); })()`).catch(() => {});
+      }
+      const o3 = await openFile(notDb);
+      const left = await forFile(notDb);
+      r.check("SQLite로 열기: SQLite 가 아닌 .db → 접속이 남지 않는다", o3 === "ok" && left.length === 0, J({ o3, left: left.map((x) => x.id) }));
+      for (const x of left) await cdp.try("db_delete_connection", { id: x.id });
+    } finally {
+      await cdp.eval(`window.__gpv.terminals.getState().closeDbTab(${J(fix.projectId)})`).catch(() => {});
+      await cdp.eval(`window.__gpv.queryClient.invalidateQueries({ queryKey: ["db-connections"] })`).catch(() => {});
+    }
+  }
 
   // ── Redis 실통합 (로컬 6379 가용 시 — 키는 gpv:e2e:* 네임스페이스 후 정리) ──
   if (await portOpen(6379)) {

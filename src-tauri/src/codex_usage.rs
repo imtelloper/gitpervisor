@@ -9,7 +9,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::claude_usage::{AgentUsage, UsageWindow};
+use crate::claude_usage::{file_stamp, stamp_changed, AgentUsage, UsageWindow};
+use crate::codex_sessions::codex_home;
 #[cfg(not(windows))]
 use crate::tools::runner::{find_in_wellknown_dirs, find_on_path};
 
@@ -24,15 +25,21 @@ struct Cache {
     /// 마지막 성공 — 한 번 실패했다고 지우지 않는다. 오래되면 프론트가 숨긴다(updated_at).
     usage: Option<AgentUsage>,
     last_err: Option<String>,
+    /// `auth.json` 의 크기·수정 시각 — app-server 는 조회마다 새로 띄워 자격 증명을 새로 읽지만, 캐시가 옛 계정 값을 쥐고 있다.
+    stamp: Option<String>,
 }
 
-static CACHE: Mutex<Cache> = Mutex::const_new(Cache { next: None, usage: None, last_err: None });
+static CACHE: Mutex<Cache> = Mutex::const_new(Cache { next: None, usage: None, last_err: None, stamp: None });
 
 /// 예전엔 실패(시간 초과·오류 응답) 한 번에 마지막 값을 None 으로 덮고 3분을 쉬어서, 상단 Codex 사용량이 가끔 통째로
 /// 사라졌다(2026-11-19 사용자 지적). 지금은 마지막 성공을 들고 있고 실패는 30초 뒤 다시 묻는다.
 #[tauri::command(async)]
 pub async fn codex_usage() -> Option<AgentUsage> {
     let mut cache = CACHE.lock().await;
+    let stamp = codex_home().map_or_else(|| "no home dir".to_string(), |h| file_stamp(&h.join("auth.json")));
+    if observe_auth_stamp(&mut cache, stamp) {
+        log::info!("[codex-usage] 로그인 정보(auth.json)가 바뀌어(로그아웃·계정 전환·토큰 갱신) 사용량 캐시를 비우고 다시 조회한다");
+    }
     if cache.next.is_none_or(|t| Instant::now() >= t) {
         let got = tokio::time::timeout(Duration::from_secs(10), read_usage())
             .await
@@ -40,6 +47,18 @@ pub async fn codex_usage() -> Option<AgentUsage> {
         apply_fetch(&mut cache, got, Instant::now());
     }
     cache.usage.clone()
+}
+
+/// `codex logout` 뒤엔 조회가 실패해 마지막 성공(옛 계정)을 계속 보였고, 다른 계정 login 뒤에도 TTL 동안 옛 값이 남았다.
+/// 키링 저장(`cli_auth_credentials_store = "keyring"`)이면 auth.json 이 없어 표식이 늘 같다 — 그땐 예전처럼 TTL 뒤에 따라간다.
+fn observe_auth_stamp(cache: &mut Cache, stamp: String) -> bool {
+    if !stamp_changed(&mut cache.stamp, stamp) {
+        return false;
+    }
+    cache.next = None;
+    cache.usage = None;
+    cache.last_err = None;
+    true
 }
 
 fn apply_fetch(cache: &mut Cache, got: Result<AgentUsage, String>, now: Instant) {
@@ -163,7 +182,7 @@ mod tests {
     /// 사용자 보고(2026-11-19): 한 번 실패하면 Codex 사용량이 3분 동안 사라졌다.
     #[test]
     fn codex_usage_failure_keeps_last_value_and_retries_soon() {
-        let mut c = Cache { next: None, usage: None, last_err: None };
+        let mut c = Cache { next: None, usage: None, last_err: None, stamp: None };
         let t0 = Instant::now();
         apply_fetch(&mut c, Ok(usage(5.0)), t0);
         assert_eq!(c.next, Some(t0 + TTL));
@@ -174,6 +193,18 @@ mod tests {
         apply_fetch(&mut c, Ok(usage(7.0)), t1 + RETRY);
         assert_eq!(c.usage.as_ref().map(|u| u.windows[0].used_percentage), Some(7.0));
         assert!(c.last_err.is_none());
+    }
+
+    #[test]
+    fn codex_usage_login_change_drops_old_account_value() {
+        let mut c = Cache { next: None, usage: None, last_err: None, stamp: None };
+        let t0 = Instant::now();
+        assert!(!observe_auth_stamp(&mut c, "10:t0".into()), "첫 관찰은 바뀜이 아니다");
+        apply_fetch(&mut c, Ok(usage(46.0)), t0);
+        assert!(!observe_auth_stamp(&mut c, "10:t0".into()));
+        assert!(c.usage.is_some() && c.next == Some(t0 + TTL), "그대로면 TTL 을 지킨다");
+        assert!(observe_auth_stamp(&mut c, "missing".into()), "codex logout");
+        assert!(c.usage.is_none() && c.next.is_none(), "옛 계정 값을 버리고 바로 다시 묻는다");
     }
 
     #[test]

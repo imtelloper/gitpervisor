@@ -10,6 +10,7 @@ import type { ProcSortKey, ProcessSample } from "../../lib/ipc";
 import { useProcessSnapshot, useSettings } from "../../queries";
 import { useUi } from "../../stores/ui";
 import { ConfirmHost } from "../common/ConfirmDialog";
+import { PromptHost } from "../common/PromptDialog";
 import { Toasts } from "../common/Toast";
 import { FloatTitleBar } from "../FloatTitleBar";
 import { DiskUsageView } from "./DiskUsageView";
@@ -608,6 +609,7 @@ export function SysMonitorWindow() {
 
       {/* 이 창 전용 useUi 인스턴스 — 확인 모달·토스트 호스트를 여기 마운트해 재사용 */}
       <ConfirmHost />
+      <PromptHost />
       <Toasts />
     </div>
   );

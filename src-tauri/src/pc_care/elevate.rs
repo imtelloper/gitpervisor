@@ -17,6 +17,10 @@ pub(crate) enum ElevatedProgram {
     Reg,
     #[cfg(windows)]
     Regsvr32,
+    /// 이 앱 자신(current_exe)을 서비스 일괄 제어 도우미 모드로 — sc.exe 는 명령 하나에 서비스 하나라 UAC 가
+    /// 서비스마다 뜬다. 도우미가 받는 인자 형식은 pc_care/services.rs 의 HELPER_FLAG 절.
+    #[cfg(windows)]
+    ServiceBatchHelper,
     #[cfg(target_os = "linux")]
     Systemctl,
     #[cfg(target_os = "macos")]
@@ -34,6 +38,7 @@ impl ElevatedProgram {
             Self::Schtasks => "schtasks.exe",
             Self::Reg => "reg.exe",
             Self::Regsvr32 => "regsvr32.exe",
+            Self::ServiceBatchHelper => "gitpervisor",
         }
     }
 
@@ -109,11 +114,17 @@ mod imp {
     }
 
     pub(super) async fn run(program: ElevatedProgram, args: &[String]) -> Result<(), IpcError> {
-        // %SystemRoot%\System32 의 절대경로 — PATH 탐색에 맡기면 작업 폴더의 같은 이름 실행 파일이 이긴다.
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        let exe: PathBuf = PathBuf::from(root).join("System32").join(program.exe_name());
-        let params = windows_command_line(args);
         let name = program.exe_name();
+        let exe: PathBuf = match program {
+            ElevatedProgram::ServiceBatchHelper => std::env::current_exe()
+                .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?,
+            _ => {
+                // %SystemRoot%\System32 의 절대경로 — PATH 탐색에 맡기면 작업 폴더의 같은 이름 실행 파일이 이긴다.
+                let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+                PathBuf::from(root).join("System32").join(name)
+            }
+        };
+        let params = windows_command_line(args);
         tokio::task::spawn_blocking(move || run_blocking(&exe, &params, name))
             .await
             .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?

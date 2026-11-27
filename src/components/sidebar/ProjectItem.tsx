@@ -156,6 +156,17 @@ export const ProjectItem = memo(function ProjectItem({
             aria-label={msg.shell.projectItem.hasNote}
           />
         )}
+        {/* 이름 줄 끝에 둔다 — 이 줄은 overflow-hidden 이라 태그가 많아도 잘릴 뿐 행 높이가 안 튄다
+            (상태 아이콘보다 뒤라 잘리는 쪽은 태그다). */}
+        {project.tags.map((tag) => (
+          <span
+            key={tag}
+            title={tag}
+            className="max-w-20 shrink-0 truncate rounded-full border border-edge px-1.5 text-[10px] leading-4 text-fg-muted"
+          >
+            {tag}
+          </span>
+        ))}
       </div>
       <button
         title={msg.shell.projectItem.removeTitle}

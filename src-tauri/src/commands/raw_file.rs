@@ -34,6 +34,36 @@ fn too_large() -> IpcError {
     IpcError::new(ErrorCode::Io, text_files::raw_file_too_large_256mb())
 }
 
+static IPC_JSON_BYTES_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 요청 본문의 바이트 — **raw 본문을 받는 커맨드는 전부 이 길로 꺼낸다**(`raw_body_goes_through_request_body_bytes`).
+///
+/// Tauri 는 창에서 커스텀 프로토콜 IPC(fetch `ipc.localhost`)가 한 번이라도 실패하면 그 창이 살아 있는 내내
+/// `postMessage` 로 굳고(`scripts/ipc-protocol.js` 의 `customProtocolIpcFailed`), 그 경로는 `Uint8Array` 를 JSON 숫자
+/// 배열로 보낸다(`process-ipc-message-fn.js`) — `InvokeBody::Raw` 만 받으면 그 창의 바이트 업로드가 재시작 전까지
+/// 전부 실패한다(2026-11-27 "note_image_put: 이미지 바이트(raw 본문)가 필요합니다", DOCS/TROUBLESHOOTING.md).
+/// 0..=255 정수만으로 된 배열만 바이트로 받고, 그 밖의 JSON 은 None.
+pub(crate) fn request_body_bytes(body: &InvokeBody) -> Option<Vec<u8>> {
+    match body {
+        InvokeBody::Raw(bytes) => Some(bytes.clone()),
+        InvokeBody::Json(serde_json::Value::Array(items)) => {
+            let bytes = items
+                .iter()
+                .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect::<Option<Vec<u8>>>()?;
+            if !IPC_JSON_BYTES_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!(
+                    "[ipc] raw body arrived as a JSON number array ({} bytes) — this window fell back to postMessage IPC \
+                     (custom protocol fetch failed once; see the [ipc-fallback] line from the webview)",
+                    bytes.len()
+                );
+            }
+            Some(bytes)
+        }
+        InvokeBody::Json(_) => None,
+    }
+}
+
 /// 읽기 전 메타의 stamp. 파일이 아니거나 메타를 못 읽으면 None.
 #[tauri::command]
 pub async fn file_stamp(
@@ -127,7 +157,7 @@ pub async fn write_file_raw(
     request: Request<'_>,
 ) -> Result<Option<String>, IpcError> {
     let args = parse_write_headers(request.headers())?;
-    let InvokeBody::Raw(body) = request.body() else {
+    let Some(body) = request_body_bytes(request.body()) else {
         return Err(IpcError::new(ErrorCode::Io, text_files::raw_body_required()));
     };
     if body.len() as u64 > MAX_RAW_BYTES {
@@ -135,7 +165,6 @@ pub async fn write_file_raw(
     }
     let repo = project_path(&state, &args.project_id)?;
     let target = resolve_in_repo(&repo, &args.rel_path)?;
-    let body = body.clone();
     tokio::task::spawn_blocking(move || write_raw_at(&target, &body, &args))
         .await
         .map_err(|e| IpcError::new(ErrorCode::Io, text_files::raw_write_task_failed(e)))?
@@ -303,5 +332,54 @@ mod tests {
         assert_eq!(a.base_len, Some(45));
         h.insert("x-gpv-mode", HeaderValue::from_static("delete"));
         assert!(parse_write_headers(&h).is_err());
+    }
+
+    #[test]
+    fn request_body_bytes_accepts_raw_and_postmessage_byte_arrays_only() {
+        use serde_json::json;
+        // `InvokeBody::from` 으로 만든다 — 변형 이름을 직접 쓰면 아래 구조 테스트가 이 줄을 잡는다.
+        assert_eq!(request_body_bytes(&InvokeBody::from(vec![0u8, 7, 255])), Some(vec![0, 7, 255]));
+        assert_eq!(request_body_bytes(&InvokeBody::from(json!([0, 7, 255]))), Some(vec![0, 7, 255]));
+        assert_eq!(request_body_bytes(&InvokeBody::from(json!([]))), Some(vec![]));
+        for bad in [json!([256]), json!([-1]), json!([1.5]), json!(["1"]), json!([null]), json!({ "0": 1 }), json!(null), json!("AAEC")] {
+            assert_eq!(request_body_bytes(&InvokeBody::from(bad.clone())), None, "accepted {bad}");
+        }
+    }
+
+    /// 재발 방지 — raw 본문을 `InvokeBody` 의 바이트 변형으로 직접 꺼내는 커맨드는 postMessage 폴백 창에서 늘 실패한다.
+    /// 이 파일의 `request_body_bytes` 한 곳만 그 변형을 매칭해야 한다.
+    #[test]
+    fn raw_body_goes_through_request_body_bytes() {
+        fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    rs_files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let needle = format!("InvokeBody::{}(", "Raw");
+        let mut files = Vec::new();
+        rs_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 50, "source scan found too few files: {}", files.len());
+        let mut hits = Vec::new();
+        for path in files {
+            let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            // 주석 줄은 빼고 공백을 접는다 — `InvokeBody::Raw (` 처럼 쪼갠 꼴도 잡는다.
+            let folded: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .flat_map(str::chars)
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let n = folded.matches(needle.as_str()).count();
+            let allowed = usize::from(path.ends_with("commands/raw_file.rs"));
+            if n != allowed {
+                hits.push(format!("{} ({n})", path.display()));
+            }
+        }
+        assert!(hits.is_empty(), "raw 본문은 raw_file::request_body_bytes 로만 꺼낸다:\n{}", hits.join("\n"));
     }
 }

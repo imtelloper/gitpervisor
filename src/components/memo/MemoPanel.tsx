@@ -1,8 +1,9 @@
-import { ImagePlus, Plus, StickyNote, Tag, Trash2, X } from "lucide-react";
+import { ImagePlus, Link, Plus, StickyNote, Tag, Trash2, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { Components } from "react-markdown";
 
 import { useMessages } from "../../i18n/ui-language";
+import { copyWithToast } from "../../lib/clipboard";
 import { registerDraftFlush } from "../../lib/drafts";
 import { shortDate } from "../../lib/format";
 import { errorMessage, ipc, type Memo } from "../../lib/ipc";
@@ -31,6 +32,7 @@ import {
 } from "../../queries";
 import { useUi } from "../../stores/ui";
 import { MarkdownBody } from "../diff/MarkdownView";
+import { MenuItem } from "../workspace/TerminalPane";
 import { MemoCategoryMenu } from "./MemoCategoryMenu";
 import type { MemoEditorHandle } from "./MemoEditor";
 import { MemoMarkdownImage } from "./MemoMarkdownImage";
@@ -419,13 +421,57 @@ export function MemoPanel({
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
   }
-  function handleDelete() {
-    if (!active) return;
-    const idx = memos.findIndex((m) => m.id === active.id);
-    deleteMemo.mutate({ projectId: scopeId, memoId: active.id });
+  function deleteMemoById(id: string) {
+    deleteMemo.mutate({ projectId: scopeId, memoId: id });
+    if (id !== active?.id) return;
+    const idx = memos.findIndex((m) => m.id === id);
     const next = memos[idx + 1] ?? memos[idx - 1] ?? null;
     setActiveId(next?.id ?? null);
   }
+  function handleDelete() {
+    if (active) deleteMemoById(active.id);
+  }
+
+  // ── 목록 행 우클릭 메뉴 ──
+  // fixed 로 띄운다 — 목록은 overflow 스크롤 상자라 absolute 면 잘린다. 닫기는 카테고리 메뉴처럼 창 단위 pointerdown 으로
+  // 판정한다: MemoDialog 는 패널 안 click 의 전파를 끊어 window click 리스너가 듣지 못한다.
+  const [rowMenu, setRowMenu] = useState<{
+    id: string;
+    x: number;
+    y: number;
+    mode: "actions" | "category";
+  } | null>(null);
+  const rowMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!rowMenu) return;
+    const onDown = (e: PointerEvent) => {
+      if (e.target instanceof Node && rowMenuRef.current?.contains(e.target)) return;
+      setRowMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // 카테고리 메뉴 입력칸의 Esc 는 그 입력만 취소한다(MemoCategoryMenu 가 전파를 끊는다).
+      if (e.target instanceof HTMLInputElement && rowMenuRef.current?.contains(e.target)) return;
+      // 캡처 단계에서 끊는다 — 껍데기(팝오버·모달)의 창 단위 Esc 가 메모장까지 닫지 않게.
+      e.stopPropagation();
+      setRowMenu(null);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [rowMenu]);
+
+  // 링크 파일은 저장된 본문으로 써진다. 아직 디바운스 중인 입력은 그 저장(update_memo)이 링크 파일을 같이 갱신한다.
+  function copyMemoLink(id: string) {
+    ipc
+      .writeMemoLink(scopeId, id)
+      .then((path) => copyWithToast(path, t.linkCopied))
+      .catch((e: unknown) => useUi.getState().pushToast("error", errorMessage(e)));
+  }
+  const rowMenuMemo = rowMenu ? scopeMemos.find((m) => m.id === rowMenu.id) : undefined;
 
   // 수동 순서가 아니면 새 메모·방금 고친 메모가 화면 밖에 놓일 수 있다.
   useEffect(() => {
@@ -513,6 +559,10 @@ export function MemoPanel({
               data-memo-id={m.id}
               onPointerDown={(e) => beginDrag(e, m.id)}
               onClick={() => selectMemo(m.id)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setRowMenu({ id: m.id, x: e.clientX, y: e.clientY, mode: "actions" });
+              }}
               className={`relative block w-full border-b border-edge/40 px-3 py-2 text-left ${
                 active?.id === m.id ? "bg-selection" : "hover:bg-raised"
               } ${dragId === m.id ? "opacity-40" : ""}`}
@@ -547,6 +597,58 @@ export function MemoPanel({
           ))}
           {/* 맨 끝에 삽입할 때의 표시선 */}
           {dragId && overId === null && <div className="mx-2 h-0.5 bg-accent" />}
+          {rowMenu && rowMenuMemo && (
+            // 카테고리 단계의 MemoCategoryMenu 는 absolute(right-0 top-full)로 뜬다 — 이 fixed 상자가 그 기준이다.
+            <div
+              ref={rowMenuRef}
+              data-memo-row-menu
+              className="fixed z-[60] w-56"
+              style={{
+                left: Math.max(0, Math.min(rowMenu.x, window.innerWidth - 232)),
+                top: Math.max(0, Math.min(rowMenu.y, window.innerHeight - (rowMenu.mode === "category" ? 270 : 110))),
+              }}
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              {rowMenu.mode === "actions" ? (
+                <div className="rounded-md border border-edge bg-panel py-1 text-[13px] shadow-xl">
+                  <MenuItem
+                    icon={<Tag size={14} />}
+                    label={t.rowMenuSetCategory}
+                    onClick={() => setRowMenu({ ...rowMenu, mode: "category" })}
+                  />
+                  <MenuItem
+                    icon={<Link size={14} />}
+                    label={t.rowMenuCopyLink}
+                    onClick={() => {
+                      copyMemoLink(rowMenu.id);
+                      setRowMenu(null);
+                    }}
+                  />
+                  <MenuItem
+                    icon={<Trash2 size={14} />}
+                    label={t.rowMenuDelete}
+                    danger
+                    onClick={() => {
+                      deleteMemoById(rowMenu.id);
+                      setRowMenu(null);
+                    }}
+                  />
+                </div>
+              ) : (
+                <MemoCategoryMenu
+                  categories={categories}
+                  colorOf={categoryColor}
+                  current={rowMenuMemo.category}
+                  onAssign={(name) => {
+                    setMemoCategory.mutate({ projectId: scopeId, memoId: rowMenu.id, category: name });
+                    setRowMenu(null);
+                  }}
+                  onRename={renameCategory}
+                  onClose={() => setRowMenu(null)}
+                />
+              )}
+            </div>
+          )}
           {memos.length === 0 && (
             <div className="px-3 py-4 text-[12px] leading-5 text-fg-dim">
               {scopeMemos.length === 0 ? (

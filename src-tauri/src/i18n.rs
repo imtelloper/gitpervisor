@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 // 도메인별 사용자 노출 문구(함수 하나 = 문구 하나). 새 도메인은 여기 한 줄.
 pub mod text_db;
+pub mod text_erd;
 pub mod text_files;
 pub mod text_tools;
 pub mod text_system;

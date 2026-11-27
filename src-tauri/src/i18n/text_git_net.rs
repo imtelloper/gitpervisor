@@ -819,6 +819,27 @@ pub fn note_image_id_invalid(id: &str) -> String {
     }
 }
 
+pub fn memo_id_invalid(id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("메모 id 가 올바르지 않습니다: {id}"),
+        Lang::En => format!("Invalid memo id: {id}"),
+    }
+}
+
+pub fn memo_not_found(id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("메모를 찾을 수 없습니다: {id}"),
+        Lang::En => format!("Memo not found: {id}"),
+    }
+}
+
+pub fn data_label_memo_link() -> &'static str {
+    match lang() {
+        Lang::Ko => "메모 링크",
+        Lang::En => "memo link",
+    }
+}
+
 pub fn note_image_body_required() -> &'static str {
     match lang() {
         Lang::Ko => "note_image_put: 이미지 바이트(raw 본문)가 필요합니다",

@@ -4,6 +4,37 @@ import { Channel, invoke, type InvokeArgs, type InvokeOptions } from "@tauri-app
 import { currentLocale } from "../i18n/locale-state";
 import { messagesFor } from "../i18n/messages";
 import type { ThemeId, ThemeName } from "./themes";
+import type {
+  ErdColumn,
+  ErdColumnCreate,
+  ErdColumnOrder,
+  ErdColumnPatch,
+  ErdCompareResult,
+  ErdDbSchema,
+  ErdExportPayload,
+  ErdImportRequest,
+  ErdMemo,
+  ErdMemoCreate,
+  ErdMemoPatch,
+  ErdNewVersionRequest,
+  ErdProductLine,
+  ErdProductLineCreate,
+  ErdProductLineOrder,
+  ErdProductLinePatch,
+  ErdProject,
+  ErdProjectCreate,
+  ErdProjectFull,
+  ErdProjectPatch,
+  ErdProjectSummary,
+  ErdRelation,
+  ErdRelationCreate,
+  ErdRelationPatch,
+  ErdSyncSummary,
+  ErdTable,
+  ErdTableBulkPatch,
+  ErdTableCreate,
+  ErdTablePatch,
+} from "./erd-types";
 
 export interface FontCandidate {
   path: string;
@@ -19,6 +50,8 @@ export interface Project {
   addedAt: string;
   /** 수동 지정 로고의 레포 상대경로. 없거나 null이면 자동 감지(태스크 54). */
   logo?: string | null;
+  /** 사이드바 태그 — 백엔드가 정규화(공백·빈 것·대소문자 무시 중복 제거)해 돌려준다. */
+  tags: string[];
 }
 
 export type ChangeKind =
@@ -360,6 +393,27 @@ export interface FavEntry {
   createdMs: number;
   /** 확장자로 가른 종류 — 프론트가 아이콘·썸네일·라이트박스 대상을 이걸로 정한다. */
   kind: "dir" | "image" | "video" | "other";
+}
+
+/** 파일 트리 속성(commands/tree_props.rs `PathProperties`). 시각은 epoch ms, 그 FS 가 못 주면 null. */
+export interface PathProperties {
+  absPath: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  size: number;
+  createdMs: number | null;
+  modifiedMs: number | null;
+  accessedMs: number | null;
+  readonly: boolean;
+  hidden: boolean;
+}
+
+/** 폴더 합계(commands/tree_props.rs `DirStats`). unreadable > 0 이면 합계가 모자란다. */
+export interface DirStats {
+  files: number;
+  dirs: number;
+  bytes: number;
+  unreadable: number;
 }
 
 /** OS 파일 유형 질의(commands/os_file_type.rs) — 폴더 일반 · 확장자(그 확장자 파일 하나가 대표) · 이 파일 자체. */
@@ -822,6 +876,12 @@ export interface DiskRoot {
   total: number;
   available: number;
 }
+/** disk_delete_entry — 휴지통(기본) / 영구 삭제(공간이 바로 는다). */
+export type DiskDeleteMode = "trash" | "permanent";
+export interface DiskDeleteResult {
+  bytes: number; // 지운(옮긴) 크기
+  status: DiskScanStatus; // 트리를 고친 뒤의 스캔 요약
+}
 /** 작업 끝내기 결과 — 종료 성공 수 + 실패(권한 부족) pid + 자기보호로 건너뛴 pid. */
 export interface KillOutcome {
   killed: number;
@@ -997,6 +1057,11 @@ export interface ServiceInfo {
   binaryPath: string | null;
   isMicrosoft: boolean;
   canStop: boolean;
+}
+/** 일괄 제어의 서비스 하나 결과 — error 가 null 이면 성공. */
+export interface ServiceControlOutcome {
+  name: string;
+  error: IpcError | null;
 }
 export interface ServicesList {
   services: ServiceInfo[];
@@ -1643,6 +1708,12 @@ async function callMutating<T>(
   }
 }
 
+// raw 바이트 응답(`ipc::Response`)은 보통 ArrayBuffer 로 오지만, 커스텀 프로토콜 IPC 가 한 번 실패해 postMessage 로 굳은 창
+// (Tauri ipc-protocol.js `customProtocolIpcFailed`)에서는 Rust 가 JSON 숫자 배열로 돌려보낸다(DOCS/TROUBLESHOOTING.md).
+function rawResponseBytes(value: ArrayBuffer | number[]): ArrayBuffer {
+  return value instanceof ArrayBuffer ? value : new Uint8Array(value).buffer;
+}
+
 /** 다운로드 진행 Channel — **호출마다 새로** 만든다. 같은 Channel을 두 번 넘기면 인덱스 카운터가 어긋나
  *  메시지가 조용히 영구 정지한다(CLAUDE.md). */
 function progressChannel<T>(onProgress?: (p: T) => void): Channel<string> {
@@ -1673,6 +1744,9 @@ export const ipc = {
   // 사이드바 드래그 순서 영속화 — 새 id 순서대로 order 재할당. 재시도 금지.
   reorderProjects: (orderedIds: string[]) =>
     callMutating<void>("reorder_projects", { orderedIds }),
+  /** 프로젝트 하나의 태그 집합을 통째로 교체 — 정규화된 결과 프로젝트를 돌려준다. */
+  setProjectTags: (id: string, tags: string[]) =>
+    callMutating<Project>("set_project_tags", { id, tags }),
   // 배치: 레포 수 × 콜드 git spawn을 고려해 타임아웃을 넉넉히 잡는다.
   // attempts:1 — 유실돼도 재시도로 슬롯을 길게 점유하지 않는다(다음 이벤트/포커스가 재조회).
   getStatuses: (projectIds: string[]) =>
@@ -1713,15 +1787,17 @@ export const ipc = {
   // PDF 원본 바이트(raw IPC, 256MB 상한). 결과는 pdf.js 워커로 transfer되어 파괴되므로
   // 합치기 끔 — react-query 캐시에 넣거나 소비자끼리 공유하지 마라.
   readFileRaw: (projectId: string, relPath: string) =>
-    call<ArrayBuffer>(
+    call<ArrayBuffer | number[]>(
       "read_file_raw",
       { projectId, relPath },
       { timeoutMs: 60_000, attempts: 1, dedup: false },
-    ),
+    ).then(rawResponseBytes),
   // PDF 한글 임베드용 시스템 폰트 — 후보는 우선순위 순, 읽기는 Rust가 폰트 폴더 하위만 허용.
   pdfFontCandidates: () => call<FontCandidate[]>("pdf_font_candidates", {}),
   fontReadRaw: (path: string) =>
-    call<ArrayBuffer>("font_read_raw", { path }, { timeoutMs: 30_000, attempts: 1, dedup: false }),
+    call<ArrayBuffer | number[]>("font_read_raw", { path }, { timeoutMs: 30_000, attempts: 1, dedup: false }).then(
+      rawResponseBytes,
+    ),
   // PDF 증분 저장(raw_file.rs write_file_raw) — 본문은 raw, 인자는 헤더(parse_write_headers). 재시도 금지.
   // append 는 expectedStamp·baseLen 필수: 증분 xref 오프셋이 읽은 길이 기준 절대값이라 다른 내용 뒤에 붙으면 파일이 깨진다.
   // 성공하면 새 stamp(메타를 못 읽으면 null).
@@ -1883,6 +1959,14 @@ export const ipc = {
   /** 탐색기에서 복사한 파일(OS 클립보드 파일 목록)을 그 폴더에 붙여넣는다 → 새 레포-상대 경로들(빈 = 클립보드에 파일 없음). */
   pasteClipboardFiles: (projectId: string, destDir: string) =>
     callMutating<string[]>("paste_clipboard_files", { projectId, destDir }, 600_000),
+  // 속성(commands/tree_props.rs) — 우클릭 메뉴의 파일 크기·속성 대화상자. 링크는 따라가지 않는다.
+  pathProperties: (projectId: string, relPath: string) =>
+    call<PathProperties>("path_properties", { projectId, relPath }),
+  // 폴더 합계 — 큰 폴더는 수십 초라 넉넉히 기다리고 재시도는 같은 걷기를 반복할 뿐이라 끈다.
+  // job 은 호출자가 정한 난수 — 같은 job 으로 취소한다(창마다 JS 카운터가 따로라 순번이면 창끼리 겹친다).
+  pathDirStats: (projectId: string, relPath: string, job: number) =>
+    call<DirStats>("path_dir_stats", { projectId, relPath, job }, { timeoutMs: 600_000, attempts: 1 }),
+  pathDirStatsCancel: (job: number) => callMutating<void>("path_dir_stats_cancel", { job }),
   // 이동 — 이름 그대로 다른 폴더로(트리 드래그 앤 드롭). destDir 빈 문자열 = 루트.
   movePath: (projectId: string, relPath: string, destDir: string) =>
     callMutating<string>("move_path", { projectId, relPath, destDir }),
@@ -2187,6 +2271,82 @@ export const ipc = {
     callMutating<string[]>("db_procedures", { id, database }, 60_000),
   dbProcParams: (id: string, database: string, proc: string) =>
     callMutating<ProcParam[]>("db_proc_params", { id, database, proc }, 60_000),
+  // ERD 스키마 읽기(db/erd_schema.rs) — 테이블·컬럼·PK·FK 를 한 번에. 큰 DB 는 느려서 재시도하지 않는다(같은 무거운 조회를 두 번 줄 세울 뿐).
+  erdDbSchemaRead: (connectionId: string, database: string) =>
+    call<ErdDbSchema>("erd_db_schema_read", { connectionId, database }, { timeoutMs: 120_000, attempts: 1 }),
+
+  // ---- ERD(commands/erd.rs — DOCS/erd-design.md §5) ----
+  // 저장은 <data_root>/erd/ 의 JSON 파일이다. 변경 커맨드는 파일을 한 번 읽고-고치고-원자적으로 쓴다.
+  erdProductLinesList: () => call<ErdProductLine[]>("erd_product_lines_list"),
+  /** 같은 이름이 있으면 새로 만들지 않고 그것을 돌려준다. */
+  erdProductLineCreate: (input: ErdProductLineCreate) =>
+    callMutating<ErdProductLine>("erd_product_line_create", { input }),
+  /** 다른 제품군과 이름이 겹치면 CONFLICT. */
+  erdProductLineUpdate: (productLineId: string, patch: ErdProductLinePatch) =>
+    callMutating<ErdProductLine>("erd_product_line_update", { productLineId, patch }),
+  /** 이 제품군을 쓰던 ERD 는 미분류(productLineId = null)가 된다. */
+  erdProductLineDelete: (productLineId: string) =>
+    callMutating<void>("erd_product_line_delete", { productLineId }),
+  erdProductLinesReorder: (orders: ErdProductLineOrder[]) =>
+    callMutating<void>("erd_product_lines_reorder", { orders }),
+
+  erdProjectsList: () => call<ErdProjectSummary[]>("erd_projects_list"),
+  erdProjectGet: (projectId: string) => call<ErdProjectFull>("erd_project_get", { projectId }),
+  erdProjectCreate: (input: ErdProjectCreate) => callMutating<ErdProject>("erd_project_create", { input }),
+  erdProjectUpdate: (projectId: string, patch: ErdProjectPatch) =>
+    callMutating<ErdProject>("erd_project_update", { projectId, patch }),
+  /** 이 프로젝트를 원본(baseProjectId)으로 삼던 버전들은 baseProjectId = null 로 정리된다. */
+  erdProjectDelete: (projectId: string) => callMutating<void>("erd_project_delete", { projectId }),
+  /** 테이블·컬럼·관계·메모 전체 복제(id 재발급), 이름에 "(복사본)" 이 붙는다. */
+  erdProjectDuplicate: (projectId: string) => callMutating<ErdProject>("erd_project_duplicate", { projectId }),
+  /** 깊은 복사 + version·baseProjectId 지정. 이름은 그대로(또는 input.name). */
+  erdProjectNewVersion: (projectId: string, input: ErdNewVersionRequest) =>
+    callMutating<ErdProject>("erd_project_new_version", { projectId, input }),
+  erdProjectCompare: (baseId: string, targetId: string) =>
+    call<ErdCompareResult>("erd_project_compare", { baseId, targetId }),
+  /** DDL·JSON·DB 스키마에서 만든 요청을 새 프로젝트로 저장한다(임시 id → 새 id 매핑). */
+  erdProjectImport: (input: ErdImportRequest) => callMutating<ErdProject>("erd_project_import", { input }),
+  /** 스키마 다시 읽기 — 같은 이름(대소문자 무시) 테이블은 위치·색을 지키고 컬럼을 DB 기준으로 맞춘다. */
+  erdProjectSyncSchema: (projectId: string, input: ErdImportRequest) =>
+    callMutating<ErdSyncSummary>("erd_project_sync_schema", { projectId, input }),
+  /** 네이티브 저장 대화상자를 Rust 가 띄우고 거기 쓴다. 취소하면 null, 저장하면 그 경로. 대화상자가 떠 있는 동안 기다린다. */
+  erdExportSave: (suggestedName: string, payload: ErdExportPayload) =>
+    callMutating<string | null>("erd_export_save", { suggestedName, payload }, 30 * 60_000),
+
+  erdTableCreate: (projectId: string, input: ErdTableCreate) =>
+    callMutating<ErdTable>("erd_table_create", { projectId, input }),
+  erdTableUpdate: (projectId: string, tableId: string, patch: ErdTablePatch) =>
+    callMutating<ErdTable>("erd_table_update", { projectId, tableId, patch }),
+  /** 그 테이블에 물린 관계도 함께 지운다. */
+  erdTableDelete: (projectId: string, tableId: string) =>
+    callMutating<void>("erd_table_delete", { projectId, tableId }),
+  /** 자동 정렬·자동 색상 — 여러 테이블을 파일 한 번 쓰기로. 없는 tableId 는 건너뛴다. */
+  erdTablesUpdate: (projectId: string, items: ErdTableBulkPatch[]) =>
+    callMutating<void>("erd_tables_update", { projectId, items }),
+
+  erdColumnCreate: (projectId: string, tableId: string, input: ErdColumnCreate) =>
+    callMutating<ErdColumn>("erd_column_create", { projectId, tableId, input }),
+  erdColumnUpdate: (projectId: string, columnId: string, patch: ErdColumnPatch) =>
+    callMutating<ErdColumn>("erd_column_update", { projectId, columnId, patch }),
+  /** 그 컬럼에 물린 관계도 함께 지운다. */
+  erdColumnDelete: (projectId: string, columnId: string) =>
+    callMutating<void>("erd_column_delete", { projectId, columnId }),
+  erdColumnsReorder: (projectId: string, tableId: string, orders: ErdColumnOrder[]) =>
+    callMutating<void>("erd_columns_reorder", { projectId, tableId, orders }),
+
+  erdRelationCreate: (projectId: string, input: ErdRelationCreate) =>
+    callMutating<ErdRelation>("erd_relation_create", { projectId, input }),
+  erdRelationUpdate: (projectId: string, relationId: string, patch: ErdRelationPatch) =>
+    callMutating<ErdRelation>("erd_relation_update", { projectId, relationId, patch }),
+  erdRelationDelete: (projectId: string, relationId: string) =>
+    callMutating<void>("erd_relation_delete", { projectId, relationId }),
+
+  erdMemoCreate: (projectId: string, input: ErdMemoCreate) =>
+    callMutating<ErdMemo>("erd_memo_create", { projectId, input }),
+  erdMemoUpdate: (projectId: string, memoId: string, patch: ErdMemoPatch) =>
+    callMutating<ErdMemo>("erd_memo_update", { projectId, memoId, patch }),
+  erdMemoDelete: (projectId: string, memoId: string) =>
+    callMutating<void>("erd_memo_delete", { projectId, memoId }),
 
   getNotes: () => call<NotesMap>("get_notes"),
   addMemo: (projectId: string, memoId: string, category?: string) =>
@@ -2201,13 +2361,16 @@ export const ipc = {
   /** 카테고리 이름 바꾸기(그 이름의 메모 일괄 갱신). to 가 null 이면 해제 — 메모는 남는다. */
   renameMemoCategory: (projectId: string, from: string, to: string | null) =>
     callMutating<void>("rename_memo_category", { projectId, from, to }),
+  /** 메모 링크 — 메모를 마크다운으로 내보낸 파일(`memo-links/<memoId>.md`)을 쓰고 절대 경로를 돌려준다. */
+  writeMemoLink: (projectId: string, memoId: string) =>
+    callMutating<string>("write_memo_link", { projectId, memoId }),
   // 메모 이미지(commands/note_images.rs) — 본문은 raw AVIF 바이트(8MB 상한), id 는 헤더. 재시도 금지(같은 id 두 번 = AlreadyExists).
   noteImagePut: (id: string, bytes: Uint8Array) =>
     callMutating<void>("note_image_put", bytes, 60_000, { headers: { "x-gpv-note-image-id": id } }),
   // 받은 ArrayBuffer 를 transfer 하지 마라 — call 은 같은 인자의 진행 중 호출을 합쳐서, 한쪽이 넘기면 다른 쪽이 빈 버퍼를 받는다.
   // 합치기는 켜 둔다: 같은 이미지가 메모에 여러 번 나오면 한 번만 읽는다.
   noteImageGet: (id: string) =>
-    call<ArrayBuffer>("note_image_get", { id }, { timeoutMs: 30_000, attempts: 1 }),
+    call<ArrayBuffer | number[]>("note_image_get", { id }, { timeoutMs: 30_000, attempts: 1 }).then(rawResponseBytes),
 
   // ---- 할 일 (commands/todos.rs) ----
   getTodos: () => call<Todo[]>("get_todos"),
@@ -2291,8 +2454,9 @@ export const ipc = {
       { includeMicrosoft },
       { lane: "background", attempts: 1, timeoutMs: 20_000 },
     ),
-  serviceControl: (name: string, action: ServiceAction, elevate: boolean) =>
-    callMutating<void>("service_control", { name, action, elevate }),
+  // 서비스마다 최대 20초씩 기다릴 수 있어(중지→시작) 기본 3분으로는 큰 묶음이 잘린다.
+  servicesControlBatch: (names: string[], action: ServiceAction, elevate: boolean) =>
+    callMutating<ServiceControlOutcome[]>("services_control_batch", { names, action, elevate }, 600_000),
   serviceSetStartType: (name: string, startType: ServiceStartTypeChoice, elevate: boolean) =>
     callMutating<void>("service_set_start_type", { name, startType, elevate }),
   // ── pc_care: programs ──
@@ -2362,6 +2526,9 @@ export const ipc = {
   // 트리맵 — rel 하위 depth 레벨(레벨당 상위 24, 예산 1500 타일)을 중첩 JSON으로.
   diskTreemap: (rel: string, depth: number) =>
     call<DiskTreemapNode>("disk_treemap", { rel, depth }, { attempts: 1, timeoutMs: 20_000 }),
+  // 스캔 결과의 항목 하나 삭제 — 큰 폴더 영구 삭제는 수 분 걸릴 수 있어 시한을 길게(재시도 없음).
+  diskDeleteEntry: (path: string, mode: DiskDeleteMode) =>
+    callMutating<DiskDeleteResult>("disk_delete_entry", { path, mode }, 60 * 60_000),
   // 파일 위치 열기 — 탐색기에서 폴더 열고 그 파일 선택(리소스 모니터).
   revealPath: (path: string) => callMutating<void>("reveal_path", { path }),
   // 레포 안 파일의 위치 열기(오디오 플레이어) — 백엔드가 레포 밖 경로를 거절한다.

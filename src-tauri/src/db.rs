@@ -18,6 +18,8 @@ use crate::error::{ErrorCode, IpcError};
 
 /// 결과 그리드 행 수정·삭제(대상 테이블·키 판정 포함).
 pub mod grid_edit;
+/// ERD 용 스키마 읽기(테이블·컬럼·PK·FK·주석 한 번에).
+pub mod erd_schema;
 
 /// SQL Server(TDS) 클라이언트 — 단일 연결이라 &mut가 필요해 tokio Mutex로 감싼다.
 type MssqlClient = tiberius::Client<Compat<TcpStream>>;

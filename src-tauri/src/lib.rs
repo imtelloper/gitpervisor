@@ -1184,6 +1184,12 @@ fn prepare_relaunch(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 서비스 일괄 제어의 관리자 권한 도우미로 띄워진 경우 — 창·플러그인·로그 없이 일만 하고 끝낸다(pc_care/services.rs).
+    #[cfg(windows)]
+    if let Some(code) = pc_care::services::run_elevated_batch_helper() {
+        std::process::exit(code);
+    }
+
     // 클립보드 보정 (macOS): Finder/Launchpad로 띄운 .app 은 셸의 로케일(LANG/LC_*)을 물려받지
     // 못한다(터미널에서 직접 띄울 때만 상속). 그러면 CoreFoundation 의 +[NSString
     // defaultCStringEncoding] 이 UTF-8 이 아니라 MacRoman 으로 폴백하고, WKWebView 의 네이티브
@@ -1447,6 +1453,7 @@ pub fn run() {
             commands::update_project_path,
             commands::remove_project,
             commands::reorder_projects,
+            commands::set_project_tags,
             commands::get_statuses,
             commands::get_log,
             commands::get_branches,
@@ -1489,6 +1496,9 @@ pub fn run() {
             commands::rename_path,
             commands::duplicate_path,
             commands::paste_clipboard_files,
+            commands::path_properties,
+            commands::path_dir_stats,
+            commands::path_dir_stats_cancel,
             commands::move_path,
             commands::start_os_file_drag,
             commands::write_file_bytes,
@@ -1524,6 +1534,7 @@ pub fn run() {
             commands::reorder_memos,
             commands::set_memo_category,
             commands::rename_memo_category,
+            commands::write_memo_link,
             commands::note_image_put,
             commands::note_image_get,
             commands::get_todos,
@@ -1611,6 +1622,7 @@ pub fn run() {
             disk_scan::disk_top_files,
             disk_scan::disk_treemap,
             disk_scan::disk_roots,
+            disk_scan::delete::disk_delete_entry,
             proc_icons::get_process_icons,
             // pc_care: health
             pc_care::disk_health::disk_health_list,
@@ -1624,7 +1636,7 @@ pub fn run() {
             pc_care::scheduled_tasks::scheduled_task_set_enabled,
             // pc_care: services
             pc_care::services::services_list,
-            pc_care::services::service_control,
+            pc_care::services::services_control_batch,
             pc_care::services::service_set_start_type,
             // pc_care: programs
             pc_care::installed_apps::installed_apps_list,
@@ -1662,6 +1674,37 @@ pub fn run() {
             db::db_insert_row,
             db::db_procedures,
             db::db_proc_params,
+            db::erd_schema::erd_db_schema_read,
+            commands::erd::erd_product_lines_list,
+            commands::erd::erd_product_line_create,
+            commands::erd::erd_product_line_update,
+            commands::erd::erd_product_line_delete,
+            commands::erd::erd_product_lines_reorder,
+            commands::erd::erd_projects_list,
+            commands::erd::erd_project_get,
+            commands::erd::erd_project_create,
+            commands::erd::erd_project_update,
+            commands::erd::erd_project_delete,
+            commands::erd::erd_project_duplicate,
+            commands::erd::erd_project_new_version,
+            commands::erd::erd_project_compare,
+            commands::erd::erd_project_import,
+            commands::erd::erd_project_sync_schema,
+            commands::erd::erd_export_save,
+            commands::erd::erd_table_create,
+            commands::erd::erd_table_update,
+            commands::erd::erd_table_delete,
+            commands::erd::erd_tables_update,
+            commands::erd::erd_column_create,
+            commands::erd::erd_column_update,
+            commands::erd::erd_column_delete,
+            commands::erd::erd_columns_reorder,
+            commands::erd::erd_relation_create,
+            commands::erd::erd_relation_update,
+            commands::erd::erd_relation_delete,
+            commands::erd::erd_memo_create,
+            commands::erd::erd_memo_update,
+            commands::erd::erd_memo_delete,
             notifications::notify_set_secret,
             notifications::notify_has_secret,
             notifications::notify_external,
@@ -2267,6 +2310,13 @@ mod tests {
             ("stt/subs_import.rs", "caption_import_subs"),
             // 파일 트리 종류별 탭 — 프로젝트 전체 디스크 걷기(최대 30만 항목).
             ("commands/file_kinds.rs", "tree_files_by_ext"),
+            ("commands/tree_props.rs", "path_dir_stats"), // 폴더 속성 — 하위 전체 디스크 걷기
+            ("disk_scan/delete.rs", "disk_delete_entry"), // 큰 폴더 영구 삭제·휴지통 셸 작업 — 수 분 걸릴 수 있다
+            // ERD — 프로젝트 파일 전체 읽기(썸네일 포함)·저장 대화상자·DB 카탈로그 조회.
+            ("commands/erd.rs", "erd_projects_list"),
+            ("commands/erd.rs", "erd_project_get"),
+            ("commands/erd.rs", "erd_export_save"),
+            ("db/erd_schema.rs", "erd_db_schema_read"),
             // 수 GB 영상의 박스 헤더 읽기 — 느린 디스크(외장·네트워크)에서 UI 스레드를 잡으면 안 된다.
             ("commands/video_container.rs", "video_container_info"),
             // 수 GB를 읽고 쓰는 한 패스 — 본체는 spawn_blocking이지만 커맨드 자체도 UI 스레드 밖에 둔다.

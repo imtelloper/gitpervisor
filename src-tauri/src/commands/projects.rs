@@ -151,6 +151,7 @@ pub async fn add_project(
             order,
             added_at: chrono::Utc::now().to_rfc3339(),
             logo: None,
+            tags: Vec::new(),
         };
         projects.push(project.clone());
         project
@@ -283,6 +284,43 @@ pub fn reorder_projects(
     state::save_projects(&app, &state.projects.read().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// 태그 정규화 — 앞뒤 공백 제거, 빈 것 제거, 대소문자 무시 중복 제거(먼저 나온 표기를 남긴다).
+/// "Work"와 "work"가 따로 남으면 사이드바에 같은 묶음이 두 번 생긴다.
+fn normalize_project_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tags {
+        let t = t.trim();
+        if t.is_empty() || out.iter().any(|o| o.to_lowercase() == t.to_lowercase()) {
+            continue;
+        }
+        out.push(t.to_string());
+    }
+    out
+}
+
+/// 프로젝트 하나의 태그 집합을 통째로 바꾼다(사이드바 우클릭 › 태그 지정).
+#[tauri::command(async)]
+pub fn set_project_tags(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    tags: Vec<String>,
+) -> Result<Project, IpcError> {
+    let project = {
+        let mut projects = state.projects.write().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = projects.iter_mut().find(|p| p.id == id) else {
+            return Err(IpcError::new(
+                ErrorCode::NotFound,
+                crate::i18n::text_git_net::project_not_found(),
+            ));
+        };
+        p.tags = normalize_project_tags(tags);
+        p.clone()
+    };
+    state::save_projects(&app, &state.projects.read().unwrap_or_else(|e| e.into_inner()))?;
+    Ok(project)
+}
+
 #[tauri::command]
 pub fn remove_project(
     app: AppHandle,
@@ -361,5 +399,25 @@ mod tests {
         // 슬래시 상대경로가 base 안 하위경로로 해석돼야 한다.
         let got = resolve_nested(base, "a/b").unwrap();
         assert_eq!(got, dunce::canonicalize(&sub).unwrap());
+    }
+
+    #[test]
+    fn normalize_project_tags_trims_drops_empty_and_dedupes() {
+        let got = normalize_project_tags(
+            ["  work ", "", "   ", "Work", "개인", "개인 ", "WORK"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        assert_eq!(got, vec!["work".to_string(), "개인".to_string()]);
+    }
+
+    #[test]
+    fn project_without_tags_field_still_deserializes() {
+        // 태그 도입 전 projects.json 한 항목 — 못 읽으면 사용자의 프로젝트 목록이 통째로 격리된다.
+        let old = r#"{"id":"a","name":"n","path":"C:\\r","order":0,"addedAt":"2026-01-01T00:00:00Z"}"#;
+        let p: Project = serde_json::from_str(old).unwrap();
+        assert!(p.tags.is_empty());
+        assert_eq!(p.logo, None);
     }
 }

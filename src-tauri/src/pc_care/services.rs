@@ -92,11 +92,39 @@ pub async fn services_list(include_microsoft: bool) -> Result<ServicesList, IpcE
     })
 }
 
-#[tauri::command(async)]
-pub async fn service_control(name: String, action: ServiceAction, elevate: bool) -> Result<(), IpcError> {
-    check_name(&name, elevate)?;
-    imp::control(name, action, elevate).await
+/// 일괄 제어의 서비스 하나 결과 — error 가 None 이면 성공.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceControlOutcome {
+    name: String,
+    error: Option<IpcError>,
 }
+
+/// 단건도 이 커맨드로 온다(이름 하나짜리 묶음). 서비스마다 성공/실패를 따로 돌려준다 — 하나가 실패해도 나머지는 계속한다.
+/// 이름 검사는 묶음 전체를 먼저 본다: 이상한 이름이 섞였으면 아무것도 건드리지 않는다.
+#[tauri::command(async)]
+pub async fn services_control_batch(
+    names: Vec<String>,
+    action: ServiceAction,
+    elevate: bool,
+) -> Result<Vec<ServiceControlOutcome>, IpcError> {
+    let mut names = names;
+    names.sort();
+    names.dedup();
+    for n in &names {
+        check_name(n, elevate)?;
+    }
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let results = imp::control_batch(names, action, elevate).await?;
+    Ok(results
+        .into_iter()
+        .map(|(name, r)| ServiceControlOutcome { name, error: r.err() })
+        .collect())
+}
+
+type ControlResults = Vec<(String, Result<(), IpcError>)>;
 
 #[tauri::command(async)]
 pub async fn service_set_start_type(
@@ -191,6 +219,146 @@ fn expand_env_vars(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
     }
     out.push_str(rest);
     out
+}
+
+// ─────────────────────── Windows: 일괄 승격 도우미 프로토콜 ───────────────────────
+// sc.exe 는 명령 하나에 서비스 하나라 서비스마다 UAC 가 뜬다. 그래서 이 앱 자신을 관리자 권한 도우미로 한 번 띄워
+// 묶음 전체를 비승격 경로와 **같은 함수**(control_direct)로 처리하고, 결과를 임시 파일 한 줄씩으로 돌려받는다.
+// 명령줄: `<exe> HELPER_FLAG <action> <lang> <결과 파일> <이름>...`
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const HELPER_FLAG: &str = "--gpv-elevated-service-batch";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const HELPER_RESULT_PREFIX: &str = "gpv-service-batch-";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct HelperRequest {
+    action: ServiceAction,
+    lang: String,
+    result_path: std::path::PathBuf,
+    names: Vec<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn action_arg(a: ServiceAction) -> &'static str {
+    match a {
+        ServiceAction::Start => "start",
+        ServiceAction::Stop => "stop",
+        ServiceAction::Restart => "restart",
+    }
+}
+
+/// HELPER_FLAG 뒤의 인자들. 형식이 어긋나면 None — 도우미는 아무것도 건드리지 않고 끝난다.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_helper_args(rest: &[String]) -> Option<HelperRequest> {
+    let [action, lang, path, names @ ..] = rest else { return None };
+    let action = match action.as_str() {
+        "start" => ServiceAction::Start,
+        "stop" => ServiceAction::Stop,
+        "restart" => ServiceAction::Restart,
+        _ => return None,
+    };
+    let result_path = std::path::PathBuf::from(path);
+    // 관리자 권한으로 만드는 파일이다 — 이 앱이 짓는 이름 꼴만 받아, 남이 이 도우미로 임의 이름(.dll·.cmd 등)의 파일을 심지 못하게.
+    let own_name = result_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(HELPER_RESULT_PREFIX) && n.ends_with(".txt"));
+    if names.is_empty() || !result_path.is_absolute() || !own_name {
+        return None;
+    }
+    Some(HelperRequest { action, lang: lang.clone(), result_path, names: names.to_vec() })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn helper_result_line(name: &str, r: &Result<(), IpcError>) -> String {
+    match r {
+        Ok(()) => format!("{name}\tOK\t"),
+        Err(e) => {
+            let code = match e.code {
+                ErrorCode::PermissionDenied => "DENIED",
+                ErrorCode::NotFound => "NOT_FOUND",
+                ErrorCode::Timeout => "TIMEOUT",
+                _ => "IO",
+            };
+            format!("{name}\t{code}\t{}", e.message.replace(['\t', '\r', '\n'], " "))
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_helper_results(text: &str) -> std::collections::HashMap<String, Result<(), IpcError>> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let name = parts.next()?;
+            let code = match parts.next()? {
+                "OK" => return Some((name.to_string(), Ok(()))),
+                "DENIED" => ErrorCode::PermissionDenied,
+                "NOT_FOUND" => ErrorCode::NotFound,
+                "TIMEOUT" => ErrorCode::Timeout,
+                _ => ErrorCode::Io,
+            };
+            Some((name.to_string(), Err(IpcError::new(code, parts.next().unwrap_or("")))))
+        })
+        .collect()
+}
+
+/// ShellExecuteEx 의 lpParameters 길이 한도가 문서에 없다 — 보수적으로 잘라, 아주 큰 묶음만 UAC 를 몇 번 더 띄운다.
+#[cfg_attr(not(windows), allow(dead_code))]
+const HELPER_PARAMS_BUDGET: usize = 2000;
+
+/// 이름들을 명령줄 길이 budget(따옴표·구분 공백 포함) 안에 드는 묶음들로 나눈다. 이름 하나가 budget 을 넘어도 혼자 한 묶음.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn chunk_for_command_line(names: &[String], budget: usize) -> Vec<Vec<String>> {
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    let mut used = budget;
+    for n in names {
+        let len = n.len() + 1 + if n.contains(' ') { 2 } else { 0 };
+        if used + len > budget {
+            chunks.push(Vec::new());
+            used = 0;
+        }
+        used += len;
+        if let Some(last) = chunks.last_mut() {
+            last.push(n.clone());
+        }
+    }
+    chunks
+}
+
+/// 앱 진입점(lib.rs run)이 가장 먼저 부른다. 일괄 제어 도우미로 띄워진 경우에만 Some(종료 코드) — 창·플러그인 없이 끝난다.
+#[cfg(windows)]
+pub(crate) fn run_elevated_batch_helper() -> Option<i32> {
+    // args() 는 UTF-16 이 깨진 인자에서 패닉한다 — 평범한 앱 실행이 여기서 죽으면 안 되니 args_os 로 깃발만 먼저 본다.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(HELPER_FLAG)) {
+        return None;
+    }
+    let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    let Some(req) = parse_helper_args(&rest) else { return Some(2) };
+    crate::i18n::apply_setting(&req.lang);
+    // 관리자 프로세스는 받은 이름을 그대로 믿지 않는다 — 부모가 걸렀더라도 같은 기준으로 다시 거른다.
+    let (valid, invalid): (Vec<String>, Vec<String>) =
+        req.names.into_iter().partition(|n| is_valid_service_name(n, true));
+    let mut results = imp::control_many(&valid, req.action);
+    results.extend(
+        invalid
+            .into_iter()
+            .map(|n| {
+                let e = IpcError::new(ErrorCode::Io, text::service_bad_name(&n));
+                (n, Err(e))
+            }),
+    );
+    let body: String = results.iter().map(|(n, r)| helper_result_line(n, r) + "\n").collect();
+    // create_new: 미리 놓인 파일·링크를 따라가 관리자 권한으로 엉뚱한 파일을 덮어쓰지 않게.
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&req.result_path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, body.as_bytes()));
+    Some(if written.is_ok() { 0 } else { 3 })
 }
 
 // ─────────────────────────── Linux: systemctl JSON ───────────────────────────
@@ -307,6 +475,7 @@ fn parse_launchctl_list(out: &str) -> Vec<ServiceInfo> {
 #[cfg(windows)]
 mod imp {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{LazyLock, Mutex};
     use std::time::{Duration, Instant};
 
@@ -330,8 +499,9 @@ mod imp {
     };
 
     use super::{
-        expand_env_vars, service_exe_from_binary_path, text, ServiceAction, ServiceInfo, ServiceStartType,
-        ServiceStartTypeChoice, ServiceState,
+        action_arg, chunk_for_command_line, expand_env_vars, parse_helper_results, service_exe_from_binary_path, text,
+        ControlResults, ServiceAction, ServiceInfo, ServiceStartType, ServiceStartTypeChoice, ServiceState,
+        HELPER_FLAG, HELPER_PARAMS_BUDGET,
     };
     use crate::error::{ErrorCode, IpcError};
     use crate::pc_care::elevate::{run_elevated, ElevatedProgram};
@@ -416,7 +586,104 @@ mod imp {
         blocking(list_blocking).await
     }
 
-    fn list_blocking() -> Result<Vec<ServiceInfo>, IpcError> {
+    /// 열거 한 번에 오는 동적 필드(상태·PID·받는 제어) — 버퍼 밖으로 복사해 둔다.
+    struct Enumerated {
+        name: String,
+        display_name: String,
+        state: u32,
+        pid: u32,
+        controls: u32,
+    }
+
+    /// 서비스마다 OpenServiceW + QueryServiceConfig(2)W 를 따로 불러야 얻는 필드. 설치·설정 때만 바뀐다.
+    #[derive(Clone)]
+    struct StaticFields {
+        start_type: ServiceStartType,
+        binary_path: Option<String>,
+        description: Option<String>,
+        is_microsoft: bool,
+        read_at: Instant,
+    }
+
+    /// 5초 폴링이 매번 서비스 수백 개의 설정을 다시 묻지 않게 — 실측(디버그, 367개, pccare_services_list_timing):
+    /// 폴링 84~150ms → 1.3~1.5ms, 첫 목록 1.70s → 131ms(PAR_WORKERS 병렬).
+    /// 이 앱이 바꾼 시작 유형은 forget_static 으로 바로 지우고, 밖(services.msc 등)에서 바꾼 것은 TTL 안에 따라온다.
+    static STATIC_FIELDS: LazyLock<Mutex<HashMap<String, StaticFields>>> = LazyLock::new(Default::default);
+    const STATIC_TTL: Duration = Duration::from_secs(60);
+
+    fn forget_static(name: &str) {
+        STATIC_FIELDS.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+    }
+
+    /// 설정·설명·제작사 조회는 서비스마다 SCM RPC·DLL 리소스 읽기라 서로 기다릴 이유가 없다 — 첫 목록(캐시가 빈 창)과
+    /// 일괄 제어를 이만큼 나란히 돌린다. ponytail: 고정 8, SCM 이 느린 머신에서 더 키울 근거가 생기면 그때.
+    const PAR_WORKERS: usize = 8;
+
+    /// items 를 PAR_WORKERS 개 스레드에 나눠 f 를 돌린다(결과는 items 순서). 스레드마다 init() 으로 자기 상태(SCM 핸들)를 연다.
+    fn par_map<T: Sync, S, R: Send>(
+        items: &[T],
+        init: impl Fn() -> S + Sync,
+        f: impl Fn(&S, &T) -> R + Sync,
+    ) -> Vec<R> {
+        let next = AtomicUsize::new(0);
+        let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..items.len().min(PAR_WORKERS))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let state = init();
+                        let mut part = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = items.get(i) else { break };
+                            part.push((i, f(&state, item)));
+                        }
+                        part
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        });
+        done.sort_by_key(|(i, _)| *i);
+        done.into_iter().map(|(_, r)| r).collect()
+    }
+
+    pub(super) fn list_blocking() -> Result<Vec<ServiceInfo>, IpcError> {
+        let entries = enumerate()?;
+        let now = Instant::now();
+        let stale: Vec<&str> = {
+            let cache = STATIC_FIELDS.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|e| cache.get(&e.name).is_none_or(|c| now.duration_since(c.read_at) >= STATIC_TTL))
+                .map(|e| e.name.as_str())
+                .collect()
+        };
+        if !stale.is_empty() {
+            let fresh = par_map(&stale, || open_scm(SC_MANAGER_CONNECT).ok(), |scm, name| {
+                scm.as_ref().map(|scm| read_static(scm, name))
+            });
+            let mut cache = STATIC_FIELDS.lock().unwrap_or_else(|e| e.into_inner());
+            // SCM 을 못 연 스레드의 몫(None)은 캐시하지 않는다 — 다음 폴링이 다시 읽는다. 이번 목록에선 칸이 빈다.
+            for (name, f) in stale.iter().zip(fresh) {
+                if let Some(f) = f {
+                    cache.insert((*name).to_string(), f);
+                }
+            }
+        }
+        let cache = STATIC_FIELDS.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                let fields = cache.get(&e.name);
+                build_info(e, fields)
+            })
+            .collect())
+    }
+
+    fn enumerate() -> Result<Vec<Enumerated>, IpcError> {
         let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)?;
         let mut out = Vec::new();
         let mut resume = 0u32;
@@ -447,7 +714,21 @@ mod imp {
             // SAFETY: 성공(또는 MORE_DATA)이면 버퍼 앞에 count 개의 항목이 있고, 문자열은 같은 버퍼 안을 가리킨다.
             let entries =
                 unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), count as usize) };
-            out.extend(entries.iter().map(|e| read_entry(&scm, e)));
+            out.extend(entries.iter().map(|e| {
+                // SAFETY: SCM 이 채운 NUL 종료 문자열.
+                let name = unsafe { from_wide_ptr(e.lpServiceName) }.unwrap_or_default();
+                let display_name = unsafe { from_wide_ptr(e.lpDisplayName) }
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| name.clone());
+                let st = e.ServiceStatusProcess;
+                Enumerated {
+                    name,
+                    display_name,
+                    state: st.dwCurrentState,
+                    pid: st.dwProcessId,
+                    controls: st.dwControlsAccepted,
+                }
+            }));
             if ok {
                 break;
             }
@@ -471,30 +752,28 @@ mod imp {
         }
     }
 
-    fn read_entry(scm: &Handle, e: &ENUM_SERVICE_STATUS_PROCESSW) -> ServiceInfo {
-        // SAFETY: SCM 이 채운 NUL 종료 문자열.
-        let name = unsafe { from_wide_ptr(e.lpServiceName) }.unwrap_or_default();
-        let display_name = unsafe { from_wide_ptr(e.lpDisplayName) }
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| name.clone());
-        let st = e.ServiceStatusProcess;
-        let state = map_state(st.dwCurrentState);
-        let (start_type, binary_path, description) = read_config(scm, &name);
+    fn read_static(scm: &Handle, name: &str) -> StaticFields {
+        let (start_type, binary_path, description) = read_config(scm, name);
         let is_microsoft = binary_path
             .as_deref()
             .and_then(service_exe_from_binary_path)
             .map(|p| expand_env_vars(&p, |k| std::env::var(k).ok()))
             .is_some_and(|p| is_microsoft_exe(&p));
+        StaticFields { start_type, binary_path, description, is_microsoft, read_at: Instant::now() }
+    }
+
+    fn build_info(e: Enumerated, fields: Option<&StaticFields>) -> ServiceInfo {
+        let state = map_state(e.state);
         ServiceInfo {
-            name,
-            display_name,
-            description,
+            name: e.name,
+            display_name: e.display_name,
+            description: fields.and_then(|f| f.description.clone()),
             state,
-            start_type,
-            pid: (st.dwProcessId != 0).then_some(st.dwProcessId),
-            binary_path,
-            is_microsoft,
-            can_stop: state == ServiceState::Running && st.dwControlsAccepted & SERVICE_ACCEPT_STOP != 0,
+            start_type: fields.map_or(ServiceStartType::Unknown, |f| f.start_type),
+            pid: (e.pid != 0).then_some(e.pid),
+            binary_path: fields.and_then(|f| f.binary_path.clone()),
+            is_microsoft: fields.is_some_and(|f| f.is_microsoft),
+            can_stop: state == ServiceState::Running && e.controls & SERVICE_ACCEPT_STOP != 0,
         }
     }
 
@@ -663,15 +942,36 @@ mod imp {
             if s == target || (target == SERVICE_RUNNING && s == SERVICE_STOPPED) || Instant::now() >= deadline {
                 return Some(s);
             }
-            std::thread::sleep(Duration::from_millis(250));
+            // 상태 조회는 로컬 RPC 한 번(수십 µs)이라 촘촘히 봐도 싸다 — 250ms 간격은 단계마다 평균 0.1초+를 그냥 기다렸다.
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
-    pub(super) async fn control(name: String, action: ServiceAction, elevate: bool) -> Result<(), IpcError> {
+    pub(super) async fn control_batch(
+        names: Vec<String>,
+        action: ServiceAction,
+        elevate: bool,
+    ) -> Result<ControlResults, IpcError> {
         if elevate {
-            return control_elevated(name, action).await;
+            return Ok(control_batch_elevated(names, action).await);
         }
-        blocking(move || control_direct(&name, action)).await
+        blocking(move || Ok(control_many(&names, action))).await
+    }
+
+    /// 묶음을 나란히 처리한다. 묶음 안에서 서로 의존하는 서비스(A 가 B 에 의존)를 함께 멈추면 첫 회차에 B 가
+    /// "의존 서비스 실행 중"으로 실패할 수 있다 — A 가 멈춘 뒤 그것만 한 번 더 시도한다. 묶음 밖의 의존 서비스 때문이면
+    /// 단건과 똑같이 실패로 남는다(의존 서비스를 몰래 같이 멈추지 않는다).
+    pub(super) fn control_many(names: &[String], action: ServiceAction) -> ControlResults {
+        let mut results = par_map(names, || (), |_, n| control_direct(n, action));
+        if !matches!(action, ServiceAction::Start) {
+            for (n, r) in names.iter().zip(results.iter_mut()) {
+                // 코드 대신 문구로 가린다 — map_err 가 이 경우를 Io 로 접는 단 한 곳이라 문구가 곧 식별자다.
+                if matches!(r, Err(e) if e.message == text::service_dependents_running(n)) {
+                    *r = control_direct(n, action);
+                }
+            }
+        }
+        names.iter().cloned().zip(results).collect()
     }
 
     fn control_direct(name: &str, action: ServiceAction) -> Result<(), IpcError> {
@@ -716,37 +1016,47 @@ mod imp {
         run_elevated(ElevatedProgram::Sc, &args).await
     }
 
-    async fn control_elevated(name: String, action: ServiceAction) -> Result<(), IpcError> {
-        ensure_win32_service(&name).await?;
-        match action {
-            ServiceAction::Start => sc(&["start", &name]).await,
-            ServiceAction::Stop => sc(&["stop", &name]).await,
-            ServiceAction::Restart => {
-                // sc.exe 에는 restart 가 없고 `sc stop`은 중지를 기다리지 않는다 — 중지가 끝나기 전의 `sc start`는
-                // 1056(이미 실행 중)으로 실패한다. 상태 조회는 비관리자도 되므로 여기서 직접 기다린다.
-                let n = name.clone();
-                let running = blocking(move || {
-                    let scm = open_scm(SC_MANAGER_CONNECT)?;
-                    let svc = open_service(&scm, &n, SERVICE_QUERY_STATUS)?;
-                    Ok(query_state(&svc) != Some(SERVICE_STOPPED))
-                })
-                .await?;
-                if running {
-                    sc(&["stop", &name]).await?;
-                    let n = name.clone();
-                    blocking(move || {
-                        let scm = open_scm(SC_MANAGER_CONNECT)?;
-                        let svc = open_service(&scm, &n, SERVICE_QUERY_STATUS)?;
-                        match wait_for(&svc, SERVICE_STOPPED) {
-                            Some(SERVICE_STOPPED) => Ok(()),
-                            _ => Err(IpcError::new(ErrorCode::Timeout, text::service_stop_timed_out(&n, WAIT_SECS))),
-                        }
-                    })
-                    .await?;
+    /// 관리자 권한 도우미(이 앱 자신, super::run_elevated_batch_helper)를 묶음당 한 번 띄운다 — UAC 도 한 번.
+    /// 승격 실행 자체가 실패하면(UAC 취소 등) 그 묶음의 서비스 모두가 그 오류로 실패한다.
+    async fn control_batch_elevated(names: Vec<String>, action: ServiceAction) -> ControlResults {
+        let mut out = ControlResults::with_capacity(names.len());
+        let lang = crate::i18n::lang().code();
+        for chunk in chunk_for_command_line(&names, HELPER_PARAMS_BUDGET) {
+            let path =
+                std::env::temp_dir().join(format!("{}{}.txt", super::HELPER_RESULT_PREFIX, uuid::Uuid::new_v4()));
+            let mut args = vec![
+                HELPER_FLAG.to_string(),
+                action_arg(action).to_string(),
+                lang.to_string(),
+                path.to_string_lossy().into_owned(),
+            ];
+            args.extend(chunk.iter().cloned());
+            let run = run_elevated(ElevatedProgram::ServiceBatchHelper, &args).await;
+            let report = std::fs::read_to_string(&path);
+            if report.is_ok() {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    log::warn!("[pc_care] 서비스 일괄 결과 파일을 지우지 못함 {}: {e}", path.display());
                 }
-                sc(&["start", &name]).await
             }
+            let mut parsed = match (run, report) {
+                (Err(e), _) => {
+                    out.extend(chunk.into_iter().map(|n| (n, Err(e.clone()))));
+                    continue;
+                }
+                (Ok(()), Ok(text)) => parse_helper_results(&text),
+                (Ok(()), Err(e)) => {
+                    log::warn!("[pc_care] 서비스 일괄 결과 파일을 읽지 못함 {}: {e}", path.display());
+                    Default::default()
+                }
+            };
+            out.extend(chunk.into_iter().map(|n| {
+                let r = parsed
+                    .remove(&n)
+                    .unwrap_or_else(|| Err(IpcError::new(ErrorCode::Io, text::service_batch_no_result(&n))));
+                (n, r)
+            }));
         }
+        out
     }
 
     pub(super) async fn set_start_type(
@@ -762,7 +1072,9 @@ mod imp {
                 ServiceStartTypeChoice::Manual => "demand",
                 ServiceStartTypeChoice::Disabled => "disabled",
             };
-            sc(&["config", &name, "start=", v]).await?;
+            let r = sc(&["config", &name, "start=", v]).await;
+            forget_static(&name);
+            r?;
             if matches!(choice, ServiceStartTypeChoice::Auto) {
                 // sc.exe 가 지연 플래그를 같이 끄는지는 버전 문서에 없다 — 남아 있을 때만 레지스트리로 끈다(두 번째 UAC).
                 let n = name.clone();
@@ -778,12 +1090,15 @@ mod imp {
                         .iter()
                         .map(|a| a.to_string())
                         .collect();
-                    run_elevated(ElevatedProgram::Reg, &args).await?;
+                    let r = run_elevated(ElevatedProgram::Reg, &args).await;
+                    forget_static(&name);
+                    r?;
                 }
             }
             return Ok(());
         }
-        blocking(move || {
+        let forget = name.clone();
+        let r = blocking(move || {
             let scm = open_scm(SC_MANAGER_CONNECT)?;
             let svc = open_win32_service(&scm, &name, SERVICE_CHANGE_CONFIG)?;
             let t = match choice {
@@ -823,7 +1138,10 @@ mod imp {
             }
             Ok(())
         })
-        .await
+        .await;
+        // 실패해도 지운다 — 시작 유형은 바뀌고 지연 플래그만 실패했을 수 있다. 다음 목록이 다시 읽으면 그만이다.
+        forget_static(&forget);
+        r
     }
 }
 
@@ -831,7 +1149,10 @@ mod imp {
 mod imp {
     use std::time::Duration;
 
-    use super::{parse_systemctl, systemctl_denied, text, ServiceAction, ServiceInfo, ServiceStartTypeChoice};
+    use super::{
+        action_arg, parse_systemctl, systemctl_denied, text, ControlResults, ServiceAction, ServiceInfo,
+        ServiceStartTypeChoice,
+    };
     use crate::error::{ErrorCode, IpcError};
     use crate::pc_care::elevate::{run_elevated, ElevatedProgram};
 
@@ -852,8 +1173,11 @@ mod imp {
                 .await
                 .map_err(|e| IpcError::new(ErrorCode::Io, e))
         };
-        let units = capture(&["list-units", "--type=service", "--all", "--no-pager", "-o", "json"]).await?;
-        let files = capture(&["list-unit-files", "--type=service", "--no-pager", "-o", "json"]).await?;
+        // 서로 기다릴 이유가 없는 두 프로세스 — 나란히 띄워 목록 시간을 둘 중 느린 쪽 하나로 줄인다.
+        let (units, files) = tokio::try_join!(
+            capture(&["list-units", "--type=service", "--all", "--no-pager", "-o", "json"]),
+            capture(&["list-unit-files", "--type=service", "--no-pager", "-o", "json"]),
+        )?;
         parse_systemctl(&units, &files)
             .map_err(|e| IpcError::new(ErrorCode::Io, text::services_systemctl_bad_json(e)))
     }
@@ -886,13 +1210,28 @@ mod imp {
         Err(IpcError::new(ErrorCode::Io, text::service_op_failed(name, head)))
     }
 
-    pub(super) async fn control(name: String, action: ServiceAction, elevate: bool) -> Result<(), IpcError> {
-        let verb = match action {
-            ServiceAction::Start => "start",
-            ServiceAction::Stop => "stop",
-            ServiceAction::Restart => "restart",
-        };
-        run(verb, &name, elevate).await
+    pub(super) async fn control_batch(
+        names: Vec<String>,
+        action: ServiceAction,
+        elevate: bool,
+    ) -> Result<ControlResults, IpcError> {
+        // systemctl 동사와 action_arg 의 문자열이 같다(start/stop/restart).
+        let verb = action_arg(action);
+        if elevate {
+            // pkexec 는 인증을 기억하지 않아 유닛마다 부르면 암호를 N번 묻는다 — systemctl 은 유닛 여러 개를 한 번에 받는다.
+            // 대신 결과가 하나라 실패하면 묶음 전체를 그 오류로 돌려준다(어느 유닛인지는 systemctl 문구에 있다).
+            let mut args = vec![verb.to_string()];
+            args.extend(names.iter().cloned());
+            let r = run_elevated(ElevatedProgram::Systemctl, &args).await;
+            return Ok(names.into_iter().map(|n| (n, r.clone())).collect());
+        }
+        // 비승격은 하나씩 — polkit 에이전트가 암호를 물을 수 있어 창이 여러 개 겹치면 안 된다(인증은 에이전트가 잠시 기억한다).
+        let mut out = ControlResults::with_capacity(names.len());
+        for n in names {
+            let r = run(verb, &n, false).await;
+            out.push((n, r));
+        }
+        Ok(out)
     }
 
     pub(super) async fn set_start_type(
@@ -921,7 +1260,7 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{parse_launchctl_list, text, ServiceAction, ServiceInfo, ServiceStartTypeChoice};
+    use super::{parse_launchctl_list, text, ControlResults, ServiceAction, ServiceInfo, ServiceStartTypeChoice};
     use crate::error::{ErrorCode, IpcError};
 
     pub(super) async fn list() -> Result<Vec<ServiceInfo>, IpcError> {
@@ -931,7 +1270,11 @@ mod imp {
         Ok(parse_launchctl_list(&out))
     }
 
-    pub(super) async fn control(_name: String, _action: ServiceAction, _elevate: bool) -> Result<(), IpcError> {
+    pub(super) async fn control_batch(
+        _names: Vec<String>,
+        _action: ServiceAction,
+        _elevate: bool,
+    ) -> Result<ControlResults, IpcError> {
         Err(IpcError::new(ErrorCode::Unsupported, text::services_control_unsupported_macos()))
     }
 
@@ -1040,6 +1383,68 @@ mod tests {
         assert!(systemctl_denied("Failed to start x.service: Access denied\nSee system logs"));
         assert!(systemctl_denied("Failed to stop x.service: Interactive authentication required."));
         assert!(!systemctl_denied("Failed to start x.service: Unit x.service not found."));
+    }
+
+    #[test]
+    fn pccare_services_helper_args() {
+        let path = std::env::temp_dir().join("gpv-service-batch-r.txt").to_string_lossy().into_owned();
+        let foreign = std::env::temp_dir().join("r.dll").to_string_lossy().into_owned();
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // 이 앱이 짓는 결과 파일 이름 꼴이 아니면 관리자 권한으로 아무 파일도 만들지 않는다.
+        assert!(parse_helper_args(&args(&["stop", "ko", &foreign, "A"])).is_none());
+        let req = parse_helper_args(&args(&["restart", "en", &path, "A Svc", "MSSQL$X"])).unwrap();
+        assert!(matches!(req.action, ServiceAction::Restart));
+        assert_eq!(req.lang, "en");
+        assert_eq!(req.names, ["A Svc", "MSSQL$X"]);
+        // 이름 없음·모르는 동작·상대 경로(작업 폴더에 따라 엉뚱한 곳에 쓴다)는 아무것도 하지 않는다.
+        assert!(parse_helper_args(&args(&["stop", "ko", &path])).is_none());
+        assert!(parse_helper_args(&args(&["delete", "ko", &path, "A"])).is_none());
+        assert!(parse_helper_args(&args(&["stop", "ko", "r.txt", "A"])).is_none());
+        assert!(parse_helper_args(&args(&["stop"])).is_none());
+    }
+
+    #[test]
+    fn pccare_services_helper_results_roundtrip() {
+        let denied = IpcError::new(ErrorCode::PermissionDenied, "no\nadmin");
+        let timeout = IpcError::new(ErrorCode::Timeout, "slow\tsvc");
+        let other = IpcError::new(ErrorCode::Unsupported, "x");
+        let body: String = [("A", Ok(())), ("B C", Err(denied)), ("D", Err(timeout)), ("E", Err(other))]
+            .iter()
+            .map(|(n, r)| helper_result_line(n, r) + "\n")
+            .collect();
+        let m = parse_helper_results(&body);
+        assert_eq!(m.len(), 4);
+        assert!(m["A"].is_ok());
+        let e = m["B C"].as_ref().unwrap_err();
+        assert_eq!(e.code, ErrorCode::PermissionDenied);
+        // 줄·칸 구분 문자는 메시지 안에서 공백이 된다 — 안 그러면 다음 서비스 줄이 깨진다.
+        assert_eq!(e.message, "no admin");
+        assert_eq!(m["D"].as_ref().unwrap_err().message, "slow svc");
+        assert_eq!(m["E"].as_ref().unwrap_err().code, ErrorCode::Io);
+        assert!(parse_helper_results("garbage-without-tabs\n").is_empty());
+    }
+
+    #[test]
+    fn pccare_services_command_line_chunks() {
+        let names: Vec<String> = ["aaaa", "bbbb", "c c", "dddd"].iter().map(|s| s.to_string()).collect();
+        // 이름 길이 + 구분 공백(1) + 공백이 있으면 따옴표(2): 5, 5, 6, 5.
+        assert_eq!(chunk_for_command_line(&names, 10), vec![vec!["aaaa", "bbbb"], vec!["c c"], vec!["dddd"]]);
+        assert_eq!(chunk_for_command_line(&names, 100), vec![names.clone()]);
+        // budget 보다 긴 이름도 버리지 않고 혼자 한 묶음.
+        assert_eq!(chunk_for_command_line(&names, 3).concat(), names);
+        assert!(chunk_for_command_line(&[], 10).is_empty());
+    }
+
+    /// 목록 읽기 실측(읽기 전용 — 서비스를 건드리지 않는다). 첫 회 = 앱을 켠 뒤 처음 여는 창, 나머지 = 5초 폴링.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "실측용: cargo test --lib pccare_services_list_timing -- --ignored --nocapture"]
+    fn pccare_services_list_timing() {
+        for i in 0..6 {
+            let t = std::time::Instant::now();
+            let n = imp::list_blocking().unwrap().len();
+            eprintln!("list #{i}: {n}개 {:?}", t.elapsed());
+        }
     }
 
     #[test]

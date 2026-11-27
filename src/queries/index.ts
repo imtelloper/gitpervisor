@@ -1237,6 +1237,24 @@ export function useReorderProjects() {
   });
 }
 
+/** 사이드바 태그 지정 — 백엔드가 정규화한 프로젝트로 캐시 항목을 바꾼다. */
+export function useSetProjectTags() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, tags }: { id: string; tags: string[] }) =>
+      ipc.setProjectTags(id, tags),
+    onSuccess: (project) =>
+      qc.setQueryData<Project[]>(keys.projects, (old) =>
+        (old ?? []).map((p) => (p.id === project.id ? project : p)),
+      ),
+    onError: (e) => {
+      // TIMEOUT 은 "모름" — 백엔드엔 반영됐을 수 있다(useAddProject 와 같은 이유).
+      void qc.invalidateQueries({ queryKey: keys.projects });
+      useUi.getState().pushToast("error", errorMessage(e));
+    },
+  });
+}
+
 export function useRemoveProject() {
   const qc = useQueryClient();
   return useMutation({

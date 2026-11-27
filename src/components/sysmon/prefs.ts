@@ -1,4 +1,5 @@
 import type { ProcSortKey } from "../../lib/ipc";
+import type { ServiceTags } from "./service-selection";
 
 /**
  * 리소스 모니터 설정(gp:sysmon) — 창들이 같은 origin이라 localStorage를 공유한다.
@@ -68,6 +69,32 @@ export function saveSysmonPrefs(prefs: SysmonPrefs) {
  *  CPU/RAM 등 프로세스 지표 클릭은 뷰도 프로세스로 되돌린다(디스크 뷰에 눌러앉음 방지). */
 export function writeSysmonSortKey(sortBy: ProcSortKey) {
   saveSysmonPrefs({ ...loadSysmonPrefs(), sortBy, view: "proc" });
+}
+
+/** 서비스 탭에서 사용자가 서비스에 붙인 태그 — 이 기기에서만 쓰는 분류라 다른 설정처럼 localStorage 에 둔다. */
+const SERVICE_TAGS_KEY = "gp:sysmon-service-tags";
+
+export function loadServiceTags(): ServiceTags {
+  try {
+    const p: unknown = JSON.parse(localStorage.getItem(SERVICE_TAGS_KEY) ?? "null");
+    if (typeof p !== "object" || p === null) return {};
+    const out: ServiceTags = {};
+    for (const [name, v] of Object.entries(p)) {
+      if (Array.isArray(v)) {
+        const tags = v.filter((t): t is string => typeof t === "string" && t.length > 0);
+        if (tags.length > 0) out[name] = tags;
+      }
+    }
+    return out;
+  } catch {
+    // 손상된 값은 빈 태그로 — 태그는 보기 편의라 목록 자체를 막을 이유가 없다.
+    return {};
+  }
+}
+
+/** 저장 실패(사생활 모드·용량)는 호출처가 알린다 — 태그는 사용자가 직접 입력한 것이라 조용히 잃으면 안 된다. */
+export function saveServiceTags(tags: ServiceTags): void {
+  localStorage.setItem(SERVICE_TAGS_KEY, JSON.stringify(tags));
 }
 
 /** 타이틀바 SSD 클릭 → 디스크 분석 뷰 핸드오프(디스크 설계 §3.4). */

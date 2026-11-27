@@ -20,6 +20,8 @@ use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_files;
 use crate::state::AppState;
 
+pub mod delete;
+
 /// arena 노드 수 상한 — 병리적 볼륨(수천만 폴더)에서 메모리로 죽지 않고 정직하게 중단한다.
 const NODE_CAP: usize = 4_000_000;
 /// disk_children의 파일 행 상한 — 수십만 파일 폴더 방어("외 N개"로 표기).

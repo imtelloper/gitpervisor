@@ -61,10 +61,11 @@ const ORDER: &[&str] = &["five_hour", "seven_day", "seven_day_opus", "seven_day_
 /// 상태바가 폴링하는 커맨드. API → 다리 파일 순. 둘 다 없으면 None(바를 숨긴다).
 #[tauri::command(async)]
 pub async fn claude_usage() -> Option<AgentUsage> {
-    match api_usage().await {
-        Some(u) => Some(u),
-        None => bridge_file_usage(),
+    if let Some(u) = api_usage().await {
+        return Some(u);
     }
+    let not_before = API_CACHE.lock().unwrap_or_else(|e| e.into_inner()).creds_changed_at;
+    bridge_file_usage(not_before)
 }
 
 // ── 계정 사용량 API ─────────────────────────────────────────────────────────
@@ -89,34 +90,103 @@ struct ApiCache {
     last: Option<AgentUsage>,
     /// 같은 실패를 1분마다 로그에 쌓지 않게 — 달라졌을 때만 남긴다.
     last_err: Option<String>,
+    /// 자격 증명의 값싼 표식([`creds_stamp`]) — 바뀌면 그때만 토큰을 다시 읽어 견준다.
+    stamp: Option<String>,
+    /// 계정이 바뀔 때마다 늘린다 — 옛 토큰으로 떠난 조회가 늦게 돌아와 옛 계정 숫자를 다시 심지 못하게.
+    generation: u64,
+    /// 자격 증명이 바뀐 epoch초 — 그보다 오래된 다리 파일은 옛 계정 세션이 쓴 것이다.
+    creds_changed_at: Option<i64>,
 }
 
-static API_CACHE: Mutex<ApiCache> = Mutex::new(ApiCache { next: None, last: None, last_err: None });
+static API_CACHE: Mutex<ApiCache> = Mutex::new(ApiCache {
+    next: None,
+    last: None,
+    last_err: None,
+    stamp: None,
+    generation: 0,
+    creds_changed_at: None,
+});
 
+/// `claude logout` → 다른 계정 `login` 뒤에도 쥐고 있던 옛 토큰(아직 만료 전)으로 계속 물어 옛 계정 사용량이 남았다
+/// (2026-11-27 사용자 지적). 폴링마다 자격 증명 표식을 보고, 바뀌었으면 토큰을 다시 읽어 견준다.
 async fn api_usage() -> Option<AgentUsage> {
-    {
-        let c = API_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if c.next.is_some_and(|t| Instant::now() < t) {
-            return c.last.clone();
+    let stamp = creds_stamp().await;
+    let changed = stamp_changed(&mut API_CACHE.lock().unwrap_or_else(|e| e.into_inner()).stamp, stamp);
+    if changed {
+        // 로그아웃(파일 없음·claudeAiOauth 없음)과 읽기 실패는 둘 다 "토큰 없음"으로 본다.
+        let fresh = read_creds().await.ok();
+        let mut c = API_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+        if apply_creds_reload(&mut c, &mut held, fresh, chrono::Utc::now().timestamp()) {
+            log::info!("[claude-usage] 로그인 자격 증명이 바뀌어(로그아웃·계정 전환·토큰 갱신) 사용량 캐시를 비우고 다시 조회한다");
         }
     }
+    let generation = {
+        let c = API_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if !api_due(&c, Instant::now()) {
+            return c.last.clone();
+        }
+        c.generation
+    };
     let fetched = fetch_api_usage().await;
     let mut c = API_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    apply_api_fetch(&mut c, fetched, generation, Instant::now());
+    c.last.clone()
+}
+
+fn api_due(c: &ApiCache, now: Instant) -> bool {
+    c.next.is_none_or(|t| now >= t)
+}
+
+/// 첫 관찰은 바뀜이 아니다(앱 시작 — 비울 캐시가 없다). pub(crate): Codex 사용량(codex_usage.rs)도 같은 규칙.
+pub(crate) fn stamp_changed(seen: &mut Option<String>, now: String) -> bool {
+    let changed = seen.as_ref().is_some_and(|s| *s != now);
+    *seen = Some(now);
+    changed
+}
+
+/// 파일의 크기·수정 시각 — 내용(토큰)은 읽지 않는다. 파일이 없어진 것(로그아웃)도 하나의 표식이다.
+pub(crate) fn file_stamp(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => format!("{}:{:?}", m.len(), m.modified().ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing".into(),
+        Err(e) => format!("error:{:?}", e.kind()),
+    }
+}
+
+/// 다시 읽은 자격 증명을 쥐고 있던 것과 견준다. 같은 파일의 다른 항목(mcpOAuth 등)만 바뀌었으면 토큰이 같다 —
+/// 그때 캐시를 비우면 429 로 쉬는 중에도 다시 두드리게 된다. 토큰이 달라졌으면(계정 전환·로그아웃·갱신) 비우고 true.
+fn apply_creds_reload(c: &mut ApiCache, held: &mut Option<OauthCreds>, fresh: Option<OauthCreds>, now_secs: i64) -> bool {
+    if held.as_ref().map(|h| &h.access_token) == fresh.as_ref().map(|f| &f.access_token) {
+        return false;
+    }
+    *held = fresh;
+    c.next = None;
+    c.last = None;
+    c.last_err = None;
+    c.generation += 1;
+    c.creds_changed_at = Some(now_secs);
+    true
+}
+
+fn apply_api_fetch(c: &mut ApiCache, fetched: Result<AgentUsage, (String, Duration)>, generation: u64, now: Instant) {
+    if generation != c.generation {
+        return;
+    }
     match fetched {
         Ok(u) => {
-            c.next = Some(Instant::now() + API_TTL);
+            c.next = Some(now + API_TTL);
             c.last = Some(u);
             c.last_err = None;
         }
         Err((e, wait)) => {
-            c.next = Some(Instant::now() + wait);
+            c.next = Some(now + wait);
             if c.last_err.as_deref() != Some(e.as_str()) {
                 log::info!("[claude-usage] 사용량 API 조회 실패 — {e} (다음 조회 {}초 뒤)", wait.as_secs());
                 c.last_err = Some(e);
             }
         }
     }
-    c.last.clone()
 }
 
 /// 429 의 쉬는 시간 — `Retry-After`(초)를 따르되 1~30분으로 자른다(0·터무니없는 값에 두드리거나 영영 멈추지 않게).
@@ -153,6 +223,9 @@ async fn fetch_api_usage() -> Result<AgentUsage, (String, Duration)> {
     if status == reqwest::StatusCode::UNAUTHORIZED {
         // Claude Code 가 토큰을 새로 받았을 수 있다 — 다음 조회 때 다시 읽는다.
         *TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // 같은 무효 토큰으로 15초마다 다시 두드리지 않는다 — 그렇게 17분 두드리니 429 로 30분 막혔다(2026-11-27 실측).
+        // 자격 증명이 바뀌면(토큰 갱신·다시 로그인) api_usage 의 표식 검사가 next 를 비워 바로 다시 묻는다.
+        return Err((format!("HTTP {status}"), API_TTL));
     }
     if !status.is_success() {
         return Err(retry(format!("HTTP {status}")));
@@ -265,6 +338,44 @@ async fn read_creds() -> Result<OauthCreds, String> {
     }
 }
 
+async fn creds_stamp() -> String {
+    let file = claude_config_dir().map_or_else(|| "no home dir".to_string(), |d| file_stamp(&d.join(".credentials.json")));
+    #[cfg(target_os = "macos")]
+    let file = format!("{file}|{}", keychain_stamp().await);
+    file
+}
+
+/// 키체인 항목의 속성(수정 시각 mdat 등)만 — `-w` 없이 부르면 비밀 값을 읽지 않으므로 허락 창이 뜨지 않는다.
+/// 프로세스를 띄우는 일이라 API_TTL 에 한 번만 다시 본다(계정 전환 반영이 그만큼 늦을 수 있다).
+#[cfg(target_os = "macos")]
+async fn keychain_stamp() -> String {
+    static LAST: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    let prev = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((at, s)) = &prev {
+        if at.elapsed() < API_TTL {
+            return s.clone();
+        }
+    }
+    let mut cmd = tokio::process::Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", "Claude Code-credentials"]).kill_on_drop(true);
+    let stamp = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        // 항목 없음(로그아웃)도 하나의 표식이다.
+        Ok(Ok(out)) => format!("exit {}", out.status),
+        // 띄우지 못한 것은 계정이 바뀐 게 아니다 — 앞의 표식을 유지해 헛된 비밀 읽기(-w)를 부르지 않는다.
+        failed => {
+            let why = match failed {
+                Ok(Err(e)) => e.to_string(),
+                _ => "timed out".to_string(),
+            };
+            log::info!("[claude-usage] keychain attributes: {why}");
+            prev.map_or_else(|| "unknown".to_string(), |(_, s)| s)
+        }
+    };
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), stamp.clone()));
+    stamp
+}
+
 /// macOS 의 Claude Code 는 토큰을 파일이 아니라 로그인 키체인에 둔다(항목 이름 `Claude Code-credentials`).
 #[cfg(target_os = "macos")]
 async fn keychain_creds() -> Result<OauthCreds, String> {
@@ -282,10 +393,17 @@ async fn keychain_creds() -> Result<OauthCreds, String> {
 
 // ── statusline.js 다리 파일(폴백) ────────────────────────────────────────────
 
-fn bridge_file_usage() -> Option<AgentUsage> {
+fn bridge_file_usage(not_before: Option<i64>) -> Option<AgentUsage> {
     let path = home_dir()?.join(".claude").join("gitpervisor-usage.json");
-    let data = std::fs::read_to_string(&path).ok()?;
-    let file: UsageFile = serde_json::from_str(&data).ok()?;
+    parse_bridge_file(&std::fs::read_to_string(&path).ok()?, not_before)
+}
+
+/// `not_before`(자격 증명이 바뀐 시각)보다 오래된 값은 옛 계정 세션의 statusline 이 쓴 것이라 버린다.
+fn parse_bridge_file(data: &str, not_before: Option<i64>) -> Option<AgentUsage> {
+    let file: UsageFile = serde_json::from_str(data).ok()?;
+    if not_before.is_some_and(|t| file.updated_at < t) {
+        return None;
+    }
 
     let mut windows: Vec<UsageWindow> = file
         .rate_limits
@@ -526,6 +644,82 @@ mod api_tests {
         assert!(token_fresh(&c, 900_000) && !token_fresh(&c, 950_000), "만료 1분 전부터는 다시 읽는다");
         assert!(parse_creds(r#"{"mcpOAuth":{}}"#).is_err(), "API 키 로그인(claude.ai 아님)이면 계정 사용량이 없다");
         assert!(parse_creds("not json").is_err());
+    }
+
+    fn pct(p: f32) -> AgentUsage {
+        AgentUsage { windows: vec![UsageWindow { key: "five_hour".into(), used_percentage: p, resets_at: None }], updated_at: 1 }
+    }
+    fn creds(token: &str) -> Option<OauthCreds> {
+        Some(OauthCreds { access_token: token.into(), expires_at: None })
+    }
+    fn shown(c: &ApiCache) -> Option<f32> {
+        c.last.as_ref().map(|u| u.windows[0].used_percentage)
+    }
+    /// 지금 계정으로 떠난 조회가 돌아온 것.
+    fn fetch_now(c: &mut ApiCache, r: Result<AgentUsage, (String, Duration)>, now: Instant) {
+        let generation = c.generation;
+        apply_api_fetch(c, r, generation, now);
+    }
+
+    /// 사용자 보고(2026-11-27): logout → 다른 계정 login 뒤에도 옛 계정 사용량(5시간 74%)이 그대로였다.
+    #[test]
+    fn claude_usage_account_switch_drops_old_account_numbers() {
+        let mut c = ApiCache::default();
+        let mut held = creds("account-a");
+        let t0 = Instant::now();
+        assert!(!stamp_changed(&mut c.stamp, "100:t0".into()), "첫 관찰은 바뀜이 아니다");
+        fetch_now(&mut c, Ok(pct(74.0)), t0);
+        assert!(!api_due(&c, t0 + Duration::from_secs(1)));
+
+        // 옛 토큰으로 떠난 조회가 아직 돌아오지 않은 채 계정이 바뀐다.
+        let in_flight = c.generation;
+        assert!(stamp_changed(&mut c.stamp, "120:t1".into()));
+        assert!(apply_creds_reload(&mut c, &mut held, creds("account-b"), 500));
+        assert_eq!(shown(&c), None, "옛 계정 숫자는 바로 사라진다");
+        assert!(api_due(&c, t0 + Duration::from_secs(1)), "TTL 을 기다리지 않고 새 자격 증명으로 바로 묻는다");
+        assert_eq!(held.as_ref().map(|h| h.access_token.as_str()), Some("account-b"));
+
+        apply_api_fetch(&mut c, Ok(pct(74.0)), in_flight, t0 + Duration::from_secs(2));
+        assert_eq!(shown(&c), None, "늦게 돌아온 옛 토큰 응답이 옛 숫자를 다시 심지 않는다");
+        fetch_now(&mut c, Ok(pct(3.0)), t0 + Duration::from_secs(2));
+        assert_eq!(shown(&c), Some(3.0));
+
+        // 로그아웃 — 다리 파일도 그 전에 쓰인 값은 쓰지 않는다.
+        assert!(apply_creds_reload(&mut c, &mut held, None, 900));
+        assert_eq!(shown(&c), None);
+        let bridge = |at: i64| format!(r#"{{"rateLimits":{{"five_hour":{{"used_percentage":74}}}},"updatedAt":{at}}}"#);
+        assert!(parse_bridge_file(&bridge(899), c.creds_changed_at).is_none(), "옛 계정 세션이 쓴 다리 값");
+        assert!(parse_bridge_file(&bridge(901), c.creds_changed_at).is_some());
+        assert!(parse_bridge_file(&bridge(899), None).is_some(), "계정이 바뀐 적이 없으면 그대로 쓴다");
+    }
+
+    /// 같은 파일의 다른 항목(mcpOAuth 등)만 바뀌어 표식이 달라져도, 토큰이 같으면 429 쉬는 시간을 깨지 않는다.
+    #[test]
+    fn claude_usage_same_token_keeps_backoff() {
+        let mut c = ApiCache::default();
+        let mut held = creds("account-a");
+        let t0 = Instant::now();
+        fetch_now(&mut c, Ok(pct(40.0)), t0);
+        fetch_now(&mut c, Err(("HTTP 429".into(), API_BACKOFF_429)), t0 + API_TTL);
+        assert!(!apply_creds_reload(&mut c, &mut held, creds("account-a"), 0));
+        assert!(!api_due(&c, t0 + API_TTL + Duration::from_secs(60)), "쉬는 중에 다시 두드리지 않는다");
+        assert_eq!(shown(&c), Some(40.0));
+    }
+
+    #[test]
+    fn file_stamp_sees_rewrite_and_removal() {
+        let dir = std::env::temp_dir().join(format!("gpv-creds-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".credentials.json");
+        std::fs::write(&path, "{\"a\":1}").unwrap();
+        let first = file_stamp(&path);
+        std::fs::write(&path, "{\"a\":12}").unwrap();
+        let second = file_stamp(&path);
+        assert_ne!(first, second, "다른 계정으로 다시 쓰면 바뀐다");
+        assert_eq!(file_stamp(&path), second, "그대로면 같다");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file_stamp(&path), "missing", "로그아웃(파일 삭제)도 바뀜이다");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

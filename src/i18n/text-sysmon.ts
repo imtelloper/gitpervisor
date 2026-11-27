@@ -112,6 +112,23 @@ const ko = {
     columnModified: "수정",
     emptyTitle: "드라이브를 선택하면 폴더별 용량을 분석합니다",
     emptyNote: "symlink·정션은 계상하지 않으며, 접근 권한이 없는 폴더는 제외됩니다",
+    copyName: "이름 복사",
+    nameCopied: "이름을 복사했습니다",
+    scanThisFolder: "이 폴더만 스캔",
+    showInTreemap: "트리맵에서 보기",
+    moveToTrash: "휴지통으로 이동",
+    deletePermanently: "영구 삭제…",
+    deletingRow: "삭제 중…",
+    trashConfirm: (name: string, size: string) =>
+      `'${name}'(${size})을(를) 휴지통으로 옮길까요? 휴지통을 비우기 전에는 디스크 공간이 늘지 않습니다.`,
+    permanentTitle: "영구 삭제",
+    permanentConfirm: (size: string, counts: string) =>
+      `아래 항목(${size}${counts})을 영구 삭제할까요? 휴지통을 거치지 않으며 되돌릴 수 없습니다.`,
+    permanentCounts: (files: number, dirs: number) =>
+      ` · 파일 ${fmtInt(files)} · 폴더 ${fmtInt(dirs)}`,
+    trashDone: (name: string, size: string) =>
+      `'${name}'을(를) 휴지통으로 옮겼습니다(${size}) — 휴지통을 비워야 공간이 늘어납니다`,
+    deleteDone: (name: string, size: string) => `'${name}'을(를) 영구 삭제했습니다 — ${size} 확보`,
   },
   systemInfo: {
     none: "정보 없음",
@@ -281,6 +298,23 @@ export const sysmonText = defineText(ko, {
       columnModified: "Modified",
       emptyTitle: "Choose a drive to analyze usage by folder",
       emptyNote: "Symlinks and junctions are not counted; folders without access permission are skipped",
+      copyName: "Copy name",
+      nameCopied: "Name copied",
+      scanThisFolder: "Scan only this folder",
+      showInTreemap: "Show in treemap",
+      moveToTrash: "Move to Trash",
+      deletePermanently: "Delete permanently…",
+      deletingRow: "Deleting…",
+      trashConfirm: (name, size) =>
+        `Move '${name}' (${size}) to the Trash? Disk space is not freed until the Trash is emptied.`,
+      permanentTitle: "Delete permanently",
+      permanentConfirm: (size, counts) =>
+        `Permanently delete the item below (${size}${counts})? It skips the Trash and cannot be undone.`,
+      permanentCounts: (files, dirs) =>
+        ` · ${fmtInt(files)} ${plural(files, "file", "files")} · ${fmtInt(dirs)} ${plural(dirs, "folder", "folders")}`,
+      trashDone: (name, size) =>
+        `Moved '${name}' to the Trash (${size}) — empty the Trash to free the space`,
+      deleteDone: (name, size) => `Permanently deleted '${name}' — ${size} freed`,
     },
     systemInfo: {
       none: "Not available",

@@ -436,9 +436,22 @@ pub async fn paste_clipboard_files(
     let repo = project_path(&state, &project_id)?;
     let dest = resolve_dest_dir(&repo, &dest_dir)?;
     let sources = read_clipboard_file_list().await?;
+    let shown = dest.display().to_string();
+    tokio::task::spawn_blocking(move || paste_sources_into(&dest, &dest_dir, sources.into_iter().map(PathBuf::from)))
+        .await
+        .map_err(|e| IpcError::new(ErrorCode::Io, text_files::paste_failed(shown, e)))?
+}
+
+/// 붙여넣기 본체 — 클립보드와 떼어 둔 것은 "트리에서 복사 → 같은 폴더에 붙여넣기"를 임시 폴더로 재기 위해서다.
+/// 같은 이름이 있으면(같은 폴더에 붙인 경우 늘 그렇다) 원본을 건드리지 않고 복제와 같은 이름으로 사본을 만든다.
+fn paste_sources_into(
+    dest: &Path,
+    dest_dir: &str,
+    sources: impl Iterator<Item = PathBuf>,
+) -> Result<Vec<String>, IpcError> {
     let suffix = text_files::duplicate_suffix();
-    let mut created = Vec::with_capacity(sources.len());
-    for src in sources.into_iter().map(PathBuf::from) {
+    let mut created = Vec::new();
+    for src in sources {
         let fail = |e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_files::paste_failed(src.display(), e));
         let meta = std::fs::symlink_metadata(&src).map_err(|e| fail(&e))?;
         let Some(name) = src.file_name().and_then(OsStr::to_str).map(str::to_string) else {
@@ -453,22 +466,16 @@ pub async fn paste_clipboard_files(
             .find(|c| std::fs::symlink_metadata(dest.join(c)).is_err())
             .ok_or_else(|| IpcError::new(ErrorCode::AlreadyExists, text_files::name_already_exists()))?;
         let to = dest.join(&new_name);
-        let from = src.clone();
-        tokio::task::spawn_blocking(move || {
-            let r = copy_entry_new(&from, &to);
-            // 반쯤 복사된 사본을 남기지 않는다(duplicate_path 와 같은 규칙).
-            if r.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::AlreadyExists) {
-                let undo = if to.is_dir() { std::fs::remove_dir_all(&to) } else { std::fs::remove_file(&to) };
-                if let Err(e) = undo {
-                    log::warn!("[paste] leftover partial copy {}: {e}", to.display());
-                }
+        let r = copy_entry_new(&src, &to);
+        // 반쯤 복사된 사본을 남기지 않는다(duplicate_path 와 같은 규칙).
+        if r.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::AlreadyExists) {
+            let undo = if to.is_dir() { std::fs::remove_dir_all(&to) } else { std::fs::remove_file(&to) };
+            if let Err(e) = undo {
+                log::warn!("[paste] leftover partial copy {}: {e}", to.display());
             }
-            r
-        })
-        .await
-        .map_err(|e| fail(&e))?
-        .map_err(|e| fail(&e))?;
-        created.push(join_rel(&dest_dir, &new_name));
+        }
+        r.map_err(|e| fail(&e))?;
+        created.push(join_rel(dest_dir, &new_name));
     }
     Ok(created)
 }
@@ -2240,6 +2247,36 @@ mod tests {
         let e = copy_entry_new(&src.join("a.txt"), &tmp.path().join("keep.txt")).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(tmp.path().join("keep.txt")).unwrap(), "KEEP");
+    }
+
+    /// 트리에서 복사한 파일을 같은 폴더에 붙여넣으면 새 이름 사본이 생기고 원본은 바이트 그대로다(사용자 제보 2026-11-27).
+    /// 폴더를 자기 자신·자기 하위에 붙이는 것은 계속 거절한다(끝없이 깊어지는 복사).
+    #[test]
+    fn paste_into_same_folder_makes_renamed_copy_and_keeps_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let dir = root.join("sub");
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let bytes = b"\x00\xffbinary\r\n".to_vec();
+        let src = dir.join("a.txt");
+        std::fs::write(&src, &bytes).unwrap();
+        let suffix = text_files::duplicate_suffix();
+
+        let first = paste_sources_into(&dir, "sub", std::iter::once(src.clone())).unwrap();
+        assert_eq!(first, [format!("sub/a - {suffix}.txt")]);
+        let second = paste_sources_into(&dir, "sub", std::iter::once(src.clone())).unwrap();
+        assert_eq!(second, [format!("sub/a - {suffix} (2).txt")]);
+        assert_eq!(std::fs::read(&src).unwrap(), bytes, "원본 그대로");
+        assert_eq!(std::fs::read(dir.join(format!("a - {suffix}.txt"))).unwrap(), bytes);
+        assert_eq!(std::fs::read(dir.join(format!("a - {suffix} (2).txt"))).unwrap(), bytes);
+
+        // 폴더를 부모에 붙이면 사본, 자기 자신·하위에 붙이면 거절.
+        assert_eq!(
+            paste_sources_into(&root, "", std::iter::once(dir.clone())).unwrap(),
+            [format!("sub - {suffix}")]
+        );
+        assert!(paste_sources_into(&dir, "sub", std::iter::once(dir.clone())).is_err());
+        assert!(paste_sources_into(&dir.join("inner"), "sub/inner", std::iter::once(dir.clone())).is_err());
     }
 
     /// 자릿수가 늘어나는 지점에서 사전식이 뒤집히는 것을 막는다 — 실사용 제보 그대로 재현.

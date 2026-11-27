@@ -18,6 +18,8 @@ import { gitText } from "./text-git";
 import { notesText } from "./text-notes";
 import { apiclientText } from "./text-apiclient";
 import { dbText } from "./text-db";
+import { erdText } from "./text-erd";
+import { erdEditorText } from "./text-erd-editor";
 import { searchText } from "./text-search";
 import { storesText } from "./text-stores";
 import { treeText } from "./text-tree";
@@ -51,6 +53,8 @@ export function messagesFor(locale: Locale) {
     notes: notesText[locale],
     apiclient: apiclientText[locale],
     db: dbText[locale],
+    erd: erdText[locale],
+    erdEditor: erdEditorText[locale],
     search: searchText[locale],
     stores: storesText[locale],
     tree: treeText[locale],

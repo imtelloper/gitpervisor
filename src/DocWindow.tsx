@@ -20,7 +20,9 @@ import { docTarget } from "./lib/floating";
 import { errorMessage } from "./lib/ipc";
 import { languageOf } from "./lib/language-map";
 import { useDiff, useSettings } from "./queries";
+import type { ErdRoute } from "./lib/erd-types";
 import { type BrowserItem, useBrowsers } from "./stores/browser";
+import { useErd } from "./stores/erd";
 import { useUi } from "./stores/ui";
 
 /**
@@ -51,6 +53,10 @@ const LogWindow = lazy(() => import("./components/log/LogWindow"));
 const DbWorkspace = lazy(() =>
   import("./components/db/DbWorkspace").then((m) => ({ default: m.DbWorkspace })),
 );
+/** ERD 창. 같은 이유로 lazy(편집기가 @xyflow/react 를 끌고 온다). */
+const ErdWorkspace = lazy(() =>
+  import("./components/erd/ErdWorkspace").then((m) => ({ default: m.ErdWorkspace })),
+);
 
 /**
  * `doc-<id>` 창의 갈림길 — 대상에 `report` 가 있으면 **작업 리포트 창**, `folder` 가 있으면
@@ -78,6 +84,9 @@ export function DocWindow({ docId }: { docId: string }) {
   }
   if (target?.db) {
     return <DbWindow />;
+  }
+  if (target?.erd) {
+    return <ErdWindow route={target.erd} />;
   }
   if (target?.log) {
     return (
@@ -195,6 +204,31 @@ function DbWindow() {
       </div>
       <ConnectionDialog />
       <ConfirmHost />
+      {/* DB 우클릭 → ERD 추가가 이름을 묻는다 */}
+      <PromptHost />
+      <Toasts />
+    </div>
+  );
+}
+
+/** ERD 창 — DB 창과 같은 모양. 첫 렌더 전에 스토어를 "이 창이 그린다"로 둔다(아니면 목록 열기가 창을 또 연다). */
+function ErdWindow({ route }: { route: ErdRoute }) {
+  const msg = useMessages();
+  const { data: settings } = useSettings();
+  useEffect(() => {
+    if (settings?.theme) document.documentElement.dataset.theme = settings.theme;
+  }, [settings?.theme]);
+  useState(() => useErd.setState({ host: "window", route }));
+  return (
+    <div className="flex h-screen flex-col bg-base">
+      <FloatTitleBar title={msg.erd.entry.windowTitle} badge={msg.erd.entry.tab} />
+      <div className="min-h-0 flex-1">
+        <Suspense fallback={<Loading />}>
+          <ErdWorkspace />
+        </Suspense>
+      </div>
+      <ConfirmHost />
+      <PromptHost />
       <Toasts />
     </div>
   );

@@ -11,7 +11,7 @@ import type { DiskTreemapNode } from "../../lib/ipc";
 /**
  * 스퀘어리파이드 트리맵(TreeSize의 "트리맵 차트") — disk-usage-analyzer 설계 §3.5.
  * 백엔드가 rel 하위 2레벨을 잘라 보내면(레벨당 상위 24 + "기타" 합) 여기서 배치만 한다.
- * 폴더 박스 클릭 = 드릴다운(rel 교체), 우클릭 = 탐색기에서 열기. 상위 이동은 브레드크럼.
+ * 폴더 박스 클릭 = 드릴다운(rel 교체), 우클릭 = 항목 메뉴(DiskUsageView 와 같은 메뉴). 상위 이동은 브레드크럼.
  */
 
 interface Rect {
@@ -129,13 +129,13 @@ export function DiskTreemap({
   scanRoot,
   rel,
   onDrill,
-  onReveal,
+  onMenu,
 }: {
   scanRoot: string;
   rel: string;
   /** 폴더 박스 클릭 → 그 폴더를 트리맵 루트로 */
   onDrill: (rel: string) => void;
-  onReveal: (rel: string) => void;
+  onMenu: (e: React.MouseEvent, node: DiskTreemapNode) => void;
 }) {
   const msg = useMessages();
   const { data, isLoading, error } = useQuery({
@@ -188,10 +188,7 @@ export function DiskTreemap({
             key={`b:${t.label}`}
             title={title}
             onClick={() => onDrill(t.node.rel)}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              onReveal(t.node.rel);
-            }}
+            onContextMenu={(e) => onMenu(e, t.node)}
             className="absolute cursor-pointer overflow-hidden rounded-[2px] hover:brightness-125"
             style={{
               left: r.x,
@@ -227,15 +224,7 @@ export function DiskTreemap({
                         }
                       : (e) => e.stopPropagation()
                   }
-                  onContextMenu={
-                    s.kind === "dir"
-                      ? (e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          onReveal(s.node.rel);
-                        }
-                      : undefined
-                  }
+                  onContextMenu={s.kind === "dir" ? (e) => onMenu(e, s.node) : undefined}
                   className={`absolute overflow-hidden rounded-[1px] ${
                     s.kind === "dir" ? "cursor-pointer hover:brightness-125" : ""
                   }`}
@@ -266,14 +255,7 @@ export function DiskTreemap({
           key={`t:${t.kind}:${t.label}`}
           title={title}
           onClick={t.kind === "dir" ? () => onDrill(t.node.rel) : undefined}
-          onContextMenu={
-            t.kind === "dir"
-              ? (e) => {
-                  e.preventDefault();
-                  onReveal(t.node.rel);
-                }
-              : undefined
-          }
+          onContextMenu={t.kind === "dir" ? (e) => onMenu(e, t.node) : undefined}
           className={`absolute overflow-hidden rounded-[2px] ${
             t.kind === "dir" ? "cursor-pointer hover:brightness-125" : ""
           }`}

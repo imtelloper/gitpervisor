@@ -14,6 +14,9 @@ pub struct Project {
     /// `#[serde(default)]` — 이 필드가 없는 옛 projects.json이 그대로 읽혀야 한다(격리 금지).
     #[serde(default)]
     pub logo: Option<String>,
+    /// 사이드바 태그(태그별 묶어 보기). 옛 projects.json 엔 없다 — `logo`와 같은 이유로 `default`.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

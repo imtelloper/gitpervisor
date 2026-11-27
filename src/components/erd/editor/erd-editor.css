@@ -1,0 +1,1633 @@
+/* ERD 편집기 — nexus FRONTEND/src/app/erd/[uuid]/editor.scss 이식.
+   블록 .erdEditor / 요소 .erdEditor__* / 상태 .is-*. 색은 앱 테마 토큰(--color-*)이라 다크·라이트·사용자 테마를 따라간다.
+   테이블·메모 팔레트는 사용자 데이터 색이라 테마와 무관하다.
+   높이 고정값(헤더 44px·행 29px·좌측 18px 패딩)은 src/lib/erd/tableWidth.ts 의 높이·폭 모델과 맞물린다 — 고치면 같이 고친다. */
+
+.erdEditor {
+  --erd-edge: var(--color-accent);
+  --erd-edge-active: color-mix(in srgb, var(--color-accent) 65%, var(--color-fg));
+  --erd-grid: color-mix(in srgb, var(--color-fg) 16%, transparent);
+  --erd-mask: color-mix(in srgb, var(--color-base) 60%, transparent);
+  --erd-pk: var(--color-mod);
+  --erd-fk: var(--color-ok);
+
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--color-base);
+  color: var(--color-fg);
+  font-size: 13px;
+}
+
+/* ─── 로딩 / 오류 ─── */
+.erdEditor__loading,
+.erdEditor__error {
+  flex: 1;
+  min-height: 320px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--color-fg-muted);
+  font-size: 14px;
+}
+.erdEditor__error p {
+  margin: 0;
+}
+
+/* ─── 상단 바 ─── */
+.erdEditor__topBar {
+  flex-shrink: 0;
+  height: 48px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  padding: 0 16px;
+  background: color-mix(in srgb, var(--color-base) 92%, transparent);
+  border-bottom: 1px solid var(--color-edge);
+  z-index: 10;
+}
+.erdEditor__topLeft {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+}
+.erdEditor__topBack {
+  background: transparent;
+  border: 0;
+  padding: 4px 6px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-fg-muted);
+  cursor: pointer;
+}
+.erdEditor__topBack:hover {
+  color: var(--color-fg);
+  background: var(--color-raised);
+}
+.erdEditor__topHistory {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 10px;
+}
+.erdEditor__topTitleWrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  justify-self: center;
+}
+.erdEditor__topTitle,
+.erdEditor__topTitleInput {
+  background: transparent;
+  border: 0;
+  color: var(--color-accent);
+  font-size: 15px;
+  font-weight: 700;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: text;
+}
+.erdEditor__topTitleInput {
+  outline: 1px solid var(--color-accent);
+  background: var(--color-panel);
+  color: var(--color-fg);
+}
+.erdEditor__topCount {
+  font-size: 11px;
+  color: var(--color-fg-dim);
+  white-space: nowrap;
+}
+.erdEditor__topRight {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-self: end;
+}
+.erdEditor__topStatus {
+  font-size: 11px;
+  color: var(--color-fg-muted);
+}
+.erdEditor__topStatus--saving {
+  color: var(--color-warn);
+}
+.erdEditor__topStatus--saved {
+  color: var(--color-ok);
+}
+.erdEditor__topStatus--error {
+  color: var(--color-danger);
+}
+.erdEditor__topAddBtn {
+  padding: 6px 12px;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  border: 0;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.erdEditor__topAddBtn:hover {
+  background: var(--color-accent-hover);
+}
+.erdEditor__topResync {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid var(--color-edge);
+  border-radius: 6px;
+  color: var(--color-fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.erdEditor__topResync:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-fg);
+}
+.erdEditor__topResync:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.erdEditor__iconBtn {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid var(--color-edge);
+  color: var(--color-fg-muted);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.erdEditor__iconBtn:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-fg);
+}
+.erdEditor__iconBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.erdEditor__iconBtn--history {
+  width: 28px;
+  height: 28px;
+}
+
+/* ─── 본문(도구줄 + 캔버스) ─── */
+.erdEditor__body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  position: relative;
+}
+
+/* ─── 관계 모드 플로팅 힌트 ─── */
+.erdEditor__relationHint {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  background: color-mix(in srgb, var(--color-panel) 94%, transparent);
+  border: 1px solid var(--color-accent);
+  border-radius: 999px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+  font-size: 12px;
+  color: var(--color-fg);
+  pointer-events: none;
+}
+.erdEditor__relationHint b {
+  color: var(--color-accent);
+  font-weight: 700;
+}
+.erdEditor__relationHintBadge {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-weight: 700;
+  letter-spacing: 0.4px;
+}
+.erdEditor__relationHintSep {
+  color: var(--color-fg-muted);
+}
+.erdEditor__relationHintEsc {
+  font-size: 10px;
+  color: var(--color-fg-muted);
+  margin-left: 6px;
+  padding-left: 10px;
+  border-left: 1px solid var(--color-edge);
+}
+
+/* ─── 왼쪽 도구줄 ─── */
+.erdEditor__toolbar {
+  flex-shrink: 0;
+  width: 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 0;
+  background: var(--color-panel);
+  border-right: 1px solid var(--color-edge);
+  overflow-y: auto;
+  z-index: 5;
+}
+.erdEditor__toolBtn {
+  width: 36px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--color-fg-muted);
+  cursor: pointer;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 700;
+  transition:
+    background 100ms,
+    border-color 100ms,
+    color 100ms;
+}
+.erdEditor__toolBtn:hover:not(:disabled) {
+  background: var(--color-raised);
+  color: var(--color-fg);
+}
+.erdEditor__toolBtn.is-active {
+  background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+  border-color: var(--color-accent);
+  color: var(--color-fg);
+}
+.erdEditor__toolBtn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.erdEditor__toolBtn--text {
+  width: 28px;
+  height: 22px;
+  font-size: 11px;
+  letter-spacing: 0.5px;
+  opacity: 0.55;
+}
+.erdEditor__toolBtn--text:hover:not(:disabled),
+.erdEditor__toolBtn--text.is-active {
+  opacity: 1;
+}
+.erdEditor__toolBtn--preset {
+  width: 36px;
+  height: 26px;
+}
+.erdEditor__toolDivider {
+  width: 24px;
+  height: 1px;
+  background: var(--color-edge);
+  margin: 4px 0;
+}
+
+/* ─── 캔버스 ─── */
+.erdEditor__canvas {
+  flex: 1;
+  position: relative;
+  min-height: 0;
+}
+.erdEditor .react-flow {
+  background: transparent;
+}
+.erdEditor .react-flow__node-table,
+.erdEditor .react-flow__node-memo {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+.erdEditor .react-flow__edge-path {
+  stroke-linecap: round;
+}
+/* ReactFlow pane 의 내장 커서(.selection = pointer, .draggable = grab)를 걷어내고 래퍼의 도구별 커서를 따른다.
+   .react-flow__pane.selection 보다 높은 특이성이 필요해 .erdEditor__canvas 아래로 스코프한다. */
+.erdEditor__canvas .react-flow__pane,
+.erdEditor__canvas .react-flow__pane.selection,
+.erdEditor__canvas .react-flow__pane.draggable,
+.erdEditor__canvas .react-flow__viewport {
+  cursor: inherit;
+}
+.erdEditor .react-flow__controls {
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+.erdEditor .react-flow__controls-button {
+  background: var(--color-panel);
+  border-bottom: 1px solid var(--color-edge);
+  color: var(--color-fg);
+}
+.erdEditor .react-flow__controls-button svg {
+  fill: var(--color-fg);
+}
+.erdEditor .react-flow__controls-button:hover {
+  background: var(--color-raised);
+}
+.erdEditor .react-flow__minimap {
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+/* ─── 테이블 노드 ─── */
+.erdEditor__table {
+  min-width: 280px;
+  /* ReactFlow 노드 박스를 채워 핸들 위치가 보이는 테이블 가장자리와 일치하게 한다. */
+  width: 100%;
+  background: var(--color-panel);
+  border: 1px solid var(--color-edge);
+  border-radius: 8px;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--color-fg);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.18);
+  transition:
+    border-color 120ms,
+    box-shadow 120ms;
+}
+.erdEditor__table.is-selected {
+  border-color: var(--color-accent);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--color-accent) 30%, transparent),
+    0 8px 22px rgba(0, 0, 0, 0.25);
+}
+.erdEditor__table.is-pickable {
+  cursor: pointer;
+}
+.erdEditor__table.is-pickable:hover {
+  border-color: var(--color-accent);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--color-accent) 35%, transparent),
+    0 8px 22px rgba(0, 0, 0, 0.25);
+}
+.erdEditor__table.is-pick-source {
+  border-color: var(--color-accent);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--color-accent) 45%, transparent),
+    0 8px 22px rgba(0, 0, 0, 0.3);
+}
+/* 높이 고정 — TABLE_HEADER_PX = 상단 보더 1 + 이 44. */
+.erdEditor__tableHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 44px;
+  padding: 8px 10px;
+  background: #3b82f6;
+  color: #fff;
+  font-weight: 700;
+}
+/* 선택된 테이블 위 플로팅 액션 툴바(NodeToolbar 포털). */
+.erdEditor__tableToolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--color-panel);
+  border: 1px solid var(--color-edge);
+  border-radius: 8px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+  color: var(--color-fg);
+}
+.erdEditor__tableToolbarCount {
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-fg-muted);
+  white-space: nowrap;
+}
+.erdEditor__tableToolbarBtn {
+  background: transparent;
+  border: 0;
+  color: var(--color-fg);
+  font-size: 13px;
+  line-height: 1;
+  padding: 5px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background 100ms,
+    color 100ms;
+}
+.erdEditor__tableToolbarBtn:hover {
+  background: var(--color-raised);
+}
+.erdEditor__tableToolbarBtn--danger:hover {
+  background: color-mix(in srgb, var(--color-danger) 15%, transparent);
+  color: var(--color-danger);
+}
+.erdEditor__colorWrap {
+  position: relative;
+}
+.erdEditor__colorSwatch {
+  display: block;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 25%, transparent);
+  padding: 0;
+  background: #fff;
+}
+.erdEditor__colorPopover {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  margin-top: 6px;
+  background: var(--color-panel);
+  border: 1px solid var(--color-edge);
+  border-radius: 8px;
+  padding: 6px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  z-index: 30;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+}
+.erdEditor__colorChip {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 12%, transparent);
+  cursor: pointer;
+  padding: 0;
+}
+.erdEditor__colorChip--clear {
+  background: var(--color-raised);
+  color: var(--color-fg-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+}
+.erdEditor__tableTitle,
+.erdEditor__tableTitleInput {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font-size: 19px;
+  font-weight: 700;
+  /* 검은 외곽선 — 헤더 색이 밝아도(노랑·시안) 이름이 또렷하다. paint-order 로 획을 글립 뒤에 깐다. */
+  -webkit-text-stroke: 2px rgba(0, 0, 0, 0.85);
+  paint-order: stroke fill;
+  padding: 2px 4px;
+  border-radius: 3px;
+  flex: 0 1 auto;
+  text-align: left;
+  letter-spacing: -0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.erdEditor__tableTitle {
+  cursor: default;
+}
+.erdEditor__tableTitle:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+.erdEditor__tableTitleInput {
+  flex: 1 1 auto;
+  background: rgba(0, 0, 0, 0.25);
+  outline: none;
+  cursor: text;
+}
+/* 테이블 주석 — displayComment 가 켜졌을 때만, 헤더 오른쪽 정렬. */
+.erdEditor__tableComment {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.8);
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: -0.1px;
+}
+.erdEditor__tableCols {
+  position: relative; /* 행 드래그 드롭 라인의 기준 */
+  display: grid;
+  /* 7개 슬롯: pk | 이름 | 타입 | null | 기본값 | 주석 | 액션 */
+  grid-template-columns: auto auto auto auto auto auto auto;
+}
+.erdEditor__tableCol {
+  position: relative;
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: center;
+  column-gap: 10px;
+  /* 높이 고정 — TABLE_ROW_PX(보더 포함 29). 셀은 전부 nowrap 이라 내용이 길어도 행이 커지지 않는다.
+     좌측 18px 는 행 드래그 핸들 자리(tableWidth.ts 의 PAD). */
+  height: 29px;
+  padding: 5px 12px 5px 18px;
+  border-top: 1px solid var(--color-edge);
+}
+.erdEditor__tableCol.is-pk-row {
+  background: color-mix(in srgb, var(--erd-pk) 10%, transparent);
+  box-shadow: inset 3px 0 0 var(--erd-pk);
+}
+.erdEditor__tableCol.is-fk-row {
+  background: color-mix(in srgb, var(--erd-fk) 10%, transparent);
+  box-shadow: inset 3px 0 0 var(--erd-fk);
+}
+.erdEditor__tableCol.is-pk-row.is-fk-row {
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--erd-pk) 14%, transparent),
+    color-mix(in srgb, var(--erd-fk) 10%, transparent)
+  );
+  box-shadow: inset 3px 0 0 var(--erd-pk);
+}
+.erdEditor__tableCol:hover {
+  background: var(--color-raised);
+}
+.erdEditor__tableCol.is-pk-row:hover {
+  background: color-mix(in srgb, var(--erd-pk) 18%, transparent);
+}
+.erdEditor__tableCol.is-fk-row:hover {
+  background: color-mix(in srgb, var(--erd-fk) 18%, transparent);
+}
+.erdEditor__tableCol.is-drag-source {
+  opacity: 0.45;
+}
+/* 행 드래그 핸들 — 호버 때만 드러난다. pointer-capture 드래그라 touch-action 을 끈다. */
+.erdEditor__colDragHandle {
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 0;
+  color: var(--color-fg-muted);
+  line-height: 1;
+  padding: 0;
+  border-radius: 3px;
+  cursor: grab;
+  touch-action: none;
+  opacity: 0;
+  transition: opacity 100ms;
+  z-index: 2; /* PK/FK 행의 inset 스트라이프 위 */
+}
+.erdEditor__tableCol:hover .erdEditor__colDragHandle,
+.erdEditor__tableCol.is-drag-source .erdEditor__colDragHandle {
+  opacity: 1;
+}
+.erdEditor__colDragHandle:hover {
+  background: var(--color-raised);
+  color: var(--color-fg);
+}
+.erdEditor__colDragHandle:active {
+  cursor: grabbing;
+}
+.erdEditor__colDropLine {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  margin-top: -1px;
+  background: var(--color-accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--color-accent) 80%, transparent);
+  z-index: 5;
+  pointer-events: none;
+}
+/* 컬럼 0개일 때의 빈 행 — 높이 모델의 max(cols, 1) 과 맞춰 29px. */
+.erdEditor__tableColEmpty {
+  display: flex;
+  align-items: center;
+  height: 29px;
+  padding: 0 12px;
+  color: var(--color-fg-muted);
+  font-size: 11px;
+  font-style: italic;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.erdEditor__colKey {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  width: 16px;
+  height: 16px; /* 아이콘이 없어도 클릭 영역 유지 */
+  align-self: center;
+  grid-column: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--color-edge);
+}
+.erdEditor__colKey.is-fk {
+  color: var(--erd-fk);
+}
+.erdEditor__colKey.is-pk,
+.erdEditor__colKey.is-pk.is-fk {
+  color: var(--erd-pk);
+}
+.erdEditor__colKey:disabled {
+  cursor: default;
+}
+.erdEditor__colKey:hover:not(:disabled):not(.is-pk):not(.is-fk) {
+  color: var(--erd-edge);
+}
+.erdEditor__colInput {
+  background: var(--color-base);
+  border: 1px solid var(--color-accent);
+  border-radius: 3px;
+  color: var(--color-fg);
+  font-size: 12px;
+  padding: 2px 6px;
+  outline: none;
+}
+.erdEditor__colInput:focus {
+  border-color: var(--color-accent-hover);
+}
+.erdEditor__colName {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  padding: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  grid-column: 2;
+}
+.erdEditor__colName:hover {
+  color: var(--erd-edge);
+}
+.erdEditor__colType {
+  font-size: 11px;
+  color: var(--color-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  grid-column: 3;
+}
+.erdEditor__colTypeSep {
+  opacity: 0.6;
+}
+.erdEditor__colNull {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  grid-column: 4;
+}
+.erdEditor__colNull.is-not-null {
+  color: var(--color-danger);
+}
+.erdEditor__colNull.is-null {
+  color: var(--color-fg-muted);
+}
+.erdEditor__colNull:disabled {
+  cursor: default;
+}
+.erdEditor__colNull:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.erdEditor__colDefault {
+  background: transparent;
+  border: 0;
+  font-size: 10px;
+  color: var(--color-fg-muted);
+  padding: 0;
+  margin: 0;
+  font-style: italic;
+  text-align: left;
+  cursor: pointer;
+  line-height: 1.3;
+  white-space: nowrap;
+  grid-column: 5;
+}
+.erdEditor__colDefault:hover {
+  color: var(--color-fg);
+}
+.erdEditor__colDefault.is-empty {
+  color: color-mix(in srgb, var(--color-fg-muted) 60%, transparent);
+  font-style: normal;
+  font-size: 9px;
+  letter-spacing: 0.3px;
+}
+.erdEditor__colComment {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: 11px;
+  font-style: italic;
+  color: var(--color-fg-muted);
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  grid-column: 6;
+}
+.erdEditor__colComment:hover {
+  color: var(--color-fg);
+}
+.erdEditor__colComment.is-empty {
+  color: color-mix(in srgb, var(--color-fg-muted) 60%, transparent);
+  font-style: normal;
+  font-size: 10px;
+  letter-spacing: 0.3px;
+}
+.erdEditor__colActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  grid-column: 7;
+  opacity: 0;
+  transition: opacity 100ms;
+}
+.erdEditor__tableCol:hover .erdEditor__colActions {
+  opacity: 1;
+}
+.erdEditor__colReorder,
+.erdEditor__colDelete {
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  border: 0;
+  color: var(--color-fg-muted);
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 3px;
+  border-radius: 3px;
+  transition:
+    background 100ms,
+    color 100ms;
+}
+.erdEditor__colReorder:hover:not(:disabled) {
+  background: var(--color-raised);
+  color: var(--color-fg);
+}
+.erdEditor__colReorder:disabled,
+.erdEditor__colDelete:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+.erdEditor__colDelete:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger) 15%, transparent);
+  color: var(--color-danger);
+}
+/* 줌아웃 시 테이블 전체를 덮는 색 틴트 + 제목. z-index 는 선택된 노드(1000) 위여야 선택 중인 테이블의 제목이 안 가려진다. */
+.erdEditor__zoomTint {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1001;
+  border-radius: 8px;
+  pointer-events: none;
+  backdrop-filter: blur(2px);
+}
+.erdEditor__zoomTitle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.erdEditor__zoomTitle text {
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  fill: var(--color-fg);
+  text-shadow:
+    0 0 8px var(--color-base),
+    0 0 3px var(--color-base);
+}
+.erdEditor__handle {
+  width: 9px;
+  height: 9px;
+  background: var(--color-raised);
+  border: 2px solid var(--color-panel);
+  border-radius: 999px;
+}
+/* 핸들은 ReactFlow 가 배치한 면 기준으로 위치(source/target 무관). 각 행은 핸들 4개(s-l, s-r, t-l, t-r)를 가져
+   엣지가 가까운 쌍을 고른다. */
+.erdEditor__handle.react-flow__handle-left {
+  left: -5px;
+  right: auto;
+}
+.erdEditor__handle.react-flow__handle-right {
+  right: -5px;
+  left: auto;
+}
+.erdEditor__handle:hover {
+  background: var(--color-accent);
+}
+/* 테이블 레벨 상/하 핸들은 수직 흐름 라우팅 전용 — 평소엔 투명. */
+.erdEditor__handle.erdEditor__handle--table {
+  width: 1px;
+  height: 1px;
+  background: transparent;
+  border: 0;
+  opacity: 0;
+}
+.erdEditor__handle.erdEditor__handle--table:hover {
+  opacity: 1;
+  width: 9px;
+  height: 9px;
+  background: var(--color-accent);
+  border: 2px solid var(--color-panel);
+}
+
+/* ─── 메모 노드 ─── */
+.erdEditor__memo {
+  position: relative;
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  color: #1a1f2c; /* 메모는 항상 밝은 파스텔 배경 → 어두운 글자 고정 */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: box-shadow 100ms;
+}
+.erdEditor__memo.is-selected {
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--color-accent) 55%, transparent),
+    0 8px 22px rgba(0, 0, 0, 0.25);
+}
+.erdEditor__memoContent,
+.erdEditor__memoTextarea {
+  flex: 1;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+}
+.erdEditor__memoTextarea {
+  background: transparent;
+  border: 0;
+  outline: none;
+  resize: none;
+  width: 100%;
+  height: 100%;
+}
+.erdEditor__memoEmpty {
+  color: rgba(26, 31, 44, 0.45);
+  font-style: italic;
+  font-size: 12px;
+}
+.erdEditor__memoActions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 100ms;
+  z-index: 2;
+}
+.erdEditor__memo:hover .erdEditor__memoActions,
+.erdEditor__memo.is-selected .erdEditor__memoActions {
+  opacity: 1;
+}
+.erdEditor__memoActionBtn {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.18);
+  color: rgba(26, 31, 44, 0.8);
+  border: 0;
+  border-radius: 4px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+.erdEditor__memoActionBtn:hover {
+  background: rgba(0, 0, 0, 0.32);
+  color: #1a1f2c;
+}
+.erdEditor__memoColorWrap {
+  position: relative;
+}
+.erdEditor__memoColorDot {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+}
+.erdEditor__memoColorPopover {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  margin-top: 4px;
+  background: var(--color-panel);
+  border: 1px solid var(--color-edge);
+  border-radius: 6px;
+  padding: 6px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  z-index: 30;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+}
+.erdEditor__memoColorChip {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 15%, transparent);
+  cursor: pointer;
+  padding: 0;
+}
+.erdEditor__memoResizeHandle {
+  background: var(--color-accent);
+  border: 2px solid var(--color-base);
+  border-radius: 2px;
+  width: 8px;
+  height: 8px;
+}
+.erdEditor__memoResizeLine {
+  border-color: var(--color-accent);
+  border-width: 1px;
+}
+
+/* ─── 컬럼 편집 모달 ─── */
+.erdEditor__modalBackdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+.erdEditor__modal {
+  width: 100%;
+  max-width: 480px;
+  background: var(--color-panel);
+  border: 1px solid var(--color-edge);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.erdEditor__modalHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--color-edge);
+}
+.erdEditor__modalTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--color-fg);
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.erdEditor__modalCtx {
+  font-size: 11px;
+  color: var(--color-fg-muted);
+  font-weight: 500;
+}
+.erdEditor__modalClose,
+.erdEditor__settingsClose {
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  border: 0;
+  color: var(--color-fg-muted);
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 4px;
+}
+.erdEditor__modalClose:hover,
+.erdEditor__settingsClose:hover {
+  background: var(--color-raised);
+  color: var(--color-fg);
+}
+.erdEditor__modalBody {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.erdEditor__modalRow {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.erdEditor__field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--color-fg-muted);
+}
+.erdEditor__field input,
+.erdEditor__field textarea {
+  background: var(--color-base);
+  border: 1px solid var(--color-edge);
+  border-radius: 6px;
+  color: var(--color-fg);
+  padding: 8px 10px;
+  font-size: 13px;
+  outline: none;
+}
+.erdEditor__field input:focus,
+.erdEditor__field textarea:focus {
+  border-color: var(--color-accent);
+}
+.erdEditor__field input:disabled,
+.erdEditor__field textarea:disabled {
+  opacity: 0.6;
+}
+.erdEditor__check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-fg);
+  cursor: pointer;
+}
+.erdEditor__check input,
+.erdEditor__radio input,
+.erdEditor__checkLabel input,
+.erdEditor__edgePopRadio input,
+.erdEditor__edgePopCheck input {
+  accent-color: var(--color-accent);
+}
+.erdEditor__modalFooter {
+  padding: 12px 18px;
+  border-top: 1px solid var(--color-edge);
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  background: var(--color-base);
+}
+.erdEditor__btn {
+  padding: 8px 14px;
+  background: transparent;
+  border: 1px solid var(--color-edge);
+  border-radius: 6px;
+  color: var(--color-fg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.erdEditor__btn:hover:not(:disabled) {
+  border-color: var(--color-accent);
+}
+.erdEditor__btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.erdEditor__btn--primary {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-on-accent);
+}
+.erdEditor__btn--primary:hover:not(:disabled) {
+  background: var(--color-accent-hover);
+}
+
+/* ─── 관계 팝오버 ─── */
+.erdEditor__edgePopBackdrop {
+  position: fixed;
+  inset: 0;
+  background: transparent;
+  z-index: 40;
+}
+.erdEditor__edgePop {
+  position: fixed;
+  width: 280px;
+  background: var(--color-panel);
+  border: 1px solid var(--color-edge);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  color: var(--color-fg);
+  font-size: 13px;
+  z-index: 41;
+  overflow: hidden;
+}
+.erdEditor__edgePopHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: var(--color-base);
+  border-bottom: 1px solid var(--color-edge);
+}
+.erdEditor__edgePopHeadLabel {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  color: var(--color-fg-muted);
+}
+.erdEditor__edgePopClose {
+  display: inline-flex;
+  background: transparent;
+  border: none;
+  color: var(--color-fg-muted);
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.erdEditor__edgePopClose:hover {
+  background: var(--color-raised);
+  color: var(--color-fg);
+}
+.erdEditor__edgePopBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+}
+.erdEditor__edgePopRefs {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px;
+  background: var(--color-base);
+  border: 1px solid var(--color-edge);
+  border-radius: 6px;
+  font-size: 12px;
+  text-align: center;
+  word-break: break-all;
+}
+.erdEditor__edgePopRefs strong {
+  color: var(--color-fg);
+  font-weight: 600;
+}
+.erdEditor__edgePopArrow {
+  color: var(--color-fg-muted);
+  font-size: 14px;
+  line-height: 1;
+}
+.erdEditor__edgePopEnd {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.erdEditor__edgePopEndLabel {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--color-fg-muted);
+}
+.erdEditor__edgePopEndRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.erdEditor__edgePopRadio,
+.erdEditor__edgePopCheck {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--color-fg);
+}
+.erdEditor__edgePopRadio input,
+.erdEditor__edgePopCheck input {
+  margin: 0;
+  cursor: pointer;
+}
+.erdEditor__edgePopField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.erdEditor__edgePopField > span {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--color-fg-muted);
+}
+.erdEditor__edgePopField > input {
+  background: var(--color-base);
+  border: 1px solid var(--color-edge);
+  border-radius: 5px;
+  padding: 6px 8px;
+  color: var(--color-fg);
+  font-size: 12px;
+}
+.erdEditor__edgePopField > input:focus {
+  outline: none;
+  border-color: var(--color-accent);
+}
+.erdEditor__edgePopFoot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--color-base);
+  border-top: 1px solid var(--color-edge);
+}
+.erdEditor__edgePopBtn {
+  background: var(--color-accent);
+  border: 1px solid var(--color-accent);
+  color: var(--color-on-accent);
+  border-radius: 5px;
+  padding: 5px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.erdEditor__edgePopBtn:hover:not(:disabled) {
+  background: var(--color-accent-hover);
+}
+.erdEditor__edgePopBtn:disabled,
+.erdEditor__edgePopBtnDanger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.erdEditor__edgePopBtnDanger {
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--color-danger) 40%, transparent);
+  color: var(--color-danger);
+  border-radius: 5px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-right: auto;
+}
+.erdEditor__edgePopBtnDanger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger) 10%, transparent);
+  border-color: var(--color-danger);
+}
+
+/* ─── 관계 레이블 + 호버 정보 ─── */
+.erdEditor__edgeLabel {
+  background: color-mix(in srgb, var(--color-panel) 92%, transparent);
+  border: 1px solid var(--color-edge);
+  color: var(--color-fg);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.erdEditor__edgeInfoCard {
+  background: color-mix(in srgb, var(--color-panel) 96%, transparent);
+  border: 1px solid var(--color-edge);
+  border-radius: 6px;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--color-fg);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+  user-select: none;
+  white-space: nowrap;
+}
+.erdEditor__edgeInfoCardinality {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  color: var(--erd-edge-active);
+  letter-spacing: 0.3px;
+}
+.erdEditor__edgeInfoArrow {
+  color: var(--color-fg-muted);
+  font-weight: 400;
+}
+.erdEditor__edgeInfoIdent {
+  margin-left: 4px;
+  padding: 1px 5px;
+  background: color-mix(in srgb, var(--color-accent) 25%, transparent);
+  color: var(--color-accent);
+  border-radius: 3px;
+  font-size: 9px;
+  letter-spacing: 0.4px;
+}
+.erdEditor__edgeInfoRefs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-fg-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+/* ─── 설정 / 내보내기 모달 ─── */
+.erdEditor__settingsBackdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000;
+  padding: 24px;
+}
+.erdEditor__settings,
+.erdEditor__export {
+  width: 100%;
+  max-height: 90vh;
+  background: var(--color-panel);
+  border: 1px solid var(--color-edge);
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--color-fg);
+}
+.erdEditor__settings {
+  max-width: 920px;
+}
+.erdEditor__export {
+  max-width: 760px;
+}
+.erdEditor__settingsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--color-edge);
+}
+.erdEditor__settingsTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  color: var(--color-fg);
+}
+.erdEditor__settingsBody {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 24px;
+  padding: 24px;
+  overflow: auto;
+  min-height: 0;
+}
+.erdEditor__settingsForm {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.erdEditor__settingsRow {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  align-items: center;
+  gap: 16px;
+  min-height: 32px;
+}
+.erdEditor__settingsRowLabel,
+.erdEditor__settingsThumbLabel,
+.erdEditor__exportSegLabel {
+  font-size: 11px;
+  letter-spacing: 0.8px;
+  color: var(--color-fg-muted);
+  font-weight: 700;
+}
+.erdEditor__settingsRowValue {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.erdEditor__settingsRowValue input[type="text"],
+.erdEditor__settingsRowValue input:not([type]),
+.erdEditor__settingsRowValue input[type="number"] {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--color-edge);
+  color: var(--color-fg);
+  padding: 6px 0;
+  font-size: 13px;
+  flex: 1;
+  min-width: 0;
+  outline: none;
+}
+.erdEditor__settingsRowValue input:focus {
+  border-bottom-color: var(--color-accent);
+}
+.erdEditor__settingsRowValue input::placeholder {
+  color: var(--color-fg-dim);
+}
+.erdEditor__radios,
+.erdEditor__checks {
+  display: flex;
+  gap: 20px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+.erdEditor__radio,
+.erdEditor__checkLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-fg);
+  cursor: pointer;
+}
+.erdEditor__size {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.erdEditor__size input {
+  flex: 0 0 110px;
+  text-align: right;
+}
+.erdEditor__sizeX {
+  color: var(--color-fg-muted);
+  font-size: 14px;
+}
+.erdEditor__settingsThumb {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.erdEditor__settingsThumbPreview {
+  aspect-ratio: 16 / 10;
+  background: var(--color-base);
+  border: 1px solid var(--color-edge);
+  border-radius: 6px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.erdEditor__settingsThumbPreview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.erdEditor__settingsThumbEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-fg-muted);
+  font-size: 12px;
+}
+.erdEditor__settingsThumbActions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.erdEditor__thumbBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--color-accent);
+  border: 0;
+  border-radius: 4px;
+  color: var(--color-on-accent);
+  padding: 10px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: left;
+}
+.erdEditor__thumbBtn:hover:not(:disabled) {
+  background: var(--color-accent-hover);
+}
+.erdEditor__thumbBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.erdEditor__thumbBtn + .erdEditor__thumbBtn {
+  background: color-mix(in srgb, var(--color-accent) 85%, var(--color-fg));
+}
+.erdEditor__thumbBtnGhost {
+  background: transparent;
+  border: 1px solid var(--color-edge);
+  color: var(--color-fg-muted);
+  border-radius: 4px;
+  padding: 8px 12px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.erdEditor__thumbBtnGhost:hover:not(:disabled) {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+}
+.erdEditor__thumbErr {
+  font-size: 11px;
+  color: var(--color-danger);
+}
+.erdEditor__settingsFooter {
+  padding: 16px 24px;
+  border-top: 1px solid var(--color-edge);
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+  background: var(--color-base);
+}
+.erdEditor__settingsFooter .erdEditor__btn {
+  min-width: 120px;
+  justify-content: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.erdEditor__exportControls {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--color-edge);
+}
+.erdEditor__exportSeg {
+  display: grid;
+  grid-template-columns: 90px 1fr;
+  align-items: center;
+  gap: 16px;
+}
+.erdEditor__exportPreviewWrap {
+  flex: 1;
+  min-height: 280px;
+  padding: 16px 24px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.erdEditor__exportPreview {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 240px;
+  background: var(--color-base);
+  border: 1px solid var(--color-edge);
+  border-radius: 8px;
+  color: var(--color-fg);
+  font-family: "Consolas", "Menlo", ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 12px 14px;
+  resize: none;
+  outline: none;
+}
+.erdEditor__exportPreview:focus {
+  border-color: var(--color-accent);
+}
+.erdEditor__exportLoading,
+.erdEditor__exportError {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-size: 13px;
+  color: var(--color-fg-muted);
+  border: 1px dashed var(--color-edge);
+  border-radius: 8px;
+  min-height: 240px;
+  line-height: 1.7;
+}
+.erdEditor__exportError {
+  color: var(--color-danger);
+  border-color: color-mix(in srgb, var(--color-danger) 30%, transparent);
+}

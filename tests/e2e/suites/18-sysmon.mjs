@@ -4,7 +4,9 @@
 // 그룹 합산 검증은 개별/그룹 두 invoke 를 연달아 호출한다 — Monitor 의 500ms 스로틀 캐시가
 // 같은 프로세스 표본을 공유하므로 두 응답의 수치가 정확히 대응해야 한다(합산 계약 검증에 이용).
 
-export const name = "리소스 모니터 (sys_process_snapshot / open_sysmon_window)";
+import { connectLabel } from "../lib/cdp.mjs";
+
+export const name = "리소스 모니터 (sys_process_snapshot / open_sysmon_window · 서비스 다중 선택)";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const WIN_API = "/node_modules/@tauri-apps/api/webviewWindow.js";
@@ -14,6 +16,67 @@ const snap = (cdp, args) =>
 
 /** 내림차순(비강증가) 여부 — 부동소수 오차 허용. */
 const isDesc = (arr) => arr.every((v, i) => i === 0 || arr[i - 1] >= v - 1e-6);
+
+/** 서비스 탭 다중 선택 — **진짜 마우스 이벤트**로 잰다. 클릭 한 번에 선택 도구줄이 끼어들어 표가 한 줄 밀리면, 누른 채인
+ *  커서 아래로 윗행이 들어와(mouseenter) 끌기 선택이 두 행을 잡았다(2026-11-27 실측). `el.click()` 으로는 못 본다. */
+async function servicesSelectionBlock(cdp, r) {
+  let win = null;
+  try {
+    win = await connectLabel("sysmon", { port: cdp.cdpPort });
+  } catch (e) {
+    r.skip("서비스 다중 선택", `sysmon 창에 못 붙음: ${e.message}`);
+    return;
+  }
+  try {
+    const tab = await win.eval(
+      `(()=>{ const b=[...document.querySelectorAll("button,[role=tab]")].find((b)=>b.innerText.trim()==="서비스"); b?.click(); return !!b; })()`,
+    );
+    let rows = 0;
+    for (let i = 0; i < 20 && rows < 6; i++) {
+      await sleep(500);
+      rows = await win.eval(`document.querySelectorAll("tbody tr").length`);
+    }
+    if (!tab || rows < 6) {
+      r.skip("서비스 다중 선택", `서비스 행 ${rows}개 — 이 OS·환경에는 목록이 없다`);
+      return;
+    }
+    const xy = (i) =>
+      win.eval(`(()=>{ const b=document.querySelectorAll("tbody tr")[${i}].getBoundingClientRect(); return { x:b.left+60, y:b.top+b.height/2 }; })()`);
+    const sel = async () =>
+      JSON.stringify(
+        await win.eval(`[...document.querySelectorAll("tbody tr")].map((r,i)=>r.getAttribute("aria-selected")==="true"?i:-1).filter((i)=>i>=0)`),
+      );
+    // CDP modifiers: Ctrl=2 · Shift=8
+    const press = async (p, modifiers = 0) => {
+      for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+        await win._send("Input.dispatchMouseEvent", {
+          type,
+          x: p.x,
+          y: p.y,
+          button: type === "mouseMoved" ? "none" : "left",
+          buttons: type === "mousePressed" ? 1 : 0,
+          clickCount: 1,
+          modifiers,
+        });
+      }
+      await sleep(200);
+    };
+    const p1 = await xy(1);
+    await press(p1);
+    const p1After = await xy(1);
+    r.check(
+      "서비스: 클릭 한 번 = 그 행 하나만 선택(표가 밀리지 않는다)",
+      (await sel()) === "[1]" && Math.abs(p1After.y - p1.y) < 1,
+      `${await sel()} · 행 y ${p1.y}→${p1After.y}`,
+    );
+    await press(await xy(4), 8);
+    r.check("서비스: Shift+클릭 = 기준점부터 범위", (await sel()) === "[1,2,3,4]", await sel());
+    await press(await xy(2), 2);
+    r.check("서비스: Ctrl+클릭 = 그 행만 빼기", (await sel()) === "[1,3,4]", await sel());
+  } finally {
+    win.close();
+  }
+}
 
 export async function run({ cdp, report: r }) {
   // ── ① 커맨드 셰이프 ──
@@ -134,6 +197,8 @@ export async function run({ cdp, report: r }) {
         again.ok && Array.isArray(ls) && ls.includes(label) && added.length === 0,
         `${Array.isArray(ls) ? ls.join(",") : String(ls)}${added.length ? ` · 새로 생김: ${added.join(",")}` : ""}`,
       );
+
+      await servicesSelectionBlock(cdp, r);
 
       // close() → 소멸 폴링 (Destroyed 훅은 main/float-* 외 no-op — 정리 코드 불필요)
       await closeSysmon();

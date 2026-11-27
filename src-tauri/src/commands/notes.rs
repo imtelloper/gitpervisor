@@ -1,11 +1,147 @@
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
 use tauri::{AppHandle, Emitter, State};
 
-use crate::error::IpcError;
+use super::note_images::NOTE_IMAGES_DIR;
+use crate::error::{ErrorCode, IpcError};
 use crate::git::types::Memo;
+use crate::i18n::text_git_net;
 use crate::state::{self, AppState, Notes};
 
 /// 카테고리 이름 길이 상한(글자 수). 프런트 입력칸의 maxLength 와 같은 값이다.
 const MEMO_CATEGORY_MAX_CHARS: usize = 30;
+const MEMO_LINKS_DIR: &str = "memo-links";
+
+// ── 메모 링크: `<data_root>/memo-links/<memoId>.md` ──
+// Claude Code·Codex 에 경로 하나만 건네면 메모를 바로 읽게 하려고 마크다운 파일로 내보낸다. 한 번 만든 링크는
+// 메모가 바뀔 때 같이 갱신되고(refresh_memo_link) 메모를 지울 때 같이 지워진다(remove_memo_link).
+
+/// memoId 가 곧 파일 이름이다 — note_images.rs 의 id 규칙처럼 소문자 정규형 UUID 만 받는다(프런트는 crypto.randomUUID()).
+fn is_canonical_memo_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|u| u.hyphenated().to_string() == id)
+}
+
+fn memo_link_path(root: &Path, memo_id: &str) -> Result<PathBuf, IpcError> {
+    if !is_canonical_memo_id(memo_id) {
+        return Err(IpcError::new(ErrorCode::Io, text_git_net::memo_id_invalid(memo_id)));
+    }
+    Ok(root.join(MEMO_LINKS_DIR).join(format!("{memo_id}.md")))
+}
+
+/// 본문의 `memo-img/<uuid>.avif` 를 이미지 파일의 절대 경로로. 뒤의 표시 폭 조각(`#w=320`)은 버린다 — 붙어 있으면
+/// 더는 파일 경로가 아니다. 토큰 꼴이 아닌 `memo-img/` 는 그대로 둔다.
+fn with_memo_image_paths(text: &str, images_dir: &Path) -> String {
+    const PREFIX: &str = "memo-img/";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(PREFIX) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + PREFIX.len()..];
+        let token = after
+            .get(..36)
+            .filter(|id| is_canonical_memo_id(id))
+            .and_then(|id| after[36..].strip_prefix(".avif").map(|tail| (id, tail)));
+        let Some((id, tail)) = token else {
+            out.push_str(PREFIX);
+            rest = after;
+            continue;
+        };
+        out.push_str(&images_dir.join(format!("{id}.avif")).display().to_string());
+        rest = match tail.strip_prefix("#w=") {
+            Some(t) => {
+                let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+                if (1..=5).contains(&digits) { &t[digits..] } else { tail }
+            }
+            None => tail,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 링크 파일 내용 — 최소 메타(front matter) + 본문. 문자열 값은 JSON 따옴표로 감싼다(YAML 의 큰따옴표 스칼라로도 읽힌다).
+fn memo_link_markdown(memo: &Memo, scope_label: &str, images_dir: &Path) -> String {
+    let quote = |s: &str| serde_json::Value::from(s).to_string();
+    let mut out = format!("---\nproject: {}\n", quote(scope_label));
+    if let Some(c) = &memo.category {
+        out.push_str(&format!("category: {}\n", quote(c)));
+    }
+    out.push_str(&format!(
+        "created: {}\nupdated: {}\nmemo_id: {}\n---\n\n",
+        memo.created_at, memo.updated_at, memo.id
+    ));
+    out.push_str(&with_memo_image_paths(&memo.text, images_dir));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn memo_scope_label(state: &AppState, project_id: &str) -> String {
+    state
+        .projects
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|p| p.id == project_id)
+        .map_or_else(|| project_id.to_string(), |p| p.name.clone())
+}
+
+fn write_memo_link_file(root: &Path, scope_label: &str, memo: &Memo) -> Result<PathBuf, IpcError> {
+    let path = memo_link_path(root, &memo.id)?;
+    let body = memo_link_markdown(memo, scope_label, &root.join(NOTE_IMAGES_DIR));
+    state::save_bytes_at(&path, body.as_bytes()).map_err(|e| {
+        IpcError::new(
+            ErrorCode::Io,
+            text_git_net::data_save_failed(text_git_net::data_label_memo_link(), format!("{}: {e}", path.display())),
+        )
+    })?;
+    Ok(path)
+}
+
+/// 링크를 만든 적 있는 메모만 갱신한다. 실패는 로그로만 — 메모 저장은 이미 끝났고, 링크는 다시 복사하면 새로 써진다.
+fn refresh_memo_link(app: &AppHandle, state: &AppState, project_id: &str, memo: &Memo) {
+    // 데이터 폴더가 없거나 UUID 가 아닌 id 면 링크가 만들어졌을 수 없다.
+    let Some(root) = state::data_root(app) else { return };
+    let Ok(path) = memo_link_path(&root, &memo.id) else { return };
+    if !path.is_file() {
+        return;
+    }
+    if let Err(e) = write_memo_link_file(&root, &memo_scope_label(state, project_id), memo) {
+        log::warn!("[memo-link] failed to refresh {}: {}", path.display(), e.message);
+    }
+}
+
+fn remove_memo_link(app: &AppHandle, memo_id: &str) {
+    let Some(root) = state::data_root(app) else { return };
+    let Ok(path) = memo_link_path(&root, memo_id) else { return };
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => log::warn!("[memo-link] failed to remove {}: {e}", path.display()),
+    }
+}
+
+/// 메모 링크(내보낸 마크다운 파일의 절대 경로)를 쓰고 그 경로를 돌려준다.
+#[tauri::command(async)]
+pub fn write_memo_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    memo_id: String,
+) -> Result<String, IpcError> {
+    let root =
+        state::data_root(&app).ok_or_else(|| IpcError::new(ErrorCode::Io, text_git_net::data_folder_not_found()))?;
+    let memo = state
+        .notes
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&project_id)
+        .and_then(|list| list.iter().find(|m| m.id == memo_id).cloned())
+        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_git_net::memo_not_found(&memo_id)))?;
+    write_memo_link_file(&root, &memo_scope_label(&state, &project_id), &memo).map(|p| p.display().to_string())
+}
 
 /// 전체 메모(projectId → 메모 목록) — 시작 시 1회 로드해 캐시.
 #[tauri::command(async)]
@@ -99,6 +235,9 @@ pub fn update_memo(
         })
     };
     persist(&app, &state, &window)?;
+    if let Some(m) = &result {
+        refresh_memo_link(&app, &state, &project_id, m);
+    }
     Ok(result)
 }
 
@@ -123,6 +262,9 @@ pub fn set_memo_category(
         })
     };
     persist(&app, &state, &window)?;
+    if let Some(m) = &result {
+        refresh_memo_link(&app, &state, &project_id, m);
+    }
     Ok(result)
 }
 
@@ -137,13 +279,21 @@ pub fn rename_memo_category(
     to: Option<String>,
 ) -> Result<(), IpcError> {
     let to = normalize_memo_category(to);
+    let mut renamed = Vec::new();
     {
         let mut notes = state.notes.write().unwrap_or_else(|e| e.into_inner());
         if let Some(list) = notes.get_mut(&project_id) {
+            let ids: Vec<String> =
+                list.iter().filter(|m| m.category.as_deref() == Some(from.as_str())).map(|m| m.id.clone()).collect();
             rename_category_in(list, &from, to.as_deref());
+            renamed.extend(list.iter().filter(|m| ids.contains(&m.id)).cloned());
         }
     }
-    persist(&app, &state, &window)
+    persist(&app, &state, &window)?;
+    for m in &renamed {
+        refresh_memo_link(&app, &state, &project_id, m);
+    }
+    Ok(())
 }
 
 /// 드래그로 정한 메모 순서를 영속화한다 — ordered_ids 순서대로 재배열.
@@ -190,7 +340,9 @@ pub fn delete_memo(
             }
         }
     }
-    persist(&app, &state, &window)
+    persist(&app, &state, &window)?;
+    remove_memo_link(&app, &memo_id);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -232,6 +384,52 @@ mod tests {
         assert_eq!(rename_category_in(&mut list, "corp", None), 2);
         assert!(list.iter().filter(|m| m.id != "b").all(|m| m.category.is_none()));
         assert_eq!(list.len(), 4);
+    }
+
+    const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+    #[test]
+    fn memo_link_path_accepts_only_canonical_uuid_ids() {
+        let root = Path::new("data");
+        assert_eq!(memo_link_path(root, A).unwrap(), root.join(MEMO_LINKS_DIR).join(format!("{A}.md")));
+        let owned = [A.to_uppercase(), format!("{{{A}}}"), A.replace('-', ""), format!("{A}/../x"), format!("../{A}")];
+        for bad in ["", "..", "../x", "a/b", "a\\b", "CON"].into_iter().chain(owned.iter().map(String::as_str)) {
+            assert!(memo_link_path(root, bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn memo_link_markdown_has_meta_and_absolute_image_paths() {
+        let images = Path::new("C:/data/note-images");
+        let mut m = memo(A, Some("작업 \"A\""));
+        m.text = format!(
+            "제목\n![](memo-img/{A}.avif#w=183) 그리고 ![x](memo-img/{B}.avif)\nmemo-img/not-a-uuid.avif memo-img/{B}.av memo-img/{A}.avif#w=123456"
+        );
+        let md = memo_link_markdown(&m, "Gitpervisor", images);
+        let a = images.join(format!("{A}.avif")).display().to_string();
+        let b = images.join(format!("{B}.avif")).display().to_string();
+        assert!(md.starts_with("---\nproject: \"Gitpervisor\"\ncategory: \"작업 \\\"A\\\"\"\n"), "{md}");
+        assert!(md.contains(&format!("memo_id: {A}\n---\n\n제목\n")), "{md}");
+        assert!(md.contains(&format!("![]({a}) 그리고 ![x]({b})\n")), "{md}");
+        // 토큰 꼴이 아닌 것은 그대로, 6자리 폭 조각은 폭이 아니므로 남긴다.
+        assert!(md.contains(&format!("memo-img/not-a-uuid.avif memo-img/{B}.av {a}#w=123456\n")), "{md}");
+        assert!(md.ends_with('\n'));
+
+        let plain = memo_link_markdown(&memo(B, None), "__global__", images);
+        assert!(!plain.contains("category:"), "{plain}");
+    }
+
+    #[test]
+    fn memo_link_file_is_written_atomically_under_memo_links() {
+        let d = tempfile::tempdir().unwrap();
+        let mut m = memo(A, None);
+        m.text = "본문".into();
+        let path = write_memo_link_file(d.path(), "p", &m).unwrap();
+        assert_eq!(path, d.path().join(MEMO_LINKS_DIR).join(format!("{A}.md")));
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("본문\n"));
+        assert!(write_memo_link_file(d.path(), "p", &memo("../evil", None)).is_err());
+        assert_eq!(std::fs::read_dir(d.path().join(MEMO_LINKS_DIR)).unwrap().count(), 1, "no tmp leftovers");
     }
 
     /// 필드가 없는 옛 notes.json 이 그대로 읽히고, 미분류 메모는 저장할 때 키를 만들지 않는다.
