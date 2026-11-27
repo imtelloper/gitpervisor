@@ -1,0 +1,863 @@
+// 원격 데스크톱(DOCS/remote-desktop-design.md) — 타이틀바 "원격" 버튼 · 원격 패널 · 설정 "원격" 범주 · 호스트 쪽 모달 ·
+// 뷰어 창(원격 제어 화면).
+//
+// 용어: 호스트(화면을 내주는 PC) / 뷰어(보고 조작하는 쪽) / 기기 추가 / 뷰어 ID / 호스트 주소 / 릴레이 /
+// 직접 연결 · 중계. "원격"은 Git 원격과 겹치므로 문장 안에서는 "원격 접속"·"원격 PC"로 풀어 쓴다.
+// 뷰어 창에서는 접속한 상대(호스트)를 "원격 PC"라고 부른다 — 그 창을 보는 사람에게 호스트는 저쪽 PC 다.
+
+import type {
+  RemoteAuditEntry,
+  RemoteConnectionPath,
+  RemoteDeniedReason,
+  RemoteDisplay,
+  RemoteHostNotice,
+  RemotePermission,
+  RemoteRelayState,
+  RemoteSessionEndReason,
+} from "../lib/ipc";
+import type { RemoteViewerEndReason } from "../lib/remote-viewer-session";
+import { defineText } from "./define-text";
+import { fmtInt, plural } from "./format-locale";
+
+function koPermission(permission: RemotePermission): string {
+  switch (permission) {
+    case "view":
+      return "보기";
+    case "control":
+      return "제어";
+    default: {
+      const never: never = permission;
+      return String(never);
+    }
+  }
+}
+
+function enPermission(permission: RemotePermission): string {
+  switch (permission) {
+    case "view":
+      return "view";
+    case "control":
+      return "control";
+    default: {
+      const never: never = permission;
+      return String(never);
+    }
+  }
+}
+
+function koPath(path: RemoteConnectionPath): string {
+  switch (path) {
+    case "direct":
+      return "직접 연결";
+    case "relayed":
+      return "중계";
+    default: {
+      const never: never = path;
+      return String(never);
+    }
+  }
+}
+
+function enPath(path: RemoteConnectionPath): string {
+  switch (path) {
+    case "direct":
+      return "direct";
+    case "relayed":
+      return "relayed";
+    default: {
+      const never: never = path;
+      return String(never);
+    }
+  }
+}
+
+function koRelayState(state: RemoteRelayState): string {
+  switch (state) {
+    case "notConfigured":
+      return "릴레이 미설정 — 이 PC는 원격에서 접속되지 않습니다";
+    case "connecting":
+      return "릴레이 연결 중";
+    case "connected":
+      return "릴레이 연결됨";
+    case "failed":
+      return "릴레이 연결 실패";
+    default: {
+      const never: never = state;
+      return String(never);
+    }
+  }
+}
+
+function enRelayState(state: RemoteRelayState): string {
+  switch (state) {
+    case "notConfigured":
+      return "No relay set — this PC cannot be reached remotely";
+    case "connecting":
+      return "Connecting to relay";
+    case "connected":
+      return "Relay connected";
+    case "failed":
+      return "Relay connection failed";
+    default: {
+      const never: never = state;
+      return String(never);
+    }
+  }
+}
+
+function koEndReason(reason: RemoteSessionEndReason): string {
+  switch (reason) {
+    case "hostStopped":
+      return "이 PC에서 끊음";
+    case "viewerLeft":
+      return "상대가 끊음";
+    case "connectionLost":
+      return "연결 끊김";
+    case "peerRemoved":
+      return "기기 삭제";
+    case "hostDisabled":
+      return "받기 끔";
+    case "hostShutdown":
+      return "앱 종료";
+    case "preempted":
+      return "다른 기기의 접속으로 끊김";
+    case "captureFailed":
+      return "화면 캡쳐 실패";
+    case "unknown":
+      return "알 수 없는 사유";
+    default: {
+      const never: never = reason;
+      return String(never);
+    }
+  }
+}
+
+function enEndReason(reason: RemoteSessionEndReason): string {
+  switch (reason) {
+    case "hostStopped":
+      return "stopped on this PC";
+    case "viewerLeft":
+      return "viewer left";
+    case "connectionLost":
+      return "connection lost";
+    case "peerRemoved":
+      return "device removed";
+    case "hostDisabled":
+      return "receiving turned off";
+    case "hostShutdown":
+      return "app closed";
+    case "preempted":
+      return "replaced by another device";
+    case "captureFailed":
+      return "screen capture failed";
+    case "unknown":
+      return "unknown reason";
+    default: {
+      const never: never = reason;
+      return String(never);
+    }
+  }
+}
+
+function koDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  return minutes > 0 ? `${fmtInt(minutes)}분 ${total % 60}초` : `${total}초`;
+}
+
+function enDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  return minutes > 0 ? `${fmtInt(minutes)}m ${total % 60}s` : `${total}s`;
+}
+
+function koAuditLine(entry: RemoteAuditEntry): string {
+  switch (entry.kind) {
+    case "peerAdded":
+      return `기기 추가: ${entry.name}${entry.allowControl ? " (제어 허용)" : ""}`;
+    case "peerUpdated":
+      return `기기 설정 변경: ${entry.name} (제어 허용 ${entry.allowControl ? "켬" : "끔"})`;
+    case "peerRemoved":
+      return `기기 삭제: ${entry.name}`;
+    case "unknownKeyRefused":
+      return `등록하지 않은 기기의 접속 ${fmtInt(entry.count)}건을 끊었습니다`;
+    case "sessionStarted":
+      return `접속 시작: ${entry.name} · ${koPermission(entry.permission)}`;
+    case "sessionEnded":
+      return [
+        `접속 종료: ${entry.name}`,
+        koPermission(entry.permission),
+        koDuration(entry.durationMs),
+        koEndReason(entry.reason),
+        ...(entry.path ? [koPath(entry.path)] : []),
+      ].join(" · ");
+    case "hostEnabled":
+      return "원격 접속 받기 켬";
+    case "hostDisabled":
+      return "원격 접속 받기 끔";
+    case "relayChanged":
+      return entry.relayUrls.length > 0
+        ? `릴레이 URL 변경: ${entry.relayUrls.join(" ")}`
+        : "릴레이 URL 지움";
+    default: {
+      const never: never = entry;
+      return String(never);
+    }
+  }
+}
+
+function enAuditLine(entry: RemoteAuditEntry): string {
+  switch (entry.kind) {
+    case "peerAdded":
+      return `Device added: ${entry.name}${entry.allowControl ? " (control allowed)" : ""}`;
+    case "peerUpdated":
+      return `Device changed: ${entry.name} (control ${entry.allowControl ? "allowed" : "not allowed"})`;
+    case "peerRemoved":
+      return `Device removed: ${entry.name}`;
+    case "unknownKeyRefused":
+      return `Refused ${fmtInt(entry.count)} ${plural(entry.count, "connection", "connections")} from unregistered devices`;
+    case "sessionStarted":
+      return `Session started: ${entry.name} · ${enPermission(entry.permission)}`;
+    case "sessionEnded":
+      return [
+        `Session ended: ${entry.name}`,
+        enPermission(entry.permission),
+        enDuration(entry.durationMs),
+        enEndReason(entry.reason),
+        ...(entry.path ? [enPath(entry.path)] : []),
+      ].join(" · ");
+    case "hostEnabled":
+      return "Receiving turned on";
+    case "hostDisabled":
+      return "Receiving turned off";
+    case "relayChanged":
+      return entry.relayUrls.length > 0
+        ? `Relay URL changed: ${entry.relayUrls.join(" ")}`
+        : "Relay URL cleared";
+    default: {
+      const never: never = entry;
+      return String(never);
+    }
+  }
+}
+
+function koViewerDeniedReason(reason: RemoteDeniedReason): string {
+  switch (reason) {
+    case "busy":
+      return "원격 PC에 이미 다른 기기가 접속해 있습니다.";
+    case "rejected":
+      // 원격 PC 는 사람이 거절한 것과, 거절 · 시간 초과 · 취소 · 승인 대기 중 끊김 뒤에 잠시 요청을 받지 않는 것을 같은 사유로 알린다.
+      return "원격 PC에서 접속을 거절했습니다. 방금 취소했거나 끊긴 요청, 거절 · 시간 초과된 요청 바로 뒤에는 원격 PC가 잠시 요청을 받지 않습니다 — 조금 뒤 다시 접속하세요(여러 번 이어졌다면 10분쯤 뒤).";
+    case "timeout":
+      return "원격 PC에서 제때 승인하지 않아 접속이 거절됐습니다.";
+    case "noUi":
+      return "원격 PC에 승인 창을 띄울 수 없습니다 — 원격 PC에서 앱이 켜져 있어야 합니다.";
+    case "unknown":
+      return "원격 PC가 접속을 거절했습니다(이 버전이 모르는 사유).";
+    default: {
+      const never: never = reason;
+      return String(never);
+    }
+  }
+}
+
+function enViewerDeniedReason(reason: RemoteDeniedReason): string {
+  switch (reason) {
+    case "busy":
+      return "Another device is already connected to the remote PC.";
+    case "rejected":
+      return "The connection was rejected on the remote PC. Right after a request that was cancelled, dropped, rejected or timed out, the remote PC refuses new requests for a short while — reconnect a little later (after about 10 minutes if it happened several times).";
+    case "timeout":
+      return "The remote PC did not approve in time, so the connection was rejected.";
+    case "noUi":
+      return "The remote PC cannot show the approval dialog — the app must be running on the remote PC.";
+    case "unknown":
+      return "The remote PC rejected the connection (for a reason this version does not know).";
+    default: {
+      const never: never = reason;
+      return String(never);
+    }
+  }
+}
+
+// 접속 기록의 koEndReason 은 호스트가 보는 문구다("이 PC에서 끊음") — 뷰어 창은 반대편에서 본다.
+function koViewerByeReason(reason: RemoteSessionEndReason): string {
+  switch (reason) {
+    case "hostStopped":
+      return "원격 PC에서 접속을 끊었습니다.";
+    case "viewerLeft":
+      return "접속을 끊었습니다.";
+    case "connectionLost":
+      return "원격 PC와의 연결이 끊겼습니다.";
+    case "peerRemoved":
+      return "원격 PC에서 이 기기의 등록을 삭제했습니다.";
+    case "hostDisabled":
+      return "원격 PC에서 원격 접속 받기를 껐습니다.";
+    case "hostShutdown":
+      return "원격 PC의 앱이 종료됐습니다.";
+    case "preempted":
+      return "다른 기기가 접속해 이 접속이 끊겼습니다.";
+    case "captureFailed":
+      return "원격 PC에서 화면 캡쳐에 실패했습니다.";
+    case "unknown":
+      return "원격 PC가 접속을 끝냈습니다(이 버전이 모르는 사유).";
+    default: {
+      const never: never = reason;
+      return String(never);
+    }
+  }
+}
+
+function enViewerByeReason(reason: RemoteSessionEndReason): string {
+  switch (reason) {
+    case "hostStopped":
+      return "The connection was ended on the remote PC.";
+    case "viewerLeft":
+      return "You disconnected.";
+    case "connectionLost":
+      return "The connection to the remote PC was lost.";
+    case "peerRemoved":
+      return "This device was removed from the remote PC's device list.";
+    case "hostDisabled":
+      return "Receiving remote connections was turned off on the remote PC.";
+    case "hostShutdown":
+      return "The app on the remote PC was closed.";
+    case "preempted":
+      return "Another device connected and replaced this connection.";
+    case "captureFailed":
+      return "Screen capture failed on the remote PC.";
+    case "unknown":
+      return "The remote PC ended the connection (for a reason this version does not know).";
+    default: {
+      const never: never = reason;
+      return String(never);
+    }
+  }
+}
+
+function koViewerEndReason(reason: RemoteViewerEndReason): string {
+  switch (reason.kind) {
+    case "stopped":
+      return "접속을 끊었습니다.";
+    case "denied":
+      return koViewerDeniedReason(reason.reason);
+    case "bye":
+      return koViewerByeReason(reason.reason);
+    case "unknownToHost":
+      // 등록된 기기도 같은 사유를 받는다: 이 기기의 연결이 이미 여러 개 열려 있거나 원격 PC 가 받는 연결 수가 찼을 때.
+      return "원격 PC가 이 기기를 알지 못합니다 — 원격 PC의 설정 › 원격 › 기기 추가에 내 뷰어 ID를 등록해야 합니다. 이미 등록했다면 원격 PC가 한꺼번에 받는 연결 수가 찬 것일 수 있으니 조금 뒤 다시 접속하세요.";
+    case "relayRefused":
+      return "원격 PC의 릴레이가 이 기기를 받아 주지 않습니다 — 그 릴레이의 allowlist 에 내 뷰어 ID를 추가해야 합니다.";
+    case "protocolViolation":
+      return "원격 PC가 보낸 화면 데이터가 허용 범위를 벗어나 접속을 끊었습니다.";
+    case "connectionLost":
+      return "네트워크 연결이 끊겼습니다.";
+    case "decoderUnsupported":
+      return `이 PC는 원격 화면(H.264)을 풀 수 없어 뷰어로 쓸 수 없습니다. Linux 에서는 GStreamer H.264 디코더 패키지가 필요합니다. (${reason.detail})`;
+    case "decoderFailed":
+      return "원격 화면을 푸는 중 오류가 되풀이돼 접속을 끊었습니다.";
+    case "pinUnsupported":
+      return "원격 PC가 PIN을 요구합니다(무인 접속). 이 버전은 PIN 접속을 지원하지 않습니다.";
+    case "commandFailed":
+      return `접속을 시작하지 못했습니다 — ${reason.message}`;
+    default: {
+      const never: never = reason;
+      return String(never);
+    }
+  }
+}
+
+function enViewerEndReason(reason: RemoteViewerEndReason): string {
+  switch (reason.kind) {
+    case "stopped":
+      return "You disconnected.";
+    case "denied":
+      return enViewerDeniedReason(reason.reason);
+    case "bye":
+      return enViewerByeReason(reason.reason);
+    case "unknownToHost":
+      return "The remote PC does not know this device — register my viewer ID under Settings › Remote desktop › Add device on the remote PC. If it is already registered, the remote PC may be at its limit of simultaneous connections — reconnect a little later.";
+    case "relayRefused":
+      return "The remote PC's relay does not accept this device — add my viewer ID to that relay's allowlist.";
+    case "protocolViolation":
+      return "The screen data sent by the remote PC was outside the allowed limits, so the connection was closed.";
+    case "connectionLost":
+      return "The network connection was lost.";
+    case "decoderUnsupported":
+      return `This PC cannot decode the remote screen (H.264), so it cannot be used as a viewer. On Linux, a GStreamer H.264 decoder package is required. (${reason.detail})`;
+    case "decoderFailed":
+      return "Decoding the remote screen kept failing, so the connection was closed.";
+    case "pinUnsupported":
+      return "The remote PC asks for a PIN (unattended access). This version does not support PIN connections.";
+    case "commandFailed":
+      return `Could not start the connection — ${reason.message}`;
+    default: {
+      const never: never = reason;
+      return String(never);
+    }
+  }
+}
+
+// `detail` 은 원격 PC 가 준 글자다 — 뜻이 정해진 두 종류(인코더 이름 · 실패 횟수)에서만 보이고 나머지에서는 버린다.
+function koHostNotice(notice: RemoteHostNotice): string {
+  switch (notice.kind) {
+    case "elevatedWindow":
+      return "원격 PC에서 관리자 권한 창이 앞에 있습니다 — 그 창은 조작할 수 없습니다.";
+    case "secureDesktop":
+      return "원격 PC가 보안 화면(UAC 확인 · 잠금 화면)에 있습니다 — 그 화면은 보이지 않고 조작할 수 없습니다.";
+    case "permissionNeeded":
+      return "원격 PC에서 화면 기록 · 손쉬운 사용 권한을 허용해야 합니다.";
+    case "unlocking":
+      return "원격 PC의 잠금을 푸는 중입니다…";
+    case "needsLocalConsent":
+      return "원격 PC 앞에서 화면 공유 동의 창을 눌러야 합니다.";
+    case "locked":
+      return "원격 PC가 잠겼습니다.";
+    case "noDisplay":
+      return "원격 PC에 켜진 디스플레이가 없습니다 — 모니터를 켜거나 더미 HDMI 플러그를 꽂아야 합니다.";
+    case "awaitingHostConfirm":
+      return "원격 PC에서 확인을 기다리는 중입니다 — 그동안 입력이 전달되지 않습니다.";
+    case "encoderFallback":
+      return notice.detail
+        ? `원격 PC의 인코더가 바뀌었습니다: ${notice.detail}`
+        : "원격 PC의 인코더가 바뀌었습니다.";
+    case "captureToolMissing":
+      return "원격 PC에 화면 캡쳐 도구(ffmpeg · GStreamer)가 없습니다.";
+    case "pinFailuresSinceLastSession":
+      return notice.detail
+        ? `지난 접속 이후 PIN 입력이 ${notice.detail}회 실패했습니다.`
+        : "지난 접속 이후 PIN 입력 실패가 있었습니다.";
+    case "unknown":
+      return "원격 PC가 이 버전이 모르는 알림을 보냈습니다.";
+    default: {
+      const never: never = notice.kind;
+      return String(never);
+    }
+  }
+}
+
+function enHostNotice(notice: RemoteHostNotice): string {
+  switch (notice.kind) {
+    case "elevatedWindow":
+      return "A window running as administrator is in front on the remote PC — it cannot be controlled.";
+    case "secureDesktop":
+      return "The remote PC is showing a secure screen (UAC prompt or lock screen) — it is neither shown nor controllable.";
+    case "permissionNeeded":
+      return "Screen Recording and Accessibility permissions must be granted on the remote PC.";
+    case "unlocking":
+      return "Unlocking the remote PC…";
+    case "needsLocalConsent":
+      return "The screen sharing consent dialog must be accepted at the remote PC.";
+    case "locked":
+      return "The remote PC is locked.";
+    case "noDisplay":
+      return "The remote PC has no active display — turn on a monitor or plug in a dummy HDMI plug.";
+    case "awaitingHostConfirm":
+      return "Waiting for confirmation on the remote PC — input is not delivered meanwhile.";
+    case "encoderFallback":
+      return notice.detail
+        ? `The remote PC switched encoders: ${notice.detail}`
+        : "The remote PC switched encoders.";
+    case "captureToolMissing":
+      return "The remote PC has no screen capture tool (ffmpeg or GStreamer).";
+    case "pinFailuresSinceLastSession":
+      return notice.detail
+        ? `PIN entry failed ${notice.detail} times since the last connection.`
+        : "PIN entry failed since the last connection.";
+    case "unknown":
+      return "The remote PC sent a notice this version does not know.";
+    default: {
+      const never: never = notice.kind;
+      return String(never);
+    }
+  }
+}
+
+const ko = {
+  button: "원격",
+  buttonTitle: "원격 — 다른 PC의 화면을 보고 조작하거나, 다른 PC가 이 PC에 접속하게 합니다",
+  buttonSessionTitle: (name: string, permission: RemotePermission) =>
+    `지금 이 PC에 원격 접속 중 — ${name} · ${koPermission(permission)}`,
+  copy: "복사",
+  copied: "복사됨",
+  retry: "다시 시도",
+  loading: "불러오는 중…",
+  loadFailed: (error: string) => `불러오지 못했습니다 — ${error}`,
+  actionFailed: (error: string) => `처리하지 못했습니다 — ${error}`,
+  neverConnected: "접속한 적 없음",
+  lastConnected: (when: string) => `마지막 접속 ${when}`,
+  // 승인 창과 설정 화면이 같은 문장을 그대로 보인다(설계 §5.4 · §10).
+  controlWeight:
+    "제어 허용 = 이 계정의 전체 권한. 상대는 이 PC에 계속 들어올 수 있는 수단을 심을 수 있습니다. 내 기기일 때만 허용하세요.",
+  auditLine: koAuditLine,
+  panel: {
+    thisPcHeading: "이 PC",
+    receiveOff: "받기 꺼짐 — 다른 PC가 이 PC에 접속할 수 없습니다",
+    receiveListening: "받는 중 — 등록한 기기가 접속을 요청할 수 있습니다",
+    receiveNotListening: "받기가 켜져 있지만 지금은 받지 못하고 있습니다",
+    enableInSettings: "설정에서 켜기",
+    thisPcAddressLabel: "이 PC의 호스트 주소",
+    thisPcAddressMissing:
+      "아직 호스트 주소가 없습니다 — 설정에서 릴레이 URL을 넣고 받기를 켜면 만들어집니다",
+    sessionActive: (name: string, permission: RemotePermission) =>
+      `접속 중: ${name} · ${koPermission(permission)}`,
+    sessionStop: "끊기",
+    connectHeading: "원격 PC에 접속",
+    addressPlaceholder: "호스트 주소 붙여넣기 (gpv-rh1:…)",
+    namePlaceholder: "그 PC에 붙일 이름",
+    connect: "접속",
+    addressIsViewerId: "뷰어 ID를 넣었습니다 — 접속할 PC의 호스트 주소(gpv-rh1:…)를 넣으세요",
+    addressBadPrefix: "호스트 주소는 gpv-rh1: 로 시작합니다",
+    savedHeading: "저장된 PC",
+    savedEmpty: "저장된 PC가 없습니다",
+    savedConnectTitle: (name: string) => `${name}에 접속 — 원격 제어 화면이 새 창으로 열립니다`,
+    rename: "이름 바꾸기",
+    renameEmpty: "이름을 입력하세요",
+    editRelay: "릴레이 URL 고치기",
+    editRelayLabel: "상대가 릴레이 서버 주소를 바꿨을 때 고칩니다 (https://…, 2개까지 공백으로 구분)",
+    relayInvalid: "https:// 로 시작하는 주소를 1~2개 넣으세요",
+    save: "저장",
+    forget: "삭제",
+    forgetTitle: "저장된 PC 삭제",
+    forgetMessage: (name: string) =>
+      `저장된 PC "${name}" 항목을 지웁니다. 다시 접속하려면 호스트 주소를 다시 붙여 넣어야 합니다.`,
+    viewerIdHeading: "내 뷰어 ID",
+    viewerIdHint: "접속할 PC의 설정 › 원격 › 기기 추가에 넣는 값입니다. 비밀이 아닙니다.",
+    viewerIdTail: (tail: string) => `끝 12자: ${tail}`,
+    openSettings: "원격 설정",
+  },
+  settings: {
+    heading: "원격 접속 받기",
+    intro:
+      "이 앱이 깔린 다른 PC가 이 PC의 화면을 보고 조작하게 합니다. 여기 등록한 기기만 접속을 요청할 수 있고, 접속할 때마다 이 PC에서 승인해야 합니다. 다른 PC에 접속하는 데에는 켤 것이 없습니다 — 타이틀바의 원격 버튼을 쓰세요.",
+    enabled: "원격 접속 받기",
+    statusOff: "꺼져 있음",
+    statusListening: "받는 중",
+    statusNotListening: "켜져 있지만 받지 못하고 있습니다",
+    relayState: koRelayState,
+    publicAddressKnown: "공인 주소 확인됨",
+    publicAddressUnknown: "공인 주소 확인 안 됨 — 직접 연결이 서지 않고 중계될 수 있습니다",
+    captureToolMissing: "화면 캡쳐 도구를 찾지 못했습니다 — 접속해도 화면이 나오지 않습니다",
+    sessionLine: (name: string, permission: RemotePermission, path: RemoteConnectionPath | null) =>
+      [`접속 중: ${name}`, koPermission(permission), ...(path ? [koPath(path)] : [])].join(" · "),
+    sessionStop: "끊기",
+    relayLabel: "내 릴레이 URL",
+    relayHint:
+      "다른 PC가 이 PC를 찾아오는 데 쓰는 내 릴레이 서버 주소입니다(https://…, 보통 1개 · 서버를 옮기는 동안만 2개를 공백으로 구분). 비워 두면 이 PC는 원격에서 접속되지 않습니다.",
+    relayInvalid: "https:// 로 시작하는 주소를 2개까지 넣으세요",
+    relayApply: "적용",
+    addressLabel: "이 PC의 호스트 주소",
+    addressHint: "이 PC에 접속할 기기의 원격 패널에 붙여 넣는 값입니다. 비밀이 아닙니다.",
+    addressMissing: "릴레이 URL을 넣고 받기를 켜면 만들어집니다",
+    allowlistLabel: "릴레이 allowlist 줄",
+    allowlistHint:
+      "릴레이를 allowlist 로 운영한다면 이 줄을 릴레이 설정에 넣고 릴레이를 다시 시작하세요. 이 PC와 등록한 기기의 ID가 모두 들어 있습니다.",
+    peersHeading: "이 PC에 접속할 수 있는 기기",
+    peersEmpty: "등록한 기기가 없습니다 — 등록하지 않은 기기는 접속을 요청할 수도 없습니다",
+    addDevice: "기기 추가",
+    peerAllowControl: "제어 허용",
+    peerAllowControlTitle:
+      "끄면 이 기기에는 보기만 허용할 수 있습니다. 켜도 접속할 때마다 승인 창에서 따로 고릅니다.",
+    peerIdTail: (tail: string) => `ID 끝 12자 ${tail}`,
+    peerRename: "이름 바꾸기",
+    peerRenameEmpty: "이름을 입력하세요",
+    peerRemove: "삭제",
+    peerRemoveTitle: "기기 삭제",
+    peerRemoveMessage: (name: string) =>
+      `"${name}" 기기를 지웁니다. 지금 접속 중이면 바로 끊깁니다. 릴레이를 allowlist 로 운영한다면 릴레이 설정에서도 이 기기의 ID를 빼세요.`,
+    auditHeading: "접속 기록",
+    auditEmpty: "기록이 없습니다",
+    limitsHeading: "알아 둘 것",
+    limitViewLeaks: "보기만 허용해도 화면에 보이는 것은 그대로 전송됩니다(터미널·DB 비밀번호 포함).",
+    limitTraces: "제어를 허용받은 상대는 이 PC의 접속 기록과 접속 표시를 지울 수 있습니다.",
+    limitCommon:
+      "한 번에 한 기기만 접속하고 모니터 하나만 보입니다. 연결이 끊기면 다시 승인해야 합니다. 이 PC가 절전 중이거나 릴레이가 없으면 접속되지 않습니다.",
+    limitWindows:
+      "Windows: 잠금 화면·로그온 화면·UAC 확인 창은 보이지도 조작되지도 않습니다. 관리자 권한으로 뜬 창은 보이지만 입력이 닿지 않습니다.",
+    limitMac: "macOS: 처음 접속을 받을 때 화면 기록·손쉬운 사용 권한을 이 PC 앞에서 허용해야 합니다.",
+    limitLinux:
+      "Linux: GNOME Wayland 에서만 받을 수 있고, 접속을 받을 때 뜨는 화면 공유 동의 창을 이 PC 앞에서 눌러야 합니다.",
+  },
+  addDevice: {
+    title: "기기 추가",
+    intro:
+      "이 PC에 접속을 요청할 수 있는 기기를 등록합니다. 그 기기의 원격 패널에서 뷰어 ID를 복사해 붙여 넣으세요.",
+    viewerIdLabel: "뷰어 ID",
+    viewerIdPlaceholder: "gpv-rv1:…",
+    viewerIdIsHostAddress: "호스트 주소를 넣었습니다 — 등록할 기기의 뷰어 ID(gpv-rv1:…)를 넣으세요",
+    viewerIdBadPrefix: "뷰어 ID는 gpv-rv1: 로 시작합니다",
+    tailLabel: "ID 끝 12자",
+    tailHint: "그 기기의 원격 패널에 보이는 끝 12자와 같은지 확인하세요.",
+    nameLabel: "이름",
+    namePlaceholder: "예: 집 노트북",
+    nameHint: "승인 창과 접속 기록에 이 이름으로 보입니다. 상대가 정하는 이름이 아닙니다.",
+    allowControl: "이 기기에 제어(마우스·키보드)를 허용할 수 있게 합니다",
+    allowControlHint: "끄면 보기만 허용할 수 있습니다. 켜도 접속할 때마다 승인 창에서 따로 고릅니다.",
+    sameWeight: "기기 등록은 SSH 공개키를 authorized_keys 에 넣는 것과 같은 무게입니다.",
+    scamWarning:
+      "이 창에 무엇을 붙여 넣으라고 요구하는 전화·채팅은 사기입니다. 내 기기의 ID만 넣으세요.",
+    add: "추가",
+    cancel: "취소",
+  },
+  approval: {
+    title: "원격 접속 요청",
+    requestView: (name: string) => `"${name}" 기기가 이 PC의 화면 보기를 요청합니다.`,
+    requestControl: (name: string) =>
+      `"${name}" 기기가 이 PC의 화면 보기와 제어(마우스·키보드)를 요청합니다.`,
+    idTail: (tail: string) => `ID 끝 12자: ${tail}`,
+    remaining: (seconds: number) => `${seconds}초 뒤 자동으로 거절됩니다`,
+    scamWarning: "이 승인을 요구하는 전화·채팅은 사기입니다.",
+    reject: "거절",
+    allowView: "보기만 허용",
+    allowControl: "제어 허용",
+    allowControlWait: (seconds: number) => `제어 허용 (${seconds})`,
+    controlNotAllowed: "이 기기는 설정에서 제어 허용이 꺼져 있습니다",
+  },
+  // 뷰어 창(라벨 "remote-viewer") — 접속한 원격 PC 의 화면을 보고 조작하는 새 창.
+  viewer: {
+    bootstrapFailed: (error: string) => `원격 창을 준비하지 못했습니다 — ${error}`,
+    connecting: (name: string) => `${name}에 연결하는 중…`,
+    awaitingApproval: (name: string) => `${name}에서 승인을 기다리는 중…`,
+    awaitingApprovalHint: "원격 PC 화면에 승인 창이 떠 있습니다. 그쪽에서 허용해야 화면이 보입니다.",
+    requestedPermission: (want: RemotePermission) => `요청한 권한: ${koPermission(want)}`,
+    waitingForVideo: "화면을 기다리는 중…",
+    permission: koPermission,
+    permissionTitle: (permission: RemotePermission) => {
+      switch (permission) {
+        case "view":
+          return "보기 전용 — 마우스·키보드 입력은 전달되지 않습니다";
+        case "control":
+          return "제어 — 화면을 클릭한 뒤의 마우스·키보드 입력이 원격 PC로 전달됩니다";
+        default: {
+          const never: never = permission;
+          return String(never);
+        }
+      }
+    },
+    pathUnknown: "경로 확인 중",
+    pathLine: (path: RemoteConnectionPath, rttMs: number) => `${koPath(path)} · ${fmtInt(rttMs)}ms`,
+    pathTitle: (path: RemoteConnectionPath) => {
+      switch (path) {
+        case "direct":
+          return "두 PC가 직접 연결돼 있습니다. 숫자는 왕복 지연입니다.";
+        case "relayed":
+          return "원격 PC의 릴레이 서버가 암호화된 데이터를 중계하고 있습니다. 숫자는 왕복 지연입니다.";
+        default: {
+          const never: never = path;
+          return String(never);
+        }
+      }
+    },
+    displayLabel: "모니터",
+    displayOption: (index: number, display: RemoteDisplay) =>
+      `모니터 ${index} · ${display.width}×${display.height}${display.primary ? " (주 모니터)" : ""}`,
+    pause: "일시정지",
+    pauseTitle: "화면 받기를 멈춥니다 — 원격 PC의 화면 캡쳐도 멈추고 입력도 전달되지 않습니다",
+    resume: "다시 보기",
+    resumeTitle: "화면을 다시 받습니다",
+    pausedOverlay: "일시정지됨",
+    disconnect: "끊기",
+    hostNotice: koHostNotice,
+    noticeDismiss: "알림 닫기",
+    endedTitle: "원격 접속이 끊겼습니다",
+    endReason: koViewerEndReason,
+    reconnect: "다시 접속",
+    reconnectHint: "다시 접속하면 원격 PC에서 승인을 다시 받아야 합니다.",
+    close: "닫기",
+  },
+};
+
+export const remoteText = defineText(ko, {
+  en: {
+    button: "Remote",
+    buttonTitle: "Remote — view and control another PC, or let another PC connect to this one",
+    buttonSessionTitle: (name, permission) =>
+      `A remote session is active on this PC — ${name} · ${enPermission(permission)}`,
+    copy: "Copy",
+    copied: "Copied",
+    retry: "Retry",
+    loading: "Loading…",
+    loadFailed: (error) => `Could not load — ${error}`,
+    actionFailed: (error) => `Could not complete — ${error}`,
+    neverConnected: "Never connected",
+    lastConnected: (when) => `Last connected ${when}`,
+    controlWeight:
+      "Allowing control = full access to this account. The other side can plant a way to keep getting into this PC. Allow it only for your own devices.",
+    auditLine: enAuditLine,
+    panel: {
+      thisPcHeading: "This PC",
+      receiveOff: "Receiving is off — other PCs cannot connect to this PC",
+      receiveListening: "Receiving — registered devices can request a connection",
+      receiveNotListening: "Receiving is on but not working right now",
+      enableInSettings: "Turn on in Settings",
+      thisPcAddressLabel: "This PC's host address",
+      thisPcAddressMissing:
+        "No host address yet — set a relay URL and turn on receiving in Settings to create one",
+      sessionActive: (name, permission) => `Connected: ${name} · ${enPermission(permission)}`,
+      sessionStop: "Disconnect",
+      connectHeading: "Connect to a remote PC",
+      addressPlaceholder: "Paste a host address (gpv-rh1:…)",
+      namePlaceholder: "Name for that PC",
+      connect: "Connect",
+      addressIsViewerId: "This is a viewer ID — paste the host address (gpv-rh1:…) of the PC to connect to",
+      addressBadPrefix: "A host address starts with gpv-rh1:",
+      savedHeading: "Saved PCs",
+      savedEmpty: "No saved PCs",
+      savedConnectTitle: (name) => `Connect to ${name} — the remote screen opens in a new window`,
+      rename: "Rename",
+      renameEmpty: "Enter a name",
+      editRelay: "Edit relay URL",
+      editRelayLabel: "Change this when the other side moved its relay server (https://…, up to 2, space-separated)",
+      relayInvalid: "Enter 1 or 2 addresses starting with https://",
+      save: "Save",
+      forget: "Delete",
+      forgetTitle: "Delete saved PC",
+      forgetMessage: (name) =>
+        `Deletes the saved PC "${name}". To connect again you will need to paste its host address again.`,
+      viewerIdHeading: "My viewer ID",
+      viewerIdHint: "Enter this under Settings › Remote desktop › Add device on the PC you want to connect to. It is not a secret.",
+      viewerIdTail: (tail) => `Last 12 characters: ${tail}`,
+      openSettings: "Remote settings",
+    },
+    settings: {
+      heading: "Receive remote connections",
+      intro:
+        "Lets another PC with this app view and control this PC's screen. Only devices registered here can request a connection, and every connection must be approved on this PC. Nothing needs to be turned on to connect to other PCs — use the Remote button in the title bar.",
+      enabled: "Receive remote connections",
+      statusOff: "Off",
+      statusListening: "Receiving",
+      statusNotListening: "On, but not receiving",
+      relayState: enRelayState,
+      publicAddressKnown: "Public address confirmed",
+      publicAddressUnknown: "Public address not confirmed — the connection may be relayed instead of direct",
+      captureToolMissing: "No screen capture tool found — a connection would show no screen",
+      sessionLine: (name, permission, path) =>
+        [`Connected: ${name}`, enPermission(permission), ...(path ? [enPath(path)] : [])].join(" · "),
+      sessionStop: "Disconnect",
+      relayLabel: "My relay URL",
+      relayHint:
+        "The address of your relay server, which other PCs use to find this PC (https://…, usually 1 · 2 separated by a space only while moving servers). If empty, this PC cannot be reached remotely.",
+      relayInvalid: "Enter up to 2 addresses starting with https://",
+      relayApply: "Apply",
+      addressLabel: "This PC's host address",
+      addressHint: "Paste this into the Remote panel of the device that will connect to this PC. It is not a secret.",
+      addressMissing: "Created once you set a relay URL and turn on receiving",
+      allowlistLabel: "Relay allowlist line",
+      allowlistHint:
+        "If your relay uses an allowlist, put this line in the relay configuration and restart the relay. It contains the IDs of this PC and every registered device.",
+      peersHeading: "Devices that can connect to this PC",
+      peersEmpty: "No registered devices — an unregistered device cannot even request a connection",
+      addDevice: "Add device",
+      peerAllowControl: "Allow control",
+      peerAllowControlTitle:
+        "When off, this device can only be allowed to view. When on, you still choose in the approval dialog on every connection.",
+      peerIdTail: (tail) => `ID ends with ${tail}`,
+      peerRename: "Rename",
+      peerRenameEmpty: "Enter a name",
+      peerRemove: "Delete",
+      peerRemoveTitle: "Delete device",
+      peerRemoveMessage: (name) =>
+        `Deletes the device "${name}". If it is connected now, it is disconnected immediately. If your relay uses an allowlist, remove this device's ID from the relay configuration too.`,
+      auditHeading: "Connection history",
+      auditEmpty: "No history",
+      limitsHeading: "Good to know",
+      limitViewLeaks: "Even with view only, everything on screen is transmitted (including terminals and DB passwords).",
+      limitTraces: "A side that was allowed control can erase this PC's connection history and session indicator.",
+      limitCommon:
+        "Only one device connects at a time and only one monitor is shown. After a disconnect, approval is needed again. This PC cannot be reached while asleep or without a relay.",
+      limitWindows:
+        "Windows: the lock screen, logon screen and UAC prompts are neither shown nor controllable. Windows running as administrator are shown, but input does not reach them.",
+      limitMac:
+        "macOS: the first time you receive a connection, Screen Recording and Accessibility permissions must be granted at this PC.",
+      limitLinux:
+        "Linux: receiving works on GNOME Wayland only, and the screen sharing consent dialog must be accepted at this PC when a connection arrives.",
+    },
+    addDevice: {
+      title: "Add device",
+      intro:
+        "Registers a device that may request a connection to this PC. Copy the viewer ID from that device's Remote panel and paste it here.",
+      viewerIdLabel: "Viewer ID",
+      viewerIdPlaceholder: "gpv-rv1:…",
+      viewerIdIsHostAddress: "This is a host address — paste the viewer ID (gpv-rv1:…) of the device to register",
+      viewerIdBadPrefix: "A viewer ID starts with gpv-rv1:",
+      tailLabel: "Last 12 characters of the ID",
+      tailHint: "Check that they match the last 12 characters shown in that device's Remote panel.",
+      nameLabel: "Name",
+      namePlaceholder: "e.g. Home laptop",
+      nameHint: "Shown in the approval dialog and connection history. The other side does not choose this name.",
+      allowControl: "Let this device be allowed to control (mouse and keyboard)",
+      allowControlHint: "When off, only viewing can be allowed. When on, you still choose in the approval dialog on every connection.",
+      sameWeight: "Registering a device carries the same weight as adding an SSH public key to authorized_keys.",
+      scamWarning:
+        "A phone call or chat asking you to paste something into this dialog is a scam. Enter only the ID of your own device.",
+      add: "Add",
+      cancel: "Cancel",
+    },
+    approval: {
+      title: "Remote connection request",
+      requestView: (name) => `The device "${name}" asks to view this PC's screen.`,
+      requestControl: (name) =>
+        `The device "${name}" asks to view and control (mouse and keyboard) this PC.`,
+      idTail: (tail) => `ID ends with: ${tail}`,
+      remaining: (seconds) => `Rejected automatically in ${seconds}s`,
+      scamWarning: "A phone call or chat asking you to approve this is a scam.",
+      reject: "Reject",
+      allowView: "Allow view only",
+      allowControl: "Allow control",
+      allowControlWait: (seconds) => `Allow control (${seconds})`,
+      controlNotAllowed: "Control is turned off for this device in Settings",
+    },
+    viewer: {
+      bootstrapFailed: (error) => `Could not prepare the remote window — ${error}`,
+      connecting: (name) => `Connecting to ${name}…`,
+      awaitingApproval: (name) => `Waiting for approval on ${name}…`,
+      awaitingApprovalHint:
+        "An approval dialog is showing on the remote PC. The screen appears once it is allowed there.",
+      requestedPermission: (want) => `Requested permission: ${enPermission(want)}`,
+      waitingForVideo: "Waiting for the screen…",
+      permission: enPermission,
+      permissionTitle: (permission) => {
+        switch (permission) {
+          case "view":
+            return "View only — mouse and keyboard input is not delivered";
+          case "control":
+            return "Control — after you click the screen, mouse and keyboard input goes to the remote PC";
+          default: {
+            const never: never = permission;
+            return String(never);
+          }
+        }
+      },
+      pathUnknown: "Checking route",
+      pathLine: (path, rttMs) => `${enPath(path)} · ${fmtInt(rttMs)} ms`,
+      pathTitle: (path) => {
+        switch (path) {
+          case "direct":
+            return "The two PCs are connected directly. The number is the round-trip delay.";
+          case "relayed":
+            return "The remote PC's relay server is relaying the encrypted data. The number is the round-trip delay.";
+          default: {
+            const never: never = path;
+            return String(never);
+          }
+        }
+      },
+      displayLabel: "Monitor",
+      displayOption: (index, display) =>
+        `Monitor ${index} · ${display.width}×${display.height}${display.primary ? " (primary)" : ""}`,
+      pause: "Pause",
+      pauseTitle: "Stop receiving the screen — screen capture on the remote PC stops and input is not delivered",
+      resume: "Resume",
+      resumeTitle: "Receive the screen again",
+      pausedOverlay: "Paused",
+      disconnect: "Disconnect",
+      hostNotice: enHostNotice,
+      noticeDismiss: "Dismiss notice",
+      endedTitle: "The remote connection ended",
+      endReason: enViewerEndReason,
+      reconnect: "Reconnect",
+      reconnectHint: "Reconnecting requires approval on the remote PC again.",
+      close: "Close",
+    },
+  },
+});

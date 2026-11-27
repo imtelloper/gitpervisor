@@ -1,0 +1,29 @@
+[package]
+name = "gpv-remote-net"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[features]
+# 로컬 테스트 릴레이(127.0.0.1 · 자체 서명)와 dev 플래그(--dev-local-relay · --dev-fake-agent-log · --dev-insecure-relay).
+# 프로필이 아니라 피처로 가른다 — prod 모드 e2e 빌드가 릴리스 프로필로도 켤 수 있어야 하고, 출하 빌드에는
+# 릴레이 서버와 인증서 검증 끄기가 컴파일되지 않아야 한다(iroh 의 insecure_skip_verify 가 test-utils 뒤에 있다).
+local-test-relay = ["gpv-remote-core/dev-relay-urls", "iroh/test-utils"]
+
+[dependencies]
+gpv-remote-core = { path = "../core" }
+# M0 B1 이 잰 구성 그대로: portmapper·metrics 가 빠지고 aws-lc 없이 ring 만 쓴다.
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "io-std", "sync", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# 기한 테스트가 가상 시계로 돈다(start_paused).
+tokio = { version = "1", features = ["test-util"] }
+# 통합 테스트의 allowlist 릴레이(AccessControl)만 쓴다.
+iroh-relay = { version = "=1.5.0", default-features = false, features = ["tls-ring", "server"] }
+
+[[test]]
+name = "relay_session"
+required-features = ["local-test-relay"]

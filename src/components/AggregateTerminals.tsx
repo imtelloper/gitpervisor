@@ -47,11 +47,13 @@ import {
 import { AGGREGATE_ZOOM_KEY } from "../lib/aggregate-window";
 import { agentOf, runWithAgent, type TerminalAgent } from "../lib/agent-launch";
 import { openDbWindow } from "../lib/floating";
+import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { translateRequest } from "../lib/translate";
 import { readZoomWidth, type ZoomWidth, zoomWidthFrac } from "../lib/zoom-width";
 import {
   FavoritesButton,
   GlobalMemoButton,
+  RemoteButton,
   ReportButton,
 } from "./TitleBar";
 import { useProjects, useSettings } from "../queries";
@@ -946,6 +948,7 @@ export function AggregateTerminals() {
             <ReportButton className="shrink-0 px-2 py-1 text-xs" />
             <PromptHistoryButton className="shrink-0 px-2 py-1 text-xs" />
             <GlobalMemoButton className="shrink-0 px-2 py-1 text-xs" />
+            {isRemoteFeatureVisible() && <RemoteButton className="shrink-0 px-2 py-1 text-xs" />}
           </>
         )}
         {/* 탭 모으기 ON/OFF — 프로젝트·탭이 늘면 칩 바가 스크롤로 밀린다. 묶으면 프로젝트당

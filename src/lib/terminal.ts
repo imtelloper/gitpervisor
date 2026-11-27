@@ -387,7 +387,10 @@ export function takeInitialInput(paneId: string): InitialInput | null {
   if (!item) return null;
   delete all[paneId];
   writeInitialInputs(all);
-  return Date.now() - item.at < INITIAL_TTL_MS ? item.data : null;
+  const now = Date.now();
+  // 숫자가 아니거나 미래인 예약 시각은 만료다 — 스토리지에 `at` 을 먼 미래로 직접 적어 60초 만료를 영영 피하는 길을 막는다.
+  if (typeof item.at !== "number" || item.at > now) return null;
+  return now - item.at < INITIAL_TTL_MS ? item.data : null;
 }
 
 /** 열린 모든 터미널에 현재 테마(CSS 변수 + themes.ts 보정)를 재적용한다.

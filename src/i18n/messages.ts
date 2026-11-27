@@ -33,6 +33,7 @@ import { pccareServicesText } from "./text-pccare-services";
 import { pccareProgramsText } from "./text-pccare-programs";
 import { pccareToolsText } from "./text-pccare-tools";
 import { sessionsText } from "./text-sessions";
+import { remoteText } from "./text-remote";
 
 export function messagesFor(locale: Locale) {
   return {
@@ -65,6 +66,7 @@ export function messagesFor(locale: Locale) {
     pccarePrograms: pccareProgramsText[locale],
     pccareTools: pccareToolsText[locale],
     sessions: sessionsText[locale],
+    remote: remoteText[locale],
   };
 }
 

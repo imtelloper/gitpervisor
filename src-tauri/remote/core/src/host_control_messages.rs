@@ -1,0 +1,475 @@
+//! GUI ↔ 호스트 net 제어 메시지(설계서 §8.5 표의 첫 줄 · §9.2) — 자식 모드의 stdio 와 서비스 모드의 pipe·UDS 에
+//! 같은 JSON 이 흐른다(`local_frame` 의 Json 프레임, 첫 프레임은 `Version`).
+//!
+//! 요청·응답·이벤트가 싣는 데이터 타입은 `src/lib/ipc.ts` 의 `RemoteHost*`·`RemoteAuditEntry` 와 JSON 모양이 같다 —
+//! GUI 가 받은 것을 고치지 않고 프런트로 넘긴다. 다른 곳은 하나다: **net 은 문구를 만들지 않는다**(§9.5 — 서비스
+//! 계정에는 UI 언어가 없다). 실패는 코드로 오르고 GUI 가 문구로 바꾼다.
+//!
+//! 무인(PIN·무인 플래그·키 교체·설치)은 M2 몫이라 여기 없고, 그래서 감출 값도 아직 없다. PIN 요청이 들어오면
+//! `local_frame::GuiToViewerNetMessage::Pin` 처럼 `Redacted` 로 감싼다.
+
+use serde::{Deserialize, Serialize};
+
+use crate::wire::{RemoteConnectionPath, RemotePermission, RemoteSessionEndReason};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteRelayState {
+    NotConfigured,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+/// 호스트 승인 창의 응답.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteApprovalDecision {
+    View,
+    Control,
+    Reject,
+}
+
+/// 이 PC 에 지금 들어와 있는 수신 세션(동시에 하나 — §5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostSession {
+    pub session_id: String,
+    pub viewer_id: String,
+    /// 호스트 사용자가 붙인 이름이다 — 상대에게서 받지 않는다(§5.1).
+    pub name: String,
+    pub permission: RemotePermission,
+    pub started_at_ms: u64,
+    /// 직접/중계 판정 전이면 None.
+    pub path: Option<RemoteConnectionPath>,
+}
+
+/// 미결 승인 요청(§5.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostApprovalRequest {
+    pub request_id: String,
+    pub viewer_id: String,
+    pub name: String,
+    pub want: RemotePermission,
+    /// 그 기기의 `RemoteHostPeer.allow_control` — 꺼져 있으면 `Control` 응답을 받지 않는다.
+    pub allow_control: bool,
+    /// 이 기기에 제어를 허용한 적이 없다 — 승인 창이 [제어 허용]을 10초 묶는다.
+    pub first_control_approval: bool,
+    /// 이 시각이 지나면 net 이 스스로 거절한다(`wire::APPROVAL_TIMEOUT_MS`).
+    pub expires_at_ms: u64,
+}
+
+/// 켜져 있는데 못 받는 사유. 릴레이 미설정은 여기 없다 — `RemoteHostStatus.relay` 가 말한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteHostListenFailure {
+    /// UDP 소켓을 열지 못했다(§4.3 ①).
+    EndpointBindFailed,
+    /// 릴레이에 닿지 못했다(DNS·TLS·네트워크).
+    RelayUnreachable,
+    /// 릴레이가 이 PC 를 받아 주지 않는다 — allowlist 에 호스트 ID 가 없다(§4.5).
+    RelayRefused,
+    /// 상태 폴더(host.json·host.key)를 읽거나 쓰지 못했다.
+    StateStoreUnusable,
+}
+
+/// 저장된 값이 아니라 지금 실제 상태(§9.4 — 설정의 스위치가 이것을 보인다).
+///
+/// `error` 자리만 프런트와 다르다: net 은 코드(`RemoteHostListenFailure`)를 싣고, GUI 가 `with_error_text` 로
+/// 현재 UI 언어의 문구(`RemoteHostStatus<String>` = 프런트의 `RemoteHostStatus`)로 바꾼다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostStatus<E = RemoteHostListenFailure> {
+    /// `host.json` 의 enabled — 켬/끔의 정본.
+    pub enabled: bool,
+    pub listening: bool,
+    pub relay: RemoteRelayState,
+    pub public_address_known: bool,
+    pub capture_tool_found: bool,
+    pub session: Option<RemoteHostSession>,
+    /// 메인 창이 리로드되면 승인 이벤트를 놓쳐 승인 창이 사라진다 — 상태 조회만으로 되살릴 수 있게 같이 싣는다.
+    pub pending_approval: Option<RemoteHostApprovalRequest>,
+    pub error: Option<E>,
+}
+
+impl RemoteHostStatus<RemoteHostListenFailure> {
+    pub fn with_error_text(self, text_of: impl FnOnce(RemoteHostListenFailure) -> String) -> RemoteHostStatus<String> {
+        RemoteHostStatus {
+            enabled: self.enabled,
+            listening: self.listening,
+            relay: self.relay,
+            public_address_known: self.public_address_known,
+            capture_tool_found: self.capture_tool_found,
+            session: self.session,
+            pending_approval: self.pending_approval,
+            error: self.error.map(text_of),
+        }
+    }
+}
+
+/// `host.json` 에서 사용자가 고치는 값. 켬/끔은 `RemoteHostStatus.enabled` 로 읽는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostConfig {
+    pub relay_urls: Vec<String>,
+}
+
+/// 빠진 필드(None)는 "바꾸지 않음"이다. `relay_urls: Some(vec![])` 는 "릴레이를 지움".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_urls: Option<Vec<String>>,
+}
+
+/// 호스트 키나 릴레이 URL 이 아직 없으면 둘 다 None.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostAddress {
+    /// `host_address::encode_host_address` 의 결과.
+    pub address: Option<String>,
+    /// 릴레이 설정에 넣는 `access.allowlist = [...]` 한 줄(이 PC + 등록한 기기 전부).
+    pub allowlist_line: Option<String>,
+}
+
+/// 이 PC 에 접속을 요청할 수 있게 등록한 기기.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostPeer {
+    /// 뷰어 ID 문자열(`gpv-rv1:…`) — 목록의 키.
+    pub viewer_id: String,
+    pub name: String,
+    pub allow_control: bool,
+    pub added_at_ms: u64,
+    pub last_connected_at_ms: Option<u64>,
+}
+
+/// 접속 기록 한 줄. 디스크의 `audit.log` 형식이 아니라 GUI 로 올리는 모양이다(프런트 타입과 같게 `atMs` 가 평평하다).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAuditEntry {
+    pub at_ms: u64,
+    #[serde(flatten)]
+    pub event: RemoteAuditEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum RemoteAuditEvent {
+    PeerAdded { name: String, viewer_id: String, allow_control: bool },
+    PeerUpdated { name: String, viewer_id: String, allow_control: bool },
+    PeerRemoved { name: String, viewer_id: String },
+    /// 미등록 키의 접속 — 잡음으로 기록을 밀어내지 못하게 건수로 뭉친다(§5.7).
+    UnknownKeyRefused { count: u32 },
+    SessionStarted { name: String, viewer_id: String, permission: RemotePermission },
+    SessionEnded {
+        name: String,
+        viewer_id: String,
+        permission: RemotePermission,
+        duration_ms: u64,
+        reason: RemoteSessionEndReason,
+        path: Option<RemoteConnectionPath>,
+    },
+    HostEnabled,
+    HostDisabled,
+    RelayChanged { relay_urls: Vec<String> },
+}
+
+/// §9.2 의 `remote_host_*` 커맨드와 1:1 이다(M1 몫).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum HostControlRequest {
+    Status,
+    ConfigGet,
+    ConfigSet { patch: RemoteHostConfigPatch },
+    Address,
+    Peers,
+    PeerAdd { viewer_id: String, name: String, allow_control: bool },
+    PeerUpdate { viewer_id: String, name: String, allow_control: bool },
+    PeerRemove { viewer_id: String },
+    SessionDecide { request_id: String, decision: RemoteApprovalDecision },
+    /// `session_id` 가 지금 세션과 다르면 아무것도 하지 않는다 — 늦은 클릭이 그 사이 새로 붙은 세션을 끊지 않게.
+    SessionStop { session_id: String },
+    AuditTail { limit: u32 },
+    #[serde(other)]
+    Unknown,
+}
+
+/// GUI → 호스트 net. `id` 를 요청 타입 밖에 둔 이유: net 이 모르는 요청(`Unknown`)에도 id 가 남아
+/// `Unsupported` 로 답할 수 있다 — 조용히 무시하면 GUI 는 응답 없는 화면이 된다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiToHostNetMessage {
+    pub id: u32,
+    pub request: HostControlRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum HostControlReply {
+    /// 돌려줄 값이 없는 요청(`ConfigSet` · `PeerRemove` · `SessionDecide` · `SessionStop`).
+    Done,
+    Status { status: RemoteHostStatus },
+    Config { config: RemoteHostConfig },
+    Address { address: RemoteHostAddress },
+    Peers { peers: Vec<RemoteHostPeer> },
+    /// `PeerAdd` · `PeerUpdate` 가 저장한 항목.
+    Peer { peer: RemoteHostPeer },
+    /// 최신이 먼저.
+    Audit { entries: Vec<RemoteAuditEntry> },
+    #[serde(other)]
+    Unknown,
+}
+
+/// 요청이 거절된 사유. 이름을 메인 크레이트의 `ErrorCode`(`src-tauri/src/error.rs`)와 맞췄다 — GUI 가 같은 이름으로
+/// 옮긴다. 둘만 이름이 다르다: `InvalidRelayUrl` → `InvalidUrl`, `InvalidViewerId` 는 대응하는 코드가 없다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostControlFailureCode {
+    /// 그 기기·승인 요청이 (이제) 없다.
+    NotFound,
+    /// 이미 등록된 뷰어 ID.
+    AlreadyExists,
+    /// 권한을 올리는 변경이 세션 잠금에 걸렸다(§5.7 ① — 수신 세션 중 + 제어 세션이 끝난 뒤 10분).
+    Busy,
+    /// 관리자 채널로만 받는 명령(서비스 모드, §5.7 ②) · 제어를 꺼 둔 기기에 대한 `Control` 승인.
+    PermissionDenied,
+    /// net 이 모르는 요청 · 이 실행 모드에 없는 기능.
+    Unsupported,
+    InvalidViewerId,
+    InvalidRelayUrl,
+    /// 상태 폴더(host.json·host.key·audit.log)를 읽거나 쓰지 못했다.
+    Io,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostControlFailure {
+    pub code: HostControlFailureCode,
+    /// 무엇에 대한 실패인가 — 뷰어 ID · 승인 요청 id · 릴레이 URL · 파일 이름. 문구가 아니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// 호스트 net → GUI. 응답은 요청의 `id` 를 그대로 돌려주고, 이벤트에는 id 가 없다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum HostNetToGuiMessage {
+    Response { id: u32, result: Result<HostControlReply, HostControlFailure> },
+    /// 미결 승인 요청이 생겼다. 사라지면(응답·시간 초과·상대가 끊음) None.
+    ApprovalChanged { request: Option<RemoteHostApprovalRequest> },
+    /// 세션이 시작됐다. 끝나면 None — 종료 사유는 접속 기록(`RemoteAuditEvent::SessionEnded`)에 남는다.
+    SessionChanged { session: Option<RemoteHostSession> },
+    StatusChanged { status: RemoteHostStatus },
+    #[serde(other)]
+    Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_frame::{decode_local_json_body, encode_local_json_frame, LOCAL_FRAME_PREFIX_BYTES};
+
+    fn json_of<T: Serialize>(value: &T) -> String {
+        serde_json::to_string(value).unwrap()
+    }
+
+    fn desk_peer() -> RemoteHostPeer {
+        RemoteHostPeer { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, added_at_ms: 1_700_000_000_000, last_connected_at_ms: None }
+    }
+
+    fn desk_approval() -> RemoteHostApprovalRequest {
+        RemoteHostApprovalRequest {
+            request_id: "r1".into(),
+            viewer_id: "gpv-rv1:AA".into(),
+            name: "desk".into(),
+            want: RemotePermission::Control,
+            allow_control: true,
+            first_control_approval: true,
+            expires_at_ms: 1_700_000_060_000,
+        }
+    }
+
+    fn idle_status() -> RemoteHostStatus {
+        RemoteHostStatus {
+            enabled: true,
+            listening: false,
+            relay: RemoteRelayState::Failed,
+            public_address_known: false,
+            capture_tool_found: true,
+            session: None,
+            pending_approval: None,
+            error: Some(RemoteHostListenFailure::RelayRefused),
+        }
+    }
+
+    // 아래 문자열은 `src/lib/ipc.ts` 의 타입이 기대하는 JSON 이다 — 필드를 바꾸면 TS 타입도 같이 바꾼다.
+    #[test]
+    fn host_data_types_keep_the_json_shape_of_the_ipc_ts_types() {
+        let session = RemoteHostSession {
+            session_id: "s1".into(),
+            viewer_id: "gpv-rv1:AA".into(),
+            name: "desk".into(),
+            permission: RemotePermission::View,
+            started_at_ms: 1_700_000_000_000,
+            path: Some(RemoteConnectionPath::Direct),
+        };
+        let status = RemoteHostStatus { listening: true, relay: RemoteRelayState::Connected, session: Some(session), pending_approval: Some(desk_approval()), error: None, ..idle_status() };
+        let status_json = concat!(
+            r#"{"enabled":true,"listening":true,"relay":"connected","publicAddressKnown":false,"captureToolFound":true,"#,
+            r#""session":{"sessionId":"s1","viewerId":"gpv-rv1:AA","name":"desk","permission":"view","startedAtMs":1700000000000,"path":"direct"},"#,
+            r#""pendingApproval":{"requestId":"r1","viewerId":"gpv-rv1:AA","name":"desk","want":"control","allowControl":true,"firstControlApproval":true,"expiresAtMs":1700000060000},"#,
+            r#""error":null}"#
+        );
+        assert_eq!(json_of(&status), status_json);
+        assert_eq!(serde_json::from_str::<RemoteHostStatus>(status_json).unwrap(), status);
+
+        // null 필드는 빠지지 않고 null 로 나간다 — 프런트 타입이 `| null` 이지 `?` 가 아니다
+        assert_eq!(
+            json_of(&idle_status()),
+            r#"{"enabled":true,"listening":false,"relay":"failed","publicAddressKnown":false,"captureToolFound":true,"session":null,"pendingApproval":null,"error":"relayRefused"}"#
+        );
+        // GUI 가 코드를 문구로 바꾸면 프런트의 `error: string | null` 이 된다
+        let for_ui = idle_status().with_error_text(|failure| format!("text for {failure:?}"));
+        assert!(json_of(&for_ui).ends_with(r#""pendingApproval":null,"error":"text for RelayRefused"}"#));
+
+        assert_eq!(json_of(&desk_peer()), r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#);
+        assert_eq!(json_of(&RemoteHostAddress { address: None, allowlist_line: None }), r#"{"address":null,"allowlistLine":null}"#);
+        assert_eq!(json_of(&RemoteHostConfig { relay_urls: vec!["https://relay.example".into()] }), r#"{"relayUrls":["https://relay.example"]}"#);
+        assert_eq!(json_of(&[RemoteApprovalDecision::View, RemoteApprovalDecision::Control, RemoteApprovalDecision::Reject]), r#"["view","control","reject"]"#);
+        assert_eq!(
+            json_of(&[RemoteRelayState::NotConfigured, RemoteRelayState::Connecting, RemoteRelayState::Connected, RemoteRelayState::Failed]),
+            r#"["notConfigured","connecting","connected","failed"]"#
+        );
+    }
+
+    #[test]
+    fn audit_entries_are_flat_with_a_kind_tag() {
+        let entries = [
+            (
+                RemoteAuditEvent::PeerAdded { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), allow_control: false },
+                r#"{"atMs":5,"kind":"peerAdded","name":"desk","viewerId":"gpv-rv1:AA","allowControl":false}"#,
+            ),
+            (
+                RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), allow_control: true },
+                r#"{"atMs":5,"kind":"peerUpdated","name":"desk","viewerId":"gpv-rv1:AA","allowControl":true}"#,
+            ),
+            (RemoteAuditEvent::PeerRemoved { name: "desk".into(), viewer_id: "gpv-rv1:AA".into() }, r#"{"atMs":5,"kind":"peerRemoved","name":"desk","viewerId":"gpv-rv1:AA"}"#),
+            (RemoteAuditEvent::UnknownKeyRefused { count: 12 }, r#"{"atMs":5,"kind":"unknownKeyRefused","count":12}"#),
+            (
+                RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::Control },
+                r#"{"atMs":5,"kind":"sessionStarted","name":"desk","viewerId":"gpv-rv1:AA","permission":"control"}"#,
+            ),
+            (
+                RemoteAuditEvent::SessionEnded {
+                    name: "desk".into(),
+                    viewer_id: "gpv-rv1:AA".into(),
+                    permission: RemotePermission::View,
+                    duration_ms: 61_000,
+                    reason: RemoteSessionEndReason::CaptureFailed,
+                    path: None,
+                },
+                r#"{"atMs":5,"kind":"sessionEnded","name":"desk","viewerId":"gpv-rv1:AA","permission":"view","durationMs":61000,"reason":"captureFailed","path":null}"#,
+            ),
+            (RemoteAuditEvent::HostEnabled, r#"{"atMs":5,"kind":"hostEnabled"}"#),
+            (RemoteAuditEvent::HostDisabled, r#"{"atMs":5,"kind":"hostDisabled"}"#),
+            (RemoteAuditEvent::RelayChanged { relay_urls: vec![] }, r#"{"atMs":5,"kind":"relayChanged","relayUrls":[]}"#),
+        ];
+        for (event, json) in entries {
+            let entry = RemoteAuditEntry { at_ms: 5, event };
+            assert_eq!(json_of(&entry), json);
+            assert_eq!(serde_json::from_str::<RemoteAuditEntry>(json).unwrap(), entry);
+        }
+    }
+
+    #[test]
+    fn config_patch_fields_left_out_mean_unchanged() {
+        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>("{}").unwrap(), RemoteHostConfigPatch { enabled: None, relay_urls: None });
+        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>(r#"{"enabled":false}"#).unwrap(), RemoteHostConfigPatch { enabled: Some(false), relay_urls: None });
+        // 빈 목록은 "바꾸지 않음"이 아니라 "지움"이다
+        let clear_relays: RemoteHostConfigPatch = serde_json::from_str(r#"{"relayUrls":[]}"#).unwrap();
+        assert_eq!(clear_relays, RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec![]) });
+        assert_eq!(json_of(&clear_relays), r#"{"relayUrls":[]}"#);
+        assert_eq!(json_of(&RemoteHostConfigPatch::default()), "{}");
+    }
+
+    #[test]
+    fn every_host_request_round_trips_under_its_type_tag() {
+        let requests = [
+            (HostControlRequest::Status, "Status"),
+            (HostControlRequest::ConfigGet, "ConfigGet"),
+            (HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: None } }, "ConfigSet"),
+            (HostControlRequest::Address, "Address"),
+            (HostControlRequest::Peers, "Peers"),
+            (HostControlRequest::PeerAdd { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true }, "PeerAdd"),
+            (HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: false }, "PeerUpdate"),
+            (HostControlRequest::PeerRemove { viewer_id: "gpv-rv1:AA".into() }, "PeerRemove"),
+            (HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject }, "SessionDecide"),
+            (HostControlRequest::SessionStop { session_id: "s1".into() }, "SessionStop"),
+            (HostControlRequest::AuditTail { limit: 50 }, "AuditTail"),
+        ];
+        for (id, (request, type_tag)) in requests.into_iter().enumerate() {
+            let message = GuiToHostNetMessage { id: id as u32, request };
+            let frame = encode_local_json_frame(&message).unwrap();
+            let body = &frame[LOCAL_FRAME_PREFIX_BYTES..];
+            let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(value["request"]["type"], type_tag);
+            assert_eq!(decode_local_json_body::<GuiToHostNetMessage>(body), Ok(message));
+        }
+        // 인자 키는 Tauri 커맨드의 인자(`ipc.remoteHost*`)와 같은 camelCase 다
+        let decide = GuiToHostNetMessage { id: 9, request: HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Control } };
+        assert_eq!(json_of(&decide), r#"{"id":9,"request":{"type":"SessionDecide","requestId":"r1","decision":"control"}}"#);
+        let patch = GuiToHostNetMessage { id: 10, request: HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec![]) } } };
+        assert_eq!(json_of(&patch), r#"{"id":10,"request":{"type":"ConfigSet","patch":{"relayUrls":[]}}}"#);
+    }
+
+    #[test]
+    fn responses_carry_the_request_id_and_events_carry_none() {
+        let request = GuiToHostNetMessage { id: 7, request: HostControlRequest::PeerAdd { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true } };
+        let response = HostNetToGuiMessage::Response { id: request.id, result: Ok(HostControlReply::Peer { peer: desk_peer() }) };
+        let response_json = json_of(&response);
+        assert_eq!(
+            response_json,
+            r#"{"type":"Response","id":7,"result":{"Ok":{"type":"Peer","peer":{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null}}}}"#
+        );
+        match serde_json::from_str::<HostNetToGuiMessage>(&response_json).unwrap() {
+            HostNetToGuiMessage::Response { id, result } => {
+                assert_eq!(id, request.id);
+                assert_eq!(result, Ok(HostControlReply::Peer { peer: desk_peer() }));
+            }
+            other => panic!("expected a Response, got {other:?}"),
+        }
+
+        let refused = HostNetToGuiMessage::Response { id: 8, result: Err(HostControlFailure { code: HostControlFailureCode::Busy, target: None }) };
+        assert_eq!(json_of(&refused), r#"{"type":"Response","id":8,"result":{"Err":{"code":"busy"}}}"#);
+        let missing = HostNetToGuiMessage::Response { id: 9, result: Err(HostControlFailure { code: HostControlFailureCode::NotFound, target: Some("gpv-rv1:AA".into()) }) };
+        assert_eq!(json_of(&missing), r#"{"type":"Response","id":9,"result":{"Err":{"code":"notFound","target":"gpv-rv1:AA"}}}"#);
+        assert_eq!(serde_json::from_str::<HostNetToGuiMessage>(&json_of(&missing)).unwrap(), missing);
+        assert_eq!(json_of(&HostNetToGuiMessage::Response { id: 10, result: Ok(HostControlReply::Done) }), r#"{"type":"Response","id":10,"result":{"Ok":{"type":"Done"}}}"#);
+
+        let events = [
+            (HostNetToGuiMessage::ApprovalChanged { request: None }, r#"{"type":"ApprovalChanged","request":null}"#.to_string()),
+            (HostNetToGuiMessage::ApprovalChanged { request: Some(desk_approval()) }, format!(r#"{{"type":"ApprovalChanged","request":{}}}"#, json_of(&desk_approval()))),
+            (HostNetToGuiMessage::SessionChanged { session: None }, r#"{"type":"SessionChanged","session":null}"#.to_string()),
+            (HostNetToGuiMessage::StatusChanged { status: idle_status() }, format!(r#"{{"type":"StatusChanged","status":{}}}"#, json_of(&idle_status()))),
+        ];
+        for (event, json) in events {
+            assert_eq!(json_of(&event), json);
+            assert!(!json.contains(r#""id""#));
+            assert_eq!(serde_json::from_str::<HostNetToGuiMessage>(&json).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn unknown_message_types_are_tolerated() {
+        // 모르는 요청도 id 는 읽힌다 — net 이 Unsupported 로 답할 수 있다
+        let future_request: GuiToHostNetMessage = serde_json::from_str(r#"{"id":3,"request":{"type":"PinSet","pin":"1234567"}}"#).unwrap();
+        assert_eq!(future_request, GuiToHostNetMessage { id: 3, request: HostControlRequest::Unknown });
+        let future_event: HostNetToGuiMessage = serde_json::from_str(r#"{"type":"UnattendedChanged","installed":true}"#).unwrap();
+        assert_eq!(future_event, HostNetToGuiMessage::Unknown);
+        let future_reply: HostNetToGuiMessage = serde_json::from_str(r#"{"type":"Response","id":4,"result":{"Ok":{"type":"PinState","set":true}}}"#).unwrap();
+        assert_eq!(future_reply, HostNetToGuiMessage::Response { id: 4, result: Ok(HostControlReply::Unknown) });
+    }
+}

@@ -1,0 +1,305 @@
+// 원격 데스크톱 프런트의 순수 로직 자가 검사(DOCS/remote-desktop-design.md §5.4 · §6.5 · §7.2) — 프런트에는 단위 테스트 러너가 없다.
+//
+//   node tests/remote/check-remote-frontend.mjs [lib 폴더]        (실패하면 비 0 종료)
+//
+// TS 원본을 그대로 import 한다(Node 가 타입을 벗겨 실행한다 — 22.18 이상). 그래서 여기서 재는 모듈은 실행 시점에
+// 다른 모듈을 import 하지 않아야 한다(`import type` 만). 디코더 · 입력 수집은 브라우저 API 를 아래의 가짜로 받는다.
+// [lib 폴더]는 변이 확인용이다 — src/lib 사본을 고쳐서 이 검사가 빨개지는지 볼 때 그 사본을 넘긴다(작업본을 건드리지 않는다).
+
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const LIB = process.argv[2] ? resolve(process.argv[2]) : join(ROOT, "src", "lib");
+const load = (file) => import(pathToFileURL(join(LIB, file)).href);
+
+let failed = 0;
+let passed = 0;
+function check(name, ok, detail = "") {
+  if (ok) {
+    passed++;
+    console.log(`  ok   ${name}`);
+  } else {
+    failed++;
+    console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+const settle = () => new Promise((done) => setImmediate(done));
+
+// ── 가짜 브라우저 ────────────────────────────────────────────────────────────
+const intervals = [];
+const timeouts = [];
+const windowListeners = new Map();
+globalThis.window = {
+  setInterval: (run) => intervals.push(run),
+  clearInterval: (id) => {
+    intervals[id - 1] = null;
+  },
+  setTimeout: (run, ms) => timeouts.push({ run, ms }),
+  addEventListener: (type, run) => windowListeners.set(type, run),
+  removeEventListener: (type) => windowListeners.delete(type),
+};
+const frames = [];
+globalThis.requestAnimationFrame = (run) => frames.push(run);
+globalThis.cancelAnimationFrame = () => {};
+const runFrames = () => {
+  for (const run of frames.splice(0)) run();
+};
+const fireTimeouts = () => {
+  for (const timeout of timeouts.splice(0)) timeout.run();
+};
+
+const decoders = [];
+globalThis.VideoDecoder = class {
+  constructor(init) {
+    this.init = init;
+    this.state = "configured";
+    this.decodeQueueSize = 0;
+    this.chunks = [];
+    decoders.push(this);
+  }
+  configure() {}
+  decode(chunk) {
+    this.chunks.push(chunk);
+  }
+  close() {
+    this.state = "closed";
+  }
+};
+globalThis.EncodedVideoChunk = class {
+  constructor(init) {
+    Object.assign(this, init);
+  }
+};
+
+// ── 승인 창의 [허용] 버튼(GW-4) ──────────────────────────────────────────────
+console.log("승인 창 — 허용 버튼이 풀리는 시각");
+{
+  const arming = await load("remote-approval-arming.ts");
+  const DELAY = arming.REMOTE_APPROVAL_ARM_DELAY_MS;
+  check("지연은 1.5초다", DELAY === 1500);
+  check("뜬 직후 · 1499ms 에는 묶여 있다", !arming.remoteApprovalAllowIsArmed(1000, 1000) && !arming.remoteApprovalAllowIsArmed(1000, 2499));
+  check("1500ms 에 풀린다", arming.remoteApprovalAllowIsArmed(1000, 2500));
+  check(
+    "풀리기 전의 키는 Tab · Enter · Space 도 기다림을 다시 잰다",
+    ["Tab", "Enter", " ", "Shift", "a"].every((key) => arming.remoteApprovalQuietSinceAfterKey(1000, 1800, key) === 1800),
+  );
+  check(
+    "풀린 뒤의 Tab · Shift · Enter · Space 는 그대로 둔다(키보드로 승인하는 길)",
+    ["Tab", "Shift", "Enter", " "].every((key) => arming.remoteApprovalQuietSinceAfterKey(1000, 2600, key) === 1000),
+  );
+  check(
+    "풀린 뒤의 그 밖의 키는 타자로 보고 다시 묶는다",
+    ["a", "Backspace", "ArrowDown", "Process", "Control"].every((key) => arming.remoteApprovalQuietSinceAfterKey(1000, 2600, key) === 2600),
+  );
+
+  // 검토가 적은 사고: 터미널에 치는 도중 창이 뜨고, 자동완성 Tab Tab 뒤에 글자를 더 치고 Enter.
+  const typeThrough = (keys, gapMs) => {
+    let quietSince = 0;
+    let now = 0;
+    let armedWhenLastKeyArrived = false;
+    for (const key of keys) {
+      now += gapMs;
+      quietSince = arming.remoteApprovalQuietSinceAfterKey(quietSince, now, key);
+      armedWhenLastKeyArrived = arming.remoteApprovalAllowIsArmed(quietSince, now);
+    }
+    return armedWhenLastKeyArrived;
+  };
+  const shellLine = [..."git checkout fea", "Tab", "Tab", ..."ture", "Enter"];
+  check("이어 치는 타자(키 간격 200ms)의 Enter 는 묶인 버튼에 닿는다", !typeThrough(shellLine, 200));
+  check("느린 타자(키 간격 1.4초)도 같다", !typeThrough(shellLine, 1400));
+  check("읽고 난 뒤의 Tab → Tab → Enter 는 풀린 버튼에 닿는다", typeThrough(["Tab", "Tab", "Enter"], 2000));
+  check("일찍 누른 Tab 뒤에도 1.5초 쉬면 풀린다", (() => {
+    const quietSince = arming.remoteApprovalQuietSinceAfterKey(0, 400, "Tab");
+    return quietSince === 400 && !arming.remoteApprovalAllowIsArmed(quietSince, 1899) && arming.remoteApprovalAllowIsArmed(quietSince, 1900);
+  })());
+
+  check("첫 제어 승인은 10초 묶는다", arming.remoteApprovalControlWaitSecs(true, 5000, 5000) === 10 && arming.remoteApprovalControlWaitSecs(true, 5000, 14001) === 1);
+  check("10초 뒤에는 0", arming.remoteApprovalControlWaitSecs(true, 5000, 15000) === 0);
+  check("제어를 허용한 적 있는 기기에는 그 묶음이 없다", arming.remoteApprovalControlWaitSecs(false, 5000, 5000) === 0);
+}
+
+// ── 영상 바이트 장부 · 해상도 검사(VW-6 · VW-3) ──────────────────────────────
+console.log("영상 — 바이트 장부와 사후 해상도 검사");
+const video = await load("remote-video-decoder.ts");
+{
+  const pending = new video.RemoteVideoPendingBytes();
+  pending.add(40_000, 100, 1);
+  pending.add(40_000, 200, 2);
+  pending.add(40_000, 400, 3);
+  check("같은 타임스탬프 셋 가운데 한 장이 나오면 첫 항목만 끝난다", pending.settleThrough(40_000) === 100);
+  check("다음 한 장은 둘째 항목", pending.settleThrough(40_000) === 200 && pending.oldestSubmittedAtMs() === 3);
+  pending.add(80_000, 800, 4);
+  check("뒤 프레임이 나오면 그보다 먼저 넣은 것(출력 없이 삼켜진 것)까지 끝난다", pending.settleThrough(80_000) === 1200);
+  check("장부가 비었다", pending.oldestSubmittedAtMs() === null && pending.settleAll() === 0);
+
+  pending.add(1, 10, 5);
+  pending.add(2, 20, 6);
+  check("모르는 타임스탬프는 아무것도 끝내지 않는다", pending.settleThrough(999) === 0 && pending.oldestSubmittedAtMs() === 5);
+  check("settleAll 이 남은 것을 전부 돌려준다", pending.settleAll() === 30 && pending.oldestSubmittedAtMs() === null);
+
+  const limit = (displayWidth, displayHeight, codedWidth, codedHeight, maxWidth, maxHeight) =>
+    video.remoteVideoFrameExceedsLimit({ displayWidth, displayHeight, codedWidth, codedHeight }, maxWidth, maxHeight);
+  check("크롭으로 display 만 줄인 큰 프레임을 잡는다", limit(1920, 1080, 16000, 16000, 3840, 2160));
+  check("coded 는 폭만 넘어도 · 높이만 넘어도 잡는다", limit(1920, 1080, 3905, 1088, 3840, 2160) && limit(1920, 1080, 1920, 2225, 3840, 2160));
+  check("정렬 몫은 지나간다(1440p 의 codedHeight 1442 · 4K 의 2178 · 여유 끝 64)", !limit(2560, 1440, 2560, 1442, 2560, 1440) && !limit(3840, 2160, 3840, 2178, 3840, 2160) && !limit(3840, 2160, 3904, 2224, 3840, 2160));
+  check("display 가 넘으면 잡는다", limit(3841, 2160, 3841, 2160, 3840, 2160) && limit(3840, 2161, 3840, 2161, 3840, 2160));
+}
+
+// ── 디코더가 Rust 에 돌려주는 바이트(VW-5 · VW-6 · VW-3) ─────────────────────
+console.log("영상 — 끝낸 바이트 보고");
+{
+  const done = [];
+  const fatal = [];
+  const canvas = { width: 300, height: 150, getContext: () => ({ drawImage() {} }) };
+  const decoder = new video.RemoteVideoCanvasDecoder(
+    canvas,
+    { maxWidth: 1920, maxHeight: 1080 },
+    {
+      onFramesDone: (bytes, lastDrawn, decodeQueue) => done.push({ bytes, lastDrawn, decodeQueue }),
+      onNeedsNewRun: () => {},
+      onFatal: (reason, detail) => fatal.push({ reason, detail }),
+    },
+  );
+  const tick = intervals[intervals.length - 1];
+
+  tick();
+  check("끝낸 것이 없으면 보고하지 않는다", done.length === 0);
+  decoder.finishLinkMessage(120);
+  decoder.finishLinkMessage(30);
+  tick();
+  check("JSON 메시지의 바이트가 다음 묶음에 실린다", done.length === 1 && done[0].bytes === 150 && done[0].lastDrawn === null, JSON.stringify(done));
+
+  // avcC: version 1 · High 4.0
+  decoder.startVideoRun({ runId: 7, displayId: 0, width: 1280, height: 720, fps: 60, rung: 0, avcc: btoa("\x01\x64\x00\x28") });
+  const fake = decoders[decoders.length - 1];
+  const frame = (timestampUs, size) => ({
+    timestamp: timestampUs,
+    displayWidth: size.displayWidth,
+    displayHeight: size.displayHeight,
+    codedWidth: size.codedWidth ?? size.displayWidth,
+    codedHeight: size.codedHeight ?? size.displayHeight,
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  });
+  const sameTsMs = 40;
+  decoder.submitVideoFrame(true, sameTsMs, new Uint8Array(94), 100);
+  decoder.submitVideoFrame(false, sameTsMs, new Uint8Array(94), 100);
+  decoder.submitVideoFrame(false, sameTsMs, new Uint8Array(94), 100);
+  check("프레임 셋이 디코더에 들어갔다", fake.chunks.length === 3);
+  const first = frame(sameTsMs * 1000, { displayWidth: 1280, displayHeight: 720 });
+  fake.init.output(first);
+  decoder.finishLinkMessage(11);
+  tick();
+  check(
+    "같은 타임스탬프 셋 가운데 한 장을 그리면 그 한 장과 받은 JSON 만 돌려준다(큐에 남은 둘은 아직이다)",
+    done.length === 2 && done[1].bytes === 111 && done[1].lastDrawn?.runId === 7 && done[1].lastDrawn?.tsMs === sameTsMs,
+    JSON.stringify(done[1]),
+  );
+  check("그린 프레임은 닫는다", first.closed && canvas.width === 1280 && canvas.height === 720);
+
+  const cropped = frame(sameTsMs * 1000, { displayWidth: 1280, displayHeight: 720, codedWidth: 16000, codedHeight: 16000 });
+  fake.init.output(cropped);
+  check(
+    "크롭된 큰 프레임이 나오면 규약 위반으로 끝낸다",
+    fatal.length === 1 && fatal[0].reason === "protocolViolation" && fake.state === "closed" && cropped.closed,
+    JSON.stringify(fatal),
+  );
+  tick();
+  check("닫힌 디코더에 남은 프레임의 바이트도 돌려준다", done.length === 3 && done[2].bytes === 200, JSON.stringify(done[2]));
+
+  decoder.stop();
+  decoder.finishLinkMessage(999);
+  check("멈춘 뒤에는 세지도 보고하지도 않는다", intervals[intervals.length - 1] === null && done.length === 3);
+}
+
+// ── 입력 보내기 실패 뒤의 떼기(VW-10) ────────────────────────────────────────
+console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
+{
+  const input = await load("remote-input-capture.ts");
+  check(
+    "접속이 없다는 답에만 떼기를 다시 보내지 않는다",
+    !input.remoteInputSendFailureNeedsRelease({ code: "NOT_FOUND", message: "", stderr: null }) &&
+      input.remoteInputSendFailureNeedsRelease({ code: "BUSY", message: "", stderr: null }) &&
+      input.remoteInputSendFailureNeedsRelease(new Error("x")) &&
+      input.remoteInputSendFailureNeedsRelease("x"),
+  );
+
+  // 보낸 것을 순서대로 적고, 응답은 검사가 직접 준다.
+  const attach = () => {
+    const listeners = new Map();
+    const canvas = {
+      addEventListener: (type, run) => listeners.set(type, run),
+      removeEventListener: (type) => listeners.delete(type),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      focus() {},
+    };
+    const calls = [];
+    const failures = [];
+    const call = (command, events) =>
+      new Promise((resolve, reject) => calls.push({ command, events, resolve, reject }));
+    const detach = input.attachRemoteInputCapture(canvas, {
+      videoSize: () => ({ width: 100, height: 100 }),
+      sendInputBatch: (events) => call("input", events),
+      releaseAll: () => call("release_all", []),
+      onSendFailure: (command) => failures.push(command),
+    });
+    const key = (type, code) => listeners.get(type)({ type, code, repeat: false, preventDefault() {} });
+    return { calls, failures, detach, key, blur: () => listeners.get("blur")() };
+  };
+  const busy = { code: "BUSY", message: "viewer net is not reading", stderr: null };
+
+  {
+    const capture = attach();
+    capture.key("keydown", "ShiftLeft");
+    runFrames();
+    check("첫 묶음이 나간다", capture.calls.length === 1 && capture.calls[0].command === "input" && capture.calls[0].events.length === 1);
+    capture.key("keydown", "KeyA");
+    capture.calls[0].reject(busy);
+    await settle();
+    check("실패를 알린다", capture.failures.join() === "input");
+    check("쉬는 동안에는 아무것도 보내지 않는다", capture.calls.length === 1 && timeouts.length === 1 && timeouts[0].ms === input.REMOTE_INPUT_RETRY_WAIT_MS);
+    capture.key("keyup", "ShiftLeft");
+    runFrames();
+    check("쉬는 동안 들어온 입력도 기다린다", capture.calls.length === 1);
+    fireTimeouts();
+    check("쉰 뒤 먼저 떼기를 보낸다", capture.calls.length === 2 && capture.calls[1].command === "release_all");
+    capture.calls[1]?.resolve();
+    await settle();
+    runFrames();
+    check(
+      "떼기 뒤에는 실패 뒤에 들어온 입력만 간다(실패 전에 쌓인 KeyA 는 버렸다)",
+      capture.calls.length === 3 && capture.calls[2].command === "input" && JSON.stringify(capture.calls[2].events) === JSON.stringify([{ t: "key", code: "ShiftLeft", down: false, repeat: false }]),
+      JSON.stringify(capture.calls[2]?.events),
+    );
+    capture.calls[2]?.resolve();
+    await settle();
+    capture.detach();
+    check("성공한 뒤에는 다시 보내기가 남아 있지 않다", timeouts.length === 0);
+  }
+
+  {
+    const capture = attach();
+    capture.blur();
+    check("blur 는 바로 떼기를 보낸다", capture.calls.length === 1 && capture.calls[0].command === "release_all");
+    capture.calls[0].reject(busy);
+    await settle();
+    check("떼기가 실패하면 곧바로 되풀이하지 않고 쉰다", capture.calls.length === 1 && timeouts.length === 1);
+    // 걷은 뒤에도(툴바의 일시정지) 떼기는 나가야 한다 — 세션은 이어지고 호스트의 키는 눌려 있다.
+    capture.detach();
+    fireTimeouts();
+    check("쉰 뒤 떼기를 다시 보낸다(걷은 뒤에도)", capture.calls.length === 2 && capture.calls[1].command === "release_all");
+    capture.calls[1]?.reject(busy);
+    await settle();
+    fireTimeouts();
+    check("성공할 때까지 되풀이한다", capture.calls.length === 3 && capture.calls[2].command === "release_all");
+    capture.calls[2]?.reject({ code: "NOT_FOUND", message: "not connected", stderr: null });
+    await settle();
+    check("접속이 없다는 답이면 그만둔다", timeouts.length === 0 && capture.calls.length === 3 && capture.failures.length === 3);
+  }
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);

@@ -374,6 +374,7 @@ const ko = {
     maintenance: "유지보수",
     ai: "AI",
     update: "업데이트",
+    remote: "원격",
   },
   // 설정 검색 색인(settings-index.ts) — 키는 Settings 필드 이름이거나 즉시 액션 id.
   // 검색은 **모든 언어**의 label·keywords를 합쳐 본다(설계 §4.2) — 영어 UI에서도 "프롬프트"로 찾힌다.
@@ -840,6 +841,7 @@ export const settingsText = defineText(ko, {
       maintenance: "Maintenance",
       ai: "AI",
       update: "Updates",
+      remote: "Remote desktop",
     },
     search: {
       uiLanguage: { label: "Language", keywords: ["language", "english", "korean", "locale", "i18n"] },

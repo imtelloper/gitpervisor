@@ -87,6 +87,8 @@ const SUITES = [
   // 트리 이미지 → AVIF 일괄 변환. 훅 없이(DOM·디스크) 돌아 prod 모드(shard.mjs prod — 릴리스 번들 + CSP)에서도 같은 단언이 돈다.
   "./suites/72-avif-convert.mjs",
   "./suites/73-agent-resume.mjs",
+  // 원격 데스크톱 — 같은 앱이 호스트이자 뷰어(로컬 테스트 릴레이 + 가짜 도우미). 샤드 드라이버가 띄운 앱에서만 돈다.
+  "./suites/74-remote-desktop.mjs",
   // 잔디·요약. 자기 전용 레포를 따로 만들어 쓴다(공유 픽스처엔 앞선 스위트의 오늘 커밋이 쌓인다).
   "./suites/48-report.mjs",
   // 번역 본문 단언은 LLM(런타임+모델)이 준비된 경우에만 — 아니면 그 부분만 skip 한다.

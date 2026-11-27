@@ -10,6 +10,7 @@ import { CaptureOverlay } from "./CaptureOverlay";
 import { DocWindow } from "./DocWindow";
 import { endedIndex, stepIndex } from "./components/audio/playlist";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { loadRemoteViewerBootstrap, RemoteViewerWindow } from "./components/remote/RemoteViewerWindow";
 import { SysMonitorWindow } from "./components/sysmon/SysMonitorWindow";
 import { FloatingTerminal } from "./FloatingTerminal";
 import { initUiLanguage } from "./i18n/ui-language";
@@ -104,9 +105,20 @@ import { useCaptionDoc } from "./stores/captionDoc";
 import "./styles.css";
 
 const root = ReactDOM.createRoot(document.getElementById("root")!);
+const label = (() => {
+  try {
+    return getCurrentWebviewWindow().label;
+  } catch {
+    return "";
+  }
+})();
+// 원격 뷰어 창은 `remote_viewer_*` 커맨드만 부를 수 있고 플러그인 권한도 받지 않는다(DOCS/remote-desktop-design.md §9.3).
+// 아래 공통 초기화 가운데 IPC·플러그인을 타는 것(UI 언어 조회 · 로그 플러그인 · 클립보드)은 이 창에서 건너뛴다 —
+// 언어와 테마는 그 창이 `remote_viewer_bootstrap` 으로 받는다.
+const isRemoteViewerWindow = label === "remote-viewer";
 // 첫 화면 전에 이 창의 UI 언어를 정한다 — 안 그러면 영어 사용자가 창을 열 때마다 한국어 화면을 한 프레임
 // 본다. 모든 창 갈래가 이 한 곳을 지난다(initUiLanguage 는 던지지 않고 1.5초 넘게 붙잡지 않는다).
-const uiLanguageReady = initUiLanguage();
+const uiLanguageReady = isRemoteViewerWindow ? Promise.resolve() : initUiLanguage();
 function renderAfterUiLanguage(node: React.ReactNode): void {
   void uiLanguageReady.then(() => root.render(node));
 }
@@ -126,11 +138,11 @@ try {
 }
 
 // 미처리 에러/프라미스 거부를 Rust 로그 파일로 보낸다 — 메인·플로팅 창 모두 1회.
-setupErrorLogging();
+if (!isRemoteViewerWindow) setupErrorLogging();
 installHoverTips();
 
 // macOS: Cmd+C/메뉴 복사의 WebKit 기본 경로가 한글을 깨뜨린다 — 전역에서 네이티브로 대체.
-installMacCopyInterceptor();
+if (!isRemoteViewerWindow) installMacCopyInterceptor();
 // 터미널 밖 포커스에서 Ctrl+C 눌러도 선택된 터미널 내용이 복사되게 하는 전역 폴백.
 installTerminalCopyFallback();
 
@@ -221,13 +233,6 @@ if (import.meta.env.DEV) {
 
 // 플로팅 창은 라벨이 `float-<paneId>` 다 — 이 경우 단일 터미널만 렌더하고 메인 부트스트랩은 건너뛴다.
 // (WebviewUrl::App이 쿼리스트링을 못 실어 라벨로 paneId를 전달한다.)
-const label = (() => {
-  try {
-    return getCurrentWebviewWindow().label;
-  } catch {
-    return "";
-  }
-})();
 // 프리워밍 풀 창(float-pool-*)은 paneId가 아직 없다 — claim 이벤트로 나중에 배정받는다.
 // `float-`로도 시작하므로 **먼저** 판별해야 한다.
 const isFloatPool = label.startsWith("float-pool-");
@@ -343,6 +348,18 @@ if (label === "aggregate") {
         </ErrorBoundary>
       </QueryClientProvider>
     </React.StrictMode>,
+  );
+} else if (isRemoteViewerWindow) {
+  // 원격 제어 화면(새 창). 쿼리·이벤트·설정 부트스트랩을 하나도 태우지 않는다 — 이 창이 부를 수 있는 것은
+  // `remote_viewer_*` 뿐이고, 화면에 필요한 것은 `remote_viewer_bootstrap` 한 번으로 받은 뒤에 그린다.
+  void loadRemoteViewerBootstrap().then((boot) =>
+    root.render(
+      <React.StrictMode>
+        <ErrorBoundary>
+          <RemoteViewerWindow boot={boot} />
+        </ErrorBoundary>
+      </React.StrictMode>,
+    ),
   );
 } else if (floatPaneId) {
   renderAfterUiLanguage(<React.StrictMode>{floatWindowTree(floatPaneId)}</React.StrictMode>);

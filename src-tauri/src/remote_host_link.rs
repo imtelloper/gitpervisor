@@ -1,0 +1,997 @@
+//! 호스트 net(`gitpervisor-remote-net --host`) 링크 — 자식 모드(DOCS/remote-desktop-design.md §3.2 · §8.5 · §9.7 · §11.4).
+//!
+//! GUI 가 호스트 net 을 자식으로 띄우고 stdio 프레임으로 말한다. 이름 있는 소켓이 없으니 e2e 샤드·dev 앱이 남의 net 에
+//! 붙을 수 없고, GUI 가 죽으면 stdin EOF 로 net 이 스스로 끝난다. 서비스 모드(pipe·UDS)는 M2 몫이라 여기 없다.
+//!
+//! 메인 exe 는 인터넷을 만지는 크레이트를 링크하지 않는다 — 여기서 쓰는 것은 순수 타입 크레이트(`gpv_remote_core`)뿐이고
+//! lib.rs 의 구조 테스트가 그것을 지킨다.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpv_remote_core::host_control_messages::{
+    GuiToHostNetMessage, HostControlFailure, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteHostAddress,
+    RemoteHostApprovalRequest, RemoteHostConfig, RemoteHostListenFailure, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
+};
+use gpv_remote_core::local_frame::{
+    check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, parse_local_frame_prefix,
+    LocalFrameError, LocalFrameKind, LOCAL_FRAME_PREFIX_BYTES,
+};
+use gpv_remote_core::peer_text::sanitize_peer_text;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::error::{ErrorCode, IpcError};
+use crate::i18n::{text_git_net, text_remote};
+
+const REMOTE_NET_BIN: &str = "gitpervisor-remote-net";
+const REMOTE_AGENT_BIN: &str = "gitpervisor-remote-agent";
+/// 호스트 net 상태 폴더의 설정 파일(켬/끔 · 릴레이 · 기기 목록의 정본 — §9.4). 있으면 "켠 적이 있다".
+const HOST_CONFIG_FILE_NAME: &str = "host.json";
+/// 두 원격 실행 파일(remote/bins)은 빌드할 때 이 패키지의 버전을 읽어 같은 값을 쓴다(remote/bins/build.rs) —
+/// 로컬 연결의 첫 프레임(`Version`)으로 맞춰 본다(§8.5).
+const REMOTE_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub(crate) const REMOTE_HOST_APPROVAL_EVENT: &str = "remote://host-approval";
+pub(crate) const REMOTE_HOST_SESSION_EVENT: &str = "remote://host-session";
+pub(crate) const REMOTE_HOST_STATUS_EVENT: &str = "remote://host-status";
+
+/// 새로 복사한 exe 의 첫 실행은 백신 검사로 몇 초 걸릴 수 있다.
+const HOST_NET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 조회는 프런트 `call` 래퍼의 8초 타임아웃보다 먼저 끝나야 한다 — 안 그러면 사유 없는 TS 타임아웃만 보인다.
+const HOST_NET_QUERY_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
+/// 끄기는 엔드포인트를 닫을 때까지 걸린다(M0 실측: 릴레이가 안 닿으면 17초 — net 이 기한을 둔다).
+const HOST_NET_CHANGE_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+/// stdin 을 닫은 뒤 net 이 스스로 끝나기를 기다리는 시간(§11.4). 넘기면 kill — 업데이터가 덮어쓸 exe 를 잠근 채 두지 않는다.
+pub(crate) const HOST_NET_EXIT_GRACE: Duration = Duration::from_secs(2);
+const HOST_NET_MAX_QUICK_FAILURES: u32 = 3;
+const HOST_NET_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+/// 이만큼 살았던 net 의 종료는 "연달아 실패"로 세지 않는다.
+const HOST_NET_STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// 호스트 net 의 응답 — 바깥 `IpcError`(링크 자체의 실패)와 달리 net 이 요청을 거절한 사유다.
+pub(crate) type HostNetReply = Result<HostControlReply, HostControlFailure>;
+
+pub(crate) struct RemoteBinaryPaths {
+    pub net: PathBuf,
+    pub agent: PathBuf,
+}
+
+fn remote_binary_file_name(base: &str) -> String {
+    format!("{base}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// 두 원격 실행 파일의 위치. 설치본은 메인 exe 옆의 것을 그대로 쓴다. 개발 중에도 메인 exe 옆(`target/<profile>/`)이다 —
+/// 만드는 패키지(remote/bins)는 다르지만 워크스페이스가 target 을 같이 쓴다.
+///
+/// 디버그 빌드는 `app_local_data_dir/remote-bin/<내용 해시>/` 의 사본을 쓴다(§9.7 "바이너리 잠금") — 실행 중인 exe 는
+/// 잠기므로 `target/debug` 의 것을 직접 띄우면 dev 앱이 켜져 있는 동안 재빌드가 막힌다(conpty.dll 과 같은 함정).
+/// 폴더 이름이 내용 해시라, 이 폴더를 공유하는 샤드·dev 앱이 서로 다른 빌드의 바이너리를 집지 않는다.
+pub(crate) fn remote_binary_paths(app: &AppHandle) -> Result<RemoteBinaryPaths, IpcError> {
+    let missing = |what: &dyn std::fmt::Display| IpcError::new(ErrorCode::ToolNotFound, text_remote::remote_binary_missing(what));
+    let main_exe = std::env::current_exe().map_err(|e| missing(&e))?;
+    let Some(built_dir) = main_exe.parent() else {
+        return Err(missing(&main_exe.display()));
+    };
+    let built = RemoteBinaryPaths {
+        net: built_dir.join(remote_binary_file_name(REMOTE_NET_BIN)),
+        agent: built_dir.join(remote_binary_file_name(REMOTE_AGENT_BIN)),
+    };
+    for path in [&built.net, &built.agent] {
+        if !path.is_file() {
+            // 두 exe 는 메인 패키지와 따로 빌드한다(remote/bins) — 디버그 빌드에서 없는 것은 대개 아직 안 만든 것이라 만드는 법을 알린다.
+            if cfg!(debug_assertions) {
+                return Err(IpcError::new(ErrorCode::ToolNotFound, text_remote::remote_binary_not_built(&path.display())));
+            }
+            return Err(missing(&path.display()));
+        }
+    }
+    if !cfg!(debug_assertions) {
+        return Ok(built);
+    }
+    let copy_failed = |dir: &dyn std::fmt::Display, e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_remote::remote_binary_copy_failed(dir, e));
+    let bin_root = app.path().app_local_data_dir().map_err(|e| copy_failed(&"remote-bin", &e))?.join("remote-bin");
+    copy_remote_binaries_by_content_hash(built_dir, &bin_root).map_err(|e| copy_failed(&bin_root.display(), &e))
+}
+
+/// `bin_root/<두 파일 내용의 해시>/` 에 **한 번만** 쓰고 덮어쓰지 않는다 — 먼저 뜬 앱이 그 exe 를 잠그고 있어도 된다.
+fn copy_remote_binaries_by_content_hash(built_dir: &Path, bin_root: &Path) -> std::io::Result<RemoteBinaryPaths> {
+    let names = [remote_binary_file_name(REMOTE_NET_BIN), remote_binary_file_name(REMOTE_AGENT_BIN)];
+    let mut hasher = Sha256::new();
+    for name in &names {
+        std::io::copy(&mut std::fs::File::open(built_dir.join(name))?, &mut hasher)?;
+    }
+    let content_hash: String = hasher.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let dir = bin_root.join(content_hash);
+    std::fs::create_dir_all(&dir)?;
+    for name in &names {
+        let placed = dir.join(name);
+        if placed.is_file() {
+            continue;
+        }
+        // 임시 이름에 쓰고 rename — 같은 폴더를 보는 다른 인스턴스가 반쯤 쓰인 exe 를 실행하지 않게 한다.
+        let partial = dir.join(format!("{name}.{}.partial", std::process::id()));
+        std::fs::copy(built_dir.join(name), &partial)?;
+        if let Err(e) = std::fs::rename(&partial, &placed) {
+            if let Err(cleanup) = std::fs::remove_file(&partial) {
+                log::warn!("[remote] could not remove {}: {cleanup}", partial.display());
+            }
+            // 그 사이 다른 인스턴스가 같은 내용을 놓았으면(실행 중이라 못 덮은 것) 실패가 아니다
+            if !placed.is_file() {
+                return Err(e);
+            }
+        }
+    }
+    Ok(RemoteBinaryPaths { net: dir.join(&names[0]), agent: dir.join(&names[1]) })
+}
+
+/// 자식 모드의 호스트 상태 폴더(host.json · host.key · audit.log) — dev·설치본은 identifier 로, 샤드는 `GPV_DATA_DIR` 로 갈린다.
+fn host_net_state_dir(app: &AppHandle) -> Result<PathBuf, IpcError> {
+    crate::state::data_root(app)
+        .map(|root| root.join("remote-host"))
+        .ok_or_else(|| IpcError::new(ErrorCode::Io, text_git_net::data_folder_not_found()))
+}
+
+fn remote_capture_tool(app: &AppHandle) -> Option<PathBuf> {
+    let state = app.try_state::<crate::state::AppState>()?;
+    // 못 찾은 것은 링크의 실패가 아니다 — net 이 상태의 captureToolFound=false 로 알리고 화면이 안내한다
+    crate::commands::find_ffmpeg(app, state.inner()).ok().map(|bin| bin.ffmpeg)
+}
+
+/// dev·e2e 스위치(§9.7 · §12.3 ③). `remote-dev-tools` 피처로 빌드된 것에서만 켜진다 — 프로필이 아니라 피처로 가른다:
+/// 릴리스 빌드에는 컴파일되지 않고, prod 모드 e2e 빌드는 켤 수 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteDevTools {
+    Off,
+    /// `GPV_REMOTE_DEV_RELAY=1`: 호스트 net 이 자기 안에 로컬 테스트 릴레이를 띄운다. 도우미는 진짜다 — 릴레이 서버가 없는
+    /// 개발자가 한 PC 에서 자기 자신에게 붙어 볼 때.
+    LocalTestRelay,
+    /// `GPV_REMOTE_E2E=1`: 위에 더해 가짜 도우미 — e2e 가 제품과 같은 경로(릴레이 경유)로 붙되 개발자의 화면을 잡지 않고
+    /// 스위트의 입력을 기록 파일에만 적는다.
+    LocalTestRelayAndFakeAgent,
+}
+
+impl RemoteDevTools {
+    /// 호스트가 로컬 테스트 릴레이(자체 서명 인증서)에 붙어 있다 — 뷰어 net 도 `--dev-insecure-relay` 로 떠야 그 릴레이를 믿는다.
+    pub(crate) fn uses_local_test_relay(self) -> bool {
+        self != Self::Off
+    }
+}
+
+/// **`GPV_REMOTE_E2E=1` 인데 피처가 없는 빌드면 `Err`** — 조용히 무시하면 e2e 가 진짜 도우미를 띄워 개발자의 화면을 잡고
+/// 스위트의 입력을 실제로 넣는다. `GPV_REMOTE_DEV_RELAY` 는 도우미를 바꾸지 않으므로 피처 없는 빌드에서는 꺼진 것과 같다.
+fn remote_dev_tools_for_switches(e2e_switch: Option<&std::ffi::OsStr>, dev_relay_switch: Option<&std::ffi::OsStr>, feature_built: bool) -> Result<RemoteDevTools, ()> {
+    let is_on = |switch: Option<&std::ffi::OsStr>| switch.is_some_and(|value| value == "1");
+    match (is_on(e2e_switch), is_on(dev_relay_switch), feature_built) {
+        // 둘 다 켜져 있으면 가짜 도우미다 — e2e 가 도는 동안에는 어떤 경우에도 진짜 화면을 잡지 않는다
+        (true, _, true) => Ok(RemoteDevTools::LocalTestRelayAndFakeAgent),
+        (true, _, false) => Err(()),
+        (false, true, true) => Ok(RemoteDevTools::LocalTestRelay),
+        (false, _, _) => Ok(RemoteDevTools::Off),
+    }
+}
+
+/// 이 프로세스의 dev 스위치. 뷰어 링크도 이것으로 정한다 — 호스트와 뷰어가 판정을 따로 하면 한쪽만 테스트 릴레이를 믿는다.
+pub(crate) fn remote_dev_tools() -> Result<RemoteDevTools, IpcError> {
+    let (e2e_switch, dev_relay_switch) = (std::env::var_os("GPV_REMOTE_E2E"), std::env::var_os("GPV_REMOTE_DEV_RELAY"));
+    let dev_tools = remote_dev_tools_for_switches(e2e_switch.as_deref(), dev_relay_switch.as_deref(), cfg!(feature = "remote-dev-tools"))
+        .map_err(|()| IpcError::new(ErrorCode::Unsupported, text_remote::remote_e2e_tools_not_built()))?;
+    if dev_tools == RemoteDevTools::Off && dev_relay_switch.is_some_and(|value| value == "1") {
+        log::warn!("[remote] GPV_REMOTE_DEV_RELAY=1 is ignored: this build lacks the remote-dev-tools feature");
+    }
+    Ok(dev_tools)
+}
+
+fn host_net_args(state_dir: &Path, agent_exe: &Path, capture_tool: Option<&Path>, dev_tools: RemoteDevTools) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["--host".into(), "--state-dir".into(), state_dir.into(), "--agent-exe".into(), agent_exe.into()];
+    if let Some(tool) = capture_tool {
+        args.push("--capture-tool".into());
+        args.push(tool.into());
+    }
+    if dev_tools.uses_local_test_relay() {
+        args.push("--dev-local-relay".into());
+    }
+    if dev_tools == RemoteDevTools::LocalTestRelayAndFakeAgent {
+        args.push("--dev-fake-agent-log".into());
+        args.push(state_dir.join("fake-agent-input.jsonl").into());
+    }
+    args
+}
+
+/// 로컬 IPC 프레임 하나(`[u32 LE 길이][u8 종류][본문]`)를 읽는다. 길이 상한은 `parse_local_frame_prefix` 가 본다.
+pub(crate) fn read_local_frame(reader: &mut impl Read) -> std::io::Result<(LocalFrameKind, Vec<u8>)> {
+    let mut prefix = [0u8; LOCAL_FRAME_PREFIX_BYTES];
+    reader.read_exact(&mut prefix)?;
+    let (kind, body_len) = parse_local_frame_prefix(prefix).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut body = vec![0u8; body_len];
+    reader.read_exact(&mut body)?;
+    Ok((kind, body))
+}
+
+/// 자식이 스스로 끝나기를 `grace` 까지 기다리고, 남으면 kill 한 뒤 거둔다. 스스로 끝났으면 그 종료 상태, 죽였으면 None.
+pub(crate) fn wait_or_kill_remote_child(child: &mut Child, grace: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill()?;
+    child.wait()?;
+    Ok(None)
+}
+
+/// 요청 id ↔ 응답을 기다리는 쪽. 읽기 스레드와 요청하는 쪽이 같은 락 아래에서 본다.
+#[derive(Default)]
+struct HostNetReplyWaiters {
+    last_request_id: u32,
+    waiting: HashMap<u32, mpsc::Sender<HostNetReply>>,
+    /// 읽기 스레드가 끝났다 — 이 뒤에 등록한 요청은 답을 받을 길이 없다.
+    link_closed: bool,
+}
+
+impl HostNetReplyWaiters {
+    fn register(&mut self) -> Option<(u32, mpsc::Receiver<HostNetReply>)> {
+        if self.link_closed {
+            return None;
+        }
+        self.last_request_id = self.last_request_id.wrapping_add(1);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.waiting.insert(self.last_request_id, reply_tx);
+        Some((self.last_request_id, reply_rx))
+    }
+
+    /// 기다리는 쪽이 없으면(시간 초과로 떠났다) false.
+    fn deliver(&mut self, request_id: u32, reply: HostNetReply) -> bool {
+        self.waiting.remove(&request_id).is_some_and(|reply_tx| reply_tx.send(reply).is_ok())
+    }
+
+    /// 보내는 쪽을 버리면 기다리던 `recv` 가 곧바로 끊김으로 돌아온다.
+    fn close(&mut self) {
+        self.link_closed = true;
+        self.waiting.clear();
+    }
+}
+
+struct HostNetChild {
+    process: Child,
+    stdin: ChildStdin,
+    reply_waiters: Arc<Mutex<HostNetReplyWaiters>>,
+    started: Instant,
+}
+
+struct HostNetLink {
+    child: Option<HostNetChild>,
+    quick_failures: u32,
+    last_failure: Option<Instant>,
+    /// 앱 종료 정리가 지나갔다 — 그 뒤의 요청이 net 을 다시 띄우면 고아가 된다.
+    shut_down: bool,
+}
+
+/// 호스트 net 은 앱당 하나다(수신 세션이 동시에 하나 — §5.3).
+static HOST_NET_LINK: Mutex<HostNetLink> = Mutex::new(HostNetLink { child: None, quick_failures: 0, last_failure: None, shut_down: false });
+
+/// 죽은 net 은 다음 요청이 다시 띄우지만, 연달아 실패하면 `HOST_NET_RETRY_COOLDOWN` 에 한 번만 시도한다 —
+/// 설정 화면이 2초마다 상태를 묻기 때문에, 제한이 없으면 뜨자마자 죽는 net 을 2초마다 띄운다.
+fn host_net_restart_allowed(quick_failures: u32, since_last_failure: Option<Duration>) -> bool {
+    quick_failures < HOST_NET_MAX_QUICK_FAILURES || since_last_failure.is_none_or(|since| since >= HOST_NET_RETRY_COOLDOWN)
+}
+
+fn quick_failures_after_host_net_exit(quick_failures: u32, lived: Duration) -> u32 {
+    if lived >= HOST_NET_STABLE_AFTER {
+        1
+    } else {
+        quick_failures.saturating_add(1)
+    }
+}
+
+fn stop_host_net_process(process: &mut Child) {
+    if let Err(e) = process.kill().and_then(|()| process.wait().map(|_| ())) {
+        log::warn!("[remote] could not stop host net (pid {}): {e}", process.id());
+    }
+}
+
+fn note_host_net_failure(link: &mut HostNetLink, lived: Duration) {
+    link.quick_failures = quick_failures_after_host_net_exit(link.quick_failures, lived);
+    link.last_failure = Some(Instant::now());
+}
+
+/// 끝난 자식, 그리고 읽기 스레드가 끝나 더는 답을 못 받는 자식을 치운다.
+fn reap_dead_host_net(link: &mut HostNetLink) {
+    let Some(child) = link.child.as_mut() else {
+        return;
+    };
+    let lived = child.started.elapsed();
+    match child.process.try_wait() {
+        Ok(Some(status)) => log::warn!("[remote] host net exited after {}s ({status})", lived.as_secs()),
+        Ok(None) => {
+            if !child.reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).link_closed {
+                return;
+            }
+            log::warn!("[remote] host net stopped talking after {}s — stopping it", lived.as_secs());
+            stop_host_net_process(&mut child.process);
+        }
+        Err(e) => {
+            log::warn!("[remote] could not check host net (pid {}): {e}", child.process.id());
+            return;
+        }
+    }
+    link.child = None;
+    note_host_net_failure(link, lived);
+}
+
+fn ensure_host_net_child<'a>(link: &'a mut HostNetLink, app: &AppHandle) -> Result<&'a mut HostNetChild, IpcError> {
+    if link.shut_down {
+        return Err(IpcError::new(ErrorCode::Cancelled, text_remote::remote_app_shutting_down()));
+    }
+    reap_dead_host_net(link);
+    let child = match link.child.take() {
+        Some(child) => child,
+        None => {
+            if !host_net_restart_allowed(link.quick_failures, link.last_failure.map(|at| at.elapsed())) {
+                return Err(IpcError::new(
+                    ErrorCode::Network,
+                    text_remote::remote_host_net_keeps_failing(link.quick_failures, HOST_NET_RETRY_COOLDOWN.as_secs()),
+                ));
+            }
+            // 여기서 실패하면 띄운 것이 없다(실행 파일 없음 등) — "연달아 실패"로 세면 세 번째부터 진짜 사유가 가려진다
+            let command = host_net_command(app)?;
+            match start_host_net_child(app, command) {
+                Ok(child) => child,
+                Err(e) => {
+                    note_host_net_failure(link, Duration::ZERO);
+                    return Err(e);
+                }
+            }
+        }
+    };
+    Ok(link.child.insert(child))
+}
+
+/// 호스트 net 을 띄울 명령(프로세스 계약의 `--host` 인자). 아직 아무것도 띄우지 않는다.
+fn host_net_command(app: &AppHandle) -> Result<Command, IpcError> {
+    let dev_tools = remote_dev_tools()?;
+    let binaries = remote_binary_paths(app)?;
+    let state_dir = host_net_state_dir(app)?;
+    std::fs::create_dir_all(&state_dir).map_err(|e| IpcError::new(ErrorCode::Io, text_remote::remote_state_dir_unusable(&state_dir.display(), &e)))?;
+    let mut command = Command::new(&binaries.net);
+    command
+        .args(host_net_args(&state_dir, &binaries.agent, remote_capture_tool(app).as_deref(), dev_tools))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    Ok(command)
+}
+
+/// 띄우고 `Version` 을 맞춰 본다. 여기서의 실패는 "띄웠는데 못 쓴다"라 연달아 실패로 센다.
+fn start_host_net_child(app: &AppHandle, mut command: Command) -> Result<HostNetChild, IpcError> {
+    let spawn_failed = |program: &std::ffi::OsStr, e: &dyn std::fmt::Display| {
+        IpcError::new(ErrorCode::Io, text_remote::remote_host_net_spawn_failed(&Path::new(program).display(), e))
+    };
+    let mut process = command.spawn().map_err(|e| spawn_failed(command.get_program(), &e))?;
+    let (Some(mut stdin), Some(stdout), Some(stderr)) = (process.stdin.take(), process.stdout.take(), process.stderr.take()) else {
+        stop_host_net_process(&mut process);
+        return Err(spawn_failed(command.get_program(), &"stdio pipes were not created"));
+    };
+    let sent = encode_local_version_frame(REMOTE_APP_VERSION)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        .and_then(|frame| stdin.write_all(&frame))
+        .and_then(|()| stdin.flush());
+    if let Err(e) = sent {
+        stop_host_net_process(&mut process);
+        return Err(IpcError::new(ErrorCode::Network, text_remote::remote_host_net_send_failed(&e)));
+    }
+
+    let reply_waiters = Arc::new(Mutex::new(HostNetReplyWaiters::default()));
+    let (version_tx, version_rx) = mpsc::channel();
+    let reader_app = app.clone();
+    let reader_waiters = reply_waiters.clone();
+    std::thread::spawn(move || read_host_net_stdout(reader_app, stdout, reader_waiters, version_tx));
+    std::thread::spawn(move || log_host_net_stderr(stderr));
+
+    let refused = match version_rx.recv_timeout(HOST_NET_HANDSHAKE_TIMEOUT) {
+        Ok(Ok(())) => {
+            log::info!("[remote] host net started (pid {})", process.id());
+            return Ok(HostNetChild { process, stdin, reply_waiters, started: Instant::now() });
+        }
+        Ok(Err(LocalFrameError::VersionMismatch { theirs, ours })) => {
+            IpcError::new(ErrorCode::Unsupported, text_remote::remote_host_net_version_mismatch(&theirs, &ours))
+        }
+        Ok(Err(e)) => IpcError::new(ErrorCode::Network, text_remote::remote_host_net_bad_handshake(&e)),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            IpcError::new(ErrorCode::Timeout, text_remote::remote_host_net_no_handshake(HOST_NET_HANDSHAKE_TIMEOUT.as_secs()))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => IpcError::new(ErrorCode::Network, text_remote::remote_host_net_exited()),
+    };
+    stop_host_net_process(&mut process);
+    Err(refused)
+}
+
+fn read_host_net_stdout(
+    app: AppHandle,
+    mut stdout: ChildStdout,
+    reply_waiters: Arc<Mutex<HostNetReplyWaiters>>,
+    version_tx: mpsc::Sender<Result<(), LocalFrameError>>,
+) {
+    let version_matches = match read_local_frame(&mut stdout) {
+        Ok((_, body)) => {
+            let checked = check_local_version(&body, REMOTE_APP_VERSION);
+            let matches = checked.is_ok();
+            // 받는 쪽이 기한을 넘겨 떠났으면 보낼 곳이 없다 — 그쪽이 이미 이 자식을 끝내는 중이다
+            let _ = version_tx.send(checked);
+            matches
+        }
+        Err(e) => {
+            // version_tx 를 버리는 것이 "첫 프레임 전에 끝났다"는 신호다
+            log::warn!("[remote] host net closed its output before the version frame: {e}");
+            false
+        }
+    };
+    while version_matches {
+        match read_local_frame(&mut stdout) {
+            Ok((LocalFrameKind::Json, body)) => match decode_local_json_body::<HostNetToGuiMessage>(&body) {
+                Ok(message) => dispatch_host_net_message(&app, &reply_waiters, message),
+                Err(e) => log::warn!("[remote] host net sent a message this app cannot read: {e}"),
+            },
+            Ok((LocalFrameKind::Video, _)) => log::warn!("[remote] host net sent a video frame on the control link — dropped"),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                    log::warn!("[remote] host net link broke: {e}");
+                }
+                break;
+            }
+        }
+    }
+    reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).close();
+    // 죽은 net 의 승인 창·세션 표시가 화면에 남지 않게 한다
+    emit_remote_host_event(&app, REMOTE_HOST_APPROVAL_EVENT, None::<RemoteHostApprovalRequest>);
+    emit_remote_host_event(&app, REMOTE_HOST_SESSION_EVENT, None::<RemoteHostSession>);
+}
+
+fn dispatch_host_net_message(app: &AppHandle, reply_waiters: &Mutex<HostNetReplyWaiters>, message: HostNetToGuiMessage) {
+    match message {
+        HostNetToGuiMessage::Response { id, result } => {
+            if !reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).deliver(id, result) {
+                log::warn!("[remote] host net answered request {id} after its caller gave up");
+            }
+        }
+        HostNetToGuiMessage::ApprovalChanged { request } => emit_remote_host_event(app, REMOTE_HOST_APPROVAL_EVENT, request),
+        HostNetToGuiMessage::SessionChanged { session } => emit_remote_host_event(app, REMOTE_HOST_SESSION_EVENT, session),
+        HostNetToGuiMessage::StatusChanged { status } => emit_remote_host_event(app, REMOTE_HOST_STATUS_EVENT, remote_host_status_for_ui(status)),
+        HostNetToGuiMessage::Unknown => log::warn!("[remote] host net sent an event type this app does not know"),
+    }
+}
+
+fn emit_remote_host_event<T: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
+    if let Err(e) = app.emit(event, payload) {
+        log::warn!("[remote] could not emit {event}: {e}");
+    }
+}
+
+/// net 이 코드로 올린 "켜져 있는데 못 받는 사유"를 현재 UI 언어의 문구로 바꾼다 — 프런트의 `RemoteHostStatus.error` 는 문장이다.
+pub(crate) fn remote_host_status_for_ui(status: RemoteHostStatus) -> RemoteHostStatus<String> {
+    status.with_error_text(|failure| {
+        match failure {
+            RemoteHostListenFailure::EndpointBindFailed => text_remote::remote_listen_endpoint_bind_failed(),
+            RemoteHostListenFailure::RelayUnreachable => text_remote::remote_listen_relay_unreachable(),
+            RemoteHostListenFailure::RelayRefused => text_remote::remote_listen_relay_refused(),
+            RemoteHostListenFailure::StateStoreUnusable => text_remote::remote_listen_state_store_unusable(),
+        }
+        .to_string()
+    })
+}
+
+/// net 의 stderr 한 줄 → 앱 로그에 쓸 문자열(호스트 net · 뷰어 net 공용). 그 줄에는 상대가 고른 바이트가 실릴 수 있다 — QUIC 닫기
+/// 프레임의 사유가 연결 오류의 문구에 그대로 나온다. 제어 문자(ESC · `\r` 은 터미널로 로그를 볼 때 앞 글자를 덮는다)와 글자 순서를
+/// 뒤집는 문자를 지운다. 길이는 읽는 쪽이 이미 줄당 8KB 로 끊었다.
+pub(crate) fn remote_net_stderr_line_for_log(line: &[u8]) -> String {
+    sanitize_peer_text(&String::from_utf8_lossy(line), line.len()).trim_end().to_string()
+}
+
+/// net 의 stderr(로그 — 비밀·입력 내용은 net 이 싣지 않는다)를 앱 로그로 옮긴다. 읽지 않으면 파이프가 차서 net 이 멈춘다.
+fn log_host_net_stderr(stderr: ChildStderr) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // 줄바꿈 없는 출력이 메모리를 끝없이 먹지 않게 한 줄을 8KB 로 끊는다
+        match reader.by_ref().take(8192).read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => log::info!("[remote-net] {}", remote_net_stderr_line_for_log(&line)),
+            Err(e) => {
+                log::warn!("[remote] could not read host net stderr: {e}");
+                break;
+            }
+        }
+    }
+}
+
+/// 한 번도 켠 적 없는 PC(host.json 없음 · 자식 없음)의 조회에는 프로세스를 띄우지 않고 답한다 — 타이틀바 버튼이 앱 시작 때
+/// 상태를 묻는데, 그것만으로 모든 사용자에게 net 이 뜨면 "host.json 이 있을 때만 띄운다"(§3.2)가 무의미해진다.
+/// 답은 net 이 그 상태에서 줄 것과 같다(꺼짐 · 키 없음 · 기기 없음). 바꾸는 요청은 None — net 을 띄워 보낸다.
+fn host_reply_before_first_enable(request: &HostControlRequest, capture_tool_found: impl FnOnce() -> bool) -> Option<HostControlReply> {
+    match request {
+        HostControlRequest::Status => Some(HostControlReply::Status {
+            status: RemoteHostStatus {
+                enabled: false,
+                listening: false,
+                relay: RemoteRelayState::NotConfigured,
+                public_address_known: false,
+                capture_tool_found: capture_tool_found(),
+                session: None,
+                pending_approval: None,
+                error: None,
+            },
+        }),
+        HostControlRequest::ConfigGet => Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: Vec::new() } }),
+        HostControlRequest::Address => Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } }),
+        HostControlRequest::Peers => Some(HostControlReply::Peers { peers: Vec::new() }),
+        HostControlRequest::AuditTail { .. } => Some(HostControlReply::Audit { entries: Vec::new() }),
+        HostControlRequest::ConfigSet { .. }
+        | HostControlRequest::PeerAdd { .. }
+        | HostControlRequest::PeerUpdate { .. }
+        | HostControlRequest::PeerRemove { .. }
+        | HostControlRequest::SessionDecide { .. }
+        | HostControlRequest::SessionStop { .. }
+        | HostControlRequest::Unknown => None,
+    }
+}
+
+/// 호스트 net 에 요청 하나를 보내고 같은 id 의 응답을 기다린다. net 이 없으면 띄운다.
+///
+/// 바깥 `Err` 는 링크의 실패(실행 파일 없음 · 시작 실패 · 죽음 · 시간 초과), 안쪽 `Err` 는 net 이 요청을 거절한 사유다.
+/// 응답 변형이 요청과 맞는지는 부르는 쪽(commands/remote.rs)이 본다 — 타입으로 묶여 있지 않다.
+pub(crate) fn host_net_request(app: &AppHandle, request: HostControlRequest) -> Result<HostNetReply, IpcError> {
+    let turns_reception_off = request_only_turns_reception_off(&request);
+    match host_net_request_over_link(app, request) {
+        Err(link_failure) if turns_reception_off => turn_reception_off_without_host_net(app, link_failure),
+        answered => answered,
+    }
+}
+
+fn request_only_turns_reception_off(request: &HostControlRequest) -> bool {
+    matches!(request, HostControlRequest::ConfigSet { patch } if patch.enabled == Some(false) && patch.relay_urls.is_none())
+}
+
+/// 수신 끄기는 호스트 net 이 답하지 못해도 성공해야 한다(§9.4 "끄기는 언제나"). 오류로 끝내면 `enabled: true` 인 host.json 이
+/// 남아, 지금은 못 뜨는 net 이 나중에 뜨는 순간(재시도 대기가 풀릴 때 · 앱을 다시 켤 때) 사용자가 끈 수신이 되살아난다.
+/// 그래서 답하지 않는 net 은 끝내고 `enabled` 만 GUI 가 직접 내린다. 이때뿐이다 — net 이 없어 host.json 을 쓰는 쪽이 둘이
+/// 되지 않고(링크 락을 쥐고 있다), 내리는 변경이라 §5.7 의 잠금 대상도 아니다. 감사 로그(net 의 것)에는 남지 않는다.
+fn turn_reception_off_without_host_net(app: &AppHandle, link_failure: IpcError) -> Result<HostNetReply, IpcError> {
+    let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    // 종료 정리가 내보낸 net 은 아직 host.json 을 쓰고 있을 수 있다
+    if link.shut_down {
+        return Err(link_failure);
+    }
+    if let Some(mut child) = link.child.take() {
+        stop_host_net_process(&mut child.process);
+        note_host_net_failure(&mut link, child.started.elapsed());
+    }
+    let host_config = host_net_state_dir(app)?.join(HOST_CONFIG_FILE_NAME);
+    match write_reception_off_to_host_config(&host_config) {
+        Ok(()) => {
+            log::warn!("[remote] reception was turned off in {} without the host net: {link_failure}", host_config.display());
+            Ok(Ok(HostControlReply::Done))
+        }
+        Err(e) => Err(IpcError::new(ErrorCode::Io, text_git_net::data_save_failed(&host_config.display().to_string(), e))),
+    }
+}
+
+/// host.json 의 `enabled` 만 false 로 바꾼다 — 나머지(릴레이 · 기기 목록 · 이 빌드가 모르는 필드)는 그대로 둔다.
+fn write_reception_off_to_host_config(host_config: &Path) -> std::io::Result<()> {
+    let text = match std::fs::read_to_string(host_config) {
+        Ok(text) => text,
+        // 켠 적이 없다
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // 읽히지 않는 host.json 으로는 net 도 받지 않는다(stateStoreUnusable). 덮어쓰면 손으로 고치던 기기 목록이 사라진다
+    let Ok(serde_json::Value::Object(mut config)) = serde_json::from_str(&text) else {
+        return Ok(());
+    };
+    if config.get("enabled") != Some(&serde_json::Value::Bool(true)) {
+        return Ok(());
+    }
+    config.insert("enabled".to_string(), serde_json::Value::Bool(false));
+    crate::state::save_bytes_at(host_config, &serde_json::to_vec_pretty(&config)?)
+}
+
+fn host_net_request_over_link(app: &AppHandle, request: HostControlRequest) -> Result<HostNetReply, IpcError> {
+    let is_query = matches!(
+        request,
+        HostControlRequest::Status | HostControlRequest::ConfigGet | HostControlRequest::Address | HostControlRequest::Peers | HostControlRequest::AuditTail { .. }
+    );
+    let reply_timeout = if is_query { HOST_NET_QUERY_REPLY_TIMEOUT } else { HOST_NET_CHANGE_REPLY_TIMEOUT };
+    let exited = || IpcError::new(ErrorCode::Network, text_remote::remote_host_net_exited());
+
+    let (request_id, reply_rx, reply_waiters) = {
+        let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+        reap_dead_host_net(&mut link);
+        if link.child.is_none() && !host_net_state_dir(app)?.join(HOST_CONFIG_FILE_NAME).is_file() {
+            if let Some(reply) = host_reply_before_first_enable(&request, || remote_capture_tool(app).is_some()) {
+                return Ok(Ok(reply));
+            }
+        }
+        let child = ensure_host_net_child(&mut link, app)?;
+        let (request_id, reply_rx) = child.reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).register().ok_or_else(exited)?;
+        let sent = encode_local_json_frame(&GuiToHostNetMessage { id: request_id, request })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            .and_then(|frame| child.stdin.write_all(&frame))
+            .and_then(|()| child.stdin.flush());
+        if let Err(e) = sent {
+            child.reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&request_id);
+            return Err(IpcError::new(ErrorCode::Network, text_remote::remote_host_net_send_failed(&e)));
+        }
+        (request_id, reply_rx, child.reply_waiters.clone())
+    };
+    // 링크 락을 놓고 기다린다 — 느린 요청 하나가 2초 주기 상태 조회를 줄 세우지 않게.
+    match reply_rx.recv_timeout(reply_timeout) {
+        Ok(reply) => Ok(reply),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(exited()),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&request_id);
+            Err(IpcError::new(ErrorCode::Timeout, text_remote::remote_host_net_reply_timed_out(reply_timeout.as_secs())))
+        }
+    }
+}
+
+/// 앱 시작 때: `remote-host/host.json` 이 있을 때만 호스트 net 을 띄운다(§3.2). 없으면 한 번도 켠 적 없는 것 — 프로세스 0.
+/// 켜져 있는지는 net 이 자기 `enabled` 를 보고 정한다(꺼져 있으면 소켓을 열지 않는다).
+pub(crate) fn start_if_enabled(app: &AppHandle) {
+    let has_host_config = match host_net_state_dir(app) {
+        Ok(dir) => dir.join(HOST_CONFIG_FILE_NAME).is_file(),
+        Err(e) => {
+            log::warn!("[remote] host net not started: {e}");
+            false
+        }
+    };
+    if !has_host_config {
+        return;
+    }
+    // 바이너리 해시·핸드셰이크가 setup(이벤트 루프 시작 전)을 붙잡지 않게 따로 돈다
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = ensure_host_net_child(&mut link, &app) {
+            log::warn!("[remote] host net not started: {e}");
+        }
+    });
+}
+
+/// 앱 종료 정리의 `remote` 단계(§11.4): stdin 을 닫아 정상 종료를 청하고, 기한까지 기다린 뒤 남으면 kill 한다.
+/// "보낸다"에서 끝내면 업데이터가 이어서 덮어쓸 exe 가 아직 잠겨 있다.
+pub(crate) fn host_net_shutdown() {
+    let child = {
+        let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+        link.shut_down = true;
+        link.child.take()
+    };
+    let Some(HostNetChild { mut process, stdin, .. }) = child else {
+        return;
+    };
+    // stdin EOF 가 정상 종료 요청이다 — net 이 세션을 끝내고 도우미 정리를 기다린 뒤 나간다
+    drop(stdin);
+    match wait_or_kill_remote_child(&mut process, HOST_NET_EXIT_GRACE) {
+        Ok(Some(status)) => log::info!("[remote] host net exited on stdin EOF ({status})"),
+        Ok(None) => log::warn!("[remote] host net was still running {}ms after stdin EOF — killed", HOST_NET_EXIT_GRACE.as_millis()),
+        Err(e) => log::warn!("[remote] could not reap host net (pid {}): {e}", process.id()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpv_remote_core::host_control_messages::{HostControlFailureCode, RemoteApprovalDecision, RemoteHostConfigPatch};
+    use gpv_remote_core::local_frame::LOCAL_FRAME_BODY_MAX_BYTES;
+
+    #[test]
+    fn host_net_args_follow_the_process_contract() {
+        let state_dir = Path::new("data").join("remote-host");
+        let args = |capture_tool: Option<&Path>, dev_tools| -> Vec<String> {
+            host_net_args(&state_dir, Path::new("bin/agent.exe"), capture_tool, dev_tools).iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let state = state_dir.to_string_lossy().into_owned();
+        assert_eq!(args(None, RemoteDevTools::Off), ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe"]);
+        assert_eq!(
+            args(Some(Path::new("tools/ffmpeg.exe")), RemoteDevTools::Off),
+            ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe", "--capture-tool", "tools/ffmpeg.exe"]
+        );
+        // 스위치가 꺼져 있으면 dev 플래그는 하나도 나가지 않는다 — 피처 없는 net 은 그것을 "알 수 없는 인자"로 거절한다
+        assert!(!args(Some(Path::new("ffmpeg")), RemoteDevTools::Off).iter().any(|a| a.starts_with("--dev-")));
+        // 릴레이만: 도우미는 진짜여야 한다 — 가짜 기록 파일 인자가 붙으면 net 이 도우미를 --fake 로 띄운다
+        assert_eq!(args(None, RemoteDevTools::LocalTestRelay), ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe", "--dev-local-relay"]);
+        let fake_log = state_dir.join("fake-agent-input.jsonl").to_string_lossy().into_owned();
+        assert_eq!(
+            args(None, RemoteDevTools::LocalTestRelayAndFakeAgent),
+            ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe", "--dev-local-relay", "--dev-fake-agent-log", fake_log.as_str()]
+        );
+    }
+
+    #[test]
+    fn dev_switches_need_the_feature_and_e2e_never_falls_back_to_the_real_agent() {
+        use std::ffi::OsStr;
+        let (on, off) = (Some(OsStr::new("1")), Some(OsStr::new("0")));
+        for feature_built in [false, true] {
+            assert_eq!(remote_dev_tools_for_switches(None, None, feature_built), Ok(RemoteDevTools::Off));
+            assert_eq!(remote_dev_tools_for_switches(off, Some(OsStr::new("")), feature_built), Ok(RemoteDevTools::Off));
+        }
+        assert_eq!(remote_dev_tools_for_switches(on, None, true), Ok(RemoteDevTools::LocalTestRelayAndFakeAgent));
+        assert_eq!(remote_dev_tools_for_switches(None, on, true), Ok(RemoteDevTools::LocalTestRelay));
+        // 둘 다 켜져 있으면 가짜 도우미가 이긴다
+        assert_eq!(remote_dev_tools_for_switches(on, on, true), Ok(RemoteDevTools::LocalTestRelayAndFakeAgent));
+        // e2e 가 켰는데 피처 없는 빌드 — 진짜 도우미(실제 화면 캡쳐·입력 주입)로 떨어지지 않고 거절한다
+        assert_eq!(remote_dev_tools_for_switches(on, None, false), Err(()));
+        assert_eq!(remote_dev_tools_for_switches(on, on, false), Err(()));
+        // 릴레이 스위치만이면 피처 없는 빌드는 출하 동작 그대로다(도우미는 어차피 진짜다)
+        assert_eq!(remote_dev_tools_for_switches(None, on, false), Ok(RemoteDevTools::Off));
+
+        // 뷰어 net 의 --dev-insecure-relay 는 둘 중 어느 쪽이든 붙는다
+        assert!(!RemoteDevTools::Off.uses_local_test_relay());
+        assert!(RemoteDevTools::LocalTestRelay.uses_local_test_relay() && RemoteDevTools::LocalTestRelayAndFakeAgent.uses_local_test_relay());
+    }
+
+    #[test]
+    fn net_stderr_lines_lose_control_and_bidi_characters_before_the_app_log() {
+        // ESC · \r 은 터미널로 로그를 볼 때 앞 글자를 덮고, U+202E 는 글자 순서를 뒤집는다
+        let line = b"remote-net: connecting to the host failed: closed by peer: \x1b[2K\r[2026-11-27][ERROR] forged\x00 \xe2\x80\xae txt.exe \xff  \r\n";
+        assert_eq!(
+            remote_net_stderr_line_for_log(line),
+            "remote-net: connecting to the host failed: closed by peer: [2K[2026-11-27][ERROR] forged  txt.exe \u{FFFD}"
+        );
+        assert_eq!(remote_net_stderr_line_for_log(b"relay connected\n"), "relay connected");
+        assert_eq!(remote_net_stderr_line_for_log("거실 PC 연결됨\r\n".as_bytes()), "거실 PC 연결됨");
+        assert_eq!(remote_net_stderr_line_for_log(b"\n"), "");
+    }
+
+    #[test]
+    fn host_net_restarts_are_rate_limited_after_quick_failures() {
+        assert!(host_net_restart_allowed(0, None));
+        assert!(host_net_restart_allowed(HOST_NET_MAX_QUICK_FAILURES - 1, Some(Duration::ZERO)));
+        // 세 번 연달아 죽으면 식을 때까지 다시 띄우지 않는다 — 2초 주기 상태 조회가 무한 재시작이 되지 않게
+        assert!(!host_net_restart_allowed(HOST_NET_MAX_QUICK_FAILURES, Some(Duration::from_secs(2))));
+        assert!(!host_net_restart_allowed(HOST_NET_MAX_QUICK_FAILURES + 5, Some(HOST_NET_RETRY_COOLDOWN - Duration::from_millis(1))));
+        assert!(host_net_restart_allowed(HOST_NET_MAX_QUICK_FAILURES + 5, Some(HOST_NET_RETRY_COOLDOWN)));
+
+        assert_eq!(quick_failures_after_host_net_exit(0, Duration::from_secs(1)), 1);
+        assert_eq!(quick_failures_after_host_net_exit(2, Duration::from_secs(1)), 3);
+        // 오래 살다 죽은 것은 새로 센다
+        assert_eq!(quick_failures_after_host_net_exit(7, HOST_NET_STABLE_AFTER), 1);
+        assert_eq!(quick_failures_after_host_net_exit(u32::MAX, Duration::ZERO), u32::MAX);
+    }
+
+    #[test]
+    fn host_net_replies_are_paired_by_request_id() {
+        let mut waiters = HostNetReplyWaiters::default();
+        let (first_id, first_rx) = waiters.register().unwrap();
+        let (second_id, second_rx) = waiters.register().unwrap();
+        assert_ne!(first_id, second_id);
+
+        // 응답은 요청 순서와 무관하게 id 로 간다
+        let refused = HostControlFailure { code: HostControlFailureCode::Busy, target: None };
+        assert!(waiters.deliver(second_id, Err(refused.clone())));
+        assert!(waiters.deliver(first_id, Ok(HostControlReply::Done)));
+        assert_eq!(first_rx.try_recv(), Ok(Ok(HostControlReply::Done)));
+        assert_eq!(second_rx.try_recv(), Ok(Err(refused)));
+
+        // 같은 id 의 두 번째 응답 · 모르는 id · 기다리던 쪽이 떠난 id 는 배달되지 않는다
+        assert!(!waiters.deliver(first_id, Ok(HostControlReply::Done)));
+        assert!(!waiters.deliver(9_999, Ok(HostControlReply::Done)));
+        let (gone_id, gone_rx) = waiters.register().unwrap();
+        drop(gone_rx);
+        assert!(!waiters.deliver(gone_id, Ok(HostControlReply::Done)));
+
+        // 링크가 닫히면 기다리던 쪽은 끊김으로 깨고, 그 뒤의 등록은 거절된다
+        let (_, waiting_rx) = waiters.register().unwrap();
+        waiters.close();
+        assert_eq!(waiting_rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert!(waiters.register().is_none());
+    }
+
+    #[test]
+    fn read_local_frame_reads_back_what_core_encodes() {
+        let request = GuiToHostNetMessage { id: 4, request: HostControlRequest::AuditTail { limit: 50 } };
+        let mut stream = encode_local_version_frame("0.17.0").unwrap();
+        stream.extend(encode_local_json_frame(&request).unwrap());
+        let mut reader = std::io::Cursor::new(stream);
+
+        let (kind, body) = read_local_frame(&mut reader).unwrap();
+        assert_eq!(kind, LocalFrameKind::Json);
+        assert_eq!(check_local_version(&body, "0.17.0"), Ok(()));
+        let (_, body) = read_local_frame(&mut reader).unwrap();
+        assert_eq!(decode_local_json_body::<GuiToHostNetMessage>(&body), Ok(request));
+        // 프레임 경계에서 끝난 스트림 = 상대가 닫았다
+        assert_eq!(read_local_frame(&mut reader).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // 상한을 넘는 길이는 본문을 할당하기 전에 거절한다
+        let mut oversized = ((LOCAL_FRAME_BODY_MAX_BYTES + 2) as u32).to_le_bytes().to_vec();
+        oversized.push(LocalFrameKind::Json as u8);
+        assert_eq!(read_local_frame(&mut std::io::Cursor::new(oversized)).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        // 본문이 잘린 프레임
+        let mut truncated = encode_local_version_frame("0.17.0").unwrap();
+        truncated.truncate(truncated.len() - 3);
+        assert_eq!(read_local_frame(&mut std::io::Cursor::new(truncated)).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn only_queries_are_answered_before_the_first_enable() {
+        let Some(HostControlReply::Status { status }) = host_reply_before_first_enable(&HostControlRequest::Status, || true) else {
+            panic!("a Status request must get a Status reply");
+        };
+        assert!(!status.enabled && !status.listening && status.capture_tool_found);
+        assert_eq!(status.relay, RemoteRelayState::NotConfigured);
+        assert_eq!((status.session, status.pending_approval, status.error), (None, None, None));
+        // 응답 변형이 요청과 맞아야 커맨드가 받는다
+        let never = || -> bool { panic!("only Status asks for the capture tool") };
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet, never), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: vec![] } }));
+        assert_eq!(
+            host_reply_before_first_enable(&HostControlRequest::Address, never),
+            Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } })
+        );
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::Peers, never), Some(HostControlReply::Peers { peers: vec![] }));
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::AuditTail { limit: 50 }, never), Some(HostControlReply::Audit { entries: vec![] }));
+
+        // 바꾸는 요청은 여기서 답하지 않는다 — net 이 받아 host.json 에 남겨야 한다
+        let viewer_id = || "gpv-rv1:AA".to_string();
+        for change in [
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: None } },
+            HostControlRequest::PeerAdd { viewer_id: viewer_id(), name: "desk".into(), allow_control: true },
+            HostControlRequest::PeerUpdate { viewer_id: viewer_id(), name: "desk".into(), allow_control: false },
+            HostControlRequest::PeerRemove { viewer_id: viewer_id() },
+            HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject },
+            HostControlRequest::SessionStop { session_id: "s1".into() },
+            HostControlRequest::Unknown,
+        ] {
+            assert_eq!(host_reply_before_first_enable(&change, never), None, "{change:?}");
+        }
+    }
+
+    #[test]
+    fn turning_reception_off_is_written_to_host_json_when_the_host_net_cannot_answer() {
+        let config_set = |enabled, relay_urls| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled, relay_urls } };
+        assert!(request_only_turns_reception_off(&config_set(Some(false), None)));
+        // 켜기 · 릴레이 변경이 섞인 요청은 올리는 변경이다 — net 없이 GUI 가 대신 쓰지 않는다
+        for elevating in [config_set(Some(true), None), config_set(None, Some(vec![])), config_set(Some(false), Some(vec![])), HostControlRequest::Status] {
+            assert!(!request_only_turns_reception_off(&elevating), "{elevating:?}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let host_config = tmp.path().join("remote-host").join(HOST_CONFIG_FILE_NAME);
+        // 켠 적이 없으면 만들지 않는다 — 파일이 생기면 다음 앱 시작이 net 을 띄운다
+        write_reception_off_to_host_config(&host_config).unwrap();
+        assert!(!host_config.exists());
+
+        std::fs::create_dir_all(host_config.parent().unwrap()).unwrap();
+        let peer = serde_json::json!({ "viewerId": "gpv-rv1:AA", "name": "desk", "allowControl": true, "addedAtMs": 5, "lastConnectedAtMs": null, "controlGrantedBefore": true });
+        let written = serde_json::json!({ "enabled": true, "relayUrls": ["https://relay.example.com"], "peers": [peer], "addedByALaterBuild": 7 });
+        std::fs::write(&host_config, serde_json::to_vec(&written).unwrap()).unwrap();
+        write_reception_off_to_host_config(&host_config).unwrap();
+        let mut expected = written.clone();
+        expected["enabled"] = false.into();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&host_config).unwrap()).unwrap(), expected);
+        let leftovers: Vec<_> = std::fs::read_dir(host_config.parent().unwrap()).unwrap().flatten().map(|entry| entry.file_name()).filter(|name| *name != HOST_CONFIG_FILE_NAME).collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // 읽히지 않는 파일은 건드리지 않는다(net 도 그 파일로는 받지 않는다)
+        std::fs::write(&host_config, b"{ \"enabled\": true, ").unwrap();
+        write_reception_off_to_host_config(&host_config).unwrap();
+        assert_eq!(std::fs::read(&host_config).unwrap(), b"{ \"enabled\": true, ");
+    }
+
+    #[test]
+    fn listen_failure_codes_become_text_and_the_rest_of_the_status_is_kept() {
+        let status = RemoteHostStatus {
+            enabled: true,
+            listening: false,
+            relay: RemoteRelayState::Failed,
+            public_address_known: false,
+            capture_tool_found: true,
+            session: None,
+            pending_approval: None,
+            error: Some(RemoteHostListenFailure::RelayRefused),
+        };
+        let for_ui = remote_host_status_for_ui(status.clone());
+        assert_eq!(for_ui.error.as_deref(), Some(text_remote::remote_listen_relay_refused()));
+        assert_eq!((for_ui.enabled, for_ui.listening, for_ui.relay), (true, false, RemoteRelayState::Failed));
+        // 프런트 타입의 키가 전부 나간다 — pendingApproval 이 빠지면(undefined) 다음 상태 조회가 떠 있는 승인 창을 닫는다
+        let json = serde_json::to_value(&for_ui).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["captureToolFound", "enabled", "error", "listening", "pendingApproval", "publicAddressKnown", "relay", "session"]);
+        assert_eq!(remote_host_status_for_ui(RemoteHostStatus { error: None, ..status }).error, None);
+
+        let texts: std::collections::BTreeSet<&str> = [
+            text_remote::remote_listen_endpoint_bind_failed(),
+            text_remote::remote_listen_relay_unreachable(),
+            text_remote::remote_listen_relay_refused(),
+            text_remote::remote_listen_state_store_unusable(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(texts.len(), 4, "each listen failure needs its own sentence");
+    }
+
+    #[test]
+    fn remote_binaries_are_copied_once_into_a_content_hash_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built_dir = tmp.path().join("target");
+        let bin_root = tmp.path().join("remote-bin");
+        std::fs::create_dir_all(&built_dir).unwrap();
+        let net_name = remote_binary_file_name(REMOTE_NET_BIN);
+        let agent_name = remote_binary_file_name(REMOTE_AGENT_BIN);
+        std::fs::write(built_dir.join(&net_name), b"net build 1").unwrap();
+        std::fs::write(built_dir.join(&agent_name), b"agent build 1").unwrap();
+
+        let first = copy_remote_binaries_by_content_hash(&built_dir, &bin_root).unwrap();
+        assert_eq!(std::fs::read(&first.net).unwrap(), b"net build 1");
+        assert_eq!(std::fs::read(&first.agent).unwrap(), b"agent build 1");
+        assert_eq!(first.net.parent(), first.agent.parent());
+        assert_eq!(first.net.parent().unwrap().parent(), Some(bin_root.as_path()));
+
+        // 같은 빌드는 같은 폴더를 가리키고, 이미 놓인 파일은 다시 쓰지 않는다(먼저 뜬 앱이 잠그고 있어도 된다)
+        std::fs::write(&first.net, b"in use by the first app").unwrap();
+        let again = copy_remote_binaries_by_content_hash(&built_dir, &bin_root).unwrap();
+        assert_eq!(again.net, first.net);
+        assert_eq!(std::fs::read(&again.net).unwrap(), b"in use by the first app");
+
+        // 다시 빌드한 바이너리는 다른 폴더로 간다 — 옛 사본을 덮지 않는다
+        std::fs::write(built_dir.join(&agent_name), b"agent build 2").unwrap();
+        let rebuilt = copy_remote_binaries_by_content_hash(&built_dir, &bin_root).unwrap();
+        assert_ne!(rebuilt.net.parent(), first.net.parent());
+        assert_eq!(std::fs::read(&rebuilt.agent).unwrap(), b"agent build 2");
+        assert_eq!(std::fs::read(&first.agent).unwrap(), b"agent build 1");
+        let leftovers: Vec<_> = std::fs::read_dir(rebuilt.net.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().ends_with(".partial")).collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // 하나라도 없으면 조용히 넘어가지 않는다
+        std::fs::remove_file(built_dir.join(&net_name)).unwrap();
+        assert_eq!(copy_remote_binaries_by_content_hash(&built_dir, &bin_root).err().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
+    }
+
+    /// stdin 이 닫힐 때까지 사는 진짜 자식 — 호스트 net 의 "stdin EOF = 정상 종료"와 같은 모양이다.
+    fn child_that_lives_until_stdin_eof() -> Child {
+        let mut command = if cfg!(windows) {
+            let mut findstr = Command::new("findstr");
+            findstr.arg("gpv-remote-test");
+            findstr
+        } else {
+            Command::new("cat")
+        };
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command.spawn().unwrap()
+    }
+
+    #[test]
+    fn a_child_gets_its_grace_period_and_is_killed_after_it() {
+        // stdin 을 닫으면 기한 안에 스스로 끝난다 → 종료 상태가 돌아온다
+        let mut polite = child_that_lives_until_stdin_eof();
+        drop(polite.stdin.take());
+        assert!(wait_or_kill_remote_child(&mut polite, Duration::from_secs(10)).unwrap().is_some());
+
+        // stdin 이 열려 있으면 끝나지 않는다 → 기한 뒤 kill, 그리고 거둬져 있다
+        let mut lingering = child_that_lives_until_stdin_eof();
+        let started = Instant::now();
+        assert!(wait_or_kill_remote_child(&mut lingering, Duration::from_millis(150)).unwrap().is_none());
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(lingering.try_wait().unwrap().is_some(), "killed child must already be reaped");
+    }
+}

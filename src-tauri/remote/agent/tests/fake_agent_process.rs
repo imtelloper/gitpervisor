@@ -1,0 +1,450 @@
+//! 실제 프로세스 시험. 이 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄워 testsrc2 캡쳐 자식(ffmpeg)을
+//! 돌린다 — 화면을 잡지 않고 입력을 주입하지 않으므로 사용자에게 보이는 것이 없다. ffmpeg 가 없으면 그것을 쓰는
+//! 시나리오를 건너뛰고 그 사실을 출력에 남긴다.
+//!
+//! 프로세스가 사라졌는지는 **살아 있을 때 받아 둔 PID** 로 잰다 — 부모가 죽은 뒤에 "이 부모의 자식"을 세면 정의상 0 이다.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
+use gpv_remote_core::local_frame::{
+    decode_local_json_body, encode_local_json_frame, encode_local_version_frame, parse_local_frame_prefix, AgentToNetMessage, LocalFrameKind, LocalHandshake,
+    NetToAgentMessage, LOCAL_FRAME_PREFIX_BYTES,
+};
+use gpv_remote_core::redacted::Redacted;
+use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+use serde_json::json;
+
+const TEST_APP_VERSION: &str = "0.0.0-test";
+const DEFAULT_FFMPEG: &str = if cfg!(windows) { r"C:\ffmpeg\bin\ffmpeg.exe" } else { "/usr/bin/ffmpeg" };
+const STEP_TIMEOUT: Duration = Duration::from_secs(20);
+/// 단언이 기다리는 1초보다 훨씬 길어야 판별이 된다. 단언이 실패해 남더라도 이만큼 뒤에는 스스로 끝난다.
+const SILENT_CAPTURE_TOOL_LIFETIME: Duration = Duration::from_secs(30);
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--child") => std::process::exit(gpv_remote_agent::run_remote_agent(TEST_APP_VERSION, args)),
+        Some("--stand-in-net") => stand_in_net(Path::new(&args[1]), Path::new(&args[2])),
+        // 도우미가 캡쳐 도구에 넘기는 인자의 머리 — "화면이 멈춰 아무것도 쓰지 않는 캡쳐 자식" 역이다.
+        Some("-hide_banner") => {
+            std::thread::sleep(SILENT_CAPTURE_TOOL_LIFETIME);
+            return;
+        }
+        _ => {}
+    }
+    a_capture_child_without_a_first_frame_is_killed_at_the_deadline();
+    a_backlog_of_capture_restarts_does_not_delay_session_end();
+    // macOS 에는 캡쳐 자식을 도우미와 같이 죽게 하는 수단이 없다(capture_supervisor.rs) — 쓰지 않는 자식은 남는다.
+    if cfg!(target_os = "macos") {
+        println!("SKIPPED the_capture_child_dies_with_a_killed_agent(silent child): macOS cannot bind a child to its parent's lifetime");
+    } else {
+        the_capture_child_dies_with_a_killed_agent(&std::env::current_exe().unwrap(), "silent-child", 0);
+    }
+    let ffmpeg = std::env::var_os("GPV_REMOTE_TEST_FFMPEG").map_or_else(|| PathBuf::from(DEFAULT_FFMPEG), PathBuf::from);
+    if !ffmpeg.is_file() {
+        println!("SKIPPED the 3 ffmpeg scenarios of fake_agent_process: no ffmpeg at {} (set GPV_REMOTE_TEST_FFMPEG to its path)", ffmpeg.display());
+        return;
+    }
+    closing_the_link_stops_capture_then_ends_the_session(&ffmpeg);
+    a_killed_net_still_gets_keys_released_and_the_desktop_locked(&ffmpeg);
+    the_capture_child_dies_with_a_killed_agent(&ffmpeg, "ffmpeg", 5);
+    println!("fake_agent_process: 6 scenarios passed");
+}
+
+/// 뷰어가 캡쳐 재시작을 쏟아부은 뒤 세션이 끝난다. 밀린 재시작을 하나씩 다 하면(자식 kill + spawn 2,000번) net 이 정리를
+/// 기다리는 3초(`AGENT_SESSION_END_TIMEOUT_MS`)를 넘겨 도우미가 강제 종료되고, 눌린 키가 그대로 남는다(T17).
+fn a_backlog_of_capture_restarts_does_not_delay_session_end() {
+    const NET_WAITS_FOR_SESSION_END: Duration = Duration::from_secs(3);
+    let input_log = HarnessInputLog::new("restart-backlog");
+    let mut agent = AgentUnderTest::start_session(&std::env::current_exe().unwrap(), &input_log.0);
+    agent.send(&control_left_down());
+    wait_for_input_log_lines(&input_log.0, 2);
+
+    let mut restarts_then_end = Vec::new();
+    for _ in 0..2_000 {
+        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStop).unwrap());
+        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 }).unwrap());
+    }
+    restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }).unwrap());
+    let asked_at = Instant::now();
+    agent.to_agent.as_mut().unwrap().write_all(&restarts_then_end).unwrap();
+    let session_ended = loop {
+        match agent.from_agent.recv_timeout(NET_WAITS_FOR_SESSION_END.saturating_sub(asked_at.elapsed())) {
+            Ok(AgentOutput::Message(AgentToNetMessage::SessionEnded { locked, reason })) => break Some((locked, reason)),
+            Ok(_) => {}
+            // 기한이 지났거나 도우미가 stdout 을 닫았다.
+            Err(_) => break None,
+        }
+    };
+    println!("  restart-backlog: waited {:?} for SessionEnded behind 2,000 capture restarts", asked_at.elapsed());
+    assert_eq!(session_ended, Some((true, RemoteSessionEndReason::ViewerLeft)), "the session cleanup was not reported within 3 s");
+    assert_eq!(
+        input_log.lines(),
+        [
+            json!({ "marker": "sessionStart", "label": "harness", "permission": "control", "unattended": true }),
+            json!({ "t": "key", "code": "ControlLeft", "down": true, "repeat": false }),
+            json!({ "marker": "releaseAll", "released": [{ "t": "key", "code": "ControlLeft", "down": false, "repeat": false }] }),
+            json!({ "marker": "sessionEnd", "reason": "viewerLeft" }),
+            json!({ "marker": "lockRequested" }),
+        ]
+    );
+    agent.to_agent = None;
+    assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
+}
+
+/// 인코더를 못 열고도 끝나지 않는 캡쳐 도구(M0 V2 의 amf) 역 — 종료를 기다리지 않고 첫 프레임 기한에 죽여야 한다.
+fn a_capture_child_without_a_first_frame_is_killed_at_the_deadline() {
+    let input_log = HarnessInputLog::new("first-frame-deadline");
+    let mut agent = AgentUnderTest::start_session(&std::env::current_exe().unwrap(), &input_log.0);
+    let silent_child = WatchedProcess::open(agent.capture_child_pid());
+    let spawned_at = Instant::now();
+    let exit_code = loop {
+        if let AgentOutput::Message(AgentToNetMessage::CaptureExited { code }) = agent.next_output() {
+            break code;
+        }
+    };
+    let killed_after = spawned_at.elapsed();
+    println!("  first-frame-deadline: silent capture child ended {killed_after:?} after it was spawned");
+    assert_eq!(exit_code, None, "the silent child ended by itself");
+    assert!(killed_after >= Duration::from_millis(1_900) && killed_after < Duration::from_secs(5), "{killed_after:?}");
+    assert!(silent_child.exits_within(Duration::ZERO), "CaptureExited was sent while the capture child was still running");
+
+    // 감독 루프는 재시도 대기 중이거나 자식을 다시 띄웠다 — 링크를 닫으면 어느 쪽이든 거두고 끝난다.
+    agent.to_agent = None;
+    assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
+}
+
+enum AgentOutput {
+    Version(String),
+    Message(AgentToNetMessage),
+    Video(Vec<u8>),
+}
+
+/// 테스트가 net 역을 하며 띄운 도우미. 실패로 풀려도 남기지 않는다.
+struct AgentUnderTest {
+    process: Child,
+    to_agent: Option<ChildStdin>,
+    /// 도우미 stdout 의 프레임 — 도우미가 stdout 을 닫으면 채널도 닫힌다.
+    from_agent: mpsc::Receiver<AgentOutput>,
+    agent_log_lines: mpsc::Receiver<String>,
+}
+
+impl Drop for AgentUnderTest {
+    fn drop(&mut self) {
+        // 이미 끝난 도우미에는 아무 일도 하지 않는다.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl AgentUnderTest {
+    /// 도우미를 띄우고 무인 제어 세션과 캡쳐를 시작시킨다.
+    fn start_session(ffmpeg: &Path, input_log: &Path) -> Self {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--child", "--fake", "--fake-input-log"])
+            .arg(input_log)
+            .arg("--capture-tool")
+            .arg(ffmpeg)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (frames, from_agent) = mpsc::channel();
+        let mut agent_stdout = process.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            while let Some(frame) = read_agent_frame(&mut agent_stdout) {
+                if frames.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        let (log_lines, agent_log_lines) = mpsc::channel();
+        let agent_stderr = BufReader::new(process.stderr.take().unwrap());
+        std::thread::spawn(move || {
+            for line in agent_stderr.lines().map_while(Result::ok) {
+                eprintln!("    [agent] {line}");
+                if log_lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut agent = Self { to_agent: process.stdin.take(), process, from_agent, agent_log_lines };
+        agent.to_agent.as_mut().unwrap().write_all(&encode_local_version_frame(TEST_APP_VERSION).unwrap()).unwrap();
+        agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 });
+        agent
+    }
+
+    fn send(&mut self, message: &NetToAgentMessage) {
+        self.to_agent.as_mut().unwrap().write_all(&encode_local_json_frame(message).unwrap()).unwrap();
+    }
+
+    fn next_output(&self) -> AgentOutput {
+        self.from_agent.recv_timeout(STEP_TIMEOUT).expect("the agent wrote nothing for 20 s or closed its stdout")
+    }
+
+    fn capture_child_pid(&self) -> u32 {
+        loop {
+            let line = self.agent_log_lines.recv_timeout(STEP_TIMEOUT).expect("the agent never logged its capture child's pid");
+            if let Some(pid) = line.split("capture child spawned pid=").nth(1).and_then(|rest| rest.split(' ').next()) {
+                return pid.parse().unwrap();
+            }
+        }
+    }
+
+    /// 프레임 태그 `count` 개가 올 때까지 읽는다. 돌려주는 값은 (avcC, 첫 프레임부터 마지막 프레임까지 걸린 시간).
+    fn read_video_frames(&self, count: usize) -> (Vec<u8>, Duration) {
+        let mut parser = FlvVideoParser::new();
+        let mut avcc = None;
+        let mut frame_arrivals = Vec::new();
+        while frame_arrivals.len() < count {
+            if let AgentOutput::Video(flv_chunk) = self.next_output() {
+                parser.feed(&flv_chunk);
+                while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
+                    match item {
+                        FlvVideoItem::AvcConfig(config) => avcc = Some(config),
+                        FlvVideoItem::Frame { keyframe, .. } => {
+                            assert!(avcc.is_some(), "a frame came before the avcC");
+                            assert!(keyframe || !frame_arrivals.is_empty(), "the first frame is not a keyframe");
+                            frame_arrivals.push(Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+        (avcc.unwrap(), frame_arrivals[count - 1] - frame_arrivals[0])
+    }
+
+    fn exit_code(&mut self) -> i32 {
+        let give_up_at = Instant::now() + STEP_TIMEOUT;
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return status.code().expect("the agent was killed by a signal");
+            }
+            assert!(Instant::now() < give_up_at, "the agent did not exit within 20 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn read_agent_frame(agent_stdout: &mut impl Read) -> Option<AgentOutput> {
+    let mut prefix = [0u8; LOCAL_FRAME_PREFIX_BYTES];
+    agent_stdout.read_exact(&mut prefix).ok()?;
+    let (kind, body_len) = parse_local_frame_prefix(prefix).expect("the agent wrote a broken frame");
+    let mut body = vec![0u8; body_len];
+    agent_stdout.read_exact(&mut body).ok()?;
+    Some(match kind {
+        LocalFrameKind::Video => AgentOutput::Video(body),
+        LocalFrameKind::Json => match decode_local_json_body::<LocalHandshake>(&body) {
+            Ok(LocalHandshake::Version { app }) => AgentOutput::Version(app),
+            Err(_) => AgentOutput::Message(decode_local_json_body(&body).expect("the agent wrote a message this test does not know")),
+        },
+    })
+}
+
+/// 테스트가 끝나면(실패해도) 지우는 가짜 입력 기록 파일.
+struct HarnessInputLog(PathBuf);
+
+impl HarnessInputLog {
+    fn new(scenario: &str) -> Self {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fake-agent-process-{}-{scenario}.jsonl", std::process::id()));
+        // 지난 실행이 남긴 것이 없으면 지울 것도 없다.
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn lines(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&self.0).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+}
+
+impl Drop for HarnessInputLog {
+    fn drop(&mut self) {
+        // 도우미가 한 줄도 적기 전에 실패했으면 파일이 없다.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 도우미가 기록 파일에 `count` 줄을 적을 때까지 기다린다. 입력을 보낸 직후에 세션을 끝내면 그 입력은 처리되지 않을 수
+/// 있다 — 도우미는 세션의 끝을 본 순간 줄 서 있던 입력을 넘긴다.
+fn wait_for_input_log_lines(input_log: &Path, count: usize) {
+    let give_up_at = Instant::now() + STEP_TIMEOUT;
+    loop {
+        // 도우미가 첫 줄을 적기 전에는 파일이 없다.
+        let lines = std::fs::read_to_string(input_log).map_or(0, |text| text.matches('\n').count());
+        if lines >= count {
+            return;
+        }
+        assert!(Instant::now() < give_up_at, "the fake input log has {lines} lines after 20 s, expected {count}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 살아 있을 때 잡아 둔 프로세스. Windows 는 핸들을 쥐고 있어 그 PID 가 다른 프로세스로 재사용되지 않는다.
+struct WatchedProcess {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    pid: u32,
+}
+
+impl WatchedProcess {
+    #[cfg(windows)]
+    fn open(pid: u32) -> Self {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!handle.is_null(), "process {pid} is not running: {}", std::io::Error::last_os_error());
+        Self { handle }
+    }
+
+    #[cfg(windows)]
+    fn exits_within(&self, timeout: Duration) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.handle, timeout.as_millis() as u32) == WAIT_OBJECT_0 }
+    }
+
+    #[cfg(unix)]
+    fn open(pid: u32) -> Self {
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0, "process {pid} is not running");
+        Self { pid }
+    }
+
+    #[cfg(unix)]
+    fn exits_within(&self, timeout: Duration) -> bool {
+        let give_up_at = Instant::now() + timeout;
+        loop {
+            if unsafe { libc::kill(self.pid as libc::pid_t, 0) } != 0 {
+                return true;
+            }
+            if Instant::now() >= give_up_at {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WatchedProcess {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+    }
+}
+
+fn control_left_down() -> NetToAgentMessage {
+    NetToAgentMessage::Inject { events: Redacted::new(vec![RemoteInputEvent::Key { code: "ControlLeft".into(), down: true, repeat: false }]) }
+}
+
+/// 무인 세션에서 Ctrl 을 누른 채 끝났을 때 기록 파일에 남아야 하는 것.
+fn expected_unattended_session_log() -> Vec<serde_json::Value> {
+    vec![
+        json!({ "marker": "sessionStart", "label": "harness", "permission": "control", "unattended": true }),
+        json!({ "t": "key", "code": "ControlLeft", "down": true, "repeat": false }),
+        json!({ "marker": "releaseAll", "released": [{ "t": "key", "code": "ControlLeft", "down": false, "repeat": false }] }),
+        json!({ "marker": "sessionEnd", "reason": "connectionLost" }),
+        json!({ "marker": "lockRequested" }),
+    ]
+}
+
+fn closing_the_link_stops_capture_then_ends_the_session(ffmpeg: &Path) {
+    let input_log = HarnessInputLog::new("link-closed");
+    let mut agent = AgentUnderTest::start_session(ffmpeg, &input_log.0);
+    assert!(matches!(agent.next_output(), AgentOutput::Version(version) if version == TEST_APP_VERSION));
+    let expected_displays = vec![RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }];
+    assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::Displays { displays }) if displays == expected_displays));
+    let capture_child = WatchedProcess::open(agent.capture_child_pid());
+
+    let (avcc, thirty_frames_took) = agent.read_video_frames(31);
+    let codec = gpv_remote_core::avc::avc_codec_string(&avcc).unwrap();
+    println!("  link-closed: codec {codec}, 30 frame intervals in {thirty_frames_took:?}");
+    // 30fps 로 흐른다 — 인코더가 낼 수 있는 만큼 쏟아내는 것이 아니다(-re)
+    assert!(thirty_frames_took >= Duration::from_millis(700), "{thirty_frames_took:?}");
+
+    agent.send(&control_left_down());
+    wait_for_input_log_lines(&input_log.0, 2);
+    agent.to_agent = None;
+    let mut closing_messages = Vec::new();
+    while let Ok(output) = agent.from_agent.recv_timeout(STEP_TIMEOUT) {
+        match output {
+            AgentOutput::Message(message) => closing_messages.push(message),
+            // CaptureExited 가 그 실행의 끝이다 — 뒤에 영상이 더 오면 net 의 FLV 파서가 깨진다
+            AgentOutput::Video(_) => assert!(closing_messages.is_empty(), "video came after {closing_messages:?}"),
+            AgentOutput::Version(_) => panic!("a second version frame"),
+        }
+    }
+    assert!(
+        matches!(closing_messages[..], [AgentToNetMessage::CaptureExited { code: None }, AgentToNetMessage::SessionEnded { locked: true, reason: gpv_remote_core::wire::RemoteSessionEndReason::ConnectionLost }]),
+        "{closing_messages:?}"
+    );
+    assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
+    assert!(capture_child.exits_within(Duration::ZERO), "the capture child outlived an agent that exited normally");
+    assert_eq!(input_log.lines(), expected_unattended_session_log());
+}
+
+/// `--stand-in-net <ffmpeg> <input log>`: net 역을 하는 중간 프로세스. 세션을 열어 두고 PID 들을 알린 뒤 죽기를 기다린다.
+fn stand_in_net(ffmpeg: &Path, input_log: &Path) -> ! {
+    let mut agent = AgentUnderTest::start_session(ffmpeg, input_log);
+    let capture_child_pid = agent.capture_child_pid();
+    agent.read_video_frames(5);
+    agent.send(&control_left_down());
+    wait_for_input_log_lines(input_log, 2);
+    println!("{} {capture_child_pid}", agent.process.id());
+    // 도우미의 출력을 계속 비운다 — 테스트가 이 프로세스를 죽일 때까지. 도우미가 먼저 끝났으면 그것이 실패다.
+    while agent.from_agent.recv().is_ok() {}
+    std::process::exit(1)
+}
+
+fn a_killed_net_still_gets_keys_released_and_the_desktop_locked(ffmpeg: &Path) {
+    let input_log = HarnessInputLog::new("net-killed");
+    let mut net = Command::new(std::env::current_exe().unwrap())
+        .arg("--stand-in-net")
+        .arg(ffmpeg)
+        .arg(&input_log.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pids_line = String::new();
+    BufReader::new(net.stdout.take().unwrap()).read_line(&mut pids_line).unwrap();
+    let pids: Vec<u32> = pids_line.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+    let [agent_pid, capture_child_pid] = pids[..] else {
+        // 중간 프로세스가 PID 를 알리기 전에 죽었다 — 그 이유는 위의 stderr 에 있다.
+        let _ = net.kill();
+        panic!("the stand-in net printed {pids_line:?} instead of two pids");
+    };
+    let (agent, capture_child) = (WatchedProcess::open(agent_pid), WatchedProcess::open(capture_child_pid));
+
+    // net 이 죽으면 도우미의 stdin · stdout · stderr 가 한꺼번에 끊긴다.
+    let killed_at = Instant::now();
+    net.kill().unwrap();
+    net.wait().unwrap();
+    assert!(agent.exits_within(STEP_TIMEOUT), "the agent outlived its net");
+    println!("  net-killed: agent gone {:?} after its net was killed", killed_at.elapsed());
+    assert!(capture_child.exits_within(Duration::ZERO), "the capture child outlived the agent");
+    assert_eq!(input_log.lines(), expected_unattended_session_log());
+}
+
+/// `capture_tool` 이 이 테스트 바이너리 자신이면 아무것도 쓰지 않는 자식이다. 그 경우가 판별력이 있다 — 프레임을
+/// 쓰는 ffmpeg 는 묶어 두지 않아도 다음 프레임에서 깨진 파이프를 만나 곧 끝난다(M0 V7: 잡 없이 98ms / 정지 화면 13초 이상).
+fn the_capture_child_dies_with_a_killed_agent(capture_tool: &Path, scenario: &str, frames_before_kill: usize) {
+    let input_log = HarnessInputLog::new(&format!("agent-killed-{scenario}"));
+    let mut agent = AgentUnderTest::start_session(capture_tool, &input_log.0);
+    let capture_child = WatchedProcess::open(agent.capture_child_pid());
+    if frames_before_kill > 0 {
+        agent.read_video_frames(frames_before_kill);
+    }
+
+    let killed_at = Instant::now();
+    agent.process.kill().unwrap();
+    assert!(capture_child.exits_within(Duration::from_secs(1)), "the {scenario} capture child was still running 1 s after its agent was killed");
+    println!("  agent-killed({scenario}): capture child gone {:?} after the agent was killed", killed_at.elapsed());
+    // 정리할 틈 없이 죽었다 — 기록은 세션 시작에서 멈춰 있다
+    assert_eq!(input_log.lines().len(), 1);
+}

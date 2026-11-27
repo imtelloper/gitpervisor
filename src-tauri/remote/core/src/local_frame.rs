@@ -1,0 +1,253 @@
+//! 같은 PC 안의 프로세스 사이 프레임(설계서 §8.5) — GUI ↔ net, 호스트 net ↔ 도우미가 같은 코드를 쓴다.
+//!
+//! `[u32 LE 길이][u8 종류][본문]`. 본문은 JSON, 영상만 원시 바이트다.
+//! **모든 로컬 연결의 첫 프레임은 `Version`** 이다. GUI·net·도우미는 서로 다른 시점에 교체되는데, 버전을
+//! 맞춰 보지 않으면 "모르는 type 은 무시" 때문에 새 쪽의 요청이 옛 쪽에서 조용히 사라지고 UI 는 응답 없는
+//! 화면이 된다.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::redacted::Redacted;
+use crate::wire::{
+    RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
+    RemoteVideoStreamHeader, VIDEO_FRAME_MAX_BYTES,
+};
+
+pub const LOCAL_FRAME_PREFIX_BYTES: usize = 5;
+/// 가장 큰 본문은 영상 프레임(고정부 5바이트 + AVCC)이다.
+pub const LOCAL_FRAME_BODY_MAX_BYTES: usize = VIDEO_FRAME_MAX_BYTES + 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFrameKind {
+    Json = 1,
+    /// 도우미 → net: 캡쳐 자식의 stdout 조각(FLV) 그대로.
+    /// 뷰어 net → GUI: `[u8 flags][u32 LE ts_ms][AVCC]`(`wire::encode_video_frame_meta` + 프레임).
+    Video = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalFrameError {
+    BodyTooLarge { len: usize },
+    Empty,
+    UnknownKind(u8),
+    /// serde_json 의 메시지는 싣지 않는다(`wire::RemoteWireError::InvalidJson` 과 같은 이유).
+    InvalidJson { line: usize, column: usize },
+    VersionMismatch { theirs: String, ours: String },
+}
+
+impl std::fmt::Display for LocalFrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BodyTooLarge { len } => write!(f, "local frame body of {len} bytes exceeds the {LOCAL_FRAME_BODY_MAX_BYTES} byte limit"),
+            Self::Empty => f.write_str("local frame has no kind byte"),
+            Self::UnknownKind(kind) => write!(f, "local frame kind {kind} is unknown"),
+            Self::InvalidJson { line, column } => write!(f, "local frame body is not valid JSON for its type (line {line}, column {column})"),
+            Self::VersionMismatch { theirs, ours } => write!(f, "local peer runs app version {theirs}, this process runs {ours}"),
+        }
+    }
+}
+
+impl std::error::Error for LocalFrameError {}
+
+fn local_frame(kind: LocalFrameKind, body: &[u8]) -> Result<Vec<u8>, LocalFrameError> {
+    if body.len() > LOCAL_FRAME_BODY_MAX_BYTES {
+        return Err(LocalFrameError::BodyTooLarge { len: body.len() });
+    }
+    let mut frame = Vec::with_capacity(LOCAL_FRAME_PREFIX_BYTES + body.len());
+    frame.extend_from_slice(&(body.len() as u32 + 1).to_le_bytes());
+    frame.push(kind as u8);
+    frame.extend_from_slice(body);
+    Ok(frame)
+}
+
+pub fn encode_local_json_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, LocalFrameError> {
+    let body = serde_json::to_vec(message).map_err(|e| LocalFrameError::InvalidJson { line: e.line(), column: e.column() })?;
+    local_frame(LocalFrameKind::Json, &body)
+}
+
+pub fn encode_local_video_frame(bytes: &[u8]) -> Result<Vec<u8>, LocalFrameError> {
+    local_frame(LocalFrameKind::Video, bytes)
+}
+
+/// 머리 5바이트 → (종류, 이어서 읽을 본문 길이). 길이 필드는 종류 바이트를 포함한다.
+pub fn parse_local_frame_prefix(prefix: [u8; LOCAL_FRAME_PREFIX_BYTES]) -> Result<(LocalFrameKind, usize), LocalFrameError> {
+    let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+    if len == 0 {
+        return Err(LocalFrameError::Empty);
+    }
+    let body_len = len - 1;
+    if body_len > LOCAL_FRAME_BODY_MAX_BYTES {
+        return Err(LocalFrameError::BodyTooLarge { len: body_len });
+    }
+    let kind = match prefix[4] {
+        1 => LocalFrameKind::Json,
+        2 => LocalFrameKind::Video,
+        other => return Err(LocalFrameError::UnknownKind(other)),
+    };
+    Ok((kind, body_len))
+}
+
+pub fn decode_local_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, LocalFrameError> {
+    serde_json::from_slice(body).map_err(|e| LocalFrameError::InvalidJson { line: e.line(), column: e.column() })
+}
+
+/// 첫 프레임. `app` = 앱 버전 — GUI 는 메인 패키지의 `CARGO_PKG_VERSION`, 두 원격 실행 파일은 빌드할 때 메인 패키지의
+/// Cargo.toml 에서 읽은 같은 값(`remote/bins/build.rs` 의 `GPV_APP_VERSION`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum LocalHandshake {
+    Version { app: String },
+}
+
+pub fn encode_local_version_frame(app: &str) -> Result<Vec<u8>, LocalFrameError> {
+    encode_local_json_frame(&LocalHandshake::Version { app: app.to_string() })
+}
+
+/// 상대의 첫 프레임 본문이 `Version` 이고 내 버전과 같은가. 다르면 GUI 가 복사·재시작하거나 안내를 띄운다.
+pub fn check_local_version(first_frame_body: &[u8], ours: &str) -> Result<(), LocalFrameError> {
+    let LocalHandshake::Version { app: theirs } = decode_local_json_body(first_frame_body)?;
+    if theirs != ours {
+        return Err(LocalFrameError::VersionMismatch { theirs, ours: ours.to_string() });
+    }
+    Ok(())
+}
+
+/// 호스트 net → 도우미. **이 일곱뿐이다** — 배너를 내리거나 잠금을 건너뛰게 하는 명령은 없다(§5.4, §11.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum NetToAgentMessage {
+    /// `label` 은 호스트가 붙인 기기 이름 — 도우미가 `peer_text::sanitize_peer_text` 를 한 번 더 건다.
+    SessionStart { label: String, permission: RemotePermission, unattended: bool },
+    CaptureStart { display_id: u32, rung: u8 },
+    CaptureStop,
+    /// net 이 §7.6 검증을 끝낸 것. 도우미는 `wire::retain_injectable_input_events` 로 한 번 더 본다.
+    Inject { events: Redacted<Vec<RemoteInputEvent>> },
+    ReleaseAll,
+    Unlock,
+    SessionEnd { reason: RemoteSessionEndReason },
+}
+
+/// 도우미 → 호스트 net. 영상은 여기에 없다 — `LocalFrameKind::Video` 프레임으로 간다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum AgentToNetMessage {
+    Displays { displays: Vec<RemoteDisplay> },
+    Notice(RemoteHostNotice),
+    CaptureExited { code: Option<i32> },
+    /// 세션 종료 정리가 끝났다. `reason` 은 도우미가 실제로 정리한 사유다 — net 의 `SessionEnd` 에 답한 것이면 그 사유 그대로,
+    /// 청하지 않았는데 온 것이면 도우미가 스스로 끝낸 이유(캡쳐 포기 = `captureFailed`)라 net 이 추정하지 않는다.
+    SessionEnded { locked: bool, reason: RemoteSessionEndReason },
+}
+
+/// GUI → 뷰어 net.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum GuiToViewerNetMessage {
+    /// `host` 는 호스트 주소 문자열(`gpv-rh1:…`) — 뷰어 net 이 `decode_host_address` 로 풀며 URL 모양을 다시 검증한다.
+    /// `viewer_key` 는 macOS 만: 키체인에서 읽은 키는 argv·환경변수가 아니라 여기로만 넘긴다(§4.2).
+    Start {
+        host: String,
+        want: RemotePermission,
+        max_width: u32,
+        max_height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer_key: Option<Redacted<String>>,
+    },
+    Pin { pin: Redacted<String> },
+    Input { events: Redacted<Vec<RemoteInputEvent>> },
+    ReleaseAll,
+    Pause,
+    Resume,
+    SelectDisplay { display_id: u32 },
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum RemoteViewerLinkState {
+    Connecting,
+    PinRequired { attempts_left: u8 },
+    AwaitingApproval,
+    /// `HelloAck` 의 내용 그대로.
+    Connected { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice> },
+    Disconnected { reason: RemoteViewerDisconnectReason },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RemoteViewerDisconnectReason {
+    /// GUI 가 `Stop` 을 보냈다.
+    Stopped,
+    Denied { reason: RemoteDeniedReason },
+    Bye { reason: RemoteSessionEndReason },
+    /// 호스트가 메시지 없이 끊었다 — 이 기기가 호스트의 페어 목록에 없다(§5.1).
+    UnknownToHost,
+    /// 호스트의 릴레이가 이 기기를 받아 주지 않는다(allowlist — §11.1).
+    RelayRefused,
+    /// 해상도·프레임 상한 초과 등 호스트가 규약을 어겼다(§8.2).
+    ProtocolViolation,
+    ConnectionLost,
+}
+
+/// 뷰어 net → GUI. 영상 프레임은 여기에 없다 — `LocalFrameKind::Video` 프레임으로 간다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum ViewerNetToGuiMessage {
+    State { state: RemoteViewerLinkState },
+    Path { path: RemoteConnectionPath, rtt_ms: u32 },
+    VideoHeader(RemoteVideoStreamHeader),
+    Notice(RemoteHostNotice),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_frames_round_trip_and_start_with_a_matching_version() {
+        let frame = encode_local_version_frame("0.17.0").unwrap();
+        let (kind, body_len) = parse_local_frame_prefix([frame[0], frame[1], frame[2], frame[3], frame[4]]).unwrap();
+        assert_eq!((kind, body_len), (LocalFrameKind::Json, frame.len() - LOCAL_FRAME_PREFIX_BYTES));
+        assert_eq!(&frame[5..], br#"{"type":"Version","app":"0.17.0"}"#);
+        assert_eq!(check_local_version(&frame[5..], "0.17.0"), Ok(()));
+        assert_eq!(check_local_version(&frame[5..], "0.18.0"), Err(LocalFrameError::VersionMismatch { theirs: "0.17.0".into(), ours: "0.18.0".into() }));
+        // 첫 프레임이 Version 이 아니면 받지 않는다
+        assert!(matches!(check_local_version(br#"{"type":"CaptureStop"}"#, "0.17.0"), Err(LocalFrameError::InvalidJson { .. })));
+
+        let video = encode_local_video_frame(&[9, 8, 7]).unwrap();
+        assert_eq!(video, [4, 0, 0, 0, 2, 9, 8, 7]);
+        assert_eq!(parse_local_frame_prefix([4, 0, 0, 0, 2]), Ok((LocalFrameKind::Video, 3)));
+        assert_eq!(parse_local_frame_prefix([4, 0, 0, 0, 9]), Err(LocalFrameError::UnknownKind(9)));
+        assert_eq!(parse_local_frame_prefix([0, 0, 0, 0, 1]), Err(LocalFrameError::Empty));
+        let over = (LOCAL_FRAME_BODY_MAX_BYTES as u32 + 2).to_le_bytes();
+        assert_eq!(parse_local_frame_prefix([over[0], over[1], over[2], over[3], 2]), Err(LocalFrameError::BodyTooLarge { len: LOCAL_FRAME_BODY_MAX_BYTES + 1 }));
+    }
+
+    #[test]
+    fn link_messages_keep_their_json_shape() {
+        let start = NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false };
+        let frame = encode_local_json_frame(&start).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"SessionStart","label":"desk","permission":"control","unattended":false}"#);
+        assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(start));
+
+        let inject: NetToAgentMessage = decode_local_json_body(br#"{"type":"Inject","events":[{"t":"key","code":"KeyP","down":true}]}"#).unwrap();
+        assert!(!format!("{inject:?}").contains("KeyP"));
+        let gui_start = GuiToViewerNetMessage::Start { host: "gpv-rh1:AA".into(), want: RemotePermission::View, max_width: 3840, max_height: 2160, viewer_key: Some(Redacted::new("secret-key".into())) };
+        assert!(!format!("{gui_start:?}").contains("secret-key"));
+
+        let state = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::NoUi } } };
+        let json = String::from_utf8(encode_local_json_frame(&state).unwrap()[5..].to_vec()).unwrap();
+        assert_eq!(json, r#"{"type":"State","state":{"phase":"disconnected","reason":{"kind":"denied","reason":"noUi"}}}"#);
+        let pin_required = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::PinRequired { attempts_left: 4 } };
+        let json = String::from_utf8(encode_local_json_frame(&pin_required).unwrap()[5..].to_vec()).unwrap();
+        assert_eq!(json, r#"{"type":"State","state":{"phase":"pinRequired","attemptsLeft":4}}"#);
+        assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(json.as_bytes()), Ok(pin_required));
+        let exited = AgentToNetMessage::CaptureExited { code: None };
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(&encode_local_json_frame(&exited).unwrap()[5..]), Ok(exited));
+        let ended = AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::CaptureFailed };
+        let frame = encode_local_json_frame(&ended).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"SessionEnded","locked":true,"reason":"captureFailed"}"#);
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(ended));
+    }
+}

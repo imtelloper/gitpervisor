@@ -1,0 +1,485 @@
+//! 제어·영상 스트림의 메시지 타입과 프레이밍, 상한 상수(설계서 §8).
+//!
+//! 제어 스트림에는 PIN 과 입력이 흐른다 — 메시지 타입은 Debug 를 파생하지만 그 값들은 `Redacted` 로 감싸
+//! 통째로 찍혀도 나가지 않는다. 그래도 메시지를 로그에 통째로 넘기지 않는다(§11.6 — 구조 테스트가 본다).
+
+use base64::Engine as _;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::keymap::key_code_is_known;
+use crate::redacted::Redacted;
+
+/// 메이저 버전 = ALPN. 호환을 깨는 변경에서만 올리고, 올릴 때는 옛 메이저도 같이 받는다(§8.4).
+pub const REMOTE_ALPN: &[u8] = b"gpv-rd/1";
+/// `Hello.minor`/`HelloAck.minor` — 양쪽은 작은 쪽에 맞춘다. 하한 거부는 하지 않는다(§8.4).
+pub const REMOTE_WIRE_MINOR: u16 = 0;
+
+/// 제어 메시지 하나의 JSON 상한. 클립보드 텍스트 128KiB(M4)를 담는 크기다 — 넘으면 연결을 끊는다.
+pub const CONTROL_MESSAGE_MAX_BYTES: usize = 256 * 1024;
+/// 영상 프레임 하나의 AVCC 바이트 상한 — 넘으면 뷰어 net 이 연결을 끊는다(§6.5).
+pub const VIDEO_FRAME_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const VIEWER_MAX_WIDTH_DEFAULT: u32 = 3840;
+pub const VIEWER_MAX_HEIGHT_DEFAULT: u32 = 2160;
+/// 뷰어가 `Hello` 로 무엇을 선언하든 넘지 못하는 해상도.
+pub const VIDEO_WIDTH_HARD_MAX: u32 = 7680;
+pub const VIDEO_HEIGHT_HARD_MAX: u32 = 4320;
+
+pub const INPUT_EVENTS_PER_BATCH_MAX: usize = 256;
+pub const INPUT_EVENTS_PER_SECOND_MAX: u32 = 1000;
+pub const MOUSE_BUTTON_COUNT: u8 = 5;
+
+pub const HELLO_TIMEOUT_MS: u64 = 5_000;
+pub const PIN_ENTRY_TIMEOUT_MS: u64 = 60_000;
+pub const APPROVAL_TIMEOUT_MS: u64 = 60_000;
+pub const VIDEO_ACK_INTERVAL_MS: u64 = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemotePermission {
+    View,
+    Control,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteOs {
+    Windows,
+    Macos,
+    Linux,
+}
+
+impl RemoteOs {
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::Macos
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteConnectionPath {
+    Direct,
+    Relayed,
+}
+
+// 아래 세 enum 의 Unknown: 마이너가 높은 상대가 새 값을 보내도 메시지 전체가 깨지지 않게 한다(§8.2).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteDeniedReason {
+    Busy,
+    Rejected,
+    Timeout,
+    NoUi,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `Bye.reason` · 도우미의 `SessionEnd.reason` · 감사 로그의 종료 사유가 같은 값을 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteSessionEndReason {
+    HostStopped,
+    ViewerLeft,
+    /// `Bye` 없이 끊긴 경우 — 와이어로는 가지 않고 각자 자기 쪽에서 붙인다.
+    ConnectionLost,
+    PeerRemoved,
+    HostDisabled,
+    HostShutdown,
+    /// PIN 을 통과한 무인 기기에 밀려남(§5.2).
+    Preempted,
+    /// 마지막 인코더 후보까지 연속 실패(§6.9).
+    CaptureFailed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// 제어가 안 닿거나 품질이 내려간 상태(§7.5)와 `HelloAck.notices` 의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteHostNoticeKind {
+    ElevatedWindow,
+    SecureDesktop,
+    PermissionNeeded,
+    Unlocking,
+    NeedsLocalConsent,
+    Locked,
+    NoDisplay,
+    AwaitingHostConfirm,
+    /// `detail` = 내려간 뒤의 인코더 이름.
+    EncoderFallback,
+    CaptureToolMissing,
+    /// `detail` = 지난 접속 이후 PIN 실패 횟수(§5.5).
+    PinFailuresSinceLastSession,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteHostNotice {
+    pub kind: RemoteHostNoticeKind,
+    /// 상대가 준 문구다 — 보이기 전에 `peer_text::sanitize_peer_text` 를 거친다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDisplay {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// 입력 이벤트 하나. Debug 가 종류만 찍는다 — 키 `code` 도 좌표도 로그에 남기지 않는다(§11.6).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "camelCase")]
+pub enum RemoteInputEvent {
+    /// `repeat` 을 주입할지는 호스트 OS 가 정한다(`keymap::host_injects_key_repeat`).
+    Key {
+        code: String,
+        down: bool,
+        #[serde(default)]
+        repeat: bool,
+    },
+    /// 캡쳐 중인 디스플레이 안의 정규화 좌표(0~65535).
+    Move { x: u16, y: u16 },
+    /// DOM `MouseEvent.button` 번호(0 왼쪽 · 1 가운데 · 2 오른쪽 · 3 뒤로 · 4 앞으로).
+    Button { n: u8, down: bool },
+    /// 1/120 칸 단위, 부호는 DOM `WheelEvent` 와 같다(dy > 0 = 아래로).
+    Wheel { dx: i16, dy: i16 },
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Debug for RemoteInputEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Key { .. } => "Key(<redacted>)",
+            Self::Move { .. } => "Move(<redacted>)",
+            Self::Button { .. } => "Button(<redacted>)",
+            Self::Wheel { .. } => "Wheel(<redacted>)",
+            Self::Unknown => "Unknown",
+        })
+    }
+}
+
+/// 주입해도 되는 이벤트만 남긴다(§7.6 — 호스트 net 이 걸러 보내고 도우미가 한 번 더 건다).
+/// 돌려주는 수는 버린 개수 — 내용 대신 건수만 센다.
+pub fn retain_injectable_input_events(events: Vec<RemoteInputEvent>) -> (Vec<RemoteInputEvent>, usize) {
+    let total = events.len();
+    let kept: Vec<RemoteInputEvent> = events
+        .into_iter()
+        .take(INPUT_EVENTS_PER_BATCH_MAX)
+        .filter(|event| match event {
+            RemoteInputEvent::Key { code, .. } => key_code_is_known(code),
+            RemoteInputEvent::Button { n, .. } => *n < MOUSE_BUTTON_COUNT,
+            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } => true,
+            RemoteInputEvent::Unknown => false,
+        })
+        .collect();
+    let dropped = total - kept.len();
+    (kept, dropped)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum ViewerToHostMessage {
+    /// 첫 메시지. 기기 이름은 싣지 않는다 — 호스트가 붙인 라벨만 쓴다(§5.1).
+    Hello {
+        minor: u16,
+        want: RemotePermission,
+        max_width: u32,
+        max_height: u32,
+    },
+    Pin {
+        pin: Redacted<String>,
+    },
+    Input {
+        events: Redacted<Vec<RemoteInputEvent>>,
+    },
+    ReleaseAll,
+    VideoAck {
+        run_id: u32,
+        last_ts_ms: u32,
+        decode_queue: u32,
+    },
+    Pause,
+    Resume,
+    SelectDisplay {
+        display_id: u32,
+    },
+    Ping {
+        nonce: u32,
+    },
+    Pong {
+        nonce: u32,
+    },
+    Bye {
+        reason: RemoteSessionEndReason,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum HostToViewerMessage {
+    PinRequired {
+        attempts_left: u8,
+    },
+    Granted {
+        permission: RemotePermission,
+    },
+    Denied {
+        reason: RemoteDeniedReason,
+    },
+    /// 릴레이 URL·호스트 이름은 싣지 않는다(§4.5, §5.1).
+    HelloAck {
+        minor: u16,
+        permission: RemotePermission,
+        host_os: RemoteOs,
+        displays: Vec<RemoteDisplay>,
+        notices: Vec<RemoteHostNotice>,
+    },
+    HostNotice(RemoteHostNotice),
+    Ping {
+        nonce: u32,
+    },
+    Pong {
+        nonce: u32,
+    },
+    Bye {
+        reason: RemoteSessionEndReason,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// 영상 스트림의 머리 — 인코더 실행 1회 = 스트림 1개 = 머리 1개(§8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteVideoStreamHeader {
+    pub run_id: u32,
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub rung: u8,
+    /// FLV 첫 영상 태그에서 꺼낸 avcC 그대로(base64).
+    pub avcc: String,
+}
+
+impl RemoteVideoStreamHeader {
+    pub fn encode_avcc(avcc: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(avcc)
+    }
+
+    pub fn avcc_bytes(&self) -> Result<Vec<u8>, RemoteWireError> {
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.avcc)
+            .map_err(|_| RemoteWireError::InvalidAvccBase64)
+    }
+
+    /// 뷰어가 `Hello` 로 선언한 값과 절대 상한 안인가 — 아니면 뷰어 net 이 연결을 끊는다(§8.2).
+    pub fn fits_viewer_limit(&self, max_width: u32, max_height: u32) -> bool {
+        self.width >= 1
+            && self.height >= 1
+            && self.width <= max_width.min(VIDEO_WIDTH_HARD_MAX)
+            && self.height <= max_height.min(VIDEO_HEIGHT_HARD_MAX)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteWireError {
+    FrameTooLarge { len: usize, max: usize },
+    FrameTooShort { len: usize },
+    /// serde_json 의 메시지는 싣지 않는다 — 틀린 값(예: 숫자로 온 PIN)이 그 문구에 그대로 들어간다.
+    InvalidJson { line: usize, column: usize },
+    InvalidAvccBase64,
+}
+
+impl std::fmt::Display for RemoteWireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FrameTooLarge { len, max } => write!(f, "remote wire frame of {len} bytes exceeds the {max} byte limit"),
+            Self::FrameTooShort { len } => write!(f, "remote wire frame of {len} bytes is too short"),
+            Self::InvalidJson { line, column } => write!(f, "remote wire message is not valid JSON for its type (line {line}, column {column})"),
+            Self::InvalidAvccBase64 => f.write_str("remote video stream header carries an avcC that is not valid base64"),
+        }
+    }
+}
+
+impl std::error::Error for RemoteWireError {}
+
+pub const WIRE_LEN_PREFIX_BYTES: usize = 4;
+
+/// `[u32 LE 길이][JSON]` — 제어 메시지와 영상 스트림 머리가 같은 모양이다(§8.2).
+pub fn encode_control_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, RemoteWireError> {
+    let body = serde_json::to_vec(message).map_err(|e| RemoteWireError::InvalidJson { line: e.line(), column: e.column() })?;
+    if body.len() > CONTROL_MESSAGE_MAX_BYTES {
+        return Err(RemoteWireError::FrameTooLarge { len: body.len(), max: CONTROL_MESSAGE_MAX_BYTES });
+    }
+    let mut frame = Vec::with_capacity(WIRE_LEN_PREFIX_BYTES + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// 본문을 읽기 **전에** 길이를 검사한다 — 상대가 적은 길이만큼 버퍼를 잡아 주지 않는다.
+pub fn control_frame_body_len(len_prefix: [u8; WIRE_LEN_PREFIX_BYTES]) -> Result<usize, RemoteWireError> {
+    let len = u32::from_le_bytes(len_prefix) as usize;
+    if len > CONTROL_MESSAGE_MAX_BYTES {
+        return Err(RemoteWireError::FrameTooLarge { len, max: CONTROL_MESSAGE_MAX_BYTES });
+    }
+    Ok(len)
+}
+
+pub fn decode_control_frame_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, RemoteWireError> {
+    serde_json::from_slice(body).map_err(|e| RemoteWireError::InvalidJson { line: e.line(), column: e.column() })
+}
+
+/// 영상 프레임의 길이 뒤 고정부 `[u8 flags(bit0=키프레임)][u32 LE ts_ms]`.
+pub const VIDEO_FRAME_META_BYTES: usize = 5;
+
+/// `[u32 LE 길이][u8 flags][u32 LE ts_ms][AVCC]` 의 길이 필드 — 길이는 고정부 5바이트를 포함한다.
+pub fn encode_video_frame_len(payload_len: usize) -> Result<[u8; WIRE_LEN_PREFIX_BYTES], RemoteWireError> {
+    if payload_len == 0 {
+        return Err(RemoteWireError::FrameTooShort { len: VIDEO_FRAME_META_BYTES });
+    }
+    if payload_len > VIDEO_FRAME_MAX_BYTES {
+        return Err(RemoteWireError::FrameTooLarge { len: payload_len, max: VIDEO_FRAME_MAX_BYTES });
+    }
+    Ok(((VIDEO_FRAME_META_BYTES + payload_len) as u32).to_le_bytes())
+}
+
+/// 길이 필드 → AVCC 바이트 수. 고정부 5바이트는 이 뒤에 따로 읽는다.
+pub fn video_frame_payload_len(len_prefix: [u8; WIRE_LEN_PREFIX_BYTES]) -> Result<usize, RemoteWireError> {
+    let len = u32::from_le_bytes(len_prefix) as usize;
+    if len <= VIDEO_FRAME_META_BYTES {
+        return Err(RemoteWireError::FrameTooShort { len });
+    }
+    let payload_len = len - VIDEO_FRAME_META_BYTES;
+    if payload_len > VIDEO_FRAME_MAX_BYTES {
+        return Err(RemoteWireError::FrameTooLarge { len: payload_len, max: VIDEO_FRAME_MAX_BYTES });
+    }
+    Ok(payload_len)
+}
+
+pub fn encode_video_frame_meta(keyframe: bool, ts_ms: u32) -> [u8; VIDEO_FRAME_META_BYTES] {
+    let ts = ts_ms.to_le_bytes();
+    [u8::from(keyframe), ts[0], ts[1], ts[2], ts[3]]
+}
+
+/// (키프레임인가, ts_ms). 모르는 flags 비트는 무시한다(마이너 호환).
+pub fn decode_video_frame_meta(meta: [u8; VIDEO_FRAME_META_BYTES]) -> (bool, u32) {
+    (meta[0] & 1 == 1, u32::from_le_bytes([meta[1], meta[2], meta[3], meta[4]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_frame_round_trips_and_never_prints_pin_or_input() {
+        let pin = ViewerToHostMessage::Pin { pin: Redacted::new("4821-zebra".into()) };
+        let frame = encode_control_frame(&pin).unwrap();
+        let len = control_frame_body_len([frame[0], frame[1], frame[2], frame[3]]).unwrap();
+        assert_eq!(len, frame.len() - WIRE_LEN_PREFIX_BYTES);
+        assert_eq!(&frame[4..], br#"{"type":"Pin","pin":"4821-zebra"}"#);
+        let back: ViewerToHostMessage = decode_control_frame_body(&frame[4..]).unwrap();
+        assert_eq!(back, pin);
+        assert!(!format!("{back:?}").contains("4821"));
+
+        let input: ViewerToHostMessage = decode_control_frame_body(
+            br#"{"type":"Input","events":[{"t":"key","code":"KeyQ","down":true},{"t":"move","x":65535,"y":0},{"t":"button","n":0,"down":true},{"t":"wheel","dx":0,"dy":-120},{"t":"pen","p":1}]}"#,
+        )
+        .unwrap();
+        let ViewerToHostMessage::Input { events } = &input else { panic!("Input 이 아니다") };
+        assert_eq!(events.expose().len(), 5);
+        assert!(events.expose()[0] == RemoteInputEvent::Key { code: "KeyQ".into(), down: true, repeat: false });
+        assert!(events.expose()[4] == RemoteInputEvent::Unknown);
+        assert!(!format!("{input:?}").contains("KeyQ"));
+        assert!(!format!("{:?}", events.expose()).contains("KeyQ"));
+
+        // 숫자로 온 PIN — serde_json 의 문구에는 그 값이 들어가므로 오류에 싣지 않는다
+        let err = decode_control_frame_body::<ViewerToHostMessage>(br#"{"type":"Pin","pin":7654321}"#).unwrap_err();
+        assert!(!format!("{err:?} {err}").contains("7654321"));
+    }
+
+    #[test]
+    fn unknown_message_types_and_values_are_tolerated() {
+        let unknown: HostToViewerMessage = decode_control_frame_body(br#"{"type":"FutureThing","x":1}"#).unwrap();
+        assert_eq!(unknown, HostToViewerMessage::Unknown);
+        let denied: HostToViewerMessage = decode_control_frame_body(br#"{"type":"Denied","reason":"quota","extra":true}"#).unwrap();
+        assert_eq!(denied, HostToViewerMessage::Denied { reason: RemoteDeniedReason::Unknown });
+        let ack = HostToViewerMessage::HelloAck {
+            minor: REMOTE_WIRE_MINOR,
+            permission: RemotePermission::Control,
+            host_os: RemoteOs::Macos,
+            displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true }],
+            notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: Some("3".into()) }],
+        };
+        let json = String::from_utf8(encode_control_frame(&ack).unwrap()[4..].to_vec()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"macos","displays":[{"id":1,"width":2560,"height":1440,"primary":true}],"notices":[{"kind":"pinFailuresSinceLastSession","detail":"3"}]}"#
+        );
+        let notice: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HostNotice","kind":"noDisplay"}"#).unwrap();
+        assert_eq!(notice, HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None }));
+    }
+
+    #[test]
+    fn frame_limits_are_enforced_before_the_body_is_read() {
+        let over = (CONTROL_MESSAGE_MAX_BYTES as u32 + 1).to_le_bytes();
+        assert!(matches!(control_frame_body_len(over), Err(RemoteWireError::FrameTooLarge { .. })));
+        assert_eq!(control_frame_body_len((CONTROL_MESSAGE_MAX_BYTES as u32).to_le_bytes()), Ok(CONTROL_MESSAGE_MAX_BYTES));
+
+        let len = encode_video_frame_len(1000).unwrap();
+        assert_eq!(video_frame_payload_len(len), Ok(1000));
+        assert_eq!(decode_video_frame_meta(encode_video_frame_meta(true, 123_456)), (true, 123_456));
+        assert_eq!(decode_video_frame_meta(encode_video_frame_meta(false, u32::MAX)), (false, u32::MAX));
+        let too_big = ((VIDEO_FRAME_MAX_BYTES + VIDEO_FRAME_META_BYTES + 1) as u32).to_le_bytes();
+        assert!(matches!(video_frame_payload_len(too_big), Err(RemoteWireError::FrameTooLarge { .. })));
+        assert!(matches!(video_frame_payload_len(5u32.to_le_bytes()), Err(RemoteWireError::FrameTooShort { .. })));
+        assert!(encode_video_frame_len(VIDEO_FRAME_MAX_BYTES + 1).is_err());
+
+        let header = RemoteVideoStreamHeader {
+            run_id: 1,
+            display_id: 0,
+            width: 8192,
+            height: 2160,
+            fps: 60,
+            rung: 0,
+            avcc: RemoteVideoStreamHeader::encode_avcc(&[1, 0x64, 0, 0x0b]),
+        };
+        assert_eq!(header.avcc_bytes().unwrap(), vec![1, 0x64, 0, 0x0b]);
+        // 뷰어가 8192 를 선언해도 절대 상한(7680)이 이긴다
+        assert!(!header.fits_viewer_limit(8192, 8192));
+        assert!(RemoteVideoStreamHeader { width: 3840, ..header.clone() }.fits_viewer_limit(VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT));
+        assert!(!RemoteVideoStreamHeader { width: 3841, ..header }.fits_viewer_limit(VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT));
+    }
+
+    #[test]
+    fn only_injectable_input_events_survive() {
+        let mut events = vec![
+            RemoteInputEvent::Key { code: "KeyA".into(), down: true, repeat: false },
+            RemoteInputEvent::Key { code: "NotAKey".into(), down: true, repeat: false },
+            RemoteInputEvent::Button { n: 4, down: true },
+            RemoteInputEvent::Button { n: 5, down: true },
+            RemoteInputEvent::Unknown,
+            RemoteInputEvent::Wheel { dx: 0, dy: 120 },
+        ];
+        let (kept, dropped) = retain_injectable_input_events(events.clone());
+        assert_eq!((kept.len(), dropped), (3, 3));
+        events.resize(INPUT_EVENTS_PER_BATCH_MAX + 10, RemoteInputEvent::Move { x: 1, y: 1 });
+        let (kept, dropped) = retain_injectable_input_events(events);
+        assert_eq!((kept.len(), dropped), (INPUT_EVENTS_PER_BATCH_MAX - 3, 13));
+    }
+}

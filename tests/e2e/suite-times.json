@@ -54,5 +54,6 @@
   "./suites/60-favorite-folders.mjs": 8,
   "./suites/61-pdf.mjs": 58.7,
   "./suites/62-pdf-annotate.mjs": 27.4,
-  "./suites/63-encoding.mjs": 0.9
+  "./suites/63-encoding.mjs": 0.9,
+  "./suites/74-remote-desktop.mjs": 70
 }

@@ -1,0 +1,37 @@
+[package]
+name = "gpv-remote-bins"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# 원격 데스크톱의 실행 파일 둘(DOCS/remote-desktop-design.md §3.1). 메인 패키지(gitpervisor)의 bin 으로 두지 않는다 —
+# 그러면 메인 패키지가 네트워크 크레이트 트리에 의존하게 되어 (1) 메인 lib 를 빌드하는 모든 빌드가 그 트리를 컴파일하고
+# (2) 메인 lib 가 바뀔 때마다 두 exe 가 다시 링크되며 (3) TLS 라이브러리의 피처가 메인 lib 쪽과 합쳐져 net exe 에
+# aws-lc 가 딸려 링크된다(M0 가 잰 'ring 만' 구성과 달라진다). 따로 빌드한다: `cargo build -p gpv-remote-bins`.
+# 산출물은 워크스페이스가 target 을 같이 쓰므로 메인 exe 옆(target/<profile>/)에 놓인다.
+
+[features]
+# 개발 전용 — 출하 빌드에 절대 넣지 않는다. 로컬 테스트 릴레이(자체 서명 · 인증서 검증 끄기)와 가짜 도우미(입력을 파일에
+# 적는다)가 컴파일된다. dev 앱 · e2e · tests/remote_processes.rs 만 켠다: `npm run build:remote-bins`.
+dev-tools = ["gpv-remote-core/dev-relay-urls", "gpv-remote-net/local-test-relay", "gpv-remote-agent/fake-agent"]
+
+[dependencies]
+gpv-remote-core = { path = "../core" }
+gpv-remote-net = { path = "../net" }
+gpv-remote-agent = { path = "../agent" }
+
+[dev-dependencies]
+serde_json = "1"
+
+# tests/remote_processes.rs 가 살아 있을 때 받아 둔 PID 로 프로세스 종료를 잰다.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+# 실제 프로세스 시험: 진짜 net·도우미 실행 파일을 로컬 테스트 릴레이 · 가짜 도우미로 띄운다 — dev 플래그가 컴파일된
+# 빌드에서만 돈다. `cargo test -p gpv-remote-bins --features dev-tools --test remote_processes -- --test-threads=1`
+[[test]]
+name = "remote_processes"
+required-features = ["dev-tools"]

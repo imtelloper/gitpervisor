@@ -1,0 +1,332 @@
+// 설정 › 원격 (DOCS/remote-desktop-design.md §9.4 — M1 유인 접속). 폼이 아닌 즉시 액션 섹션이다: 켬/끔·릴레이·
+// 기기 목록의 정본은 settings.json 이 아니라 호스트 net 의 host.json 이라(§9.4) 설정 모달의 저장/취소를 타지 않는다.
+// "내가 접속하는 PC"는 여기가 아니라 타이틀바 원격 패널에 있다 — 여기는 한 번 정하는 보안 설정만.
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Pencil, Trash2 } from "lucide-react";
+import { useState } from "react";
+
+import { fmtDateTime } from "../../../i18n/format-locale";
+import { useMessages } from "../../../i18n/ui-language";
+import { ipc, type RemoteHostPeer } from "../../../lib/ipc";
+import { isMac, isWindows } from "../../../lib/platform";
+import { parseRemoteRelayUrls, remoteIdTail } from "../../../lib/remote-pairing-ids";
+import { REMOTE_QUERY_KEYS } from "../../../stores/remote";
+import { useUi } from "../../../stores/ui";
+import { RemoteAddDeviceDialog } from "../../remote/RemoteAddDeviceDialog";
+import {
+  RemoteCopyField,
+  RemoteErrorLine,
+  remoteHeadingCls,
+  RemoteHostSessionLine,
+  RemoteQueryGate,
+  useRemoteAction,
+  useRemoteHostStatus,
+} from "../../remote/remote-panel-parts";
+import { Field, inputCls } from "./shared";
+
+const REMOTE_AUDIT_TAIL_LIMIT = 50;
+const remoteSectionBtnCls =
+  "shrink-0 rounded border border-edge px-2 py-1 text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-50";
+const remotePeerIconBtnCls = "shrink-0 rounded p-1 text-fg-dim hover:bg-raised hover:text-fg";
+
+export function RemoteSection() {
+  const msg = useMessages();
+  const t = msg.remote.settings;
+  const qc = useQueryClient();
+
+  const status = useRemoteHostStatus(2_000);
+  const config = useQuery({
+    queryKey: REMOTE_QUERY_KEYS.hostConfig,
+    queryFn: () => ipc.remoteHostConfigGet(),
+  });
+  const hostAddress = useQuery({
+    queryKey: REMOTE_QUERY_KEYS.hostAddress,
+    queryFn: () => ipc.remoteHostAddress(),
+  });
+  const peers = useQuery({
+    queryKey: REMOTE_QUERY_KEYS.hostPeers,
+    queryFn: () => ipc.remoteHostPeers(),
+  });
+  const audit = useQuery({
+    queryKey: REMOTE_QUERY_KEYS.hostAudit,
+    queryFn: () => ipc.remoteHostAuditTail(REMOTE_AUDIT_TAIL_LIMIT),
+  });
+
+  const hostAction = useRemoteAction();
+  const peerAction = useRemoteAction();
+  // null = 저장된 값을 그대로 보인다. 고치기 시작하면 2초 재조회가 입력을 덮지 않게 초안을 따로 쥔다.
+  const [relayDraft, setRelayDraft] = useState<string | null>(null);
+  const [addDeviceOpen, setAddDeviceOpen] = useState(false);
+
+  // 켬/끔·릴레이가 바뀌면 호스트 주소·allowlist 줄·접속 기록이 같이 바뀐다.
+  const reloadHostSide = () =>
+    Promise.all(
+      [
+        REMOTE_QUERY_KEYS.hostStatus,
+        REMOTE_QUERY_KEYS.hostConfig,
+        REMOTE_QUERY_KEYS.hostAddress,
+        REMOTE_QUERY_KEYS.hostAudit,
+      ].map((queryKey) => qc.invalidateQueries({ queryKey })),
+    );
+  const reloadPeers = () =>
+    Promise.all(
+      [REMOTE_QUERY_KEYS.hostPeers, REMOTE_QUERY_KEYS.hostAddress, REMOTE_QUERY_KEYS.hostAudit].map(
+        (queryKey) => qc.invalidateQueries({ queryKey }),
+      ),
+    );
+
+  const setReceiving = (enabled: boolean) =>
+    void hostAction.run(async () => {
+      await ipc.remoteHostConfigSet({ enabled });
+      await reloadHostSide();
+    });
+  const applyRelayUrls = (relayUrls: string[]) =>
+    void hostAction.run(async () => {
+      await ipc.remoteHostConfigSet({ relayUrls });
+      setRelayDraft(null);
+      await reloadHostSide();
+    });
+
+  const updatePeer = (p: RemoteHostPeer, name: string, allowControl: boolean) =>
+    void peerAction.run(async () => {
+      await ipc.remoteHostPeerUpdate(p.viewerId, name, allowControl);
+      await reloadPeers();
+    });
+  const renamePeer = (p: RemoteHostPeer) =>
+    useUi.getState().askPrompt({
+      title: t.peerRename,
+      defaultValue: p.name,
+      validate: (v) => (v.trim() ? null : t.peerRenameEmpty),
+      onConfirm: (v) => updatePeer(p, v, p.allowControl),
+    });
+  const removePeer = (p: RemoteHostPeer) =>
+    useUi.getState().askConfirm({
+      title: t.peerRemoveTitle,
+      message: t.peerRemoveMessage(p.name),
+      confirmLabel: t.peerRemove,
+      danger: true,
+      onConfirm: () =>
+        void peerAction.run(async () => {
+          await ipc.remoteHostPeerRemove(p.viewerId);
+          await reloadPeers();
+        }),
+    });
+
+  return (
+    <>
+      <div className={remoteHeadingCls}>{t.heading}</div>
+      <div className="text-[11px] text-fg-dim">{t.intro}</div>
+
+      {/* ① 켜기 + 상태 */}
+      <RemoteQueryGate query={status}>
+        {(s) => {
+          // 스위치는 "받게 돼 있거나 실제로 받고 있다"를 보인다 — 실제 수신(listening)만 보이면 켜져 있는데 못 받는
+          // 상태에서 끌 방법이 없어진다. 실제로 받고 있는지는 바로 옆 상태 줄이 말한다(§9.4).
+          const on = s.enabled || s.listening;
+          return (
+            <>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  data-gpv="remote-host-enable"
+                  checked={on}
+                  disabled={hostAction.busy}
+                  onChange={(e) => setReceiving(e.target.checked)}
+                  className="accent-accent"
+                />
+                <span>{t.enabled}</span>
+                <span
+                  data-gpv="remote-host-state"
+                  data-state={!on ? "off" : s.listening ? "listening" : "notListening"}
+                  className={`ml-2 text-[11px] ${on && !s.listening ? "text-warn" : "text-fg-dim"}`}
+                >
+                  {!on ? t.statusOff : s.listening ? t.statusListening : t.statusNotListening}
+                </span>
+              </label>
+              {on && (
+                <ul className="space-y-0.5 pl-6 text-[11px] text-fg-muted">
+                  <li className={s.relay === "connected" || s.relay === "connecting" ? "" : "text-warn"}>
+                    {t.relayState(s.relay)}
+                  </li>
+                  <li>{s.publicAddressKnown ? t.publicAddressKnown : t.publicAddressUnknown}</li>
+                  {!s.captureToolFound && <li className="text-warn">{t.captureToolMissing}</li>}
+                </ul>
+              )}
+              {s.error && <div className="text-[11px] text-warn">{s.error}</div>}
+              {s.session && (
+                <RemoteHostSessionLine
+                  text={t.sessionLine(s.session.name, s.session.permission, s.session.path)}
+                  stopLabel={t.sessionStop}
+                  sessionId={s.session.sessionId}
+                />
+              )}
+            </>
+          );
+        }}
+      </RemoteQueryGate>
+
+      {/* ② 내 릴레이 URL · 이 PC 의 주소 · allowlist 줄 */}
+      <RemoteQueryGate query={config}>
+        {(c) => {
+          const savedRelay = c.relayUrls.join(" ");
+          const relayInput = relayDraft ?? savedRelay;
+          const relayUrls = parseRemoteRelayUrls(relayInput);
+          return (
+            <Field label={t.relayLabel} hint={t.relayHint}>
+              <div className="flex gap-2">
+                <input
+                  data-gpv="remote-relay-input"
+                  value={relayInput}
+                  onChange={(e) => setRelayDraft(e.target.value)}
+                  placeholder="https://"
+                  spellCheck={false}
+                  className={`${inputCls} font-mono text-[11px]`}
+                />
+                <button
+                  data-gpv="remote-relay-apply"
+                  disabled={!relayUrls || relayUrls.join(" ") === savedRelay || hostAction.busy}
+                  onClick={() => relayUrls && applyRelayUrls(relayUrls)}
+                  className={remoteSectionBtnCls}
+                >
+                  {t.relayApply}
+                </button>
+              </div>
+              {!relayUrls && <div className="mt-1 text-[11px] text-warn">{t.relayInvalid}</div>}
+            </Field>
+          );
+        }}
+      </RemoteQueryGate>
+      {hostAction.error && <RemoteErrorLine text={msg.remote.actionFailed(hostAction.error)} />}
+      <RemoteQueryGate query={hostAddress}>
+        {(a) => (
+          <>
+            <Field label={t.addressLabel} hint={a.address ? t.addressHint : undefined}>
+              {a.address ? (
+                <RemoteCopyField value={a.address} gpv="remote-host-address" />
+              ) : (
+                <div className="text-[11px] text-fg-dim">{t.addressMissing}</div>
+              )}
+            </Field>
+            {a.allowlistLine && (
+              <Field label={t.allowlistLabel} hint={t.allowlistHint}>
+                <RemoteCopyField value={a.allowlistLine} gpv="remote-host-allowlist" />
+              </Field>
+            )}
+          </>
+        )}
+      </RemoteQueryGate>
+
+      {/* ③ 이 PC 에 접속할 수 있는 기기 */}
+      <div className="flex items-center border-t border-edge pt-3">
+        <span className={remoteHeadingCls}>{t.peersHeading}</span>
+        <div className="flex-1" />
+        <button
+          data-gpv="remote-add-device-open"
+          onClick={() => setAddDeviceOpen(true)}
+          className={remoteSectionBtnCls}
+        >
+          {t.addDevice}
+        </button>
+      </div>
+      <RemoteQueryGate query={peers}>
+        {(list) =>
+          list.length === 0 ? (
+            <div className="text-[11px] text-fg-dim">{t.peersEmpty}</div>
+          ) : (
+            <div className="space-y-1.5">
+              {list.map((p) => (
+                <div
+                  key={p.viewerId}
+                  data-gpv="remote-peer-row"
+                  data-viewer-id={p.viewerId}
+                  className="flex items-center gap-2 rounded border border-edge px-2 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate">{p.name}</div>
+                    <div className="truncate text-[11px] text-fg-dim">
+                      <span className="font-mono">{t.peerIdTail(remoteIdTail(p.viewerId))}</span>
+                      {" · "}
+                      {p.lastConnectedAtMs === null
+                        ? msg.remote.neverConnected
+                        : msg.remote.lastConnected(fmtDateTime(new Date(p.lastConnectedAtMs)))}
+                    </div>
+                  </div>
+                  <label
+                    title={t.peerAllowControlTitle}
+                    className="flex shrink-0 items-center gap-1 text-[12px]"
+                  >
+                    <input
+                      type="checkbox"
+                      data-gpv="remote-peer-allow-control"
+                      checked={p.allowControl}
+                      disabled={peerAction.busy}
+                      onChange={(e) => updatePeer(p, p.name, e.target.checked)}
+                      className="accent-accent"
+                    />
+                    {t.peerAllowControl}
+                  </label>
+                  <button
+                    data-gpv="remote-peer-rename"
+                    onClick={() => renamePeer(p)}
+                    title={t.peerRename}
+                    className={remotePeerIconBtnCls}
+                  >
+                    <Pencil size={13} />
+                  </button>
+                  <button
+                    data-gpv="remote-peer-remove"
+                    onClick={() => removePeer(p)}
+                    title={t.peerRemove}
+                    className={`${remotePeerIconBtnCls} hover:text-danger`}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )
+        }
+      </RemoteQueryGate>
+      {peerAction.error && <RemoteErrorLine text={msg.remote.actionFailed(peerAction.error)} />}
+
+      {/* ⑤ 접속 기록 */}
+      <div className={`border-t border-edge pt-3 ${remoteHeadingCls}`}>{t.auditHeading}</div>
+      <RemoteQueryGate query={audit}>
+        {(entries) =>
+          entries.length === 0 ? (
+            <div className="text-[11px] text-fg-dim">{t.auditEmpty}</div>
+          ) : (
+            <div
+              data-gpv="remote-audit"
+              className="max-h-48 space-y-0.5 overflow-y-auto rounded border border-edge bg-base px-2 py-1.5 text-[11px]"
+            >
+              {entries.map((entry, i) => (
+                // 같은 ms 에 두 줄이 찍힐 수 있어 순번을 같이 쓴다(목록은 통째로 갈아 끼워질 뿐 재정렬되지 않는다).
+                <div key={`${entry.atMs}-${i}`} className="flex gap-2">
+                  <span className="shrink-0 font-mono text-fg-dim">
+                    {fmtDateTime(new Date(entry.atMs))}
+                  </span>
+                  <span className="min-w-0 break-words text-fg-muted">
+                    {msg.remote.auditLine(entry)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )
+        }
+      </RemoteQueryGate>
+
+      {/* 승인 창과 같은 문장을 그대로 보인다 — 한계를 설정 화면에서 먼저 알 수 있어야 한다(§10). */}
+      <div className={`border-t border-edge pt-3 ${remoteHeadingCls}`}>{t.limitsHeading}</div>
+      <ul data-gpv="remote-limits" className="list-disc space-y-1 pl-4 text-[11px] text-fg-muted">
+        <li className="text-warn">{msg.remote.controlWeight}</li>
+        <li>{t.limitViewLeaks}</li>
+        <li>{t.limitTraces}</li>
+        <li>{t.limitCommon}</li>
+        <li>{isWindows ? t.limitWindows : isMac ? t.limitMac : t.limitLinux}</li>
+      </ul>
+
+      {addDeviceOpen && <RemoteAddDeviceDialog onClose={() => setAddDeviceOpen(false)} />}
+    </>
+  );
+}

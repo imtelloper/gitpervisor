@@ -8,6 +8,7 @@ import {
   Camera,
   Code2,
   Palette,
+  ScreenShare,
   SlidersHorizontal,
   Sparkles,
   TerminalSquare,
@@ -17,6 +18,7 @@ import {
 import type { Messages } from "../../i18n/messages";
 import { settingsText } from "../../i18n/text-settings";
 import type { Settings } from "../../lib/ipc";
+import { isRemoteFeatureVisible } from "../../lib/remote-availability";
 
 export type SettingsCategory =
   | "general"
@@ -27,7 +29,8 @@ export type SettingsCategory =
   | "notify"
   | "ai"
   | "maintenance"
-  | "update";
+  | "update"
+  | "remote";
 
 /** 라벨은 카탈로그 `settings.categoryLabel[id]` — 언어가 실행 중에 바뀌므로 여기 담지 않는다. */
 export const CATEGORIES: { id: SettingsCategory; icon: LucideIcon }[] = [
@@ -40,6 +43,9 @@ export const CATEGORIES: { id: SettingsCategory; icon: LucideIcon }[] = [
   { id: "maintenance", icon: Wrench },
   { id: "ai", icon: Sparkles },
   { id: "update", icon: ArrowUpCircle },
+  // 원격 데스크톱은 세 OS 호스트가 다 될 때까지 릴리스 빌드에 드러내지 않는다(remote-availability.ts).
+  // 보안 설정이 Settings(settings.json)에 없어서(설계 §9.4) SETTINGS_INDEX 에는 항목이 없다.
+  ...(isRemoteFeatureVisible() ? [{ id: "remote" as const, icon: ScreenShare }] : []),
 ];
 
 /** 카탈로그 `settings.search`의 키 — 항목의 label·keywords가 사는 곳. */

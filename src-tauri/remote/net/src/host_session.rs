@@ -1,0 +1,648 @@
+//! 수락한 연결 하나의 일생(설계서 §5.2 의 2~5번 줄, §8): Hello → 승인 대기 → 도우미 시작 → 영상·입력 중계 → 종료 정리.
+//!
+//! 판단은 여기서 하지 않는다. 누구를 받을지는 코어(`host_runtime`)가 `HostPolicy` 에 묻고, 뷰어가 보낸 메시지를 어떻게
+//! 다룰지는 `host::route_viewer_message` 가 정한다 — 이 파일은 그 결과를 스트림과 도우미 링크로 옮긴다.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpv_remote_core::avc::avc_stream_shape;
+use gpv_remote_core::host_control_messages::RemoteHostSession;
+use gpv_remote_core::local_frame::{AgentToNetMessage, NetToAgentMessage};
+use gpv_remote_core::quality_ladder::{QualityAckSample, QualityLadder, QualityLadderDecision};
+use gpv_remote_core::redacted::Redacted;
+use gpv_remote_core::wire::{
+    encode_control_frame, encode_video_frame_len, encode_video_frame_meta, HostToViewerMessage, RemoteConnectionPath, RemoteDeniedReason, RemoteOs, RemotePermission,
+    RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, HELLO_TIMEOUT_MS, REMOTE_WIRE_MINOR,
+};
+use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::host::{route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow, HostViewerMessageAction, ViewerKey};
+use crate::host_agent_link::{
+    end_agent_session, send_to_agent, session_end_reason_reported_by_agent, spawn_agent_frame_reader, AgentLinkWriter, CaptureRunItem, CaptureRunSplitter, HostAgentEvent,
+    HostAgentLauncher, HostAgentLink,
+};
+use crate::host_instance_pid::HostInstancePid;
+use crate::net_endpoint::selected_connection_path;
+use crate::remote_frame_io::{open_local_link, read_control_message, write_control_message, write_frame_bytes};
+
+/// 도우미가 뜨고(버전 교환) 디스플레이 목록을 보내기까지. 목록이 안 오면 빈 목록으로 진행한다.
+pub const AGENT_READY_TIMEOUT_MS: u64 = 3_000;
+/// 영상 송신 대기 프레임 상한(60fps 로 2초). 차면 그 실행을 버리고 캡쳐를 다시 띄운다 — P 프레임만 골라 버릴 수는 없다.
+pub const VIDEO_SEND_QUEUE_FRAMES: usize = 120;
+/// 마지막 메시지(`Bye` · `Denied`)가 상대에 닿기를 기다리는 기한.
+pub const LAST_MESSAGE_FLUSH_TIMEOUT_MS: u64 = 1_000;
+const SESSION_PATH_POLL_MS: u64 = 1_000;
+const VIEWER_MESSAGE_QUEUE: usize = 64;
+
+pub(crate) enum HostEvent {
+    /// 핸드셰이크 뒤의 정본 검사: TLS 가 인증한 키가 페어 목록에 있는가.
+    Authenticated { viewer: ViewerKey, paired: oneshot::Sender<bool> },
+    /// 뷰어의 `Hello`. 답(거절 · 승인 · 종료)은 `commands` 로 간다.
+    Hello { conn_serial: u64, viewer: ViewerKey, want: RemotePermission, commands: mpsc::UnboundedSender<HostConnCommand> },
+    PathChanged { conn_serial: u64, path: RemoteConnectionPath },
+    /// `Hello` 를 보낸 연결은 끝날 때 반드시 이것을 보낸다.
+    ConnectionFinished { conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath> },
+    ApprovalExpired { request_id: String },
+}
+
+pub(crate) enum HostConnCommand {
+    Deny(RemoteDeniedReason),
+    /// 정본 검사에서 걸렸다 — 메시지 0개로 끊는다.
+    CloseSilently,
+    Grant(RemoteHostSession),
+    End(RemoteSessionEndReason),
+}
+
+pub(crate) struct HostConnectionContext {
+    pub conn_serial: u64,
+    pub events: mpsc::UnboundedSender<HostEvent>,
+    pub agent_launcher: HostAgentLauncher,
+    pub app_version: String,
+    pub instance_pid: Arc<Mutex<Option<HostInstancePid>>>,
+}
+
+fn close_connection_now(conn: &Connection) {
+    conn.close(VarInt::from_u32(0), b"");
+}
+
+/// 마지막 메시지가 상대에 닿은 뒤에 닫는다. 곧바로 close 하면 아직 보내지 못한 스트림 데이터가 버려진다 —
+/// 그리고 세션 종료의 정본은 QUIC close 가 아니라 이 메시지다(M0: 릴레이가 죽은 직결 세션에서 close 가 상대에 닿지 않았다).
+pub(crate) async fn close_after_last_message(conn: &Connection, mut control_tx: SendStream) {
+    if control_tx.finish().is_ok() {
+        // 기한을 넘기면 그냥 닫는다 — 상대가 사라진 경우다
+        let _flushed_or_timed_out = tokio::time::timeout(Duration::from_millis(LAST_MESSAGE_FLUSH_TIMEOUT_MS), control_tx.stopped()).await;
+    }
+    close_connection_now(conn);
+}
+
+/// 제어 스트림을 읽어 채널로 옮긴다. 스트림이 끝나거나 규약을 어기면(256KiB 초과 · JSON 아님) 채널이 닫힌다.
+fn spawn_viewer_message_reader(mut control_rx: RecvStream) -> mpsc::Receiver<ViewerToHostMessage> {
+    let (messages_tx, messages_rx) = mpsc::channel(VIEWER_MESSAGE_QUEUE);
+    tokio::spawn(async move {
+        while let Ok(Some(message)) = read_control_message::<_, ViewerToHostMessage>(&mut control_rx).await {
+            if messages_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    messages_rx
+}
+
+pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: Incoming) {
+    // 핸드셰이크가 끝난 연결만 받는다 — 0-RTT 는 받지 않는다(M0 N6). 기한이 없으면 첫 패킷만 보내고 멈춘 상대가 QUIC 의
+    // idle timeout(30초)까지 연결 자리를 쥔다. 핸드셰이크 실패는 흔하다(끊김 · 스캐너) — 적지 않는다.
+    let hello_wait = Duration::from_millis(HELLO_TIMEOUT_MS);
+    let Ok(Ok(conn)) = tokio::time::timeout(hello_wait, incoming).await else { return };
+    let viewer: ViewerKey = *conn.remote_id().as_bytes();
+    let (paired_tx, paired_rx) = oneshot::channel();
+    if ctx.events.send(HostEvent::Authenticated { viewer, paired: paired_tx }).is_err() || !paired_rx.await.unwrap_or(false) {
+        close_connection_now(&conn);
+        return;
+    }
+
+    let Ok(Ok((control_tx, mut control_rx))) = tokio::time::timeout(hello_wait, conn.accept_bi()).await else {
+        close_connection_now(&conn);
+        return;
+    };
+    let hello = tokio::time::timeout(hello_wait, read_control_message::<_, ViewerToHostMessage>(&mut control_rx)).await;
+    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, want, .. }))) = hello else {
+        close_connection_now(&conn);
+        return;
+    };
+    // 제어가 영상에 밀리지 않게 한다(§8.1)
+    if let Err(e) = control_tx.set_priority(1) {
+        eprintln!("remote-net: control stream priority could not be set: {e}");
+    }
+
+    let (commands_tx, commands) = mpsc::unbounded_channel();
+    if ctx.events.send(HostEvent::Hello { conn_serial: ctx.conn_serial, viewer, want, commands: commands_tx }).is_err() {
+        close_connection_now(&conn);
+        return;
+    }
+    let viewer_messages = spawn_viewer_message_reader(control_rx);
+    let (reason, path) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, minor).await;
+    // 코어가 이미 끝났으면 받을 곳이 없다 — 프로세스가 내려가는 중이다
+    let _core_gone = ctx.events.send(HostEvent::ConnectionFinished { conn_serial: ctx.conn_serial, reason, path });
+}
+
+async fn host_connection_after_hello(
+    ctx: &HostConnectionContext,
+    conn: &Connection,
+    mut control_tx: SendStream,
+    mut viewer_messages: mpsc::Receiver<ViewerToHostMessage>,
+    mut commands: mpsc::UnboundedReceiver<HostConnCommand>,
+    viewer_minor: u16,
+) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>) {
+    // 승인 대기. 이 동안 온 입력은 route_viewer_message 가 버린다
+    let mut input_rate = HostInputRateWindow::default();
+    let session = loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(HostConnCommand::Grant(session)) => break session,
+                Some(HostConnCommand::Deny(reason)) => {
+                    if write_control_message(&mut control_tx, &HostToViewerMessage::Denied { reason }).await.is_ok() {
+                        close_after_last_message(conn, control_tx).await;
+                    } else {
+                        close_connection_now(conn);
+                    }
+                    return (RemoteSessionEndReason::HostStopped, None);
+                }
+                Some(HostConnCommand::CloseSilently | HostConnCommand::End(_)) | None => {
+                    close_connection_now(conn);
+                    return (RemoteSessionEndReason::HostStopped, None);
+                }
+            },
+            message = viewer_messages.recv() => {
+                let action = message.map(|message| route_viewer_message(HostConnectionStage::AwaitingApproval, message, &mut input_rate, 0));
+                match action {
+                    None | Some(HostViewerMessageAction::ViewerLeft) => {
+                        close_connection_now(conn);
+                        return (RemoteSessionEndReason::ViewerLeft, None);
+                    }
+                    Some(HostViewerMessageAction::ReplyPong { nonce }) => {
+                        if write_control_message(&mut control_tx, &HostToViewerMessage::Pong { nonce }).await.is_err() {
+                            close_connection_now(conn);
+                            return (RemoteSessionEndReason::ConnectionLost, None);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    };
+    run_host_session(ctx, conn, control_tx, viewer_messages, commands, session, viewer_minor).await
+}
+
+/// 영상 쓰기 태스크로 가는 것. 이미 와이어 모양으로 인코딩돼 있다.
+enum HostVideoOut {
+    RunStart { run_id: u32, header_frame: Vec<u8> },
+    Frame { run_id: u32, frame: Vec<u8> },
+}
+
+/// 죽은 실행이면(`dead_before` 가 이 실행을 넘어섰으면) 쓰던 것을 버리고 false. 쓰기가 실패해도 false.
+async fn write_video_bytes(stream: &mut SendStream, bytes: &[u8], dead_before: &mut watch::Receiver<u32>, run_id: u32) -> bool {
+    let written = {
+        let write = write_frame_bytes(stream, bytes);
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                result = &mut write => break result.is_ok(),
+                changed = dead_before.changed() => {
+                    if changed.is_err() || run_id < *dead_before.borrow() {
+                        break false;
+                    }
+                }
+            }
+        }
+    };
+    if !written {
+        // 버퍼째 버린다(재전송 없음 — §8.1). 이미 닫힌 스트림이면 할 일이 없다
+        let _already_closed = stream.reset(VarInt::from_u32(0));
+    }
+    written
+}
+
+/// 실행의 스트림을 연다. 뷰어가 단방향 스트림 한도를 주지 않으면 `open_uni` 는 끝나지 않는다 — 그 실행이 죽으면
+/// (`dead_before` 가 넘어서면) 기다리기를 그만둔다. 아니면 쓰기 태스크가 여기 묶여 송신 대기가 비워지지 않고, 그 뒤의 실행이
+/// 전부 "대기가 찼다 → 캡쳐를 다시 띄운다"로 끝난다. Ok(None) = 실행이 죽었다, Err = 연결이 끝났다.
+async fn open_video_run_stream(conn: &Connection, dead_before: &mut watch::Receiver<u32>, run_id: u32) -> Result<Option<SendStream>, ()> {
+    let opening = conn.open_uni();
+    tokio::pin!(opening);
+    loop {
+        tokio::select! {
+            opened = &mut opening => return opened.map(Some).map_err(|_| ()),
+            changed = dead_before.changed() => {
+                // 보내는 쪽(세션 루프)이 사라졌다 = 세션이 끝났다
+                if changed.is_err() {
+                    return Err(());
+                }
+                if run_id < *dead_before.borrow() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// 인코더 실행 1회 = 단방향 스트림 1개(§8.1). 큐가 밀려도 세션 루프(입력·종료)는 막히지 않게 따로 돈다.
+async fn write_host_video_runs(conn: Connection, mut queue: mpsc::Receiver<HostVideoOut>, mut dead_before: watch::Receiver<u32>) {
+    let mut open: Option<(u32, SendStream)> = None;
+    while let Some(item) = queue.recv().await {
+        match item {
+            HostVideoOut::RunStart { run_id, header_frame } => {
+                if let Some((_, mut previous)) = open.take() {
+                    let _already_closed = previous.reset(VarInt::from_u32(0));
+                }
+                if run_id < *dead_before.borrow() {
+                    continue;
+                }
+                let mut stream = match open_video_run_stream(&conn, &mut dead_before, run_id).await {
+                    Ok(Some(stream)) => stream,
+                    Ok(None) => continue,
+                    // 연결이 끝났으면 열리지 않는다 — 세션 루프가 제어 스트림에서 그것을 본다
+                    Err(()) => break,
+                };
+                if let Err(e) = stream.set_priority(-1) {
+                    eprintln!("remote-net: video stream priority could not be set: {e}");
+                }
+                if write_video_bytes(&mut stream, &header_frame, &mut dead_before, run_id).await {
+                    open = Some((run_id, stream));
+                }
+            }
+            HostVideoOut::Frame { run_id, frame } => {
+                // 머리를 쓰지 못한 실행 · 이미 버린 실행의 프레임은 갈 곳이 없다
+                let Some((_, stream)) = open.as_mut().filter(|(open_run, _)| *open_run == run_id) else { continue };
+                let alive = run_id >= *dead_before.borrow();
+                if !alive {
+                    let _already_closed = stream.reset(VarInt::from_u32(0));
+                }
+                if !alive || !write_video_bytes(stream, &frame, &mut dead_before, run_id).await {
+                    open = None;
+                }
+            }
+        }
+    }
+    if let Some((_, mut stream)) = open {
+        let _already_closed = stream.reset(VarInt::from_u32(0));
+    }
+}
+
+/// 캡쳐 실행과 영상 스트림의 대응, 품질 사다리.
+struct HostVideoRelay {
+    splitter: CaptureRunSplitter,
+    ladder: QualityLadder,
+    queue: mpsc::Sender<HostVideoOut>,
+    dead_before: watch::Sender<u32>,
+    display_id: u32,
+    run_id: u32,
+    run_open: bool,
+    /// 이 실행에서 도우미가 마지막으로 넘긴 프레임의 시각 — 사다리의 "호스트 최신 캡쳐 시각".
+    latest_ts_ms: u32,
+    capturing: bool,
+    restart_gate: HostCaptureRestartGate,
+    started: Instant,
+}
+
+impl HostVideoRelay {
+    /// 지금 실행을 버린다: 쓰던 스트림은 reset 되고, 파이프에 남은 그 실행의 조각은 프레임이 되지 않는다.
+    fn abandon_run(&mut self) {
+        self.splitter.discard_until_next_run();
+        self.run_open = false;
+        // 받는 쪽(쓰기 태스크)이 끝났으면 연결이 끝난 것이다
+        let _writer_gone = self.dead_before.send(self.run_id + 1);
+    }
+
+    fn session_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    async fn stop_capture(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
+        if self.capturing {
+            send_to_agent(agent, &NetToAgentMessage::CaptureStop).await?;
+            self.capturing = false;
+        }
+        self.abandon_run();
+        Ok(())
+    }
+
+    /// 뷰어의 `Pause`: 멈추고, 미뤄 둔 시작도 거둔다.
+    async fn pause_capture(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
+        self.restart_gate.cancel_start();
+        self.stop_capture(agent).await
+    }
+
+    /// 품질 단이 바뀌었거나 · 뷰어가 `Resume` 을 보냈거나 · 송신이 밀렸다 → 새 실행(새 스트림 · 새 키프레임).
+    /// 셋 다 뷰어가 일으킬 수 있어서 재시작은 전부 여기를 지난다: 멈춤은 지금, 시작은 `restart_gate` 가 허락할 때.
+    async fn restart_capture(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
+        self.stop_capture(agent).await?;
+        self.restart_gate.want_start();
+        self.start_capture_if_due(agent).await
+    }
+
+    /// 미뤄 둔 시작을 내보낸다. 세션 루프가 1초마다(경로 폴링) 부른다.
+    async fn start_capture_if_due(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
+        if self.restart_gate.take_due_start(self.session_ms()) {
+            send_to_agent(agent, &NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: self.ladder.rung() }).await?;
+            self.capturing = true;
+        }
+        Ok(())
+    }
+
+    /// 돌려주는 값이 true 면 송신 대기가 찼다 — 부르는 쪽이 캡쳐를 다시 띄운다.
+    fn relay_capture_chunk(&mut self, chunk: &[u8]) -> bool {
+        for item in self.splitter.feed(chunk) {
+            let out = match item {
+                CaptureRunItem::RunStarted { avcc } => {
+                    let shape = match avc_stream_shape(&avcc) {
+                        Ok(shape) => shape,
+                        Err(e) => {
+                            eprintln!("remote-net: capture run started with an avcC that cannot be read: {e}");
+                            self.abandon_run();
+                            return false;
+                        }
+                    };
+                    self.run_id += 1;
+                    self.latest_ts_ms = 0;
+                    let header = RemoteVideoStreamHeader {
+                        run_id: self.run_id,
+                        display_id: self.display_id,
+                        width: shape.picture.width,
+                        height: shape.picture.height,
+                        fps: shape.picture.fps,
+                        rung: self.ladder.rung(),
+                        avcc: RemoteVideoStreamHeader::encode_avcc(&avcc),
+                    };
+                    let Ok(header_frame) = encode_control_frame(&header) else {
+                        eprintln!("remote-net: video stream header of run {} does not fit a control frame", self.run_id);
+                        self.abandon_run();
+                        return false;
+                    };
+                    self.run_open = true;
+                    HostVideoOut::RunStart { run_id: self.run_id, header_frame }
+                }
+                CaptureRunItem::Frame { keyframe, ts_ms, data } if self.run_open => {
+                    // 빈 프레임은 FLV 파서가 내보내지 않고 4MiB 초과는 파서의 태그 상한이 막는다 — 여기 오면 규약 안이다
+                    let Ok(len) = encode_video_frame_len(data.len()) else { continue };
+                    self.latest_ts_ms = ts_ms;
+                    let mut frame = Vec::with_capacity(len.len() + 5 + data.len());
+                    frame.extend_from_slice(&len);
+                    frame.extend_from_slice(&encode_video_frame_meta(keyframe, ts_ms));
+                    frame.extend_from_slice(&data);
+                    HostVideoOut::Frame { run_id: self.run_id, frame }
+                }
+                CaptureRunItem::Frame { .. } => continue,
+                CaptureRunItem::RunBroken(e) => {
+                    eprintln!("remote-net: capture output of run {} is not valid FLV, dropping the run: {e}", self.run_id);
+                    self.abandon_run();
+                    return false;
+                }
+            };
+            match self.queue.try_send(out) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => return true,
+                // 쓰기 태스크가 끝났다 = 연결이 끝났다. 세션 루프가 곧 본다
+                Err(TrySendError::Closed(_)) => return false,
+            }
+        }
+        false
+    }
+
+    fn send_queue_frames(&self) -> u32 {
+        (self.queue.max_capacity() - self.queue.capacity()) as u32
+    }
+
+    /// 뷰어의 `VideoAck` 하나 = 사다리 표본 하나(§6.7). 지난 실행에 대한 Ack 는 버린다.
+    fn on_video_ack(&mut self, run_id: u32, last_ts_ms: u32, decode_queue: u32) -> QualityLadderDecision {
+        if !self.run_open || run_id != self.run_id {
+            return QualityLadderDecision::Hold;
+        }
+        self.ladder.on_ack_sample(QualityAckSample {
+            at_ms: self.session_ms(),
+            delay_ms: self.latest_ts_ms.saturating_sub(last_ts_ms),
+            send_queue_frames: self.send_queue_frames(),
+            decode_queue,
+        })
+    }
+}
+
+fn note_agent_pid(ctx: &HostConnectionContext, agent: Option<(u32, &std::path::Path)>) {
+    let mut instance_pid = ctx.instance_pid.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(instance_pid) = instance_pid.as_mut() {
+        if let Err(e) = instance_pid.set_agent(agent) {
+            eprintln!("remote-net: host.pid could not be updated: {e}");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_session(
+    ctx: &HostConnectionContext,
+    conn: &Connection,
+    mut control_tx: SendStream,
+    mut viewer_messages: mpsc::Receiver<ViewerToHostMessage>,
+    mut commands: mpsc::UnboundedReceiver<HostConnCommand>,
+    session: RemoteHostSession,
+    viewer_minor: u16,
+) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>) {
+    let stage = HostConnectionStage::InSession { permission: session.permission };
+    if write_control_message(&mut control_tx, &HostToViewerMessage::Granted { permission: session.permission }).await.is_err() {
+        close_connection_now(conn);
+        return (RemoteSessionEndReason::ConnectionLost, None);
+    }
+
+    // 도우미는 세션이 시작될 때 띄운다. 캡쳐는 HelloAck 뒤에만 시작한다(§5.2 5번 줄)
+    let ready_wait = Duration::from_millis(AGENT_READY_TIMEOUT_MS);
+    let started_agent = async {
+        let HostAgentLink { mut reader, mut writer, child } = (ctx.agent_launcher)().map_err(|e| format!("agent could not be started: {e}"))?;
+        note_agent_pid(ctx, child.as_ref().and_then(|child| Some((child.process.id()?, child.exe.as_path()))));
+        let opened = tokio::time::timeout(ready_wait, open_local_link(&mut reader, &mut writer, &ctx.app_version)).await;
+        let start = NetToAgentMessage::SessionStart { label: session.name.clone(), permission: session.permission, unattended: false };
+        let failure = match opened {
+            Ok(Ok(())) => send_to_agent(&mut writer, &start).await.err().map(|e| format!("agent link write failed: {e}")),
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some(format!("agent did not send its version within {AGENT_READY_TIMEOUT_MS}ms")),
+        };
+        match failure {
+            None => Ok((reader, writer, child)),
+            Some(failure) => {
+                if let Some(mut child) = child {
+                    // 링크가 서지 않은 도우미는 정리할 세션도 없다
+                    if let Err(e) = child.process.kill().await {
+                        eprintln!("remote-net: killing agent {} failed: {e}", child.exe.display());
+                    }
+                }
+                note_agent_pid(ctx, None);
+                Err(failure)
+            }
+        }
+    };
+    let (agent_reader, mut agent, agent_child) = match started_agent.await {
+        Ok(agent) => agent,
+        Err(failure) => {
+            eprintln!("remote-net: session {} ended before it started: {failure}", session.session_id);
+            if write_control_message(&mut control_tx, &HostToViewerMessage::Bye { reason: RemoteSessionEndReason::CaptureFailed }).await.is_ok() {
+                close_after_last_message(conn, control_tx).await;
+            } else {
+                close_connection_now(conn);
+            }
+            return (RemoteSessionEndReason::CaptureFailed, None);
+        }
+    };
+    let mut agent_events = spawn_agent_frame_reader(agent_reader);
+
+    // 디스플레이 목록(HelloAck 에 싣는다)을 기다린다. 그 사이의 통지도 HelloAck 에 같이 싣는다
+    let mut displays = Vec::new();
+    let mut notices = Vec::new();
+    let mut agent_alive = true;
+    // 도우미가 스스로 세션을 끝내며 보고한 사유 — 있으면 그것이 이 세션의 종료 사유이고, 끝낼 때 다시 묻지 않는다
+    let mut agent_own_end_reason = None;
+    let ready_deadline = tokio::time::Instant::now() + ready_wait;
+    loop {
+        match tokio::time::timeout_at(ready_deadline, agent_events.recv()).await {
+            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::Displays { displays: reported }))) => {
+                displays = reported;
+                break;
+            }
+            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::Notice(notice)))) => notices.push(notice),
+            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::SessionEnded { reason, .. }))) => {
+                agent_own_end_reason = Some(session_end_reason_reported_by_agent(reason));
+                break;
+            }
+            Ok(None) => {
+                agent_alive = false;
+                break;
+            }
+            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::CaptureExited { .. }) | HostAgentEvent::Video(_))) => {}
+            Err(_) => {
+                eprintln!("remote-net: agent sent no display list within {AGENT_READY_TIMEOUT_MS}ms, continuing without one");
+                break;
+            }
+        }
+    }
+
+    let (video_queue, video_queue_rx) = mpsc::channel(VIDEO_SEND_QUEUE_FRAMES);
+    let (dead_before, dead_before_rx) = watch::channel(0);
+    let video_writer = tokio::spawn(write_host_video_runs(conn.clone(), video_queue_rx, dead_before_rx));
+    let mut video = HostVideoRelay {
+        splitter: CaptureRunSplitter::new(),
+        ladder: QualityLadder::new(),
+        queue: video_queue,
+        dead_before,
+        display_id: displays.iter().find(|display| display.primary).or(displays.first()).map_or(0, |display| display.id),
+        run_id: 0,
+        run_open: false,
+        latest_ts_ms: 0,
+        capturing: false,
+        restart_gate: HostCaptureRestartGate::default(),
+        started: Instant::now(),
+    };
+
+    let mut last_path = None;
+    let reason = 'session: {
+        if let Some(reason) = agent_own_end_reason {
+            break 'session reason;
+        }
+        if !agent_alive {
+            break 'session RemoteSessionEndReason::CaptureFailed;
+        }
+        let hello_ack = HostToViewerMessage::HelloAck { minor: viewer_minor.min(REMOTE_WIRE_MINOR), permission: session.permission, host_os: RemoteOs::current(), displays, notices };
+        if write_control_message(&mut control_tx, &hello_ack).await.is_err() {
+            break 'session RemoteSessionEndReason::ConnectionLost;
+        }
+        if video.restart_capture(&mut agent).await.is_err() {
+            break 'session RemoteSessionEndReason::CaptureFailed;
+        }
+
+        let mut input_rate = HostInputRateWindow::default();
+        let mut path_poll = tokio::time::interval(Duration::from_millis(SESSION_PATH_POLL_MS));
+        loop {
+            // 도우미 링크에 쓰다 실패 = 도우미가 죽었다, 제어 스트림에 쓰다 실패 = 뷰어가 사라졌다
+            let (agent_write, viewer_write): (std::io::Result<()>, std::io::Result<()>) = tokio::select! {
+                command = commands.recv() => match command {
+                    Some(HostConnCommand::End(reason)) => break 'session reason,
+                    // 코어가 사라졌다 = 프로세스가 내려가는 중
+                    None => break 'session RemoteSessionEndReason::HostShutdown,
+                    Some(HostConnCommand::Grant(_) | HostConnCommand::Deny(_) | HostConnCommand::CloseSilently) => (Ok(()), Ok(())),
+                },
+                message = viewer_messages.recv() => {
+                    // Bye 없이 스트림이 끝났다
+                    let Some(message) = message else { break 'session RemoteSessionEndReason::ConnectionLost };
+                    match route_viewer_message(stage, message, &mut input_rate, video.session_ms()) {
+                        HostViewerMessageAction::Inject { events, .. } => (send_to_agent(&mut agent, &NetToAgentMessage::Inject { events: Redacted::new(events) }).await, Ok(())),
+                        HostViewerMessageAction::ReleaseAll => (send_to_agent(&mut agent, &NetToAgentMessage::ReleaseAll).await, Ok(())),
+                        HostViewerMessageAction::VideoAck { run_id, last_ts_ms, decode_queue } => match video.on_video_ack(run_id, last_ts_ms, decode_queue) {
+                            QualityLadderDecision::Hold => (Ok(()), Ok(())),
+                            QualityLadderDecision::StepDown | QualityLadderDecision::StepUp => (video.restart_capture(&mut agent).await, Ok(())),
+                        },
+                        HostViewerMessageAction::Pause => (video.pause_capture(&mut agent).await, Ok(())),
+                        // 디코더 오류에서 되살아나는 길이기도 하다: 뷰어가 Pause → Resume 을 보내면 새 실행의 머리와 키프레임이 간다(M0 V4)
+                        HostViewerMessageAction::Resume => (video.restart_capture(&mut agent).await, Ok(())),
+                        HostViewerMessageAction::ReplyPong { nonce } => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Pong { nonce }).await),
+                        HostViewerMessageAction::ViewerLeft => break 'session RemoteSessionEndReason::ViewerLeft,
+                        HostViewerMessageAction::InputDiscarded { .. } | HostViewerMessageAction::Ignore => (Ok(()), Ok(())),
+                    }
+                },
+                event = agent_events.recv() => match event {
+                    None => break 'session RemoteSessionEndReason::CaptureFailed,
+                    Some(HostAgentEvent::Video(chunk)) => {
+                        if video.relay_capture_chunk(&chunk) {
+                            eprintln!("remote-net: video send queue is full ({VIDEO_SEND_QUEUE_FRAMES} frames), restarting the capture run");
+                            (video.restart_capture(&mut agent).await, Ok(()))
+                        } else {
+                            (Ok(()), Ok(()))
+                        }
+                    }
+                    Some(HostAgentEvent::Message(AgentToNetMessage::Notice(notice))) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::HostNotice(notice)).await),
+                    // 캡쳐 자식이 죽었다 — 다시 띄우는 것은 도우미의 감독 루프다(§6.9). 새 실행의 머리가 올 때까지 버린다
+                    Some(HostAgentEvent::Message(AgentToNetMessage::CaptureExited { .. })) => {
+                        video.abandon_run();
+                        (Ok(()), Ok(()))
+                    }
+                    // 청하지 않은 SessionEnded = 도우미가 스스로 세션을 끝냈다(마지막 인코더 후보까지 실패 · 배너를 복구하지 못함).
+                    // 사유는 도우미가 실어 보낸다 — 여기서 추정하지 않는다
+                    Some(HostAgentEvent::Message(AgentToNetMessage::SessionEnded { reason, .. })) => {
+                        let reason = session_end_reason_reported_by_agent(reason);
+                        agent_own_end_reason = Some(reason);
+                        break 'session reason;
+                    }
+                    // 세션 중의 디스플레이 변화를 뷰어에 알리는 메시지는 아직 없다(SelectDisplay 와 같이 M2)
+                    Some(HostAgentEvent::Message(AgentToNetMessage::Displays { .. })) => (Ok(()), Ok(())),
+                },
+                _ = path_poll.tick() => {
+                    if let Some((path, _)) = selected_connection_path(conn) {
+                        if last_path != Some(path) {
+                            last_path = Some(path);
+                            let _core_gone = ctx.events.send(HostEvent::PathChanged { conn_serial: ctx.conn_serial, path });
+                        }
+                    }
+                    // ponytail: 미룬 시작은 이 1초 틱에 나간다(최소 간격 + 최대 1초 늦음). 더 촘촘해야 하면 전용 타이머를 select 에 둔다
+                    (video.start_capture_if_due(&mut agent).await, Ok(()))
+                }
+            };
+            if agent_write.is_err() {
+                break 'session RemoteSessionEndReason::CaptureFailed;
+            }
+            if viewer_write.is_err() {
+                break 'session RemoteSessionEndReason::ConnectionLost;
+            }
+        }
+    };
+
+    // 뷰어에는 Bye, 도우미에는 SessionEnd — 서로 기다리지 않게 같이 한다
+    video.abandon_run();
+    let farewell = async {
+        let viewer_already_gone = matches!(reason, RemoteSessionEndReason::ViewerLeft | RemoteSessionEndReason::ConnectionLost);
+        // 읽지 않는 뷰어 때문에 종료가 늘어지지 않게, 작별 인사는 짧은 기한 안에서만 한다
+        let bye = HostToViewerMessage::Bye { reason };
+        let said_bye = !viewer_already_gone && matches!(tokio::time::timeout(Duration::from_millis(LAST_MESSAGE_FLUSH_TIMEOUT_MS), write_control_message(&mut control_tx, &bye)).await, Ok(Ok(())));
+        if said_bye {
+            close_after_last_message(conn, control_tx).await;
+        } else {
+            close_connection_now(conn);
+        }
+    };
+    let (_, _locked) = tokio::join!(farewell, end_agent_session(agent, &mut agent_events, agent_child, agent_own_end_reason.is_none().then_some(reason)));
+    note_agent_pid(ctx, None);
+    drop(video);
+    if let Err(e) = video_writer.await {
+        eprintln!("remote-net: video writer task of session {} ended abnormally: {e}", session.session_id);
+    }
+    (reason, last_path)
+}
+
+#[cfg(test)]
+mod tests {
+    /// 구조 규칙: 핸드셰이크는 기한 안에서만 기다린다. 멈춘 핸드셰이크를 만들려면 QUIC Initial 을 손으로 짜야 해서 동작으로는
+    /// 재지 못한다 — 소스를 읽어 단언한다.
+    #[test]
+    fn the_handshake_is_awaited_only_under_a_deadline() {
+        let source = include_str!("host_session.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        let code: Vec<&str> = production.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+        assert!(code.iter().any(|line| line.contains("tokio::time::timeout(hello_wait, incoming)")), "the handshake wait lost its deadline");
+        assert!(code.iter().all(|line| !line.contains("incoming.await")), "the handshake is awaited without a deadline");
+    }
+}

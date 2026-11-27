@@ -35,7 +35,9 @@ export function currentMessages(): Messages {
   return useUiLanguage.getState().messages;
 }
 
-function applyLocale(locale: Locale): void {
+// 밖에서 부르는 곳은 원격 뷰어 창 하나다 — 그 창은 `ui_language_resolved` 를 부를 수 없어(remote_viewer_* 만 허용)
+// `initUiLanguage` 대신 `remote_viewer_bootstrap` 이 준 언어를 여기로 넣는다.
+export function applyLocale(locale: Locale): void {
   document.documentElement.lang = locale;
   setCurrentLocale(locale);
   if (useUiLanguage.getState().locale === locale) return;

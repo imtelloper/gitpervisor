@@ -2695,6 +2695,68 @@ export const ipc = {
   reportSet: (key: string, record: ReportRecord) =>
     callMutating<void>("report_set", { key, record }),
   reportDelete: (key: string) => callMutating<void>("report_delete", { key }),
+
+  // ---- 원격 데스크톱 (DOCS/remote-desktop-design.md §9.2 — M1 유인 접속) ----
+  // 뷰어 쪽(내가 접속하는 PC) — 전부 로컬 조회·저장이고 네트워크를 타지 않는다.
+  remoteViewerIdentity: () => call<string>("remote_viewer_identity"),
+  remoteViewerHosts: () => call<RemoteViewerHost[]>("remote_viewer_hosts"),
+  // 같은 호스트가 이미 저장돼 있으면 이름·릴레이를 덮어쓰고 그 항목을 돌려준다(오류 아님).
+  remoteViewerAddHost: (address: string, name: string) =>
+    callMutating<RemoteViewerHost>("remote_viewer_add_host", { address, name }),
+  remoteViewerEditHost: (hostId: string, name: string, relayUrls: string[]) =>
+    callMutating<RemoteViewerHost>("remote_viewer_edit_host", { hostId, name, relayUrls }),
+  remoteViewerForgetHost: (hostId: string) =>
+    callMutating<void>("remote_viewer_forget_host", { hostId }),
+  // 뷰어 창(싱글턴 라벨 "remote-viewer") — 이미 떠 있으면 그 창을 앞으로. origin 전달은 openSysmonWindow 와 같다.
+  openRemoteViewerWindow: (hostId: string, want: RemotePermission) =>
+    callMutating<void>("open_remote_viewer_window", { origin: window.location.origin, hostId, want }),
+  // ---- 뷰어 창(라벨 "remote-viewer") 안에서만 부른다 — 그 창은 remote_viewer_* 커맨드만 부를 수 있다(§9.3) ----
+  remoteViewerBootstrap: () => call<RemoteViewerBootstrap>("remote_viewer_bootstrap"),
+  // 접속 대상은 인자로 받지 않는다 — 메인 창이 open_remote_viewer_window 로 정한 것에 Rust 가 묶어 둔다.
+  // Channel 은 **호출마다 새로** 만든다(다시 접속도) — 같은 Channel 을 두 번 넘기면 메시지가 조용히 영구 정지한다(CLAUDE.md).
+  // 메시지 하나 = [u8 종류][본문]. 푸는 곳은 lib/remote-video-decoder.ts 의 parseRemoteViewerLinkMessage.
+  remoteViewerConnect: (onLinkMessage: (message: ArrayBuffer) => void) => {
+    const onMessage = new Channel<ArrayBuffer>();
+    onMessage.onmessage = onLinkMessage;
+    return callMutating<void>("remote_viewer_connect", { onMessage });
+  },
+  // 초당 수십 회 경로다 — call(같은 인자를 합치고 재시도한다)도 callMutating(호출마다 180초 타이머를 남긴다)도 쓰지 않는다.
+  remoteViewerInput: (events: RemoteInputEvent[]) => invoke<void>("remote_viewer_input", { events }),
+  remoteViewerFramesDone: (
+    bytes: number,
+    lastDrawn: RemoteViewerLastDrawnFrame | null,
+    decodeQueue: number,
+  ) => invoke<void>("remote_viewer_frames_done", { bytes, lastDrawn, decodeQueue }),
+  remoteViewerReleaseAll: () => callMutating<void>("remote_viewer_release_all", {}),
+  remoteViewerPause: () => callMutating<void>("remote_viewer_pause", {}),
+  // 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 디코더 오류 복구도 pause → resume 이다.
+  remoteViewerResume: () => callMutating<void>("remote_viewer_resume", {}),
+  remoteViewerSelectDisplay: (displayId: number) =>
+    callMutating<void>("remote_viewer_select_display", { displayId }),
+  // 접속이 없어도 오류가 아니다(이미 끊긴 뒤의 정리 호출).
+  remoteViewerDisconnect: () => callMutating<void>("remote_viewer_disconnect", {}),
+  // 창 플러그인의 close 를 쓰지 않는다 — 그 권한은 라벨 인자로 다른 창(메인)도 닫을 수 있다.
+  remoteViewerCloseWindow: () => callMutating<void>("remote_viewer_close_window", {}),
+  // 호스트 쪽(이 PC 를 받게 하기). 상태 줄이 2초마다 다시 묻는다 — 재시도는 다음 주기가 한다.
+  remoteHostStatus: () => call<RemoteHostStatus>("remote_host_status", {}, { attempts: 1 }),
+  remoteHostConfigGet: () => call<RemoteHostConfig>("remote_host_config_get"),
+  remoteHostConfigSet: (patch: RemoteHostConfigPatch) =>
+    callMutating<void>("remote_host_config_set", { patch }),
+  remoteHostAddress: () => call<RemoteHostAddress>("remote_host_address"),
+  remoteHostPeers: () => call<RemoteHostPeer[]>("remote_host_peers"),
+  remoteHostPeerAdd: (viewerId: string, name: string, allowControl: boolean) =>
+    callMutating<RemoteHostPeer>("remote_host_peer_add", { viewerId, name, allowControl }),
+  remoteHostPeerUpdate: (viewerId: string, name: string, allowControl: boolean) =>
+    callMutating<RemoteHostPeer>("remote_host_peer_update", { viewerId, name, allowControl }),
+  remoteHostPeerRemove: (viewerId: string) =>
+    callMutating<void>("remote_host_peer_remove", { viewerId }),
+  remoteHostSessionDecide: (requestId: string, decision: RemoteApprovalDecision) =>
+    callMutating<void>("remote_host_session_decide", { requestId, decision }),
+  // sessionId 가 지금 세션과 다르면 no-op — 늦은 클릭이 그 사이 새로 붙은 세션을 끊지 않게.
+  remoteHostSessionStop: (sessionId: string) =>
+    callMutating<void>("remote_host_session_stop", { sessionId }),
+  remoteHostAuditTail: (limit: number) =>
+    call<RemoteAuditEntry[]>("remote_host_audit_tail", { limit }),
 };
 
 // ---- 로컬 LLM 타입 (llm/acquire.rs · chat.rs, 태스크 59) ----
@@ -2981,3 +3043,249 @@ export interface ReportRecord {
 }
 
 export type ReportMap = Record<string, ReportRecord>;
+
+// ---- 원격 데스크톱 타입 (DOCS/remote-desktop-design.md §9.2 — M1 유인 접속) ----
+// Rust serde 구조체가 원본이고 같은 작업에서 맞춘다(camelCase). 시각은 전부 epoch ms.
+// ID 문자열은 사람이 옮기는 표기 그대로다 — 뷰어 ID `gpv-rv1:…`, 호스트 주소 `gpv-rh1:…`(§5.1).
+
+/** 뷰어가 요청하고 호스트가 허락하는 권한. */
+export type RemotePermission = "view" | "control";
+
+/** 호스트의 승인 창 응답. */
+export type RemoteApprovalDecision = RemotePermission | "reject";
+
+export type RemoteRelayState = "notConfigured" | "connecting" | "connected" | "failed";
+
+/** 그 세션의 경로 — 홀펀칭이 서면 direct, 못 서면 호스트 릴레이가 암호문을 중계한다. */
+export type RemoteConnectionPath = "direct" | "relayed";
+
+/** 뷰어가 저장해 둔 호스트(`remote-hosts.json`). */
+export interface RemoteViewerHost {
+  /** 호스트 EndpointId 의 base64url — 목록의 키. */
+  hostId: string;
+  /** 내가 붙인 이름(상대에게서 받지 않는다). */
+  name: string;
+  /** 호스트 주소에 실려 온, 또는 내가 고친 릴레이 URL(1~2개). */
+  relayUrls: string[];
+  addedAtMs: number;
+  lastConnectedAtMs: number | null;
+}
+
+/** 이 PC 에 지금 들어와 있는 수신 세션(동시에 하나). */
+export interface RemoteHostSession {
+  sessionId: string;
+  viewerId: string;
+  /** 호스트 사용자가 그 기기에 붙인 이름. */
+  name: string;
+  permission: RemotePermission;
+  startedAtMs: number;
+  /** 아직 판정 전이면 null. */
+  path: RemoteConnectionPath | null;
+}
+
+/** `remote_host_status` · 이벤트 `remote://host-status` — 저장된 값이 아니라 **지금 실제 상태**. */
+export interface RemoteHostStatus {
+  /** `host.json` 의 enabled(켬/끔의 정본). */
+  enabled: boolean;
+  /** 엔드포인트가 실제로 떠서 받고 있는가. 스위치 옆 상태 줄이 이 값을 보인다(스위치 자체는 enabled || listening). */
+  listening: boolean;
+  relay: RemoteRelayState;
+  /** 직접 연결(홀펀칭)에 필요한 공인 주소를 확인했는가. */
+  publicAddressKnown: boolean;
+  /** 화면 캡쳐 도구(ffmpeg, Linux Wayland 는 gst-launch)가 있는가. */
+  captureToolFound: boolean;
+  session: RemoteHostSession | null;
+  /** 지금 미결인 승인 요청 — `remote://host-approval` 이벤트를 놓친 창(리로드 직후)이 승인 창을 되살리는 데 쓴다. */
+  pendingApproval: RemoteHostApprovalRequest | null;
+  /** 켜져 있는데 못 받는 사유·릴레이가 거절한 사유 — 현재 UI 언어의 문구. 없으면 null. */
+  error: string | null;
+}
+
+/** `remote_host_config_get` — 호스트 net 의 `host.json` 에서 사용자가 고치는 값(켬/끔은 `RemoteHostStatus.enabled`). */
+export interface RemoteHostConfig {
+  /** 내 릴레이 URL(보통 1개, 서버 이전 중에만 2개). 비어 있으면 이 PC 는 원격에서 접속되지 않는다. */
+  relayUrls: string[];
+}
+
+/** `remote_host_config_set` — 준 필드만 바꾼다. 켜기와 릴레이 변경은 권한을 올리는 변경(§5.7)이라 `BUSY` 로 거절될 수 있다. */
+export interface RemoteHostConfigPatch {
+  enabled?: boolean;
+  relayUrls?: string[];
+}
+
+/** `remote_host_address` — 호스트 키나 릴레이 URL 이 아직 없으면 둘 다 null. */
+export interface RemoteHostAddress {
+  /** 뷰어에 붙여 넣을 이 PC 의 호스트 주소. */
+  address: string | null;
+  /** 릴레이 설정에 넣는 `access.allowlist = [...]` 한 줄(이 PC + 등록한 기기 전부). */
+  allowlistLine: string | null;
+}
+
+/** 이 PC 에 접속을 요청할 수 있게 등록한 기기. */
+export interface RemoteHostPeer {
+  /** 뷰어 ID 문자열 — 목록의 키. */
+  viewerId: string;
+  name: string;
+  /** 꺼져 있으면 승인 창이 [제어 허용]을 내놓지 않는다(백엔드도 거절한다). */
+  allowControl: boolean;
+  addedAtMs: number;
+  lastConnectedAtMs: number | null;
+}
+
+/** 이벤트 `remote://host-approval` 의 payload — 미결 요청이 사라지면(응답·시간 초과·상대가 끊음) null 이 온다. */
+export interface RemoteHostApprovalRequest {
+  requestId: string;
+  viewerId: string;
+  name: string;
+  want: RemotePermission;
+  /** 그 기기의 `RemoteHostPeer.allowControl`. */
+  allowControl: boolean;
+  /** 이 기기에 제어를 한 번도 허용한 적이 없다 — [제어 허용]을 10초 묶는다(§5.4). */
+  firstControlApproval: boolean;
+  /** 이 시각이 지나면 호스트 net 이 스스로 거절한다. */
+  expiresAtMs: number;
+}
+
+export type RemoteSessionEndReason =
+  | "hostStopped"
+  | "viewerLeft"
+  | "connectionLost"
+  | "peerRemoved"
+  | "hostDisabled"
+  | "hostShutdown"
+  /** PIN 을 통과한 무인 기기에 밀려남(§5.2). */
+  | "preempted"
+  /** 마지막 인코더 후보까지 연속 실패(§6.9). */
+  | "captureFailed"
+  /** 이 앱이 모르는 사유 — 더 새 버전의 상대가 보낸 값(Rust `#[serde(other)]`). */
+  | "unknown";
+
+// ---- 뷰어 창(라벨 "remote-viewer") ----
+// 아래 모양의 정본은 Rust `remote/core` 의 serde 타입이다(wire.rs · local_frame.rs) — 여기서 새 모양을 만들지 않는다.
+
+export type RemoteOs = "windows" | "macos" | "linux";
+
+export type RemoteDeniedReason = "busy" | "rejected" | "timeout" | "noUi" | "unknown";
+
+/** 제어가 안 닿거나 품질이 내려간 호스트 상태(§7.5). */
+export type RemoteHostNoticeKind =
+  | "elevatedWindow"
+  | "secureDesktop"
+  | "permissionNeeded"
+  | "unlocking"
+  | "needsLocalConsent"
+  | "locked"
+  | "noDisplay"
+  | "awaitingHostConfirm"
+  /** `detail` = 내려간 뒤의 인코더 이름. */
+  | "encoderFallback"
+  | "captureToolMissing"
+  /** `detail` = 지난 접속 이후 PIN 실패 횟수. */
+  | "pinFailuresSinceLastSession"
+  | "unknown";
+
+export interface RemoteHostNotice {
+  kind: RemoteHostNoticeKind;
+  /** 상대가 준 문구 — Rust 가 `sanitize_peer_text` 를 거쳐 넘기고 화면은 텍스트로만 그린다. */
+  detail?: string;
+}
+
+export interface RemoteDisplay {
+  id: number;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+/** Rust `RemoteInputEvent`(태그 `t`). `code` 는 W3C `KeyboardEvent.code`, x·y 는 지금 보이는 원격 화면 기준 0~65535. */
+export type RemoteInputEvent =
+  | { t: "key"; code: string; down: boolean; repeat: boolean }
+  | { t: "move"; x: number; y: number }
+  /** `n` = DOM `MouseEvent.button`(0 왼쪽 · 1 가운데 · 2 오른쪽 · 3 뒤로 · 4 앞으로). */
+  | { t: "button"; n: number; down: boolean }
+  /** 휠 한 칸 = 120, 부호는 DOM `WheelEvent` 와 같다(dy > 0 = 아래로). */
+  | { t: "wheel"; dx: number; dy: number };
+
+/** 캡쳐 run 하나의 머리 — 인코더 실행 1회 = run 1개. `avcc` 는 base64. */
+export interface RemoteVideoStreamHeader {
+  runId: number;
+  displayId: number;
+  width: number;
+  height: number;
+  fps: number;
+  rung: number;
+  avcc: string;
+}
+
+export type RemoteViewerDisconnectReason =
+  /** 이 창이 끊었다(`remote_viewer_disconnect`). */
+  | { kind: "stopped" }
+  | { kind: "denied"; reason: RemoteDeniedReason }
+  | { kind: "bye"; reason: RemoteSessionEndReason }
+  /** 호스트가 메시지 없이 끊었다 — 이 기기가 호스트의 기기 목록에 없다(§5.1). */
+  | { kind: "unknownToHost" }
+  | { kind: "relayRefused" }
+  | { kind: "protocolViolation" }
+  | { kind: "connectionLost" };
+
+export type RemoteViewerLinkState =
+  | { phase: "connecting" }
+  | { phase: "pinRequired"; attemptsLeft: number }
+  | { phase: "awaitingApproval" }
+  | {
+      phase: "connected";
+      minor: number;
+      permission: RemotePermission;
+      hostOs: RemoteOs;
+      displays: RemoteDisplay[];
+      notices: RemoteHostNotice[];
+    }
+  | { phase: "disconnected"; reason: RemoteViewerDisconnectReason };
+
+/** `remote_viewer_connect` 의 Channel 에 종류 1(JSON)로 오는 메시지 — Rust `ViewerNetToGuiMessage`. */
+export type ViewerNetToGuiMessage =
+  | { type: "State"; state: RemoteViewerLinkState }
+  | { type: "Path"; path: RemoteConnectionPath; rttMs: number }
+  | ({ type: "VideoHeader" } & RemoteVideoStreamHeader)
+  | ({ type: "Notice" } & RemoteHostNotice);
+
+/** `remote_viewer_bootstrap` — 뷰어 창은 일반 커맨드를 못 부르므로 화면을 그리는 데 필요한 것을 전부 여기서 받는다. */
+export interface RemoteViewerBootstrap {
+  uiLanguage: UiLocale;
+  theme: ThemeId;
+  /** 접속 대상에 내가 붙인 이름(`RemoteViewerHost.name`). */
+  hostName: string;
+  /** 메인 창이 고른 요청 권한. 허락된 권한은 `RemoteViewerLinkState` 의 connected 에 온다. */
+  want: RemotePermission;
+  /** 호스트에 선언한 최대 해상도 — 이보다 큰 프레임이 디코더에서 나오면 뷰어 창이 스스로 끊는다. */
+  maxWidth: number;
+  maxHeight: number;
+}
+
+/** `remote_viewer_frames_done` 에 싣는, 마지막으로 그린 프레임 — 호스트의 품질 판단(VideoAck)에 쓰인다. */
+export interface RemoteViewerLastDrawnFrame {
+  runId: number;
+  tsMs: number;
+}
+
+/** `remote_host_audit_tail` 의 한 줄(최신이 먼저) — net 은 문구를 만들지 않고 코드로 올린다(§9.5). */
+export type RemoteAuditEntry = { atMs: number } & (
+  | { kind: "peerAdded"; name: string; viewerId: string; allowControl: boolean }
+  | { kind: "peerUpdated"; name: string; viewerId: string; allowControl: boolean }
+  | { kind: "peerRemoved"; name: string; viewerId: string }
+  /** 등록되지 않은 키의 접속 — 잡음으로 기록을 밀어내지 못하게 건수로 뭉친다. */
+  | { kind: "unknownKeyRefused"; count: number }
+  | { kind: "sessionStarted"; name: string; viewerId: string; permission: RemotePermission }
+  | {
+      kind: "sessionEnded";
+      name: string;
+      viewerId: string;
+      permission: RemotePermission;
+      durationMs: number;
+      reason: RemoteSessionEndReason;
+      path: RemoteConnectionPath | null;
+    }
+  | { kind: "hostEnabled" }
+  | { kind: "hostDisabled" }
+  | { kind: "relayChanged"; relayUrls: string[] }
+);

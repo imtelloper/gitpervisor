@@ -1,0 +1,404 @@
+//! 원격 데스크톱(remote_host_link.rs · remote_viewer_link.rs · commands/remote.rs) 문구 — 호스트 net 프로세스 · 수신 상태 ·
+//! 거절된 요청 · 뷰어 쪽 저장소 · 뷰어 창과 뷰어 net 프로세스 · 승인 요청 알림 —
+//! 문구 하나 = 함수 하나, 모든 `Lang`을 `match`로 적는다(DOCS/i18n-design.md §4.4).
+//!
+//! net·도우미는 문구를 만들지 않는다(설계서 §9.5 — 서비스 계정에는 UI 언어가 없다). 코드(enum)로 올라온 실패를
+//! 여기서 문장으로 바꾼다. 용어는 프런트 `src/i18n/text-remote.ts` 와 같다.
+
+use super::{lang, Lang};
+use std::fmt::Display;
+
+fn with_remote_target(text: &str, target: Option<&str>) -> String {
+    match target {
+        Some(target) => format!("{text}: {target}"),
+        None => text.to_string(),
+    }
+}
+
+// ── 호스트 net 프로세스(remote_host_link.rs) ─────────────────────────────────
+
+pub fn remote_binary_missing(path: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 구성 요소를 찾을 수 없습니다 — 앱을 다시 설치하세요: {path}"),
+        Lang::En => format!("A remote access component is missing — reinstall the app: {path}"),
+    }
+}
+
+/// 디버그 빌드 전용 — 두 실행 파일은 메인 패키지와 따로 빌드한다(remote/bins). 없는 것은 설치가 깨진 것이 아니다.
+pub fn remote_binary_not_built(path: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 구성 요소가 아직 빌드되지 않았습니다 — 저장소 루트에서 `npm run build:remote-bins` 를 실행한 뒤 다시 시도하세요: {path}"),
+        Lang::En => format!("The remote access components are not built yet — run `npm run build:remote-bins` in the repository root and try again: {path}"),
+    }
+}
+
+pub fn remote_binary_copy_failed(dir: &dyn Display, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 구성 요소를 복사하지 못했습니다({dir}): {err}"),
+        Lang::En => format!("Could not copy the remote access components ({dir}): {err}"),
+    }
+}
+
+pub fn remote_state_dir_unusable(dir: &dyn Display, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 상태 폴더를 만들지 못했습니다({dir}): {err}"),
+        Lang::En => format!("Could not create the remote access state folder ({dir}): {err}"),
+    }
+}
+
+pub fn remote_e2e_tools_not_built() -> &'static str {
+    match lang() {
+        Lang::Ko => {
+            "GPV_REMOTE_E2E=1 인데 이 빌드에는 원격 테스트 도구(remote-dev-tools 피처)가 없습니다 — \
+             실제 화면과 입력을 건드리지 않도록 원격 수신 프로세스를 시작하지 않습니다"
+        }
+        Lang::En => {
+            "GPV_REMOTE_E2E=1 is set but this build lacks the remote test tools (remote-dev-tools feature) — \
+             the remote receiving process is not started so the real screen and input stay untouched"
+        }
+    }
+}
+
+pub fn remote_host_net_spawn_failed(path: &dyn Display, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 수신 프로세스를 시작하지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not start the remote receiving process ({path}): {err}"),
+    }
+}
+
+pub fn remote_host_net_version_mismatch(theirs: &str, ours: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 수신 프로세스의 버전({theirs})이 앱({ours})과 다릅니다 — 앱을 다시 설치하세요"),
+        Lang::En => format!("The remote receiving process is version {theirs} but the app is {ours} — reinstall the app"),
+    }
+}
+
+pub fn remote_host_net_no_handshake(secs: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 수신 프로세스가 {secs}초 안에 시작을 알리지 않았습니다"),
+        Lang::En => format!("The remote receiving process did not report ready within {secs} s"),
+    }
+}
+
+pub fn remote_host_net_bad_handshake(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 수신 프로세스의 첫 응답을 읽지 못했습니다: {err}"),
+        Lang::En => format!("Could not read the first message of the remote receiving process: {err}"),
+    }
+}
+
+pub fn remote_host_net_exited() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 수신 프로세스가 응답하기 전에 종료됐습니다",
+        Lang::En => "The remote receiving process exited before it answered",
+    }
+}
+
+pub fn remote_host_net_send_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 수신 프로세스에 요청을 보내지 못했습니다: {err}"),
+        Lang::En => format!("Could not send the request to the remote receiving process: {err}"),
+    }
+}
+
+pub fn remote_host_net_reply_timed_out(secs: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 수신 프로세스가 {secs}초 안에 응답하지 않았습니다"),
+        Lang::En => format!("The remote receiving process did not answer within {secs} s"),
+    }
+}
+
+pub fn remote_host_net_keeps_failing(failures: u32, retry_secs: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 수신 프로세스가 연달아 {failures}번 실패했습니다 — {retry_secs}초 뒤에 다시 시도할 수 있습니다"),
+        Lang::En => format!("The remote receiving process failed {failures} times in a row — you can retry in {retry_secs} s"),
+    }
+}
+
+pub fn remote_host_net_unexpected_reply(request: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 수신 프로세스가 {request} 요청에 맞지 않는 응답을 보냈습니다"),
+        Lang::En => format!("The remote receiving process sent a reply that does not match the {request} request"),
+    }
+}
+
+pub fn remote_app_shutting_down() -> &'static str {
+    match lang() {
+        Lang::Ko => "앱을 종료하는 중이라 원격 접속 요청을 처리하지 않습니다",
+        Lang::En => "The app is shutting down — remote access requests are no longer handled",
+    }
+}
+
+// ── 수신 상태(RemoteHostStatus.error — 켜져 있는데 못 받는 사유) ─────────────
+
+pub fn remote_listen_endpoint_bind_failed() -> &'static str {
+    match lang() {
+        Lang::Ko => "네트워크 소켓을 열지 못해 접속을 받을 수 없습니다",
+        Lang::En => "Could not open a network socket — this PC cannot receive connections",
+    }
+}
+
+pub fn remote_listen_relay_unreachable() -> &'static str {
+    match lang() {
+        Lang::Ko => "릴레이에 연결할 수 없습니다 — 릴레이 URL과 네트워크를 확인하세요",
+        Lang::En => "Cannot reach the relay — check the relay URL and your network",
+    }
+}
+
+pub fn remote_listen_relay_refused() -> &'static str {
+    match lang() {
+        Lang::Ko => "릴레이가 이 PC를 받아 주지 않습니다 — 릴레이의 allowlist 에 아래 줄을 넣고 릴레이를 다시 시작하세요",
+        Lang::En => "The relay does not accept this PC — add the line below to the relay's allowlist and restart the relay",
+    }
+}
+
+pub fn remote_listen_state_store_unusable() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 접속 상태 파일을 읽거나 쓰지 못해 접속을 받을 수 없습니다",
+        Lang::En => "Could not read or write the remote access state files — this PC cannot receive connections",
+    }
+}
+
+// ── 호스트 net 이 거절한 요청(HostControlFailureCode) ────────────────────────
+// target 은 무엇에 대한 실패인지(기기의 뷰어 ID 끝자리 · 승인 요청 · 릴레이 URL · 파일 이름)다.
+
+pub fn remote_host_request_not_found(target: Option<&str>) -> String {
+    with_remote_target(
+        match lang() {
+            Lang::Ko => "대상을 찾을 수 없습니다 — 이미 삭제됐거나 요청이 끝났습니다",
+            Lang::En => "Not found — it was already removed or the request has ended",
+        },
+        target,
+    )
+}
+
+pub fn remote_host_request_already_exists(target: Option<&str>) -> String {
+    with_remote_target(
+        match lang() {
+            Lang::Ko => "이미 등록된 기기입니다",
+            Lang::En => "This device is already added",
+        },
+        target,
+    )
+}
+
+pub fn remote_host_request_busy() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 접속 중이거나 제어 세션이 끝난 지 10분이 지나지 않아 지금은 바꿀 수 없습니다",
+        Lang::En => "This cannot be changed during a remote session or within 10 minutes after a control session ends",
+    }
+}
+
+pub fn remote_host_request_permission_denied(target: Option<&str>) -> String {
+    with_remote_target(
+        match lang() {
+            Lang::Ko => "허용되지 않은 요청입니다 — 이 기기는 제어 허용이 꺼져 있습니다",
+            Lang::En => "Not allowed — control is turned off for this device",
+        },
+        target,
+    )
+}
+
+pub fn remote_host_request_unsupported() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 수신 프로세스가 지원하지 않는 요청입니다",
+        Lang::En => "The remote receiving process does not support this request",
+    }
+}
+
+pub fn remote_host_request_invalid_viewer_id(target: Option<&str>) -> String {
+    with_remote_target(
+        match lang() {
+            Lang::Ko => "뷰어 ID 형식이 올바르지 않습니다 — gpv-rv1: 로 시작하는 문자열을 그대로 붙여 넣으세요",
+            Lang::En => "Not a valid viewer ID — paste the string starting with gpv-rv1: as is",
+        },
+        target,
+    )
+}
+
+pub fn remote_host_request_invalid_relay_url(target: Option<&str>) -> String {
+    with_remote_target(
+        match lang() {
+            Lang::Ko => "릴레이 URL 형식이 올바르지 않습니다 — https://호스트 형식만 받습니다(포트는 443, 경로 없음)",
+            Lang::En => "Not a valid relay URL — only https://host is accepted (port 443, no path)",
+        },
+        target,
+    )
+}
+
+pub fn remote_host_request_io_failed(target: Option<&str>) -> String {
+    with_remote_target(
+        match lang() {
+            Lang::Ko => "원격 접속 상태 파일을 읽거나 쓰지 못했습니다",
+            Lang::En => "Could not read or write the remote access state files",
+        },
+        target,
+    )
+}
+
+// ── 뷰어 쪽 저장소(commands/remote.rs — 내가 접속하는 PC) ────────────────────
+
+pub fn remote_viewer_hosts_label() -> &'static str {
+    match lang() {
+        Lang::Ko => "저장된 PC 목록",
+        Lang::En => "saved PC list",
+    }
+}
+
+pub fn remote_host_address_invalid(detail: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("호스트 주소 형식이 올바르지 않습니다 — gpv-rh1: 로 시작하는 문자열을 그대로 붙여 넣으세요({detail})"),
+        Lang::En => format!("Not a valid host address — paste the string starting with gpv-rh1: as is ({detail})"),
+    }
+}
+
+pub fn remote_relay_urls_invalid(detail: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("릴레이 URL 형식이 올바르지 않습니다 — https://호스트 형식으로 최대 2개까지 받습니다({detail})"),
+        Lang::En => format!("Not a valid relay URL — up to two https://host URLs are accepted ({detail})"),
+    }
+}
+
+pub fn remote_saved_host_not_found(host_id_tail: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("저장된 PC를 찾을 수 없습니다 — 이미 삭제됐습니다: …{host_id_tail}"),
+        Lang::En => format!("Saved PC not found — it was already deleted: …{host_id_tail}"),
+    }
+}
+
+pub fn remote_viewer_id_unavailable(detail: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("이 기기의 뷰어 ID를 확인하지 못했습니다: {detail}"),
+        Lang::En => format!("Could not determine this device's viewer ID: {detail}"),
+    }
+}
+
+pub fn remote_viewer_id_timed_out(secs: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("{secs}초 안에 끝나지 않았습니다"),
+        Lang::En => format!("did not finish within {secs} s"),
+    }
+}
+
+pub fn remote_saved_host_unusable(detail: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("저장된 PC의 주소를 쓸 수 없습니다 — 삭제하고 호스트 주소를 다시 추가하세요({detail})"),
+        Lang::En => format!("The saved PC's address is not usable — delete it and add the host address again ({detail})"),
+    }
+}
+
+// ── 뷰어 창 · 뷰어 net 프로세스(remote_viewer_link.rs — 내가 다른 PC 에 접속) ──
+
+pub fn remote_viewer_window_title(host_name: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 — {host_name}"),
+        Lang::En => format!("Remote — {host_name}"),
+    }
+}
+
+pub fn remote_viewer_window_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 창을 열지 못했습니다: {err}"),
+        Lang::En => format!("Could not open the remote window: {err}"),
+    }
+}
+
+pub fn remote_viewer_window_close_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 창을 닫지 못했습니다: {err}"),
+        Lang::En => format!("Could not close the remote window: {err}"),
+    }
+}
+
+pub fn remote_viewer_connect_cancelled() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 창이 닫혔거나 접속할 PC가 바뀌어 이 접속을 시작하지 않습니다",
+        Lang::En => "The remote window was closed or its target PC changed — this connection is not started",
+    }
+}
+
+pub fn remote_viewer_no_target() -> &'static str {
+    match lang() {
+        Lang::Ko => "접속할 PC가 정해지지 않았습니다 — 원격 패널에서 다시 접속하세요",
+        Lang::En => "No PC is selected to connect to — connect again from the Remote panel",
+    }
+}
+
+pub fn remote_viewer_command_not_allowed(command: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 창에서는 쓸 수 없는 기능입니다: {command}"),
+        Lang::En => format!("This feature is not available in the remote window: {command}"),
+    }
+}
+
+pub fn remote_viewer_connect_wrong_window() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 접속은 원격 창에서만 시작할 수 있습니다",
+        Lang::En => "A remote connection can only be started from the remote window",
+    }
+}
+
+pub fn remote_viewer_not_connected() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 PC에 연결돼 있지 않습니다",
+        Lang::En => "Not connected to a remote PC",
+    }
+}
+
+pub fn remote_viewer_net_spawn_failed(path: &dyn Display, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 프로세스를 시작하지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not start the remote connection process ({path}): {err}"),
+    }
+}
+
+pub fn remote_viewer_net_version_mismatch(theirs: &str, ours: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 프로세스의 버전({theirs})이 앱({ours})과 다릅니다 — 앱을 다시 설치하세요"),
+        Lang::En => format!("The remote connection process is version {theirs} but the app is {ours} — reinstall the app"),
+    }
+}
+
+pub fn remote_viewer_net_no_handshake(secs: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 프로세스가 {secs}초 안에 시작을 알리지 않았습니다"),
+        Lang::En => format!("The remote connection process did not report ready within {secs} s"),
+    }
+}
+
+pub fn remote_viewer_net_bad_handshake(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 프로세스와 첫 메시지를 주고받지 못했습니다: {err}"),
+        Lang::En => format!("Could not exchange the first message with the remote connection process: {err}"),
+    }
+}
+
+pub fn remote_viewer_net_exited() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 접속 프로세스가 접속을 시작하기 전에 종료됐습니다",
+        Lang::En => "The remote connection process exited before the connection started",
+    }
+}
+
+pub fn remote_viewer_net_not_reading() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 접속 프로세스가 응답하지 않아 요청을 보내지 못했습니다",
+        Lang::En => "The remote connection process is not responding — the request was not sent",
+    }
+}
+
+// ── 승인 요청 OS 알림(§5.4 — 앱이 뒤에 있을 때) ──────────────────────────────
+
+pub fn remote_approval_notification_title() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 접속 요청",
+        Lang::En => "Remote connection request",
+    }
+}
+
+pub fn remote_approval_notification_body(device_name: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("\"{device_name}\" 기기가 이 PC에 접속을 요청합니다 — Gitpervisor 창에서 허용하거나 거절하세요"),
+        Lang::En => format!("The device \"{device_name}\" asks to connect to this PC — allow or reject it in the Gitpervisor window"),
+    }
+}

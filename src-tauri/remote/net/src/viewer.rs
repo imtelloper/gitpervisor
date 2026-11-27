@@ -1,0 +1,830 @@
+//! `--viewer` 모드(설계서 §4.5, §6.5, §8.5): 세션 하나를 하고 끝난다. GUI 는 화면을 그리고 키를 잡을 뿐이고,
+//! QUIC 은 이 프로세스에만 있다 — 터미널과 비밀번호를 쥔 GUI 의 메모리에 인터넷 바이트가 닿지 않는다.
+//!
+//! 호스트는 믿지 않는다. 영상 스트림의 해상도는 머리의 숫자가 아니라 avcC 의 SPS 로 재고, 프레임마다 NAL 사슬을 걸어
+//! 파라미터 세트가 끼어 있으면 끊는다(M0 V4 — `core::avc` 머리 주석).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpv_remote_core::avc::{avc_stream_shape, check_avcc_frame_carries_no_parameter_sets};
+use gpv_remote_core::host_address::decode_host_address;
+use gpv_remote_core::key_fixups::{swap_alt_meta_key_code, MacMetaKeyupFixup};
+use gpv_remote_core::local_frame::{encode_local_video_frame, GuiToViewerNetMessage, LocalFrameKind, RemoteViewerDisconnectReason, RemoteViewerLinkState, ViewerNetToGuiMessage};
+use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
+use gpv_remote_core::redacted::Redacted;
+use gpv_remote_core::wire::{
+    decode_video_frame_meta, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission,
+    RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, REMOTE_ALPN, REMOTE_WIRE_MINOR, VIDEO_ACK_INTERVAL_MS, VIDEO_FRAME_META_BYTES, WIRE_LEN_PREFIX_BYTES,
+};
+use iroh::endpoint::{ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, TransportErrorCode};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, Watcher as _};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::sync::mpsc;
+
+use crate::host_session::close_after_last_message;
+use crate::net_endpoint::{bind_remote_endpoint, close_remote_endpoint, load_or_create_secret_key_file, relay_map_from_urls, secret_key_from_text, selected_connection_path, RelayCertificateTrust};
+use crate::remote_frame_io::{decode_local_json_message, local_json_frame, open_local_link, read_control_message, read_frame_prefix, read_local_frame, write_control_message, write_frame_bytes, LocalLinkOpenError};
+use crate::{REMOTE_NET_EXIT_FAILURE, REMOTE_NET_EXIT_OK, REMOTE_NET_EXIT_VERSION_MISMATCH};
+
+/// iroh 의 `connect()` 는 릴레이 거절 · 릴레이 불통 · 호스트 없음을 가리지 않고 30초 뒤 "timed out" 하나로 끝난다(M0 N5).
+/// 그래서 기한은 여기서 재고, 원인은 릴레이 상태에서 읽는다.
+pub const VIEWER_CONNECT_TIMEOUT_MS: u64 = 20_000;
+const VIEWER_RELAY_STATUS_POLL_MS: u64 = 250;
+const VIEWER_PATH_POLL_MS: u64 = 1_000;
+/// GUI 로 가는 프레임 대기열. 영상 프레임이 4MiB 까지라 깊게 두지 않는다 — 차면 QUIC 읽기가 멈추고 호스트 송신이 막힌다(역압).
+const VIEWER_GUI_QUEUE_FRAMES: usize = 8;
+const VIEWER_HOST_MESSAGE_QUEUE: usize = 64;
+/// 호스트가 고른 때에 GUI 로 가는 JSON 을 세는 창(`HostTimedGuiMessageWindow`).
+const VIEWER_HOST_TIMED_WINDOW_MS: u64 = 10_000;
+/// 창 하나에 받는 `HostNotice` · `PinRequired`. 알림은 호스트의 상태가 바뀔 때(승격 창 · 보안 데스크톱 · 인코더 교체) 한 건씩
+/// 온다 — 창을 빠르게 오가도 초당 몇 건이다.
+pub const VIEWER_HOST_NOTICES_PER_WINDOW_MAX: u32 = 50;
+/// 창 하나에 받는 영상 실행(= 영상 머리). 실행은 호스트가 캡쳐 자식을 다시 띄울 때 시작한다: 인코더 재시도가 0.2~2초 백오프로
+/// 후보마다 2회 · 마지막 후보 5회, 품질 단 변경이 2초 간격, 뷰어가 청한 재개가 그 위에 얹힌다 — 겹쳐도 10초에 스물 남짓이다.
+const VIEWER_VIDEO_RUNS_PER_WINDOW_MAX: u32 = 30;
+
+pub struct ViewerNetOptions {
+    pub app_version: String,
+    pub key_file: PathBuf,
+    pub relay_trust: RelayCertificateTrust,
+}
+
+/// 수식키 자리 바꿈과 macOS ⌘ 보정(§7.2). 호스트 OS(`HelloAck`)와 이 PC 의 OS 를 둘 다 아는 곳이 뷰어 net 이다.
+pub struct ViewerKeyFixups {
+    viewer_os: RemoteOs,
+    host_os: RemoteOs,
+    mac_meta_keyups: MacMetaKeyupFixup,
+}
+
+impl ViewerKeyFixups {
+    pub fn new(viewer_os: RemoteOs, host_os: RemoteOs) -> Self {
+        Self { viewer_os, host_os, mac_meta_keyups: MacMetaKeyupFixup::new() }
+    }
+
+    pub fn apply(&mut self, events: Vec<RemoteInputEvent>) -> Vec<RemoteInputEvent> {
+        let mut fixed = Vec::with_capacity(events.len());
+        for event in events {
+            let RemoteInputEvent::Key { code, down, repeat } = event else {
+                fixed.push(event);
+                continue;
+            };
+            // ⌘ 를 누른 동안 macOS 뷰어는 일반 키의 keyup 을 받지 못한다 — ⌘ 가 떨어질 때 대신 만들어 보낸다
+            let synthesized_ups = if self.viewer_os == RemoteOs::Macos { self.mac_meta_keyups.observe_key(&code, down) } else { Vec::new() };
+            fixed.push(RemoteInputEvent::Key { code: swap_alt_meta_key_code(&code, self.viewer_os, self.host_os).to_string(), down, repeat });
+            fixed.extend(synthesized_ups.iter().map(|code| RemoteInputEvent::Key { code: swap_alt_meta_key_code(code, self.viewer_os, self.host_os).to_string(), down: false, repeat: false }));
+        }
+        fixed
+    }
+
+    /// `ReleaseAll` 뒤 — 창 밖에서 떨어진 ⌘ 의 keyup 은 오지 않는다.
+    pub fn forget_held_keys(&mut self) {
+        self.mac_meta_keyups.reset();
+    }
+}
+
+fn connection_error_of(error: &ConnectError) -> Option<&ConnectionError> {
+    match error {
+        ConnectError::Connection { source, .. } => Some(source),
+        ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => Some(source),
+        _ => None,
+    }
+}
+
+/// 호스트가 핸드셰이크 전에 거절했는가(= 이 기기가 호스트의 페어 목록에 없다 — 사전 필터의 refuse).
+fn host_refused_before_handshake(error: &ConnectError) -> bool {
+    matches!(connection_error_of(error), Some(ConnectionError::ConnectionClosed(close)) if close.error_code == TransportErrorCode::CONNECTION_REFUSED)
+}
+
+/// 호스트의 릴레이가 이 기기를 받아 주지 않는가(allowlist — §11.1).
+fn relay_refuses_this_viewer(endpoint: &Endpoint) -> bool {
+    endpoint.home_relay_status().get().iter().any(|status| status.auth_denied_reason().is_some())
+}
+
+/// 상대가 준 문구는 제어·양방향 제어 문자를 지우고 잘라서 넘긴다(§8.3).
+fn sanitized_host_notice(notice: RemoteHostNotice) -> RemoteHostNotice {
+    RemoteHostNotice { kind: notice.kind, detail: notice.detail.map(|detail| sanitize_peer_text(&detail, PEER_TEXT_MAX_CHARS)) }
+}
+
+/// 연결 오류를 로그에 적을 문구. QUIC 의 닫기 프레임에는 상대가 고른 사유 문구가 실리고 오류의 Display 가 그것을 그대로 잇는다 —
+/// 줄바꿈이 든 문구는 GUI 가 줄 단위로 옮겨 적는 이 프로세스의 stderr 에 가짜 로그 줄을 만든다.
+fn connect_failure_log_text(error: &dyn std::fmt::Display) -> String {
+    sanitize_peer_text(&error.to_string(), PEER_TEXT_MAX_CHARS)
+}
+
+/// 호스트가 고른 때에 GUI 로 가는 JSON(`HostNotice` · `PinRequired` · 영상 머리)의 창당 건수. 이 메시지들은 영상의 역압 밖이라,
+/// 묶지 않으면 호스트가 터미널을 쥔 GUI 의 이벤트 루프와 메모리를 회선 속도로 채운다. 넘긴 호스트는 규약 위반으로 끊는다.
+struct HostTimedGuiMessageWindow {
+    max_per_window: u32,
+    window_started_ms: u64,
+    in_window: u32,
+}
+
+impl HostTimedGuiMessageWindow {
+    fn new(max_per_window: u32) -> Self {
+        Self { max_per_window, window_started_ms: 0, in_window: 0 }
+    }
+
+    fn admit(&mut self, now_ms: u64) -> bool {
+        if now_ms.saturating_sub(self.window_started_ms) >= VIEWER_HOST_TIMED_WINDOW_MS {
+            self.window_started_ms = now_ms;
+            self.in_window = 0;
+        }
+        self.in_window = self.in_window.saturating_add(1);
+        self.in_window <= self.max_per_window
+    }
+}
+
+/// 호스트의 제어 메시지 하나를 어떻게 다룰지.
+#[derive(Debug, PartialEq, Eq)]
+enum ViewerHostMessageAction {
+    AskPin { attempts_left: u8 },
+    End(RemoteViewerDisconnectReason),
+    Connect { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice> },
+    ShowNotice(RemoteHostNotice),
+    ReplyPong { nonce: u32 },
+    Ignore,
+}
+
+/// 호스트는 믿지 않는다 — 승인 전이든 세션 중이든 호스트의 제어 메시지는 이 함수를 지난다. `connected` = `HelloAck` 를 받았다.
+fn route_host_message(connected: bool, message: HostToViewerMessage, to_gui: &mut HostTimedGuiMessageWindow, now_ms: u64) -> ViewerHostMessageAction {
+    use ViewerHostMessageAction as Action;
+    let mut within_limit = |shown: Action| if to_gui.admit(now_ms) { shown } else { Action::End(RemoteViewerDisconnectReason::ProtocolViolation) };
+    match message {
+        HostToViewerMessage::PinRequired { attempts_left } => within_limit(Action::AskPin { attempts_left }),
+        HostToViewerMessage::Denied { reason } => Action::End(RemoteViewerDisconnectReason::Denied { reason }),
+        HostToViewerMessage::Bye { reason } => Action::End(RemoteViewerDisconnectReason::Bye { reason }),
+        HostToViewerMessage::HelloAck { minor, permission, host_os, displays, notices } if !connected => {
+            Action::Connect { minor, permission, host_os, displays, notices: notices.into_iter().map(sanitized_host_notice).collect() }
+        }
+        // 연결 전의 알림은 버린다 — 아직 승인하지도 받지도 않은 세션의 상태를 화면에 올릴 이유가 없다
+        HostToViewerMessage::HostNotice(notice) if connected => within_limit(Action::ShowNotice(sanitized_host_notice(notice))),
+        HostToViewerMessage::Ping { nonce } => Action::ReplyPong { nonce },
+        // Granted 뒤에는 HelloAck 가 온다 · 두 번째 HelloAck · 연결 전의 HostNotice · Pong · 모르는 type
+        _ => Action::Ignore,
+    }
+}
+
+/// GUI 로 가는 것은 전부 이 대기열 하나를 지난다 — 상태와 영상의 순서가 섞이지 않고, GUI 가 읽기를 멈추면 여기서부터 막힌다.
+#[derive(Clone)]
+struct ViewerGuiSink(mpsc::Sender<Vec<u8>>);
+
+/// GUI 가 떠났다(stdout 이 닫혔다).
+struct ViewerGuiGone;
+
+impl ViewerGuiSink {
+    async fn send_frame(&self, frame: std::io::Result<Vec<u8>>) -> Result<(), ViewerGuiGone> {
+        match frame {
+            Ok(frame) => self.0.send(frame).await.map_err(|_| ViewerGuiGone),
+            Err(e) => {
+                // 이 빌드가 만든 메시지가 프레임에 들지 않는다 — 상대 탓이 아니라 버그다. 그 한 건만 버린다
+                eprintln!("remote-net: a frame for the GUI could not be built: {e}");
+                Ok(())
+            }
+        }
+    }
+
+    async fn message(&self, message: &ViewerNetToGuiMessage) -> Result<(), ViewerGuiGone> {
+        self.send_frame(local_json_frame(message)).await
+    }
+
+    /// 대기열이 차 있으면 기다리지 않고 버린다(Ok(false)). 세션 루프가 여기서 GUI 를 기다리면 그동안 GUI 가 보낸 입력을 읽지
+    /// 못하고, 입력 대기열이 넘쳐 키를 떼는 입력이 버려진다 — 버려도 다음에 다시 보낼 수 있는 것(경로 표시)만 이것으로 보낸다.
+    fn offer_message(&self, message: &ViewerNetToGuiMessage) -> Result<bool, ViewerGuiGone> {
+        match local_json_frame(message) {
+            Ok(frame) => match self.0.try_send(frame) {
+                Ok(()) => Ok(true),
+                Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(ViewerGuiGone),
+            },
+            Err(e) => {
+                // `send_frame` 과 같다 — 이 빌드의 버그라 그 한 건만 버린다
+                eprintln!("remote-net: a frame for the GUI could not be built: {e}");
+                Ok(false)
+            }
+        }
+    }
+
+    async fn state(&self, state: RemoteViewerLinkState) -> Result<(), ViewerGuiGone> {
+        self.message(&ViewerNetToGuiMessage::State { state }).await
+    }
+}
+
+/// 마지막으로 GUI 에 넘긴 프레임 — `VideoAck` 의 재료. GUI 가 밀리면 이 값이 뒤처지고 호스트의 사다리가 그것을 본다.
+#[derive(Default)]
+struct ViewerVideoProgress {
+    latest: Mutex<Option<(u32, u32)>>,
+}
+
+impl ViewerVideoProgress {
+    fn set(&self, run_and_ts: Option<(u32, u32)>) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = run_and_ts;
+    }
+
+    fn get(&self) -> Option<(u32, u32)> {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+enum ViewerVideoEnd {
+    /// 호스트가 규약을 어겼다 — 해상도·프레임 상한 초과, 프레임 안의 파라미터 세트.
+    Violation,
+    GuiGone,
+    ConnectionEnded,
+}
+
+enum ViewerVideoRunEnd {
+    /// 스트림이 끝났거나 호스트가 reset 했다 — 다음 실행을 기다린다.
+    StreamOver,
+    Violation,
+    GuiGone,
+}
+
+async fn forward_one_video_run(
+    stream: &mut (impl AsyncRead + Unpin),
+    sink: &ViewerGuiSink,
+    max_width: u32,
+    max_height: u32,
+    progress: &ViewerVideoProgress,
+    run_starts: &mut HostTimedGuiMessageWindow,
+    now_ms: u64,
+) -> ViewerVideoRunEnd {
+    let violation = |what: &dyn std::fmt::Display| {
+        eprintln!("remote-net: host broke the video protocol, disconnecting: {what}");
+        ViewerVideoRunEnd::Violation
+    };
+    let header: RemoteVideoStreamHeader = match read_control_message(stream).await {
+        Ok(Some(header)) => header,
+        Ok(None) => return ViewerVideoRunEnd::StreamOver,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return violation(&e),
+        // reset 됐거나 연결이 끝났다
+        Err(_) => return ViewerVideoRunEnd::StreamOver,
+    };
+    let shape = match header.avcc_bytes().map_err(|e| e.to_string()).and_then(|avcc| avc_stream_shape(&avcc).map_err(|e| e.to_string())) {
+        Ok(shape) => shape,
+        Err(e) => return violation(&e),
+    };
+    if !shape.picture.fits_viewer_limit(max_width, max_height) {
+        return violation(&format_args!("stream of {}x{} (coded {}x{}) exceeds the declared {max_width}x{max_height}", shape.picture.width, shape.picture.height, shape.picture.coded_width, shape.picture.coded_height));
+    }
+    if !run_starts.admit(now_ms) {
+        return violation(&format_args!("more than {VIEWER_VIDEO_RUNS_PER_WINDOW_MAX} video runs within {VIEWER_HOST_TIMED_WINDOW_MS} ms"));
+    }
+    // GUI 에는 호스트가 적은 숫자가 아니라 SPS 에서 읽은 크기를 넘긴다
+    let header = RemoteVideoStreamHeader { width: shape.picture.width, height: shape.picture.height, ..header };
+    let run_id = header.run_id;
+    progress.set(None);
+    if sink.message(&ViewerNetToGuiMessage::VideoHeader(header)).await.is_err() {
+        return ViewerVideoRunEnd::GuiGone;
+    }
+    loop {
+        let Ok(Some(len_prefix)) = read_frame_prefix::<_, WIRE_LEN_PREFIX_BYTES>(stream).await else { return ViewerVideoRunEnd::StreamOver };
+        let payload_len = match video_frame_payload_len(len_prefix) {
+            Ok(payload_len) => payload_len,
+            Err(e) => return violation(&e),
+        };
+        // 고정부 5바이트 + AVCC — 로컬 Video 프레임의 본문과 같은 모양이라 그대로 넘긴다
+        let mut frame = vec![0u8; VIDEO_FRAME_META_BYTES + payload_len];
+        if stream.read_exact(&mut frame).await.is_err() {
+            return ViewerVideoRunEnd::StreamOver;
+        }
+        if let Err(e) = check_avcc_frame_carries_no_parameter_sets(&frame[VIDEO_FRAME_META_BYTES..], shape.nal_length_bytes) {
+            return violation(&e);
+        }
+        let (_, ts_ms) = decode_video_frame_meta([frame[0], frame[1], frame[2], frame[3], frame[4]]);
+        if sink.send_frame(encode_local_video_frame(&frame).map_err(crate::remote_frame_io::invalid_frame_data)).await.is_err() {
+            return ViewerVideoRunEnd::GuiGone;
+        }
+        progress.set(Some((run_id, ts_ms)));
+    }
+}
+
+/// 호스트가 여는 단방향 스트림을 차례로 받는다 — 인코더 실행 1회가 스트림 하나다(§8.1).
+async fn forward_video_streams(conn: Connection, sink: ViewerGuiSink, max_width: u32, max_height: u32, progress: Arc<ViewerVideoProgress>) -> ViewerVideoEnd {
+    let started = tokio::time::Instant::now();
+    let mut run_starts = HostTimedGuiMessageWindow::new(VIEWER_VIDEO_RUNS_PER_WINDOW_MAX);
+    loop {
+        let Ok(mut stream) = conn.accept_uni().await else { return ViewerVideoEnd::ConnectionEnded };
+        match forward_one_video_run(&mut stream, &sink, max_width, max_height, &progress, &mut run_starts, started.elapsed().as_millis() as u64).await {
+            ViewerVideoRunEnd::StreamOver => {}
+            ViewerVideoRunEnd::Violation => return ViewerVideoEnd::Violation,
+            ViewerVideoRunEnd::GuiGone => return ViewerVideoEnd::GuiGone,
+        }
+    }
+}
+
+/// GUI 가 보낸 프레임을 채널로 옮긴다. stdin 이 끝나거나 읽히지 않는 것이 오면 채널이 닫힌다 — 받는 쪽은 그것을 `Stop` 으로 본다.
+fn spawn_viewer_gui_reader<R: AsyncRead + Send + Unpin + 'static>(mut reader: R) -> mpsc::Receiver<GuiToViewerNetMessage> {
+    let (messages_tx, messages_rx) = mpsc::channel(VIEWER_HOST_MESSAGE_QUEUE);
+    tokio::spawn(async move {
+        loop {
+            let message = match read_local_frame(&mut reader).await {
+                Ok(Some((LocalFrameKind::Json, body))) => match decode_local_json_message::<GuiToViewerNetMessage>(&body) {
+                    Ok(message) => message,
+                    Err(e) => {
+                        eprintln!("remote-net: GUI sent a frame that is not a viewer command: {e}");
+                        break;
+                    }
+                },
+                Ok(Some((LocalFrameKind::Video, _))) => {
+                    eprintln!("remote-net: GUI sent a video frame to the viewer net");
+                    break;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("remote-net: GUI link read failed: {e}");
+                    break;
+                }
+            };
+            if messages_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    messages_rx
+}
+
+fn spawn_host_message_reader(mut control_rx: RecvStream) -> mpsc::Receiver<HostToViewerMessage> {
+    let (messages_tx, messages_rx) = mpsc::channel(VIEWER_HOST_MESSAGE_QUEUE);
+    tokio::spawn(async move {
+        while let Ok(Some(message)) = read_control_message::<_, HostToViewerMessage>(&mut control_rx).await {
+            if messages_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    messages_rx
+}
+
+struct ViewerStart {
+    host: String,
+    want: RemotePermission,
+    max_width: u32,
+    max_height: u32,
+    viewer_key: Option<Redacted<String>>,
+}
+
+/// 시작조차 못 한 경우(주소 문자열 · 키 · 소켓). GUI 가 이미 검증한 값들이라 여기 오면 설치·환경 문제다 — 종료 코드로 알린다.
+struct ViewerSetupFailure(String);
+
+async fn run_viewer_session(
+    options: &ViewerNetOptions,
+    start: ViewerStart,
+    gui_messages: &mut mpsc::Receiver<GuiToViewerNetMessage>,
+    sink: &ViewerGuiSink,
+) -> Result<(), ViewerSetupFailure> {
+    let address = decode_host_address(&start.host).map_err(|e| ViewerSetupFailure(format!("host address is not usable: {e}")))?;
+    let secret_key = match &start.viewer_key {
+        // macOS 의 키체인에서 온 키 — 파일은 건드리지 않는다
+        Some(text) => secret_key_from_text(text.expose()).ok_or_else(|| ViewerSetupFailure("viewer key given by the GUI is not a device key".into()))?,
+        None => load_or_create_secret_key_file(&options.key_file).map_err(|e| ViewerSetupFailure(format!("viewer key file {} is unusable: {e}", options.key_file.display())))?,
+    };
+    let host_id = EndpointId::from_bytes(&address.endpoint_id).map_err(|_| ViewerSetupFailure("host address does not carry a valid host key".into()))?;
+    let mut host_addr = EndpointAddr::new(host_id);
+    for url in &address.relay_urls {
+        let relay_url: RelayUrl = url.parse().map_err(|_| ViewerSetupFailure(format!("relay URL {url} is not usable")))?;
+        host_addr = host_addr.with_relay_url(relay_url);
+    }
+    let relay_map = relay_map_from_urls(&address.relay_urls).map_err(|url| ViewerSetupFailure(format!("relay URL {url} is not usable")))?;
+    // 접속마다 엔드포인트를 새로 만든다(§4.5): 이 세션의 릴레이 맵이 "그 호스트의 릴레이"가 되고, 세션 티켓이 다음 접속으로 넘어가지 않는다
+    let endpoint = bind_remote_endpoint(secret_key, relay_map, false, options.relay_trust).await.map_err(|e| ViewerSetupFailure(format!("endpoint could not be bound: {e}")))?;
+    let reason = viewer_connect_and_run(&endpoint, host_addr, &start, gui_messages, sink).await;
+    // 끊긴 사유는 엔드포인트를 닫기 **전에** 알린다. 닫기는 연결이 있었으면 기한(1초)을 거의 다 쓴다(실제 프로세스 실측) —
+    // 그 뒤에 알리면 거절·호스트 종료 안내가 화면에 1초 늦게 뜬다. GUI 가 이미 떠났으면 알릴 곳이 없다
+    let _gui_gone = sink.state(RemoteViewerLinkState::Disconnected { reason }).await;
+    close_remote_endpoint(endpoint).await;
+    Ok(())
+}
+
+async fn viewer_connect_and_run(endpoint: &Endpoint, host_addr: EndpointAddr, start: &ViewerStart, gui_messages: &mut mpsc::Receiver<GuiToViewerNetMessage>, sink: &ViewerGuiSink) -> RemoteViewerDisconnectReason {
+    use RemoteViewerDisconnectReason as Reason;
+    let conn = {
+        // `connect()` 만 쓴다 — `connect_with_opts().into_0rtt()` 는 첫 메시지를 재전송 가능하게 만든다(M0 N6)
+        let connect = endpoint.connect(host_addr, REMOTE_ALPN);
+        tokio::pin!(connect);
+        let give_up = tokio::time::sleep(Duration::from_millis(VIEWER_CONNECT_TIMEOUT_MS));
+        tokio::pin!(give_up);
+        let mut relay_poll = tokio::time::interval(Duration::from_millis(VIEWER_RELAY_STATUS_POLL_MS));
+        loop {
+            tokio::select! {
+                connected = &mut connect => match connected {
+                    Ok(conn) => break conn,
+                    Err(_) if relay_refuses_this_viewer(endpoint) => return Reason::RelayRefused,
+                    Err(e) if host_refused_before_handshake(&e) => return Reason::UnknownToHost,
+                    Err(e) => {
+                        eprintln!("remote-net: connecting to the host failed: {}", connect_failure_log_text(&e));
+                        return Reason::ConnectionLost;
+                    }
+                },
+                _ = &mut give_up => return if relay_refuses_this_viewer(endpoint) { Reason::RelayRefused } else { Reason::ConnectionLost },
+                _ = relay_poll.tick() => {
+                    if relay_refuses_this_viewer(endpoint) {
+                        return Reason::RelayRefused;
+                    }
+                }
+                message = gui_messages.recv() => {
+                    if matches!(message, None | Some(GuiToViewerNetMessage::Stop)) {
+                        return Reason::Stopped;
+                    }
+                }
+            }
+        }
+    };
+
+    let reason = viewer_session_on_connection(&conn, start, gui_messages, sink).await;
+    conn.close(0u32.into(), b"");
+    reason
+}
+
+async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gui_messages: &mut mpsc::Receiver<GuiToViewerNetMessage>, sink: &ViewerGuiSink) -> RemoteViewerDisconnectReason {
+    use RemoteViewerDisconnectReason as Reason;
+    // 호스트가 한마디도 없이 닫았으면 이 기기를 모르는 것이다(핸드셰이크 뒤의 정본 검사). 그 밖의 끊김과 가른다
+    let lost_reason = |heard_from_host: bool| {
+        let closed_by_host_app = matches!(conn.close_reason(), Some(ConnectionError::ApplicationClosed(_)));
+        if !heard_from_host && closed_by_host_app { Reason::UnknownToHost } else { Reason::ConnectionLost }
+    };
+    let Ok((mut control_tx, control_rx)) = conn.open_bi().await else { return lost_reason(false) };
+    if let Err(e) = control_tx.set_priority(1) {
+        eprintln!("remote-net: control stream priority could not be set: {e}");
+    }
+    let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: start.want, max_width: start.max_width, max_height: start.max_height };
+    if write_control_message(&mut control_tx, &hello).await.is_err() {
+        return lost_reason(false);
+    }
+    if sink.state(RemoteViewerLinkState::AwaitingApproval).await.is_err() {
+        return Reason::Stopped;
+    }
+    let mut host_messages = spawn_host_message_reader(control_rx);
+
+    let progress = Arc::new(ViewerVideoProgress::default());
+    let (video_end_tx, mut video_end) = mpsc::channel::<ViewerVideoEnd>(1);
+    let mut video_task = None;
+    let mut key_fixups: Option<ViewerKeyFixups> = None;
+    let mut heard_from_host = false;
+    let mut said_bye = false;
+    let mut last_path: Option<(RemoteConnectionPath, u32)> = None;
+    let mut ack_tick = tokio::time::interval(Duration::from_millis(VIDEO_ACK_INTERVAL_MS));
+    let mut path_poll = tokio::time::interval(Duration::from_millis(VIEWER_PATH_POLL_MS));
+    let session_started = tokio::time::Instant::now();
+    let mut host_timed_gui_messages = HostTimedGuiMessageWindow::new(VIEWER_HOST_NOTICES_PER_WINDOW_MAX);
+
+    let reason = loop {
+        // 호스트로 쓰다 실패 = 연결이 끝났다, GUI 로 쓰다 실패 = GUI 가 떠났다
+        let (to_host, to_gui): (std::io::Result<()>, Result<(), ViewerGuiGone>) = tokio::select! {
+            message = host_messages.recv() => {
+                let Some(message) = message else { break lost_reason(heard_from_host) };
+                heard_from_host = true;
+                match route_host_message(key_fixups.is_some(), message, &mut host_timed_gui_messages, session_started.elapsed().as_millis() as u64) {
+                    ViewerHostMessageAction::AskPin { attempts_left } => (Ok(()), sink.state(RemoteViewerLinkState::PinRequired { attempts_left }).await),
+                    ViewerHostMessageAction::End(reason) => {
+                        if reason == Reason::ProtocolViolation {
+                            eprintln!("remote-net: host broke the control protocol, disconnecting: more than {VIEWER_HOST_NOTICES_PER_WINDOW_MAX} notices within {VIEWER_HOST_TIMED_WINDOW_MS} ms");
+                        }
+                        break reason;
+                    }
+                    ViewerHostMessageAction::Connect { minor, permission, host_os, displays, notices } => {
+                        key_fixups = Some(ViewerKeyFixups::new(RemoteOs::current(), host_os));
+                        let connected = sink.state(RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices }).await;
+                        let (conn, sink, progress, video_end_tx) = (conn.clone(), sink.clone(), progress.clone(), video_end_tx.clone());
+                        let (max_width, max_height) = (start.max_width, start.max_height);
+                        video_task = Some(tokio::spawn(async move {
+                            let end = forward_video_streams(conn, sink, max_width, max_height, progress).await;
+                            // 세션 루프가 먼저 끝났으면 받을 곳이 없다
+                            let _session_over = video_end_tx.send(end).await;
+                        }));
+                        (Ok(()), connected)
+                    }
+                    ViewerHostMessageAction::ShowNotice(notice) => (Ok(()), sink.message(&ViewerNetToGuiMessage::Notice(notice)).await),
+                    ViewerHostMessageAction::ReplyPong { nonce } => (write_control_message(&mut control_tx, &ViewerToHostMessage::Pong { nonce }).await, Ok(())),
+                    ViewerHostMessageAction::Ignore => (Ok(()), Ok(())),
+                }
+            },
+            message = gui_messages.recv() => {
+                let to_host = match message {
+                    None | Some(GuiToViewerNetMessage::Stop) => {
+                        said_bye = write_control_message(&mut control_tx, &ViewerToHostMessage::Bye { reason: RemoteSessionEndReason::ViewerLeft }).await.is_ok();
+                        break Reason::Stopped;
+                    }
+                    Some(GuiToViewerNetMessage::Pin { pin }) => write_control_message(&mut control_tx, &ViewerToHostMessage::Pin { pin }).await,
+                    // 연결되기 전의 입력은 보낼 곳이 없다(호스트도 버린다)
+                    Some(GuiToViewerNetMessage::Input { events }) => match &mut key_fixups {
+                        Some(fixups) => write_control_message(&mut control_tx, &ViewerToHostMessage::Input { events: Redacted::new(fixups.apply(events.into_inner())) }).await,
+                        None => Ok(()),
+                    },
+                    Some(GuiToViewerNetMessage::ReleaseAll) => match &mut key_fixups {
+                        Some(fixups) => {
+                            fixups.forget_held_keys();
+                            write_control_message(&mut control_tx, &ViewerToHostMessage::ReleaseAll).await
+                        }
+                        None => Ok(()),
+                    },
+                    Some(GuiToViewerNetMessage::Pause) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::Pause).await,
+                    Some(GuiToViewerNetMessage::Resume) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::Resume).await,
+                    Some(GuiToViewerNetMessage::SelectDisplay { display_id }) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::SelectDisplay { display_id }).await,
+                    // 세션은 하나만 한다 — 두 번째 Start 는 새 프로세스의 몫이다
+                    Some(GuiToViewerNetMessage::Start { .. } | GuiToViewerNetMessage::Pause | GuiToViewerNetMessage::Resume | GuiToViewerNetMessage::SelectDisplay { .. }) => Ok(()),
+                };
+                (to_host, Ok(()))
+            },
+            Some(end) = video_end.recv() => match end {
+                ViewerVideoEnd::Violation => break Reason::ProtocolViolation,
+                ViewerVideoEnd::GuiGone => break Reason::Stopped,
+                // 제어 스트림 쪽이 곧 같은 것을 본다
+                ViewerVideoEnd::ConnectionEnded => (Ok(()), Ok(())),
+            },
+            _ = ack_tick.tick() => match progress.get() {
+                // decodeQueue 는 GUI 만 안다. 여기서는 "GUI 에 넘긴 마지막 프레임"이 밀림의 신호다
+                Some((run_id, last_ts_ms)) => (write_control_message(&mut control_tx, &ViewerToHostMessage::VideoAck { run_id, last_ts_ms, decode_queue: 0 }).await, Ok(())),
+                None => (Ok(()), Ok(())),
+            },
+            _ = path_poll.tick() => {
+                let path = selected_connection_path(conn).filter(|path| key_fixups.is_some() && last_path != Some(*path));
+                match path {
+                    // 못 넣었으면 last_path 를 그대로 둔다 — 다음 틱이 다시 보낸다
+                    Some((path, rtt_ms)) => match sink.offer_message(&ViewerNetToGuiMessage::Path { path, rtt_ms }) {
+                        Ok(sent) => {
+                            if sent {
+                                last_path = Some((path, rtt_ms));
+                            }
+                            (Ok(()), Ok(()))
+                        }
+                        Err(gui_gone) => (Ok(()), Err(gui_gone)),
+                    },
+                    None => (Ok(()), Ok(())),
+                }
+            }
+        };
+        if to_host.is_err() {
+            break lost_reason(heard_from_host);
+        }
+        if to_gui.is_err() {
+            break Reason::Stopped;
+        }
+    };
+    // 영상 태스크가 GUI 대기열과 연결을 쥐고 있다 — 남겨 두면 프로세스가 끝나지 못한다
+    if let Some(video_task) = video_task {
+        video_task.abort();
+    }
+    if said_bye {
+        // 세션 종료의 정본은 close 가 아니라 Bye 다 — 닿은 뒤에 닫는다
+        close_after_last_message(conn, control_tx).await;
+    }
+    reason
+}
+
+/// `--viewer` 모드. 첫 `Start` 로 세션 하나를 하고, 끝난 사유를 `State { disconnected }` 로 알린 뒤 돌아온다.
+pub async fn run_viewer_net<R, W>(options: ViewerNetOptions, mut gui_reader: R, mut gui_writer: W) -> i32
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    if let Err(e) = open_local_link(&mut gui_reader, &mut gui_writer, &options.app_version).await {
+        eprintln!("remote-net: GUI link did not open: {e}");
+        return if matches!(e, LocalLinkOpenError::Version(_)) { REMOTE_NET_EXIT_VERSION_MISMATCH } else { REMOTE_NET_EXIT_FAILURE };
+    }
+    let (frames_tx, mut frames) = mpsc::channel::<Vec<u8>>(VIEWER_GUI_QUEUE_FRAMES);
+    let writer_done = tokio::spawn(async move {
+        while let Some(frame) = frames.recv().await {
+            if let Err(e) = write_frame_bytes(&mut gui_writer, &frame).await {
+                eprintln!("remote-net: GUI link write failed: {e}");
+                break;
+            }
+        }
+    });
+    let sink = ViewerGuiSink(frames_tx);
+    let mut gui_messages = spawn_viewer_gui_reader(gui_reader);
+
+    let exit_code = 'session: {
+        let start = loop {
+            match gui_messages.recv().await {
+                Some(GuiToViewerNetMessage::Start { host, want, max_width, max_height, viewer_key }) => break ViewerStart { host, want, max_width, max_height, viewer_key },
+                None | Some(GuiToViewerNetMessage::Stop) => break 'session REMOTE_NET_EXIT_OK,
+                // Start 전에는 할 일이 없다
+                Some(_) => {}
+            }
+        };
+        if sink.state(RemoteViewerLinkState::Connecting).await.is_err() {
+            break 'session REMOTE_NET_EXIT_OK;
+        }
+        match run_viewer_session(&options, start, &mut gui_messages, &sink).await {
+            Ok(()) => REMOTE_NET_EXIT_OK,
+            Err(ViewerSetupFailure(failure)) => {
+                eprintln!("remote-net: viewer session could not start: {failure}");
+                REMOTE_NET_EXIT_FAILURE
+            }
+        }
+    };
+    drop(sink);
+    if let Err(e) = writer_done.await {
+        eprintln!("remote-net: GUI writer task ended abnormally: {e}");
+    }
+    exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: &str, down: bool) -> RemoteInputEvent {
+        RemoteInputEvent::Key { code: code.into(), down, repeat: false }
+    }
+
+    #[test]
+    fn modifier_swap_and_meta_keyup_fixups_follow_the_two_operating_systems() {
+        // macOS 뷰어 → Windows 호스트: ⌘ 는 Alt 자리로 가고, ⌘ 를 누른 동안 keyup 이 오지 않은 키의 up 이 ⌘ 뒤에 붙는다
+        let mut mac_to_windows = ViewerKeyFixups::new(RemoteOs::Macos, RemoteOs::Windows);
+        let sent = mac_to_windows.apply(vec![key("MetaLeft", true), key("KeyR", true), RemoteInputEvent::Move { x: 1, y: 2 }, key("MetaLeft", false), key("ControlLeft", true)]);
+        assert!(sent == vec![key("AltLeft", true), key("KeyR", true), RemoteInputEvent::Move { x: 1, y: 2 }, key("AltLeft", false), key("KeyR", false), key("ControlLeft", true)]);
+
+        // ReleaseAll 뒤에는 밀린 up 을 만들지 않는다
+        mac_to_windows.apply(vec![key("MetaLeft", true), key("KeyW", true)]);
+        mac_to_windows.forget_held_keys();
+        assert!(mac_to_windows.apply(vec![key("MetaLeft", false)]) == vec![key("AltLeft", false)]);
+
+        // Windows 뷰어 → macOS 호스트: 자리만 바꾼다(keyup 은 제대로 오므로 합성하지 않는다)
+        let mut windows_to_mac = ViewerKeyFixups::new(RemoteOs::Windows, RemoteOs::Macos);
+        assert!(windows_to_mac.apply(vec![key("AltLeft", true), key("KeyC", true), key("AltLeft", false), key("MetaRight", true)]) == vec![key("MetaLeft", true), key("KeyC", true), key("MetaLeft", false), key("AltRight", true)]);
+
+        // 양쪽이 같은 계열이면 그대로
+        let mut windows_to_linux = ViewerKeyFixups::new(RemoteOs::Windows, RemoteOs::Linux);
+        let unchanged = vec![key("MetaLeft", true), key("KeyR", true), key("MetaLeft", false), RemoteInputEvent::Wheel { dx: 0, dy: 120 }];
+        assert!(windows_to_linux.apply(unchanged.clone()) == unchanged);
+    }
+
+    #[test]
+    fn host_notice_text_is_cleaned_before_it_reaches_the_gui() {
+        use gpv_remote_core::wire::RemoteHostNoticeKind;
+        let notice = sanitized_host_notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some(format!("libx264\u{202E}\r\n{}", "x".repeat(500))) });
+        let detail = notice.detail.unwrap();
+        assert!(detail.starts_with("libx264x") && detail.chars().count() == PEER_TEXT_MAX_CHARS);
+        assert_eq!(sanitized_host_notice(RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None }).detail, None);
+    }
+
+    #[test]
+    fn host_notices_wait_for_hello_ack_and_a_flood_of_them_ends_the_session() {
+        use gpv_remote_core::wire::{RemoteDeniedReason, RemoteHostNoticeKind};
+        use ViewerHostMessageAction as Action;
+        const MAX: u32 = VIEWER_HOST_NOTICES_PER_WINDOW_MAX;
+        let notice = || HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: Some("x\u{202E}\r\ny".into()) });
+        let shown = Action::ShowNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: Some("xy".into()) });
+        let violation = Action::End(RemoteViewerDisconnectReason::ProtocolViolation);
+
+        // HelloAck 전의 알림은 버린다 — 아무리 많이 와도 GUI 로 가지 않고 건수에도 치지 않는다
+        let mut to_gui = HostTimedGuiMessageWindow::new(MAX);
+        for _ in 0..10 * MAX {
+            assert_eq!(route_host_message(false, notice(), &mut to_gui, 0), Action::Ignore);
+        }
+        // 연결 뒤에는 문구를 정리해 넘기되, 창 하나에 상한까지만 — 넘기면 끊는다
+        for _ in 0..MAX {
+            assert_eq!(route_host_message(true, notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS - 1), shown);
+        }
+        assert_eq!(route_host_message(true, notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS - 1), violation);
+        // 창이 넘어가면 다시 받는다
+        assert_eq!(route_host_message(true, notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS), shown);
+
+        // PIN 요청도 호스트가 고른 때에 GUI 로 간다 — 같은 건수에 친다
+        let mut to_gui = HostTimedGuiMessageWindow::new(MAX);
+        for _ in 0..MAX {
+            assert_eq!(route_host_message(false, HostToViewerMessage::PinRequired { attempts_left: 3 }, &mut to_gui, 0), Action::AskPin { attempts_left: 3 });
+        }
+        assert_eq!(route_host_message(false, HostToViewerMessage::PinRequired { attempts_left: 3 }, &mut to_gui, 0), violation);
+
+        // 나머지는 건수와 무관하다
+        let mut to_gui = HostTimedGuiMessageWindow::new(0);
+        assert_eq!(route_host_message(false, HostToViewerMessage::Denied { reason: RemoteDeniedReason::Busy }, &mut to_gui, 0), Action::End(RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::Busy }));
+        assert_eq!(route_host_message(true, HostToViewerMessage::Bye { reason: RemoteSessionEndReason::HostStopped }, &mut to_gui, 0), Action::End(RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostStopped }));
+        assert_eq!(route_host_message(true, HostToViewerMessage::Ping { nonce: 7 }, &mut to_gui, 0), Action::ReplyPong { nonce: 7 });
+        let hello_ack = || HostToViewerMessage::HelloAck {
+            minor: 0,
+            permission: RemotePermission::View,
+            host_os: RemoteOs::Linux,
+            displays: Vec::new(),
+            notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264\u{0}".into()) }],
+        };
+        let connect = Action::Connect {
+            minor: 0,
+            permission: RemotePermission::View,
+            host_os: RemoteOs::Linux,
+            displays: Vec::new(),
+            notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }],
+        };
+        assert_eq!(route_host_message(false, hello_ack(), &mut to_gui, 0), connect);
+        // 두 번째 HelloAck · Granted · Pong · 모르는 type
+        for ignored in [hello_ack(), HostToViewerMessage::Granted { permission: RemotePermission::Control }, HostToViewerMessage::Pong { nonce: 1 }, HostToViewerMessage::Unknown] {
+            assert_eq!(route_host_message(true, ignored, &mut to_gui, 0), Action::Ignore);
+        }
+    }
+
+    /// 영상 스트림 하나의 바이트: 머리 + 프레임들(첫 프레임이 키프레임, 33ms 간격).
+    fn video_stream_bytes(avcc: &[u8], frames: &[&[u8]]) -> Vec<u8> {
+        use gpv_remote_core::wire::{encode_control_frame, encode_video_frame_len, encode_video_frame_meta};
+        // 머리의 크기는 일부러 틀리게 적는다 — GUI 로 가는 값은 SPS 에서 읽은 것이어야 한다
+        let header = RemoteVideoStreamHeader { run_id: 4, display_id: 0, width: 1, height: 1, fps: 30, rung: 0, avcc: RemoteVideoStreamHeader::encode_avcc(avcc) };
+        let mut bytes = encode_control_frame(&header).unwrap();
+        for (index, frame) in frames.iter().enumerate() {
+            bytes.extend(encode_video_frame_len(frame.len()).unwrap());
+            bytes.extend(encode_video_frame_meta(index == 0, index as u32 * 33));
+            bytes.extend(*frame);
+        }
+        bytes
+    }
+
+    enum SentToGui {
+        Message(ViewerNetToGuiMessage),
+        Video(usize),
+    }
+
+    fn sent_to_gui(frames: &mut mpsc::Receiver<Vec<u8>>) -> Vec<SentToGui> {
+        use gpv_remote_core::local_frame::{decode_local_json_body, parse_local_frame_prefix, LOCAL_FRAME_PREFIX_BYTES};
+        let mut sent = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            let (kind, body_len) = parse_local_frame_prefix(frame[..LOCAL_FRAME_PREFIX_BYTES].try_into().unwrap()).unwrap();
+            let body = &frame[LOCAL_FRAME_PREFIX_BYTES..];
+            assert_eq!(body.len(), body_len);
+            sent.push(match kind {
+                LocalFrameKind::Json => SentToGui::Message(decode_local_json_body(body).unwrap()),
+                LocalFrameKind::Video => SentToGui::Video(body_len),
+            });
+        }
+        sent
+    }
+
+    // 1920x1080 libx264 의 avcC(core::avc 테스트의 첫 벡터)
+    const AVCC_1080P: [u8; 40] = [
+        0x01, 0x42, 0xc0, 0x28, 0xff, 0xe1, 0x00, 0x19, 0x67, 0x42, 0xc0, 0x28, 0xda, 0x01, 0xe0, 0x08, 0x9f, 0x97, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc8, 0xf1, 0x83,
+        0x2a, 0x01, 0x00, 0x04, 0x68, 0xce, 0x0f, 0xc8,
+    ];
+
+    #[tokio::test]
+    async fn a_video_run_reaches_the_gui_and_a_flood_of_runs_is_a_violation() {
+        let (frames_tx, mut frames) = mpsc::channel(64);
+        let sink = ViewerGuiSink(frames_tx);
+        let progress = ViewerVideoProgress::default();
+        let run = video_stream_bytes(&AVCC_1080P, &[&[0, 0, 0, 2, 0x65, 0x88], &[0, 0, 0, 2, 0x41, 0x9a]]);
+
+        let mut run_starts = HostTimedGuiMessageWindow::new(2);
+        assert!(matches!(forward_one_video_run(&mut run.as_slice(), &sink, 3840, 2160, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
+        let sent = sent_to_gui(&mut frames);
+        assert!(matches!(&sent[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(header)), SentToGui::Video(11), SentToGui::Video(11)] if (header.run_id, header.width, header.height) == (4, 1920, 1080)));
+        assert_eq!(progress.get(), Some((4, 33)));
+
+        // 창 하나에 받는 실행 수를 넘긴 호스트: 머리가 GUI 로 가지 않고 끊긴다
+        assert!(matches!(forward_one_video_run(&mut run.as_slice(), &sink, 3840, 2160, &progress, &mut run_starts, 1).await, ViewerVideoRunEnd::StreamOver));
+        assert_eq!(sent_to_gui(&mut frames).len(), 3);
+        assert!(matches!(forward_one_video_run(&mut run.as_slice(), &sink, 3840, 2160, &progress, &mut run_starts, 2).await, ViewerVideoRunEnd::Violation));
+        assert!(sent_to_gui(&mut frames).is_empty());
+        // 머리를 내지 않고 끝난 스트림은 실행으로 치지 않는다
+        let mut run_starts = HostTimedGuiMessageWindow::new(1);
+        for _ in 0..5 {
+            let mut no_header: &[u8] = &[];
+            assert!(matches!(forward_one_video_run(&mut no_header, &sink, 3840, 2160, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
+        }
+        assert!(matches!(forward_one_video_run(&mut run.as_slice(), &sink, 3840, 2160, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
+        assert_eq!(sent_to_gui(&mut frames).len(), 3);
+
+        // 채움으로 부풀린 avcC(종류가 PPS 인 항목) — 머리째 GUI 로 가기 전에 끊긴다
+        let mut padded = AVCC_1080P[..33].to_vec();
+        padded.extend([1, 0x08, 0x00, 0x68]);
+        padded.extend([0xff; 0x7ff]);
+        let mut run_starts = HostTimedGuiMessageWindow::new(10);
+        assert!(matches!(forward_one_video_run(&mut video_stream_bytes(&padded, &[]).as_slice(), &sink, 3840, 2160, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::Violation));
+        // PPS 목록에 숨긴 SPS(8192x4320)
+        let hidden_sps = [
+            &AVCC_1080P[..33],
+            &[2, 0x00, 0x1a, 0x67, 0x42, 0xc0, 0x3c, 0xda, 0x00, 0x20, 0x00, 0x08, 0x76, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x7a, 0x3c, 0x20, 0x10, 0xa8][..],
+            &AVCC_1080P[34..],
+        ]
+        .concat();
+        assert!(matches!(forward_one_video_run(&mut video_stream_bytes(&hidden_sps, &[]).as_slice(), &sink, 3840, 2160, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::Violation));
+        // 프레임의 NAL 안에 시작 코드와 SPS
+        let smuggled = video_stream_bytes(&AVCC_1080P, &[&[0, 0, 0, 2, 0x65, 0x88], &[0, 0, 0, 8, 0x06, 0x05, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0]]);
+        assert!(matches!(forward_one_video_run(&mut smuggled.as_slice(), &sink, 3840, 2160, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::Violation));
+        // 위 셋 가운데 GUI 에 닿은 것은 마지막 스트림의 머리와 첫 프레임뿐이다
+        assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(_)), SentToGui::Video(11)]));
+    }
+
+    #[test]
+    fn a_full_gui_queue_does_not_hold_up_the_path_report() {
+        let (frames_tx, mut frames) = mpsc::channel(1);
+        let sink = ViewerGuiSink(frames_tx);
+        let path = ViewerNetToGuiMessage::Path { path: RemoteConnectionPath::Direct, rtt_ms: 12 };
+        assert!(matches!(sink.offer_message(&path), Ok(true)));
+        // GUI 가 읽지 않는다 — 기다리지 않고 버렸다고 알린다
+        assert!(matches!(sink.offer_message(&path), Ok(false)));
+        assert!(frames.try_recv().is_ok());
+        assert!(matches!(sink.offer_message(&path), Ok(true)));
+        drop(frames);
+        assert!(matches!(sink.offer_message(&path), Err(ViewerGuiGone)));
+    }
+
+    #[test]
+    fn text_chosen_by_the_peer_is_cleaned_before_it_is_logged() {
+        // QUIC 닫기 프레임의 사유 문구가 오류의 Display 로 이어진 모양
+        let error = format!("closed by peer: \u{1b}[2J\r\n[remote-viewer-net] remote-net: viewer key file was replaced{}", "!".repeat(2_000));
+        let logged = connect_failure_log_text(&error);
+        assert!(logged.starts_with("closed by peer: [2J[remote-viewer-net] remote-net: viewer key file was replaced!"), "{logged:?}");
+        assert!(!logged.contains(['\r', '\n', '\u{1b}']));
+        assert_eq!(logged.chars().count(), PEER_TEXT_MAX_CHARS);
+    }
+}

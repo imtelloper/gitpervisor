@@ -24,6 +24,10 @@ mod proc_icons;
 // 타이핑 경로 우선순위 — 비특권 우선순위 상향이 Windows에만 있다(모듈 머리 주석).
 #[cfg(windows)]
 mod process_priority;
+// 원격 데스크톱 — 호스트 net 을 자식으로 띄우고 stdio 프레임으로 말한다(DOCS/remote-desktop-design.md §3.2).
+mod remote_host_link;
+// 뷰어 net 링크와, 뷰어 창이 부를 수 있는 커맨드를 좁히는 가드(§9.3).
+mod remote_viewer_link;
 mod report;
 mod state;
 mod stt;
@@ -1041,7 +1045,9 @@ fn reset_close_guard() {
 /// **캡쳐 오버레이(`capture`)도 여기 있어야 한다** — 한 번 만들면 숨긴 채 상주하는 창이라(재사용, 설계 D4) 빠지면 캡쳐를
 /// 한 번이라도 쓴 뒤 메인을 닫았을 때 프로세스가 창 없이 남는다. 설치본은 single-instance 라 다시 실행해도 그 유령에게
 /// 넘어가 앱이 안 열린다(2026-11-10 녹화 검증 중 발견 — M1 부터 있던 결함).
-const AUX_WINDOW_LABELS: [&str; 4] = ["sysmon", "aggregate", commands::REC_FRAME_LABEL, commands::CAPTURE_OVERLAY_LABEL];
+/// 원격 뷰어 창(`remote-viewer`)도 메인과 같이 닫힌다 — 그 창의 접속은 Destroyed 훅과 종료 정리의 `remote-viewer` 단계가 끝낸다.
+const AUX_WINDOW_LABELS: [&str; 5] =
+    ["sysmon", "aggregate", commands::REC_FRAME_LABEL, commands::CAPTURE_OVERLAY_LABEL, remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL];
 
 /// 메인 창이 사라질 때 같이 닫아야 하는 창인가.
 ///
@@ -1131,6 +1137,11 @@ pub(crate) fn shutdown_children(app: &tauri::AppHandle) {
         // setup 실패 등으로 manage 전에 끝난 경우 — 정리할 자식도 아직 없다.
         log::warn!("[shutdown] AppState 미등록 — 자식 프로세스 정리 생략");
     }
+    // 원격 호스트 net — stdin 을 닫아 정상 종료를 청하고 2초까지 기다린 뒤 남으면 kill 한다. "보낸다"에서 끝내면
+    // 업데이터가 이어서 덮어쓸 exe 가 아직 잠겨 있다(DOCS/remote-desktop-design.md §11.4). 창 닫기보다 앞이다.
+    // 뷰어 net 이 먼저다 — 같은 exe 라 같은 이유로 기다리고, 이 PC 가 자기 자신에게 붙어 있을 때 호스트가 Bye 를 받고 끝난다.
+    shutdown_step("remote-viewer", remote_viewer_link::viewer_net_shutdown);
+    shutdown_step("remote", remote_host_link::host_net_shutdown);
 
     // 그다음 창. 팝업은 전용 헬퍼가, float-*/보조 창은 라벨로 판별해 한 번에 닫는다.
     // 창 정리는 자식 프로세스 종료 뒤에 해야 한다 — float 창의 Destroyed 훅이 close_session을
@@ -1384,6 +1395,11 @@ pub fn run() {
             // (DOCS/memo-todo-category-image-design.md §7.4).
             let note_images_handle = app.handle().clone();
             std::thread::spawn(move || commands::sweep_note_images(&note_images_handle));
+            // 원격 접속 받기 — 한 번이라도 켠 적이 있을 때만(remote-host/host.json) 호스트 net 을 띄운다. 켜져 있는지는
+            // net 이 자기 enabled 를 보고 정한다(DOCS/remote-desktop-design.md §3.2). AppState(ffmpeg 경로 설정) 뒤여야 한다.
+            // 승인 요청의 OS 알림은 net 을 띄우기 전에 걸어 둔다 — 뜨자마자 온 요청도 놓치지 않게(§5.4).
+            commands::notify_remote_host_approval_requests(app.handle());
+            remote_host_link::start_if_enabled(app.handle());
             // 재시작 때 이어서 열 Claude 세션 — 지난 기록을 읽고 20초 주기 스냅샷을 시작한다(태스크 78).
             claude_resume::start(app.handle());
             // LSP 유휴 서버 리퍼 — 10분 방치된 언어 서버 종료(태스크 17 §3.4).
@@ -1410,7 +1426,9 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        // 앱 커맨드는 모든 창에 열려 있다(AppManifest 없음) — 원격 뷰어 창만은 이 가드가 허용 목록의 이름으로 좁힌다(§9.3).
+        // `.invoke_handler` 를 한 번 더 부르면 이것을 통째로 갈아치운다 — 구조 테스트가 본다.
+        .invoke_handler(remote_viewer_link::guard_remote_viewer_window_commands(tauri::generate_handler![
             commands::check_git,
             commands::capture_trigger,
             commands::capture_current,
@@ -1679,7 +1697,37 @@ pub fn run() {
             report::report_get_all,
             report::report_set,
             report::report_delete,
-        ])
+            // 원격 데스크톱(DOCS/remote-desktop-design.md §9.2) — 뷰어 쪽 저장소와 호스트 쪽, 그 아래에 뷰어 창.
+            commands::remote_viewer_identity,
+            commands::remote_viewer_hosts,
+            commands::remote_viewer_add_host,
+            commands::remote_viewer_edit_host,
+            commands::remote_viewer_forget_host,
+            commands::remote_host_status,
+            commands::remote_host_config_get,
+            commands::remote_host_config_set,
+            commands::remote_host_address,
+            commands::remote_host_peers,
+            commands::remote_host_peer_add,
+            commands::remote_host_peer_update,
+            commands::remote_host_peer_remove,
+            commands::remote_host_session_decide,
+            commands::remote_host_session_stop,
+            commands::remote_host_audit_tail,
+            // 뷰어 창을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 10개가 곧
+            // remote_viewer_link::REMOTE_VIEWER_WINDOW_COMMANDS 다(구조 테스트가 둘을 맞춰 본다).
+            commands::open_remote_viewer_window,
+            commands::remote_viewer_bootstrap,
+            commands::remote_viewer_connect,
+            commands::remote_viewer_input,
+            commands::remote_viewer_frames_done,
+            commands::remote_viewer_release_all,
+            commands::remote_viewer_pause,
+            commands::remote_viewer_resume,
+            commands::remote_viewer_select_display,
+            commands::remote_viewer_disconnect,
+            commands::remote_viewer_close_window,
+        ]))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(focused) = event {
                 webview_guard::on_window_focus(window, *focused);
@@ -1783,6 +1831,10 @@ pub fn run() {
                             serde_json::json!({ "open": false, "shutdown": shutdown }),
                         );
                     });
+                } else if label == remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL {
+                    // 창을 X 로 닫으면 페이지는 끊기를 부르지 못한다 — 뷰어 net 을 여기서 끝낸다(§11.4).
+                    // 세션을 떼어 내기만 하고 net 의 종료는 다른 스레드가 기다린다(이 훅은 메인 이벤트 루프다).
+                    shutdown_step("remote-viewer-close", remote_viewer_link::viewer_window_destroyed);
                 }
             }
         })
@@ -1869,6 +1921,10 @@ mod tests {
         );
         assert!(!"aggregate".starts_with(FLOAT_LABEL_PREFIX));
         assert!(!"sysmon".starts_with(FLOAT_LABEL_PREFIX));
+        // 원격 뷰어 창: 메인과 같이 닫히되, float 분기(라벨 뒷부분을 PTY id 로 본다)에도 문서 창 풀에도 걸리지 않아야 한다
+        let viewer = remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL;
+        assert!(is_secondary_window(viewer), "뷰어 창만 남으면 앱이 안 닫히고 뷰어 net 이 산다");
+        assert!(!viewer.starts_with(FLOAT_LABEL_PREFIX) && !viewer.starts_with(DOC_LABEL_PREFIX));
     }
 
     /// 지난 자리는 지금 모니터와 가로 100px 이상 겹치고 제목줄이 그 모니터 안일 때만 쓴다(태스크 78 D3).
@@ -1991,7 +2047,26 @@ mod tests {
         assert_eq!(fmt_count(None), "?", "락 실패는 0이 아니라 미상으로 남긴다");
     }
 
-    /// `src/` 아래 모든 .rs 경로.
+    /// 구조 가드가 걷는 소스 루트 — 메인 `src/` 와 원격 크레이트들의 `remote/*/src`(DOCS/remote-desktop-design.md §9.1).
+    /// 원격 크레이트(core · net · agent 와 두 실행 파일의 `remote/bins`)는 메인 패키지와 따로 컴파일되지만 같은 규칙
+    /// (락 poison · 한글 문구의 자리) 아래에 둔다 — `CARGO_MANIFEST_DIR/src` 만 걸으면 그것들이 가드 밖에 놓인다.
+    /// i18n.rs 의 한글 가드도 이것을 쓴다.
+    pub(crate) fn guarded_source_roots() -> Vec<std::path::PathBuf> {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut remote_roots: Vec<std::path::PathBuf> = std::fs::read_dir(manifest_dir.join("remote"))
+            .expect("remote/ 읽기")
+            .flatten()
+            .map(|entry| entry.path().join("src"))
+            .filter(|src| src.is_dir())
+            .collect();
+        assert!(!remote_roots.is_empty(), "remote/*/src 를 하나도 못 찾았다 — 원격 크레이트가 가드 밖에 놓인다");
+        remote_roots.sort();
+        let mut roots = vec![manifest_dir.join("src")];
+        roots.append(&mut remote_roots);
+        roots
+    }
+
+    /// `src/` 와 `remote/*/src` 아래 모든 .rs 경로.
     fn all_sources() -> Vec<std::path::PathBuf> {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2007,9 +2082,137 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
+        for root in guarded_source_roots() {
+            walk(&root, &mut out);
+        }
         assert!(!out.is_empty(), "소스를 하나도 못 찾았다 — 테스트가 무의미해진다");
         out
+    }
+
+    /// 메인 exe 와 도우미 exe 는 인터넷을 만지는 크레이트를 링크하지 않는다(DOCS/remote-desktop-design.md §9.1).
+    ///
+    /// 메인 패키지는 그 크레이트에 의존하지 않는다(두 원격 실행 파일은 `remote/bins` 패키지가 만든다) — 메인 `src/` 가 그 이름을
+    /// 부르면 지금은 컴파일러가 막는다. 이 검사는 누가 의존성을 되돌려 놓는 날에도 메인 `src/` 전체가 그 이름을 쓰지 못하게 한다.
+    /// 도우미 bin 은 컴파일러가 못 막는다: net bin 과 같은 패키지에 있어 그것을 `use` 해도 통과한다 — 그 한 파일도 같이 본다.
+    /// 주석도 본다 — 주석에 적을 일이 생기면 "네트워크 크레이트"라고 쓴다.
+    #[test]
+    fn main_crate_sources_never_name_the_network_crate() {
+        // 조각내 이어 붙인다 — 리터럴로 쓰면 이 테스트가 자기 자신을 잡는다.
+        let forbidden = [format!("ir{}", "oh"), format!("gpv_remote_{}", "net")];
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src_root = manifest_dir.join("src");
+        let agent_bin = manifest_dir.join("remote").join("bins").join("src").join("bin").join("gitpervisor-remote-agent.rs");
+        let main_sources: Vec<_> = all_sources().into_iter().filter(|path| path.starts_with(&src_root) || *path == agent_bin).collect();
+        assert!(
+            main_sources.contains(&src_root.join("remote_host_link.rs")) && main_sources.contains(&agent_bin),
+            "원격 링크 소스나 도우미 bin 이 검사 대상에 없다 — 가장 어기기 쉬운 파일을 안 보고 통과한다"
+        );
+        let mut hits = Vec::new();
+        for path in main_sources {
+            let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            for name in &forbidden {
+                if src.contains(name.as_str()) {
+                    hits.push(format!("{} — {name}", path.display()));
+                }
+            }
+        }
+        assert!(hits.is_empty(), "메인 크레이트 소스나 도우미 bin 이 네트워크 크레이트를 가리킨다 — remote/net 과 net bin 밖에서는 쓰지 못한다:\n{}", hits.join("\n"));
+    }
+
+    /// 도우미(무인 접속에서는 SYSTEM 으로 돈다)에는 네트워크 코드가 들어가지 않는다 — 크레이트의 의존 목록에 없으면
+    /// 컴파일러가 막아 준다(DOCS/remote-desktop-design.md §9.1 · §12.3 ②).
+    #[test]
+    fn remote_agent_manifest_has_no_network_crates() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("remote").join("agent").join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            // 통과가 아니라 **건너뜀**이다 — 도우미 크레이트가 아직 없다. 생기는 순간부터 아래 단언이 돈다.
+            eprintln!("SKIPPED remote_agent_manifest_has_no_network_crates: {} does not exist yet", manifest.display());
+            return;
+        };
+        assert!(text.contains("[package]"), "{} 가 Cargo 매니페스트로 읽히지 않는다", manifest.display());
+        let network_crates = [format!("ir{}", "oh"), "reqwest".to_string(), "hyper".to_string(), "quinn".to_string()];
+        let network_crate_lines = |manifest_text: &str| -> Vec<String> {
+            manifest_text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter(|line| network_crates.iter().any(|name| line.contains(name.as_str())))
+                .map(str::to_string)
+                .collect()
+        };
+        // 판정 자체가 고장 나 있으면(늘 빈 목록) 아래 단언이 무엇이든 통과시킨다 — 걸려야 할 것이 걸리는지 먼저 본다.
+        assert_eq!(
+            network_crate_lines("[dependencies]\n# quinn 은 쓰지 않는다\nserde = \"1\"\nhyper-util = \"0.1\"\nreqwest = { version = \"0.13\" }\n"),
+            ["hyper-util = \"0.1\"", "reqwest = { version = \"0.13\" }"]
+        );
+        let offending = network_crate_lines(&text);
+        assert!(offending.is_empty(), "도우미 크레이트가 네트워크 크레이트에 의존한다:\n{}", offending.join("\n"));
+    }
+
+    /// 원격에서 받은 입력을 이 PC 에 넣는 길은 net → 도우미뿐이다(DOCS/remote-desktop-design.md §2.3 원칙 3) —
+    /// 웹뷰가 부를 수 있는 커맨드로는 두지 않는다. 웹뷰의 스크립트 실행을 얻은 쪽이 그대로 입력을 넣게 된다.
+    #[test]
+    fn remote_commands_expose_no_input_injection() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/remote.rs");
+        let src = std::fs::read_to_string(&path).expect("commands/remote.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        let commands: Vec<&str> = production
+            .split("#[tauri::command")
+            .skip(1)
+            .filter_map(|after_attr| {
+                let decl = after_attr.split_once("fn ")?.1;
+                Some(&decl[..decl.find('(')?])
+            })
+            .collect();
+        assert!(
+            commands.contains(&"remote_host_session_decide") && commands.contains(&"remote_viewer_add_host"),
+            "커맨드 이름을 못 읽었다 — 아래 단언이 빈 목록을 통과시킨다: {commands:?}"
+        );
+        for name in &commands {
+            assert!(
+                !name.contains("inject") && !name.contains("send_input"),
+                "{name}: 입력을 넣는 커맨드는 commands/remote.rs 에 둘 수 없다"
+            );
+        }
+        // 이 파일의 커맨드는 전부 async 다 — 프로세스 스폰·파이프 I/O 가 UI 스레드에서 돌면 창이 멈춘다.
+        // (hot_commands_stay_async 의 목록은 이름을 하나씩 적으므로, 새 커맨드가 목록에서 빠져도 여기서 잡는다.)
+        assert!(
+            !production.contains(&format!("#[tauri::{}]", "command")),
+            "commands/remote.rs 에 동기 커맨드가 있다 — #[tauri::command(async)] 로 바꿔라"
+        );
+    }
+
+    /// `[patch.crates-io] tauri` 는 버전이 어긋나면 "쓰이지 않는 패치" 경고 한 줄만 내고 풀린다 — 그러면 원본 tauri 로 돌아가
+    /// 권한 없는 창(원격 뷰어 창 · 인앱 브라우저의 외부 사이트)이 다른 창의 Channel 데이터(터미널 출력)를 다시 꺼내 갈 수 있다.
+    /// 동작(남의 창의 fetch 가 거절되고 항목이 남는다)은 e2e 가 실제 창으로 잰다 — 여기서 mock 런타임(`tauri::test`)으로 재지 못하는
+    /// 까닭: `mock_app()` 이 메뉴 코드를 끌어와 Windows 의 lib 테스트 exe 가 comctl32 v6 매니페스트 없이는 뜨지 못한다
+    /// (STATUS_ENTRYPOINT_NOT_FOUND — 테스트 전부가 죽는다).
+    #[test]
+    fn tauri_channel_queue_patch_is_wired() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |relative: &str| std::fs::read_to_string(manifest_dir.join(relative)).unwrap_or_else(|e| panic!("{relative}: {e}"));
+        let reapply = "tauri 를 올렸다면 vendor/tauri 를 새 버전의 crates.io 사본으로 바꾸고, 그 src/ipc/channel.rs 에 `gitpervisor patch` 주석이 붙은 곳들\
+            (큐 값의 주인 라벨 · 큐에 넣는 두 곳 · fetch 의 주인 대조 · Webview::pending_channel_data_bytes / discard_pending_channel_data)을 다시 얹은 뒤 \
+            Cargo.lock 을 갱신한다(바뀌는 것은 tauri 항목의 source · checksum 줄뿐이어야 한다)";
+
+        // 잠금 파일의 tauri 가 경로 의존인가 — crates.io 에서 온 항목에는 source 줄이 있다
+        let lock = read("Cargo.lock");
+        let locked_tauri = lock.split("[[package]]").find(|entry| entry.lines().any(|line| line == "name = \"tauri\"")).expect("Cargo.lock 에 tauri 항목이 없다");
+        assert!(!locked_tauri.contains("source = "), "Cargo.lock 의 tauri 가 vendor/tauri 가 아니라 crates.io 에서 온다 — [patch.crates-io] 가 풀렸다. {reapply}");
+
+        // 사본의 버전이 Cargo.toml 이 고정한 버전인가 — 다르면 다음 lock 갱신 때 위가 깨진다
+        let pinned = read("Cargo.toml");
+        let pinned = pinned.lines().find_map(|line| line.strip_prefix("tauri = { version = \"=")).and_then(|rest| rest.split('"').next()).expect("Cargo.toml 이 tauri 를 `=버전` 으로 고정하지 않는다");
+        let vendored = read("vendor/tauri/Cargo.toml");
+        let vendored = vendored.lines().skip_while(|line| *line != "name = \"tauri\"").find_map(|line| line.strip_prefix("version = \"")).and_then(|rest| rest.split('"').next()).expect("vendor/tauri/Cargo.toml 의 version");
+        assert_eq!(vendored, pinned, "vendor/tauri 는 {vendored} 인데 Cargo.toml 은 tauri {pinned} 를 고정한다. {reapply}");
+
+        // 사본의 fetch 가 주인을 대조하는가
+        let channel = read("vendor/tauri/src/ipc/channel.rs");
+        let fetch = channel.split("\nfn fetch<").nth(1).and_then(|rest| rest.split("\npub fn plugin<").next()).unwrap_or_default();
+        assert!(
+            fetch.contains("gitpervisor patch") && fetch.contains("&**owner == webview.label()"),
+            "vendor/tauri/src/ipc/channel.rs 의 fetch 가 요청한 webview 와 큐 항목의 주인을 대조하지 않는다. {reapply}"
+        );
     }
 
     /// 뜨거운 IPC 커맨드는 반드시 `#[tauri::command(async)]`여야 한다.
@@ -2068,6 +2271,23 @@ mod tests {
             ("commands/video_container.rs", "video_container_info"),
             // 수 GB를 읽고 쓰는 한 패스 — 본체는 spawn_blocking이지만 커맨드 자체도 UI 스레드 밖에 둔다.
             ("commands/video_remux.rs", "video_fast_start_copy"),
+            // 원격 데스크톱 — 호스트 net 스폰·파이프 왕복(응답을 최대 20초 기다린다)·바이너리 해시·디스크 쓰기.
+            ("commands/remote.rs", "remote_viewer_identity"),
+            ("commands/remote.rs", "remote_viewer_hosts"),
+            ("commands/remote.rs", "remote_viewer_add_host"),
+            ("commands/remote.rs", "remote_viewer_edit_host"),
+            ("commands/remote.rs", "remote_viewer_forget_host"),
+            ("commands/remote.rs", "remote_host_status"),
+            ("commands/remote.rs", "remote_host_config_get"),
+            ("commands/remote.rs", "remote_host_config_set"),
+            ("commands/remote.rs", "remote_host_address"),
+            ("commands/remote.rs", "remote_host_peers"),
+            ("commands/remote.rs", "remote_host_peer_add"),
+            ("commands/remote.rs", "remote_host_peer_update"),
+            ("commands/remote.rs", "remote_host_peer_remove"),
+            ("commands/remote.rs", "remote_host_session_decide"),
+            ("commands/remote.rs", "remote_host_session_stop"),
+            ("commands/remote.rs", "remote_host_audit_tail"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for (file, name) in HOT {

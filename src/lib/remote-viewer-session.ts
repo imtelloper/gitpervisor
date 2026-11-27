@@ -1,0 +1,142 @@
+// 원격 뷰어 창의 접속 한 번의 화면 상태(DOCS/remote-desktop-design.md §9.3·§11.1) — Channel 로 온 메시지를
+// 화면 상태로 접는 순수 함수들. DOM·IPC 를 모른다.
+import type {
+  RemoteConnectionPath,
+  RemoteDisplay,
+  RemoteHostNotice,
+  RemoteHostNoticeKind,
+  RemoteOs,
+  RemotePermission,
+  RemoteViewerDisconnectReason,
+  ViewerNetToGuiMessage,
+} from "./ipc";
+
+/**
+ * 끊긴 사유 — Rust 가 알려 준 것(`RemoteViewerDisconnectReason`)에 이 창이 스스로 끊은 사유를 더한 것.
+ * 스스로 끊는 경우는 Rust 가 모른다(디코더는 이 창에만 있다).
+ */
+export type RemoteViewerEndReason =
+  | RemoteViewerDisconnectReason
+  /** 이 PC 의 WebView 가 H.264 를 못 푼다 — `detail` 은 브라우저가 준 사유(영문). */
+  | { kind: "decoderUnsupported"; detail: string }
+  /** 디코더 오류가 새 캡쳐 run 으로도 거듭 되풀이됐다. */
+  | { kind: "decoderFailed" }
+  /** 호스트가 PIN 을 요구한다(무인 접속) — 이 버전에는 PIN 입력이 없다. */
+  | { kind: "pinUnsupported" }
+  /** `remote_viewer_connect` 자체가 실패했다 — `message` 는 Rust 가 준 문구. */
+  | { kind: "commandFailed"; message: string };
+
+export type RemoteViewerLinkView =
+  | { phase: "connecting" }
+  | { phase: "awaitingApproval" }
+  | { phase: "connected"; permission: RemotePermission; hostOs: RemoteOs; displays: RemoteDisplay[] }
+  | { phase: "disconnected"; reason: RemoteViewerEndReason };
+
+export interface RemoteViewerSessionView {
+  link: RemoteViewerLinkView;
+  path: { path: RemoteConnectionPath; rttMs: number } | null;
+  /** 종류마다 가장 최근 것 하나. */
+  notices: RemoteHostNotice[];
+  /** 지금 캡쳐 run 이 보여 주는 디스플레이 — 첫 VideoHeader 전에는 null. */
+  displayId: number | null;
+}
+
+export const REMOTE_VIEWER_SESSION_START: RemoteViewerSessionView = {
+  link: { phase: "connecting" },
+  path: null,
+  notices: [],
+  displayId: null,
+};
+
+function upsertRemoteHostNotice(notices: RemoteHostNotice[], notice: RemoteHostNotice): RemoteHostNotice[] {
+  return [...notices.filter((n) => n.kind !== notice.kind), notice];
+}
+
+export function endRemoteViewerSession(
+  view: RemoteViewerSessionView,
+  reason: RemoteViewerEndReason,
+): RemoteViewerSessionView {
+  // 먼저 정해진 사유가 이긴다 — 이 창이 스스로 끊으면 Rust 가 뒤이어 "stopped" 를 보내는데, 그것이 진짜 사유를 덮으면 안 된다.
+  if (view.link.phase === "disconnected") return view;
+  return { ...view, link: { phase: "disconnected", reason }, path: null };
+}
+
+export function dismissRemoteHostNotice(
+  view: RemoteViewerSessionView,
+  kind: RemoteHostNoticeKind,
+): RemoteViewerSessionView {
+  return { ...view, notices: view.notices.filter((n) => n.kind !== kind) };
+}
+
+export function applyRemoteViewerLinkMessage(
+  view: RemoteViewerSessionView,
+  message: ViewerNetToGuiMessage,
+): RemoteViewerSessionView {
+  // 끊긴 뒤에 온 것은 그 접속의 늦은 메시지다(다시 접속은 새 Channel · 새 상태로 시작한다).
+  if (view.link.phase === "disconnected") return view;
+  switch (message.type) {
+    case "State": {
+      const state = message.state;
+      switch (state.phase) {
+        case "connecting":
+          return { ...view, link: { phase: "connecting" } };
+        case "awaitingApproval":
+          return { ...view, link: { phase: "awaitingApproval" } };
+        case "pinRequired":
+          return endRemoteViewerSession(view, { kind: "pinUnsupported" });
+        case "connected":
+          return {
+            ...view,
+            link: {
+              phase: "connected",
+              permission: state.permission,
+              hostOs: state.hostOs,
+              displays: state.displays,
+            },
+            notices: state.notices.reduce(upsertRemoteHostNotice, view.notices),
+          };
+        case "disconnected":
+          return endRemoteViewerSession(view, state.reason);
+        default:
+          // 컴파일 때는 빠진 갈래를 잡고, 실행 때 모르는 값이 오면 화면 상태를 그대로 둔다.
+          void (state satisfies never);
+          return view;
+      }
+    }
+    case "Path":
+      return { ...view, path: { path: message.path, rttMs: message.rttMs } };
+    case "VideoHeader":
+      return { ...view, displayId: message.displayId };
+    case "Notice":
+      return {
+        ...view,
+        notices: upsertRemoteHostNotice(view.notices, { kind: message.kind, detail: message.detail }),
+      };
+    default:
+      void (message satisfies never);
+      return view;
+  }
+}
+
+/** `data-reason` 에 싣는 한 단어 — 거절·종료는 안쪽 사유까지(`denied:rejected`, `bye:hostStopped`). */
+export function remoteViewerEndReasonCode(reason: RemoteViewerEndReason): string {
+  switch (reason.kind) {
+    case "denied":
+    case "bye":
+      return `${reason.kind}:${reason.reason}`;
+    case "stopped":
+    case "unknownToHost":
+    case "relayRefused":
+    case "protocolViolation":
+    case "connectionLost":
+    case "decoderUnsupported":
+    case "decoderFailed":
+    case "pinUnsupported":
+    case "commandFailed":
+      return reason.kind;
+    default: {
+      const never: never = reason;
+      return never;
+    }
+  }
+}

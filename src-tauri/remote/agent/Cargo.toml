@@ -1,0 +1,31 @@
+[package]
+name = "gpv-remote-agent"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[features]
+# 가짜 모드(--child --fake --fake-input-log): 화면을 잡지 않고 입력을 주입하지 않는 e2e 용 도우미.
+# 프로필이 아니라 피처로 가른다 — prod 모드 e2e 빌드가 릴리스 프로필로도 켤 수 있어야 하고, 출하 빌드에는
+# "입력을 파일에 적는" 코드가 컴파일되지 않아야 한다.
+fake-agent = []
+
+# 네트워크 크레이트(iroh · reqwest · hyper · quinn · tokio)를 넣지 않는다 — 관리자 권한으로 돌 수 있는 프로세스에
+# 네트워크 코드가 없다는 것이 이 크레이트의 존재 이유다(설계서 §3.1, §12.3 ② 구조 테스트).
+[dependencies]
+gpv-remote-core = { path = "../core" }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# 메인 패키지와 같은 0.59. JobObjects(+Security: CreateJobObjectW 의 인자 타입) = 캡쳐 자식을 도우미 수명에 묶는다.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# 실제 프로세스 시험: 이 테스트 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄운다. libtest 가 stdout 에
+# 찍는 줄이 프레임 스트림을 깨므로 하네스를 끈다.
+[[test]]
+name = "fake_agent_process"
+harness = false
+required-features = ["fake-agent"]

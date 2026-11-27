@@ -7,6 +7,17 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/imtelloper/gitpervisor"
 
+# 원격 데스크톱 크레이트를 메인 패키지와 같은 Cargo.lock·target 아래에 둔다(DOCS/remote-desktop-design.md §9.1).
+# remote/bins 가 실행 파일 둘(gitpervisor-remote-net · gitpervisor-remote-agent)을 만든다 — 메인 패키지는 그것에 의존하지 않으므로
+# `cargo build`(메인만)로는 생기지 않는다: `cargo build -p gpv-remote-bins`(dev·e2e 는 `npm run build:remote-bins`). 이유는 remote/bins/Cargo.toml.
+# exclude: vendor/tao([patch.crates-io])는 멤버가 아닌데 이 폴더 안에 있다 — 빼 두지 않으면 그 안에서 돌린 cargo 가
+# "current package believes it's in a workspace when it's not" 로 멈춘다(cargo 1.95 실측).
+# resolver: edition 2021 패키지의 기본값 그대로다. 워크스페이스가 돼도 피처 해석이 달라지지 않게 적어 둔다.
+[workspace]
+members = ["remote/core", "remote/net", "remote/agent", "remote/bins"]
+exclude = ["vendor"]
+resolver = "2"
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
@@ -18,6 +29,14 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[features]
+# 원격 데스크톱 e2e 스위치(DOCS/remote-desktop-design.md §12.3 ③) — 켜져 있고 GPV_REMOTE_E2E=1 이면 호스트 net 을 로컬 테스트
+# 릴레이·가짜 도우미로 띄운다(src/remote_host_link.rs). 프로필(debug_assertions)이 아니라 피처로 가른다 — prod 모드 e2e 빌드도 켠다.
+# GPV_REMOTE_DEV_RELAY=1 은 로컬 테스트 릴레이만 켠다(도우미는 진짜) — 릴레이 서버 없이 한 PC 에서 자기 자신에게 붙어 볼 때.
+# 여기서 켜는 것은 core 쪽뿐이다: GUI 가 로컬 테스트 릴레이 URL(루프백 · 443 아닌 포트)이 든 호스트 주소를 풀 때 같은 검증을 쓴다.
+# 릴레이·가짜 도우미 자체는 두 원격 실행 파일에 컴파일된다 — 그쪽은 remote/bins 의 `dev-tools` 피처로 따로 빌드한다.
+remote-dev-tools = ["gpv-remote-core/dev-relay-urls"]
 
 [dependencies]
 # 임베디드 브라우저 탭은 Window::add_child(자식 webview)를 쓰며, 이는 desktop+unstable feature 게이트다.
@@ -92,6 +111,10 @@ chardetng = "0.1"
 # image 가 쓰는 zune-jpeg 에는 축소 디코드가 없어 670×1610 프레임 하나를 192px 로 줄이는 데도 전체를 푼다
 # (실측 장당 7.2ms → 3.3ms). 순수 Rust. rayon 기본 피처는 끈다 — 디코드 병렬은 슬롯이 이미 한다.
 jpeg-decoder = { version = "0.3", default-features = false }
+# 원격 데스크톱의 로컬 IPC 프레임·호스트 제어 메시지 타입(DOCS/remote-desktop-design.md §8.5). 순수 계산뿐이다 —
+# 인터넷을 만지는 크레이트(remote/net)와 도우미(remote/agent)는 이 패키지의 의존성이 아니다 — 메인 exe 가 링크할 수 없고
+# (lib.rs 구조 테스트도 이름을 막는다) 메인 빌드가 그 트리를 컴파일하지 않는다. 두 실행 파일은 remote/bins 가 만든다.
+gpv-remote-core = { path = "remote/core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # native-tls(tiberius/sqlx/lettre/redis)가 Linux에서 링크하는 시스템 openssl 대신 소스에서 빌드한다 —
@@ -206,3 +229,10 @@ strip = true
 # "[gitpervisor 패치]" 두 군데뿐(lock → try_lock). tauri 를 2.12+(tao 0.36+, 상류에서 고침)로 올리면 이 절과 vendor/tao 를 지운다.
 [patch.crates-io]
 tao = { path = "vendor/tao" }
+# tauri 2.11.2 의 Channel 큐를 webview 별로 가른 사본 — 원본은 1KiB 이상 Channel 메시지를 전 창 공용 큐에 넣고, ACL 검사에서 빠진
+# `plugin:__TAURI_CHANNEL__|fetch` 가 요청한 webview 를 보지 않고 내줬다(권한 0 인 원격 뷰어 창 · 인앱 브라우저의 외부 사이트가 메인 창의
+# 터미널 출력을 가로채고 그 Channel 을 멈출 수 있었다 — DOCS/remote-desktop-design.md §6.5). 고친 곳은 vendor/tauri/src/ipc/channel.rs 의
+# "gitpervisor patch" 주석들뿐(큐 값에 주인 라벨 · 넣는 두 곳 · fetch 의 주인 대조 · Webview 의 pending_channel_data_bytes /
+# discard_pending_channel_data — 뒤의 둘은 remote_viewer_link.rs 가 쓴다). 상류 2.11.5 도 같은 코드다. tauri 를 올리면 [patch] 가 경고만 내고
+# 조용히 풀린다 — vendor/tauri 를 새 버전 사본으로 바꾸고 그 주석들을 다시 얹는다(lib.rs 의 `tauri_channel_queue_patch_is_wired` 가 잡는다).
+tauri = { path = "vendor/tauri" }

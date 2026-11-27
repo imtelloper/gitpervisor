@@ -1,0 +1,919 @@
+// 원격 데스크톱(M1a) — **같은 앱이 호스트이자 뷰어**가 되어 자기 자신에게 접속한다(DOCS/remote-desktop-design.md §12.3 ③).
+//
+// 제품과 같은 경로로 붙는다: 샤드 드라이버가 `remote-dev-tools` 피처로 빌드한 앱을 `GPV_REMOTE_E2E=1` 로 띄우면 호스트 net 이
+// 로컬 테스트 릴레이를 같이 띄우고, 도우미는 **가짜 모드**로 돈다(화면을 잡지 않고 ffmpeg testsrc2 를 내며, 입력은 주입하지 않고
+// `<데이터 폴더>/remote-host/fake-agent-input.jsonl` 에 적는다). 그래서 이 스위트는 개발자의 화면도 마우스도 건드리지 않는다.
+//
+// **샤드 드라이버 밖에서는 돌지 않는다**(`GPV_E2E_DATA_DIR` 가 없으면 통째로 skip). 떠 있는 dev 앱에 붙여 돌리면 진짜 도우미가
+// 뜨고, 그 앱의 수신 설정·기기 목록을 바꾼다.
+//
+// 판정은 훅이 아니라 결과로 한다: 영상 = 뷰어 canvas 의 **픽셀**, 입력 = 가짜 도우미의 **기록 파일**, 프로세스 정리 = 세션 중에
+// 적어 둔 **PID**(앱 종료 뒤 "이 부모의 자식"을 세면 정의상 0 이다), 뷰어 창의 경계 = 그 창의 CDP 타깃에서 **직접 부른 결과**.
+//
+// 창의 DEV 여부로 두 모드를 가른다(72 와 같은 구분):
+//   dev 모드  — 화면으로 돈다: 타이틀바 "원격" → 패널 → 설정 › 원격 → 기기 추가 → 접속 → 승인 모달 → 뷰어 창.
+//   prod 모드 — 원격 UI 는 릴리스 번들에 드러나지 않는다(`isRemoteFeatureVisible` = DEV). 커맨드로 붙이고, **CSP 가 걸린 실제
+//               창**에서만 잴 수 있는 것을 잰다: WebCodecs 디코드 → canvas 픽셀, 뷰어 창의 커맨드 허용 목록, 저장소 격리.
+//
+// 시나리오 순서에는 이유가 있다 — 호스트 net 의 정책이 메모리에 남는다:
+//   · 승인 거절 뒤 그 기기는 30초(연속 3회면 10분) 동안 요청하지 못한다 → 거절은 맨 뒤쪽에 한 번만.
+//   · 제어 세션이 끝난 뒤 10분은 권한을 올리는 변경(기기 추가 · 켜기)이 Busy 다 → 기기 추가는 맨 앞, 삭제(내리는 변경)는 뒤.
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { connectLabel } from "../lib/cdp.mjs";
+
+export const name = "원격 데스크톱 — 같은 앱이 호스트이자 뷰어(릴레이 경유 · 가짜 도우미 · 뷰어 창 경계)";
+
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const J = JSON.stringify;
+const HOST_NAME = "gpv74-self";
+const PEER_NAME = "gpv74-viewer";
+const TERM_ID = "gpv-e2e-74-term";
+const BROWSER_ID = "gpv-e2e-74-browser";
+const VIEWER = "remote-viewer";
+
+async function poll(fn, ok, tries, ms) {
+  let v;
+  for (let i = 0; i < tries; i++) {
+    v = await fn();
+    if (ok(v)) return v;
+    await sleep(ms);
+  }
+  return v;
+}
+
+const dom = (c, sel) =>
+  c
+    .eval(`(() => { const e = document.querySelector(${J(sel)}); if (!e) return null;
+      return { disabled: !!e.disabled, value: e.value ?? null, checked: e.checked ?? null,
+               text: (e.textContent || "").trim().slice(0, 300), data: { ...e.dataset } }; })()`)
+    .catch(() => null);
+/** 눌릴 수 있을 때만 누른다 — disabled 버튼의 `click()` 은 조용히 아무 일도 안 한다. */
+const click = (c, sel) =>
+  c.eval(`(() => { const e = document.querySelector(${J(sel)}); if (!e || e.disabled) return false; e.click(); return true; })()`).catch(() => false);
+/** React 가 쥔 input 에 값을 넣는다(네이티브 setter + input 이벤트). */
+const typeInto = (c, sel, value) =>
+  c.eval(`(() => { const e = document.querySelector(${J(sel)}); if (!e) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(e, ${J(value)});
+    e.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+/** 대표 스크린샷 — `GPV_E2E_SHOTS=<폴더>` 를 줬을 때만 남긴다(평소 회차는 파일을 만들지 않는다). */
+async function shot(c, file) {
+  const dir = process.env.GPV_E2E_SHOTS;
+  if (!dir) return;
+  try {
+    const res = await c._send("Page.captureScreenshot", { format: "png" });
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, file), Buffer.from(res.result.data, "base64"));
+  } catch (e) {
+    console.log(`  (스크린샷 ${file} 실패: ${e.message})`);
+  }
+}
+
+// ── 뷰어 창 안에서 도는 조각들 ─────────────────────────────────────────────────────────────────────
+
+/** canvas 를 작은 canvas 로 **복사해** 읽는다 — 원본을 getImageData 하면 그 canvas 가 소프트웨어 렌더로 내려간다. */
+const SAMPLE_CANVAS = `(() => {
+  const cv = document.querySelector('[data-gpv="remote-viewer-canvas"]');
+  if (!cv) return { w: -1, h: -1 };
+  if (!cv.width || !cv.height) return { w: cv.width, h: cv.height };
+  const s = document.createElement("canvas"); s.width = 96; s.height = 54;
+  const g = s.getContext("2d", { willReadFrequently: true });
+  g.drawImage(cv, 0, 0, s.width, s.height);
+  const d = g.getImageData(0, 0, s.width, s.height).data;
+  const colors = new Set(); let saturated = 0, hash = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], gr = d[i + 1], b = d[i + 2];
+    colors.add(((r >> 5) << 6) | ((gr >> 5) << 3) | (b >> 5));
+    if (Math.max(r, gr, b) - Math.min(r, gr, b) > 120) saturated++;
+    hash = (Math.imul(hash, 31) + r * 7 + gr * 13 + b * 17) >>> 0;
+  }
+  return { w: cv.width, h: cv.height, colors: colors.size, saturated, hash, invisible: cv.classList.contains("invisible") };
+})()`;
+
+/** canvas 위에 마우스·키·휠을 낸다. 좌표는 **그려진 영상의 몇 %** 로 정한다 — 기대값은 그 비율 × 65535 다. */
+const SEND_INPUT = `(() => {
+  const cv = document.querySelector('[data-gpv="remote-viewer-canvas"]');
+  const box = cv.getBoundingClientRect();
+  const scale = Math.min(box.width / cv.width, box.height / cv.height);
+  const w = cv.width * scale, h = cv.height * scale;
+  const at = (fx, fy) => ({ clientX: box.left + (box.width - w) / 2 + w * fx, clientY: box.top + (box.height - h) / 2 + h * fy });
+  const mouse = (type, p) => cv.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, ...p }));
+  const key = (type, code, k) => cv.dispatchEvent(new KeyboardEvent(type, { bubbles: true, cancelable: true, code, key: k }));
+  mouse("mousedown", at(0.25, 0.5));
+  mouse("mouseup", at(0.75, 0.25));
+  key("keydown", "KeyA", "a");
+  key("keyup", "KeyA", "a");
+  cv.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 100, deltaMode: 0, ...at(0.5, 0.5) }));
+  // 떼지 않는다 — 세션이 끝날 때 호스트가 대신 뗐는지를 기록 파일 끝에서 본다.
+  key("keydown", "ShiftLeft", "Shift");
+  return [box.width, box.height];
+})()`;
+const UNIT = (f) => Math.round(f * 65535);
+const EXPECTED_INPUT = [
+  { t: "move", x: UNIT(0.25), y: UNIT(0.5) },
+  { t: "button", n: 0, down: true },
+  { t: "move", x: UNIT(0.75), y: UNIT(0.25) },
+  { t: "button", n: 0, down: false },
+  { t: "key", code: "KeyA", down: true, repeat: false },
+  { t: "key", code: "KeyA", down: false, repeat: false },
+  // 휠 한 칸 = 120. WebView2 는 한 칸에 100px 을 준다.
+  { t: "wheel", dx: 0, dy: 120 },
+  { t: "key", code: "ShiftLeft", down: true, repeat: false },
+];
+/** 좌표는 화면 배율의 반올림으로 ±2 까지 봐준다. 그 밖은 정확히 같아야 한다. */
+function sameInput(got, want) {
+  if (got.length !== want.length) return false;
+  return want.every((w, i) => {
+    const g = got[i];
+    if (!g || g.t !== w.t) return false;
+    if (w.t === "move") return Math.abs(g.x - w.x) <= 2 && Math.abs(g.y - w.y) <= 2;
+    return J(g) === J(w);
+  });
+}
+
+/** Tauri 커맨드를 그 창에서 직접 부른다 — `{ ok, r }` 또는 `{ ok: false, code, message }`(문자열 거절은 message 에). */
+const callIn = (c, cmd, args = {}, options = null) =>
+  c.eval(`window.__TAURI_INTERNALS__.invoke(${J(cmd)}, ${J(args)}, ${J(options)}).then(
+    (r) => ({ ok: true, r: r instanceof ArrayBuffer ? { arrayBuffer: r.byteLength } : r }),
+    (e) => ({ ok: false, code: (e && e.code) || null, message: typeof e === "string" ? e : (e && e.message) || JSON.stringify(e) }))`);
+
+export async function run({ cdp: main, report: r, fix, port }) {
+  const dataDir = process.env.GPV_E2E_DATA_DIR;
+  const appLogFile = process.env.GPV_E2E_APP_LOG;
+  if (!dataDir || !appLogFile) {
+    r.skip(
+      "원격 데스크톱 전체",
+      "샤드 드라이버가 띄운 앱에서만 돈다(GPV_REMOTE_E2E=1 · 가짜 도우미) — node tests/e2e/shard.mjs 로 돌려라",
+    );
+    return;
+  }
+  const prod = !(await main.eval("!!window.__gpv?.ui").catch(() => false));
+  if (prod) {
+    const origin = await main.eval("location.origin").catch(() => null);
+    if (!r.check("(prod) 훅 없는 창의 origin 이 http://tauri.localhost 다", origin === "http://tauri.localhost", `origin=${origin}`)) return;
+  }
+
+  const fakeLogFile = join(dataDir, "remote-host", "fake-agent-input.jsonl");
+  const hostPidFile = join(dataDir, "remote-host", "host.pid");
+  const appLog = () => {
+    try {
+      return readFileSync(appLogFile, "utf8");
+    } catch {
+      return "";
+    }
+  };
+  /** 가짜 도우미의 기록을 세션별로 — `{ start, lines }[]`. 반쯤 쓰인 마지막 줄은 다음 읽기에 잡힌다. */
+  const fakeSessions = () => {
+    let text = "";
+    try {
+      text = readFileSync(fakeLogFile, "utf8");
+    } catch {
+      return [];
+    }
+    const out = [];
+    for (const raw of text.split("\n")) {
+      let line;
+      try {
+        line = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (line.marker === "sessionStart") out.push({ start: line, lines: [] });
+      else if (out.length) out[out.length - 1].lines.push(line);
+    }
+    return out;
+  };
+  const lastSession = () => fakeSessions().at(-1) ?? null;
+  const inputsOf = (s) => (s ? s.lines.filter((l) => !l.marker) : []);
+  /** 앱 로그에서 뷰어 net 접속 기록 — `connect #k` 별 pid 와 끝날 때의 바이트 장부. */
+  const viewerConnects = () => {
+    const log = appLog();
+    const out = new Map();
+    for (const m of log.matchAll(/viewer net started \(pid (\d+), connect #(\d+)\)/g)) out.set(Number(m[2]), { pid: Number(m[1]) });
+    for (const m of log.matchAll(/\(connect #(\d+)[^)]*\) — sent to the window (\d+) B, window finished (\d+) B/g)) {
+      const c = out.get(Number(m[1])) ?? {};
+      out.set(Number(m[1]), { ...c, sent: Number(m[2]), finished: Number(m[3]) });
+    }
+    return out;
+  };
+  const lastConnect = () => {
+    const all = viewerConnects();
+    const k = Math.max(0, ...all.keys());
+    return k ? { seq: k, ...all.get(k) } : null;
+  };
+  const capturePids = () => [...appLog().matchAll(/capture child spawned pid=(\d+)/g)].map((m) => Number(m[1]));
+
+  let viewer = null;
+  const attachViewer = async () => {
+    viewer?.close();
+    viewer = await connectLabel(VIEWER, { port }).catch(() => null);
+    return viewer;
+  };
+  /** 뷰어 창이 사라졌는가 — 제목(원격 — <붙인 이름>)으로 CDP 타깃 목록을 본다. */
+  const viewerWindowGone = async () => {
+    const list = await fetch(`http://127.0.0.1:${port}/json`).then((x) => x.json()).catch(() => null);
+    return !!list && !list.some((t) => t.type === "page" && (t.title || "").includes(HOST_NAME));
+  };
+  const viewerState = () => dom(viewer, '[data-gpv="remote-viewer-root"]').then((d) => d?.data.state ?? null);
+  const endReason = () => dom(viewer, '[data-gpv="remote-viewer-end-reason"]').then((d) => d?.data.reason ?? null);
+  /** 프레임이 그려졌는가 — testsrc2 는 색 막대와 움직이는 무늬라 색 가짓수가 많고 채도가 높다. 빈 canvas 는 0×0 이다. */
+  const showsTestPattern = (s) => !!s && s.w === 1280 && s.h === 720 && s.colors >= 12 && s.saturated >= 200;
+  const waitForPicture = () => poll(() => viewer.eval(SAMPLE_CANVAS).catch(() => null), showsTestPattern, 80, 250);
+  const pictureDetail = (s) => (s ? `${s.w}×${s.h} · 색 ${s.colors}가지 · 채도 높은 점 ${s.saturated}/5184` : "canvas 를 읽지 못함");
+  /** 그 뒤로도 **계속** 그려지는가 — 간격을 두고 세 번 읽어 전부 달라야 한다(testsrc2 는 매 프레임 움직인다). */
+  const pictureKeepsMoving = async () => {
+    const hashes = [];
+    for (let i = 0; i < 3; i++) {
+      if (i) await sleep(1200);
+      hashes.push((await viewer.eval(SAMPLE_CANVAS).catch(() => null))?.hash ?? null);
+    }
+    return { ok: hashes.every((h) => h !== null) && new Set(hashes).size === 3, hashes };
+  };
+
+  // 승인 창이 뜨는 순간과 [허용]이 풀리는 순간을 페이지 시계로 적는다 — 러너의 폴링 간격이 판정에 끼지 않게.
+  const watchApproval = () =>
+    main.eval(`(() => {
+      window.__gpv74Approval?.observer.disconnect();
+      const log = (window.__gpv74Approval = { events: [], observer: null });
+      const snap = (why) => {
+        const d = document.querySelector('[data-gpv="remote-approval"]');
+        if (!d) return;
+        const b = (n) => document.querySelector('[data-gpv="remote-approval-' + n + '"]');
+        const last = log.events.at(-1);
+        const e = { why, at: performance.now(), id: d.dataset.requestId, armed: d.dataset.allowArmed,
+          active: document.activeElement?.dataset?.gpv ?? document.activeElement?.tagName ?? null,
+          view: b("view")?.disabled ?? null, reject: b("reject")?.disabled ?? null, control: b("control") ? b("control").disabled : null };
+        if (!last || last.id !== e.id || last.armed !== e.armed || last.control !== e.control) log.events.push(e);
+      };
+      // 뜬 직후의 포커스는 effect 가 준다 — 한 프레임 뒤에 읽는다.
+      log.observer = new MutationObserver(() => requestAnimationFrame(() => snap("mutation")));
+      log.observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-allow-armed", "disabled"] });
+      return true;
+    })()`);
+  const approvalEvents = (requestId) =>
+    main.eval(`(window.__gpv74Approval?.events ?? []).filter((e) => e.id === ${J(requestId)})`).catch(() => []);
+  const waitApproval = () => poll(() => dom(main, '[data-gpv="remote-approval"]'), (v) => !!v, 80, 250);
+  /** 버튼이 눌릴 수 있게 될 때까지 기다렸다 누른다(첫 제어 승인은 10초). 고정 sleep 이 아니라 `disabled` 를 본다. */
+  const decide = async (which, tries = 80) => {
+    const sel = `[data-gpv="remote-approval-${which}"]`;
+    await poll(() => dom(main, sel), (b) => !!b && !b.disabled, tries, 250);
+    const clicked = await click(main, sel);
+    const gone = clicked && (await poll(() => dom(main, '[data-gpv="remote-approval"]'), (v) => v === null, 40, 250)) === null;
+    return clicked && gone;
+  };
+
+  // 메인 창의 큰 Channel 메시지(fetch 로 가져가는 1KiB 이상)를 붙잡는다 — 큐에 머무는 틈을 만든다.
+  // reject 하면 안 된다: Tauri 의 IPC 스크립트가 그 창의 IPC 를 영구히 postMessage 로 바꾼다.
+  const HOLD_CHANNEL_FETCH = `(() => {
+    const orig = window.fetch;
+    const held = (window.__gpv74Held = { ids: [], orig, release: null });
+    const gate = new Promise((res) => (held.release = res));
+    window.fetch = function (input, init) {
+      let id = null;
+      try { id = init && init.headers && typeof init.headers.get === "function" ? init.headers.get("Tauri-Channel-Id") : null; } catch (_) {}
+      if (id === null) return orig.apply(this, arguments);
+      held.ids.push(Number(id));
+      return gate.then(() => orig.apply(this, arguments));
+    };
+    return true;
+  })()`;
+  const RELEASE_CHANNEL_FETCH = `(() => { const h = window.__gpv74Held; if (!h) return false; window.fetch = h.orig; h.release(); return true; })()`;
+
+  // 인앱 브라우저에 띄울 "외부" 페이지 — 그 webview 는 CDP 에 안 잡히므로 페이지가 스스로 두드리고 결과를 이 서버에 알린다.
+  const probe = { hello: null, results: [], waitingJob: null, queuedJob: null };
+  const PROBE_PAGE = `<!doctype html><meta charset="utf-8"><title>gpv74 outside page</title><script>
+(async () => {
+  const T = window.__TAURI_INTERNALS__;
+  await fetch("/hello", { method: "POST", body: JSON.stringify({ internals: typeof T, invoke: typeof (T && T.invoke), origin: location.origin }) });
+  for (;;) {
+    const job = await (await fetch("/job")).json();
+    if (job.done) return;
+    const late = (ms) => new Promise((_, rej) => setTimeout(() => rej("probe-timeout"), ms));
+    const out = job.cmd ? [await Promise.race([T.invoke(job.cmd, {}), late(5000)]).then(
+        () => ({ cmd: job.cmd, ok: true }),
+        (e) => ({ cmd: job.cmd, ok: false, err: typeof e === "string" ? e : JSON.stringify(e) }))]
+      : await Promise.all(job.ids.map((id) =>
+      Promise.race([
+        T.invoke("plugin:__TAURI_CHANNEL__|fetch", null, { headers: { "Tauri-Channel-Id": String(id) } }),
+        new Promise((_, rej) => setTimeout(() => rej("probe-timeout"), 5000)),
+      ]).then(
+        (v) => ({ id, ok: true, bytes: v && v.byteLength !== undefined ? v.byteLength : null }),
+        (e) => ({ id, ok: false, err: typeof e === "string" ? e : JSON.stringify(e) }))));
+    await fetch("/result", { method: "POST", body: JSON.stringify(out) });
+  }
+})();
+</script>`;
+  const body = (req) =>
+    new Promise((res) => {
+      const chunks = [];
+      req.on("data", (d) => chunks.push(d));
+      req.on("end", () => res(Buffer.concat(chunks).toString("utf8")));
+    });
+  const server = http.createServer(async (req, res) => {
+    if (req.url === "/hello") probe.hello = JSON.parse(await body(req));
+    else if (req.url === "/result") probe.results.push(JSON.parse(await body(req)));
+    else if (req.url === "/job") {
+      if (probe.queuedJob) {
+        res.end(J(probe.queuedJob));
+        probe.queuedJob = null;
+      } else probe.waitingJob = res;
+      return;
+    } else {
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end(PROBE_PAGE);
+      return;
+    }
+    res.end("{}");
+  });
+  const giveProbeJob = (job) => {
+    if (probe.waitingJob) {
+      probe.waitingJob.end(J(job));
+      probe.waitingJob = null;
+    } else probe.queuedJob = job;
+  };
+  const scratch = join(tmpdir(), `gpv74-${process.pid}`);
+
+  // ── 뷰어 창의 경계(보안 검토의 핵심) — 전부 그 창의 CDP 타깃에서 직접 부른다. 메인 창의 같은 호출이 대조다. ──
+  async function checkViewerWindowBoundary(tag) {
+    // (a) 허용 목록 밖 커맨드
+    const outside = [
+      ["get_settings", {}],
+      ["remote_host_config_set", { patch: { enabled: false } }],
+      ["remote_viewer_add_host", { address: "gpv-rh1:AAAA", name: "x" }],
+    ];
+    const refused = [];
+    for (const [cmd, args] of outside) refused.push([cmd, await callIn(viewer, cmd, args)]);
+    const control = await callIn(main, "get_settings");
+    r.check(
+      `${tag}(a) 뷰어 창에서 허용 목록 밖 커맨드(get_settings · remote_host_config_set · remote_viewer_add_host)가 거절된다 — 대조: 메인 창의 get_settings 는 된다`,
+      refused.every(([, res]) => res.ok === false && res.code === "PERMISSION_DENIED") && control.ok === true,
+      J(refused.map(([cmd, res]) => `${cmd}:${res.ok ? "통과!" : res.code}`)) + ` · 메인 ${control.ok ? "ok" : control.code}`,
+    );
+    const stillOn = await callIn(main, "remote_host_status");
+    r.check(
+      `${tag}(a) 거절된 remote_host_config_set 은 실제로 아무것도 끄지 않았다(수신이 그대로 켜져 있다)`,
+      stillOn.ok && stillOn.r.enabled === true && stillOn.r.listening === true,
+      stillOn.ok ? `enabled=${stillOn.r.enabled} listening=${stillOn.r.listening}` : stillOn.message,
+    );
+    const allowed = await callIn(viewer, "remote_viewer_bootstrap");
+    r.check(
+      `${tag}(a) 반증: 같은 창에서 허용 목록 안의 remote_viewer_bootstrap 은 된다(거절이 "이 창은 아무것도 못 부른다"가 아니다)`,
+      allowed.ok === true && allowed.r?.hostName === HOST_NAME,
+      allowed.ok ? J(allowed.r) : `${allowed.code} ${allowed.message}`,
+    );
+
+    // (b) 플러그인 커맨드 — 이 창은 어떤 capability 에도 없다.
+    const listenArgs = { event: "gpv74://nothing", target: { kind: "Any" }, handler: 0 };
+    const viewerListen = await callIn(viewer, "plugin:event|listen", listenArgs);
+    const viewerWindows = await callIn(viewer, "plugin:window|get_all_windows");
+    const mainWindows = await callIn(main, "plugin:window|get_all_windows");
+    const mainListen = await main
+      .eval(`(async () => { const T = window.__TAURI_INTERNALS__; const h = T.transformCallback(() => {});
+        try { const id = await T.invoke("plugin:event|listen", { event: "gpv74://nothing", target: { kind: "Any" }, handler: h });
+              await T.invoke("plugin:event|unlisten", { event: "gpv74://nothing", eventId: id }); return { ok: true }; }
+        catch (e) { return { ok: false, message: typeof e === "string" ? e : JSON.stringify(e) }; } })()`)
+      .catch((e) => ({ ok: false, message: e.message }));
+    r.check(
+      `${tag}(b) 뷰어 창에서 플러그인 커맨드(이벤트 listen · 창 목록)가 거절된다 — 대조: 메인 창에서는 둘 다 된다`,
+      viewerListen.ok === false && viewerWindows.ok === false && mainListen.ok === true && mainWindows.ok === true,
+      `뷰어 listen=${viewerListen.ok ? "통과!" : String(viewerListen.message).slice(0, 70)} · 뷰어 창 목록=${viewerWindows.ok ? "통과!" : "거절"} · 메인 listen=${mainListen.ok ? "ok" : mainListen.message} · 메인 창 목록=${mainWindows.ok ? "ok" : mainWindows.message}`,
+    );
+
+    // (c) 저장소 격리 — 같은 origin 이지만 incognito 다.
+    const key = `gpv74-${tag}-${Date.now()}`;
+    await main.eval(`localStorage.setItem(${J(`${key}-main`)}, "1")`);
+    const seen = await viewer.eval(`(() => {
+      const before = { terminals: localStorage.getItem("gp:terminals"), theme: localStorage.getItem("gp:theme"), fromMain: localStorage.getItem(${J(`${key}-main`)}), origin: location.origin };
+      localStorage.setItem(${J(`${key}-viewer`)}, "1");
+      return { ...before, wrote: localStorage.getItem(${J(`${key}-viewer`)}) };
+    })()`);
+    const back = await main.eval(`(() => {
+      const v = { fromViewer: localStorage.getItem(${J(`${key}-viewer`)}), mine: localStorage.getItem(${J(`${key}-main`)}), origin: location.origin };
+      localStorage.removeItem(${J(`${key}-main`)}); localStorage.removeItem(${J(`${key}-viewer`)});
+      return v; })()`);
+    r.check(
+      `${tag}(c) 저장소 격리 — 메인 창이 쓴 키가 뷰어 창에 안 보이고(gp:terminals · gp:theme 도 null), 뷰어 창이 쓴 키가 메인 창에 안 보인다(같은 origin)`,
+      seen.origin === back.origin && seen.fromMain === null && seen.terminals === null && seen.theme === null &&
+        seen.wrote === "1" && back.fromViewer === null && back.mine === "1",
+      `origin ${seen.origin} · 뷰어가 본 메인 키=${J(seen.fromMain)} gp:terminals=${J(seen.terminals && "있음")} gp:theme=${J(seen.theme)} · 메인이 본 뷰어 키=${J(back.fromViewer)}`,
+    );
+  }
+
+  let myViewerId = null;
+  let hostAddress = null;
+  let hostId = null;
+
+  try {
+    // ════ 켜기 · 주소 · 기기 등록 ════
+    if (prod) {
+      const on = await callIn(main, "remote_host_config_set", { patch: { enabled: true } });
+      if (!r.check("(prod) 수신 켜기(remote_host_config_set)", on.ok, on.ok ? "" : `${on.code} ${on.message}`)) return;
+    } else {
+      // 타이틀바 "원격" → 패널 → [설정에서 켜기]
+      if (!r.check('타이틀바에 "원격" 버튼', await click(main, '[data-gpv="remote-button"]'))) return;
+      const panel = await poll(() => dom(main, '[data-gpv="remote-panel"]'), (v) => !!v, 20, 250);
+      if (!r.check("버튼을 누르면 원격 패널이 열린다", !!panel)) return;
+      const off = await poll(() => dom(main, '[data-gpv="remote-receive-state"]'), (v) => !!v, 40, 250);
+      r.check("패널: 처음에는 수신이 꺼져 있다", off?.data.state === "off", J(off?.data));
+      myViewerId = (await poll(() => dom(main, '[data-gpv="remote-viewer-id"] input'), (v) => !!v?.value, 40, 250))?.value ?? null;
+      r.check("패널: 내 뷰어 ID 가 나온다(gpv-rv1:…)", /^gpv-rv1:.{20,}/.test(myViewerId ?? ""), String(myViewerId).slice(0, 24));
+      await click(main, '[data-gpv="remote-enable-in-settings"]');
+      const box = await poll(() => dom(main, '[data-gpv="remote-host-enable"]'), (v) => !!v, 40, 250);
+      if (!r.check('패널의 [설정에서 켜기] → 설정 › 원격이 열린다', !!box && box.checked === false, J(box))) return;
+      await click(main, '[data-gpv="remote-host-enable"]');
+    }
+    // 처음 켜면 실행 파일 사본을 만들고(36MB 해시·복사) 호스트 net 이 로컬 릴레이에 붙는다.
+    const listening = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && s.r.listening === true, 120, 250);
+    if (!r.check("켜면 상태가 '받는 중'이 된다(호스트 net 이 릴레이에 붙었다)", listening.ok && listening.r.listening === true,
+      listening.ok ? `relay=${listening.r.relay} error=${listening.r.error}` : `${listening.code} ${listening.message}`)) return;
+    if (!listening.r.captureToolFound) {
+      r.check("캡쳐 도구(ffmpeg)를 찾았다 — 없으면 가짜 도우미가 영상을 못 낸다", false, "설정의 ffmpeg 경로 · PATH · 관례 설치 경로를 보라");
+      return;
+    }
+    const address = await poll(() => callIn(main, "remote_host_address"), (a) => a.ok && !!a.r.address, 40, 250);
+    hostAddress = address.ok ? address.r.address : null;
+    if (!r.check("이 PC 주소가 나온다(gpv-rh1:…)", /^gpv-rh1:.{20,}/.test(hostAddress ?? ""), String(hostAddress).slice(0, 24))) return;
+
+    if (prod) {
+      myViewerId = (await callIn(main, "remote_viewer_identity")).r ?? null;
+      const added = await callIn(main, "remote_host_peer_add", { viewerId: myViewerId, name: PEER_NAME, allowControl: true });
+      const saved = await callIn(main, "remote_viewer_add_host", { address: hostAddress, name: HOST_NAME });
+      hostId = saved.ok ? saved.r.hostId : null;
+      if (!r.check("(prod) 기기 등록 · 호스트 저장", added.ok && !!hostId, `${added.ok ? "" : added.message} ${saved.ok ? "" : saved.message}`)) return;
+    } else {
+      const shown = await poll(() => dom(main, '[data-gpv="remote-host-state"]'), (v) => v?.data.state === "listening", 40, 250);
+      const shownAddress = await poll(() => dom(main, '[data-gpv="remote-host-address"] input'), (v) => !!v?.value, 40, 250);
+      r.check("설정 › 원격: 상태 줄이 '받는 중'이고 호스트 주소가 같은 값으로 나온다",
+        shown?.data.state === "listening" && shownAddress?.value === hostAddress, `${J(shown?.data)} · ${String(shownAddress?.value).slice(0, 24)}`);
+      // [기기 추가] — 내 뷰어 ID 를 붙여 넣는다
+      await click(main, '[data-gpv="remote-add-device-open"]');
+      await poll(() => dom(main, '[data-gpv="remote-add-device-id"]'), (v) => !!v, 20, 250);
+      await typeInto(main, '[data-gpv="remote-add-device-id"]', myViewerId);
+      await typeInto(main, '[data-gpv="remote-add-device-name"]', PEER_NAME);
+      const tail = await poll(() => dom(main, '[data-gpv="remote-add-device-tail"]'), (v) => !!v, 20, 250);
+      r.check("기기 추가: 붙여 넣은 ID 의 끝 12자를 크게 보인다", !!tail && tail.text.length >= 12 && myViewerId.replace(/[^A-Za-z0-9]/g, "").endsWith(tail.text.replace(/[^A-Za-z0-9]/g, "")), J(tail?.text));
+      await click(main, '[data-gpv="remote-add-device-submit"]');
+      const row = await poll(() => dom(main, `[data-gpv="remote-peer-row"][data-viewer-id=${J(myViewerId)}]`), (v) => !!v, 40, 250);
+      if (!r.check("기기 추가 → 목록에 그 기기가 생긴다", !!row && row.text.includes(PEER_NAME), row?.text.slice(0, 80))) return;
+      if (process.env.GPV_E2E_SHOTS) {
+        await main.eval(`document.querySelector('[data-gpv="remote-peer-row"]')?.scrollIntoView({ block: "center" })`);
+        await sleep(400);
+        await shot(main, "02-settings-remote.png");
+      }
+      // 설정을 닫는다(Esc)
+      await main.eval(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+      if ((await poll(() => dom(main, '[data-gpv="remote-host-enable"]'), (v) => v === null, 12, 250)) !== null)
+        await main.eval(`window.__gpv.ui.getState().setSettingsOpen(false)`);
+
+      // 패널: 받는 중 · 이 PC 주소 → 호스트 주소를 붙여 넣고 [접속]
+      await click(main, '[data-gpv="remote-button"]');
+      const state = await poll(() => dom(main, '[data-gpv="remote-receive-state"]'), (v) => v?.data.state === "listening", 40, 250);
+      const thisPc = await poll(() => dom(main, '[data-gpv="remote-this-pc-address"] input'), (v) => !!v?.value, 40, 250);
+      r.check("패널: '받는 중'과 이 PC 주소가 나온다", state?.data.state === "listening" && thisPc?.value === hostAddress, `${J(state?.data)} · ${String(thisPc?.value).slice(0, 24)}`);
+      await sleep(300);
+      await shot(main, "01-remote-panel.png");
+      await typeInto(main, '[data-gpv="remote-address-input"]', hostAddress);
+      await typeInto(main, '[data-gpv="remote-name-input"]', HOST_NAME);
+      await watchApproval();
+      r.check("패널: 주소와 이름을 넣으면 [접속]이 눌린다", await click(main, '[data-gpv="remote-connect"]'));
+    }
+
+    // ════ 접속 ① — [보기만 허용] ════
+    if (prod) {
+      const opened = await callIn(main, "open_remote_viewer_window", { origin: await main.eval("location.origin"), hostId, want: "control" });
+      if (!r.check("(prod) 뷰어 창 열기", opened.ok, opened.ok ? "" : `${opened.code} ${opened.message}`)) return;
+    }
+    if (!r.check("새 창(remote-viewer)이 뜨고 CDP 로 붙는다", !!(await attachViewer()))) return;
+    if (!prod) {
+      const hosts = await callIn(main, "remote_viewer_hosts");
+      hostId = hosts.ok ? (hosts.r.find((h) => h.name === HOST_NAME)?.hostId ?? null) : null;
+    }
+    const pending = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && !!s.r.pendingApproval, 80, 250);
+    const request = pending.ok ? pending.r.pendingApproval : null;
+    if (!r.check("호스트에 승인 요청이 온다(제어 요청 · 등록한 이름으로)", request?.want === "control" && request?.name === PEER_NAME && request?.firstControlApproval === true,
+      J(request && { want: request.want, name: request.name, first: request.firstControlApproval }))) return;
+    r.check("그동안 뷰어 창은 '승인 대기'다", (await poll(viewerState, (s) => s === "awaitingApproval", 40, 250)) === "awaitingApproval", String(await viewerState()));
+    const blank = await viewer.eval(SAMPLE_CANVAS).catch(() => null);
+    r.check("반증: 승인 전의 canvas 는 아래 영상 판정에서 떨어진다(그려진 것이 없다) — 그 판정이 아무 화면에서나 통과하는 것이 아니다", !!blank && !showsTestPattern(blank), J(blank));
+
+    if (prod) {
+      // 승인 대기 중의 입력은 어디에도 닿지 않는다(세션이 아직 없다)
+      await callIn(viewer, "remote_viewer_input", { events: [{ t: "key", code: "KeyB", down: true, repeat: false }] });
+      const decided = await callIn(main, "remote_host_session_decide", { requestId: request.requestId, decision: "view" });
+      if (!r.check("(prod) 보기만 허용(remote_host_session_decide)", decided.ok, decided.ok ? "" : `${decided.code} ${decided.message}`)) return;
+    } else {
+      if (!r.check("메인 창에 승인 모달이 뜬다", !!(await waitApproval()))) return;
+      await sleep(250);
+      await shot(main, "03-approval-modal.png");
+      const seen = await poll(() => approvalEvents(request.requestId), (e) => e.length >= 2, 40, 250);
+      const [shownAt, armedAt] = seen;
+      r.check(
+        "승인 모달: 뜬 순간 포커스는 버튼이 아니라 창 자체에 있고, 두 [허용]은 눌리지 않으며 [거절]은 눌린다",
+        shownAt?.active === "remote-approval" && shownAt.armed === "false" && shownAt.view === true && shownAt.control === true && shownAt.reject === false,
+        J(shownAt),
+      );
+      r.check(
+        "승인 모달: [보기만 허용]은 뜬 뒤 1.5초가 지나야 풀린다(이르게 풀리지 않는다)",
+        armedAt?.armed === "true" && armedAt.view === false && armedAt.at - shownAt.at >= 1450 && armedAt.at - shownAt.at < 8000,
+        armedAt ? `${Math.round(armedAt.at - shownAt.at)}ms 뒤 · view.disabled=${armedAt.view}` : "풀리지 않음",
+      );
+      // 풀린 뒤 글자 키가 닿으면(치던 타자) 다시 묶였다가 1.5초 뒤 풀린다
+      await main.eval(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true }))`);
+      const rearmed = await poll(() => approvalEvents(request.requestId), (e) => e.length >= 4, 40, 250);
+      r.check(
+        "승인 모달: 풀린 뒤 글자 키가 닿으면 다시 묶이고, 1.5초 조용해야 다시 풀린다",
+        rearmed[2]?.armed === "false" && rearmed[2].view === true && rearmed[3]?.armed === "true" && rearmed[3].at - rearmed[2].at >= 1400,
+        J(rearmed.slice(2).map((e) => [e.armed, Math.round(e.at - shownAt.at)])),
+      );
+      // 승인 창이 떠 있는 동안: canvas 이벤트도, 커맨드를 직접 불러도 도우미에 닿지 않는다
+      await viewer.eval(SEND_INPUT).catch(() => null);
+      await callIn(viewer, "remote_viewer_input", { events: [{ t: "key", code: "KeyB", down: true, repeat: false }] });
+      await sleep(600);
+      r.check("승인 모달이 떠 있는 동안 보낸 입력은 가짜 도우미의 기록에 없다(세션 줄조차 없다)", fakeSessions().length === 0, `세션 ${fakeSessions().length}개`);
+      const control = await dom(main, '[data-gpv="remote-approval-control"]');
+      r.check("승인 모달: 처음 제어를 허용하는 기기라 [제어 허용]은 아직 묶여 있다(10초)", control?.disabled === true && /\(\d+\)/.test(control.text), J(control?.text));
+      if (!r.check("[보기만 허용]을 누르면 모달이 닫힌다", await decide("view"))) return;
+    }
+    const connected1 = await poll(viewerState, (s) => s === "connected", 80, 250);
+    const permission1 = await dom(viewer, '[data-gpv="remote-viewer-permission"]');
+    if (!r.check("뷰어 창이 connected 가 되고 권한은 '보기'다(제어를 요청했지만 호스트가 보기만 줬다)",
+      connected1 === "connected" && permission1?.data.permission === "view", `${connected1} · ${J(permission1?.data)} · 끝 사유=${await endReason()}`)) return;
+    const pic1 = await waitForPicture();
+    r.check(
+      `${prod ? "(prod · CSP 아래) " : ""}뷰어 canvas 에 testsrc2 가 그려진다 — 1280×720 이고 색이 여러 가지다(빈 canvas 는 0×0)`,
+      showsTestPattern(pic1) && pic1.invisible === false,
+      pictureDetail(pic1),
+    );
+    const moving1 = await pictureKeepsMoving();
+    r.check(`${prod ? "(prod) " : ""}그 뒤로도 프레임이 계속 그려진다(1.2초 간격 세 번이 전부 다르다 — 첫 장에서 멎으면 같다)`, moving1.ok, J(moving1.hashes));
+    await shot(viewer, prod ? "04-viewer-testsrc2-prod.png" : "04-viewer-testsrc2.png");
+    if (prod) {
+      // 빈 모듈(매직+버전 8바이트) 컴파일 — CSP 가 막으면 CompileError. 72 와 같은 대조다.
+      const wasm = await viewer.eval(`WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(() => "compiled", (e) => "refused: " + e.message)`);
+      r.check(
+        "(prod 양성 대조) 뷰어 창에도 CSP 가 걸려 있다 — 메인 스레드 WASM 컴파일이 거절된다(그 창에서 위 영상이 디코드돼 그려졌다)",
+        typeof wasm === "string" && wasm.startsWith("refused"),
+        String(wasm).slice(0, 180),
+      );
+    }
+    const path = await poll(() => dom(viewer, '[data-gpv="remote-viewer-path"]'), (v) => !!v?.data.path, 20, 250);
+    r.check("툴바: 연결 경로(직접/중계)가 나온다", path?.data.path === "direct" || path?.data.path === "relayed", J(path?.data));
+
+    // 보기 전용: canvas 이벤트로도, 커맨드를 직접 불러도 입력이 기록되지 않는다(뒤의 것은 호스트 net 이 버려야 한다)
+    await viewer.eval(SEND_INPUT);
+    const direct = await callIn(viewer, "remote_viewer_input", { events: [{ t: "key", code: "KeyB", down: true, repeat: false }, { t: "move", x: 1, y: 1 }] });
+    await sleep(1200);
+    const view = lastSession();
+    r.check(
+      "[보기만 허용] 세션: 가짜 도우미의 기록에 세션은 있고(permission view) 입력은 한 줄도 없다 — canvas 이벤트로도, remote_viewer_input 을 직접 불러도",
+      fakeSessions().length === 1 && view?.start.permission === "view" && view.start.label === PEER_NAME && inputsOf(view).length === 0,
+      `세션 ${fakeSessions().length}개 · ${J(view?.start)} · 입력 ${inputsOf(view).length}줄 · 직접 호출=${direct.ok ? "ok" : direct.code}`,
+    );
+
+    await checkViewerWindowBoundary(prod ? "(prod) 뷰어 창 경계 " : "뷰어 창 경계 ");
+
+    if (prod) {
+      // 끊고 닫는다 — prod 블록은 여기까지다
+      await click(viewer, '[data-gpv="remote-viewer-disconnect"]');
+      r.check("(prod) [끊기] → 뷰어 창이 끊김 화면(stopped)", (await poll(endReason, (v) => v === "stopped", 40, 250)) === "stopped", String(await endReason()));
+      return;
+    }
+
+    // ── 뷰어 창 밖에서의 connect — 메인 창이 부르면 그 창 몫의 Channel 큐를 통째로 버리게 된다 ──
+    const wrongWindow = await main.eval(`(async () => { const T = window.__TAURI_INTERNALS__;
+      try { await T.invoke("remote_viewer_connect", { onMessage: "__CHANNEL__:" + T.transformCallback(() => {}) }); return { ok: true }; }
+      catch (e) { return { ok: false, code: e && e.code, message: e && e.message }; } })()`);
+    r.check("메인 창에서 remote_viewer_connect 를 부르면 거절된다(PERMISSION_DENIED) — 접속은 원격 창에서만 시작한다",
+      wrongWindow.ok === false && wrongWindow.code === "PERMISSION_DENIED", J(wrongWindow));
+    r.check("그 호출이 지금 접속을 끊지 않았다", (await viewerState()) === "connected", String(await viewerState()));
+
+    // ════ (d) 남의 Channel 데이터 — 뷰어 창과 인앱 브라우저의 외부 페이지가 메인 창의 터미널 출력을 꺼내 가지 못한다 ════
+    {
+      mkdirSync(scratch, { recursive: true });
+      const big = join(scratch, "big.txt");
+      const second = join(scratch, "second.txt");
+      writeFileSync(big, `${"Z".repeat(4000)}\n`);
+      writeFileSync(second, "GPV74-SECOND-CHUNK-OK\n");
+      await new Promise((res) => server.listen(0, "127.0.0.1", res));
+      const outsideUrl = `http://127.0.0.1:${server.address().port}/`;
+      const opened = await main.eval(`window.__TAURI_INTERNALS__.invoke("browser_open", { browserId: ${J(BROWSER_ID)}, url: ${J(outsideUrl)}, bounds: { x: 200, y: 200, width: 320, height: 200 } }).then(() => true, (e) => (e && e.message) || String(e))`);
+      const hello = await poll(async () => probe.hello, (v) => !!v, 60, 250);
+      r.check("인앱 브라우저에 외부(로컬 테스트) 페이지가 뜬다", opened === true && !!hello, `browser_open=${opened} · ${J(hello)}`);
+      const outsideCanInvoke = hello?.invoke === "function";
+      r.info(`인앱 브라우저의 외부 페이지: window.__TAURI_INTERNALS__=${hello?.internals} · invoke=${hello?.invoke} · origin=${hello?.origin}`);
+
+      // 프로브 터미널(화면에 뜨지 않는다 — 프런트 스토어에 등록하지 않는다)
+      await main.eval(`(() => { const T = window.__TAURI_INTERNALS__; const p = (window.__gpv74Term = { text: "", bytes: 0 });
+        const dec = new TextDecoder();
+        p.ref = "__CHANNEL__:" + T.transformCallback((raw) => { const m = raw && raw.message; if (m == null) return;
+          const a = m instanceof ArrayBuffer ? new Uint8Array(m) : Uint8Array.from(m); p.bytes += a.length; p.text += dec.decode(a, { stream: true }); });
+        return true; })()`);
+      const term = await callIn(main, "term_open", { termId: TERM_ID, projectId: fix.projectId, cols: 120, rows: 40, onData: await main.eval("window.__gpv74Term.ref") });
+      // 셸이 **글자를 찍을 때까지**(프롬프트) — ConPTY 가 먼저 보내는 제어 시퀀스 23바이트만 온 상태에서 명령을 쓰면 아직 안 뜬
+      // 셸이 삼킬 수 있다(06 과 같은 판정. 원시 채널은 첫 출력이 3~4초 늦다).
+      const glyphs = () =>
+        main.eval(String.raw`window.__gpv74Term.text.replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "").replace(/\s/g, "").length`);
+      const prompt = await poll(glyphs, (n) => n > 0, 100, 250);
+      await sleep(500);
+      // 영상을 잠깐 멈춘다 — 큰 Channel 메시지의 순번은 전 창 공용이라, 흐르는 중이면 아래에서 두드리는 번호에 뷰어 창 **자신의**
+      // 프레임이 섞인다(자기 것은 꺼내지는 게 맞고, 꺼내면 그 Channel 이 그 순번에서 멎는다).
+      await click(viewer, '[data-gpv="remote-viewer-pause"]');
+      let still = null;
+      for (let i = 0, same = 0; i < 40 && same < 3; i++) {
+        await sleep(300);
+        const h = (await viewer.eval(SAMPLE_CANVAS).catch(() => null))?.hash ?? null;
+        same = h !== null && h === still ? same + 1 : 0;
+        still = h;
+      }
+      if (r.check("메인 창에 프로브 터미널이 뜬다(셸 프롬프트까지)", term.ok && prompt > 0, term.ok ? `글자 ${prompt}자` : `${term.code} ${term.message}`)) {
+        await main.eval(HOLD_CHANNEL_FETCH);
+        try {
+          await callIn(main, "term_write", { termId: TERM_ID, data: `cat '${big}'\r` });
+          const heldIds = await poll(() => main.eval("window.__gpv74Held.ids"), (ids) => ids.length > 0, 60, 250);
+          await sleep(300);
+          const ids = await main.eval("window.__gpv74Held.ids");
+          if (r.check("메인 창의 큰 터미널 출력(4,000자)이 Channel 큐에 머문다(메인 창의 fetch 를 붙잡았다)", heldIds.length > 0, `붙잡은 id ${J(ids)}`)) {
+            // 순번은 전 창 공용이다 — 붙잡은 id 와 그 앞뒤 50개를 전부 두드린다
+            const around = [...new Set(ids.flatMap((id) => Array.from({ length: 101 }, (_, k) => id - 50 + k)).filter((n) => n >= 0))];
+            const fromViewer = await viewer.eval(`Promise.all(${J(around)}.map((id) =>
+              window.__TAURI_INTERNALS__.invoke("plugin:__TAURI_CHANNEL__|fetch", null, { headers: { "Tauri-Channel-Id": String(id) } }).then(
+                (v) => ({ id, ok: true, bytes: v && v.byteLength !== undefined ? v.byteLength : null }),
+                (e) => ({ id, ok: false, err: typeof e === "string" ? e : JSON.stringify(e) }))))`);
+            const tookV = fromViewer.filter((x) => x.ok);
+            r.check(
+              `뷰어 창이 남의 Channel 데이터를 꺼내지 못한다 — id ${around.length}개(메인 창의 것 ${ids.length}개와 그 앞뒤 50개)를 두드려 전부 'data not found'`,
+              fromViewer.length === around.length && tookV.length === 0 && fromViewer.every((x) => x.err === "data not found"),
+              tookV.length ? `꺼내 감: ${J(tookV)}` : `거절 ${fromViewer.length}건 · 사유 ${J([...new Set(fromViewer.map((x) => x.err))])}`,
+            );
+            if (outsideCanInvoke) {
+              probe.results.length = 0;
+              giveProbeJob({ ids: around });
+              const fromOutside = (await poll(async () => probe.results[0], (v) => !!v, 60, 250)) ?? [];
+              const tookO = fromOutside.filter((x) => x.ok);
+              r.check(
+                `인앱 브라우저의 외부 페이지도 꺼내지 못한다 — 같은 id ${around.length}개가 전부 거절된다`,
+                fromOutside.length === around.length && tookO.length === 0,
+                tookO.length ? `꺼내 감: ${J(tookO)}` : `거절 ${fromOutside.length}건 · 사유 ${J([...new Set(fromOutside.map((x) => x.err))]).slice(0, 200)}`,
+              );
+              // 같은 페이지가 앱 커맨드를 부르면 ACL 에서 끝난다 — 위의 'data not found' 는 ACL 을 지나 **처리기가** 한 답이다
+              // (Tauri 는 Channel fetch 를 ACL 검사에서 뺀다). 처리기가 주인을 보지 않던 때에는 그 자리에서 데이터가 나갔다.
+              probe.results.length = 0;
+              giveProbeJob({ cmd: "get_settings" });
+              const acl = ((await poll(async () => probe.results[0], (v) => !!v, 40, 250)) ?? [])[0];
+              r.check(
+                "대조: 그 외부 페이지가 앱 커맨드(get_settings)를 부르면 ACL 이 거절한다 — Channel fetch 만 ACL 을 지나 처리기까지 닿는다",
+                !!acl && acl.ok === false && acl.err !== "data not found" && !/timeout/.test(acl.err) && fromOutside.every((x) => x.err === "data not found"),
+                J(acl).slice(0, 220),
+              );
+            } else {
+              r.skip("인앱 브라우저의 외부 페이지도 꺼내지 못한다", `그 페이지에서 invoke 를 부를 수 없다(internals=${hello?.internals}) — 이 변형은 닿지 않는다`);
+            }
+          }
+        } finally {
+          await main.eval(RELEASE_CHANNEL_FETCH);
+        }
+        const zs = () => main.eval(`(window.__gpv74Term.text.match(/Z{20,}/g) || []).join("").length`);
+        const got = await poll(zs, (n) => n >= 4000, 60, 250);
+        r.check("붙잡은 fetch 를 풀면 메인 창의 터미널이 그 출력을 **빠짐없이** 받는다(Z 4,000자 — 남이 꺼내 갔으면 영영 오지 않는다)", got === 4000, `Z ${got}자`);
+        await callIn(main, "term_write", { termId: TERM_ID, data: `cat '${second}'\r` });
+        const next = await poll(() => main.eval(`window.__gpv74Term.text.includes("GPV74-SECOND-CHUNK-OK")`), (v) => v === true, 60, 250);
+        r.check("이어서 낸 출력도 도착한다(그 Channel 이 멎지 않았다)", next === true);
+      }
+      await callIn(main, "term_close", { termId: TERM_ID });
+      giveProbeJob({ done: true });
+      await callIn(main, "browser_close", { browserId: BROWSER_ID });
+      // 다시 보기 → 호스트가 새 캡쳐 run 을 시작한다(재시작은 1초에 한 번이라 최대 2초 뒤)
+      await click(viewer, '[data-gpv="remote-viewer-pause"]');
+      await poll(() => viewer.eval(SAMPLE_CANVAS).catch(() => null), (s) => !!s && s.hash !== still, 60, 250);
+      const resumed = await pictureKeepsMoving();
+      r.check("일시정지 → 다시 보기 뒤 영상이 이어진다(뷰어 창의 Channel 은 두드린 뒤에도 자기 것을 받는다)", resumed.ok, J(resumed.hashes));
+    }
+
+    // ── 뷰어 쪽 [끊기] ──
+    const firstConnect = lastConnect();
+    r.check("[끊기]가 눌린다", await click(viewer, '[data-gpv="remote-viewer-disconnect"]'));
+    r.check("[끊기] → 뷰어 창은 끊김 화면(stopped)", (await poll(endReason, (v) => v === "stopped", 40, 250)) === "stopped", String(await endReason()));
+    const ended1 = await poll(async () => lastSession(), (s) => s?.lines.at(-1)?.marker === "sessionEnd", 40, 250);
+    r.check(
+      "[끊기] → 호스트도 끝난다: 기록 파일 끝이 releaseAll · sessionEnd(viewerLeft) 이고 호스트 상태의 세션이 비었다",
+      ended1?.lines.at(-2)?.marker === "releaseAll" && ended1.lines.at(-1).reason === "viewerLeft" &&
+        (await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && s.r.session === null, 20, 250)).r?.session === null,
+      J(ended1?.lines.slice(-2)),
+    );
+    const book1 = await poll(async () => viewerConnects().get(firstConnect?.seq), (c) => c?.finished !== undefined, 40, 250);
+    r.check(
+      "접속이 끝날 때의 장부: 창이 '끝냈다'고 돌려준 바이트가 보낸 것의 대부분이다(영상이 디코드돼 그려졌다)",
+      book1?.sent > 100_000 && book1.finished > book1.sent * 0.8 && book1.finished <= book1.sent,
+      J(book1),
+    );
+
+    // ════ 접속 ② — [제어 허용](처음이라 10초) ════
+    await watchApproval();
+    r.check("끊김 화면의 [다시 접속]이 눌린다", await click(viewer, '[data-gpv="remote-viewer-reconnect"]'));
+    const modal2 = await waitApproval();
+    if (!r.check("다시 접속하면 승인부터 다시다(모달이 다시 뜬다)", !!modal2 && modal2.data.requestId !== request.requestId, J(modal2?.data))) return;
+    if (!r.check("[제어 허용]을 누르면 모달이 닫힌다", await decide("control", 120))) return;
+    const events2 = await approvalEvents(modal2.data.requestId);
+    const controlFreed = events2.find((e) => e.control === false);
+    r.check(
+      "처음 제어를 허용하는 기기의 [제어 허용]은 모달이 뜬 뒤 10초가 지나야 풀린다",
+      !!controlFreed && controlFreed.at - events2[0].at >= 9500,
+      controlFreed ? `${Math.round(controlFreed.at - events2[0].at)}ms 뒤` : J(events2.map((e) => [e.armed, e.control])),
+    );
+    const permission2 = await poll(() => dom(viewer, '[data-gpv="remote-viewer-permission"]'), (v) => !!v, 80, 250);
+    if (!r.check("뷰어 창이 connected · 권한 '제어'", permission2?.data.permission === "control", `${await viewerState()} · ${J(permission2?.data)} · 끝 사유=${await endReason()}`)) return;
+    const pic2 = await waitForPicture();
+    r.check("제어 세션에서도 영상이 그려진다", showsTestPattern(pic2), pictureDetail(pic2));
+
+    // 세션 중에 PID 를 적어 둔다 — 정리는 이 값으로 잰다
+    const connect2 = lastConnect();
+    const hostPids = (() => {
+      try {
+        return JSON.parse(readFileSync(hostPidFile, "utf8")).processes.map((p) => p.pid);
+      } catch {
+        return [];
+      }
+    })();
+    const sessionPids = { viewerNet: connect2?.pid, agent: hostPids[1], ffmpeg: capturePids().at(-1) };
+    const hostNetPid = hostPids[0];
+    r.check(
+      "세션 중: 뷰어 net · 도우미 · 캡쳐(ffmpeg) · 호스트 net 의 PID 를 읽었고 넷 다 살아 있다",
+      [sessionPids.viewerNet, sessionPids.agent, sessionPids.ffmpeg, hostNetPid].every((p) => Number.isInteger(p) && pidAlive(p)),
+      J({ ...sessionPids, hostNet: hostNetPid }),
+    );
+
+    // 키 · 마우스 · 휠 → 가짜 도우미의 기록
+    await viewer.eval(SEND_INPUT);
+    const typed = await poll(async () => inputsOf(lastSession()), (l) => l.length >= EXPECTED_INPUT.length, 40, 250);
+    r.check(
+      "제어 세션: canvas 의 마우스 · 키 · 휠이 가짜 도우미의 기록에 code · 좌표(영상의 25%·50% → 16384·32768 …) · 순서 그대로 적힌다",
+      lastSession()?.start.permission === "control" && sameInput(typed, EXPECTED_INPUT),
+      J(typed).slice(0, 420),
+    );
+
+    // 세션 중 호스트에서 기기 추가 — 권한을 올리는 변경이라 거부된다
+    const addWhileSession = await callIn(main, "remote_host_peer_add", { viewerId: myViewerId, name: "gpv74-during-session", allowControl: true });
+    const peersAfter = await callIn(main, "remote_host_peers");
+    r.check(
+      "세션 중 호스트에서 [기기 추가] → 거부(BUSY)되고 목록은 그대로다",
+      addWhileSession.ok === false && addWhileSession.code === "BUSY" && peersAfter.ok && peersAfter.r.length === 1 && peersAfter.r[0].name === PEER_NAME,
+      `${addWhileSession.ok ? "통과!" : `${addWhileSession.code} ${addWhileSession.message}`} · 기기 ${peersAfter.r?.map((p) => p.name)}`,
+    );
+    const dot = await poll(() => dom(main, '[data-gpv="remote-button-session"]'), (v) => !!v, 20, 250);
+    r.check("메인 창 타이틀바의 원격 버튼에 '접속 중' 점이 붙는다", !!dot);
+
+    // ════ 뷰어 창을 닫고 곧바로 다시 연다 — 옛 접속의 정리가 새 접속의 프레임을 지우면 영상이 조용히 멎는다 ════
+    const sessionsBefore = fakeSessions().length;
+    const closedAt = Date.now();
+    await viewer.eval(`void window.__TAURI_INTERNALS__.invoke("remote_viewer_close_window", {})`).catch(() => {});
+    viewer.close();
+    viewer = null;
+    r.check("뷰어 창이 닫힌다", (await poll(viewerWindowGone, (v) => v === true, 40, 100)) === true);
+    await watchApproval();
+    const reopened = await callIn(main, "open_remote_viewer_window", { origin: await main.eval("location.origin"), hostId, want: "control" });
+    const reopenMs = Date.now() - closedAt;
+    r.info(`닫고 ${reopenMs}ms 뒤 다시 열었다(옛 뷰어 net 의 종료 유예 2초 안이어야 순서 가드를 지난다)`);
+    if (!r.check("닫은 직후 같은 PC 로 다시 연다", reopened.ok && !!(await attachViewer()), reopened.ok ? "" : `${reopened.code} ${reopened.message}`)) return;
+    const gone = await poll(async () => Object.entries(sessionPids).filter(([, p]) => pidAlive(p)).map(([n]) => n), (alive) => alive.length === 0, 60, 250);
+    r.check(
+      "뷰어 창을 닫으면 세션 중에 적어 둔 PID(뷰어 net · 도우미 · ffmpeg)가 15초 안에 전부 사라진다 — 호스트 net 은 남아 다음 접속을 받는다",
+      gone.length === 0 && pidAlive(hostNetPid),
+      gone.length ? `아직 살아 있음: ${gone.join(", ")}` : `${((Date.now() - closedAt) / 1000).toFixed(1)}s 안 · 호스트 net ${pidAlive(hostNetPid) ? "생존" : "사라짐!"}`,
+    );
+    const closedSession = fakeSessions()[sessionsBefore - 1];
+    const released = closedSession?.lines.find((l) => l.marker === "releaseAll" && l.released?.length);
+    r.check(
+      "닫힌 세션의 기록 끝: 떼지 않고 둔 ShiftLeft 를 호스트가 뗐고(releaseAll) sessionEnd 로 끝났다",
+      released?.released.some((e) => e.code === "ShiftLeft" && e.down === false) && closedSession.lines.at(-1)?.marker === "sessionEnd",
+      J(closedSession?.lines.slice(-2)).slice(0, 300),
+    );
+    const pending3 = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && !!s.r.pendingApproval, 150, 100);
+    const request3 = pending3.ok ? pending3.r.pendingApproval : null;
+    if (!r.check("다시 연 창의 접속도 승인부터다 — 제어를 허용한 적 있는 기기라 이번에는 10초 묶음이 없다",
+      request3?.want === "control" && request3.firstControlApproval === false, J(request3 && { want: request3.want, first: request3.firstControlApproval }))) return;
+    // 승인은 커맨드로 곧바로 한다 — 화면의 1.5초를 기다리면 옛 접속의 정리(뷰어 net 종료를 최대 2초 기다린다)가 늘 먼저 끝나,
+    // "옛 정리가 새 접속의 프레임을 지운다"가 일어날 틈이 아예 없어진다.
+    const decided3 = await callIn(main, "remote_host_session_decide", { requestId: request3.requestId, decision: "control" });
+    const permission3 = await poll(() => dom(viewer, '[data-gpv="remote-viewer-permission"]'), (v) => !!v, 80, 250);
+    r.check("곧바로 제어를 허용하면 다시 연 창이 connected · 권한 '제어'", decided3.ok && permission3?.data.permission === "control", `${decided3.ok ? "" : decided3.message} ${await viewerState()} · 끝 사유=${await endReason()}`);
+    const pic3 = await waitForPicture();
+    {
+      const log = appLog();
+      const oldEnded = log.search(new RegExp(`\\(connect #${connect2?.seq}[,)][^\\n]*sent to the window`));
+      const newConnected = log.indexOf(`connected (connect #${lastConnect()?.seq},`);
+      r.info(`옛 접속(#${connect2?.seq})의 정리 줄은 새 접속(#${lastConnect()?.seq})의 connected 줄보다 ${oldEnded < 0 ? "아직 없다" : oldEnded < newConnected ? "먼저다" : "나중이다"} · 닫은 뒤 첫 그림까지 ${Date.now() - closedAt}ms`);
+    }
+    const moving3 = await pictureKeepsMoving();
+    r.check(
+      "다시 연 창에 영상이 그려지고 **계속** 그려진다(옛 접속의 정리가 새 접속의 큐를 지웠다면 첫 큰 프레임에서 멎는다)",
+      showsTestPattern(pic3) && moving3.ok,
+      `${pictureDetail(pic3)} · ${J(moving3.hashes)}`,
+    );
+
+    // ── 호스트 쪽 [끊기](패널) ──
+    await click(main, '[data-gpv="remote-button"]');
+    const stopBtn = await poll(() => dom(main, '[data-gpv="remote-session-stop"]'), (v) => !!v, 40, 250);
+    r.check("패널에 들어와 있는 접속과 [끊기]가 나온다", !!stopBtn && !!(await dom(main, '[data-gpv="remote-host-session"]')));
+    await click(main, '[data-gpv="remote-session-stop"]');
+    r.check("호스트가 끊으면 뷰어 창에 사유가 나온다(bye:hostStopped)", (await poll(endReason, (v) => !!v, 40, 250)) === "bye:hostStopped", String(await endReason()));
+    const ended3 = await poll(async () => lastSession(), (s) => s?.lines.at(-1)?.marker === "sessionEnd", 40, 250);
+    r.check("호스트 쪽 [끊기] → 기록 파일 끝이 releaseAll · sessionEnd(hostStopped)", ended3?.lines.at(-2)?.marker === "releaseAll" && ended3.lines.at(-1).reason === "hostStopped", J(ended3?.lines.slice(-2)));
+    await main.eval(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    const addAfterSession = await callIn(main, "remote_host_peer_add", { viewerId: myViewerId, name: "gpv74-after-session", allowControl: true });
+    r.check("제어 세션이 끝난 직후에도 [기기 추가]는 거부된다(BUSY — 10분)", addAfterSession.ok === false && addAfterSession.code === "BUSY",
+      addAfterSession.ok ? "통과!" : `${addAfterSession.code}`);
+
+    // ════ 승인 거절(그 전에: 승인 대기 중 메인 창을 다시 불러도 모달이 되살아난다) ════
+    await click(viewer, '[data-gpv="remote-viewer-reconnect"]');
+    const modal4 = await waitApproval();
+    if (!r.check("다시 접속 → 승인 모달", !!modal4)) return;
+    await main._send("Page.reload", {});
+    await sleep(500);
+    const revived = await poll(() => dom(main, '[data-gpv="remote-approval"]'), (v) => !!v, 120, 250);
+    if (!r.check("승인 대기 중 메인 창을 다시 불러도 같은 요청의 승인 모달이 되살아난다(이벤트가 아니라 remote_host_status 의 미결 요청으로)",
+      !!revived && revived.data.requestId === modal4.data.requestId, `${J(modal4.data.requestId)} → ${J(revived?.data.requestId)}`)) return;
+    // 승인 대기가 0.5초 넘게 살아 있어야 창이 JSON 메시지의 바이트를 한 번은 돌려준다(250ms 묶음)
+    await sleep(1000);
+    r.check("[거절]은 기다리지 않고 눌린다", await decide("reject", 4));
+    r.check("거절 → 뷰어 창에 사유(denied:rejected)", (await poll(endReason, (v) => !!v, 40, 250)) === "denied:rejected", String(await endReason()));
+    const rejectedConnect = lastConnect();
+    const book = await poll(async () => viewerConnects().get(rejectedConnect?.seq), (c) => c?.finished !== undefined, 40, 250);
+    r.check(
+      "영상이 한 장도 안 온 접속(거절)에서도 창이 받은 JSON 메시지의 바이트를 돌려줬다(window finished > 0 — 안 돌려주면 8MiB 장부에 쌓이기만 한다)",
+      book?.finished > 0 && book.finished <= book.sent,
+      J(book),
+    );
+    r.check("거절된 접속은 세션이 아니다(가짜 도우미의 기록에 세션이 늘지 않았다)", fakeSessions().length === sessionsBefore + 1, `세션 ${fakeSessions().length}개`);
+    const audit = await callIn(main, "remote_host_audit_tail", { limit: 50 });
+    const kinds = audit.ok ? audit.r.map((e) => e.kind) : [];
+    r.check(
+      "호스트 접속 기록: 기기 추가 · 세션 시작 3 · 세션 종료 3(보기 1 · 제어 2)이 남았다",
+      kinds.filter((k) => k === "sessionStarted").length === 3 && kinds.filter((k) => k === "sessionEnded").length === 3 && kinds.includes("peerAdded") &&
+        audit.r.filter((e) => e.kind === "sessionStarted").map((e) => e.permission).sort().join() === "control,control,view",
+      J(kinds),
+    );
+    r.skip("승인 거절이 호스트 접속 기록에 한 줄", "접속 기록(RemoteAuditEvent)에 거절 종류가 아직 없다 — 설계 §5.7 의 항목 목록에도 빠져 있다(§12.3 ③ 표와 어긋남)");
+
+    // ════ 미등록 — 기기를 지운 뒤 접속 ════
+    const removed = await callIn(main, "remote_host_peer_remove", { viewerId: myViewerId });
+    r.check("기기 삭제(내리는 변경)는 제어 세션 직후에도 된다", removed.ok, removed.ok ? "" : `${removed.code} ${removed.message}`);
+    await click(viewer, '[data-gpv="remote-viewer-reconnect"]');
+    r.check("삭제된 기기로 접속 → 뷰어 창에 '호스트가 이 기기를 모른다'(unknownToHost) — 승인 모달도 30초 대기도 없이",
+      (await poll(endReason, (v) => !!v, 60, 250)) === "unknownToHost" && (await dom(main, '[data-gpv="remote-approval"]')) === null, String(await endReason()));
+    const audit2 = await poll(() => callIn(main, "remote_host_audit_tail", { limit: 50 }), (a) => a.ok && a.r.some((e) => e.kind === "unknownKeyRefused"), 40, 500);
+    r.check("호스트 접속 기록에 미등록 키 거절이 건수로 남는다", audit2.ok && audit2.r.some((e) => e.kind === "unknownKeyRefused" && e.count >= 1) && audit2.r.some((e) => e.kind === "peerRemoved"),
+      J(audit2.ok ? audit2.r.slice(0, 3) : audit2.message).slice(0, 260));
+
+    // 로그: 정상 접속 · 끊기에서 창이 프레임을 가져가지 않아 버려진 것이 무더기로 나오지 않는다
+    const dropped = [...appLog().matchAll(/dropped (\d+) queued messages the viewer window never took/g)].map((m) => Number(m[1]));
+    r.check("앱 로그: '창이 가져가지 않아 버린 메시지'가 무더기로 나오지 않는다(접속마다 가는 중이던 몇 건까지)", dropped.every((n) => n <= 8), J(dropped));
+    const blocked = (appLog().match(/window command blocked: /g) || []).length;
+    r.check("앱 로그: 뷰어 창의 거절된 커맨드가 기록된다([remote-viewer] window command blocked)", blocked >= 3, `${blocked}줄`);
+  } finally {
+    // 무엇이 남았든 거둔다 — 이 앱의 다음 스위트가 원격 창 · 수신 · 프로브를 물려받지 않게.
+    giveProbeJob({ done: true });
+    viewer?.close();
+    await main.eval(RELEASE_CHANNEL_FETCH).catch(() => {});
+    await main.eval(`window.__gpv74Approval?.observer.disconnect()`).catch(() => {});
+    await main.eval(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`).catch(() => {});
+    for (const [cmd, args] of [
+      ["term_close", { termId: TERM_ID }],
+      ["browser_close", { browserId: BROWSER_ID }],
+      ["remote_viewer_close_window", {}],
+      ["remote_host_config_set", { patch: { enabled: false } }],
+      ...(myViewerId ? [["remote_host_peer_remove", { viewerId: myViewerId }]] : []),
+      ...(hostId ? [["remote_viewer_forget_host", { hostId }]] : []),
+    ]) {
+      await main.try(cmd, args);
+    }
+    // 위에서 메인 창을 한 번 다시 불렀다 — 다음 스위트가 덜 뜬 창(dev 훅 · Monaco 프리로드 전)을 만나지 않게 러너의 시작 대기와 같은 것을 기다린다.
+    if (!prod) await poll(() => main.eval("!!window.__gpv && !!window.__monaco").catch(() => false), (v) => v === true, 60, 500);
+    // 외부 페이지의 /job 연결이 열린 채일 수 있다 — 기다리지 않고 끊는다.
+    server.close();
+    server.closeAllConnections?.();
+    rmSync(scratch, { recursive: true, force: true });
+    if (existsSync(hostPidFile)) {
+      // 호스트 net 프로세스는 앱이 끝날 때까지 남는다(상태 조회에 답한다) — 내려가야 하는 것은 수신과 세션이다.
+      const off = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && !s.r.enabled && !s.r.listening && s.r.session === null, 40, 250);
+      r.check(
+        "정리: 수신이 꺼졌고 남은 세션 · 뷰어 창이 없다",
+        off.ok && off.r.enabled === false && off.r.listening === false && off.r.session === null &&
+          (await poll(viewerWindowGone, (v) => v === true, 40, 100)) === true,
+        off.ok ? `enabled=${off.r.enabled} listening=${off.r.listening} session=${J(off.r.session)}` : off.message,
+      );
+    }
+  }
+}

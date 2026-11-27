@@ -1,0 +1,315 @@
+//! 원격 데스크톱의 네트워크 프로세스 `gitpervisor-remote-net`(DOCS/remote-desktop-design.md §3.1, §9.1).
+//!
+//! 인터넷을 만지는 유일한 크레이트다. 화면도 입력도 만지지 않는다 — OS API 크레이트가 의존성에 없고, 그 일은 도우미가
+//! 링크 너머에서 한다. GUI(터미널·DB 비밀번호·토큰 보유)는 이 크레이트를 링크하지 않는다 — 메인 패키지의 의존성이 아니다.
+//! 실행 파일은 `remote/bins` 패키지의 `src/bin/gitpervisor-remote-net.rs` 한 파일이 `run_remote_net` 을 부르는 것뿐이다.
+
+// unsafe 는 OS API 호출부(도우미)에만 둔다(설계서 §2.3 원칙 6).
+#![forbid(unsafe_code)]
+
+pub mod host;
+pub mod host_agent_link;
+pub mod host_audit;
+pub mod host_control;
+pub mod host_instance_pid;
+pub mod host_peers;
+pub mod host_runtime;
+mod host_session;
+pub mod net_endpoint;
+pub mod remote_frame_io;
+pub mod viewer;
+
+use std::path::PathBuf;
+
+use gpv_remote_core::host_address::encode_viewer_id;
+
+use crate::host_agent_link::{child_agent_launcher, HostAgentCommandLine};
+use crate::host_runtime::{run_host_net, HostNetOptions};
+use crate::net_endpoint::{load_or_create_secret_key_file, RelayCertificateTrust};
+use crate::viewer::{run_viewer_net, ViewerNetOptions};
+
+pub const REMOTE_NET_EXIT_OK: i32 = 0;
+/// 상태 폴더·키 파일·소켓 등 실행 중의 실패. 사유는 stderr 에 있다.
+pub const REMOTE_NET_EXIT_FAILURE: i32 = 1;
+/// 인자가 틀렸다 — 이 빌드에 없는 dev 플래그도 여기로 온다(조용히 무시하지 않는다).
+pub const REMOTE_NET_EXIT_USAGE: i32 = 2;
+/// 로컬 링크 상대(GUI)의 앱 버전이 다르다(§8.5).
+pub const REMOTE_NET_EXIT_VERSION_MISMATCH: i32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteNetCommand {
+    Host {
+        state_dir: PathBuf,
+        agent_exe: PathBuf,
+        capture_tool: Option<PathBuf>,
+        #[cfg(feature = "local-test-relay")]
+        dev_local_relay: bool,
+        #[cfg(feature = "local-test-relay")]
+        dev_fake_agent_log: Option<PathBuf>,
+    },
+    Viewer {
+        key_file: PathBuf,
+        #[cfg(feature = "local-test-relay")]
+        dev_insecure_relay: bool,
+    },
+    ViewerId {
+        key_file: PathBuf,
+    },
+}
+
+const HOST_VALUE_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--state-dir", "--agent-exe", "--capture-tool", "--dev-fake-agent-log"] } else { &["--state-dir", "--agent-exe", "--capture-tool"] };
+const HOST_SWITCH_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--dev-local-relay"] } else { &[] };
+const VIEWER_SWITCH_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--dev-insecure-relay"] } else { &[] };
+
+struct RemoteNetFlags {
+    values: Vec<(String, String)>,
+    switches: Vec<String>,
+}
+
+impl RemoteNetFlags {
+    fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> Result<Self, String> {
+        let mut flags = Self { values: Vec::new(), switches: Vec::new() };
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            if flags.values.iter().any(|(name, _)| name == arg) || flags.switches.contains(arg) {
+                return Err(format!("duplicate argument: {arg}"));
+            }
+            if value_flags.contains(&arg.as_str()) {
+                let value = rest.next().ok_or_else(|| format!("missing value for {arg}"))?;
+                flags.values.push((arg.clone(), value.clone()));
+            } else if switch_flags.contains(&arg.as_str()) {
+                flags.switches.push(arg.clone());
+            } else {
+                return Err(format!("unknown argument: {arg}"));
+            }
+        }
+        Ok(flags)
+    }
+
+    fn path(&self, name: &str) -> Option<PathBuf> {
+        self.values.iter().find(|(flag, _)| flag == name).map(|(_, value)| PathBuf::from(value))
+    }
+
+    fn required_path(&self, name: &str) -> Result<PathBuf, String> {
+        self.path(name).ok_or_else(|| format!("missing argument: {name}"))
+    }
+
+    #[cfg(feature = "local-test-relay")]
+    fn has(&self, name: &str) -> bool {
+        self.switches.iter().any(|switch| switch == name)
+    }
+}
+
+/// `args` 는 프로그램 이름을 뺀 인자다. 첫 인자가 모드(`--host` · `--viewer` · `--viewer-id`).
+pub fn parse_remote_net_args(args: &[String]) -> Result<RemoteNetCommand, String> {
+    let (mode, rest) = args.split_first().ok_or("missing mode: --host, --viewer or --viewer-id")?;
+    match mode.as_str() {
+        "--host" => {
+            let flags = RemoteNetFlags::parse(rest, HOST_VALUE_FLAGS, HOST_SWITCH_FLAGS)?;
+            Ok(RemoteNetCommand::Host {
+                state_dir: flags.required_path("--state-dir")?,
+                agent_exe: flags.required_path("--agent-exe")?,
+                capture_tool: flags.path("--capture-tool"),
+                #[cfg(feature = "local-test-relay")]
+                dev_local_relay: flags.has("--dev-local-relay"),
+                #[cfg(feature = "local-test-relay")]
+                dev_fake_agent_log: flags.path("--dev-fake-agent-log"),
+            })
+        }
+        "--viewer" => {
+            let flags = RemoteNetFlags::parse(rest, &["--key-file"], VIEWER_SWITCH_FLAGS)?;
+            Ok(RemoteNetCommand::Viewer {
+                key_file: flags.required_path("--key-file")?,
+                #[cfg(feature = "local-test-relay")]
+                dev_insecure_relay: flags.has("--dev-insecure-relay"),
+            })
+        }
+        "--viewer-id" => Ok(RemoteNetCommand::ViewerId { key_file: RemoteNetFlags::parse(rest, &["--key-file"], &[])?.required_path("--key-file")? }),
+        other => Err(format!("unknown mode: {other}")),
+    }
+}
+
+/// 실행 파일의 진입점. `app_version` 은 메인 패키지의 버전(`remote/bins/build.rs` 가 넘긴다), `args` 는 프로그램 이름을 뺀 인자.
+/// 돌려주는 값은 종료 코드(`REMOTE_NET_EXIT_*`) — 부르는 쪽이 `std::process::exit` 로 넘긴다.
+pub fn run_remote_net(app_version: &str, args: Vec<String>) -> i32 {
+    let command = match parse_remote_net_args(&args) {
+        Ok(command) => command,
+        Err(usage) => {
+            eprintln!("remote-net: {usage}");
+            return REMOTE_NET_EXIT_USAGE;
+        }
+    };
+    // 네트워크를 건드리지 않는 모드는 런타임도 띄우지 않는다
+    if let RemoteNetCommand::ViewerId { key_file } = &command {
+        return match load_or_create_secret_key_file(key_file) {
+            Ok(secret_key) => {
+                println!("{}", encode_viewer_id(secret_key.public().as_bytes()));
+                REMOTE_NET_EXIT_OK
+            }
+            Err(e) => {
+                eprintln!("remote-net: viewer key file {} is unusable: {e}", key_file.display());
+                REMOTE_NET_EXIT_FAILURE
+            }
+        };
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("remote-net: async runtime could not start: {e}");
+            return REMOTE_NET_EXIT_FAILURE;
+        }
+    };
+    let exit_code = runtime.block_on(run_remote_net_command(app_version.to_string(), command));
+    // stdin 을 읽는 블로킹 스레드는 GUI 가 파이프를 닫을 때까지 깨어나지 않는다 — 기다리면 세션이 끝나도 프로세스가 남는다
+    runtime.shutdown_background();
+    exit_code
+}
+
+async fn run_remote_net_command(app_version: String, command: RemoteNetCommand) -> i32 {
+    match command {
+        RemoteNetCommand::Host {
+            state_dir,
+            agent_exe,
+            capture_tool,
+            #[cfg(feature = "local-test-relay")]
+            dev_local_relay,
+            #[cfg(feature = "local-test-relay")]
+            dev_fake_agent_log,
+        } => {
+            // 서버 핸들은 프로세스가 끝날 때까지 살아 있어야 한다(놓으면 릴레이가 내려간다)
+            #[cfg(feature = "local-test-relay")]
+            let mut local_test_relay = None;
+            #[cfg(feature = "local-test-relay")]
+            let relay_override = if dev_local_relay {
+                match iroh::test_utils::run_relay_server().await {
+                    Ok((relay_map, relay_url, server)) => {
+                        local_test_relay = Some(server);
+                        Some(crate::host_runtime::HostRelayOverride { relay_map, relay_urls: vec![relay_url.to_string()] })
+                    }
+                    Err(e) => {
+                        eprintln!("remote-net: local test relay could not start: {e}");
+                        return REMOTE_NET_EXIT_FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            let agent_launcher = child_agent_launcher(HostAgentCommandLine {
+                agent_exe,
+                capture_tool: capture_tool.clone(),
+                #[cfg(feature = "local-test-relay")]
+                fake_input_log: dev_fake_agent_log,
+            });
+            let options = HostNetOptions {
+                app_version,
+                state_dir,
+                capture_tool,
+                agent_launcher,
+                #[cfg(feature = "local-test-relay")]
+                relay_override,
+            };
+            let exit_code = run_host_net(options, tokio::io::stdin(), tokio::io::stdout()).await;
+            #[cfg(feature = "local-test-relay")]
+            drop(local_test_relay);
+            exit_code
+        }
+        RemoteNetCommand::Viewer {
+            key_file,
+            #[cfg(feature = "local-test-relay")]
+            dev_insecure_relay,
+        } => {
+            #[cfg(feature = "local-test-relay")]
+            let relay_trust = if dev_insecure_relay { RelayCertificateTrust::AnyCertificate } else { RelayCertificateTrust::WebPki };
+            #[cfg(not(feature = "local-test-relay"))]
+            let relay_trust = RelayCertificateTrust::WebPki;
+            run_viewer_net(ViewerNetOptions { app_version, key_file, relay_trust }, tokio::io::stdin(), tokio::io::stdout()).await
+        }
+        RemoteNetCommand::ViewerId { .. } => unreachable!("--viewer-id is handled before the runtime starts"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<RemoteNetCommand, String> {
+        parse_remote_net_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn every_mode_parses_its_arguments_and_nothing_else() {
+        assert_eq!(
+            parse(&["--host", "--state-dir", "C:/state dir", "--agent-exe", "agent.exe", "--capture-tool", "ffmpeg.exe"]),
+            Ok(RemoteNetCommand::Host {
+                state_dir: "C:/state dir".into(),
+                agent_exe: "agent.exe".into(),
+                capture_tool: Some("ffmpeg.exe".into()),
+                #[cfg(feature = "local-test-relay")]
+                dev_local_relay: false,
+                #[cfg(feature = "local-test-relay")]
+                dev_fake_agent_log: None,
+            })
+        );
+        assert!(matches!(parse(&["--host", "--agent-exe", "a", "--state-dir", "s"]), Ok(RemoteNetCommand::Host { capture_tool: None, .. })));
+        assert_eq!(parse(&["--viewer-id", "--key-file", "k"]), Ok(RemoteNetCommand::ViewerId { key_file: "k".into() }));
+        assert!(matches!(parse(&["--viewer", "--key-file", "k"]), Ok(RemoteNetCommand::Viewer { .. })));
+
+        for (args, complaint) in [
+            (&[][..], "missing mode"),
+            (&["--serve"][..], "unknown mode: --serve"),
+            (&["--host", "--state-dir", "s"][..], "missing argument: --agent-exe"),
+            (&["--host", "--agent-exe", "a"][..], "missing argument: --state-dir"),
+            (&["--host", "--state-dir"][..], "missing value for --state-dir"),
+            (&["--host", "--state-dir", "s", "--state-dir", "t", "--agent-exe", "a"][..], "duplicate argument: --state-dir"),
+            (&["--host", "--state-dir", "s", "--agent-exe", "a", "--unattended"][..], "unknown argument: --unattended"),
+            (&["--viewer"][..], "missing argument: --key-file"),
+            (&["--viewer", "--key-file", "k", "--state-dir", "s"][..], "unknown argument: --state-dir"),
+            (&["--viewer-id", "--key-file", "k", "--dev-insecure-relay"][..], "unknown argument: --dev-insecure-relay"),
+            // 모드는 첫 인자여야 한다
+            (&["--key-file", "k", "--viewer"][..], "unknown mode: --key-file"),
+        ] {
+            let error = parse(args).unwrap_err();
+            assert!(error.starts_with(complaint), "{args:?} → {error}");
+        }
+        assert_eq!(run_remote_net("0.0.0", vec!["--host".into(), "--bogus".into()]), REMOTE_NET_EXIT_USAGE);
+    }
+
+    #[cfg(feature = "local-test-relay")]
+    #[test]
+    fn dev_flags_parse_when_the_feature_is_compiled_in() {
+        assert_eq!(
+            parse(&["--host", "--state-dir", "s", "--agent-exe", "a", "--dev-local-relay", "--dev-fake-agent-log", "in.jsonl"]),
+            Ok(RemoteNetCommand::Host { state_dir: "s".into(), agent_exe: "a".into(), capture_tool: None, dev_local_relay: true, dev_fake_agent_log: Some("in.jsonl".into()) })
+        );
+        assert_eq!(parse(&["--viewer", "--key-file", "k", "--dev-insecure-relay"]), Ok(RemoteNetCommand::Viewer { key_file: "k".into(), dev_insecure_relay: true }));
+        // 모드에 맞지 않는 dev 플래그는 여전히 모르는 인자다
+        assert!(parse(&["--viewer", "--key-file", "k", "--dev-local-relay"]).unwrap_err().starts_with("unknown argument"));
+    }
+
+    /// 출하 빌드는 dev 플래그를 조용히 무시하지 않는다 — 모르는 인자로 끝난다.
+    #[cfg(not(feature = "local-test-relay"))]
+    #[test]
+    fn dev_flags_are_unknown_arguments_without_the_feature() {
+        for args in [
+            &["--host", "--state-dir", "s", "--agent-exe", "a", "--dev-local-relay"][..],
+            &["--host", "--state-dir", "s", "--agent-exe", "a", "--dev-fake-agent-log", "in.jsonl"][..],
+            &["--viewer", "--key-file", "k", "--dev-insecure-relay"][..],
+        ] {
+            let error = parse(args).unwrap_err();
+            assert!(error.starts_with("unknown argument: --dev-"), "{args:?} → {error}");
+            assert_eq!(run_remote_net("0.0.0", args.iter().map(|arg| arg.to_string()).collect()), REMOTE_NET_EXIT_USAGE);
+        }
+    }
+
+    #[test]
+    fn viewer_id_mode_creates_the_key_once_and_keeps_it() {
+        let dir = crate::host_peers::scratch_state_dir("viewer-id");
+        let key_file = dir.join("remote-viewer.key");
+        let args = vec!["--viewer-id".to_string(), "--key-file".to_string(), key_file.to_string_lossy().into_owned()];
+        assert_eq!(run_remote_net("0.0.0", args.clone()), REMOTE_NET_EXIT_OK);
+        let first = std::fs::read_to_string(&key_file).unwrap();
+        assert_eq!(run_remote_net("0.0.0", args), REMOTE_NET_EXIT_OK);
+        assert_eq!(std::fs::read_to_string(&key_file).unwrap(), first);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

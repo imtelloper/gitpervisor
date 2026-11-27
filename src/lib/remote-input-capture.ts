@@ -1,0 +1,309 @@
+// 원격 뷰어 창의 입력 수집(DOCS/remote-desktop-design.md §7.2·§7.3) — canvas 위 키·마우스·휠을
+// `RemoteInputEvent` 묶음으로 만든다. 여기서는 **받은 그대로** 싣는다: 수식키 자리 바꿈 · 키 반복 규칙 ·
+// macOS 의 ⌘ keyup 보정은 Rust(`remote/core` 의 key_fixups · keymap)가 한다.
+import type { ErrorCode, RemoteInputEvent } from "./ipc";
+
+/** 정규화 좌표의 끝값 — Rust `pointer.rs` 의 NORMALIZED_MAX. */
+export const REMOTE_POINTER_NORMALIZED_MAX = 65535;
+/** 묶음 하나의 상한 — Rust `wire::INPUT_EVENTS_PER_BATCH_MAX`. 넘는 것은 다음 묶음으로 넘긴다. */
+export const REMOTE_INPUT_BATCH_MAX = 256;
+/** 버튼 번호는 0~4 만 보낸다 — Rust `wire::MOUSE_BUTTON_COUNT`. */
+export const REMOTE_MOUSE_BUTTON_COUNT = 5;
+
+// 휠 배율 — 와이어 단위는 "휠 한 칸 = 120". WebView2(Chromium)는 한 칸에 deltaY 100px 을 준다.
+// WKWebView · WebKitGTK 의 값은 아직 재지 않았다(설계 §12.1 I4) — 재고 나면 이 셋만 고친다.
+export const REMOTE_WHEEL_UNITS_PER_PIXEL = 1.2;
+export const REMOTE_WHEEL_UNITS_PER_LINE = 40;
+export const REMOTE_WHEEL_UNITS_PER_PAGE = 960;
+
+/** 앞 묶음의 응답을 이만큼 기다려도 안 오면 유실로 보고 다음 묶음을 보낸다(WebView2 는 invoke 응답을 드물게 잃는다 — ipc.ts). */
+const REMOTE_INPUT_REPLY_WAIT_MS = 500;
+/** 보내기가 실패하면 이만큼 쉬고 떼기를 다시 보낸다 — 뷰어 net 의 대기열이 찬 동안(BUSY)은 호출이 곧바로 실패해서, 쉬지 않으면 실패가 IPC 왕복 속도로 돈다. */
+export const REMOTE_INPUT_RETRY_WAIT_MS = 250;
+/** "접속이 없다"는 답 — Rust `remote_viewer_link.rs` 의 viewer_net_send. */
+const REMOTE_VIEWER_NOT_CONNECTED: ErrorCode = "NOT_FOUND";
+
+export interface RemoteVideoRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * `object-fit: contain` 으로 그린 영상이 요소 상자 안에서 차지하는 사각형(레터박스 제외), 상자 왼쪽 위 기준.
+ * 크기가 하나라도 0 이하면 null.
+ */
+export function remoteVideoRectInBox(
+  boxWidth: number,
+  boxHeight: number,
+  videoWidth: number,
+  videoHeight: number,
+): RemoteVideoRect | null {
+  if (!(boxWidth > 0 && boxHeight > 0 && videoWidth > 0 && videoHeight > 0)) return null;
+  // 꽉 차는 축은 상자 값을 그대로 쓴다(배율을 곱했다 나누면 1000 이 1000.0000000000001 이 된다).
+  const widthBound = boxWidth * videoHeight <= boxHeight * videoWidth;
+  const width = widthBound ? boxWidth : (boxHeight * videoWidth) / videoHeight;
+  const height = widthBound ? (boxWidth * videoHeight) / videoWidth : boxHeight;
+  return { left: (boxWidth - width) / 2, top: (boxHeight - height) / 2, width, height };
+}
+
+/**
+ * 상자 안의 점 → 원격 화면 기준 0~65535. `inside` 가 false 면 영상 밖(레터박스 · 상자 밖)이고 x·y 는
+ * 가장 가까운 가장자리로 당긴 값이다(버튼을 누른 채 밖으로 끌 때 쓴다).
+ */
+export function remotePointerToNormalized(
+  offsetX: number,
+  offsetY: number,
+  rect: RemoteVideoRect,
+): { x: number; y: number; inside: boolean } {
+  const fx = (offsetX - rect.left) / rect.width;
+  const fy = (offsetY - rect.top) / rect.height;
+  const toUnit = (f: number) =>
+    Math.round(Math.min(1, Math.max(0, f)) * REMOTE_POINTER_NORMALIZED_MAX);
+  return { x: toUnit(fx), y: toUnit(fy), inside: fx >= 0 && fx < 1 && fy >= 0 && fy < 1 };
+}
+
+export interface RemoteWheelRemainder {
+  x: number;
+  y: number;
+}
+
+/**
+ * DOM 휠 델타를 와이어 단위(한 칸 = 120)로 바꿔 **누적**하고, 정수로 찬 만큼만 내보낸다. 트랙패드는 한 칸에
+ * 못 미치는 델타를 여러 번 주므로 버리면 스크롤이 사라지고, 매번 올림하면 몇 배로 빨라진다.
+ */
+export function accumulateRemoteWheel(
+  remainder: RemoteWheelRemainder,
+  deltaX: number,
+  deltaY: number,
+  deltaMode: number,
+): { remainder: RemoteWheelRemainder; dx: number; dy: number } {
+  // WheelEvent.deltaMode: 0 = 픽셀, 1 = 줄, 2 = 쪽.
+  const unitsPerDelta =
+    deltaMode === 1
+      ? REMOTE_WHEEL_UNITS_PER_LINE
+      : deltaMode === 2
+        ? REMOTE_WHEEL_UNITS_PER_PAGE
+        : REMOTE_WHEEL_UNITS_PER_PIXEL;
+  const step = (carried: number, delta: number) => {
+    const total = carried + (Number.isFinite(delta) ? delta * unitsPerDelta : 0);
+    // 와이어의 dx·dy 는 i16 이다.
+    const whole = Math.min(32767, Math.max(-32768, Math.trunc(total)));
+    // 잘린 만큼(i16 을 넘는 몫)은 버린다 — 나머지에 쌓아 두면 손을 뗀 뒤에도 스크롤이 이어진다.
+    return { whole, rest: total - Math.trunc(total) };
+  };
+  const x = step(remainder.x, deltaX);
+  const y = step(remainder.y, deltaY);
+  return { remainder: { x: x.rest, y: y.rest }, dx: x.whole, dy: y.whole };
+}
+
+/**
+ * 보낼 수 있는 키인가. `key` · `isComposing` 은 보지 않는다 — IME 가 조합 중이어도 호스트에는 물리 키를 보내고
+ * 조합은 호스트의 IME 가 한다. 물리 위치를 모르는 키(가상 키보드 등)만 뺀다.
+ */
+export function remoteKeyCodeIsSendable(code: string): boolean {
+  return code !== "" && code !== "Unidentified";
+}
+
+/** 대기열에 더한다. 연달아 온 이동은 마지막 것만 남긴다 — 버튼·키 사이의 순서는 그대로다. */
+export function appendRemoteInputEvent(queue: RemoteInputEvent[], event: RemoteInputEvent): void {
+  if (event.t === "move" && queue.length > 0 && queue[queue.length - 1].t === "move") {
+    queue[queue.length - 1] = event;
+    return;
+  }
+  queue.push(event);
+}
+
+/**
+ * 보내기가 실패한 뒤 호스트의 키를 전부 떼야 하는가. 버린 묶음에 keyup 이나 떼기가 있었으면 호스트에 키가 눌린 채 남고,
+ * 세션 중에는 그것을 풀 다른 계기가 없다. "접속이 없다"만 뺀다 — 그때는 호스트의 도우미가 세션을 끝내며 전부 뗐고(T17),
+ * 다시 보내도 같은 답만 돌아온다.
+ */
+export function remoteInputSendFailureNeedsRelease(error: unknown): boolean {
+  const notConnected =
+    typeof error === "object" && error !== null && "code" in error && error.code === REMOTE_VIEWER_NOT_CONNECTED;
+  return !notConnected;
+}
+
+export interface RemoteInputCaptureHooks {
+  /** 지금 canvas 에 그려진 원격 화면의 크기 — 아직 없으면 null(포인터 입력을 보내지 않는다). */
+  videoSize(): { width: number; height: number } | null;
+  sendInputBatch(events: RemoteInputEvent[]): Promise<void>;
+  releaseAll(): Promise<void>;
+  onSendFailure(command: "input" | "release_all", error: unknown): void;
+}
+
+/**
+ * canvas 에 입력 수집을 건다. 돌려주는 함수가 걷는다. 제어 권한이고 화면이 살아 있을 때만 건다 —
+ * 보기 전용 · 일시정지 · 끊김에서는 걸지 않는 것이 "입력을 보내지 않는다"의 구현이다.
+ */
+export function attachRemoteInputCapture(
+  canvas: HTMLCanvasElement,
+  hooks: RemoteInputCaptureHooks,
+): () => void {
+  const queue: RemoteInputEvent[] = [];
+  const heldButtons = new Set<number>();
+  let wheelRemainder: RemoteWheelRemainder = { x: 0, y: 0 };
+  let releasePending = false;
+  let frameRequest = 0;
+  // 앞 묶음이 끝난 뒤에 다음 것을 보낸다 — Rust 의 async 커맨드는 호출 순서대로 돈다는 보장이 없어서,
+  // 겹쳐 보내면 keyup 이 keydown 을 앞질러 호스트에 키가 눌린 채 남을 수 있다.
+  let inFlightSinceMs: number | null = null;
+  // 실패 뒤 다시 보내기를 기다리는 타이머 — 0 이 아니면 그때까지 아무것도 보내지 않는다.
+  let retryTimer = 0;
+  let detached = false;
+
+  // 아직 안 보낸 입력을 버리고 호스트에서 전부 떼게 한다. 버린 입력이 떼기 뒤에 도착하면 뗀 키가 다시 눌린다.
+  const dropUnsentAndRelease = () => {
+    queue.length = 0;
+    heldButtons.clear();
+    wheelRemainder = { x: 0, y: 0 };
+    releasePending = true;
+  };
+
+  // 걷은 뒤에도 돈다: blur 가 예약한 떼기가 앞 묶음의 응답을 기다리는 사이에 걷히면(툴바의 일시정지를 누른 순간)
+  // 그 떼기는 그래도 나가야 한다. 걷을 때 대기열을 비우므로 걷은 뒤에 나갈 수 있는 것은 떼기뿐이다.
+  const sendNext = () => {
+    if (retryTimer !== 0) return;
+    if (inFlightSinceMs !== null && performance.now() - inFlightSinceMs < REMOTE_INPUT_REPLY_WAIT_MS) return;
+    let command: "input" | "release_all";
+    let sent: Promise<void>;
+    if (releasePending) {
+      releasePending = false;
+      command = "release_all";
+      sent = hooks.releaseAll();
+    } else if (queue.length > 0) {
+      command = "input";
+      sent = hooks.sendInputBatch(queue.splice(0, REMOTE_INPUT_BATCH_MAX));
+    } else {
+      return;
+    }
+    const startedAtMs = performance.now();
+    inFlightSinceMs = startedAtMs;
+    sent
+      .catch((e: unknown) => {
+        hooks.onSendFailure(command, e);
+        // 유실로 보고 넘어간 호출의 늦은 실패(응답만 잃은 것)는 그 뒤에 보낸 입력을 건드리지 않는다.
+        if (inFlightSinceMs !== startedAtMs || !remoteInputSendFailureNeedsRelease(e)) return;
+        // 실패한 묶음은 이미 대기열에서 꺼냈다 — 그 안의 keyup · 떼기가 사라졌으니 성공할 때까지 떼기를 다시 보낸다.
+        dropUnsentAndRelease();
+        retryTimer = window.setTimeout(() => {
+          retryTimer = 0;
+          sendNext();
+        }, REMOTE_INPUT_RETRY_WAIT_MS);
+      })
+      .finally(() => {
+        // 유실로 보고 넘어간 뒤 늦게 온 응답이 지금 날아가 있는 호출의 표시를 지우면 안 된다.
+        if (inFlightSinceMs === startedAtMs) inFlightSinceMs = null;
+        // 떼기는 다음 프레임을 기다리지 않는다 — 창이 최소화되면 requestAnimationFrame 이 오지 않는다.
+        if (releasePending) sendNext();
+        else scheduleSend();
+      });
+  };
+
+  const scheduleSend = () => {
+    if (detached || frameRequest !== 0 || queue.length === 0) return;
+    frameRequest = requestAnimationFrame(() => {
+      frameRequest = 0;
+      sendNext();
+      // 앞 묶음이 아직 날아가 있어 못 보냈으면 다음 프레임에 다시 본다.
+      scheduleSend();
+    });
+  };
+
+  const enqueue = (event: RemoteInputEvent) => {
+    appendRemoteInputEvent(queue, event);
+    scheduleSend();
+  };
+
+  const pointerAt = (e: MouseEvent) => {
+    const size = hooks.videoSize();
+    if (!size) return null;
+    const box = canvas.getBoundingClientRect();
+    const rect = remoteVideoRectInBox(box.width, box.height, size.width, size.height);
+    return rect ? remotePointerToNormalized(e.clientX - box.left, e.clientY - box.top, rect) : null;
+  };
+
+  const onKey = (e: KeyboardEvent) => {
+    // WebView 가 먹는 기본 동작(F5 · Ctrl+R · Ctrl+P · F12 · Ctrl+F · Tab 의 포커스 이동)을 막는다 — 그 키는 원격 PC 의 것이다.
+    e.preventDefault();
+    if (!remoteKeyCodeIsSendable(e.code)) return;
+    const down = e.type === "keydown";
+    enqueue({ t: "key", code: e.code, down, repeat: down && e.repeat });
+  };
+
+  const onMouseDown = (e: MouseEvent) => {
+    // preventDefault 가 포커스 이동도 막으므로 직접 준다(키 입력은 포커스가 canvas 에 있을 때만 잡힌다).
+    e.preventDefault();
+    canvas.focus();
+    const at = pointerAt(e);
+    if (!at || !at.inside || e.button < 0 || e.button >= REMOTE_MOUSE_BUTTON_COUNT) return;
+    heldButtons.add(e.button);
+    enqueue({ t: "move", x: at.x, y: at.y });
+    enqueue({ t: "button", n: e.button, down: true });
+  };
+
+  // 이동과 버튼 떼기는 window 에서 듣는다 — 누른 채 canvas 밖으로 끌고 나가도 끝까지 따라가야 한다.
+  const onMouseMove = (e: MouseEvent) => {
+    if (heldButtons.size === 0 && e.target !== canvas) return;
+    const at = pointerAt(e);
+    // 영상 밖은 보내지 않는다. 버튼을 누른 채면 가장자리로 당겨 보낸다(끝까지 끌어 선택하기 · 스크롤바 끌기).
+    if (!at || (!at.inside && heldButtons.size === 0)) return;
+    enqueue({ t: "move", x: at.x, y: at.y });
+  };
+
+  const onMouseUp = (e: MouseEvent) => {
+    if (!heldButtons.delete(e.button)) return;
+    e.preventDefault();
+    const at = pointerAt(e);
+    if (at) enqueue({ t: "move", x: at.x, y: at.y });
+    // 누름을 보낸 버튼의 뗌은 어디서 떼든 보낸다 — 안 보내면 호스트에서 버튼이 눌린 채 남는다.
+    enqueue({ t: "button", n: e.button, down: false });
+  };
+
+  const onWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    const at = pointerAt(e);
+    if (!at || !at.inside) return;
+    const wheel = accumulateRemoteWheel(wheelRemainder, e.deltaX, e.deltaY, e.deltaMode);
+    wheelRemainder = wheel.remainder;
+    if (wheel.dx !== 0 || wheel.dy !== 0) enqueue({ t: "wheel", dx: wheel.dx, dy: wheel.dy });
+  };
+
+  // 포커스가 canvas 를 떠나면(창 blur · 최소화 · 툴바 클릭) 그 뒤의 keyup 은 여기로 오지 않는다 — 호스트에서 전부 뗀다.
+  const onBlur = () => {
+    dropUnsentAndRelease();
+    sendNext();
+  };
+
+  const preventDefault = (e: Event) => e.preventDefault();
+
+  canvas.addEventListener("keydown", onKey);
+  canvas.addEventListener("keyup", onKey);
+  canvas.addEventListener("mousedown", onMouseDown);
+  canvas.addEventListener("wheel", onWheel, { passive: false });
+  canvas.addEventListener("blur", onBlur);
+  // 우클릭 메뉴 · 가운데/뒤로/앞으로 버튼의 기본 동작 · 끌어서 놓기 시작.
+  canvas.addEventListener("contextmenu", preventDefault);
+  canvas.addEventListener("auxclick", preventDefault);
+  canvas.addEventListener("dragstart", preventDefault);
+  window.addEventListener("mousemove", onMouseMove);
+  window.addEventListener("mouseup", onMouseUp);
+
+  return () => {
+    detached = true;
+    queue.length = 0;
+    if (frameRequest !== 0) cancelAnimationFrame(frameRequest);
+    canvas.removeEventListener("keydown", onKey);
+    canvas.removeEventListener("keyup", onKey);
+    canvas.removeEventListener("mousedown", onMouseDown);
+    canvas.removeEventListener("wheel", onWheel);
+    canvas.removeEventListener("blur", onBlur);
+    canvas.removeEventListener("contextmenu", preventDefault);
+    canvas.removeEventListener("auxclick", preventDefault);
+    canvas.removeEventListener("dragstart", preventDefault);
+    window.removeEventListener("mousemove", onMouseMove);
+    window.removeEventListener("mouseup", onMouseUp);
+  };
+}

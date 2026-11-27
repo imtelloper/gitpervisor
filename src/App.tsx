@@ -25,6 +25,7 @@ import { MemoDialog } from "./components/memo/MemoDialog";
 import { SettingsDialog } from "./components/settings/SettingsDialog";
 import { ProjectList } from "./components/sidebar/ProjectList";
 import { ProjectPathMissing } from "./components/ProjectPathMissing";
+import { RemoteHostApprovalDialog } from "./components/remote/RemoteHostApprovalDialog";
 import { ReportView } from "./components/report/ReportView";
 import { StatusBar } from "./components/StatusBar";
 import { TitleBar } from "./components/TitleBar";
@@ -40,6 +41,7 @@ import { useAgentNotifications } from "./lib/agent-notify";
 import { openDocWindow } from "./lib/floating";
 import { errorMessage, ipc, type Project, type RecordSaved } from "./lib/ipc";
 import { isWindows } from "./lib/platform";
+import { isRemoteFeatureVisible } from "./lib/remote-availability";
 import { useReportSchedule } from "./lib/report-schedule";
 import { joinPathsForPrompt } from "./lib/path";
 import { getTerminal, listTerminals, refreshTerminalThemes } from "./lib/terminal";
@@ -331,6 +333,8 @@ export default function App() {
           <FileTreeDialog />
           <SessionHistoryDialog />
           <ConnectionDialog />
+          {/* 원격 접속 승인 창 — 호스트 쪽 새 창은 없고 메인 창의 모달이다(remote-desktop-design §9.3). */}
+          {isRemoteFeatureVisible() && <RemoteHostApprovalDialog />}
           {/* 제품 경로는 별도 doc 창으로 옮겼지만(ImageView·파일트리 → openDocWindow) 이 마운트는
               **지우면 안 된다**: e2e 30-image-annotate 가 메인 창에서 useUi.openImageEditor 를
               직접 불러 편집기를 열고 ~50개 단언을 그 위에서 돌린다. 죽은 코드가 아니다. */}

@@ -91,7 +91,15 @@ const PROD_TARGET = join(REPO, "src-tauri", "target", "e2e-prod");
 const PROD_EXE = join(PROD_TARGET, "debug", "gitpervisor.exe");
 const APP_EXE = PROD ? PROD_EXE : DEV_EXE;
 /** prod 모드에서 도는 스위트 — **훅 없이 도는 단언**(prod 블록)이 있는 것만. 나머지는 훅이 없어 통째로 skip 한다. */
-const PROD_SUITES = "61,72";
+const PROD_SUITES = "61,72,74";
+/** 원격 데스크톱 스위트(74)가 이 회차에 도는가 — 그럴 때만 원격 실행 파일 둘을 빌드한다(iroh 트리가 딸려 와 몇 분이고,
+ *  원격 크레이트가 컴파일되지 않는 순간에도 다른 스위트의 좁힌 회차는 돌아야 한다). */
+const RUNS_REMOTE_SUITE = ((list) => !list.length || list.includes("74"))(
+  (process.env.GPV_E2E_ONLY || (PROD ? PROD_SUITES : "")).split(",").map((s) => s.trim()).filter(Boolean),
+);
+const CARGO = ((p) => (existsSync(p) ? p : "cargo"))(
+  join(homedir(), ".cargo", "bin", process.platform === "win32" ? "cargo.exe" : "cargo"),
+);
 const VITE_JS = join(REPO, "node_modules", "vite", "bin", "vite.js");
 const VITE_URL = "http://localhost:39090/";
 /** 샤드별 CDP 포트. 29222(기본 dev 앱)·29223(다른 세션 관례)을 피해서 시작한다. */
@@ -321,10 +329,10 @@ function sweepStale() {
  *  설정에 병합하고 바뀌면 다시 빌드한다(`tauri-build/src/lib.rs`). 최신이면 몇 초다.
  *  앱 쪽에도 같은 가드가 있다(`lib.rs` e2e_env_on_installed_identifier — 뜨자마자 exit 3). */
 function ensureDevBinary() {
-  const cargo = join(homedir(), ".cargo", "bin", process.platform === "win32" ? "cargo.exe" : "cargo");
   const t0 = Date.now();
   console.log(`디버그 바이너리 빌드(${DEV_IDENTIFIER})…`);
-  const r = spawnSync(existsSync(cargo) ? cargo : "cargo", ["build"], {
+  // 피처는 회차와 무관하게 늘 켠다(dev:app 과 같다) — 회차마다 달라지면 그때마다 앱 크레이트를 다시 굽는다.
+  const r = spawnSync(CARGO, ["build", "--features", "remote-dev-tools"], {
     cwd: join(REPO, "src-tauri"),
     env: { ...process.env, TAURI_CONFIG: readFileSync(DEV_CONF, "utf8") },
     encoding: "utf8",
@@ -347,6 +355,30 @@ function ensureDevBinary() {
   if (!built) console.error("  기존 dev 바이너리로 진행합니다 — 최신 Rust 변경이 반영되지 않았을 수 있습니다.");
 }
 
+/** 원격 실행 파일 둘(net · 도우미)을 앱 exe 옆에 빌드한다 — 스위트 74 가 도는 회차에만.
+ *
+ *  **앱 빌드와 한 명령으로 묶지 마라**(`-p gitpervisor -p gpv-remote-bins`): 피처가 합쳐져 net exe 에 앱 쪽 TLS 백엔드가
+ *  딸려 들어온다. 실패하면 멈춘다 — 옛 실행 파일로 넘어가면 74 가 지금 소스가 아닌 것을 재고 초록이 된다. */
+function ensureRemoteBinaries(targetDir) {
+  if (!RUNS_REMOTE_SUITE) return;
+  const t0 = Date.now();
+  console.log("원격 실행 파일 빌드(gpv-remote-bins · dev-tools)…");
+  const r = spawnSync(CARGO, ["build", "-p", "gpv-remote-bins", "--features", "dev-tools"], {
+    cwd: join(REPO, "src-tauri"),
+    env: targetDir ? { ...process.env, CARGO_TARGET_DIR: targetDir } : process.env,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (r.status !== 0) {
+    const log = join(tmpdir(), "gpv-shard-remote-bins-build.log");
+    writeFileSync(log, `${r.stdout || ""}${r.stderr || ""}${r.error ? String(r.error) : ""}`);
+    const tail = (r.stderr || "").trim().split("\n").slice(-6).join("\n  ");
+    console.error(`  빌드 실패(exit ${r.status}) — ${log}\n  ${tail}\n  74 를 빼고 돌리려면 GPV_E2E_ONLY 로 좁혀라.`);
+    process.exit(2);
+  }
+  console.log(`  완료 ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+}
+
 /** prod 모드 바이너리 — `tauri build --debug --no-bundle`: 프런트를 `vite build` 로 굽고(beforeBuildCommand)
  *  custom-protocol 로 exe 에 심는다. 그래야 창이 http://tauri.localhost 에서 뜨고 security.csp 가 걸린다.
  *
@@ -358,7 +390,7 @@ function ensureProdBinary() {
   // npm·.cmd 심을 거치지 않고 CLI 진입 파일을 node 로 직접 부른다(Windows 에서 셸 없이 spawn 하려고).
   const r = spawnSync(
     process.execPath,
-    [join(REPO, "node_modules", "@tauri-apps", "cli", "tauri.js"), "build", "--debug", "--no-bundle", "--config", DEV_CONF],
+    [join(REPO, "node_modules", "@tauri-apps", "cli", "tauri.js"), "build", "--debug", "--no-bundle", "--config", DEV_CONF, "--features", "remote-dev-tools"],
     {
       cwd: REPO,
       // cargo 는 기본 PATH 에 없다(CLAUDE.md 「빌드」).
@@ -520,6 +552,7 @@ async function main() {
   sweepStale();
   if (PROD) ensureProdBinary();
   else ensureDevBinary();
+  ensureRemoteBinaries(PROD ? PROD_TARGET : null);
   startWatch((reason) => {
     console.error(`\n⛔ 회차 중단 — ${reason}. 샤드 앱·러너를 거둡니다.`);
     if (watchStats.dumps.length) console.error(`   덤프: ${watchStats.dumps.join(" ")}`);
@@ -561,6 +594,8 @@ async function main() {
         GPV_DATA_DIR: dataDir,
         GPV_WEBVIEW_DIR: join(dataDir, "webview"),
         GPV_E2E_CDP_PORT: String(port),
+        // 원격 데스크톱: 로컬 테스트 릴레이 + 가짜 도우미(화면을 잡지 않고 입력을 파일에 적는다). 수신을 켜기 전에는 아무것도 안 뜬다.
+        GPV_REMOTE_E2E: "1",
       },
       `app${i}`,
     );
@@ -594,13 +629,15 @@ async function main() {
   const t0 = Date.now();
   const results = await Promise.all(
     inst.map(async (s) => {
+      // 스위트 74 가 디스크로 판정하는 것(가짜 도우미의 입력 기록 · host.pid)과 이 앱만의 로그(stdout — 파일 로그는 샤드·dev 앱이 같이 쓴다).
+      const own = { GPV_E2E_DATA_DIR: s.dataDir, GPV_E2E_APP_LOG: join(tmpdir(), `gpv-shard-app${s.i}.log`) };
       const r = await runCollect(
         process.execPath,
         [RUNNER],
         PROD
           ? // 하나만 다시 볼 때: GPV_E2E_ONLY=72 node tests/e2e/shard.mjs prod
-            { GPV_E2E_ONLY: process.env.GPV_E2E_ONLY || PROD_SUITES, GPV_E2E_PORT: String(s.port) }
-          : { GPV_E2E_SHARD: `${s.i}/${shards}`, GPV_E2E_PORT: String(s.port) },
+            { ...own, GPV_E2E_ONLY: process.env.GPV_E2E_ONLY || PROD_SUITES, GPV_E2E_PORT: String(s.port) }
+          : { ...own, GPV_E2E_SHARD: `${s.i}/${shards}`, GPV_E2E_PORT: String(s.port) },
       );
       const log = join(tmpdir(), `gpv-shard${s.i}-run.log`);
       writeFileSync(log, strip(r.text));

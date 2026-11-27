@@ -1,0 +1,733 @@
+//! 원격 데스크톱 커맨드(DOCS/remote-desktop-design.md §9.2) — M1a 의 호스트 쪽 11개, 뷰어 쪽 저장소 5개,
+//! 뷰어 창을 여는 것 1개와 그 창이 부르는 10개.
+//!
+//! 호스트 쪽은 호스트 net 에 그대로 넘긴다(remote_host_link.rs) — 반환 타입은 net 이 준 것(`gpv_remote_core` 의 타입)이고
+//! JSON 모양이 `src/lib/ipc.ts` 의 `RemoteHost*` 와 같다. 뷰어 쪽 저장소는 GUI 데이터 폴더의 `remote-hosts.json` 이며
+//! 네트워크를 타지 않는다. 뷰어 창의 10개는 그 창의 접속 하나(remote_viewer_link.rs)에만 작용한다 — 뷰어 창이 부를 수 있는
+//! 앱 커맨드는 그 10개뿐이라(`REMOTE_VIEWER_WINDOW_COMMANDS`), 여기에 뷰어 창용 커맨드를 더하면 그 목록도 같이 정한다.
+//!
+//! **원격에서 받은 입력을 이 PC 에 넣는 커맨드는 두지 않는다**(§2.3 원칙 3) — 그 길은 net → 도우미뿐이고,
+//! lib.rs 의 구조 테스트가 이 파일의 커맨드 이름을 본다(`remote_viewer_input` 은 내 입력을 상대 PC 로 보내는 쪽이다).
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use gpv_remote_core::host_address::{
+    decode_endpoint_id, decode_host_address, decode_viewer_id, encode_endpoint_id, encode_host_address, validate_relay_urls, DecodedHostAddress, HostAddressError,
+    VIEWER_ID_PREFIX,
+};
+use gpv_remote_core::host_control_messages::{
+    HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, RemoteApprovalDecision, RemoteAuditEntry, RemoteHostAddress,
+    RemoteHostApprovalRequest, RemoteHostConfig, RemoteHostConfigPatch, RemoteHostPeer, RemoteHostStatus,
+};
+use gpv_remote_core::local_frame::GuiToViewerNetMessage;
+use gpv_remote_core::redacted::Redacted;
+use gpv_remote_core::wire::{retain_injectable_input_events, RemoteInputEvent, RemotePermission, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
+use serde::{Deserialize, Serialize};
+use tauri::ipc::{Channel, Response};
+use tauri::{AppHandle, Listener, Manager, State, WebviewUrl, WebviewWindowBuilder};
+
+use crate::error::{ErrorCode, IpcError};
+use crate::i18n::{text_git_net, text_remote};
+use crate::remote_host_link::{host_net_request, remote_binary_paths, remote_host_status_for_ui, wait_or_kill_remote_child, REMOTE_HOST_APPROVAL_EVENT};
+use crate::remote_viewer_link::{
+    bind_remote_viewer_target, bound_remote_viewer_target, viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_video_frames_done, RemoteViewerTarget,
+    REMOTE_VIEWER_WINDOW_LABEL,
+};
+use crate::state::AppState;
+use crate::WebviewEnv;
+
+const REMOTE_VIEWER_HOSTS_FILE: &str = "remote-hosts.json";
+const REMOTE_VIEWER_HOSTS_KEY: &str = "hosts";
+/// 뷰어 키(Windows·Linux — macOS 키체인은 M1c). `state::data_root` 아래라 dev·설치본·샤드가 각자 키를 갖는다(§9.7).
+const REMOTE_VIEWER_KEY_FILE: &str = "remote-viewer.key";
+/// `--viewer-id` 는 키 파일을 읽거나 만들고 한 줄을 찍을 뿐이다 — 이보다 오래 걸리면 걸린 것이다.
+const REMOTE_VIEWER_ID_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 뷰어가 저장해 둔 호스트(`remote-hosts.json`) — `src/lib/ipc.ts` 의 `RemoteViewerHost`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteViewerHost {
+    /// 호스트 EndpointId 의 base64url — 목록의 키.
+    pub host_id: String,
+    /// 내가 붙인 이름 — 상대에게서 받지 않는다(§5.1).
+    pub name: String,
+    pub relay_urls: Vec<String>,
+    pub added_at_ms: u64,
+    pub last_connected_at_ms: Option<u64>,
+}
+
+// ── 뷰어 쪽 저장소(내가 접속하는 PC) ─────────────────────────────────────────
+
+/// 읽고-고치고-쓰기를 한 줄로 세운다 — 연달아 누른 두 변경이 서로의 결과를 덮지 않게.
+static REMOTE_VIEWER_HOSTS_LOCK: Mutex<()> = Mutex::new(());
+
+fn load_remote_viewer_hosts(app: &AppHandle) -> Vec<RemoteViewerHost> {
+    // None 은 "아직 저장한 적 없음"이다 — 손상된 파일의 격리와 로그는 state::load_json 이 한다
+    crate::state::load_json(app, REMOTE_VIEWER_HOSTS_FILE, REMOTE_VIEWER_HOSTS_KEY).unwrap_or_default()
+}
+
+fn save_remote_viewer_hosts(app: &AppHandle, hosts: &[RemoteViewerHost]) -> Result<(), IpcError> {
+    crate::state::save_json(app, REMOTE_VIEWER_HOSTS_FILE, REMOTE_VIEWER_HOSTS_KEY, &hosts, text_remote::remote_viewer_hosts_label())
+}
+
+fn remote_now_ms() -> u64 {
+    // 시계가 1970년 앞이면 0 — 시각은 목록에 보이는 표시일 뿐이다
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
+/// 문장에 넣을 ID 끝자리 — 프런트의 `remoteIdTail`(끝 12자)과 같은 자리를 가리킨다.
+fn remote_id_tail(id: &str) -> &str {
+    let id = id.trim();
+    let start = id.char_indices().rev().nth(11).map_or(0, |(at, _)| at);
+    &id[start..]
+}
+
+/// 같은 호스트가 이미 있으면 이름·릴레이만 덮는다(오류 아님) — 릴레이를 옮긴 호스트의 새 주소를 다시 붙여 넣는 길이다.
+fn upsert_remote_viewer_host(hosts: &mut Vec<RemoteViewerHost>, address: DecodedHostAddress, name: &str, now_ms: u64) -> RemoteViewerHost {
+    let host_id = encode_endpoint_id(&address.endpoint_id);
+    if let Some(known) = hosts.iter_mut().find(|host| host.host_id == host_id) {
+        known.name = name.to_string();
+        known.relay_urls = address.relay_urls;
+        return known.clone();
+    }
+    let added = RemoteViewerHost { host_id, name: name.to_string(), relay_urls: address.relay_urls, added_at_ms: now_ms, last_connected_at_ms: None };
+    hosts.push(added.clone());
+    added
+}
+
+fn edit_remote_viewer_host(hosts: &mut [RemoteViewerHost], host_id: &str, name: &str, relay_urls: Vec<String>) -> Option<RemoteViewerHost> {
+    let known = hosts.iter_mut().find(|host| host.host_id == host_id)?;
+    known.name = name.to_string();
+    known.relay_urls = relay_urls;
+    Some(known.clone())
+}
+
+/// `--viewer-id` 의 결과 → 뷰어 ID. 실패면 사유(문장 안에 들어갈 조각).
+fn parse_remote_viewer_id_output(succeeded: bool, stdout: &str, stderr: &str) -> Result<String, String> {
+    if !succeeded {
+        return Err(stderr.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("no error output").trim().to_string());
+    }
+    let viewer_id = stdout.trim();
+    decode_viewer_id(viewer_id).map_err(|e| e.to_string())?;
+    Ok(viewer_id.to_string())
+}
+
+/// 뷰어 키 파일 — `--viewer-id` 와 `--viewer` 가 같은 파일을 읽어야 호스트에 등록한 ID 로 접속한다.
+pub(crate) fn remote_viewer_key_file(app: &AppHandle) -> Result<PathBuf, IpcError> {
+    crate::state::data_root(app)
+        .map(|root| root.join(REMOTE_VIEWER_KEY_FILE))
+        .ok_or_else(|| IpcError::new(ErrorCode::Io, text_git_net::data_folder_not_found()))
+}
+
+pub(crate) fn saved_remote_viewer_host(app: &AppHandle, host_id: &str) -> Result<RemoteViewerHost, IpcError> {
+    load_remote_viewer_hosts(app)
+        .into_iter()
+        .find(|host| host.host_id == host_id)
+        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_remote::remote_saved_host_not_found(remote_id_tail(host_id))))
+}
+
+/// 저장된 PC → 뷰어 net 의 `Start.host` 에 넣는 호스트 주소 문자열. 인코더가 릴레이 URL 의 모양(T12)을 다시 본다 —
+/// 손으로 고친 remote-hosts.json 의 URL 이 검사 없이 접속에 쓰이지 않는다.
+pub(crate) fn saved_remote_viewer_host_address(host: &RemoteViewerHost) -> Result<String, IpcError> {
+    let unusable = |e: HostAddressError| IpcError::new(ErrorCode::InvalidUrl, text_remote::remote_saved_host_unusable(&e));
+    let endpoint_id = decode_endpoint_id(&host.host_id).map_err(unusable)?;
+    encode_host_address(&DecodedHostAddress { endpoint_id, relay_urls: host.relay_urls.clone() }).map_err(unusable)
+}
+
+/// 접속이 성사됐다(뷰어 net 의 `connected`) — 목록의 "마지막 접속"을 남긴다. 실패해도 접속은 그대로 간다.
+pub(crate) fn mark_remote_viewer_host_connected(app: &AppHandle, host_id: &str) {
+    let _guard = REMOTE_VIEWER_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hosts = load_remote_viewer_hosts(app);
+    // 접속해 있는 사이에 목록에서 지웠다 — 남길 항목이 없다
+    let Some(host) = hosts.iter_mut().find(|host| host.host_id == host_id) else {
+        return;
+    };
+    host.last_connected_at_ms = Some(remote_now_ms());
+    if let Err(e) = save_remote_viewer_hosts(app, &hosts) {
+        log::warn!("[remote-viewer] could not record the connection time of …{}: {e}", remote_id_tail(host_id));
+    }
+}
+
+fn run_remote_viewer_id_tool(app: &AppHandle) -> Result<String, IpcError> {
+    let net_exe = remote_binary_paths(app)?.net;
+    let key_file = remote_viewer_key_file(app)?;
+    let unavailable = |code: ErrorCode, detail: &dyn std::fmt::Display| IpcError::new(code, text_remote::remote_viewer_id_unavailable(detail));
+
+    let mut command = Command::new(&net_exe);
+    command.arg("--viewer-id").arg("--key-file").arg(&key_file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().map_err(|e| unavailable(ErrorCode::Io, &e))?;
+    let Some(status) = wait_or_kill_remote_child(&mut child, REMOTE_VIEWER_ID_TIMEOUT).map_err(|e| unavailable(ErrorCode::Io, &e))? else {
+        return Err(unavailable(ErrorCode::Timeout, &text_remote::remote_viewer_id_timed_out(REMOTE_VIEWER_ID_TIMEOUT.as_secs())));
+    };
+    // 끝난 자식의 파이프라 읽기가 막히지 않는다(출력은 한 줄이다)
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut stdout).map_err(|e| unavailable(ErrorCode::Io, &e))?;
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).map_err(|e| unavailable(ErrorCode::Io, &e))?;
+    }
+    parse_remote_viewer_id_output(status.success(), &stdout, &stderr).map_err(|detail| unavailable(ErrorCode::Io, &detail))
+}
+
+/// 내 뷰어 ID(`gpv-rv1:…`) — 호스트에 등록하고 릴레이 allowlist 에 넣는 값. 키가 없으면 net 이 만든다.
+#[tauri::command(async)]
+pub fn remote_viewer_identity(app: AppHandle) -> Result<String, IpcError> {
+    static REMOTE_VIEWER_ID_CACHE: Mutex<Option<String>> = Mutex::new(None);
+    // 락을 쥔 채 실행한다 — 동시에 온 두 호출이 키 파일을 각자 만들지 않게.
+    let mut cached = REMOTE_VIEWER_ID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(viewer_id) = cached.as_ref() {
+        return Ok(viewer_id.clone());
+    }
+    let viewer_id = run_remote_viewer_id_tool(&app)?;
+    *cached = Some(viewer_id.clone());
+    Ok(viewer_id)
+}
+
+#[tauri::command(async)]
+pub fn remote_viewer_hosts(app: AppHandle) -> Result<Vec<RemoteViewerHost>, IpcError> {
+    Ok(load_remote_viewer_hosts(&app))
+}
+
+#[tauri::command(async)]
+pub fn remote_viewer_add_host(app: AppHandle, address: String, name: String) -> Result<RemoteViewerHost, IpcError> {
+    let address = decode_host_address(&address).map_err(|e| IpcError::new(ErrorCode::InvalidUrl, text_remote::remote_host_address_invalid(&e)))?;
+    let _guard = REMOTE_VIEWER_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hosts = load_remote_viewer_hosts(&app);
+    let saved = upsert_remote_viewer_host(&mut hosts, address, name.trim(), remote_now_ms());
+    save_remote_viewer_hosts(&app, &hosts)?;
+    Ok(saved)
+}
+
+#[tauri::command(async)]
+pub fn remote_viewer_edit_host(app: AppHandle, host_id: String, name: String, relay_urls: Vec<String>) -> Result<RemoteViewerHost, IpcError> {
+    // 여기서 고친 URL 로 뷰어 net 이 접속한다 — 주소 문자열에 실려 온 것과 같은 모양 규칙(T12)을 지나야 한다
+    validate_relay_urls(&relay_urls).map_err(|e| IpcError::new(ErrorCode::InvalidUrl, text_remote::remote_relay_urls_invalid(&e)))?;
+    let _guard = REMOTE_VIEWER_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hosts = load_remote_viewer_hosts(&app);
+    let saved = edit_remote_viewer_host(&mut hosts, &host_id, name.trim(), relay_urls)
+        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_remote::remote_saved_host_not_found(remote_id_tail(&host_id))))?;
+    save_remote_viewer_hosts(&app, &hosts)?;
+    Ok(saved)
+}
+
+#[tauri::command(async)]
+pub fn remote_viewer_forget_host(app: AppHandle, host_id: String) -> Result<(), IpcError> {
+    let _guard = REMOTE_VIEWER_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hosts = load_remote_viewer_hosts(&app);
+    let before = hosts.len();
+    hosts.retain(|host| host.host_id != host_id);
+    // 이미 없는 항목의 삭제는 성공이다 — 바라던 상태가 이미 됐다
+    if hosts.len() == before {
+        return Ok(());
+    }
+    save_remote_viewer_hosts(&app, &hosts)
+}
+
+// ── 뷰어 창(라벨 `remote-viewer`)과 그 창의 접속 하나 ────────────────────────
+
+/// 원격 제어 화면을 새 창으로 띄운다(§9.3) — 메인 창이 부른다. **접속할 PC 와 요청 권한은 여기서 정해져 Rust 에 남는다**:
+/// 그 창은 상대가 보낸 비트스트림을 푸는 창이라, 창의 스크립트가 접속 대상을 고를 수 있으면 안 된다.
+///
+/// 만드는 방법은 다른 보조 창과 같다(async 커맨드 + `run_on_main_thread` + 메인 창의 origin + `gpv_webview_env`).
+/// 싱글턴 — 이미 떠 있으면 앞으로 가져오고, 대상이 다르면 묶음을 바꾼 뒤 페이지를 다시 로드시킨다.
+#[tauri::command(async)]
+pub fn open_remote_viewer_window(app: AppHandle, origin: String, host_id: String, want: RemotePermission) -> Result<(), IpcError> {
+    let window_failed = |e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_failed(e));
+    let url = tauri::Url::parse(&origin).map_err(|e| window_failed(&e))?;
+    // 제목의 이름은 내가 붙인 것이다(§5.1) — 상대에게서 받은 문자열이 아니다
+    let title = text_remote::remote_viewer_window_title(&saved_remote_viewer_host(&app, &host_id)?.name);
+    let target = RemoteViewerTarget { host_id, want };
+
+    if let Some(window) = app.get_webview_window(REMOTE_VIEWER_WINDOW_LABEL) {
+        if bound_remote_viewer_target().as_ref() != Some(&target) {
+            // 페이지는 bootstrap 을 로드 때 한 번만 읽는다
+            bind_remote_viewer_target(target);
+            window.set_title(&title).map_err(|e| window_failed(&e))?;
+            window.reload().map_err(|e| window_failed(&e))?;
+        }
+        crate::focus_window(&window);
+        return Ok(());
+    }
+    bind_remote_viewer_target(target);
+    let builder_app = app.clone();
+    app.run_on_main_thread(move || {
+        let built = WebviewWindowBuilder::new(&builder_app, REMOTE_VIEWER_WINDOW_LABEL, WebviewUrl::External(url))
+            .title(title)
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(640.0, 400.0)
+            .center()
+            // 다른 보조 창과 달리 OS 기본 테두리다 — 이 창의 페이지는 창 플러그인 권한이 없어 끌기·최소화·닫기를 스스로 못 한다
+            .decorations(true)
+            .background_color(tauri::window::Color(30, 31, 34, 255))
+            .gpv_webview_env()
+            // 메인 창과 origin 이 같아도 웹 저장소(localStorage · IndexedDB · 쿠키)는 따로 쓴다 — 같이 쓰면 이 창의 스크립트가 커맨드
+            // 가드를 지나지 않고 메인 창의 터미널 초기 입력 예약(`gp:term-initial-input`)에 명령을 적어 실행시킨다. 유저데이터 폴더를
+            // 따로 주지 않고 이쪽인 이유: macOS 는 data_directory 가 듣지 않고, WebView2 는 폴더가 다르면 브라우저 프로세스도 달라져
+            // 디버그의 CDP 포트 하나에 이 창이 나오지 않고(e2e 가 못 붙는다), 창이 닫힌 뒤 디스크에 남는 것이 없다
+            .incognito(true)
+            .build();
+        if let Err(e) = built {
+            log::error!("[remote-viewer] could not create the viewer window: {e}");
+        }
+    })
+    .map_err(|e| window_failed(&e))
+}
+
+/// `remote_viewer_bootstrap` — 뷰어 창은 일반 커맨드를 못 부르므로 화면을 그리는 데 필요한 것을 여기서 한 번에 받는다.
+/// `src/lib/ipc.ts` 의 `RemoteViewerBootstrap`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteViewerBootstrap {
+    /// "ko" | "en" — `ui_language_resolved` 와 같은 판정값.
+    pub ui_language: String,
+    pub theme: String,
+    pub host_name: String,
+    pub want: RemotePermission,
+    /// 호스트에 선언하는 최대 해상도 — 뷰어 net 의 `Start` 에 싣는 값과 같아야 한다(창이 그려진 프레임 크기를 이것과 견준다).
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+/// 조회뿐이다(프런트 `call` 이 다시 부를 수 있다). 창이 리로드될 때마다 온다 — 묶인 대상은 창이 떠 있는 동안 그대로다.
+#[tauri::command(async)]
+pub fn remote_viewer_bootstrap(app: AppHandle, state: State<'_, AppState>) -> Result<RemoteViewerBootstrap, IpcError> {
+    let target = bound_remote_viewer_target().ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_remote::remote_viewer_no_target()))?;
+    let host = saved_remote_viewer_host(&app, &target.host_id)?;
+    Ok(RemoteViewerBootstrap {
+        ui_language: crate::i18n::lang().code().to_string(),
+        theme: state.settings.read().unwrap_or_else(|e| e.into_inner()).theme.clone(),
+        host_name: host.name,
+        want: target.want,
+        max_width: VIEWER_MAX_WIDTH_DEFAULT,
+        max_height: VIEWER_MAX_HEIGHT_DEFAULT,
+    })
+}
+
+/// 접속 대상을 인자로 받지 않는다 — 창을 열 때 묶어 둔 것으로만 붙는다. 접속 시도를 시작하면 곧바로 돌아오고,
+/// 이후 진행은 `on_message` 로 간다: `[0x01][JSON ViewerNetToGuiMessage]` · `[0x02][flags][ts_ms LE][AVCC]`.
+/// `webview` 는 부른 창이다(Tauri 가 넣는다 — 인자가 아니다): 역압과 접속 뒤 정리가 그 창 몫의 Channel 큐를 본다.
+#[tauri::command(async)]
+pub fn remote_viewer_connect(webview: tauri::Webview, on_message: Channel<Response>) -> Result<(), IpcError> {
+    viewer_net_connect(webview, on_message)
+}
+
+/// 상대 PC 로 보낼 내 입력 묶음. 창이 이미 걸렀지만 개수·모양을 다시 거른다 — 그 창의 스크립트는 믿지 않는다.
+/// 수식키 자리 바꿈(Alt↔Meta)과 macOS ⌘ keyup 보정은 뷰어 net 이 한다 — 여기서도 걸면 두 번 걸려 원래대로 돌아간다.
+#[tauri::command(async)]
+pub fn remote_viewer_input(events: Vec<RemoteInputEvent>) -> Result<(), IpcError> {
+    let (events, dropped) = retain_injectable_input_events(events);
+    if dropped > 0 {
+        // 호스트가 주입하지 않는 키(매핑 없는 code)는 평소에도 온다 — 건수만 남긴다
+        log::debug!("[remote-viewer] dropped {dropped} input events the host would not inject");
+    }
+    if events.is_empty() {
+        return Ok(());
+    }
+    viewer_net_send(&GuiToViewerNetMessage::Input { events: Redacted::new(events) })
+}
+
+/// `src/lib/ipc.ts` 의 `RemoteViewerLastDrawnFrame`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteViewerLastDrawnFrame {
+    pub run_id: u32,
+    pub ts_ms: u32,
+}
+
+/// 창이 다 처리한 Channel 메시지의 바이트 — 역압의 재료다(§6.5). 영상(종류 2)은 디코드·표시를 끝냈거나 버렸을 때, JSON(종류 1)은
+/// 받았을 때 센다(읽지 못해 버린 것도). `bytes` 의 단위는 종류를 가리지 않고 Channel 메시지의 전체 길이(종류 바이트 포함)다 —
+/// 창이 돌려주지 않은 메시지는 상한에 영구히 남는다. 접속이 없어도 오류가 아니다(끝난 접속의 늦은 보고).
+#[tauri::command(async)]
+pub fn remote_viewer_frames_done(bytes: u64, last_drawn: Option<RemoteViewerLastDrawnFrame>, decode_queue: u32) -> Result<(), IpcError> {
+    viewer_video_frames_done(bytes, last_drawn.map(|frame| (frame.run_id, frame.ts_ms)), decode_queue);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn remote_viewer_release_all() -> Result<(), IpcError> {
+    viewer_net_send(&GuiToViewerNetMessage::ReleaseAll)
+}
+
+#[tauri::command(async)]
+pub fn remote_viewer_pause() -> Result<(), IpcError> {
+    viewer_net_send(&GuiToViewerNetMessage::Pause)
+}
+
+/// 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 창의 디코더 오류 복구도 pause → resume 이다.
+#[tauri::command(async)]
+pub fn remote_viewer_resume() -> Result<(), IpcError> {
+    viewer_net_send(&GuiToViewerNetMessage::Resume)
+}
+
+#[tauri::command(async)]
+pub fn remote_viewer_select_display(display_id: u32) -> Result<(), IpcError> {
+    viewer_net_send(&GuiToViewerNetMessage::SelectDisplay { display_id })
+}
+
+/// 접속이 없어도 성공이다. 돌아온 시점에는 뷰어 net 이 사라져 있다 — 바로 이어지는 connect 가 깨끗이 시작한다.
+#[tauri::command(async)]
+pub fn remote_viewer_disconnect() -> Result<(), IpcError> {
+    viewer_net_disconnect();
+    Ok(())
+}
+
+/// 뷰어 창을 닫는다. 창 플러그인의 close 를 그 창에 주지 않으려고 둔 커맨드다(그 권한은 라벨 인자로 메인 창도 닫는다).
+/// 부른 창이 아니라 라벨로 고른다 — 누가 불러도 닫히는 것은 뷰어 창뿐이다. 접속은 Destroyed 훅이 끝낸다.
+#[tauri::command(async)]
+pub fn remote_viewer_close_window(app: AppHandle) -> Result<(), IpcError> {
+    match app.get_webview_window(REMOTE_VIEWER_WINDOW_LABEL) {
+        Some(window) => window.close().map_err(|e| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_close_failed(&e))),
+        None => Ok(()),
+    }
+}
+
+// ── 호스트 쪽(이 PC 를 받게 하기) — 전부 호스트 net 으로 간다 ────────────────
+
+/// net 이 코드로 거절한 요청을 프런트가 그대로 보이는 오류로 바꾼다. 코드 이름은 `ErrorCode` 와 맞춰져 있고,
+/// 대응이 없는 `InvalidViewerId` 는 "모양이 틀린 주소 문자열"인 `InvalidUrl` 로 보낸다.
+fn host_control_failure_to_ipc_error(failure: HostControlFailure) -> IpcError {
+    // 뷰어 ID 는 51자라 문장에 통째로 넣지 않는다 — 화면의 기기 행과 같은 끝자리로 가리킨다
+    let target = failure.target.as_deref().map(|target| {
+        if target.starts_with(VIEWER_ID_PREFIX) {
+            format!("…{}", remote_id_tail(target))
+        } else {
+            target.to_string()
+        }
+    });
+    let target = target.as_deref();
+    let (code, message) = match failure.code {
+        HostControlFailureCode::NotFound => (ErrorCode::NotFound, text_remote::remote_host_request_not_found(target)),
+        HostControlFailureCode::AlreadyExists => (ErrorCode::AlreadyExists, text_remote::remote_host_request_already_exists(target)),
+        HostControlFailureCode::Busy => (ErrorCode::Busy, text_remote::remote_host_request_busy().to_string()),
+        HostControlFailureCode::PermissionDenied => (ErrorCode::PermissionDenied, text_remote::remote_host_request_permission_denied(target)),
+        HostControlFailureCode::Unsupported => (ErrorCode::Unsupported, text_remote::remote_host_request_unsupported().to_string()),
+        HostControlFailureCode::InvalidViewerId => (ErrorCode::InvalidUrl, text_remote::remote_host_request_invalid_viewer_id(target)),
+        HostControlFailureCode::InvalidRelayUrl => (ErrorCode::InvalidUrl, text_remote::remote_host_request_invalid_relay_url(target)),
+        HostControlFailureCode::Io => (ErrorCode::Io, text_remote::remote_host_request_io_failed(target)),
+    };
+    IpcError::new(code, message)
+}
+
+fn host_net_reply(app: &AppHandle, request: HostControlRequest) -> Result<HostControlReply, IpcError> {
+    host_net_request(app, request)?.map_err(host_control_failure_to_ipc_error)
+}
+
+/// 응답 변형이 요청과 맞지 않는다 — 타입으로 묶여 있지 않아 커맨드마다 본다. 조용히 기본값을 돌려주지 않는다.
+fn unexpected_host_net_reply(request: &str) -> IpcError {
+    IpcError::new(ErrorCode::Network, text_remote::remote_host_net_unexpected_reply(request))
+}
+
+fn host_net_done(app: &AppHandle, request: HostControlRequest, request_name: &str) -> Result<(), IpcError> {
+    match host_net_reply(app, request)? {
+        HostControlReply::Done => Ok(()),
+        _ => Err(unexpected_host_net_reply(request_name)),
+    }
+}
+
+fn host_net_saved_peer(app: &AppHandle, request: HostControlRequest, request_name: &str) -> Result<RemoteHostPeer, IpcError> {
+    match host_net_reply(app, request)? {
+        HostControlReply::Peer { peer } => Ok(peer),
+        _ => Err(unexpected_host_net_reply(request_name)),
+    }
+}
+
+/// 저장된 값이 아니라 지금 실제 상태 — 설정의 상태 줄이 2초마다 묻는다.
+#[tauri::command(async)]
+pub fn remote_host_status(app: AppHandle) -> Result<RemoteHostStatus<String>, IpcError> {
+    match host_net_reply(&app, HostControlRequest::Status)? {
+        HostControlReply::Status { status } => Ok(remote_host_status_for_ui(status)),
+        _ => Err(unexpected_host_net_reply("Status")),
+    }
+}
+
+#[tauri::command(async)]
+pub fn remote_host_config_get(app: AppHandle) -> Result<RemoteHostConfig, IpcError> {
+    match host_net_reply(&app, HostControlRequest::ConfigGet)? {
+        HostControlReply::Config { config } => Ok(config),
+        _ => Err(unexpected_host_net_reply("ConfigGet")),
+    }
+}
+
+/// 준 필드만 바꾼다(빠진 필드 = 그대로, `relayUrls: []` = 지움). 켬/끔의 정본은 net 의 host.json 이다(§9.4).
+#[tauri::command(async)]
+pub fn remote_host_config_set(app: AppHandle, patch: RemoteHostConfigPatch) -> Result<(), IpcError> {
+    host_net_done(&app, HostControlRequest::ConfigSet { patch }, "ConfigSet")
+}
+
+#[tauri::command(async)]
+pub fn remote_host_address(app: AppHandle) -> Result<RemoteHostAddress, IpcError> {
+    match host_net_reply(&app, HostControlRequest::Address)? {
+        HostControlReply::Address { address } => Ok(address),
+        _ => Err(unexpected_host_net_reply("Address")),
+    }
+}
+
+#[tauri::command(async)]
+pub fn remote_host_peers(app: AppHandle) -> Result<Vec<RemoteHostPeer>, IpcError> {
+    match host_net_reply(&app, HostControlRequest::Peers)? {
+        HostControlReply::Peers { peers } => Ok(peers),
+        _ => Err(unexpected_host_net_reply("Peers")),
+    }
+}
+
+#[tauri::command(async)]
+pub fn remote_host_peer_add(app: AppHandle, viewer_id: String, name: String, allow_control: bool) -> Result<RemoteHostPeer, IpcError> {
+    host_net_saved_peer(&app, HostControlRequest::PeerAdd { viewer_id, name, allow_control }, "PeerAdd")
+}
+
+#[tauri::command(async)]
+pub fn remote_host_peer_update(app: AppHandle, viewer_id: String, name: String, allow_control: bool) -> Result<RemoteHostPeer, IpcError> {
+    host_net_saved_peer(&app, HostControlRequest::PeerUpdate { viewer_id, name, allow_control }, "PeerUpdate")
+}
+
+#[tauri::command(async)]
+pub fn remote_host_peer_remove(app: AppHandle, viewer_id: String) -> Result<(), IpcError> {
+    host_net_done(&app, HostControlRequest::PeerRemove { viewer_id }, "PeerRemove")
+}
+
+/// 승인 창의 응답. 제어를 꺼 둔 기기에 대한 `control` 은 net 이 거절한다 — 화면의 버튼 숨김에 기대지 않는다.
+#[tauri::command(async)]
+pub fn remote_host_session_decide(app: AppHandle, request_id: String, decision: RemoteApprovalDecision) -> Result<(), IpcError> {
+    host_net_done(&app, HostControlRequest::SessionDecide { request_id, decision }, "SessionDecide")
+}
+
+#[tauri::command(async)]
+pub fn remote_host_session_stop(app: AppHandle, session_id: String) -> Result<(), IpcError> {
+    host_net_done(&app, HostControlRequest::SessionStop { session_id }, "SessionStop")
+}
+
+#[tauri::command(async)]
+pub fn remote_host_audit_tail(app: AppHandle, limit: u32) -> Result<Vec<RemoteAuditEntry>, IpcError> {
+    match host_net_reply(&app, HostControlRequest::AuditTail { limit })? {
+        HostControlReply::Audit { entries } => Ok(entries),
+        _ => Err(unexpected_host_net_reply("AuditTail")),
+    }
+}
+
+/// 같은 기기의 승인 요청 알림 사이 최소 간격 — 접속과 끊기를 되풀이하는 기기가 알림과 스레드를 요청 수만큼 만들지 못하게 한다.
+/// 값은 가정이다: 토스트 하나가 떠 있는 시간(Windows 기본 약 7초)보다 길어 같은 기기의 알림이 겹쳐 쌓이지 않고, 호스트 net 이
+/// 거절 · 시간 초과 뒤 그 기기를 묶는 30초(`APPROVAL_COOLDOWN_AFTER_REJECT_MS`)보다 짧아 그 뒤의 재요청은 가리지 않는다.
+const REMOTE_APPROVAL_NOTIFICATION_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 이 기기의 요청을 지금 알려도 되는가 — 된다면 알린 것으로 적는다. `last_shown` 에는 간격 안에 알린 기기만 남는다.
+fn remote_approval_notification_is_due(last_shown: &mut HashMap<String, Instant>, viewer_id: &str, now: Instant) -> bool {
+    last_shown.retain(|_, shown_at| now.duration_since(*shown_at) < REMOTE_APPROVAL_NOTIFICATION_MIN_INTERVAL);
+    if last_shown.contains_key(viewer_id) {
+        return false;
+    }
+    last_shown.insert(viewer_id.to_string(), now);
+    true
+}
+
+/// 승인 요청이 오면 OS 알림을 띄운다(§5.4) — 앱이 뒤에 있으면 메인 창의 승인 모달을 못 보고, 호스트 net 이 60초 뒤
+/// 스스로 거절한다. 링크가 프런트로 보내는 이벤트를 Rust 에서도 듣는다(payload 가 같다). setup 에서 한 번 부른다.
+pub(crate) fn notify_remote_host_approval_requests(app: &AppHandle) {
+    let listener_app = app.clone();
+    let last_shown = Mutex::new(HashMap::<String, Instant>::new());
+    app.listen(REMOTE_HOST_APPROVAL_EVENT, move |event| match serde_json::from_str::<Option<RemoteHostApprovalRequest>>(event.payload()) {
+        // 이 콜백은 이벤트를 낸 스레드(호스트 net 의 응답을 나르는 읽기 스레드)에서 돈다 — 창 포커스 조회와 토스트(COM)로 붙잡지 않는다
+        Ok(Some(request)) => {
+            // 스레드를 만들기 전에 거른다. 메인 창을 보고 있어 띄우지 않은 요청도 알린 것으로 친다 — 포커스는 저 스레드에서만 묻는다
+            if !remote_approval_notification_is_due(&mut last_shown.lock().unwrap_or_else(|e| e.into_inner()), &request.viewer_id, Instant::now()) {
+                log::debug!("[remote] approval request notification skipped — this device was notified less than {}s ago", REMOTE_APPROVAL_NOTIFICATION_MIN_INTERVAL.as_secs());
+                return;
+            }
+            let app = listener_app.clone();
+            std::thread::spawn(move || show_remote_approval_notification(&app, &request.name));
+        }
+        // 미결 요청이 사라졌다(응답 · 시간 초과 · 상대가 끊음)
+        Ok(None) => {}
+        Err(e) => log::warn!("[remote] the approval event payload is not an approval request: {e}"),
+    });
+}
+
+fn show_remote_approval_notification(app: &AppHandle, device_name: &str) {
+    // 샤드 테스트 앱의 가짜 승인 요청이 사용자 화면에 알림을 띄우지 않게 한다
+    if crate::is_e2e_shard_instance() {
+        return;
+    }
+    // 메인 창을 보고 있으면 승인 모달이 이미 눈앞에 있다. 포커스를 못 물으면 안 보고 있는 것으로 친다(알림이 한 번 더 뜰 뿐이다)
+    if app.get_webview_window("main").is_some_and(|main| main.is_focused().unwrap_or(false)) {
+        return;
+    }
+    let (title, body) = (text_remote::remote_approval_notification_title(), text_remote::remote_approval_notification_body(device_name));
+    // Windows 는 앱 아이콘이 붙는 직접 토스트(notifications.rs), 그 밖은 알림 플러그인 — 프런트의 알림과 같은 갈래다
+    #[cfg(windows)]
+    let shown = crate::notifications::notify_os(app.clone(), title.to_string(), body);
+    #[cfg(not(windows))]
+    let shown = {
+        use tauri_plugin_notification::NotificationExt;
+        app.notification().builder().title(title).body(body).show()
+    };
+    match shown {
+        Ok(()) => log::info!("[remote] approval request notification shown"),
+        Err(e) => log::warn!("[remote] could not show the approval request notification: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpv_remote_core::host_address::{encode_host_address, encode_viewer_id, ENDPOINT_ID_BYTES};
+
+    fn decoded_address(seed: u8, relay_urls: &[&str]) -> DecodedHostAddress {
+        DecodedHostAddress { endpoint_id: [seed; ENDPOINT_ID_BYTES], relay_urls: relay_urls.iter().map(|url| url.to_string()).collect() }
+    }
+
+    #[test]
+    fn viewer_hosts_are_keyed_by_host_id_and_re_adding_overwrites_name_and_relays() {
+        let mut hosts = Vec::new();
+        let office = upsert_remote_viewer_host(&mut hosts, decoded_address(1, &["https://relay.example.com"]), "office", 1_000);
+        let home = upsert_remote_viewer_host(&mut hosts, decoded_address(2, &[]), "home", 2_000);
+        assert_eq!(office.host_id, encode_endpoint_id(&[1; ENDPOINT_ID_BYTES]));
+        assert_eq!((office.added_at_ms, office.last_connected_at_ms), (1_000, None));
+        assert_ne!(office.host_id, home.host_id);
+        assert_eq!(hosts, [office.clone(), home.clone()]);
+
+        // 같은 호스트의 주소를 다시 붙여 넣으면 항목이 늘지 않고, 이름·릴레이만 바뀌며 시각은 남는다
+        hosts[0].last_connected_at_ms = Some(1_500);
+        let moved = upsert_remote_viewer_host(&mut hosts, decoded_address(1, &["https://new-relay.example.com"]), "office (new relay)", 9_000);
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(moved, hosts[0]);
+        assert_eq!((moved.name.as_str(), moved.relay_urls.as_slice()), ("office (new relay)", ["https://new-relay.example.com".to_string()].as_slice()));
+        assert_eq!((moved.added_at_ms, moved.last_connected_at_ms), (1_000, Some(1_500)));
+
+        let renamed = edit_remote_viewer_host(&mut hosts, &home.host_id, "home pc", vec!["https://relay.example.org".into()]).unwrap();
+        assert_eq!(renamed, hosts[1]);
+        assert_eq!((renamed.name.as_str(), renamed.added_at_ms), ("home pc", 2_000));
+        assert_eq!(hosts[0], moved, "editing one host must not touch another");
+        assert_eq!(edit_remote_viewer_host(&mut hosts, "no-such-host", "x", vec![]), None);
+    }
+
+    // 아래 JSON 은 `src/lib/ipc.ts` 의 `RemoteViewerHost` 다 — 필드를 바꾸면 TS 타입도 같은 커밋에서 바꾼다.
+    #[test]
+    fn viewer_host_keeps_the_json_shape_of_the_ipc_ts_type() {
+        let host = RemoteViewerHost { host_id: "AAAA".into(), name: "office".into(), relay_urls: vec!["https://relay.example.com".into()], added_at_ms: 1_700_000_000_000, last_connected_at_ms: None };
+        let json = r#"{"hostId":"AAAA","name":"office","relayUrls":["https://relay.example.com"],"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#;
+        assert_eq!(serde_json::to_string(&host).unwrap(), json);
+        assert_eq!(serde_json::from_str::<RemoteViewerHost>(json).unwrap(), host);
+    }
+
+    #[test]
+    fn a_saved_host_becomes_the_address_string_the_viewer_net_decodes() {
+        let saved = |host_id: &str, relay_urls: &[&str]| RemoteViewerHost {
+            host_id: host_id.to_string(),
+            name: "office".into(),
+            relay_urls: relay_urls.iter().map(|url| url.to_string()).collect(),
+            added_at_ms: 1,
+            last_connected_at_ms: None,
+        };
+        let host_id = encode_endpoint_id(&[9; ENDPOINT_ID_BYTES]);
+        let address = saved_remote_viewer_host_address(&saved(&host_id, &["https://relay.example.com"])).unwrap();
+        // 뷰어 net 은 Start.host 를 decode_host_address 로 푼다 — 저장할 때 받은 것과 같은 호스트·릴레이가 나와야 한다
+        assert_eq!(decode_host_address(&address), Ok(decoded_address(9, &["https://relay.example.com"])));
+
+        // 손으로 고친 remote-hosts.json: 릴레이 URL 이 규칙 밖이거나 hostId 가 키가 아니면 뷰어 net 을 띄우기 전에 거절한다
+        for unusable in [saved(&host_id, &["http://relay.example.com"]), saved(&host_id, &["https://10.0.0.1:8443"]), saved("not-a-host-key", &[]), saved("", &[])] {
+            assert_eq!(saved_remote_viewer_host_address(&unusable).map_err(|e| e.code), Err(ErrorCode::InvalidUrl), "{unusable:?}");
+        }
+    }
+
+    // 아래 JSON 은 `src/lib/ipc.ts` 의 `RemoteViewerBootstrap` · `RemoteViewerLastDrawnFrame` 이다 — 바꾸면 TS 타입도 같은 커밋에서 바꾼다.
+    #[test]
+    fn viewer_window_types_keep_the_json_shape_of_the_ipc_ts_types() {
+        let bootstrap = RemoteViewerBootstrap { ui_language: "ko".into(), theme: "darcula".into(), host_name: "office".into(), want: RemotePermission::Control, max_width: 3840, max_height: 2160 };
+        assert_eq!(
+            serde_json::to_string(&bootstrap).unwrap(),
+            r#"{"uiLanguage":"ko","theme":"darcula","hostName":"office","want":"control","maxWidth":3840,"maxHeight":2160}"#
+        );
+        let drawn: Option<RemoteViewerLastDrawnFrame> = serde_json::from_str(r#"{"runId":3,"tsMs":41250}"#).unwrap();
+        assert_eq!(drawn.map(|frame| (frame.run_id, frame.ts_ms)), Some((3, 41_250)));
+        // 첫 프레임을 그리기 전에는 null 이 온다
+        assert!(serde_json::from_str::<Option<RemoteViewerLastDrawnFrame>>("null").unwrap().is_none());
+    }
+
+    #[test]
+    fn id_tail_is_the_last_twelve_characters_like_the_frontend() {
+        let viewer_id = encode_viewer_id(&[7; ENDPOINT_ID_BYTES]);
+        assert_eq!(remote_id_tail(&viewer_id), &viewer_id[viewer_id.len() - 12..]);
+        assert_eq!(remote_id_tail(&format!("  {viewer_id}\r\n")), &viewer_id[viewer_id.len() - 12..]);
+        assert_eq!(remote_id_tail("short"), "short");
+        assert_eq!(remote_id_tail(""), "");
+        // 글자 경계에서 자른다 — 바이트로 자르면 한글 이름이 섞인 대상에서 패닉한다
+        assert_eq!(remote_id_tail("가나다라마바사아자차카타파하"), "다라마바사아자차카타파하");
+    }
+
+    #[test]
+    fn viewer_id_tool_output_must_be_a_viewer_id() {
+        let viewer_id = encode_viewer_id(&[7; ENDPOINT_ID_BYTES]);
+        assert_eq!(parse_remote_viewer_id_output(true, &format!("{viewer_id}\r\n"), ""), Ok(viewer_id.clone()));
+        // 성공으로 끝났어도 뷰어 ID 가 아닌 출력은 받지 않는다(호스트 주소 · 빈 출력 · 잡음)
+        let host_address = encode_host_address(&decoded_address(7, &[])).unwrap();
+        assert!(parse_remote_viewer_id_output(true, &host_address, "").is_err());
+        assert!(parse_remote_viewer_id_output(true, "", "").is_err());
+        assert!(parse_remote_viewer_id_output(true, &format!("warning\n{viewer_id}\n"), "").is_err());
+        // 실패면 stderr 의 마지막 줄이 사유다 — stdout 에 무엇이 찍혔든 쓰지 않는다
+        assert_eq!(parse_remote_viewer_id_output(false, &viewer_id, "starting\nkey file is not writable\n\n"), Err("key file is not writable".to_string()));
+        assert_eq!(parse_remote_viewer_id_output(false, "", ""), Err("no error output".to_string()));
+    }
+
+    #[test]
+    fn approval_notifications_are_spaced_per_device() {
+        let (desk, laptop) = (encode_viewer_id(&[7; ENDPOINT_ID_BYTES]), encode_viewer_id(&[8; ENDPOINT_ID_BYTES]));
+        let mut last_shown = HashMap::new();
+        let start = Instant::now();
+        let just_before = REMOTE_APPROVAL_NOTIFICATION_MIN_INTERVAL - Duration::from_millis(1);
+        assert!(remote_approval_notification_is_due(&mut last_shown, &desk, start));
+        // 접속 → 끊기 → 재접속을 되풀이하는 기기: 요청은 매번 오지만 알림은 간격당 한 번이다
+        for nth in 1..=1_000u64 {
+            assert!(!remote_approval_notification_is_due(&mut last_shown, &desk, start + Duration::from_millis(nth)), "{nth}");
+        }
+        assert!(!remote_approval_notification_is_due(&mut last_shown, &desk, start + just_before));
+        // 다른 기기의 요청은 그 기기 때문에 묻히지 않는다
+        assert!(remote_approval_notification_is_due(&mut last_shown, &laptop, start + just_before));
+        // 간격은 마지막으로 **띄운** 알림부터 잰다 — 막힌 요청이 간격을 늘리지 않는다
+        assert!(remote_approval_notification_is_due(&mut last_shown, &desk, start + REMOTE_APPROVAL_NOTIFICATION_MIN_INTERVAL));
+        // 표에는 간격 안에 알린 기기만 남는다
+        assert!(remote_approval_notification_is_due(&mut last_shown, &desk, start + REMOTE_APPROVAL_NOTIFICATION_MIN_INTERVAL * 3));
+        assert_eq!(last_shown.len(), 1);
+    }
+
+    #[test]
+    fn host_net_failure_codes_map_to_ipc_error_codes_with_the_target_in_the_message() {
+        let viewer_id = encode_viewer_id(&[7; ENDPOINT_ID_BYTES]);
+        let tail = &viewer_id[viewer_id.len() - 12..];
+        let error_of = |code, target: Option<&str>| host_control_failure_to_ipc_error(HostControlFailure { code, target: target.map(str::to_string) });
+
+        for (code, expected) in [
+            (HostControlFailureCode::NotFound, ErrorCode::NotFound),
+            (HostControlFailureCode::AlreadyExists, ErrorCode::AlreadyExists),
+            (HostControlFailureCode::Busy, ErrorCode::Busy),
+            (HostControlFailureCode::PermissionDenied, ErrorCode::PermissionDenied),
+            (HostControlFailureCode::Unsupported, ErrorCode::Unsupported),
+            (HostControlFailureCode::InvalidViewerId, ErrorCode::InvalidUrl),
+            (HostControlFailureCode::InvalidRelayUrl, ErrorCode::InvalidUrl),
+            (HostControlFailureCode::Io, ErrorCode::Io),
+        ] {
+            let error = error_of(code, None);
+            assert_eq!(error.code, expected, "{code:?}");
+            assert!(!error.message.is_empty(), "{code:?}");
+        }
+
+        // 기기는 끝자리로, 그 밖의 대상(URL · 파일 이름)은 그대로 가리킨다
+        let already = error_of(HostControlFailureCode::AlreadyExists, Some(&viewer_id));
+        assert!(already.message.ends_with(&format!(": …{tail}")), "{}", already.message);
+        assert!(!already.message.contains(&viewer_id));
+        let bad_url = error_of(HostControlFailureCode::InvalidRelayUrl, Some("http://relay.example.com"));
+        assert!(bad_url.message.ends_with(": http://relay.example.com"), "{}", bad_url.message);
+        let no_file = error_of(HostControlFailureCode::Io, Some("host.json"));
+        assert!(no_file.message.ends_with(": host.json"), "{}", no_file.message);
+    }
+}

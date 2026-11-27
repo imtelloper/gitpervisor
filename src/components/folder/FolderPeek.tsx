@@ -49,6 +49,11 @@ const MAX = 40;
  *  셋뿐이고(캐시 폭주 방지) 320 은 40장이면 전송량이 4배가 된다 — object-cover 라 눈에 안 띈다. */
 const THUMB_EDGE = 192;
 
+/** 패널 폭. 드롭다운 왼쪽에 자리가 모자라면 PEEK_MIN_WIDTH 까지 좁힌다(아래 `fit`) — 3칸 그리드라 그보다
+ *  좁으면 썸네일이 무엇인지 알아보기 어렵다. */
+const PEEK_WIDTH = 600;
+const PEEK_MIN_WIDTH = 360;
+
 /**
  * 즐겨찾기 폴더 **호버 미리보기** — 최근 파일을 바로 펼치고, 클릭하면 **경로를 복사**한다.
  *
@@ -96,22 +101,24 @@ export function FolderPeek({ path, onMouseEnter }: { path: string; onMouseEnter?
     },
   );
 
-  /** 왼쪽으로 밀어낸 픽셀 — 패널이 680px 이라 창이 좁으면 `right-full` 만으로는 화면 밖으로
-   *  나가 **아무것도 안 보인다**(초판 256px 때는 드물었지만 지금은 폭 ~950px 미만이면 걸린다).
-   *  잘리는 대신 드롭다운 위로 겹치더라도 화면 안에 넣는다 — 안 보이는 것보다 겹치는 게 낫다.
-   *  폭을 600 으로 잡은 것도 이 때문이다: 680 이면 이 헤더 배치(드롭다운 left≈620)에서 매번
-   *  clamp 가 걸려 드롭다운 왼쪽 67px 를 덮었고, 그 위를 지나는 마우스가 항목 대신 패널에
-   *  닿아 **폴더 간 호버 전환이 막혔다**(실측). 600 이면 평소엔 clamp 가 아예 안 걸린다. */
+  /** 패널의 폭과, 그래도 모자랄 때 오른쪽으로 밀어낸 픽셀. `right-full` 이라 패널은 드롭다운 왼쪽에 붙는데,
+   *  드롭다운 왼쪽에 남은 자리가 패널보다 좁으면 화면 밖으로 나가 **아무것도 안 보인다**.
+   *  그때 패널을 통째로 밀어 드롭다운 위에 겹치면, 그 위를 지나는 마우스가 항목 대신 패널에 닿아
+   *  **폴더 간 호버 전환이 막힌다**(실측 두 번: 폭 680 때 67px 를 덮었고, 2026-11-27 에는 타이틀바에 버튼이
+   *  하나 늘어 드롭다운이 28px 왼쪽으로 가자 600 으로도 196px 를 덮었다 — e2e 60 ⑬). 그래서 **남은 자리만큼
+   *  좁힌다** — 헤더 버튼이 늘어도 항목은 덮이지 않는다. 최소 폭보다도 좁을 때만 겹치더라도 화면 안에
+   *  넣는다(안 보이는 것보다 겹치는 게 낫다). */
   const ref = useRef<HTMLDivElement>(null);
-  const [shift, setShift] = useState(0);
+  const [fit, setFit] = useState({ width: PEEK_WIDTH, shift: 0 });
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    // 이미 밀어 둔 상태에서 다시 재면 누적된다 — 기준은 shift 를 뺀 '원래' 위치다.
-    const raw = el.getBoundingClientRect().left - shift;
-    const want = raw < 8 ? Math.round(8 - raw) : 0;
-    if (want !== shift) setShift(want);
-  }, [shift, files]);
+    // 패널의 오른쪽 끝 = 드롭다운의 왼쪽 끝. 이미 밀어 둔 상태에서 재면 누적되므로 shift 를 뺀다.
+    const room = el.getBoundingClientRect().right - fit.shift - 8;
+    const width = Math.max(PEEK_MIN_WIDTH, Math.min(PEEK_WIDTH, Math.floor(room)));
+    const shift = width > room ? Math.round(width - room) : 0;
+    if (width !== fit.width || shift !== fit.shift) setFit({ width, shift });
+  }, [fit, files]);
 
   useEffect(() => {
     // `dead` 가 없으면 폴더를 빠르게 옮겨 다닐 때 **먼저 보낸 요청이 나중에 도착해** 남의 폴더
@@ -245,8 +252,8 @@ export function FolderPeek({ path, onMouseEnter }: { path: string; onMouseEnter?
       ref={ref}
       onMouseEnter={onMouseEnter}
       onContextMenu={(e) => e.preventDefault()}
-      style={shift ? { transform: `translateX(${shift}px)` } : undefined}
-      className="absolute right-full top-0 z-50 flex max-h-[80vh] w-[600px] flex-col rounded-md border border-edge bg-panel p-2 shadow-xl"
+      style={{ width: fit.width, transform: fit.shift ? `translateX(${fit.shift}px)` : undefined }}
+      className="absolute right-full top-0 z-50 flex max-h-[80vh] flex-col rounded-md border border-edge bg-panel p-2 shadow-xl"
     >
       <div className="flex shrink-0 items-baseline gap-2 px-1 pb-2">
         <span className="min-w-0 flex-1 truncate text-[12px] text-fg-muted">

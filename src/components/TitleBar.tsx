@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   CalendarDays,
@@ -5,6 +6,7 @@ import {
   FolderOpen,
   LayoutGrid,
   Plus,
+  ScreenShare,
   ShieldAlert,
   StickyNote,
   X,
@@ -16,12 +18,16 @@ import { openAggregateWindow } from "../lib/aggregate-window";
 import { openFolderWindow, openReportWindow } from "../lib/floating";
 import { ipc, type FavoriteFolder } from "../lib/ipc";
 import { isMac, modLabel } from "../lib/platform";
+import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useProjects, useQuarantinedTools, useSettings, useSetSettings, useTodos } from "../queries";
 import { useOccludesWebview } from "../stores/occlusion";
+import { attachRemoteHostEvents } from "../stores/remote";
 import { useTerminals } from "../stores/terminals";
 import { useUi } from "../stores/ui";
 import { FolderPeek } from "./folder/FolderPeek";
 import { GlobalMemoPopover } from "./memo/GlobalMemoPopover";
+import { useRemoteHostStatus } from "./remote/remote-panel-parts";
+import { RemotePanel } from "./remote/RemotePanel";
 import { SysMonitor } from "./SysMonitor";
 import { PromptHistoryButton } from "./workspace/TermSessionControls";
 
@@ -67,7 +73,7 @@ export function TitleBar() {
         </span>
       </div>
 
-      {/* 가운데: 모아보기 토글 + 즐겨찾기 폴더 + 작업 리포트 + 전체 프롬프트 히스토리 + 메모장.
+      {/* 가운데: 모아보기 토글 + 즐겨찾기 폴더 + 작업 리포트 + 전체 프롬프트 히스토리 + 메모장 + 원격.
           버튼마다 오른쪽 mr-2.5가 붙어 있어 같은 폭(pl-2.5)을 왼쪽에 줘야 버튼들이 정확히 가운데다. */}
       <div data-gpv="titlebar-tools" className="flex h-full items-center pl-2.5">
         <AggregateButton />
@@ -75,6 +81,7 @@ export function TitleBar() {
         <ReportButton />
         <PromptHistoryButton />
         <GlobalMemoButton />
+        {isRemoteFeatureVisible() && <RemoteButton />}
       </div>
 
       {/* 우: 시스템 모니터 + macOS 격리 도구 배지(차단 항목 있을 때만) + 창 컨트롤 */}
@@ -487,6 +494,57 @@ export function GlobalMemoButton({ className }: { className?: string }) {
           closeRef={closeRef}
         />
       )}
+    </>
+  );
+}
+
+/**
+ * 원격 데스크톱 진입점(DOCS/remote-desktop-design.md §9.3) — 버튼 아래에 원격 패널을 팝오버로 연다.
+ * 메모장처럼 프로젝트·터미널 유무와 무관해 **항상 표시**한다. 노출 여부(`isRemoteFeatureVisible`)는 부르는
+ * 쪽이 가른다 — 여기서 가르면 숨긴 빌드에서도 아래 상태 조회가 돈다.
+ *
+ * 이 PC 에 접속이 들어와 있으면 버튼에 점을 단다(§5.4) — 화면 위 배너는 도우미가 그리지만 앱 안에서도 보여야 한다.
+ */
+export function RemoteButton({ className }: { className?: string }) {
+  const msg = useMessages();
+  const qc = useQueryClient();
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const [anchor, setAnchor] = useState<{ right: number; top: number } | null>(null);
+  useEffect(() => attachRemoteHostEvents(qc), [qc]);
+  // 여기서는 주기 조회를 하지 않는다 — 이벤트가 캐시를 덮고, 패널을 열면 그쪽이 2초마다 다시 묻는다.
+  const hostStatus = useRemoteHostStatus();
+  const session = hostStatus.isError ? null : (hostStatus.data?.session ?? null);
+
+  const onClick = () => {
+    if (anchor) {
+      setAnchor(null);
+      return;
+    }
+    const r = btnRef.current?.getBoundingClientRect();
+    if (r) setAnchor({ right: window.innerWidth - r.right, top: r.bottom + 6 });
+  };
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        onClick={onClick}
+        data-gpv="remote-button"
+        title={
+          session
+            ? msg.remote.buttonSessionTitle(session.name, session.permission)
+            : msg.remote.buttonTitle
+        }
+        className={`flex items-center gap-1 rounded ${
+          anchor ? "bg-raised text-accent" : "text-fg-muted hover:bg-raised hover:text-fg"
+        } ${className ?? "mr-2.5 px-1.5 py-0.5 text-[10px]"}`}
+      >
+        <ScreenShare size={11} /> {msg.remote.button}
+        {session && (
+          <span data-gpv="remote-button-session" className="h-1.5 w-1.5 rounded-full bg-danger" />
+        )}
+      </button>
+      {anchor && <RemotePanel anchor={anchor} onClose={() => setAnchor(null)} />}
     </>
   );
 }

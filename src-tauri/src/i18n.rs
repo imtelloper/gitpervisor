@@ -21,6 +21,7 @@ pub mod text_pccare_startup;
 pub mod text_pccare_services;
 pub mod text_pccare_programs;
 pub mod text_pccare_tools;
+pub mod text_remote;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -276,7 +277,9 @@ mod tests {
             .unwrap_or_default();
 
         let mut found = std::collections::BTreeSet::new();
-        let mut stack = vec![root.join("src")];
+        // 원격 크레이트(remote/*/src)도 같은 규칙 아래에 둔다 — net·도우미는 문구를 만들지 않고 코드(enum)만 올린다
+        // (DOCS/remote-desktop-design.md §9.5).
+        let mut stack = crate::tests::guarded_source_roots();
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).expect("src 읽기").flatten() {
                 let path = entry.path();
@@ -289,7 +292,8 @@ mod tests {
                 }
                 let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                 // 문구의 집: 판정 모듈과 도메인 문구 모듈
-                if rel == "src/i18n.rs" || rel.starts_with("src/i18n/") {
+                // 도우미의 배너 2문장은 GUI 없이(서비스 모드) 그려야 해서 그 크레이트 안에 산다 — 원격 크레이트의 유일한 예외다.
+                if rel == "src/i18n.rs" || rel.starts_with("src/i18n/") || rel == "remote/agent/src/banner_text.rs" {
                     continue;
                 }
                 let src = std::fs::read_to_string(&path).unwrap_or_default();

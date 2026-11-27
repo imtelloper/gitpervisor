@@ -1,0 +1,414 @@
+// 원격 뷰어 창의 영상 경로(DOCS/remote-desktop-design.md §6.5) — Channel 메시지 → VideoHeader 로 디코더 설정 →
+// 프레임 디코드 → 2D canvas. 그리기는 일부러 2D `drawImage` 다(e2e 가 getImageData 로 픽셀을 읽는다).
+//
+// M0 실측(WebView2 158 · CSP 가 걸린 prod 창 — 결과는 설계서 §12.1 V4·V5)이 이 파일의 모양을 정했다:
+//  · error 콜백이 온 디코더는 이미 closed 다(reset() 은 InvalidStateError). 되살리지 않고 **새 캡쳐 run 을 청한다** —
+//    GOP 가 길어(10초에 키프레임 1개) 같은 스트림에서는 다음 키프레임이 오지 않는다.
+//  · VideoFrame 은 그린 즉시 close() 한다. 하드웨어 디코드는 안 닫은 프레임 18장에서 오류 없이 멈춘다.
+//  · decodeQueueSize 는 하드웨어 디코드에서 밀려도 0 이다 — 밀림은 "마지막으로 그린 프레임"으로 알린다.
+//  · 설정이 끝난 디코더도 프레임 안에 낀 SPS 로 해상도가 바뀐다 — 나온 프레임의 크기를 매번 다시 잰다.
+import type {
+  RemoteVideoStreamHeader,
+  RemoteViewerLastDrawnFrame,
+  ViewerNetToGuiMessage,
+} from "./ipc";
+
+/** Channel 메시지 첫 바이트 — Rust `LocalFrameKind`. */
+export const REMOTE_LINK_MESSAGE_JSON = 1;
+export const REMOTE_LINK_MESSAGE_VIDEO = 2;
+/** 영상 메시지의 종류 바이트 뒤 고정부 `[u8 flags(bit0 = 키프레임)][u32 LE ts_ms]` — Rust `wire::VIDEO_FRAME_META_BYTES`. */
+export const REMOTE_VIDEO_FRAME_META_BYTES = 5;
+
+/** 소화한 바이트를 돌려주는 주기 — Rust 의 역압 상한(8MiB)과 짝이다. */
+const REMOTE_FRAMES_DONE_INTERVAL_MS = 250;
+// 뒤처짐 판정의 두 문턱(remoteVideoDecoderIsStalled). [가정 — 실측 없음]
+/** 넣어 둔 프레임이 있는데 벽시계로 이만큼 아무것도 나오지 않았다. */
+export const REMOTE_VIDEO_DECODER_STALL_MS = 3_000;
+/** 마지막으로 그린 프레임이 넣은 가장 새 프레임보다 영상 시간으로 이만큼 넘게 뒤에 있다. */
+export const REMOTE_VIDEO_DECODER_BEHIND_MS = 1_000;
+/** 이 시간 안에 새 run 을 이만큼 청하고도 또 실패하면 접속을 그만둔다. [가정 — 실측 없음] */
+export const REMOTE_VIDEO_RECOVERY_WINDOW_MS = 30_000;
+export const REMOTE_VIDEO_RECOVERY_MAX = 5;
+/** 접속 전에 "이 WebView 가 H.264 를 푸는가"만 묻는 데 쓴다(High 4.0). 실제 설정은 스트림의 avcC 로 한다. */
+const REMOTE_VIDEO_PROBE_CODEC = "avc1.640028";
+
+export type RemoteViewerLinkMessage =
+  | { kind: "json"; message: ViewerNetToGuiMessage }
+  | { kind: "video"; keyframe: boolean; tsMs: number; avcc: Uint8Array }
+  | { kind: "invalid"; why: string };
+
+const REMOTE_LINK_JSON_TYPES: ReadonlySet<string> = new Set(["State", "Path", "VideoHeader", "Notice"]);
+const remoteLinkUtf8 = new TextDecoder();
+
+/** Channel 메시지 하나 `[u8 종류][본문]` 을 푼다. 종류 1 = JSON(`ViewerNetToGuiMessage`), 2 = 영상 프레임. */
+export function parseRemoteViewerLinkMessage(bytes: Uint8Array): RemoteViewerLinkMessage {
+  if (bytes.length === 0) return { kind: "invalid", why: "empty message" };
+  const kind = bytes[0];
+  if (kind === REMOTE_LINK_MESSAGE_VIDEO) {
+    if (bytes.length <= 1 + REMOTE_VIDEO_FRAME_META_BYTES) {
+      return { kind: "invalid", why: `video message of ${bytes.length} bytes carries no frame` };
+    }
+    const meta = new DataView(bytes.buffer, bytes.byteOffset + 1, REMOTE_VIDEO_FRAME_META_BYTES);
+    return {
+      kind: "video",
+      // 모르는 flags 비트는 무시한다(Rust decode_video_frame_meta 와 같다).
+      keyframe: (meta.getUint8(0) & 1) === 1,
+      tsMs: meta.getUint32(1, true),
+      avcc: bytes.subarray(1 + REMOTE_VIDEO_FRAME_META_BYTES),
+    };
+  }
+  if (kind !== REMOTE_LINK_MESSAGE_JSON) return { kind: "invalid", why: `unknown message kind ${kind}` };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(remoteLinkUtf8.decode(bytes.subarray(1)));
+  } catch (e) {
+    return { kind: "invalid", why: `JSON body does not parse (${describeRemoteVideoError(e)})` };
+  }
+  if (typeof parsed !== "object" || parsed === null || !("type" in parsed)) {
+    return { kind: "invalid", why: "JSON body has no type" };
+  }
+  if (typeof parsed.type !== "string" || !REMOTE_LINK_JSON_TYPES.has(parsed.type)) {
+    return { kind: "invalid", why: `unknown JSON message type ${String(parsed.type)}` };
+  }
+  // Rust 의 타입이 있는 enum 을 직렬화한 것이라 type 만 확인하고 모양은 믿는다(같은 앱 바이너리의 두 반쪽이다).
+  return { kind: "json", message: parsed as ViewerNetToGuiMessage };
+}
+
+/** avcC 의 프로파일 · 제약 · 레벨 3바이트 → WebCodecs `codec`(`avc1.PPCCLL`). Rust `avc::avc_codec_string` 과 같은 규칙. */
+export function remoteAvcCodecString(avcc: Uint8Array): string | null {
+  if (avcc.length < 4 || avcc[0] !== 1) return null;
+  const hex = (byte: number) => byte.toString(16).padStart(2, "0");
+  return `avc1.${hex(avcc[1])}${hex(avcc[2])}${hex(avcc[3])}`;
+}
+
+export function decodeRemoteAvccBase64(text: string): Uint8Array | null {
+  try {
+    return Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
+  } catch {
+    // atob 는 base64 가 아니면 던진다 — 부르는 쪽이 null 을 규약 위반으로 처리한다.
+    return null;
+  }
+}
+
+export interface RemoteVideoDecoderProgress {
+  /** 이 run 에서 디코더에 넣은 가장 새 프레임의 ts_ms — 아직 없으면 null. */
+  newestSubmittedTsMs: number | null;
+  /** 이 run 에서 마지막으로 그린 프레임의 ts_ms — 아직 못 그렸으면 이 run 의 첫 프레임 것. */
+  lastDrawnTsMs: number | null;
+  /** 넣었지만 아직 안 나온 프레임 가운데 가장 오래된 것을 넣은 시각(벽시계). */
+  oldestPendingSubmittedAtMs: number | null;
+  lastOutputAtMs: number;
+  nowMs: number;
+}
+
+/**
+ * 뒤처짐 판정 — 디코더가 멎었는가. decodeQueueSize 로는 알 수 없고(하드웨어 디코드는 밀려도 0), 멎은 디코더는
+ * error 콜백도 부르지 않는다. 주 신호는 "마지막으로 그린 프레임"이고 두 가지를 **둘 다** 본다:
+ *  · 영상 시간: 그린 프레임이 넣은 가장 새 프레임보다 `REMOTE_VIDEO_DECODER_BEHIND_MS` 넘게 뒤에 있다.
+ *    이것만 보면 멈춰 있던 화면이 바뀔 때(타임스탬프가 한 번에 몇 초를 건너뛴다) 그 프레임을 푸는 몇 ms 사이에 오판한다.
+ *  · 벽시계: 넣어 둔 프레임이 있는데 `REMOTE_VIDEO_DECODER_STALL_MS` 동안 하나도 나오지 않았다.
+ *    이것만 보면 스트림이 쉬는 동안 마지막 프레임을 쥐고 있는 디코더를 멎었다고 오판한다.
+ */
+export function remoteVideoDecoderIsStalled(progress: RemoteVideoDecoderProgress): boolean {
+  const { newestSubmittedTsMs, lastDrawnTsMs, oldestPendingSubmittedAtMs, lastOutputAtMs, nowMs } = progress;
+  if (newestSubmittedTsMs === null || lastDrawnTsMs === null || oldestPendingSubmittedAtMs === null) return false;
+  if (newestSubmittedTsMs - lastDrawnTsMs <= REMOTE_VIDEO_DECODER_BEHIND_MS) return false;
+  return nowMs - Math.max(oldestPendingSubmittedAtMs, lastOutputAtMs) > REMOTE_VIDEO_DECODER_STALL_MS;
+}
+
+/**
+ * 새 run 을 한 번 더 청해도 되는가. 깨진 스트림을 계속 보내는 호스트 앞에서 "오류 → 새 run → 오류"가 끝없이
+ * 돌지 않게 한다. 돌려준 `recentAtMs` 를 다음 호출에 다시 넣는다.
+ */
+export function planRemoteVideoRecovery(
+  recentAtMs: readonly number[],
+  nowMs: number,
+): { recentAtMs: number[]; allowed: boolean } {
+  const recent = recentAtMs.filter((at) => nowMs - at < REMOTE_VIDEO_RECOVERY_WINDOW_MS);
+  if (recent.length >= REMOTE_VIDEO_RECOVERY_MAX) return { recentAtMs: recent, allowed: false };
+  return { recentAtMs: [...recent, nowMs], allowed: true };
+}
+
+/**
+ * 디코더에 넣었지만 아직 끝나지 않은 프레임의 바이트 장부. 끝난 바이트는 빠짐없이 Rust 에 돌려줘야 한다 —
+ * 하나라도 새면 "보냈지만 돌려받지 못한 바이트"가 상한에 붙어 영상이 영구히 멎는다.
+ */
+export class RemoteVideoPendingBytes {
+  // 프레임마다 한 항목, 넣은 순서 그대로. 같은 타임스탬프를 한 항목에 합치면 안 된다 — 그 첫 프레임이 나오는 순간
+  // 아직 디코더 큐에 있는 뒤 프레임의 바이트까지 끝났다고 보고돼, 모든 프레임에 같은 ts 를 싣는 호스트 앞에서 역압이 사라진다.
+  // ponytail: 앞에서 떼어 낼 때마다 배열을 당긴다(O(n)) — 정상 스트림의 대기 프레임은 수십 개다. 느려지면 머리 인덱스로.
+  private readonly entries: { timestampUs: number; bytes: number; submittedAtMs: number }[] = [];
+
+  add(timestampUs: number, bytes: number, nowMs: number): void {
+    this.entries.push({ timestampUs, bytes, submittedAtMs: nowMs });
+  }
+
+  /**
+   * 이 타임스탬프의 프레임이 한 장 나왔다 — 그 타임스탬프로 넣은 **첫** 항목과 그보다 먼저 넣은 것 전부를 끝난 것으로
+   * 치고 바이트 합을 돌려준다. 디코더가 출력 없이 삼킨 프레임이 장부에 영영 남지 않게 한다.
+   */
+  settleThrough(timestampUs: number): number {
+    const index = this.entries.findIndex((entry) => entry.timestampUs === timestampUs);
+    if (index < 0) return 0;
+    let bytes = 0;
+    for (const entry of this.entries.splice(0, index + 1)) bytes += entry.bytes;
+    return bytes;
+  }
+
+  settleAll(): number {
+    let bytes = 0;
+    for (const entry of this.entries.splice(0)) bytes += entry.bytes;
+    return bytes;
+  }
+
+  oldestSubmittedAtMs(): number | null {
+    return this.entries[0]?.submittedAtMs ?? null;
+  }
+}
+
+/** coded 크기에 주는 여유 — 디코더는 매크로블록 정렬 몫을 더한 버퍼를 잡는다(소프트웨어 디코드의 codedHeight 는 1440p 에서 1442 다). */
+const REMOTE_VIDEO_CODED_SIZE_SLACK = 64;
+
+/**
+ * 디코더에서 나온 프레임이 호스트에 선언한 최대 해상도를 넘는가. display 크기만 보면 크롭으로 표시 영역만 줄인
+ * SPS(coded 16000×16000 · display 1920×1080)가 지나가 프레임마다 큰 버퍼를 잡는다 — coded 크기도 본다.
+ */
+export function remoteVideoFrameExceedsLimit(
+  frame: { displayWidth: number; displayHeight: number; codedWidth: number; codedHeight: number },
+  maxWidth: number,
+  maxHeight: number,
+): boolean {
+  return (
+    frame.displayWidth > maxWidth ||
+    frame.displayHeight > maxHeight ||
+    frame.codedWidth > maxWidth + REMOTE_VIDEO_CODED_SIZE_SLACK ||
+    frame.codedHeight > maxHeight + REMOTE_VIDEO_CODED_SIZE_SLACK
+  );
+}
+
+function describeRemoteVideoError(e: unknown): string {
+  return e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+}
+
+/**
+ * 접속을 걸기 **전에** 묻는다 — 풀지도 못할 화면 때문에 상대 PC 에 승인 창을 띄우지 않는다.
+ * 풀 수 있으면 null, 아니면 사유(브라우저 쪽 문구라 영문).
+ */
+export async function probeRemoteVideoDecoder(): Promise<string | null> {
+  if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function") {
+    return "WebCodecs VideoDecoder is not available in this WebView";
+  }
+  try {
+    const support = await VideoDecoder.isConfigSupported({ codec: REMOTE_VIDEO_PROBE_CODEC });
+    return support.supported ? null : `H.264 (${REMOTE_VIDEO_PROBE_CODEC}) is not supported by this WebView`;
+  } catch (e) {
+    return `VideoDecoder.isConfigSupported failed (${describeRemoteVideoError(e)})`;
+  }
+}
+
+export interface RemoteVideoCanvasDecoderHooks {
+  /** 250ms 묶음 — 끝낸 Channel 메시지(그렸거나 버린 영상 프레임 · 받은 JSON)의 바이트 합과 마지막으로 그린 프레임. */
+  onFramesDone(bytes: number, lastDrawn: RemoteViewerLastDrawnFrame | null, decodeQueue: number): void;
+  /** 디코더가 죽었거나 멎었다 — 새 캡쳐 run(pause → resume)이 와야 다시 그린다. */
+  onNeedsNewRun(why: string): void;
+  /** 이 접속은 계속할 수 없다. */
+  onFatal(reason: "decoderUnsupported" | "protocolViolation", detail: string): void;
+}
+
+/** 접속 한 번에 하나 만든다. `stop()` 뒤에는 훅을 부르지 않는다. */
+export class RemoteVideoCanvasDecoder {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly context: CanvasRenderingContext2D | null;
+  private readonly maxWidth: number;
+  private readonly maxHeight: number;
+  private readonly hooks: RemoteVideoCanvasDecoderHooks;
+  private readonly pending = new RemoteVideoPendingBytes();
+  private readonly interval: number;
+  private decoder: VideoDecoder | null = null;
+  private runId: number | null = null;
+  // 뒤처짐 판정용 — 전부 지금 run 의 값이다(run 이 바뀌면 타임스탬프가 0 근처에서 다시 시작한다).
+  private runFirstTsMs: number | null = null;
+  private newestSubmittedTsMs: number | null = null;
+  private runLastDrawnTsMs: number | null = null;
+  private awaitingKeyframe = true;
+  private doneBytes = 0;
+  private lastDrawn: RemoteViewerLastDrawnFrame | null = null;
+  private lastOutputAtMs = 0;
+  private hasDrawn = false;
+  private stopped = false;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    limits: { maxWidth: number; maxHeight: number },
+    hooks: RemoteVideoCanvasDecoderHooks,
+  ) {
+    this.canvas = canvas;
+    this.maxWidth = limits.maxWidth;
+    this.maxHeight = limits.maxHeight;
+    this.hooks = hooks;
+    // 앞 접속의 마지막 화면이 새 접속의 첫 프레임 전까지 살아 있는 화면처럼 남지 않게 비운다.
+    canvas.width = 0;
+    canvas.height = 0;
+    this.context = canvas.getContext("2d", { alpha: false });
+    this.interval = window.setInterval(() => this.onInterval(), REMOTE_FRAMES_DONE_INTERVAL_MS);
+  }
+
+  /** 지금 canvas 에 그려져 있는 원격 화면의 크기 — 이 접속에서 아직 한 장도 못 그렸으면 null. */
+  drawnVideoSize(): { width: number; height: number } | null {
+    return this.hasDrawn ? { width: this.canvas.width, height: this.canvas.height } : null;
+  }
+
+  /** 새 캡쳐 run 의 머리 — 앞 run 의 디코더를 버리고 이 avcC 로 새로 만든다. */
+  startVideoRun(header: RemoteVideoStreamHeader): void {
+    if (this.stopped) return;
+    this.closeDecoder();
+    this.runId = header.runId;
+    this.runFirstTsMs = null;
+    this.newestSubmittedTsMs = null;
+    this.runLastDrawnTsMs = null;
+    const avcc = decodeRemoteAvccBase64(header.avcc);
+    const codec = avcc ? remoteAvcCodecString(avcc) : null;
+    if (!avcc || !codec) {
+      this.hooks.onFatal("protocolViolation", `run ${header.runId}: the avcC is not a version 1 AVC configuration`);
+      return;
+    }
+    if (!this.context) {
+      this.hooks.onFatal("decoderUnsupported", "2D canvas context is unavailable");
+      return;
+    }
+    const decoder: VideoDecoder = new VideoDecoder({
+      output: (frame) => this.onDecoderOutput(decoder, frame),
+      error: (e) => this.onDecoderError(decoder, e),
+    });
+    try {
+      // hardwareAcceleration 은 비워 둔다(no-preference): "prefer-hardware" 는 하드웨어 디코더가 없는 PC 에서
+      // NotSupportedError("only supported by the software decoder")가 된다.
+      decoder.configure({ codec, description: avcc, optimizeForLatency: true });
+    } catch (e) {
+      if (decoder.state !== "closed") decoder.close();
+      this.hooks.onFatal("decoderUnsupported", `configure(${codec}) threw ${describeRemoteVideoError(e)}`);
+      return;
+    }
+    this.decoder = decoder;
+    this.awaitingKeyframe = true;
+    this.lastOutputAtMs = performance.now();
+  }
+
+  /** 영상 프레임 하나. `messageBytes` = 그 Channel 메시지 전체의 바이트 수(Rust 가 센 것과 같은 단위). */
+  submitVideoFrame(keyframe: boolean, tsMs: number, avcc: Uint8Array, messageBytes: number): void {
+    if (this.stopped) return;
+    const decoder = this.decoder;
+    // 디코더가 없거나(머리 전 · 오류 뒤 새 run 을 기다리는 중) 키프레임 전의 델타는 풀 수 없다 — 버리되 바이트는 돌려준다.
+    if (!decoder || (this.awaitingKeyframe && !keyframe)) {
+      this.doneBytes += messageBytes;
+      return;
+    }
+    const timestampUs = tsMs * 1000;
+    try {
+      decoder.decode(new EncodedVideoChunk({ type: keyframe ? "key" : "delta", timestamp: timestampUs, data: avcc }));
+    } catch (e) {
+      // DataError(키프레임이라던 것이 아니었다)든 InvalidStateError(방금 닫혔다)든 이 run 은 더 못 푼다.
+      this.doneBytes += messageBytes;
+      this.failRun(`decode() threw ${describeRemoteVideoError(e)}`);
+      return;
+    }
+    this.awaitingKeyframe = false;
+    this.runFirstTsMs ??= tsMs;
+    this.newestSubmittedTsMs = tsMs;
+    this.pending.add(timestampUs, messageBytes, performance.now());
+  }
+
+  /**
+   * 영상 프레임이 아닌 Channel 메시지(JSON · 못 읽은 것)는 받은 순간이 끝이다 — 그 바이트도 같은 묶음으로 돌려준다.
+   * Rust 는 창으로 간 **모든** 메시지의 길이를 상한에 세므로, 안 돌려주면 그 몫이 8MiB 에 쌓이기만 한다.
+   */
+  finishLinkMessage(messageBytes: number): void {
+    if (this.stopped) return;
+    this.doneBytes += messageBytes;
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    window.clearInterval(this.interval);
+    this.closeDecoder();
+  }
+
+  private onDecoderOutput(decoder: VideoDecoder, frame: VideoFrame): void {
+    try {
+      const context = this.context;
+      // 닫은 디코더의 늦은 출력은 그리지 않는다.
+      if (this.decoder !== decoder || !context) return;
+      const width = frame.displayWidth;
+      const height = frame.displayHeight;
+      if (remoteVideoFrameExceedsLimit(frame, this.maxWidth, this.maxHeight)) {
+        this.closeDecoder();
+        this.hooks.onFatal(
+          "protocolViolation",
+          `decoded frame is ${width}x${height} (coded ${frame.codedWidth}x${frame.codedHeight}), over the declared ${this.maxWidth}x${this.maxHeight}`,
+        );
+        return;
+      }
+      // coded 크기가 아니라 display 크기로 잡는다(소프트웨어 디코드의 codedHeight 는 1440p 에서 1442 다).
+      if (this.canvas.width !== width || this.canvas.height !== height) {
+        this.canvas.width = width;
+        this.canvas.height = height;
+      }
+      context.drawImage(frame, 0, 0);
+      this.hasDrawn = true;
+      const tsMs = Math.round(frame.timestamp / 1000);
+      this.runLastDrawnTsMs = tsMs;
+      if (this.runId !== null) this.lastDrawn = { runId: this.runId, tsMs };
+      this.lastOutputAtMs = performance.now();
+      this.doneBytes += this.pending.settleThrough(frame.timestamp);
+    } finally {
+      frame.close();
+    }
+  }
+
+  private onDecoderError(decoder: VideoDecoder, e: DOMException): void {
+    if (this.decoder !== decoder) return;
+    // 이 설정을 못 푼다는 답은 새 run 을 받아도 같다.
+    if (e.name === "NotSupportedError") {
+      this.closeDecoder();
+      this.hooks.onFatal("decoderUnsupported", e.message);
+      return;
+    }
+    this.failRun(`${e.name}: ${e.message}`);
+  }
+
+  private failRun(why: string): void {
+    // 같은 사고가 error 콜백과 decode() 예외로 둘 다 온다 — 한 번만 알린다.
+    if (!this.decoder) return;
+    this.closeDecoder();
+    this.hooks.onNeedsNewRun(why);
+  }
+
+  private closeDecoder(): void {
+    const decoder = this.decoder;
+    this.decoder = null;
+    // 닫은 디코더는 넣어 둔 프레임을 내놓지 않는다 — 그 바이트도 끝난 것이다.
+    this.doneBytes += this.pending.settleAll();
+    if (decoder && decoder.state !== "closed") decoder.close();
+  }
+
+  private onInterval(): void {
+    if (this.doneBytes > 0) {
+      const bytes = this.doneBytes;
+      this.doneBytes = 0;
+      this.hooks.onFramesDone(bytes, this.lastDrawn, this.decoder?.decodeQueueSize ?? 0);
+    }
+    if (
+      this.decoder &&
+      remoteVideoDecoderIsStalled({
+        newestSubmittedTsMs: this.newestSubmittedTsMs,
+        lastDrawnTsMs: this.runLastDrawnTsMs ?? this.runFirstTsMs,
+        oldestPendingSubmittedAtMs: this.pending.oldestSubmittedAtMs(),
+        lastOutputAtMs: this.lastOutputAtMs,
+        nowMs: performance.now(),
+      })
+    ) {
+      this.failRun(`no decoder output for ${REMOTE_VIDEO_DECODER_STALL_MS} ms while frames keep arriving`);
+    }
+  }
+}

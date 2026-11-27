@@ -1,0 +1,15 @@
+[package]
+name = "gpv-remote-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[features]
+# 릴레이 URL 검증이 루프백 호스트의 443 아닌 포트를 받는다 — 로컬 테스트 릴레이(127.0.0.1:임시 포트)용.
+# 출하 빌드는 켜지 않는다(T12). 켜는 쪽: gpv-remote-net 의 local-test-relay, 그리고 그 주소 문자열을 푸는 dev GUI.
+dev-relay-urls = []
+
+[dependencies]
+serde ={ version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
