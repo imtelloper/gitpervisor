@@ -624,14 +624,26 @@ mod tests {
 
         // 키는 전경 창으로 간다 — 이 창이 전경이 아니면 사용자가 쓰던 창에 들어가므로 넣지 않는다
         assert!(unsafe { GetForegroundWindow() } == window, "the test window did not become the foreground window after the injected click — no key was injected");
-        injector.inject(&[key("ShiftLeft", true), key("ShiftLeft", false), key("ControlRight", true), key("ControlRight", false)]);
+        // 확장 키는 오른쪽 화살표로 잰다 — 오른쪽 Ctrl 은 한국어 배열에서 한자 키라 IME 가 keydown 을 하나 더 만든다(2026-11-30 실측:
+        // 스캔코드 (0x1d, 확장) keydown 두 번). 그 키는 아래에서 가상 키만 찍고 단언하지 않는다(설계서 Q41).
+        injector.inject(&[key("ShiftLeft", true), key("ShiftLeft", false), key("ArrowRight", true), key("ArrowRight", false)]);
         let key_messages = |seen: &[(u32, usize, isize)], wanted: u32| -> Vec<(isize, isize)> {
             // lParam: 16~23 비트 = 스캔코드, 24 비트 = 확장 키
             seen.iter().filter(|(message, _, _)| *message == wanted).map(|(_, _, detail)| ((*detail >> 16) & 0xff, (*detail >> 24) & 1)).collect()
         };
         collect_window_messages(window, &mut seen, |seen| key_messages(seen, WM_KEYUP).len() >= 2);
-        assert_eq!(key_messages(&seen, WM_KEYDOWN), [(0x2a, 0), (0x1d, 1)]);
-        assert_eq!(key_messages(&seen, WM_KEYUP), [(0x2a, 0), (0x1d, 1)]);
+        assert_eq!(key_messages(&seen, WM_KEYDOWN), [(0x2a, 0), (0x4d, 1)]);
+        assert_eq!(key_messages(&seen, WM_KEYUP), [(0x2a, 0), (0x4d, 1)]);
+
+        seen.clear();
+        injector.inject(&[key("ControlRight", true), key("ControlRight", false)]);
+        collect_window_messages(window, &mut seen, |seen| has(seen, WM_KEYUP));
+        let right_control: Vec<String> = seen
+            .iter()
+            .filter(|(message, _, _)| matches!(*message, WM_KEYDOWN | WM_KEYUP))
+            .map(|(message, virtual_key, detail)| format!("{} vk=0x{virtual_key:02x} scan=0x{:02x} ext={}", if *message == WM_KEYDOWN { "down" } else { "up" }, (*detail >> 16) & 0xff, (*detail >> 24) & 1))
+            .collect();
+        println!("  ControlRight on this keyboard layout: {right_control:?}");
 
         drop(test_window);
         let elapsed = started.elapsed();
