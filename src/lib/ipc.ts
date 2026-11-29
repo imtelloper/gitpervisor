@@ -3324,6 +3324,8 @@ export type RemoteSessionEndReason =
   | "preempted"
   /** 마지막 인코더 후보까지 연속 실패(§6.9). */
   | "captureFailed"
+  /** 호스트의 세션 배너를 올리지 못했거나 가려진 것을 되돌리지 못해 도우미가 끊음(§5.4 배너 감시). 호스트 PC 가 잠겨도 이것이다. */
+  | "bannerLost"
   /** 이 앱이 모르는 사유 — 더 새 버전의 상대가 보낸 값(Rust `#[serde(other)]`). */
   | "unknown";
 
@@ -3338,6 +3340,8 @@ export type RemoteDeniedReason = "busy" | "rejected" | "timeout" | "noUi" | "unk
 export type RemoteHostNoticeKind =
   | "elevatedWindow"
   | "secureDesktop"
+  /** 위 둘이 풀렸다 — 그 둘의 표시를 내리는 신호라 화면에는 남기지 않는다(`remote-viewer-session.ts`). */
+  | "controlRestored"
   | "permissionNeeded"
   | "unlocking"
   | "needsLocalConsent"

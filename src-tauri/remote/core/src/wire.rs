@@ -96,6 +96,8 @@ pub enum RemoteSessionEndReason {
     Preempted,
     /// 마지막 인코더 후보까지 연속 실패(§6.9).
     CaptureFailed,
+    /// 호스트의 세션 배너를 올리지 못했거나, 숨겨지고 가려진 것을 되돌리지 못해 도우미가 끊었다(§5.4 배너 감시).
+    BannerLost,
     #[serde(other)]
     Unknown,
 }
@@ -106,6 +108,8 @@ pub enum RemoteSessionEndReason {
 pub enum RemoteHostNoticeKind {
     ElevatedWindow,
     SecureDesktop,
+    /// 위 둘이 풀렸다 — 뷰어는 그 둘의 표시를 내린다(이 종류 자체는 화면에 남기지 않는다).
+    ControlRestored,
     PermissionNeeded,
     Unlocking,
     NeedsLocalConsent,
@@ -433,6 +437,9 @@ mod tests {
         );
         let notice: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HostNotice","kind":"noDisplay"}"#).unwrap();
         assert_eq!(notice, HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None }));
+        // 뷰어 창(TS)이 이 글자로 가른다 — 승격 창 · 보안 화면의 표시를 내리는 신호다
+        let restored = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::ControlRestored, detail: None });
+        assert_eq!(&encode_control_frame(&restored).unwrap()[4..], br#"{"type":"HostNotice","kind":"controlRestored"}"#);
     }
 
     #[test]

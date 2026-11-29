@@ -48,7 +48,15 @@ export const REMOTE_VIEWER_SESSION_START: RemoteViewerSessionView = {
   displayId: null,
 };
 
+/** 호스트의 "입력이 닿는가" 상태 하나를 나타내는 종류들 — 새것이 오면 옛것은 이미 지난 상태다. */
+const REMOTE_CONTROL_REACH_NOTICE_KINDS: readonly RemoteHostNoticeKind[] = ["elevatedWindow", "secureDesktop", "controlRestored"];
+
 function upsertRemoteHostNotice(notices: RemoteHostNotice[], notice: RemoteHostNotice): RemoteHostNotice[] {
+  if (REMOTE_CONTROL_REACH_NOTICE_KINDS.includes(notice.kind)) {
+    const others = notices.filter((n) => !REMOTE_CONTROL_REACH_NOTICE_KINDS.includes(n.kind));
+    // "풀렸다"는 표시를 내리는 신호일 뿐이다 — 그 자체를 띄우면 사용자가 닫아야 할 줄이 하나 더 생긴다.
+    return notice.kind === "controlRestored" ? others : [...others, notice];
+  }
   return [...notices.filter((n) => n.kind !== notice.kind), notice];
 }
 

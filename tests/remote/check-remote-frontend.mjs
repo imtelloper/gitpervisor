@@ -301,5 +301,33 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
   }
 }
 
+// ── 뷰어 창의 호스트 알림(설계서 §7.5) ──────────────────────────────────────
+console.log("뷰어 창 — 입력이 닿지 않는 상태의 알림");
+{
+  const session = await load("remote-viewer-session.ts");
+  const connected = (notices) => ({
+    type: "State",
+    state: { phase: "connected", minor: 0, permission: "control", hostOs: "windows", displays: [], notices },
+  });
+  const kinds = (view) => view.notices.map((notice) => notice.kind).join(",");
+  const shown = (view, kind, detail) => session.applyRemoteViewerLinkMessage(view, { type: "Notice", kind, detail });
+
+  let view = session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, connected([]));
+  view = shown(shown(view, "encoderFallback", "libx264"), "elevatedWindow");
+  check("승격 창 알림이 뜬다", kinds(view) === "encoderFallback,elevatedWindow", kinds(view));
+  view = shown(view, "secureDesktop");
+  check("보안 화면으로 넘어가면 승격 창 알림을 갈아 끼운다", kinds(view) === "encoderFallback,secureDesktop", kinds(view));
+  view = shown(view, "controlRestored");
+  check("풀리면 그 알림이 내려가고 '풀렸다'는 줄은 남지 않는다", kinds(view) === "encoderFallback", kinds(view));
+  view = shown(shown(view, "controlRestored"), "elevatedWindow");
+  check("다시 생기면 다시 뜬다", kinds(view) === "encoderFallback,elevatedWindow", kinds(view));
+
+  const fromHelloAck = session.applyRemoteViewerLinkMessage(
+    session.REMOTE_VIEWER_SESSION_START,
+    connected([{ kind: "elevatedWindow" }, { kind: "noDisplay" }, { kind: "controlRestored" }]),
+  );
+  check("접속할 때 실려 온 알림에도 같은 규칙이 걸린다", kinds(fromHelloAck) === "noDisplay", kinds(fromHelloAck));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

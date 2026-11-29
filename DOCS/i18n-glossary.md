@@ -46,6 +46,26 @@
 | 자막 문서 | Caption document | |
 | 설정 › 코드 도구 | Settings › Code tools | |
 
+## 1-2. 원격 데스크톱 (DOCS/remote-desktop-design.md)
+
+| 한국어 | 영어 | 뜻·주의 |
+|---|---|---|
+| 원격 (타이틀바 버튼 · 패널) | Remote | 설정 범주 이름은 "Remote desktop" — 경로는 "Settings › Remote desktop". Git의 "원격 브랜치"(§2)와 다른 말이다 |
+| 원격 PC / 이 PC | Remote PC / This PC | 접속받는 쪽(호스트) / 지금 앉아 있는 PC. 화면 문구에는 "호스트"보다 이 둘을 쓴다 |
+| 저장된 PC | Saved PCs | 내가 접속하는 PC 목록(뷰어 쪽) |
+| 기기 · 기기 추가 | Device · Add device | 이 PC에 접속할 수 있게 등록한 상대(호스트 쪽). "페어링"은 화면에 쓰지 않는다 |
+| 뷰어 ID | Viewer ID | 접속하는 쪽의 공개 ID(`gpv-rv1:…`). §1의 "뷰어 / 편집기"와 다른 말이다 |
+| 호스트 주소 (이 PC의 주소) | Host address | 접속받는 쪽의 주소 문자열(`gpv-rh1:…`) |
+| 릴레이 · 내 릴레이 URL | Relay · My relay URL | 번역하지 않고 음차한다. "중계 서버"로 풀지 않는다 |
+| 받기 · 받는 중 | Receiving | 호스트 기능이 켜져 접속 요청을 받는 상태 |
+| 접속 · 다시 접속 · 끊기 | Connect · Reconnect · Disconnect | "연결"은 경로(직접 연결)에만 쓴다 |
+| 직접 연결 · 중계 | direct · relayed | 경로 표시. 형용사로 쓴다 |
+| 원격 접속 요청 | Remote connection request | 승인 창의 제목 |
+| 거절 · 보기만 허용 · 제어 허용 | Reject · Allow view only · Allow control | 승인 창의 버튼 |
+| 접속 기록 | Connection history | 호스트의 감사 로그를 보이는 목록 |
+| 접속 표시 · 원격 접속 중 | Session indicator · Remote session active | 접속받는 PC 화면 위쪽에 세션 내내 떠 있는 띠 — "원격 접속 중 — 이름 · 보기/제어 [끊기]". 코드와 설계서는 "세션 배너"라 부른다. 도우미가 그리므로 띠의 문구는 `src-tauri/remote/agent/src/banner_text.rs`에 있고(언어는 OS 표시 언어), 화면 문구에서는 "접속 표시"로 가리킨다 |
+| 무인 접속 · 무인 PIN | Unattended access · Unattended PIN | M2 — 지금은 뷰어의 "PIN 미지원" 문구에만 나온다 |
+
 ## 2. Git — Git 공식 영어를 따른다
 
 | 한국어 | 영어 |

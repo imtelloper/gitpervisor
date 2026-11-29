@@ -173,11 +173,18 @@ pub fn key_code_is_known(code: &str) -> bool {
     keymap_row(code).is_some()
 }
 
-/// 원본 표의 Windows 값은 Chromium 이 **창 메시지**에서 읽는 (확장 비트, 스캔코드)다. `NumLock`(0xe045)과
-/// `Pause`(0x0045)는 그 표기가 키보드가 내는 코드와 다르다고 알려진 쌍이라, `SendInput` 에 그대로 넣었을 때
-/// 맞는 키가 눌리는지는 미실측이다 — Windows 주입 백엔드를 만들 때 이 둘을 실기로 본다.
+/// 원본 표의 Windows 값은 Chromium 이 **창 메시지**에서 읽는 (확장 비트, 스캔코드)다. 두 키는 그 표기가 `SendInput` 이 받는
+/// 값과 달라 여기서 가른다 — 표는 고치지 않는다. 근거는 자판 배열 조회다(M1b, 한국어 배열의 `MapVirtualKeyW(…, MAPVK_VSC_TO_VK_EX)`
+/// — 키를 실제로 넣어 본 것은 아니다): 0x45 → VK_NUMLOCK, E0 45 → 없음.
+/// - `NumLock`: 표는 0xe045(창 메시지가 NumLock 에 확장 비트를 붙여 보여 준다)지만 넣는 값은 E0 없는 0x45 다.
+/// - `Pause`: 표의 0x0045 를 넣으면 **NumLock 이 눌린다.** 실제 Pause 키는 E1 1D 45 를 내는데 `SendInput` 의 스캔코드로는
+///   E1 접두를 넣지 못한다 → None(Windows 호스트에는 Pause 가 전달되지 않는다). 가상 키로 넣는 길은 실기로 정한다.
 pub fn windows_scancode_for_key_code(code: &str) -> Option<WindowsKeyScancode> {
-    keymap_row(code).map(|row| WindowsKeyScancode { scancode: (row.1 & 0xff) as u8, extended: row.1 >> 8 == 0xe0 })
+    match code {
+        "NumLock" => Some(WindowsKeyScancode { scancode: 0x45, extended: false }),
+        "Pause" => None,
+        _ => keymap_row(code).map(|row| WindowsKeyScancode { scancode: (row.1 & 0xff) as u8, extended: row.1 >> 8 == 0xe0 }),
+    }
 }
 
 /// 표에 있어도 Mac 키보드에 없는 키(PrintScreen·Pause·변환 등)는 None 이다.
@@ -213,7 +220,8 @@ mod tests {
 
         let mut without_macos = Vec::new();
         for code in &codes {
-            assert!(windows_scancode_for_key_code(code).is_some_and(|w| w.scancode != 0), "{code}: Windows 값이 없다");
+            // Pause 는 SendInput 의 스캔코드로 넣을 수 없는 유일한 키다(`windows_scancode_for_key_code`)
+            assert_eq!(windows_scancode_for_key_code(code).is_some_and(|w| w.scancode != 0), *code != "Pause", "{code}: Windows 값");
             assert!(evdev_keycode_for_key_code(code).is_some_and(|e| e != 0), "{code}: evdev 값이 없다");
             if macos_keycode_for_key_code(code).is_none() {
                 without_macos.push(*code);
@@ -263,6 +271,12 @@ mod tests {
         assert_eq!(scancode("MetaLeft"), WindowsKeyScancode { scancode: 0x5b, extended: true });
         assert_eq!(scancode("Delete"), WindowsKeyScancode { scancode: 0x53, extended: true });
         assert_eq!(scancode("NumpadDecimal"), WindowsKeyScancode { scancode: 0x53, extended: false });
+        // 표의 값(0xe045 · 0x0045)과 SendInput 이 받는 값이 다른 쌍 — 표대로 넣으면 Pause 가 NumLock 을 누른다
+        assert_eq!(scancode("NumLock"), WindowsKeyScancode { scancode: 0x45, extended: false });
+        assert_eq!(windows_scancode_for_key_code("Pause"), None);
+        assert!(key_code_is_known("Pause"), "Pause 는 표에는 있다 — Linux 호스트에는 간다");
+        // 0x45 를 내는 code 는 NumLock 하나뿐이다
+        assert!(KEYMAP_ROWS.iter().all(|row| row.0 == "NumLock" || windows_scancode_for_key_code(row.0) != Some(WindowsKeyScancode { scancode: 0x45, extended: false })));
     }
 
     #[test]

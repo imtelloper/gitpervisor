@@ -5,13 +5,13 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpv_remote_core::flv::{flv_chunk_starts_new_file, FlvError, FlvVideoItem, FlvVideoParser};
-use gpv_remote_core::local_frame::{AgentToNetMessage, LocalFrameKind, NetToAgentMessage};
+use gpv_remote_core::local_frame::{AgentToNetMessage, LocalFrameKind, NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, AGENT_EXIT_ELEVATED_TOKEN};
 use gpv_remote_core::wire::RemoteSessionEndReason;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -79,6 +79,41 @@ pub fn child_agent_launcher(command_line: HostAgentCommandLine) -> HostAgentLaun
             _ => Err(io::Error::other(format!("agent {} started without stdio pipes", command_line.agent_exe.display()))),
         }
     })
+}
+
+/// "이 토큰으로 자식 모드를 띄워도 되는가"에 대한 도우미의 답(설계서 §7.5 마지막 문단).
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostTokenCheck {
+    NotElevated,
+    /// 관리자 권한으로 떠 있다 — 도우미가 넣는 입력이 승격 창에도 닿게 된다.
+    Elevated,
+    /// 답을 듣지 못했다(로그에 적을 이유).
+    Unanswered(String),
+}
+
+pub fn host_token_check_from_agent_exit(exit_code: Option<i32>) -> HostTokenCheck {
+    match exit_code {
+        Some(0) => HostTokenCheck::NotElevated,
+        Some(AGENT_EXIT_ELEVATED_TOKEN) => HostTokenCheck::Elevated,
+        Some(other) => HostTokenCheck::Unanswered(format!("the agent answered the token check with exit code {other}")),
+        None => HostTokenCheck::Unanswered("the agent was killed before it answered the token check".to_string()),
+    }
+}
+
+/// net 은 OS API 를 부르지 않는다(이 크레이트는 unsafe 를 금지한다) — 토큰을 읽을 수 있는 도우미에게 묻는다. 도우미는 net 의
+/// 자식이라 같은 토큰을 물려받으므로 그 답이 곧 이 프로세스의 답이다. 시작할 때 한 번, 런타임을 띄우기 전에 부른다(블로킹).
+pub fn ask_agent_whether_token_is_elevated(agent_exe: &Path) -> HostTokenCheck {
+    let mut command = std::process::Command::new(agent_exe);
+    command.arg(AGENT_ELEVATED_TOKEN_CHECK_ARG).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    match command.status() {
+        Ok(status) => host_token_check_from_agent_exit(status.code()),
+        Err(e) => HostTokenCheck::Unanswered(format!("agent {} could not be run for the token check: {e}", agent_exe.display())),
+    }
 }
 
 pub enum HostAgentEvent {
@@ -306,8 +341,16 @@ mod tests {
 
     #[test]
     fn a_reason_the_agent_reports_ends_the_session_as_the_agents_own_failure() {
-        // 캡쳐 포기 · 종료 신호 · 패닉은 도우미가 말한 그대로 간다
-        for agent_side in [RemoteSessionEndReason::CaptureFailed, RemoteSessionEndReason::HostShutdown, RemoteSessionEndReason::Unknown] {
+        // 캡쳐 포기 · 종료 신호 · 패닉 · 세션 배너의 [끊기](hostStopped) · 배너를 지키지 못함은 도우미가 말한 그대로 간다 —
+        // 뷰어는 그 사유의 Bye 를 받는다
+        let agent_sides = [
+            RemoteSessionEndReason::CaptureFailed,
+            RemoteSessionEndReason::HostShutdown,
+            RemoteSessionEndReason::Unknown,
+            RemoteSessionEndReason::HostStopped,
+            RemoteSessionEndReason::BannerLost,
+        ];
+        for agent_side in agent_sides {
             assert_eq!(session_end_reason_reported_by_agent(agent_side), agent_side);
         }
         // 뷰어 쪽 사유는 도우미가 알 수 없는 것이다 — 그대로 쓰면 세션 루프가 "뷰어는 이미 없다"로 읽어 Bye 를 건너뛴다

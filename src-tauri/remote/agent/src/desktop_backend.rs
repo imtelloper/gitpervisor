@@ -1,28 +1,51 @@
 //! 도우미가 OS 에 하는 일(디스플레이 열거 · 입력 주입 · 세션 배너 · 잠금)의 호출 지점.
 //!
-//! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나이고 한 빌드에 사는 것은 많아야 둘(실제 + 가짜)이다. M1b 가
-//! `Windows(..)` 변형을 더하고 아래 match 마다 분기를 넣는다(주입 · 배너 · 잠금의 실제 코드는 설계서 §9.1 의
-//! `inject_windows.rs` · `banner_windows.rs` · `session_lock.rs`). 지금은 실제 백엔드가 없어서 가짜가 아닌 실행은
-//! `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
+//! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나이고 한 빌드에 사는 것은 많아야 둘(실제 + 가짜)이다. 실제 백엔드가
+//! 있는 OS 는 Windows 뿐이다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 세션 배너. 잠금은 무인 접속(M2)의 몫이라 그 분기는 하지 않은
+//! 일을 로그에 말하기만 한다(M1 의 세션은 전부 유인이고 유인 세션의 정리는 잠그지 않는다 — 설계서 §9.1 의 `session_lock.rs`).
+//! 다른 OS 의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
 
 use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 
 use crate::capture_supervisor::CaptureChildSpec;
+use crate::control_reach::DesktopControlReach;
 
 pub(crate) enum DesktopBackend {
     /// 이 OS·빌드에 실제 백엔드가 아직 없다 — 화면은 잡히지 않고 입력은 버려진다.
+    // Windows 빌드는 이 변형을 만들지 않는다(테스트만 쓴다).
+    #[cfg_attr(windows, allow(dead_code))]
     Unavailable,
+    #[cfg(windows)]
+    Windows(WindowsDesktop),
     #[cfg(feature = "fake-agent")]
     Fake(FakeDesktop),
 }
 
-// 가짜가 없는 빌드에서는 남는 분기(Unavailable)가 인자를 하나도 쓰지 않는다 — 실제 백엔드가 생기는 M1b 에서 지운다.
+// 가짜가 없는 빌드에서는 남는 분기들이 인자 일부를 쓰지 않는다(Unavailable 은 전부, Windows 는 배너에 싣지 않는 무인 여부 ·
+// 종료 사유) — 모든 OS 의 실제 백엔드가 그 인자를 쓰게 되면 지운다.
 #[cfg_attr(not(feature = "fake-agent"), allow(unused_variables))]
 impl DesktopBackend {
+    /// 가짜가 아닌 실행이 쓰는 백엔드. `on_banner_disconnect_clicked` 는 세션 배너의 [끊기]가 눌릴 때 배너의 창 스레드에서
+    /// 불린다 — 주 루프에 이벤트를 넣기만 해야 한다.
+    // 배너를 그리는 백엔드는 아직 Windows 뿐이다.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub(crate) fn for_this_os(on_banner_disconnect_clicked: impl Fn() + Send + Sync + 'static) -> Self {
+        #[cfg(windows)]
+        {
+            Self::Windows(WindowsDesktop::new(std::sync::Arc::new(on_banner_disconnect_clicked)))
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Unavailable
+        }
+    }
+
     /// 비어 있으면 잡을 화면이 없다 — 세션 가드가 `HostNotice { noDisplay }` 를 보낸다.
     pub(crate) fn displays(&mut self) -> Vec<RemoteDisplay> {
         match self {
             Self::Unavailable => Vec::new(),
+            #[cfg(windows)]
+            Self::Windows(_) => crate::displays_windows::remote_displays_from_dxgi_outputs(&crate::displays_windows::enumerate_dxgi_display_outputs()),
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => {
                 vec![RemoteDisplay { id: 0, width: crate::capture_args::FAKE_CAPTURE_WIDTH, height: crate::capture_args::FAKE_CAPTURE_HEIGHT, primary: true }]
@@ -30,18 +53,22 @@ impl DesktopBackend {
         }
     }
 
-    /// 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
-    pub(crate) fn capture_child_specs(&self) -> Vec<CaptureChildSpec> {
+    /// 그 디스플레이를 그 품질 단으로 잡는 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
+    /// 이 호출부터 포인터 좌표는 그 디스플레이 안의 자리로 읽힌다 — 뷰어가 보는 화면과 포인터가 가는 화면이 같아야 한다.
+    // 디스플레이 번호와 품질 단을 쓰는 백엔드는 아직 Windows 뿐이다(가짜는 둘 다 없다).
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8) -> Vec<CaptureChildSpec> {
         match self {
             Self::Unavailable => Vec::new(),
-            #[cfg(feature = "fake-agent")]
-            Self::Fake(_) => {
-                use crate::capture_args::{capture_child_args, CaptureEncoderCandidate};
-                [CaptureEncoderCandidate::FakeTestPattern]
-                    .into_iter()
-                    .map(|candidate| CaptureChildSpec { encoder_name: candidate.encoder_name(), args: capture_child_args(candidate) })
-                    .collect()
+            #[cfg(windows)]
+            Self::Windows(desktop) => {
+                let outputs = crate::displays_windows::enumerate_dxgi_display_outputs();
+                desktop.input.aim_pointer_at(crate::inject_windows::windows_pointer_target(&outputs, display_id));
+                windows_capture_child_specs(&outputs, display_id, rung)
             }
+            // 가짜는 디스플레이가 하나이고 품질 단이 없다.
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(_) => vec![CaptureChildSpec { encoder_name: crate::capture_args::FAKE_CAPTURE_ENCODER_NAME, args: crate::capture_args::fake_capture_child_args() }],
         }
     }
 
@@ -50,6 +77,8 @@ impl DesktopBackend {
     pub(crate) fn raise_session_banner(&mut self, label: &str, permission: RemotePermission, unattended: bool) {
         match self {
             Self::Unavailable => {}
+            #[cfg(windows)]
+            Self::Windows(desktop) => desktop.raise_session_banner(label, permission),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 fake.lock_requested = false;
@@ -61,6 +90,8 @@ impl DesktopBackend {
     pub(crate) fn inject(&mut self, events: &[RemoteInputEvent]) {
         match self {
             Self::Unavailable => {}
+            #[cfg(windows)]
+            Self::Windows(desktop) => desktop.input.inject(events),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 for event in events {
@@ -77,22 +108,63 @@ impl DesktopBackend {
     pub(crate) fn release_inputs(&mut self, up_events: &[RemoteInputEvent]) {
         match self {
             Self::Unavailable => {}
+            #[cfg(windows)]
+            Self::Windows(desktop) => {
+                if !up_events.is_empty() {
+                    agent_log!("releasing {} held keys and mouse buttons", up_events.len());
+                }
+                desktop.input.inject(up_events);
+            }
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.append_line(serde_json::json!({ "marker": "releaseAll", "released": up_events }).to_string()),
+        }
+    }
+
+    /// 지금 원격 입력이 닿는가(§7.5). 잴 수단이 없는 백엔드는 닿는다고 답한다 — 뷰어에 알릴 것이 없다.
+    pub(crate) fn control_reach(&self) -> DesktopControlReach {
+        match self {
+            Self::Unavailable => DesktopControlReach::Reachable,
+            #[cfg(windows)]
+            Self::Windows(desktop) => crate::control_reach_windows::observe_windows_control_reach(desktop.own_integrity_rid),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => fake.control_reach,
         }
     }
 
     pub(crate) fn lower_session_banner(&mut self, reason: RemoteSessionEndReason) {
         match self {
             Self::Unavailable => {}
+            #[cfg(windows)]
+            Self::Windows(desktop) => {
+                if let Some(banner) = desktop.banner.take() {
+                    banner.lower();
+                    agent_log!("the session banner was lowered");
+                }
+            }
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.append_line(serde_json::json!({ "marker": "sessionEnd", "reason": reason }).to_string()),
+        }
+    }
+
+    /// 세션 표시를 지키지 못했는가(§5.4 배너 감시). 숨겨지고 옮겨지고 덮인 배너는 여기서 되돌려 놓고, 되돌려지지 않거나 애초에
+    /// 올리지 못했으면 true 다 — 세션 가드가 세션을 끊는다(T7). 세션 시작 직후와 그 뒤 1초마다 불린다.
+    pub(crate) fn session_banner_is_lost(&mut self) -> bool {
+        match self {
+            // 표시를 그릴 수단이 없는 백엔드는 화면도 잡지 않고 입력도 넣지 않는다 — 지킬 표시가 없다.
+            Self::Unavailable => false,
+            #[cfg(windows)]
+            Self::Windows(desktop) => desktop.session_banner_is_lost(),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => fake.session_banner_lost,
         }
     }
 
     pub(crate) fn lock_desktop(&mut self) {
         match self {
             Self::Unavailable => agent_log!("the desktop was not locked: this build has no way to lock it"),
+            // 잠금은 무인 접속(M2)과 같이 들어온다. M1 의 net 은 유인 세션만 열고, 유인 세션의 정리는 여기까지 오지 않는다.
+            #[cfg(windows)]
+            Self::Windows(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 fake.lock_requested = true;
@@ -105,10 +177,108 @@ impl DesktopBackend {
     pub(crate) fn desktop_is_locked(&mut self) -> bool {
         match self {
             Self::Unavailable => false,
+            // 잠그지 않았으니 잠겼다고 하지 않는다.
+            #[cfg(windows)]
+            Self::Windows(_) => false,
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.lock_requested,
         }
     }
+}
+
+/// 배너의 [끊기]가 눌리면 배너의 창 스레드가 부르는 것.
+#[cfg(windows)]
+type BannerDisconnectClicked = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Windows 의 실제 백엔드.
+#[cfg(windows)]
+pub(crate) struct WindowsDesktop {
+    input: crate::inject_windows::WindowsInputInjector,
+    /// 전경 창의 무결성 수준과 견줄 이 프로세스의 값(§7.5).
+    own_integrity_rid: u32,
+    /// None = 세션 배너를 띄우지 않는 백엔드. 테스트의 `recording_inputs` 뿐이다 — `cargo test` 가 돌 때마다 지금 쓰고 있는
+    /// PC 의 화면에 창이 뜨지 않게 한다. 출하 경로(`new`)는 언제나 Some 이다.
+    on_banner_disconnect_clicked: Option<BannerDisconnectClicked>,
+    /// 떠 있는 배너. 세션 중인데 None 이면 올리지 못한 것이다(`session_banner_is_lost`).
+    banner: Option<crate::banner_windows::SessionBannerWindow>,
+}
+
+#[cfg(windows)]
+impl WindowsDesktop {
+    /// 다른 스레드나 창이 생기기 전에 만든다 — DPI 인식은 프로세스가 좌표를 처음 다루기 전에 선언해야 한다.
+    pub(crate) fn new(on_banner_disconnect_clicked: BannerDisconnectClicked) -> Self {
+        Self::with_input_injector(crate::inject_windows::WindowsInputInjector::sending_to_os(), Some(on_banner_disconnect_clicked))
+    }
+
+    /// 넣을 입력을 `recorded` 에 모으기만 하고 배너를 띄우지 않는 백엔드 — 테스트가 실제 키보드 · 마우스 · 화면을 건드리지 않고
+    /// 세션을 Windows 변환까지 돌린다. 디스플레이 열거와 `control_reach` 는 실제 OS 를 읽는다(읽기만 한다).
+    #[cfg(test)]
+    pub(crate) fn recording_inputs(recorded: std::sync::Arc<std::sync::Mutex<Vec<crate::inject_windows::WindowsInjectedInput>>>) -> Self {
+        Self::with_input_injector(crate::inject_windows::WindowsInputInjector::recording(recorded), None)
+    }
+
+    /// 입력은 기록으로만 가고 **배너는 실제로 뜬다** — 실제 창을 띄우는 #[ignore] 시험만 쓴다.
+    #[cfg(test)]
+    pub(crate) fn recording_inputs_and_showing_the_banner(
+        recorded: std::sync::Arc<std::sync::Mutex<Vec<crate::inject_windows::WindowsInjectedInput>>>,
+        on_banner_disconnect_clicked: BannerDisconnectClicked,
+    ) -> Self {
+        Self::with_input_injector(crate::inject_windows::WindowsInputInjector::recording(recorded), Some(on_banner_disconnect_clicked))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_banner(&self) -> Option<&crate::banner_windows::SessionBannerWindow> {
+        self.banner.as_ref()
+    }
+
+    fn raise_session_banner(&mut self, peer_name: &str, permission: RemotePermission) {
+        let Some(on_banner_disconnect_clicked) = &self.on_banner_disconnect_clicked else { return };
+        // 앞 세션의 배너는 그 세션의 종료 정리가 내렸다. 남아 있다면 그 단계가 패닉으로 끊긴 것이다 — 두 장을 겹쳐 두지 않는다.
+        if let Some(left_over) = self.banner.take() {
+            left_over.lower();
+        }
+        match crate::banner_windows::SessionBannerWindow::raise(peer_name, permission, std::sync::Arc::clone(on_banner_disconnect_clicked)) {
+            Ok(banner) => {
+                agent_log!("the session banner is up");
+                self.banner = Some(banner);
+            }
+            // 세션 가드가 바로 이어 `session_banner_is_lost` 를 묻고 세션을 끝낸다 — 표시 없이 가는 세션은 없다.
+            Err(error) => agent_log!("the session banner was not shown: {error}"),
+        }
+    }
+
+    fn session_banner_is_lost(&mut self) -> bool {
+        if self.on_banner_disconnect_clicked.is_none() {
+            return false;
+        }
+        match &mut self.banner {
+            Some(banner) => banner.watch(),
+            None => true,
+        }
+    }
+
+    fn with_input_injector(input: crate::inject_windows::WindowsInputInjector, on_banner_disconnect_clicked: Option<BannerDisconnectClicked>) -> Self {
+        crate::displays_windows::declare_per_monitor_dpi_awareness();
+        let own_integrity_rid = crate::control_reach_windows::this_process_integrity_rid().unwrap_or_else(|error| {
+            // 시작 검사(`run_remote_agent`)가 같은 값을 읽고 통과한 뒤다. 그래도 못 읽으면 일반 사용자 프로세스의 수준으로 견준다 —
+            // 틀려도 어긋나는 것은 뷰어에 보내는 알림뿐이다.
+            agent_log!("the integrity level of this process could not be read, so elevated windows are judged against a medium level: {error}");
+            crate::control_reach_windows::MEDIUM_INTEGRITY_RID
+        });
+        Self { input, own_integrity_rid, on_banner_disconnect_clicked, banner: None }
+    }
+}
+
+/// 고른 출력의 어댑터가 정하는 후보 순서대로. 출력이 하나도 없으면 빈 목록이다 — 세션 가드가 `noDisplay` 를 알린다.
+#[cfg(windows)]
+fn windows_capture_child_specs(outputs: &[crate::displays_windows::DxgiDisplayOutput], display_id: u32, rung: u8) -> Vec<CaptureChildSpec> {
+    use crate::capture_args::{windows_capture_child_args, windows_capture_encoders_for_adapter, WindowsCaptureSource};
+    let Some(output) = crate::displays_windows::dxgi_output_for_display(outputs, display_id) else { return Vec::new() };
+    let source = WindowsCaptureSource { adapter_index: output.adapter_index, output_index: output.output_index, width: output.desktop_rect.width, height: output.desktop_rect.height };
+    windows_capture_encoders_for_adapter(output.adapter_vendor_id)
+        .iter()
+        .map(|encoder| CaptureChildSpec { encoder_name: encoder.encoder_name(), args: windows_capture_child_args(*encoder, &source, rung) })
+        .collect()
 }
 
 /// 가짜 모드(e2e 용): 입력을 주입하지 않고 파일에 JSON Lines 로 적는다. 받은 입력 이벤트는 와이어 모양 그대로 한 줄씩,
@@ -118,6 +288,10 @@ pub(crate) struct FakeDesktop {
     input_log_path: std::path::PathBuf,
     input_log: std::fs::File,
     lock_requested: bool,
+    /// `control_reach` 의 답. 가짜에는 승격 창도 보안 화면도 없어 늘 "닿는다"다 — 주 루프의 알림 배선을 재는 테스트만 바꾼다.
+    pub(crate) control_reach: DesktopControlReach,
+    /// `session_banner_is_lost` 의 답. 가짜의 세션 표시는 기록 파일의 줄이라 잃을 일이 없다 — 세션 가드의 배선을 재는 테스트만 바꾼다.
+    pub(crate) session_banner_lost: bool,
 }
 
 #[cfg(feature = "fake-agent")]
@@ -125,7 +299,7 @@ impl FakeDesktop {
     pub(crate) fn open(input_log_path: &std::path::Path) -> std::io::Result<Self> {
         // 이어 쓴다 — 도우미는 세션마다 새로 뜨고 e2e 는 한 파일에서 여러 세션을 읽는다.
         let input_log = std::fs::OpenOptions::new().create(true).append(true).open(input_log_path)?;
-        Ok(Self { input_log_path: input_log_path.to_path_buf(), input_log, lock_requested: false })
+        Ok(Self { input_log_path: input_log_path.to_path_buf(), input_log, lock_requested: false, control_reach: DesktopControlReach::Reachable, session_banner_lost: false })
     }
 
     /// 한 줄 = write 한 번. `File` 에는 사용자 공간 버퍼가 없어 이것이 곧 flush 다 — e2e 가 줄이 적히는 즉시 읽는다.
@@ -135,5 +309,41 @@ impl FakeDesktop {
         if let Err(error) = self.input_log.write_all(line.as_bytes()) {
             agent_log!("fake input log {} was not written: {error}", self.input_log_path.display());
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::displays_windows::DxgiDisplayOutput;
+    use gpv_remote_core::pointer::DesktopPixelRect;
+
+    #[test]
+    fn capture_candidates_follow_the_chosen_displays_adapter() {
+        let output = |adapter_index, adapter_vendor_id, output_index, left| DxgiDisplayOutput {
+            adapter_index,
+            adapter_vendor_id,
+            output_index,
+            desktop_rect: DesktopPixelRect { left, top: 0, width: 1920, height: 1080 },
+        };
+        // 내장 패널은 Intel 이, 외장 모니터 둘은 NVIDIA 가 구동하는 노트북
+        let outputs = [output(0, 0x8086, 0, -1920), output(1, 0x10DE, 0, 0), output(1, 0x10DE, 1, 1920)];
+        let names_and_grab = |display_id| -> Vec<(&'static str, String)> {
+            windows_capture_child_specs(&outputs, display_id, 0)
+                .into_iter()
+                .map(|spec| (spec.encoder_name, spec.args.iter().find(|arg| arg.contains("ddagrab=")).cloned().unwrap_or_default()))
+                .collect()
+        };
+        let on_intel = names_and_grab(0);
+        assert_eq!(on_intel.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["h264_qsv", "libx264"]);
+        assert!(on_intel.iter().all(|(_, grab)| grab.starts_with("ddagrab=output_idx=0:")), "{on_intel:?}");
+        let on_nvidia = names_and_grab(2);
+        assert_eq!(on_nvidia.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["h264_nvenc", "libx264"]);
+        assert!(on_nvidia.iter().all(|(_, grab)| grab.starts_with("ddagrab=output_idx=1:")), "{on_nvidia:?}");
+        // 그 어댑터의 장치를 고르는 인자가 같이 간다
+        assert!(windows_capture_child_specs(&outputs, 2, 0).iter().all(|spec| spec.args.iter().any(|arg| arg == "d3d11va=dda:1")));
+        // 사라진 번호는 주 모니터(원점의 출력)로 돌아간다
+        assert_eq!(names_and_grab(9), names_and_grab(1));
+        assert!(windows_capture_child_specs(&[], 0, 0).is_empty());
     }
 }

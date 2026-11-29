@@ -1,6 +1,7 @@
 //! 실제 프로세스 시험. 이 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄워 testsrc2 캡쳐 자식(ffmpeg)을
 //! 돌린다 — 화면을 잡지 않고 입력을 주입하지 않으므로 사용자에게 보이는 것이 없다. ffmpeg 가 없으면 그것을 쓰는
-//! 시나리오를 건너뛰고 그 사실을 출력에 남긴다.
+//! 시나리오를 건너뛰고 그 사실을 출력에 남긴다. 시나리오 둘만 `--fake` 없이(출하되는 실행 경로) 띄운다 — 토큰 검사 모드, 그리고
+//! 캡쳐 도구 없이 · 입력 없이 · 유인 세션으로 돌아 화면을 잡지도 입력을 넣지도 PC 를 잠그지도 않는 세션 하나.
 //!
 //! 프로세스가 사라졌는지는 **살아 있을 때 받아 둔 PID** 로 잰다 — 부모가 죽은 뒤에 "이 부모의 자식"을 세면 정의상 0 이다.
 
@@ -13,10 +14,10 @@ use std::time::{Duration, Instant};
 use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
 use gpv_remote_core::local_frame::{
     decode_local_json_body, encode_local_json_frame, encode_local_version_frame, parse_local_frame_prefix, AgentToNetMessage, LocalFrameKind, LocalHandshake,
-    NetToAgentMessage, LOCAL_FRAME_PREFIX_BYTES,
+    NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, LOCAL_FRAME_PREFIX_BYTES,
 };
 use gpv_remote_core::redacted::Redacted;
-use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 use serde_json::json;
 
 const TEST_APP_VERSION: &str = "0.0.0-test";
@@ -28,7 +29,7 @@ const SILENT_CAPTURE_TOOL_LIFETIME: Duration = Duration::from_secs(30);
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("--child") => std::process::exit(gpv_remote_agent::run_remote_agent(TEST_APP_VERSION, args)),
+        Some("--child") | Some(AGENT_ELEVATED_TOKEN_CHECK_ARG) => std::process::exit(gpv_remote_agent::run_remote_agent(TEST_APP_VERSION, args)),
         Some("--stand-in-net") => stand_in_net(Path::new(&args[1]), Path::new(&args[2])),
         // 도우미가 캡쳐 도구에 넘기는 인자의 머리 — "화면이 멈춰 아무것도 쓰지 않는 캡쳐 자식" 역이다.
         Some("-hide_banner") => {
@@ -37,6 +38,8 @@ fn main() {
         }
         _ => {}
     }
+    the_token_check_mode_answers_with_its_exit_code_and_nothing_else();
+    the_real_backend_lists_displays_without_capturing_or_locking();
     a_capture_child_without_a_first_frame_is_killed_at_the_deadline();
     a_backlog_of_capture_restarts_does_not_delay_session_end();
     // macOS 에는 캡쳐 자식을 도우미와 같이 죽게 하는 수단이 없다(capture_supervisor.rs) — 쓰지 않는 자식은 남는다.
@@ -53,7 +56,96 @@ fn main() {
     closing_the_link_stops_capture_then_ends_the_session(&ffmpeg);
     a_killed_net_still_gets_keys_released_and_the_desktop_locked(&ffmpeg);
     the_capture_child_dies_with_a_killed_agent(&ffmpeg, "ffmpeg", 5);
-    println!("fake_agent_process: 6 scenarios passed");
+    println!("fake_agent_process: 8 scenarios passed");
+}
+
+/// 호스트 net 이 시작할 때 묻는 모드(`--elevated-token-check`). 이 시험은 관리자 권한 없이 돈다 — 답은 "띄워도 된다"(0)이고,
+/// 세션 링크를 열지 않으므로 stdout 에는 `Version` 프레임조차 쓰지 않는다. 승격된 토큰의 답(7)은 여기서 만들 수 없다(UAC 가 필요하다).
+fn the_token_check_mode_answers_with_its_exit_code_and_nothing_else() {
+    let answered = Command::new(std::env::current_exe().unwrap()).arg(AGENT_ELEVATED_TOKEN_CHECK_ARG).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(answered.status.code(), Some(gpv_remote_agent::AGENT_EXIT_OK), "stderr: {}", String::from_utf8_lossy(&answered.stderr));
+    assert!(answered.stdout.is_empty(), "the token check wrote {} bytes to stdout", answered.stdout.len());
+}
+
+/// `--fake` 없이 띄운 도우미 — 출하되는 실행 경로다. 이 PC 의 실제 디스플레이를 세지만 캡쳐 도구를 주지 않아 화면은 잡히지 않고,
+/// 입력은 한 건도 보내지 않는다(**`Inject` 를 더하지 마라 — 이 도우미는 실제 키보드 · 마우스에 넣는다**).
+/// **유인 · 보기 전용 세션이어야 한다**: 무인으로 바꾸면 세션이 끝날 때 도우미가 이 PC 를 잠근다.
+/// Windows 에서는 세션 동안(수십~수백 ms) 주 모니터 위쪽에 실제 세션 배너가 뜬다 — 상대 이름은 "M1b automated test".
+fn the_real_backend_lists_displays_without_capturing_or_locking() {
+    let mut agent = AgentUnderTest::spawn(Command::new(std::env::current_exe().unwrap()).arg("--child"));
+    agent.send(&NetToAgentMessage::SessionStart { label: "M1b automated test".into(), permission: RemotePermission::View, unattended: false });
+    // 실제 백엔드는 세션 동안 1초마다 이 PC 의 데스크톱을 잰다 — 시험 도중 화면이 잠기면(또는 느린 회차라 1초를 넘기면) 그 알림이 낀다
+    let mut agent = SkippingControlReachNotices(agent);
+    let AgentToNetMessage::Displays { displays } = agent.next_message() else { panic!("the first message of a session is not Displays") };
+    println!("  real-backend: {} displays {displays:?}", displays.len());
+    // 배너는 Displays 보다 먼저 올라간다 — 표시 없이 화면을 알리지 않는다
+    #[cfg(windows)]
+    assert_eq!(visible_session_banners_of(agent.0.process.id()), 1, "the real backend shows one session banner for as long as the session lasts");
+    let no_display = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None });
+    match displays.iter().find(|display| display.primary) {
+        Some(primary) => {
+            assert!(cfg!(windows), "only the Windows backend enumerates displays so far");
+            assert_eq!(displays.iter().filter(|display| display.primary).count(), 1, "{displays:?}");
+            assert!(displays.iter().enumerate().all(|(index, display)| display.id == index as u32 && display.width >= 2 && display.height >= 2), "{displays:?}");
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0 });
+            // 후보는 있는데 띄울 도구가 없다
+            assert_eq!(agent.next_message(), AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: None }));
+        }
+        // 실제 백엔드가 없는 OS, 또는 모니터가 없는 기계
+        None => {
+            assert!(displays.is_empty(), "{displays:?}");
+            assert_eq!(agent.next_message(), no_display);
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 });
+            assert_eq!(agent.next_message(), no_display);
+        }
+    }
+    assert_eq!(agent.next_message(), AgentToNetMessage::CaptureExited { code: None });
+    agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
+    assert_eq!(agent.next_message(), AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ViewerLeft });
+    // 정리 보고는 배너를 내린 뒤에 나간다
+    #[cfg(windows)]
+    assert_eq!(visible_session_banners_of(agent.0.process.id()), 0, "the session banner outlived its session");
+    let mut agent = agent.0;
+    agent.to_agent = None;
+    assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
+}
+
+/// 그 프로세스가 띄운, 보이는 세션 배너 창의 수. 클래스 이름과 PID 로 찾는다(읽기만 한다 — 창에 아무것도 보내지 않는다).
+#[cfg(windows)]
+fn visible_session_banners_of(process_id: u32) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, IsWindowVisible};
+    let class_name: Vec<u16> = gpv_remote_agent::AGENT_SESSION_BANNER_WINDOW_CLASS.encode_utf16().chain(Some(0)).collect();
+    let mut banners = 0;
+    let mut window = std::ptr::null_mut();
+    loop {
+        window = unsafe { FindWindowExW(std::ptr::null_mut(), window, class_name.as_ptr(), std::ptr::null()) };
+        if window.is_null() {
+            return banners;
+        }
+        let mut owner_process_id = 0u32;
+        unsafe { GetWindowThreadProcessId(window, &mut owner_process_id) };
+        if owner_process_id == process_id && unsafe { IsWindowVisible(window) } != 0 {
+            banners += 1;
+        }
+    }
+}
+
+/// 실제 백엔드의 도우미가 데스크톱 상태에 따라 끼워 보내는 알림(보안 화면 · 풀림)을 건너뛰고 읽는다.
+struct SkippingControlReachNotices(AgentUnderTest);
+
+impl SkippingControlReachNotices {
+    fn next_message(&self) -> AgentToNetMessage {
+        loop {
+            match self.0.next_message() {
+                AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::SecureDesktop | RemoteHostNoticeKind::ControlRestored, .. }) => {}
+                message => return message,
+            }
+        }
+    }
+
+    fn send(&mut self, message: &NetToAgentMessage) {
+        self.0.send(message);
+    }
 }
 
 /// 뷰어가 캡쳐 재시작을 쏟아부은 뒤 세션이 끝난다. 밀린 재시작을 하나씩 다 하면(자식 kill + spawn 2,000번) net 이 정리를
@@ -143,18 +235,19 @@ impl Drop for AgentUnderTest {
 }
 
 impl AgentUnderTest {
-    /// 도우미를 띄우고 무인 제어 세션과 캡쳐를 시작시킨다.
+    /// 가짜 도우미를 띄우고 무인 제어 세션과 캡쳐를 시작시킨다.
     fn start_session(ffmpeg: &Path, input_log: &Path) -> Self {
-        let mut process = Command::new(std::env::current_exe().unwrap())
-            .args(["--child", "--fake", "--fake-input-log"])
-            .arg(input_log)
-            .arg("--capture-tool")
-            .arg(ffmpeg)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut fake_agent = Command::new(std::env::current_exe().unwrap());
+        fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(input_log).arg("--capture-tool").arg(ffmpeg);
+        let mut agent = Self::spawn(&mut fake_agent);
+        agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 });
+        agent
+    }
+
+    /// 도우미를 띄우고 `Version` 을 보낸다.
+    fn spawn(agent_command: &mut Command) -> Self {
+        let mut process = agent_command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let (frames, from_agent) = mpsc::channel();
         let mut agent_stdout = process.stdout.take().unwrap();
         std::thread::spawn(move || {
@@ -176,9 +269,16 @@ impl AgentUnderTest {
         });
         let mut agent = Self { to_agent: process.stdin.take(), process, from_agent, agent_log_lines };
         agent.to_agent.as_mut().unwrap().write_all(&encode_local_version_frame(TEST_APP_VERSION).unwrap()).unwrap();
-        agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
-        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 });
         agent
+    }
+
+    /// 다음 JSON 메시지(영상 · `Version` 은 넘긴다).
+    fn next_message(&self) -> AgentToNetMessage {
+        loop {
+            if let AgentOutput::Message(message) = self.next_output() {
+                return message;
+            }
+        }
     }
 
     fn send(&mut self, message: &NetToAgentMessage) {

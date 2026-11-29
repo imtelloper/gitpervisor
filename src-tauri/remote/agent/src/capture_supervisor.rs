@@ -244,6 +244,8 @@ impl RunningCaptureChild {
     fn spawn(tool: &Path, spec: &CaptureChildSpec, run: u64, net: NetFrameWriter, events: mpsc::Sender<CaptureSupervisorEvent>) -> io::Result<Self> {
         let child = capture_child_command(tool, &spec.args).spawn()?;
         agent_log!("capture child spawned pid={} encoder={}", child.id(), spec.encoder_name);
+        #[cfg(test)]
+        LAST_SPAWNED_CAPTURE_CHILD_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
         // 여기부터는 실패해도 drop 이 자식을 거둔다.
         let mut running = Self { run, child, output_pump: None };
         let stdout = running.child.stdout.take().ok_or_else(|| io::Error::other("the capture child has no stdout pipe"))?;
@@ -331,21 +333,29 @@ fn kill_child_when_spawning_thread_dies(command: &mut Command) {
     }
 }
 
+/// 테스트가 "살아 있을 때 받아 둔 PID"로 캡쳐 자식을 잰다 — 감독 스레드 밖에서는 자식을 볼 길이 없다.
+#[cfg(test)]
+static LAST_SPAWNED_CAPTURE_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 이 프로세스가 들어간 잡(null = 들어가지 못했다). 닫지 않는다 — 이 프로세스가 (강제로든) 끝나며 마지막 핸들이 닫히는 순간이
+/// "잡이 닫힘"이다. 읽는 곳은 테스트뿐이다(캡쳐 자식이 정말 이 잡 안에 있는가).
+#[cfg(windows)]
+static AGENT_LIFETIME_JOB: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
 /// 도우미가 강제로 죽어도 캡쳐 자식이 남지 않게 한다(§11.4 — M0 V7: 잡이 없으면 정지 화면에서 13초 넘게 남았다).
 /// 자식마다 넣지 않고 **도우미 자신을** 잡에 넣는다: 이후의 자식은 태어날 때부터 잡 안이라, 스폰과 배정 사이에
-/// 도우미가 죽어 자식이 잡 밖에 남는 틈이 없다.
+/// 도우미가 죽어 자식이 잡 밖에 남는 틈이 없다. 캡쳐 자식을 띄우는 길은 이 스레드 하나뿐이라 실제 화면 캡쳐도 같은 잡 안이다.
 #[cfg(windows)]
 fn bind_child_processes_to_agent_lifetime() {
     static BOUND: std::sync::Once = std::sync::Once::new();
-    BOUND.call_once(|| {
-        if let Err(error) = join_kill_on_close_job() {
-            agent_log!("capture children are not bound to this process's lifetime (job object): {error}");
-        }
+    BOUND.call_once(|| match join_kill_on_close_job() {
+        Ok(job) => AGENT_LIFETIME_JOB.store(job, std::sync::atomic::Ordering::SeqCst),
+        Err(error) => agent_log!("capture children are not bound to this process's lifetime (job object): {error}"),
     });
 }
 
 #[cfg(windows)]
-fn join_kill_on_close_job() -> io::Result<()> {
+fn join_kill_on_close_job() -> io::Result<windows_sys::Win32::Foundation::HANDLE> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -369,8 +379,7 @@ fn join_kill_on_close_job() -> io::Result<()> {
             CloseHandle(job);
             return Err(error);
         }
-        // 핸들을 닫지 않는다 — 이 프로세스가 (강제로든) 끝나며 마지막 핸들이 닫히는 순간이 "잡이 닫힘"이다.
-        Ok(())
+        Ok(job)
     }
 }
 
@@ -476,5 +485,166 @@ mod tests {
                 WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None }),
             ]
         );
+    }
+
+    /// 실제 캡쳐 한 번이 남기는 것 — 숫자뿐이다. 프레임은 이 프로세스의 메모리에 있다가 버려진다(디스크에 쓰지 않는다).
+    #[cfg(windows)]
+    struct RealCaptureStatistics {
+        adopted_encoder: String,
+        first_frame_after: Duration,
+        frames: usize,
+        flv_bytes: usize,
+        picture: (u32, u32),
+        codec: String,
+    }
+
+    /// net 으로 나간 바이트를 캡쳐 실행별 FLV(실행마다 파일 머리부터 다시 시작한다)와 메시지로 가른다.
+    #[cfg(windows)]
+    fn written_capture_runs(written: &std::sync::Mutex<Vec<u8>>) -> (Vec<Vec<u8>>, Vec<AgentToNetMessage>) {
+        use gpv_remote_core::flv::flv_chunk_starts_new_file;
+        use gpv_remote_core::local_frame::{decode_local_json_body, parse_local_frame_prefix, LocalFrameKind, LOCAL_FRAME_PREFIX_BYTES};
+        let written = written.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rest = written.as_slice();
+        let (mut runs, mut messages) = (Vec::<Vec<u8>>::new(), Vec::new());
+        while !rest.is_empty() {
+            let (kind, body_len) = parse_local_frame_prefix(rest[..LOCAL_FRAME_PREFIX_BYTES].try_into().unwrap()).unwrap();
+            let body = &rest[LOCAL_FRAME_PREFIX_BYTES..LOCAL_FRAME_PREFIX_BYTES + body_len];
+            match kind {
+                LocalFrameKind::Json => messages.push(decode_local_json_body(body).unwrap()),
+                LocalFrameKind::Video => {
+                    if flv_chunk_starts_new_file(body) {
+                        runs.push(Vec::new());
+                    }
+                    runs.last_mut().expect("capture output does not start with an FLV file header").extend_from_slice(body);
+                }
+            }
+            rest = &rest[LOCAL_FRAME_PREFIX_BYTES + body_len..];
+        }
+        (runs, messages)
+    }
+
+    #[cfg(windows)]
+    fn flv_video_items(flv: &[u8]) -> Vec<FlvVideoItem> {
+        let mut parser = FlvVideoParser::new();
+        parser.feed(flv);
+        let mut items = Vec::new();
+        while let Some(item) = parser.next_item().expect("capture output is FLV video") {
+            items.push(item);
+        }
+        items
+    }
+
+    /// 감독 루프로 실제 화면을 `capture_for` 동안 잡고, 뷰어 net 이 스트림에 거는 검사와 자식 정리를 단언한 뒤 통계를 돌려준다.
+    #[cfg(windows)]
+    fn capture_the_real_screen(tool: &Path, candidates: Vec<CaptureChildSpec>, capture_for: Duration) -> RealCaptureStatistics {
+        use gpv_remote_core::avc::{avc_codec_string, avc_stream_shape, check_avcc_frame_carries_no_parameter_sets};
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+
+        let first_candidate = candidates[0].encoder_name.to_string();
+        let (net, written) = memory_net_writer();
+        let (gave_up, wait_gave_up) = mpsc::channel();
+        let mut supervisor = CaptureSupervisor::spawn_thread(net, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
+        let started = Instant::now();
+        supervisor.start(CaptureRequest { tool: tool.to_path_buf(), candidates });
+        // 5ms 마다 본다 — 적히는 시간은 그만큼 늦을 수 있다.
+        let first_frame_after = loop {
+            let (runs, _) = written_capture_runs(&written);
+            if runs.last().is_some_and(|flv| flv_video_items(flv).iter().any(|item| matches!(item, FlvVideoItem::Frame { .. }))) {
+                break started.elapsed();
+            }
+            assert!(wait_gave_up.try_recv().is_err(), "every encoder candidate failed");
+            assert!(started.elapsed() < Duration::from_secs(15), "no frame within 15 s");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        // 살아 있을 때 핸들을 잡아 둔다 — 끝난 뒤에 PID 로 찾으면 "없다"와 "다른 프로세스가 그 번호를 받았다"를 가르지 못한다.
+        let child_pid = LAST_SPAWNED_CAPTURE_CHILD_PID.load(Ordering::SeqCst);
+        let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, child_pid) };
+        assert!(!child.is_null(), "capture child {child_pid} could not be opened: {}", io::Error::last_os_error());
+        let agent_job = AGENT_LIFETIME_JOB.load(Ordering::SeqCst);
+        assert!(!agent_job.is_null(), "this process did not join its kill-on-close job");
+        let mut in_agent_job = 0;
+        let asked = unsafe { IsProcessInJob(child, agent_job, &mut in_agent_job) };
+        assert!(asked != 0 && in_agent_job != 0, "capture child {child_pid} is outside the kill-on-close job: it would outlive a killed agent");
+
+        std::thread::sleep(capture_for.saturating_sub(started.elapsed()));
+        supervisor.stop_and_wait();
+        let child_state = unsafe { WaitForSingleObject(child, 0) };
+        unsafe { CloseHandle(child) };
+        assert_eq!(child_state, WAIT_OBJECT_0, "capture child {child_pid} was still running after the stop was confirmed");
+
+        let (runs, messages) = written_capture_runs(&written);
+        assert_eq!(messages.last(), Some(&AgentToNetMessage::CaptureExited { code: None }), "{messages:?}");
+        let adopted_encoder = messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail }) => detail.clone(),
+                _ => None,
+            })
+            .unwrap_or(first_candidate);
+        let flv = runs.last().expect("the capture wrote no FLV");
+        let mut items = flv_video_items(flv).into_iter();
+        let Some(FlvVideoItem::AvcConfig(avcc)) = items.next() else { panic!("{adopted_encoder}: the first video tag is not an avcC") };
+        let shape = avc_stream_shape(&avcc).unwrap_or_else(|error| panic!("{adopted_encoder}: the viewer would refuse the avcC: {error}"));
+        let (mut frames, mut last_ts_ms) = (0, None);
+        for item in items {
+            let FlvVideoItem::Frame { keyframe, ts_ms, data } = item else { panic!("{adopted_encoder}: a second avcC in one run") };
+            assert!(keyframe || frames > 0, "{adopted_encoder}: the run does not start with a keyframe");
+            // 뷰어의 디코더는 프레임마다 다른 타임스탬프를 요구한다
+            assert!(last_ts_ms.is_none_or(|last| ts_ms > last), "{adopted_encoder}: frame {frames} has timestamp {ts_ms} after {last_ts_ms:?}");
+            check_avcc_frame_carries_no_parameter_sets(&data, shape.nal_length_bytes).unwrap_or_else(|error| panic!("{adopted_encoder}: the viewer would refuse frame {frames}: {error}"));
+            last_ts_ms = Some(ts_ms);
+            frames += 1;
+        }
+        RealCaptureStatistics {
+            adopted_encoder,
+            first_frame_after,
+            frames,
+            flv_bytes: flv.len(),
+            picture: (shape.picture.width, shape.picture.height),
+            codec: avc_codec_string(&avcc).unwrap(),
+        }
+    }
+
+    /// 주 모니터를 품질 단마다, 후보 목록 그대로 한 번 · 마지막 후보(x264)만으로 한 번 잡는다(여섯 번 × 2.5초).
+    /// 화면이 실제로 이 프로세스의 메모리를 지나가므로 평소에는 돌지 않는다: `cargo test -p gpv-remote-agent -- --ignored --nocapture the_real_primary_display`
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "captures the real screen"]
+    fn the_real_primary_display_is_captured_as_flv_the_viewer_accepts() {
+        use crate::desktop_backend::DesktopBackend;
+        const CAPTURE_FOR: Duration = Duration::from_millis(2_500);
+        const HARDWARE_FPS_BY_RUNG: [usize; 3] = [60, 30, 15];
+        let ffmpeg = std::env::var_os("GPV_REMOTE_TEST_FFMPEG").map_or_else(|| PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"), PathBuf::from);
+        assert!(ffmpeg.is_file(), "no ffmpeg at {} (set GPV_REMOTE_TEST_FFMPEG to its path)", ffmpeg.display());
+        // 세션을 열지 않는다(디스플레이 열거와 캡쳐 인자만 쓴다) — 배너가 뜨지 않으니 [끊기]도 눌리지 않는다
+        let mut backend = DesktopBackend::for_this_os(|| {});
+        let displays = backend.displays();
+        let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary display among {displays:?}"));
+        println!("  capturing display {} of {}: {}x{}", primary.id, displays.len(), primary.width, primary.height);
+        for rung in 0..=2u8 {
+            let software_only: Vec<_> = backend.capture_child_specs(primary.id, rung).into_iter().filter(|spec| spec.encoder_name == "libx264").collect();
+            for candidates in [backend.capture_child_specs(primary.id, rung), software_only] {
+                let candidate_names: Vec<&str> = candidates.iter().map(|spec| spec.encoder_name).collect();
+                let run = capture_the_real_screen(&ffmpeg, candidates, CAPTURE_FOR);
+                println!(
+                    "  rung {rung} {candidate_names:?} -> {}: first frame after {:?}, {} frames, {} bytes of FLV, {}x{} {}",
+                    run.adopted_encoder, run.first_frame_after, run.frames, run.flv_bytes, run.picture.0, run.picture.1, run.codec
+                );
+                // 열거한 크기가 물리 픽셀이 아니면(DPI 인식 선언이 빠지면) 여기서 어긋난다 — ddagrab 은 언제나 물리 픽셀을 낸다
+                assert_eq!(run.picture, crate::capture_args::capture_frame_size(primary.width, primary.height, rung), "rung {rung} {}", run.adopted_encoder);
+                // 고정 fps 후보는 화면이 멈춰 있어도 프레임을 낸다 — 첫 프레임 뒤 남은 시간의 절반은 채워야 한다. x264 는 화면이 변할 때만 낸다.
+                let least_frames = if run.adopted_encoder == "libx264" {
+                    1
+                } else {
+                    HARDWARE_FPS_BY_RUNG[usize::from(rung)] * CAPTURE_FOR.saturating_sub(run.first_frame_after).as_millis() as usize / 1_000 / 2
+                };
+                assert!(run.frames >= least_frames.max(1), "rung {rung} {}: {} frames, expected at least {least_frames}", run.adopted_encoder, run.frames);
+            }
+        }
     }
 }

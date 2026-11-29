@@ -22,8 +22,9 @@ pub mod viewer;
 use std::path::PathBuf;
 
 use gpv_remote_core::host_address::encode_viewer_id;
+use gpv_remote_core::local_frame::REMOTE_NET_EXIT_ELEVATED_TOKEN;
 
-use crate::host_agent_link::{child_agent_launcher, HostAgentCommandLine};
+use crate::host_agent_link::{ask_agent_whether_token_is_elevated, child_agent_launcher, HostAgentCommandLine, HostTokenCheck};
 use crate::host_runtime::{run_host_net, HostNetOptions};
 use crate::net_endpoint::{load_or_create_secret_key_file, RelayCertificateTrust};
 use crate::viewer::{run_viewer_net, ViewerNetOptions};
@@ -35,6 +36,18 @@ pub const REMOTE_NET_EXIT_FAILURE: i32 = 1;
 pub const REMOTE_NET_EXIT_USAGE: i32 = 2;
 /// 로컬 링크 상대(GUI)의 앱 버전이 다르다(§8.5).
 pub const REMOTE_NET_EXIT_VERSION_MISMATCH: i32 = 3;
+// 4 = `gpv_remote_core::local_frame::REMOTE_NET_EXIT_ELEVATED_TOKEN`(승격된 토큰이라 호스트 모드를 시작하지 않았다) — GUI 도 읽는 값이라 core 에 있다.
+
+/// 호스트 모드를 시작하지 않는 이유(종료 코드 · stderr 에 적을 문구). None = 시작한다.
+/// 승격된 토큰으로는 받지 않는다(설계서 §7.5): GUI 를 관리자 권한으로 띄운 김에 인터넷 바이트를 파싱하는 이 프로세스와 입력을 넣는
+/// 도우미가 관리자 권한을 얻는 길을 막는다. 답을 못 들은 경우도 시작하지 않는다 — 그 도우미로는 어차피 세션을 열 수 없다.
+fn host_start_refusal(token_check: HostTokenCheck) -> Option<(i32, String)> {
+    match token_check {
+        HostTokenCheck::NotElevated => None,
+        HostTokenCheck::Elevated => Some((REMOTE_NET_EXIT_ELEVATED_TOKEN, "host mode does not start with an elevated token: start Gitpervisor without administrator rights".to_string())),
+        HostTokenCheck::Unanswered(why) => Some((REMOTE_NET_EXIT_FAILURE, format!("host mode does not start: {why}"))),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteNetCommand {
@@ -151,6 +164,13 @@ pub fn run_remote_net(app_version: &str, args: Vec<String>) -> i32 {
                 REMOTE_NET_EXIT_FAILURE
             }
         };
+    }
+    // 키 파일도 소켓도 건드리기 전에 본다
+    if let RemoteNetCommand::Host { agent_exe, .. } = &command {
+        if let Some((exit_code, refusal)) = host_start_refusal(ask_agent_whether_token_is_elevated(agent_exe)) {
+            eprintln!("remote-net: {refusal}");
+            return exit_code;
+        }
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
@@ -299,6 +319,28 @@ mod tests {
             assert!(error.starts_with("unknown argument: --dev-"), "{args:?} → {error}");
             assert_eq!(run_remote_net("0.0.0", args.iter().map(|arg| arg.to_string()).collect()), REMOTE_NET_EXIT_USAGE);
         }
+    }
+
+    #[test]
+    fn host_mode_does_not_start_with_an_elevated_token_or_an_agent_that_cannot_say() {
+        use crate::host_agent_link::host_token_check_from_agent_exit;
+        use gpv_remote_core::local_frame::AGENT_EXIT_ELEVATED_TOKEN;
+        assert_eq!(host_start_refusal(host_token_check_from_agent_exit(Some(0))), None);
+        let (exit_code, refusal) = host_start_refusal(host_token_check_from_agent_exit(Some(AGENT_EXIT_ELEVATED_TOKEN))).unwrap();
+        assert_eq!(exit_code, REMOTE_NET_EXIT_ELEVATED_TOKEN);
+        assert!(refusal.contains("elevated token"), "{refusal}");
+        // 모르는 종료 코드 · 죽은 도우미는 "승격되지 않았다"가 아니다
+        for unanswered in [Some(1), Some(101), None] {
+            assert_eq!(host_start_refusal(host_token_check_from_agent_exit(unanswered)).map(|(exit_code, _)| exit_code), Some(REMOTE_NET_EXIT_FAILURE), "{unanswered:?}");
+        }
+
+        // 실제 시작 경로: 물어볼 도우미가 없으면 상태 폴더도 만들지 않고 끝난다
+        let dir = crate::host_peers::scratch_state_dir("host-token-check");
+        let state_dir = dir.join("state");
+        let args = ["--host", "--state-dir", &state_dir.to_string_lossy(), "--agent-exe", &dir.join("no-such-agent").to_string_lossy()].map(str::to_string).to_vec();
+        assert_eq!(run_remote_net("0.0.0", args), REMOTE_NET_EXIT_FAILURE);
+        assert!(!state_dir.exists(), "host mode touched its state before the token check");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

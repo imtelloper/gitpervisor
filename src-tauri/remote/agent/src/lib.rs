@@ -4,18 +4,19 @@
 //! 프로세스가 인터넷 바이트를 파싱하지 않게 하려는 것이라, 상대는 같은 PC 의 호스트 net 하나뿐이다.
 //!
 //! 스레드: **주 스레드가 세션 상태를 혼자 갖고** 이벤트를 하나씩 처리한다(net 메시지 · 링크 끊김 · 종료 신호 · 패닉 ·
-//! 캡쳐 포기). 그래서 세션 종료 정리는 계기가 무엇이든 한 곳에서 한 번만 돈다(§11.1). 비동기 런타임은 쓰지 않는다 —
-//! 블로킹 읽기 스레드(net stdin · 캡쳐 자식 stdout)와 감독 스레드 하나로 충분하다.
+//! 캡쳐 포기 · 세션 배너의 [끊기]). 그래서 세션 종료 정리는 계기가 무엇이든 한 곳에서 한 번만 돈다(§11.1). 비동기 런타임은
+//! 쓰지 않는다 — 블로킹 읽기 스레드(net stdin · 캡쳐 자식 stdout) · 감독 스레드 하나 · 세션 동안의 배너 창 스레드로 충분하다.
 
 use std::io::{self, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
 
 use gpv_remote_core::local_frame::{
     check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, encode_local_video_frame, parse_local_frame_prefix,
-    AgentToNetMessage, LocalFrameError, LocalFrameKind, NetToAgentMessage, LOCAL_FRAME_PREFIX_BYTES,
+    AgentToNetMessage, LocalFrameError, LocalFrameKind, NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, AGENT_EXIT_ELEVATED_TOKEN, LOCAL_FRAME_PREFIX_BYTES,
 };
 
 /// `eprintln!` 은 stderr 가 끊기면 패닉한다. net 이 죽은 뒤(도우미의 stderr 가 net 이 쥔 파이프일 때)가 바로 세션 종료
@@ -26,11 +27,23 @@ macro_rules! agent_log {
     };
 }
 
-// 인자를 조립할 후보가 가짜 하나뿐이다 — 실제 후보가 생기는 M1b 에서 이 cfg 를 넓힌다.
-#[cfg(feature = "fake-agent")]
+// 세션 배너를 그리는 백엔드는 아직 Windows 뿐이다 — 다른 OS 의 배너가 생기면 문구(banner_text)의 cfg 를 푼다.
+#[cfg(windows)]
+mod banner_text;
+#[cfg(windows)]
+mod banner_windows;
+// 인자를 조립할 후보가 있는 빌드에만: 가짜(testsrc2)와 Windows(ddagrab).
+#[cfg(any(windows, feature = "fake-agent"))]
 mod capture_args;
 mod capture_supervisor;
+mod control_reach;
+#[cfg(windows)]
+mod control_reach_windows;
 mod desktop_backend;
+#[cfg(windows)]
+mod displays_windows;
+#[cfg(windows)]
+mod inject_windows;
 mod session_guard;
 
 use capture_supervisor::CaptureSupervisor;
@@ -48,8 +61,13 @@ pub const AGENT_EXIT_LINK_BROKEN: i32 = 4;
 pub const AGENT_EXIT_TERMINATED: i32 = 5;
 /// 가짜 입력 기록 파일을 못 열었거나 스레드를 못 띄웠다.
 pub const AGENT_EXIT_STARTUP_FAILED: i32 = 6;
+// 7 = `gpv_remote_core::local_frame::AGENT_EXIT_ELEVATED_TOKEN`(승격된 토큰이라 시작을 거부했다) — net 도 읽는 값이라 core 에 있다.
 /// 어느 스레드든 패닉했다 — 세션을 정리하고 끝났다(Rust 의 패닉 종료 코드와 같은 값).
 pub const AGENT_EXIT_PANICKED: i32 = 101;
+
+/// Windows 세션 배너 창의 클래스 이름. 시험과 검증 도구가 이 이름(과 도우미의 PID)으로 배너 창을 찾는다.
+#[cfg(windows)]
+pub const AGENT_SESSION_BANNER_WINDOW_CLASS: &str = "GpvRemoteSessionBanner";
 
 /// 주 루프가 아직 꺼내지 않은 net 메시지의 상한. 읽기 스레드는 세션의 끝을 바로 보려고 주 루프를 기다리지 않고 읽으므로,
 /// 상한이 없으면 뷰어가 일으킨 캡쳐 재시작이 처리 속도(자식 kill + spawn)보다 빨리 와서 끝없이 쌓인다. 넘기면 링크가
@@ -68,17 +86,34 @@ fn write_agent_log(message: std::fmt::Arguments) {
 /// `--child [--capture-tool <path>]`: stdin 으로 `NetToAgentMessage` 프레임을 받고 stdout 으로 `AgentToNetMessage`
 /// 프레임과 Video 프레임(캡쳐 자식 stdout 의 FLV 조각 그대로)을 낸다. stdin EOF 면 세션을 정리하고 끝난다.
 /// 피처 `fake-agent` 가 켜진 빌드만 `--fake --fake-input-log <file>` 을 안다.
+///
+/// `--elevated-token-check`(이 인자 하나만): 자식 모드로 떠도 되는 토큰인지만 답하고 끝난다 — 호스트 net 이 시작할 때 묻는다.
 pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
-    let options = match parse_agent_args(&args) {
-        Ok(options) => options,
-        Err(problem) => {
-            agent_log!("{problem}");
-            return AGENT_EXIT_BAD_ARGS;
+    // 토큰 검사는 그 인자 하나일 때만의 모드다 — 자식 모드의 인자와 섞이면 모르는 인자로 끝난다.
+    let token_check_only = args.len() == 1 && args[0] == AGENT_ELEVATED_TOKEN_CHECK_ARG;
+    let options = if token_check_only {
+        None
+    } else {
+        match parse_agent_args(&args) {
+            Ok(options) => Some(options),
+            Err(problem) => {
+                agent_log!("{problem}");
+                return AGENT_EXIT_BAD_ARGS;
+            }
         }
     };
+    // 가짜 도우미도 같이 거부한다 — 가르면 dev 와 e2e 가 출하 경로와 다른 시작을 잰다.
+    if let Some(refusal) = agent_child_mode_refusal() {
+        agent_log!("the agent does not run in child mode: {refusal}. An elevated agent would let the remote side control elevated windows — start Gitpervisor without administrator rights");
+        return AGENT_EXIT_ELEVATED_TOKEN;
+    }
+    let Some(options) = options else { return AGENT_EXIT_OK };
+    let (events, incoming) = mpsc::channel();
+    let backlog = Arc::new(NetInputBacklog::default());
+    let on_banner_disconnect_clicked = session_banner_disconnect_poster(events.clone(), Arc::clone(&backlog));
     #[cfg(feature = "fake-agent")]
     let backend = match &options.fake_input_log {
-        None => DesktopBackend::Unavailable,
+        None => DesktopBackend::for_this_os(on_banner_disconnect_clicked),
         Some(input_log) => match desktop_backend::FakeDesktop::open(input_log) {
             Ok(fake) => DesktopBackend::Fake(fake),
             Err(error) => {
@@ -88,17 +123,16 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
         },
     };
     #[cfg(not(feature = "fake-agent"))]
-    let backend = DesktopBackend::Unavailable;
+    let backend = DesktopBackend::for_this_os(on_banner_disconnect_clicked);
     if matches!(backend, DesktopBackend::Unavailable) {
         agent_log!("this build has no desktop backend for this OS yet: sessions get no video and input is dropped");
     }
 
-    let (events, incoming) = mpsc::channel();
     // 다른 스레드를 띄우기 전에 부른다 — 이후의 스레드가 막힌 신호 마스크를 물려받아야 한다.
     #[cfg(unix)]
     watch_termination_signals(events.clone());
     post_panics_to_agent_loop(events.clone());
-    serve_net_link(app_version, io::stdin(), NetFrameWriter::new(Box::new(io::stdout())), backend, options.capture_tool, events, incoming)
+    serve_net_link(app_version, io::stdin(), NetFrameWriter::new(Box::new(io::stdout())), backend, options.capture_tool, events, incoming, backlog)
 }
 
 #[derive(Debug)]
@@ -107,6 +141,19 @@ struct AgentChildOptions {
     /// Some = 가짜 모드.
     #[cfg(feature = "fake-agent")]
     fake_input_log: Option<PathBuf>,
+}
+
+/// 자식 모드의 도우미가 이 토큰으로 떠도 되는가(§7.5). None = 된다.
+fn agent_child_mode_refusal() -> Option<String> {
+    #[cfg(windows)]
+    {
+        control_reach_windows::child_mode_token_refusal(&control_reach_windows::this_process_integrity_rid())
+    }
+    // 다른 OS 에는 실제 백엔드가 아직 없다 — 넣을 입력이 없으니 가릴 토큰도 없다.
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// 모르는 인자는 조용히 넘기지 않는다 — 피처가 꺼진 빌드가 `--fake` 를 받으면 여기서 끝난다.
@@ -186,6 +233,20 @@ enum AgentLoopEvent {
     TerminationSignal,
     /// 주 스레드가 아닌 스레드의 패닉(패닉 훅이 보낸다).
     Panicked,
+    /// 이 PC 앞의 사람이 세션 배너의 [끊기]를 눌렀다(배너의 창 스레드가 보낸다). 쉬고 있던 루프를 깨우는 것이 일이다 — 끊으라는
+    /// 요청 자체는 `NetInputBacklog::banner_disconnect_clicked` 에 서 있다.
+    SessionBannerDisconnectClicked,
+}
+
+/// 세션 배너의 [끊기]가 주 루프에 닿는 길. 배너의 창 스레드에서 불린다 — 표시를 세우고 루프를 깨우기만 하고, 세션을 끝내는 것은
+/// 주 루프다(세션 상태는 주 스레드 혼자 갖는다). 세션이 바뀐 직후에 닿은 늦은 클릭은 새 세션을 끊는다 — 끊는 쪽이 안전한 쪽이라
+/// 가리지 않는다.
+fn session_banner_disconnect_poster(events: mpsc::Sender<AgentLoopEvent>, backlog: Arc<NetInputBacklog>) -> impl Fn() + Send + Sync + 'static {
+    move || {
+        backlog.banner_disconnect_clicked.store(true, Ordering::SeqCst);
+        // 주 루프가 이미 끝났으면 프로세스가 내려가는 중이다 — 끊을 세션이 없다.
+        let _ = events.send(AgentLoopEvent::SessionBannerDisconnectClicked);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,14 +256,18 @@ enum NetLinkClose {
     Unreadable,
 }
 
-/// 읽기 스레드가 주 루프보다 얼마나 앞서 있는가. 세션의 끝이 밀린 일 뒤에 줄 서면, net 이 정리를 기다리는 기한
-/// (`AGENT_SESSION_END_TIMEOUT_MS` 3초) 안에 눌린 키 해제가 돌지 못한 채 도우미가 강제 종료된다(T17).
+/// 세션의 끝이 대기열의 밀린 일을 앞지르게 하는 표시들. 읽기 스레드가 주 루프보다 얼마나 앞서 있는가: 세션의 끝이 밀린 일 뒤에
+/// 줄 서면, net 이 정리를 기다리는 기한(`AGENT_SESSION_END_TIMEOUT_MS` 3초) 안에 눌린 키 해제가 돌지 못한 채 도우미가 강제
+/// 종료된다(T17).
 #[derive(Default)]
 struct NetInputBacklog {
     /// 읽기 스레드가 본 마지막 `SessionEnd` 가 net 메시지 몇 번째인가(1부터). 본 적 없으면 0, 링크가 닫혔으면 usize::MAX.
     last_session_end_at: AtomicUsize,
     /// 주 루프가 꺼낸 net 메시지 수.
     messages_taken: AtomicUsize,
+    /// 세션 배너의 [끊기]가 눌렸다. 같은 이유로 여기에 둔다 — 이 PC 앞의 사람이 누른 끊기가 뷰어가 쌓아 놓은 일 뒤에 줄 서면
+    /// 그동안 원격 조작이 이어진다. 주 루프가 다음 일을 하기 전에 본다.
+    banner_disconnect_clicked: AtomicBool,
 }
 
 /// 세션의 끝이 대기열 뒤에 와 있으면 하지 않고 넘기는 일인가. 끝나는 세션의 화면을 다시 잡거나 입력을 더 넣을 이유가 없고,
@@ -223,6 +288,7 @@ fn serve_net_link(
     capture_tool: Option<PathBuf>,
     events: mpsc::Sender<AgentLoopEvent>,
     incoming: mpsc::Receiver<AgentLoopEvent>,
+    backlog: Arc<NetInputBacklog>,
 ) -> i32 {
     if let Err(error) = net.send_version(app_version) {
         agent_log!("the version frame was not written to net: {error}");
@@ -241,7 +307,6 @@ fn serve_net_link(
         }
     };
     let our_version = app_version.to_string();
-    let backlog = Arc::new(NetInputBacklog::default());
     let reader_backlog = Arc::clone(&backlog);
     let net_reader = std::thread::Builder::new().name("gpv-agent-net-input".into()).spawn(move || {
         let close = read_net_frames(&our_version, net_input, &events, &reader_backlog);
@@ -266,7 +331,19 @@ fn serve_net_link(
 
 fn run_agent_event_loop(guard: &mut SessionGuard, incoming: &mpsc::Receiver<AgentLoopEvent>, backlog: &NetInputBacklog) -> i32 {
     loop {
-        match incoming.recv() {
+        // 세션 동안에는 이벤트가 없어도 깨어난다 — 세션 배너가 제자리에 보이는지 보고(§5.4), 입력이 닿지 않는 상태(승격 창 ·
+        // 보안 화면)를 재서 뷰어에 알린다(§7.5).
+        let event = match guard.desktop_probe_due_at() {
+            None => incoming.recv().map_err(|mpsc::RecvError| mpsc::RecvTimeoutError::Disconnected),
+            Some(due_at) => incoming.recv_timeout(due_at.saturating_duration_since(Instant::now())),
+        };
+        // 배너의 [끊기]는 밀린 일 뒤에 줄 서지 않는다 — 방금 꺼낸 일보다 먼저 세션을 끝낸다(`NetInputBacklog`). 정리한 뒤에도 루프는
+        // 돈다: net 이 청하지 않은 `SessionEnded { hostStopped }` 를 받아 뷰어에 `Bye` 를 보내고 링크를 닫는다.
+        if backlog.banner_disconnect_clicked.swap(false, Ordering::SeqCst) {
+            guard.end_session(SessionEndTrigger::HostDisconnectedAtBanner);
+        }
+        match event {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(AgentLoopEvent::FromNet(message)) => {
                 let position = backlog.messages_taken.fetch_add(1, Ordering::SeqCst) + 1;
                 if position < backlog.last_session_end_at.load(Ordering::SeqCst) && net_message_yields_to_session_end(&message) {
@@ -275,6 +352,8 @@ fn run_agent_event_loop(guard: &mut SessionGuard, incoming: &mpsc::Receiver<Agen
                 guard.on_net_message(message);
             }
             Ok(AgentLoopEvent::CaptureGaveUp { request_id }) => guard.on_capture_gave_up(request_id),
+            // 위에서 끝냈다 — 이 이벤트는 쉬고 있던 루프를 깨우려고 온 것이다.
+            Ok(AgentLoopEvent::SessionBannerDisconnectClicked) => {}
             Ok(AgentLoopEvent::NetLinkClosed(close)) => {
                 guard.end_session(SessionEndTrigger::NetLinkLost);
                 return match close {
@@ -292,11 +371,13 @@ fn run_agent_event_loop(guard: &mut SessionGuard, incoming: &mpsc::Receiver<Agen
                 return AGENT_EXIT_PANICKED;
             }
             // 보내는 쪽이 전부 사라졌다 — 읽기 스레드도 없다는 뜻이라 링크가 끊긴 것과 같다.
-            Err(mpsc::RecvError) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 guard.end_session(SessionEndTrigger::NetLinkLost);
                 return AGENT_EXIT_LINK_BROKEN;
             }
         }
+        // 입력이 끊이지 않고 오면 위의 기한이 차지 않는다 — 이벤트를 처리한 뒤에도 때가 됐는지 본다.
+        guard.probe_desktop_if_due(Instant::now());
     }
 }
 
@@ -512,7 +593,7 @@ mod tests {
     fn serve_net_bytes(our_version: &str, net_bytes: Vec<u8>, backend: DesktopBackend) -> (i32, Vec<WrittenNetFrame>) {
         let (net, written) = memory_net_writer();
         let (events, incoming) = mpsc::channel();
-        let exit_code = serve_net_link(our_version, io::Cursor::new(net_bytes), net, backend, None, events, incoming);
+        let exit_code = serve_net_link(our_version, io::Cursor::new(net_bytes), net, backend, None, events, incoming, Arc::new(NetInputBacklog::default()));
         (exit_code, written_net_frames(&written))
     }
 
@@ -547,6 +628,14 @@ mod tests {
         assert_eq!(parse(&[]).unwrap_err(), "expected --child");
         assert_eq!(parse(&["--child", "--launcher"]).unwrap_err(), "unknown argument: --launcher");
         assert_eq!(parse(&["--child", "--capture-tool"]).unwrap_err(), "--capture-tool needs a path");
+        // 토큰 검사는 그 인자 하나일 때만의 모드다 — 자식 모드의 인자와 섞이면 모르는 인자다
+        assert_eq!(parse(&["--child", AGENT_ELEVATED_TOKEN_CHECK_ARG]).unwrap_err(), "unknown argument: --elevated-token-check");
+        assert_eq!(run_remote_agent("0.0.0", vec![AGENT_ELEVATED_TOKEN_CHECK_ARG.to_string(), "--child".to_string()]), AGENT_EXIT_BAD_ARGS);
+        assert_eq!(
+            run_remote_agent("0.0.0", vec![AGENT_ELEVATED_TOKEN_CHECK_ARG.to_string()]),
+            AGENT_EXIT_OK,
+            "the agent refuses an elevated token — run these tests without administrator rights"
+        );
         #[cfg(not(feature = "fake-agent"))]
         {
             // 피처가 꺼진 빌드는 dev 플래그를 모른다 — 조용히 무시하지 않고 끝난다
@@ -710,6 +799,45 @@ mod tests {
 
     #[cfg(feature = "fake-agent")]
     #[test]
+    fn the_banners_disconnect_click_ends_the_session_as_stopped_on_the_host_and_the_loop_goes_on() {
+        use serde_json::json;
+        let input_log = TempFakeInputLog::new("banner-disconnect");
+        let (net, written) = memory_net_writer();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+        let mut guard = SessionGuard::new(fake_backend(&input_log), capture, None, net);
+        let (events, incoming) = mpsc::channel();
+        let backlog = Arc::new(NetInputBacklog::default());
+        // 배너의 창 스레드가 부르는 것 그대로
+        let click_disconnect = session_banner_disconnect_poster(events.clone(), Arc::clone(&backlog));
+        let inject = |code: &str| NetToAgentMessage::Inject { events: Redacted::new(vec![key(code, true)]) };
+        // 클릭이 오기 전에 처리된 것: 세션이 열렸고(= 배너가 떴고) Ctrl 이 눌려 있다
+        guard.on_net_message(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false });
+        guard.on_net_message(inject("ControlLeft"));
+        // 뷰어가 쌓아 놓은 일이 대기열에 있는 채로 [끊기]가 눌린다 — 그 일들을 하나씩 다 한 뒤에야 끊으면 그동안 원격 조작이 이어진다
+        events.send(AgentLoopEvent::FromNet(inject("KeyA"))).unwrap();
+        events.send(AgentLoopEvent::FromNet(inject("KeyB"))).unwrap();
+        click_disconnect();
+        // 한 번 더 눌린 [끊기]는 할 일이 없다
+        click_disconnect();
+        events.send(AgentLoopEvent::NetLinkClosed(NetLinkClose::Eof)).unwrap();
+        // 클릭에서 루프가 끝나지 않는다 — net 이 `SessionEnded` 를 듣고 링크를 닫을 때 끝난다
+        assert_eq!(run_agent_event_loop(&mut guard, &incoming, &backlog), AGENT_EXIT_OK);
+        // 밀려 있던 A · B 는 눌리지 않았다
+        assert_eq!(
+            input_log.lines()[1..],
+            [
+                json!({ "t": "key", "code": "ControlLeft", "down": true, "repeat": false }),
+                json!({ "marker": "releaseAll", "released": [{ "t": "key", "code": "ControlLeft", "down": false, "repeat": false }] }),
+                json!({ "marker": "sessionEnd", "reason": "hostStopped" }),
+            ]
+        );
+        // 정리 보고는 한 번이고 사유는 "이 PC 에서 끊음"이다 — net 이 그 사유로 뷰어에 Bye 를 보낸다
+        let ended: Vec<_> = written_net_frames(&written).into_iter().filter(|frame| matches!(frame, WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { .. }))).collect();
+        assert_eq!(ended, [WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::HostStopped })]);
+    }
+
+    #[cfg(feature = "fake-agent")]
+    #[test]
     fn work_queued_ahead_of_a_session_end_gives_way_to_it() {
         use serde_json::json;
         let input_log = TempFakeInputLog::new("end-overtakes-backlog");
@@ -761,6 +889,43 @@ mod tests {
         let ended = |reason| WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason });
         // CaptureStart 가 돌았으면 CaptureToolMissing · CaptureExited 가 끼어 있다
         assert_eq!(written_net_frames(&written), [displays(), ended(RemoteSessionEndReason::ViewerLeft), displays(), ended(RemoteSessionEndReason::ConnectionLost)]);
+    }
+
+    /// 주 루프가 세션 동안 스스로 깨어나 입력이 닿는지 잰다 — 이벤트가 없을 때도, 입력이 끊이지 않고 올 때도.
+    #[cfg(feature = "fake-agent")]
+    #[test]
+    fn control_reach_is_probed_while_a_session_idles_and_while_input_keeps_coming() {
+        use std::time::Duration;
+        let elevated_window_notices = |written: &Mutex<Vec<u8>>| written_net_frames(written).iter().filter(|frame| **frame == notice(RemoteHostNoticeKind::ElevatedWindow)).count();
+        for input_keeps_coming in [false, true] {
+            let input_log = TempFakeInputLog::new(&format!("control-reach-probe-{input_keeps_coming}"));
+            let mut fake = desktop_backend::FakeDesktop::open(&input_log.0).unwrap();
+            fake.control_reach = control_reach::DesktopControlReach::ElevatedWindowInFront;
+            let (net, written) = memory_net_writer();
+            let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+            let mut guard = SessionGuard::new(DesktopBackend::Fake(fake), capture, None, net);
+            let (events, incoming) = mpsc::channel();
+            events.send(AgentLoopEvent::FromNet(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false })).unwrap();
+            let feeder_written = Arc::clone(&written);
+            let feeder = std::thread::spawn(move || {
+                // 알림이 나갈 때까지만 링크를 열어 둔다. 안 나가면 기한에 닫는다 — 아래 단언이 0 을 본다
+                let give_up_at = Instant::now() + Duration::from_secs(10);
+                while elevated_window_notices(&feeder_written) == 0 && Instant::now() < give_up_at {
+                    if input_keeps_coming {
+                        events.send(AgentLoopEvent::FromNet(NetToAgentMessage::Inject { events: Redacted::new(vec![RemoteInputEvent::Move { x: 1, y: 1 }]) })).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                events.send(AgentLoopEvent::NetLinkClosed(NetLinkClose::Eof)).unwrap();
+            });
+            let started = Instant::now();
+            assert_eq!(run_agent_event_loop(&mut guard, &incoming, &NetInputBacklog::default()), AGENT_EXIT_OK);
+            feeder.join().unwrap();
+            // 같은 상태를 잴 때마다 다시 보내지 않는다
+            assert_eq!(elevated_window_notices(&written), 1, "input_keeps_coming={input_keeps_coming}");
+            // 첫 측정은 세션 시작에서 한 간격 뒤다
+            assert!(started.elapsed() >= Duration::from_millis(control_reach::CONTROL_REACH_PROBE_INTERVAL_MS - 100), "{:?}", started.elapsed());
+        }
     }
 
     #[test]

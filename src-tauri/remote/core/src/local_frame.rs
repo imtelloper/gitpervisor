@@ -113,6 +113,15 @@ pub fn check_local_version(first_frame_body: &[u8], ours: &str) -> Result<(), Lo
     Ok(())
 }
 
+/// 도우미 실행 파일에 이 인자 하나만 주면 "이 토큰으로 자식 모드를 띄워도 되는가"만 답하고 끝난다 — 종료 코드 0 = 된다,
+/// `AGENT_EXIT_ELEVATED_TOKEN` = 승격된 토큰이라 안 된다(§7.5). 호스트 net 이 시작할 때 묻는다: net 은 OS API 를 부르지 않고
+/// (unsafe 금지), 도우미는 net 의 자식이라 같은 토큰을 물려받는다 — 도우미의 답이 곧 net 자신의 답이다.
+pub const AGENT_ELEVATED_TOKEN_CHECK_ARG: &str = "--elevated-token-check";
+/// 도우미가 승격된 토큰으로 떠서 시작을 거부했다(자식 모드 · 위 검사 모드 공통).
+pub const AGENT_EXIT_ELEVATED_TOKEN: i32 = 7;
+/// 호스트 net 이 같은 이유로 시작을 거부했다 — GUI 가 종료 코드로 사유를 가른다.
+pub const REMOTE_NET_EXIT_ELEVATED_TOKEN: i32 = 4;
+
 /// 호스트 net → 도우미. **이 일곱뿐이다** — 배너를 내리거나 잠금을 건너뛰게 하는 명령은 없다(§5.4, §11.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
@@ -136,7 +145,8 @@ pub enum AgentToNetMessage {
     Notice(RemoteHostNotice),
     CaptureExited { code: Option<i32> },
     /// 세션 종료 정리가 끝났다. `reason` 은 도우미가 실제로 정리한 사유다 — net 의 `SessionEnd` 에 답한 것이면 그 사유 그대로,
-    /// 청하지 않았는데 온 것이면 도우미가 스스로 끝낸 이유(캡쳐 포기 = `captureFailed`)라 net 이 추정하지 않는다.
+    /// 청하지 않았는데 온 것이면 도우미가 스스로 끝낸 이유(캡쳐 포기 = `captureFailed` · 배너의 [끊기] = `hostStopped` ·
+    /// 배너를 지키지 못함 = `bannerLost`)라 net 이 추정하지 않는다.
     SessionEnded { locked: bool, reason: RemoteSessionEndReason },
 }
 

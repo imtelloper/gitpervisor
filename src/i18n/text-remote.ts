@@ -123,6 +123,8 @@ function koEndReason(reason: RemoteSessionEndReason): string {
       return "다른 기기의 접속으로 끊김";
     case "captureFailed":
       return "화면 캡쳐 실패";
+    case "bannerLost":
+      return "접속 표시를 띄워 둘 수 없어 끊김(화면 잠금 · 표시 가려짐)";
     case "unknown":
       return "알 수 없는 사유";
     default: {
@@ -150,6 +152,8 @@ function enEndReason(reason: RemoteSessionEndReason): string {
       return "replaced by another device";
     case "captureFailed":
       return "screen capture failed";
+    case "bannerLost":
+      return "session indicator could not stay on screen (screen locked or indicator covered)";
     case "unknown":
       return "unknown reason";
     default: {
@@ -299,6 +303,8 @@ function koViewerByeReason(reason: RemoteSessionEndReason): string {
       return "다른 기기가 접속해 이 접속이 끊겼습니다.";
     case "captureFailed":
       return "원격 PC에서 화면 캡쳐에 실패했습니다.";
+    case "bannerLost":
+      return "원격 PC가 접속 표시를 화면에 띄워 둘 수 없어 접속을 끊었습니다(화면이 잠겼거나 표시가 가려졌습니다).";
     case "unknown":
       return "원격 PC가 접속을 끝냈습니다(이 버전이 모르는 사유).";
     default: {
@@ -326,6 +332,8 @@ function enViewerByeReason(reason: RemoteSessionEndReason): string {
       return "Another device connected and replaced this connection.";
     case "captureFailed":
       return "Screen capture failed on the remote PC.";
+    case "bannerLost":
+      return "The remote PC could not keep its session indicator on screen and ended the connection (its screen was locked or the indicator was covered).";
     case "unknown":
       return "The remote PC ended the connection (for a reason this version does not know).";
     default: {
@@ -405,6 +413,8 @@ function koHostNotice(notice: RemoteHostNotice): string {
       return "원격 PC에서 관리자 권한 창이 앞에 있습니다 — 그 창은 조작할 수 없습니다.";
     case "secureDesktop":
       return "원격 PC가 보안 화면(UAC 확인 · 잠금 화면)에 있습니다 — 그 화면은 보이지 않고 조작할 수 없습니다.";
+    case "controlRestored":
+      return "원격 PC를 다시 조작할 수 있습니다.";
     case "permissionNeeded":
       return "원격 PC에서 화면 기록 · 손쉬운 사용 권한을 허용해야 합니다.";
     case "unlocking":
@@ -442,6 +452,8 @@ function enHostNotice(notice: RemoteHostNotice): string {
       return "A window running as administrator is in front on the remote PC — it cannot be controlled.";
     case "secureDesktop":
       return "The remote PC is showing a secure screen (UAC prompt or lock screen) — it is neither shown nor controllable.";
+    case "controlRestored":
+      return "The remote PC can be controlled again.";
     case "permissionNeeded":
       return "Screen Recording and Accessibility permissions must be granted on the remote PC.";
     case "unlocking":
