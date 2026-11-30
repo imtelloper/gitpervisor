@@ -247,6 +247,10 @@ impl SessionGuard {
         if no_display {
             self.send_notice(RemoteHostNoticeKind::NoDisplay);
         }
+        // 보던 화면이 말없이 다른 모니터로 바뀌면 뷰어는 원격 PC 가 이상해진 줄 안다(§13 Q42 → (b) 알린다)
+        if let Some(kind) = change.capture.viewer_notice() {
+            self.send_notice(kind);
+        }
         // 멈춰 있는 캡쳐는 net 이 다음 `CaptureStart` 에 새 번호를 실어 띄운다
         let (Some(display_id), Some(running)) = (change.capture.restart_display_id(), self.active.as_ref().and_then(|session| session.capture)) else { return };
         self.start_capture(display_id, running.rung, running.viewer_box);
@@ -440,12 +444,20 @@ mod tests {
             due += Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS);
         };
         let running = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.rung, capture.viewer_box));
+        #[derive(Debug, PartialEq)]
+        enum Said {
+            Displays(usize, Option<u32>),
+            Notice(RemoteHostNoticeKind),
+        }
         let announced = || {
             written_net_frames(&written)
                 .into_iter()
                 .filter_map(|frame| match frame {
-                    WrittenNetFrame::Message(AgentToNetMessage::Displays { displays, capture_display_id }) => Some((displays.len(), capture_display_id)),
-                    WrittenNetFrame::Message(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, .. })) => Some((usize::MAX, None)),
+                    WrittenNetFrame::Message(AgentToNetMessage::Displays { displays, capture_display_id }) => Some(Said::Displays(displays.len(), capture_display_id)),
+                    // 캡쳐 감독의 captureToolMissing 은 제 스레드에서 아무 때나 끼어든다 — 이 경로가 내는 두 종류만 본다
+                    WrittenNetFrame::Message(AgentToNetMessage::Notice(RemoteHostNotice { kind: kind @ (RemoteHostNoticeKind::NoDisplay | RemoteHostNoticeKind::DisplayMoved), .. })) => {
+                        Some(Said::Notice(kind))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -453,22 +465,26 @@ mod tests {
         let viewer_box = ViewerCaptureBox { max_width: 1280, max_height: 720 };
         assert_eq!(running(&guard), Some((0, 2, viewer_box)));
 
-        // 번호만 바뀌었다 — 알리기만 하고 캡쳐는 그대로
+        // 번호만 바뀌었다 — 알리기만 하고 캡쳐는 그대로, 같은 화면이 계속 보이니 알림은 없다
         probe_with(&mut guard, Keep { display_id: 0 });
-        assert_eq!(announced()[1..], [(1, Some(0))]);
+        assert_eq!(announced()[1..], [Said::Displays(1, Some(0))]);
         assert_eq!(running(&guard), Some((0, 2, viewer_box)));
-        // 잡던 디스플레이가 사라졌다 — 알린 뒤 같은 단 · 같은 상자로 새 요청을 건다
+        // 잡던 디스플레이가 사라졌다 — 목록 · 옮겨 간 알림 뒤에 같은 단 · 같은 상자로 새 요청을 건다
         probe_with(&mut guard, Move { display_id: 0 });
-        assert_eq!(announced()[2..], [(1, Some(0))]);
+        assert_eq!(announced()[2..], [Said::Displays(1, Some(0)), Said::Notice(RemoteHostNoticeKind::DisplayMoved)]);
         assert_eq!(running(&guard), Some((1, 2, viewer_box)));
         // 뷰어가 멈춰 둔 캡쳐는 다시 띄우지 않는다 — net 이 다음 CaptureStart 에 새 번호를 싣는다
         guard.on_net_message(NetToAgentMessage::CaptureStop);
         probe_with(&mut guard, Restart { display_id: 0 });
-        assert_eq!(announced()[3..], [(1, Some(0))]);
+        assert_eq!(announced()[4..], [Said::Displays(1, Some(0))]);
+        assert_eq!(running(&guard), None);
+        // 멈춰 있어도 옮겨 갔으면 알린다 — Resume 하면 다른 화면이 나온다
+        probe_with(&mut guard, Move { display_id: 0 });
+        assert_eq!(announced()[5..], [Said::Displays(1, Some(0)), Said::Notice(RemoteHostNoticeKind::DisplayMoved)]);
         assert_eq!(running(&guard), None);
         // 출력이 하나도 안 남았다 — 빈 목록과 noDisplay
         probe_with(&mut guard, NoTarget);
-        assert_eq!(announced()[4..], [(0, None), (usize::MAX, None)]);
+        assert_eq!(announced()[7..], [Said::Displays(0, None), Said::Notice(RemoteHostNoticeKind::NoDisplay)]);
         // 세션은 그대로다
         assert!(guard.active.is_some());
         assert_eq!(markers(&input_log), ["sessionStart"]);

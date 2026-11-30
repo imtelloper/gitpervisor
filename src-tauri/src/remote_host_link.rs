@@ -531,9 +531,19 @@ fn emit_remote_host_event<T: serde::Serialize + Clone>(app: &AppHandle, event: &
     }
 }
 
+/// 프런트의 `RemoteHostStatus`. net 의 상태에 GUI 만 아는 것 하나를 더한다 — net 을 아예 못 띄우는 실행은 net 이 말할 수 없다.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteHostStatusForUi {
+    #[serde(flatten)]
+    pub status: RemoteHostStatus<String>,
+    /// 이 실행에서는 받을 수 없는 사유(지금은 승격 거부뿐 — §13-Q38). net 이 보낸 상태에서는 늘 None.
+    pub unavailable_reason: Option<String>,
+}
+
 /// net 이 코드로 올린 "켜져 있는데 못 받는 사유"를 현재 UI 언어의 문구로 바꾼다 — 프런트의 `RemoteHostStatus.error` 는 문장이다.
-pub(crate) fn remote_host_status_for_ui(status: RemoteHostStatus) -> RemoteHostStatus<String> {
-    status.with_error_text(|failure| {
+pub(crate) fn remote_host_status_for_ui(status: RemoteHostStatus) -> RemoteHostStatusForUi {
+    let status = status.with_error_text(|failure| {
         match failure {
             RemoteHostListenFailure::EndpointBindFailed => text_remote::remote_listen_endpoint_bind_failed(),
             RemoteHostListenFailure::RelayUnreachable => text_remote::remote_listen_relay_unreachable(),
@@ -541,7 +551,45 @@ pub(crate) fn remote_host_status_for_ui(status: RemoteHostStatus) -> RemoteHostS
             RemoteHostListenFailure::StateStoreUnusable => text_remote::remote_listen_state_store_unusable(),
         }
         .to_string()
-    })
+    });
+    RemoteHostStatusForUi { status, unavailable_reason: None }
+}
+
+/// 승격 거부로 net 을 띄울 수 없는 실행의 상태 조회 — net 을 띄우지 않고 host.json 만 읽어 답한다. 실패로 돌려주면 설정의
+/// 받기 스위치가 실패 줄에 가려 host.json 에 남은 `enabled: true` 를 끌 수도 없다(끄기는 `turn_reception_off_without_host_net` 이 한다).
+/// 승격 거부 기록이 없으면 None — 부르는 쪽이 net 에 묻는다.
+pub(crate) fn host_status_without_host_net(app: &AppHandle) -> Result<Option<RemoteHostStatusForUi>, IpcError> {
+    if !HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner()).elevated_token_refused {
+        return Ok(None);
+    }
+    let host_config = host_net_state_dir(app)?.join(HOST_CONFIG_FILE_NAME);
+    let text = match std::fs::read_to_string(&host_config) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(IpcError::new(ErrorCode::Io, text_remote::remote_host_config_unreadable(&host_config.display(), &e))),
+    };
+    Ok(Some(host_status_while_host_net_refused(text.as_deref(), remote_capture_tool(app).is_some())))
+}
+
+fn host_status_while_host_net_refused(host_config_text: Option<&str>, capture_tool_found: bool) -> RemoteHostStatusForUi {
+    // 읽히지 않는 host.json 으로는 net 도 받지 않는다(stateStoreUnusable) — 꺼짐으로 보이는 것이 사실이고, 사유 줄은 그대로 붙는다
+    let enabled = host_config_text
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|config| config.get("enabled").and_then(serde_json::Value::as_bool))
+        == Some(true);
+    RemoteHostStatusForUi {
+        status: RemoteHostStatus {
+            enabled,
+            listening: false,
+            relay: RemoteRelayState::NotConfigured,
+            public_address_known: false,
+            capture_tool_found,
+            session: None,
+            pending_approval: None,
+            error: None,
+        },
+        unavailable_reason: Some(text_remote::remote_host_elevated_token_refused().to_string()),
+    }
 }
 
 /// net 의 stderr 한 줄 → 앱 로그에 쓸 문자열(호스트 net · 뷰어 net 공용). 그 줄에는 상대가 고른 바이트가 실릴 수 있다 — QUIC 닫기
@@ -957,6 +1005,36 @@ mod tests {
         assert_eq!(std::fs::read(&host_config).unwrap(), b"{ \"enabled\": true, ");
     }
 
+    const REMOTE_HOST_STATUS_UI_KEYS: [&str; 9] =
+        ["captureToolFound", "enabled", "error", "listening", "pendingApproval", "publicAddressKnown", "relay", "session", "unavailableReason"];
+
+    fn remote_host_status_json_keys(status: &RemoteHostStatusForUi) -> Vec<String> {
+        let json = serde_json::to_value(status).unwrap();
+        let mut keys: Vec<String> = json.as_object().unwrap().keys().cloned().collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn an_elevated_run_answers_status_from_host_json_as_unavailable() {
+        let status_of = |text: Option<&str>| host_status_while_host_net_refused(text, true);
+        // 켠 채로 둔 PC: 스위치는 켜짐으로 보여야 [끄기]를 누를 수 있다 — 받지는 않는다
+        let on = status_of(Some(r#"{ "enabled": true, "relayUrls": ["https://relay.example.com"], "peers": [] }"#));
+        assert!(on.status.enabled && !on.status.listening);
+        assert_eq!(on.unavailable_reason.as_deref(), Some(text_remote::remote_host_elevated_token_refused()));
+        assert_eq!((on.status.relay, on.status.public_address_known, on.status.capture_tool_found), (RemoteRelayState::NotConfigured, false, true));
+        assert!(on.status.session.is_none() && on.status.pending_approval.is_none() && on.status.error.is_none());
+        // 끈 PC · 켠 적 없는 PC · 읽히지 않는 파일 · enabled 가 참이 아닌 값 — 전부 꺼짐이고 사유는 그대로 붙는다
+        for text in [Some(r#"{ "enabled": false }"#), None, Some("{ \"enabled\": true, "), Some(r#"{ "enabled": "true" }"#), Some("[]")] {
+            let off = status_of(text);
+            assert!(!off.status.enabled && !off.status.listening, "{text:?}");
+            assert_eq!(off.unavailable_reason.as_deref(), Some(text_remote::remote_host_elevated_token_refused()), "{text:?}");
+        }
+        // 프런트가 보는 키는 net 이 보낸 상태와 같다
+        assert_eq!(remote_host_status_json_keys(&on), REMOTE_HOST_STATUS_UI_KEYS);
+        assert_eq!(serde_json::to_value(&on).unwrap()["unavailableReason"], text_remote::remote_host_elevated_token_refused());
+    }
+
     #[test]
     fn listen_failure_codes_become_text_and_the_rest_of_the_status_is_kept() {
         let status = RemoteHostStatus {
@@ -970,14 +1048,13 @@ mod tests {
             error: Some(RemoteHostListenFailure::RelayRefused),
         };
         let for_ui = remote_host_status_for_ui(status.clone());
-        assert_eq!(for_ui.error.as_deref(), Some(text_remote::remote_listen_relay_refused()));
-        assert_eq!((for_ui.enabled, for_ui.listening, for_ui.relay), (true, false, RemoteRelayState::Failed));
+        assert_eq!(for_ui.status.error.as_deref(), Some(text_remote::remote_listen_relay_refused()));
+        assert_eq!((for_ui.status.enabled, for_ui.status.listening, for_ui.status.relay), (true, false, RemoteRelayState::Failed));
+        // net 이 보낸 상태는 net 이 떠 있다는 뜻이다 — "받을 수 없음"이 아니다
+        assert_eq!(for_ui.unavailable_reason, None);
         // 프런트 타입의 키가 전부 나간다 — pendingApproval 이 빠지면(undefined) 다음 상태 조회가 떠 있는 승인 창을 닫는다
-        let json = serde_json::to_value(&for_ui).unwrap();
-        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["captureToolFound", "enabled", "error", "listening", "pendingApproval", "publicAddressKnown", "relay", "session"]);
-        assert_eq!(remote_host_status_for_ui(RemoteHostStatus { error: None, ..status }).error, None);
+        assert_eq!(remote_host_status_json_keys(&for_ui), REMOTE_HOST_STATUS_UI_KEYS);
+        assert_eq!(remote_host_status_for_ui(RemoteHostStatus { error: None, ..status }).status.error, None);
 
         let texts: std::collections::BTreeSet<&str> = [
             text_remote::remote_listen_endpoint_bind_failed(),

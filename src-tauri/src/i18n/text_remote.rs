@@ -102,6 +102,13 @@ pub fn remote_host_elevated_token_refused() -> &'static str {
     }
 }
 
+pub fn remote_host_config_unreadable(path: &dyn Display, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 접속 받기 설정을 읽지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not read the remote access receiving settings ({path}): {err}"),
+    }
+}
+
 pub fn remote_host_net_send_failed(err: &dyn Display) -> String {
     match lang() {
         Lang::Ko => format!("원격 수신 프로세스에 요청을 보내지 못했습니다: {err}"),

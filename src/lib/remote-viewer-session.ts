@@ -116,9 +116,15 @@ export function applyRemoteViewerLinkMessage(
     case "VideoHeader":
       return { ...view, displayId: message.displayId };
     case "Displays":
-      // 호스트의 모니터 구성이 바뀌었다(§11.3). 잡던 화면의 새 번호는 뒤따르는 새 run 의 VideoHeader 가 가져온다
+      // 호스트의 모니터 구성이 바뀌었다(§11.3). 보던 화면의 새 번호도 같이 오면 바로 맞춘다 — 일시정지 중에는 새 VideoHeader 가
+      // 오지 않아 툴바의 선택이 사라진(또는 자리가 바뀐) 번호를 가리킨 채 남는다. 영상을 아직 못 받았으면(null) 그대로 둔다 —
+      // null 은 "영상 기다리는 중" 표시의 근거다.
       if (view.link.phase !== "connected") return view;
-      return { ...view, link: { ...view.link, displays: message.displays } };
+      return {
+        ...view,
+        link: { ...view.link, displays: message.displays },
+        displayId: view.displayId === null ? null : (message.captureDisplayId ?? view.displayId),
+      };
     case "Notice":
       return {
         ...view,

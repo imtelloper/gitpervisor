@@ -707,17 +707,20 @@ async fn a_monitor_change_reaches_the_viewer_and_the_next_runs_carry_the_new_dis
     // 도우미가 본 것: 출력이 줄어 잡던 디스플레이가 0번이 됐다. 목록을 알리고 캡쳐를 스스로 다시 띄운다(§11.3)
     let fewer = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }];
     agent.send(AgentToNetMessage::Displays { displays: fewer.clone(), capture_display_id: Some(0) }).await;
-    agent.send(AgentToNetMessage::CaptureExited { code: None }).await;
-    agent.send_capture_output(FLV_FIXTURE).await;
-    let shown = loop {
+    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayMoved, detail: None })).await;
+    // 제어와 영상은 다른 QUIC 스트림이라 둘 사이의 순서는 없다 — 새 캡쳐 출력은 제어 메시지를 다 읽은 뒤에 보낸다
+    let mut next_message = async || loop {
         match viewer.next().await {
             ViewerOutput::Message(ViewerNetToGuiMessage::Path { .. }) => {}
-            ViewerOutput::Message(ViewerNetToGuiMessage::Displays { displays }) => break displays,
-            ViewerOutput::Message(other) => panic!("디스플레이 목록을 기다리는데 {other:?}"),
-            ViewerOutput::Video { .. } => panic!("디스플레이 목록보다 영상 프레임이 먼저 왔다"),
+            ViewerOutput::Message(message) => break message,
+            ViewerOutput::Video { .. } => panic!("디스플레이 목록 · 알림보다 영상 프레임이 먼저 왔다"),
         }
     };
-    assert_eq!(shown, fewer);
+    // 툴바의 모니터 선택이 새 머리를 기다리지 않게 번호도 같이 간다
+    assert_eq!(next_message().await, ViewerNetToGuiMessage::Displays { displays: fewer.clone(), capture_display_id: Some(0) });
+    assert_eq!(next_message().await, ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayMoved, detail: None }));
+    agent.send(AgentToNetMessage::CaptureExited { code: None }).await;
+    agent.send_capture_output(FLV_FIXTURE).await;
     let (header, _) = viewer.video_run(8).await;
     assert_eq!((header.run_id, header.display_id), (2, 0));
     // net 이 다시 띄우는 캡쳐(사다리 · Resume)도 새 번호를 싣는다

@@ -1475,8 +1475,17 @@ GUI에는 "보내지 못했다"(stdin 쓰기 실패) · "응답 전에 끝났다
 Administrator 안내)를 돌려준다. 이 거부는 "연달아 실패"로 세지 않고 `HostNetLink.elevated_token_refused`에 남긴다 — 토큰은 앱이
 사는 동안 바뀌지 않으므로 다음 요청은 net을 다시 띄우지 않고 같은 문구를 돌려준다(3번 뒤 `remote_host_net_keeps_failing`이 사유를
 가리지 않는다). stderr 읽기 스레드는 이제 `Version` 쓰기 **전에** 뜬다 — 쓰기 실패 길에서도 net의 사유 줄이 앱 로그에 남는다.
-화면: 설정 › 원격의 받기 토글은 `hostAction` 실패 줄("처리하지 못했습니다 — <문구>"), host.json이 이미 있으면 상태 조회의
-`RemoteQueryGate`("불러오지 못했습니다 — <문구>") · 타이틀바 원격 패널도 같은 조회 실패 줄로 보인다. **남은 것**: ① UAC를 끈
+화면: 설정 › 원격의 받기 토글을 켜면 `hostAction` 실패 줄("처리하지 못했습니다 — <문구>")로 거절된다. **상태 조회는 실패하지
+않는다(2026-11-30)** — 실패로 돌려주면 host.json이 이미 `enabled: true`인 PC에서 받기 스위치가 `RemoteQueryGate`의 "불러오지
+못했습니다" 줄에 가려 끌 수도 없었다. 승격 거부 기록이 있으면 `remote_host_status`가 net을 띄우지 않고 host.json만 읽어
+(`host_status_without_host_net` → 순수 함수 `host_status_while_host_net_refused`) `enabled`는 그 값 · `listening: false` ·
+`unavailableReason: <위 문구>`로 답한다(이 조회가 처음으로 net을 띄우다 거부를 만나도 같은 답 — 앱 시작의 띄우기보다 먼저 온 조회).
+`unavailableReason`은 GUI만 아는 값이라 net의 와이어 타입(`RemoteHostStatus`)이 아니라 GUI의 `RemoteHostStatusForUi`(net 상태를
+`#[serde(flatten)]` + 이 필드, net이 보낸 상태와 이벤트에서는 늘 `null`)에 있다. 화면은 받기 상태가 `unavailable`("받지 않음 —
+이 실행에서는 받을 수 없습니다", `remote-host-receive-state.ts`가 설정과 패널에 같은 판정을 준다)이고 사유 줄이 붙는다. 스위치는
+host.json의 값이라 켜진 채 남은 것을 [끄기]로 내릴 수 있고 — net이 없으니 `turn_reception_off_without_host_net`이 host.json의
+`enabled`만 내린다(§9.4) — 패널의 "설정에서 켜기"는 감춘다. 주소 · 릴레이 · 기기 · 접속 기록은 net만 답할 수 있어 여전히 같은
+문구의 조회 실패 줄로 보인다. **남은 것**: ① UAC를 끈
 PC(EnableLUA=0)와 내장 Administrator 계정은 모든 프로세스가 High라 **언제나 거부 = 호스트가 될 수 없다**(§13-Q38 — 이제 위 문구가
 그것을 알린다) ② 승격된 토큰에서의 거부와 그 문구를 실제로 실행해 보지는 못했다(GUI를 관리자 권한으로 띄워야 한다).
 
@@ -1557,8 +1566,8 @@ Wayland는 창 없는 프로세스가 클립보드를 읽을 수 있는지 미�
 | V→H | `VideoAck` | `runId`, `lastTsMs`, `decodeQueue` | 500ms마다. 사다리 판단용 — `lastTsMs`가 주 신호이고 `decodeQueue`는 보조다(하드웨어 디코드에서는 밀려도 0 — §6.5). **M1a 구현은 뷰어 net이 "GUI에 넘긴 마지막 프레임"으로 스스로 만들고 `decodeQueue`는 늘 0이다** — 창이 `frames_done`에 실어 보내는 "마지막으로 그린 프레임"을 뷰어 net으로 넘길 로컬 메시지가 `core`에 없다. GUI가 8MiB까지 받아 두므로 호스트의 사다리는 그 상한이 찰 때까지 창의 디코드 밀림을 보지 못한다(§14-A70) |
 | V→H | `Pause` / `Resume` | — | 뷰어 창 숨김·최소화(§6.5). `Pause` = 캡쳐 정지, `Resume` = 다시 띄움(새 `runId`의 새 스트림 · 새 키프레임). **디코더 오류 복구에도 쓴다** — 뷰어가 `Pause` → `Resume`을 이어 보내면 호스트가 캡쳐를 다시 띄운다(긴 GOP라 키프레임이 저절로 오지 않는다 — §6.5). 전용 메시지는 만들지 않는다 |
 | V→H | `SelectDisplay` | `displayId` | M2 |
-| H→V | `HostNotice` | `kind`, `detail?` | §7.5. `detail`은 제어·양방향 제어 문자를 지우고 길이를 자른 뒤 텍스트로만 렌더(순수 함수 하나). 종류는 `wire.rs`의 `RemoteHostNoticeKind` 열두 가지(M1a의 열한 가지 + M1b의 `controlRestored`). **통지를 거두는 방법은 M1b가 `controlRestored` 한 종류로 정했다**(§7.5 — `elevatedWindow` · `secureDesktop`이 풀렸다는 신호. 뷰어는 그 셋을 하나의 상태로 다루고 `controlRestored` 자체는 띄우지 않는다. 그 밖의 종류는 M1a처럼 종류마다 최근 것 하나를 띄우고 사용자가 닫는다). 모르는 종류는 `Unknown`으로 받는 호환 추가라 `REMOTE_WIRE_MINOR`는 올리지 않았다(아직 출하 전). **호스트 구현이 지켜야 할 상한**: 뷰어 net은 `HelloAck` 전의 `HostNotice`를 버리고, `HostNotice` + `PinRequired`가 **10초에 50건**, 영상 스트림 머리가 **10초에 30건**을 넘으면 `protocolViolation`으로 끊는다(정상 최악은 인코더 후보 전환 · 백오프 재시작 · 재개 · 단 변경을 다 더해 스물 남짓). 알림 폭주가 승인 전에도 뷰어 GUI로 흘러 메인 루프에 쌓이는 것을 막는다(§6.5) |
-| H→V | `Displays` | `displays[]` | 세션 도중 모니터 구성이 바뀌었다(§11.3 — 2026-11-30). `HelloAck.displays`를 갈아 끼운다. 옛 뷰어는 모르는 type이라 버린다 — minor 그대로. 뷰어 net은 연결 뒤에만, `HostNotice`와 같은 건수(10초에 50) 안에서 넘긴다 |
+| H→V | `HostNotice` | `kind`, `detail?` | §7.5. `detail`은 제어·양방향 제어 문자를 지우고 길이를 자른 뒤 텍스트로만 렌더(순수 함수 하나). 종류는 `wire.rs`의 `RemoteHostNoticeKind` 열세 가지(M1a의 열한 가지 + M1b의 `controlRestored` · `displayMoved` — 후자는 §11.3 · §13-Q42). **통지를 거두는 방법은 M1b가 `controlRestored` 한 종류로 정했다**(§7.5 — `elevatedWindow` · `secureDesktop`이 풀렸다는 신호. 뷰어는 그 셋을 하나의 상태로 다루고 `controlRestored` 자체는 띄우지 않는다. 그 밖의 종류는 M1a처럼 종류마다 최근 것 하나를 띄우고 사용자가 닫는다). 모르는 종류는 `Unknown`으로 받는 호환 추가라 `REMOTE_WIRE_MINOR`는 올리지 않았다(아직 출하 전). **호스트 구현이 지켜야 할 상한**: 뷰어 net은 `HelloAck` 전의 `HostNotice`를 버리고, `HostNotice` + `PinRequired`가 **10초에 50건**, 영상 스트림 머리가 **10초에 30건**을 넘으면 `protocolViolation`으로 끊는다(정상 최악은 인코더 후보 전환 · 백오프 재시작 · 재개 · 단 변경을 다 더해 스물 남짓). 알림 폭주가 승인 전에도 뷰어 GUI로 흘러 메인 루프에 쌓이는 것을 막는다(§6.5) |
+| H→V | `Displays` | `displays[]`, `captureDisplayId?` | 세션 도중 모니터 구성이 바뀌었다(§11.3 — 2026-11-30). `HelloAck.displays`를 갈아 끼우고, `captureDisplayId`(잡던 디스플레이의 새 번호 — 옛 호스트는 싣지 않는다)로 툴바의 선택을 바로 맞춘다. 잡던 디스플레이가 사라졌으면 뒤에 `HostNotice { displayMoved }`가 따른다. 옛 뷰어는 모르는 type이라 버린다 — minor 그대로. 뷰어 net은 연결 뒤에만, `HostNotice`와 같은 건수(10초에 50) 안에서 넘긴다 |
 | 양쪽 | `Ping` / `Pong` | `nonce` | RTT 표시용(전송 keepalive는 iroh가 한다) |
 | 양쪽 | `Bye` | `reason` | **세션 종료의 정본**(§5.4) — 끝내는 쪽이 QUIC close **앞에** 보내고, 받은 쪽은 연결이 닫히기를 기다리지 않고 세션을 끝낸다(QUIC close는 릴레이가 죽은 직결 세션에서 상대에게 닿지 않았다 — 3/3`[실측 ①]`). 감사 로그의 종료 사유. `reason`은 `RemoteSessionEndReason` 하나(`hostStopped` · `viewerLeft` · `connectionLost` · `peerRemoved` · `hostDisabled` · `hostShutdown` · `preempted`(무인 기기에 밀려남) · `captureFailed` · **`bannerLost`**(M1b — 도우미가 세션 배너를 올리지 못했거나 지키지 못함. 호스트가 잠겨도 이것이다 — §5.4) · `unknown`)를 `Bye` · `SessionEnd` · 감사 로그가 같이 쓴다. 호스트 배너의 [끊기]는 새 사유 없이 `hostStopped`다 |
 | 양쪽 | `ClipboardText`(M4) | `text` | §7.7 |
@@ -1604,7 +1613,7 @@ ALPN은 `gpv-rd/1` 하나다 — 페어링에는 연결이 없어(§5.1) 페어�
 |---|---|---|
 | **GUI ↔ 호스트 net**(제어) | **자식 모드: stdio** · 서비스 모드: Unix 도메인 소켓 / Windows named pipe(tokio `net`은 이미 켜져 있다 — `Cargo.toml:38`). Windows 서비스 모드는 pipe가 둘이다 — 대화형 사용자용(조회·승인·내리는 변경)과 관리자 전용(상승 명령, §5.7) | 요청: §9.2의 `remote_host_*`와 1:1 · 이벤트: 승인 요청, 세션 시작/종료, 상태 변화. M1a에서 정한 모양: 요청은 봉투 `{ id, request }`(모르는 요청 `type`에도 `id`가 남아 net이 `Unsupported`로 답한다 — 조용히 무시되지 않는다), 응답은 `Response { id, result }`, 이벤트는 `ApprovalChanged` · `SessionChanged` · `StatusChanged` 셋. `type` 태그는 와이어 메시지와 같은 PascalCase |
 | **호스트 net ↔ 도우미** | 자식이면 stdio, 따로 뜨면 pipe/UDS(§3.2) | net→도우미: `SessionStart { label, permission, unattended }` · `CaptureStart { displayId, rung, maxWidth, maxHeight }`(뒤의 둘은 뷰어 `Hello`의 상자 — 없으면 기본 상자, §6.5) · `CaptureStop` · `Inject { events }` · `ReleaseAll` · `Unlock`(Linux) · `SessionEnd { reason }` — **이 일곱뿐** / 도우미→net: `Video`(원시 FLV 바이트) · `Displays { displays, captureDisplayId? }`(세션 시작 + 모니터 구성이 바뀔 때마다 — §11.3) · `Notice` · `CaptureExited { code }` · `SessionEnded { locked, reason }`. **끝이 줄을 앞지른다(M1a 보안 검토)**: 도우미는 `SessionEnd`(또는 링크 닫힘)를 **읽은 순간** 그 앞에 줄 서 있던 `CaptureStart` · `CaptureStop` · `Inject` · `ReleaseAll` · `Unlock`을 하지 않고 넘긴다 — 끝과 함께 줄 서 있던 입력은 주입되지 않고, 밀린 일 뒤에서 정리가 늦어 net의 기한에 kill되지 않는다(§11.1). 꺼내지 않은 net 메시지가 8,192개(`AGENT_NET_BACKLOG_MAX_MESSAGES`)에 닿으면 링크가 깨진 것으로 보고 세션을 정리한 뒤 종료 코드 4로 끝난다. **도우미가 청하지 않은 `SessionEnded`**는 도우미가 스스로 세션을 끝낸 것이다 — 사유 `captureFailed`(마지막 후보까지 실패) · `hostStopped`(세션 배너의 [끊기] — M1b) · `bannerLost`(배너를 올리지 못함 · 지키지 못함 — M1b). net은 사유를 추정하지 않고 그대로 `Bye`에 싣는다. **토큰 문의 모드(M1b — §7.5)**: 도우미를 `--elevated-token-check` 하나로 띄우면 링크 없이 종료 코드로만 답한다(0 = 비승격 · 7 = 승격 `AGENT_EXIT_ELEVATED_TOKEN`). 도우미 종료 코드 표: 0 정상 · 2 인자 · 3 버전 불일치 · 4 링크 끊김 · 5 종료 신호 · 6 시작 실패 · **7 승격된 토큰** · 101 패닉. 호스트 net은 승격이면 **4**(`REMOTE_NET_EXIT_ELEVATED_TOKEN`), 답을 못 들으면 1로 끝난다 |
-| **GUI ↔ 뷰어 net** | stdio | GUI→net: `Start { host, want, maxWidth, maxHeight }`(macOS는 `viewerKey`도 — 키체인에서 읽은 키는 여기로만) · `Pin` · `Input` · `ReleaseAll` · `Pause`/`Resume` · `SelectDisplay` · `Stop` / net→GUI: `State`(연결 중·PIN 필요·승인 대기·연결됨·끊김 + 사유 — 끊김 사유에 `unknownToHost`(호스트 필터의 거절, §4.3) · `relayRefused`(§11.1) · `protocolViolation`(해상도·프레임 상한·프레임 안 SPS, §6.5)이 따로 있다) · `Path`(직접/중계, RTT) · `VideoHeader` · `VideoFrame`(원시 — 고정부 5바이트 + AVCC) · `Notice` · `Displays`(세션 도중 바뀐 목록 — §11.3) |
+| **GUI ↔ 뷰어 net** | stdio | GUI→net: `Start { host, want, maxWidth, maxHeight }`(macOS는 `viewerKey`도 — 키체인에서 읽은 키는 여기로만) · `Pin` · `Input` · `ReleaseAll` · `Pause`/`Resume` · `SelectDisplay` · `Stop` / net→GUI: `State`(연결 중·PIN 필요·승인 대기·연결됨·끊김 + 사유 — 끊김 사유에 `unknownToHost`(호스트 필터의 거절, §4.3) · `relayRefused`(§11.1) · `protocolViolation`(해상도·프레임 상한·프레임 안 SPS, §6.5)이 따로 있다) · `Path`(직접/중계, RTT) · `VideoHeader` · `VideoFrame`(원시 — 고정부 5바이트 + AVCC) · `Notice` · `Displays { displays, captureDisplayId? }`(세션 도중 바뀐 목록과 보던 디스플레이의 새 번호 — §11.3) |
 
 초안과 달라진 것: **`Banner { text | null }`과 `Lock`이 없다.** 배너는 `SessionStart`에 올라가 세션이 끝나야 내려가고(net이 도중에
 끌 수 없다), 잠금은 `SessionEnd` 처리와 도우미의 종료 경로에만 있다(§11.1). `CaptureStart`에 `toolPath`가 없다(§6.1). 자식 모드의
@@ -1751,7 +1760,7 @@ macOS만 17개 키가 `None`이다(Mac 키보드에 없는 키 — PrintScreen �
 | `remote_viewer_connect` | `callMutating` | `{ onMessage: Channel<Response> }`(TS에서는 `ArrayBuffer`로 받는다. 돌려주는 값은 없다 — 세션 상태는 Channel의 `State`로 온다). **뷰어 창(라벨 `remote-viewer`)에서만 받는다** — 다른 창이 부르면 `PermissionDenied`다(역압과 접속 뒤 정리가 부른 창 몫의 Channel 큐를 보기 때문이다. Rust 시그니처에 Tauri가 넣어 주는 `webview`가 늘었고 IPC 인자는 그대로다). 뷰어 net의 `Version`을 받을 때까지(최대 5초) 기다렸다 돌아온다 — 버전 불일치 · 기동 실패를 사유 있는 오류로 돌려주려는 것이다. **`hostId`를 받지 않는다**(초안은 `{ hostId, want, … } → sessionId`였다) — 접속 대상과 요청 권한은 메인 창이 `open_remote_viewer_window`로 정한 값에 Rust가 묶어 둔다. 이 창은 상대가 보낸 비트스트림을 푸는 창이라(T11) 그 스크립트가 저장된 다른 호스트로 접속을 걸 수 있으면 안 된다. **Channel은 하나다**(초안의 `onVideo` + `onEvent` 둘을 합쳤다): 메시지는 `[u8 종류][본문]`이고 종류는 로컬 프레임과 같다(1 = JSON — `State` · `Path` · `VideoHeader` · `Notice` / 2 = 영상 프레임 — 고정부 5바이트 + AVCC). **순서 보장 때문이다** — Tauri의 Channel은 채널 하나 안에서만 인덱스로 순서를 맞추므로(CLAUDE.md 「같은 `Channel` 객체를…」의 그 카운터) 둘로 가르면 새 run의 `VideoHeader`(avcC)와 그 뒤 프레임의 순서가 보장되지 않아 옛 설정의 디코더에 새 run의 프레임을 먹일 수 있다. 채널 하나에서는 60fps × 30초에 유실·역전 0이었다`[실측 ① V5]`. **Channel은 호출마다 새로**(재접속도) — 같은 Channel을 두 번 넘기면 출력이 조용히 영구 정지한다(CLAUDE.md, `ipc.ts:1646`) |
 | `remote_viewer_pin` · `remote_viewer_select_display` · `remote_viewer_pause` · `remote_viewer_disconnect` | `callMutating` | PIN은 인자로 지나가므로 래퍼가 인자를 로그하지 않는 지금의 성질(`ipc.ts:1620`)을 유지해야 한다. M1a의 `ipc.ts`에는 `remote_viewer_resume`(호스트가 새 run으로 답한다 — 디코더 오류 복구도 pause → resume) · `remote_viewer_release_all` · `remote_viewer_close_window`도 있다(뒤의 것은 창 플러그인의 close 권한을 주지 않으려고 만들었다 — 그 권한은 label 인자로 메인 창도 닫는다). **`remote_viewer_pin`은 M1a에 없다** — 무인이 M2라 뷰어는 `PinRequired`를 받으면 곧바로 끊고 `pinUnsupported`를 보인다(호스트의 60초 PIN 대기를 붙잡아 두지 않는다). 뷰어 창이 부를 수 있는 것은 이 줄과 아래 줄, `bootstrap` · `connect`를 합친 **이름 10개**가 전부다(§9.3) |
 | `remote_viewer_input` · `remote_viewer_frames_done` | **전용 래퍼** | 입력 묶음(프레임당 1회 — M1a는 앞 묶음의 응답이 온 뒤(또는 500ms 뒤)에만 다음 묶음을 보낸다) · **창이 받은 Channel 메시지 전부의 길이**(250ms 묶음, §6.5 — 영상은 그렸거나 **버린** 것, JSON은 받는 즉시). M1a의 `frames_done`은 `{ bytes, lastDrawn: { runId, tsMs }, decodeQueue }`로 마지막으로 그린 프레임도 같이 싣지만, **그 둘은 지금 세션 종료 로그에만 남는다** — 뷰어 net으로 넘길 메시지가 없어 `VideoAck`는 뷰어 net이 스스로 만든다(§8.3). `callMutating`은 호출마다 180초 타이머를 남기므로(`ipc.ts:1627`) 초당 60회 경로에는 `ipc.ts` 안에서 `invoke`를 직접 부르는 얇은 래퍼를 둔다 — 재시도·합치기·타이머 없음. `call`은 쓰면 안 된다(같은 인자를 합치고 재시도한다) |
-| `remote_host_status` | `call` | 실행 모드(자식/서비스) · **실제 수신 여부** · 홈 릴레이 상태 · 공인 주소 확인 여부 · 호스트 ID · 진행 중 세션 · 캡쳐 도구 유무 · 무인 설치 여부 · 서비스 버전 불일치. **M1 타입은 그중 여덟 필드다**: `enabled` · `listening` · `relay` · `publicAddressKnown` · `captureToolFound` · `session` · `pendingApproval` · `error`(실행 모드 · 호스트 ID · 무인 설치 여부 · 서비스 버전 불일치는 서비스 모드가 생기는 M2에서 더한다). `pendingApproval`은 설계에 없던 것 — 요청이 떠 있는 동안 메인 창이 리로드돼도 승인 모달이 되살아나게 더했다(§5.4) |
+| `remote_host_status` | `call` | 실행 모드(자식/서비스) · **실제 수신 여부** · 홈 릴레이 상태 · 공인 주소 확인 여부 · 호스트 ID · 진행 중 세션 · 캡쳐 도구 유무 · 무인 설치 여부 · 서비스 버전 불일치. **M1 타입은 그중 여덟 필드다**: `enabled` · `listening` · `relay` · `publicAddressKnown` · `captureToolFound` · `session` · `pendingApproval` · `error`(실행 모드 · 호스트 ID · 무인 설치 여부 · 서비스 버전 불일치는 서비스 모드가 생기는 M2에서 더한다). `pendingApproval`은 설계에 없던 것 — 요청이 떠 있는 동안 메인 창이 리로드돼도 승인 모달이 되살아나게 더했다(§5.4). **M1b가 아홉째 `unavailableReason`을 더했다**(2026-11-30) — 관리자 권한 실행처럼 net을 띄울 수 없는 실행의 사유. GUI만 아는 값이라 net의 와이어 타입이 아니라 GUI의 `RemoteHostStatusForUi`에 있고, net이 보낸 상태에서는 `null`이다(§7.5) |
 | `remote_host_config_get` | `call` | 켜짐 · 릴레이 URL 목록 · 절전 방지 · PIN 설정 여부(값은 안 준다) |
 | `remote_host_config_set` | `callMutating` | 켜기/끄기 · 릴레이 URL · 절전 방지. 켜기와 릴레이 변경은 상승 명령(§5.7). 인자는 patch — 빠진 필드는 "바꾸지 않음", `relayUrls: []`는 지움 |
 | `remote_host_address` | `call` | 이 PC의 호스트 주소 문자열 · allowlist 줄 |
@@ -2200,6 +2209,10 @@ net이 패닉·OOM·서비스 재시작으로 죽으면 수식키는 눌린 채 
   `ViewerNetToGuiMessage::Displays` → 툴바의 모니터 선택 목록이 바뀐다), 돌던 캡쳐가 `Restart`/`Move`면 **도우미가 스스로** 같은
   단 · 같은 뷰어 상자로 다시 띄운다(net은 `CaptureExited` 뒤의 새 머리를 새 실행으로 받는다 — 감독 루프 재시작과 같은 길).
   뷰어가 멈춰 둔(`CaptureStop`) 캡쳐는 띄우지 않는다 — net이 다음 `CaptureStart`에 새 번호를 싣는다. 목록이 비면 `noDisplay`도 보낸다.
+  **`Move`면 목록 뒤에 `HostNotice { displayMoved }`를 보낸다**(§13-Q42 → (b), 2026-11-30 — 판정은 `DisplayChangeCapture::viewer_notice`,
+  멈춰 둔 동안에도 보낸다 — 재개하면 다른 화면이 나온다). `Keep` · `Restart`는 같은 화면이 계속 보이므로 알리지 않는다. 뷰어 창은
+  "원격 PC의 모니터 구성이 바뀌어 보던 화면이 없어졌습니다 — 주 모니터를 보여 줍니다"를 닫을 수 있는 한 줄로 보인다(종류마다
+  최근 것 하나 — 거듭 옮겨 가도 한 줄).
   포인터 기준 사각형은 바뀔 때마다 새 배치로 옮긴다(가상 데스크톱의 합집합이 바뀌었을 수 있다 — §7.3).
 - **디스플레이 id는 목록의 자리 그대로 두고 재전송으로 맞춘다** — `RemoteDisplay.id`가 u32라 장치 이름을 못 담고(해시는 겹칠 수 있다),
   뷰어가 가진 번호는 어차피 마지막으로 들은 목록의 것이라 다시 보내면 맞는다. 감시가 새 목록을 알리기 전에 net이 옛 번호로 보낸
@@ -2207,10 +2220,14 @@ net이 패닉·OOM·서비스 재시작으로 죽으면 수식키는 눌린 채 
   사라졌으면 주 모니터).
 - 와이어 호환: `HostToViewerMessage::Displays`는 새 type이라 옛 뷰어는 `Unknown`으로 버린다(목록이 옛것으로 남을 뿐) — minor는
   그대로. 로컬 프레임의 `captureDisplayId`는 `#[serde(default)]`. 뷰어 net은 이 메시지를 연결 뒤에만, 알림과 같은 건수(10초에 50)
-  안에서 넘긴다.
+  안에서 넘긴다. **`HostToViewerMessage::Displays` · `ViewerNetToGuiMessage::Displays`도 `captureDisplayId?`를 싣는다**(2026-11-30 —
+  `#[serde(default)]`, 옛 호스트는 없이 보낸다) — 뷰어 창 리듀서가 다음 스트림 머리를 기다리지 않고(멈춰 둔 동안에도) 툴바의 모니터
+  선택(`view.displayId`)을 맞춘다. 영상을 아직 못 받았으면(`displayId` null — "영상 기다리는 중" 표시의 근거) 그대로 둔다.
+  `displayMoved`는 새 알림 종류라 옛 뷰어는 `unknown`("모르는 알림") 한 줄로 받는다. 구성 변경 한 번에 뷰어 net의 건수(10초에 50)를
+  많아야 둘(`Displays` + `displayMoved`/`noDisplay`) 쓴다.
 - **남은 것**: 실제로 모니터를 꽂고 뽑거나 해상도 · 주 모니터를 바꿔 보지 않았다(실기 필수 — §14-A81). 세션 도중 배율을 바꾸면 배너
-  크기는 띄울 때 값으로 남는다(다음 세션부터 맞는다). 뷰어 툴바의 선택 값은 다음 스트림 머리가 올 때까지 옛 번호다(멈춰 둔 동안 길어진다 — §13-Q42).
-  가짜 도우미는 디스플레이가 하나라 이 경로를 타지 않는다(세션 가드 배선은 가짜 백엔드의 시험용 값으로 잰다).
+  크기는 띄울 때 값으로 남는다(다음 세션부터 맞는다). ~~뷰어 툴바의 선택 값은 다음 스트림 머리가 올 때까지 옛 번호다~~ → `Displays.captureDisplayId`로
+  고침(§13-Q42). 가짜 도우미는 디스플레이가 하나라 이 경로를 타지 않는다(세션 가드 배선은 가짜 백엔드의 시험용 값으로 잰다).
 
 ### 11.4 자식 프로세스 정리 — 이 저장소가 가장 크게 데인 자리
 
@@ -2731,11 +2748,11 @@ D-U1~3은 확정이다. 아래는 사용자가 정해야 하는 것이고, 답�
 | **Q35** | (M1a) e2e와 승인 창에 남긴 두 자리 — ① **순서 가드를 e2e가 지나지 못한다**: "닫고 곧바로 다시 열기"(91~122ms)에서도 옛 접속의 정리가 늘 새 접속의 `connected`보다 먼저 끝나, 가드를 지워도 그 단언은 초록이다(§14-A62) ② **승인 창의 남는 길**: 앱이 뒤에 있을 때 뜬 승인 창의 [허용] 자리에 창을 활성화하는 클릭이 떨어진다(§5.4) | ①: 옛 뷰어 net의 종료를 늦추는 dev 스위치(환경변수로 `Stop` 뒤 대기 — `dev-tools` 피처 뒤)를 넣어 엇갈림을 만든다 / Rust 단위 테스트에 기댄다(지금). ②: 창이 다시 포커스를 받을 때 지연을 다시 잰다(Firefox의 방식) / 두지 않는다(지금) | ①은 **단위 테스트에 기댄다** — 엇갈림 하나를 위해 출하 코드 옆에 지연 스위치를 두는 값이 안 나온다. 그 가드를 고칠 일이 생기면 그때 넣는다. ②는 **결정 필요**(지금은 두지 않았다) — 넣는다면 몇 줄이고 유도된 승인(T1)에 대한 마찰이 하나 는다. e2e 창의 포커스 이벤트가 불규칙해 M1a에서는 뺐다 |
 | **Q36** | (M1b) **캡쳐 인자의 `-profile:v high`(nvenc)와 `-enc_time_base 1:1000`(전 후보)** — M1b 지시문의 "`-profile:v high` · `-enc_time_base 1:1000` · `-flush_packets`는 주지 않는다"를 설계서(§6.1 · §6.2 · §6.7 · §12.3 ① · 부록 D-1)대로 "앞의 둘은 준다, `-flush_packets`만 주지 않는다"로 읽고 구현했다 | (a) 지금대로 둘 다 준다 / (b) 둘 다 뺀다 — nvenc는 Main 프로파일(뷰어 허용 목록 안)이 되고 FLV 타임스탬프 눈금은 1/fps(§6.7의 "호스트 최신 캡쳐 시각"이 16.7ms 격자)가 된다 | **(a)** — 설계서의 실측 근거 그대로다. (b)라면 `capture_args.rs`의 두 곳과 글자 그대로 고정한 테스트만 고치면 된다 |
 | **Q37** | (M1b) **뷰어가 `Hello`에 실은 최대 해상도가 호스트에 닿지 않는다** — 호스트 net은 `maxWidth`/`maxHeight`를 쓰지 않고 `CaptureStart`에도 없다. 도우미는 기본값 3840×2160 안으로만 줄이므로, 기본값보다 작게 선언한 뷰어(Q28 (a))는 자기 net에게 끊긴다(§6.5) | (a) `local_frame`의 `CaptureStart`에 최대 크기를 싣고 net · 도우미를 같이 바꾼다(core 메시지 변경) / (b) Q28이 정해질 때까지 두고 뷰어는 언제나 기본값을 싣는다 | **(a) — 2026-11-30 해결.** `CaptureStart.maxWidth`/`maxHeight`(`#[serde(default)]` — 없으면 기본 상자), 호스트 net은 절대 상한으로 잘라 싣고 도우미는 min(기본, 뷰어) 안으로 줄인다(§6.5 · §6.7). 와이어(`REMOTE_WIRE_MINOR`)는 그대로. GUI가 무엇을 실을지는 Q28에 남는다 |
-| **Q38** | (M1b) **UAC를 끈 PC(EnableLUA=0)와 내장 Administrator 계정은 호스트가 될 수 없다** — 모든 프로세스가 High 무결성이라 자식 모드의 net · 도우미가 언제나 거부한다(§7.5 설계대로의 결과). 지금은 사용자에게 보일 안내가 없다 | (a) 한계로 수용하고 거부 사유를 GUI에 보인다("관리자 권한 없이 실행하세요 — UAC가 꺼진 PC · 내장 Administrator는 호스트가 될 수 없습니다") / (b) 그런 PC에 한해 거부를 풀고 경고만(승격 창 · 관리자 셸이 원격 조작에 열린다) / (c) 서비스 모드(M2a)를 그 PC의 유일한 길로 안내 | **(a) + (c) 안내** — 거부를 풀면 §7.5가 막으려던 것(관리자 권한을 원격 조작자가 쥐는 길)이 그대로 열린다. **→ 2026-11-30 (a) 구현**: GUI가 net의 종료 코드 4를 보고 `text_remote::remote_host_elevated_token_refused`(UAC를 끈 PC · 내장 Administrator 안내 포함)를 보인다(§7.5). (c)의 서비스 모드 안내는 M2a에서 서비스 모드가 생길 때 문구에 더한다 |
+| **Q38** | (M1b) **UAC를 끈 PC(EnableLUA=0)와 내장 Administrator 계정은 호스트가 될 수 없다** — 모든 프로세스가 High 무결성이라 자식 모드의 net · 도우미가 언제나 거부한다(§7.5 설계대로의 결과). 지금은 사용자에게 보일 안내가 없다 | (a) 한계로 수용하고 거부 사유를 GUI에 보인다("관리자 권한 없이 실행하세요 — UAC가 꺼진 PC · 내장 Administrator는 호스트가 될 수 없습니다") / (b) 그런 PC에 한해 거부를 풀고 경고만(승격 창 · 관리자 셸이 원격 조작에 열린다) / (c) 서비스 모드(M2a)를 그 PC의 유일한 길로 안내 | **(a) + (c) 안내** — 거부를 풀면 §7.5가 막으려던 것(관리자 권한을 원격 조작자가 쥐는 길)이 그대로 열린다. **→ 2026-11-30 (a) 구현**: GUI가 net의 종료 코드 4를 보고 `text_remote::remote_host_elevated_token_refused`(UAC를 끈 PC · 내장 Administrator 안내 포함)를 보인다(§7.5). (c)의 서비스 모드 안내는 M2a에서 서비스 모드가 생길 때 문구에 더한다. **→ 같은 날 설정 화면이 막히지 않게 했다**: 승격 거부 뒤의 상태 조회는 실패하지 않고 host.json의 `enabled` + `unavailableReason`(그 문구)으로 답한다 — 받기 상태는 '받을 수 없음', 켜진 채 남은 host.json은 [끄기]로 내릴 수 있고 켜기는 같은 문구로 거절된다(§7.5 「GUI의 사유 표시」). 실제 관리자 권한 실행은 §14-A82 |
 | **Q39** | (M1b) **호스트가 잠기면(Win+L · 화면 보호기 · 유휴 잠금) 유인 세션이 약 4~5초 뒤 `bannerLost`로 끊긴다** — 잠금 화면 첫 단계가 기본 데스크톱 위의 창이라 배너를 덮는다(§5.4). 자식 모드는 어차피 잠금을 넘지 못하므로(§11.2) 끊는 것은 설계와 맞지만 사유가 "접속 표시" 쪽으로 나온다(뷰어 문구에 "화면이 잠겼거나"를 넣어 두었다). 그리고 §11.2의 세션 중 유휴 잠금 방지(`PowerSetRequest`)가 없어 유휴 잠금이 세션을 끊는다 | ① 사유: (a) 지금대로 `bannerLost` + 문구 / (b) WTS 세션 상태를 읽어 잠김을 가르고 기존 알림 종류 `locked`(또는 새 사유)를 쓴다. ② 유휴 잠금 방지: (가) 도우미가 세션 동안 `PowerSetRequest(PowerRequestDisplayRequired)`를 건다(§11.2 설계대로) / (나) 넣지 않는다 | ①은 **(a)로 시작**(끊는 결과는 같고 문구가 둘을 같이 말한다), 두 대 실기에서 혼동이 보이면 (b). ②는 **(가)** — 보기 전용 세션이나 빌드를 지켜보느라 입력이 없으면 세션이 죽는다(§11.2의 이유 그대로). 몇 줄이고 다음 Windows 작업에 넣는다 |
 | **Q40** | (M1b) **배너 언어가 GUI 설정이 아니라 Windows 표시 언어를 따른다** — `SessionStart`에 언어가 없고 `host.json`에도 그 값이 없다(§5.4 · §9.5). GUI에서 영어를 고른 한국어 Windows 사용자는 한국어 배너를 본다 | (a) 지금대로 OS 표시 언어 / (b) `SessionStart`에 언어 필드를 더한다(core · net · GUI — net은 GUI가 준 값을 그대로 넘긴다) / (c) `host.json`에 둔다(설계 원안 — 서비스 모드에서도 GUI 없이 읽힌다) | **(a)로 두고 서비스 모드(M2a) 때 (c)** — 자식 모드에서는 GUI의 "시스템 언어"와 같은 답이라 어긋나는 사람이 적고, 서비스 모드에서는 GUI가 꺼져 있을 수 있어 `SessionStart`(net이 채운다)보다 `host.json`이 맞다 |
 | **Q41** | (M1b) **Windows 호스트의 한/영 · 한자 · Pause · NumLock** — 이 PC의 한국어 배열은 `Lang1`(0x72)을 모르고 오른쪽 Alt = 한/영 · 오른쪽 Ctrl = 한자다(2026-11-30 실제 주입으로 확인: 뷰어의 `ControlRight`가 호스트 창에 VK_PROCESSKEY + VK_HANJA 로 닿았다 — 호스트에서 Ctrl 조합이 오른쪽 Ctrl로는 안 된다). 뷰어의 한/영이 `Lang1`로 오면 IME가 안 바뀌고 뷰어의 오른쪽 Ctrl이 호스트에서 한자가 된다. Pause는 스캔코드로 넣을 수 없어 버리고, NumLock은 0x45로 넣는다(근거는 배열 조회 — §7.2) | 한/영: (a) 호스트 배열을 보고 `Lang1`을 VK_HANGUL로 넣는다 / (b) 툴바 [한/영] 버튼의 전용 경로(호스트가 VK_HANGUL을 넣는다)만 믿는다 / (c) 그대로(키 위치 그대로) · Pause: (가) 가상 키(VK_PAUSE)로 넣는다 / (나) 전달하지 않는다(지금) | **실제 주입(§14-A74) 뒤에 정한다** — 무엇을 넣어야 토글되는지는 실기 없이 정할 수 없다. 그 전까지 한/영은 (c), Pause는 (나). 권장 방향은 한/영 **(b)를 먼저**(물리 키 모드의 원칙을 깨지 않는다). **→ 2026-11-30 (b) 구현**(§7.2 「툴바 [한/영] 구현」) — 물리 한/영 키는 (c) 그대로. 오른쪽 Ctrl 은 VK_RCONTROL 로 넣어 Ctrl 이 되게 고쳤다(§7.2). [한자] 버튼은 없다. **Pause 는 2026-11-30 (가) 구현** — VK_PAUSE 가상 키(스캔코드 칸 0, §7.2). 실기 시험에 단계를 더했고 미실행. NumLock 은 그대로 0x45 |
-| **Q42** | (M1b) **잡던 모니터가 사라져 주 모니터로 옮겨 갔을 때 뷰어에 알릴까** — 지금은 목록(`HostToViewerMessage::Displays`)과 새 스트림 머리만 간다(§11.3). 뷰어는 말없이 다른 화면을 보게 되고, 툴바의 선택 값은 다음 머리가 올 때까지(뷰어가 멈춰 둔 동안은 계속) 옛 번호다 | (a) 그대로 — 목록 · 머리가 바뀌는 것으로 충분하다 / (b) `HostNotice`에 새 종류(예: `displayMoved`)를 더해 뷰어 창이 한 줄 보인다(core · TS · i18n · 옛 뷰어는 `unknown`으로 버린다) / (c) 뷰어가 `Displays`를 받으면 지금 번호가 목록에 없을 때 선택 값을 주 모니터로 맞춘다(프런트만) | **(a)로 두고 M2의 모니터 전환(`SelectDisplay`)과 같이 다시 본다** — 전환 UI가 생기면 "어느 화면을 보고 있나"를 툴바가 늘 맞게 보여야 하므로 그때 (c)와 (b)를 한 번에 정한다 |
+| **Q42** | (M1b) **잡던 모니터가 사라져 주 모니터로 옮겨 갔을 때 뷰어에 알릴까** — 지금은 목록(`HostToViewerMessage::Displays`)과 새 스트림 머리만 간다(§11.3). 뷰어는 말없이 다른 화면을 보게 되고, 툴바의 선택 값은 다음 머리가 올 때까지(뷰어가 멈춰 둔 동안은 계속) 옛 번호다 | (a) 그대로 — 목록 · 머리가 바뀌는 것으로 충분하다 / (b) `HostNotice`에 새 종류(예: `displayMoved`)를 더해 뷰어 창이 한 줄 보인다(core · TS · i18n · 옛 뷰어는 `unknown`으로 버린다) / (c) 뷰어가 `Displays`를 받으면 지금 번호가 목록에 없을 때 선택 값을 주 모니터로 맞춘다(프런트만) | **→ 2026-11-30: (b)로 닫았다.** 도우미가 `Move`일 때만 목록 뒤에 `HostNotice { displayMoved }`를 보내고(`Keep` · `Restart`는 알리지 않는다 — `DisplayChangeCapture::viewer_notice`), 뷰어 창은 닫을 수 있는 한 줄로 보인다(종류마다 최근 것 하나). 선택 값은 (c)처럼 추측하지 않고 호스트가 아는 번호를 싣는다 — `HostToViewerMessage::Displays`/`ViewerNetToGuiMessage::Displays`에 `captureDisplayId?`(`#[serde(default)]`)를 더해 리듀서가 바로 `displayId`를 바꾼다(멈춰 둔 동안에도 맞다). 옛 뷰어는 알림을 `unknown`으로 · 번호를 모르는 필드로 넘긴다. 시험: 세션 가드 배선(`a_display_change_is_announced_…` — Move만 알림, 멈춤 중 포함) · net ↔ 뷰어 net 실제 링크(`a_monitor_change_reaches_the_viewer_…`) · 프런트 리듀서(`check-remote-frontend.mjs`). 실기는 A81 |
 
 ---
 
@@ -2828,7 +2845,8 @@ M1a(2026-11-27)가 닫거나 뒤집은 것은 "→ M1a:"로 적었고, **M1a 통
 | A78 | (M1b) 가상 데스크톱을 바꿔도 배너가 따라온다 — 도구 창(`WS_EX_TOOLWINDOW`)은 모든 가상 데스크톱에 보이는 것으로 알지만 재지 못했다. 따라오지 않으면 전환 5초 뒤 세션이 끊긴다 | 실기 | §5.4 |
 | A79 | (M1b) **I7 — 입력 폭주 중 배너 [끊기]가 1초 안에 끊는다.** 클릭이 대기열을 앞지르는 구조는 넣었지만, 주 스레드가 캡쳐 정지 대기(최대 2초)나 `SendInput` 호출 안에 있는 동안에는 그만큼 늦는다 | 실제 입력 폭주 + 실제 클릭(두 대 실기) | §11.1 · §12.1 I7 |
 | A80 | (M1b) **화면 · 배너 · 입력이 같이 도는 실제 세션이 된다** — 한 번도 돌지 않았다(dev 앱 · e2e 74 · 전체 e2e 미실행). net ↔ 뷰어 구간에서 `hostStopped` · `bannerLost`가 실제 `Bye`로 가는 것은 단위 테스트와 기존 경로에 기댄다. e2e 74가 `elevatedWindow` · `secureDesktop`을 따로 띄우는 것을 기대한다면 고쳐야 한다(스위트에서 그 문자열은 찾지 못했다) | dev 앱 `GPV_REMOTE_DEV_RELAY=1`(진짜 도우미 — 의도한 시험으로) · `GPV_E2E_ONLY=74` · M1b의 끝난 기준(Windows ↔ Windows 실기 + 세션 중 net kill 변이) | §12.2 M1b |
-| A81 | (M1b) **세션 도중 모니터 구성 변경이 같은 세션 안에서 따라온다**(§11.3) — 판정 순수 함수 벡터 · 세션 가드 배선(가짜 백엔드) · net ↔ 뷰어 net 실제 링크 시험(`a_monitor_change_reaches_the_viewer_…`)까지만 쟀다. 못 잰 것: 실제로 모니터를 뽑기 · 꽂기 · 해상도 변경 · 주 모니터 바꾸기에서 DXGI 열거가 1초 안에 새 목록을 내는가, `DeviceName`이 꽂고 뽑는 동안 같은 출력에 붙어 있는가, ddagrab 자식이 그 순간 어떻게 끝나는가(감독 루프의 재시도가 엉뚱한 출력을 잡는 1초가 있는가), 다시 띄운 캡쳐의 첫 프레임까지 걸리는 시간, 뷰어 툴바 목록의 실제 갱신, iGPU · dGPU 혼합 PC에서 어댑터가 바뀌는 경우 | 두 대 실기 — 호스트에서 디스플레이 설정을 바꾸는 것은 사용자가 직접 한다(자동 시험 금지) | §11.3 · §6.8 · §7.3 |
+| A81 | (M1b) **세션 도중 모니터 구성 변경이 같은 세션 안에서 따라온다**(§11.3) — 판정 순수 함수 벡터 · 세션 가드 배선(가짜 백엔드) · net ↔ 뷰어 net 실제 링크 시험(`a_monitor_change_reaches_the_viewer_…`)까지만 쟀다. 못 잰 것: 실제로 모니터를 뽑기 · 꽂기 · 해상도 변경 · 주 모니터 바꾸기에서 DXGI 열거가 1초 안에 새 목록을 내는가, `DeviceName`이 꽂고 뽑는 동안 같은 출력에 붙어 있는가, ddagrab 자식이 그 순간 어떻게 끝나는가(감독 루프의 재시도가 엉뚱한 출력을 잡는 1초가 있는가), 다시 띄운 캡쳐의 첫 프레임까지 걸리는 시간, 뷰어 툴바 목록 · 선택 값의 실제 갱신과 `displayMoved` 알림 줄(Q42 — 2026-11-30 구현), iGPU · dGPU 혼합 PC에서 어댑터가 바뀌는 경우 | 두 대 실기 — 호스트에서 디스플레이 설정을 바꾸는 것은 사용자가 직접 한다(자동 시험 금지) | §11.3 · §6.8 · §7.3 |
+| A82 | (M1b) **관리자 권한으로 띄운 GUI에서 설정 › 원격이 막히지 않는다**(§7.5 · §13-Q38) — host.json이 켜진 PC에서 승격 GUI를 띄우면 net이 종료 코드 4로 거부하고, 받기 상태가 '받을 수 없음' + 사유 줄로 보이며, [끄기]가 host.json의 `enabled`를 내리고, 켜기가 같은 문구로 거절된다. 잰 것은 상태 판정 순수 함수(`an_elevated_run_answers_status_from_host_json_as_unavailable`) · 화면 상태 판정(`check-remote-frontend.mjs`) · host.json 끄기 쓰기(`turning_reception_off_is_written_…`)까지다. 못 잰 것: 실제 승격 실행(UAC) — 앱 시작의 띄우기와 첫 상태 조회가 겹칠 때 첫 조회가 6초 기한 안에 답하는가, 종료 코드 4가 Windows에서 실제로 그대로 읽히는가 | 관리자 권한으로 GUI를 띄워 사용자가 직접 본다(자동 시험 금지 — UAC) | §7.5 · §9.4 |
 
 ---
 
@@ -3270,16 +3288,23 @@ github.com/tauri-apps/tauri `crates/tauri-cli/src/interface/rust/desktop.rs`(uni
 | `remote/agent/src/lib.rs` | `AGENT_SESSION_BANNER_WINDOW_CLASS` | `GpvRemoteSessionBanner` |
 | `remote/core/src/local_frame.rs` | `AGENT_ELEVATED_TOKEN_CHECK_ARG` · `AGENT_EXIT_ELEVATED_TOKEN` · `REMOTE_NET_EXIT_ELEVATED_TOKEN` | `--elevated-token-check` · 7 · 4 |
 
-**남긴 일**(M1b가 고치지 않고 넘긴 것 — 결정이 필요한 것은 §13-Q36~Q42, 재야 하는 것은 §14-A72~A81)
+**남긴 일**(M1b가 고치지 않고 넘긴 것 — 결정이 필요한 것은 §13-Q36~Q42, 재야 하는 것은 §14-A72~A82)
 
 - ~~승격 토큰 거부의 사유가 GUI에 안 보인다.~~ **2026-11-30 고침**(§7.5 「GUI의 사유 표시」): 종료 코드 4 → 전용 문구
   `text_remote::remote_host_elevated_token_refused`, 다시 띄우지 않음(`HostNetLink.elevated_token_refused`), stderr 읽기를
   `Version` 쓰기 앞으로. 판정은 단위 테스트(`only_the_host_nets_elevated_token_exit_code_…`)로만 봤고 관리자 권한 GUI로 실행해 보지는 못했다.
+- ~~host.json이 켜진 PC에서 관리자 권한 GUI를 띄우면 설정 › 원격의 받기 스위치가 상태 조회 실패 줄에 가려 끌 수 없다.~~ **2026-11-30 고침**
+  (§7.5 「GUI의 사유 표시」 · §13-Q38): 승격 거부 기록이 있으면 상태 조회가 net 없이 host.json만 읽어 `unavailableReason`과 함께 답한다
+  (`RemoteHostStatusForUi` — Rust와 TS `RemoteHostStatus`를 같이 고침). 화면은 '받을 수 없음' + 사유 줄, [끄기]는 기존 폴백으로 host.json을 끈다.
+  주소 · 기기 · 접속 기록 칸은 여전히 같은 문구의 실패 줄이다(net만 답할 수 있다). 실제 승격 실행은 미실측(§14-A82).
 - ~~뷰어가 `Hello`에 실은 최대 해상도가 호스트에 닿지 않는다(Q37).~~ **2026-11-30 고침**(§6.5): `CaptureStart.maxWidth`/`maxHeight` →
   도우미의 `fit_inside_viewer_box`. 실제 화면(ddagrab)에서 작은 상자로 잡아 보지는 않았다 — 인자 문자열 단언
   (`a_smaller_viewer_box_reaches_the_scale_filter`)과 가짜 도우미의 실제 프로세스 시험까지다.
 - ~~모니터 구성 변경을 따라가지 않는다(§11.3).~~ **2026-11-30 고침**(§11.3): 1초 감시의 DXGI 재열거 → `plan_display_change` →
   `Displays { captureDisplayId }` · 도우미의 새 인자 재시작 · 뷰어 툴바 목록 갱신. 실제 디스플레이 설정 변경은 재지 않았다(§14-A81).
+- ~~잡던 모니터가 사라져 주 모니터로 옮겨 가도 뷰어가 모르고, 툴바의 선택 값이 다음 머리까지 옛 번호다(Q42).~~ **2026-11-30 고침**
+  (§11.3 · §13-Q42 → (b)): `HostNotice { displayMoved }`(Move일 때만) · `Displays.captureDisplayId`가 뷰어 창까지 가서 선택 값을 바로 맞춘다.
+  e2e 74는 가짜 도우미(디스플레이 하나)라 이 경로를 지나지 않는다 — 알림 종류를 훑는 단언도 없어 고치지 않았다.
 - uiAccess 창(화상 키보드 등)이 전경이면 "관리자 권한 창" 문구가 나간다 — 입력이 안 닿는 것은 맞지만 문구가 정확하지 않다.
 - 배너 배치: 모니터 맨 위(y = 0)라 최대화한 창의 제목 표시줄 · 탭 가운데를 가린다 · 옮길 수 없다 · 작업 표시줄을 위에 둔
   배치와 겹친다 · 주 모니터에만 뜬다(M2의 화면 전환과 같이 다시 본다).

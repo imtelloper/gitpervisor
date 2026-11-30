@@ -5,7 +5,7 @@
 //! 일을 로그에 말하기만 한다(M1 의 세션은 전부 유인이고 유인 세션의 정리는 잠그지 않는다 — 설계서 §9.1 의 `session_lock.rs`).
 //! 다른 OS 의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
 
-use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 
 use crate::capture_supervisor::CaptureChildSpec;
 use crate::control_reach::DesktopControlReach;
@@ -46,6 +46,14 @@ impl DisplayChangeCapture {
         match self {
             Self::NoTarget => None,
             Self::Keep { display_id } | Self::Restart { display_id } | Self::Move { display_id } => Some(display_id),
+        }
+    }
+
+    /// 뷰어에 알릴 것 — 잡던 디스플레이가 남아 있으면 같은 화면이 계속 보이니 알리지 않는다.
+    pub(crate) fn viewer_notice(self) -> Option<RemoteHostNoticeKind> {
+        match self {
+            Self::Move { .. } => Some(RemoteHostNoticeKind::DisplayMoved),
+            Self::NoTarget | Self::Keep { .. } | Self::Restart { .. } => None,
         }
     }
 

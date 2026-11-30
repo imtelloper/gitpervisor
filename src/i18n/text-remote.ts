@@ -437,6 +437,8 @@ function koHostNotice(notice: RemoteHostNotice): string {
       return notice.detail
         ? `지난 접속 이후 PIN 입력이 ${notice.detail}회 실패했습니다.`
         : "지난 접속 이후 PIN 입력 실패가 있었습니다.";
+    case "displayMoved":
+      return "원격 PC의 모니터 구성이 바뀌어 보던 화면이 없어졌습니다 — 주 모니터를 보여 줍니다.";
     case "unknown":
       return "원격 PC가 이 버전이 모르는 알림을 보냈습니다.";
     default: {
@@ -476,6 +478,8 @@ function enHostNotice(notice: RemoteHostNotice): string {
       return notice.detail
         ? `PIN entry failed ${notice.detail} times since the last connection.`
         : "PIN entry failed since the last connection.";
+    case "displayMoved":
+      return "The remote PC's monitor layout changed and the screen you were viewing is gone — showing the primary monitor.";
     case "unknown":
       return "The remote PC sent a notice this version does not know.";
     default: {
@@ -507,6 +511,7 @@ const ko = {
     receiveOff: "받기 꺼짐 — 다른 PC가 이 PC에 접속할 수 없습니다",
     receiveListening: "받는 중 — 등록한 기기가 접속을 요청할 수 있습니다",
     receiveNotListening: "받기가 켜져 있지만 지금은 받지 못하고 있습니다",
+    receiveUnavailable: "이 실행에서는 받을 수 없습니다",
     enableInSettings: "설정에서 켜기",
     thisPcAddressLabel: "이 PC의 호스트 주소",
     thisPcAddressMissing:
@@ -546,6 +551,7 @@ const ko = {
     statusOff: "꺼져 있음",
     statusListening: "받는 중",
     statusNotListening: "켜져 있지만 받지 못하고 있습니다",
+    statusUnavailable: "받지 않음 — 이 실행에서는 받을 수 없습니다",
     relayState: koRelayState,
     publicAddressKnown: "공인 주소 확인됨",
     publicAddressUnknown: "공인 주소 확인 안 됨 — 직접 연결이 서지 않고 중계될 수 있습니다",
@@ -703,6 +709,7 @@ export const remoteText = defineText(ko, {
       receiveOff: "Receiving is off — other PCs cannot connect to this PC",
       receiveListening: "Receiving — registered devices can request a connection",
       receiveNotListening: "Receiving is on but not working right now",
+      receiveUnavailable: "Can't receive in this run",
       enableInSettings: "Turn on in Settings",
       thisPcAddressLabel: "This PC's host address",
       thisPcAddressMissing:
@@ -741,6 +748,7 @@ export const remoteText = defineText(ko, {
       statusOff: "Off",
       statusListening: "Receiving",
       statusNotListening: "On, but not receiving",
+      statusUnavailable: "Not receiving — unavailable in this run",
       relayState: enRelayState,
       publicAddressKnown: "Public address confirmed",
       publicAddressUnknown: "Public address not confirmed — the connection may be relayed instead of direct",

@@ -439,6 +439,8 @@ export async function run({ cdp: main, report: r, fix, port }) {
     const listening = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && s.r.listening === true, 120, 250);
     if (!r.check("켜면 상태가 '받는 중'이 된다(호스트 net 이 릴레이에 붙었다)", listening.ok && listening.r.listening === true,
       listening.ok ? `relay=${listening.r.relay} error=${listening.r.error}` : `${listening.code} ${listening.message}`)) return;
+    // 키가 빠지면(undefined) 화면의 `unavailableReason !== null` 판정이 받는 중인 PC 를 '받을 수 없음'으로 그린다
+    r.check("net 이 답한 상태에는 '받을 수 없음' 사유가 null 로 실려 있다", listening.r.unavailableReason === null, J(listening.r.unavailableReason));
     if (!listening.r.captureToolFound) {
       r.check("캡쳐 도구(ffmpeg)를 찾았다 — 없으면 가짜 도우미가 영상을 못 낸다", false, "설정의 ffmpeg 경로 · PATH · 관례 설치 경로를 보라");
       return;

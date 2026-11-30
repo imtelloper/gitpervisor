@@ -7,7 +7,9 @@ import { useEffect, useState } from "react";
 
 import { fmtDateTime } from "../../i18n/format-locale";
 import { useMessages } from "../../i18n/ui-language";
+import type { Messages } from "../../i18n/messages";
 import { ipc, type RemoteViewerHost } from "../../lib/ipc";
+import { remoteHostReceiveState, type RemoteHostReceiveState } from "../../lib/remote-host-receive-state";
 import {
   parseRemoteRelayUrls,
   remoteIdTail,
@@ -33,6 +35,23 @@ const remotePanelSmallBtnCls =
   "shrink-0 rounded border border-edge px-2 py-1 text-[11px] text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-50";
 const remoteHostRowBtnCls =
   "shrink-0 rounded p-1 text-fg-dim opacity-0 hover:bg-panel hover:text-fg focus-visible:opacity-100 group-hover/host:opacity-100";
+
+function remotePanelReceiveText(t: Messages["remote"]["panel"], state: RemoteHostReceiveState): string {
+  switch (state) {
+    case "off":
+      return t.receiveOff;
+    case "listening":
+      return t.receiveListening;
+    case "notListening":
+      return t.receiveNotListening;
+    case "unavailable":
+      return t.receiveUnavailable;
+    default: {
+      const never: never = state;
+      return never;
+    }
+  }
+}
 
 export function RemotePanel({
   anchor,
@@ -175,29 +194,23 @@ export function RemotePanel({
         <section className="space-y-1.5">
           <div className={remoteHeadingCls}>{t.thisPcHeading}</div>
           <RemoteQueryGate query={status}>
-            {(hostStatus) => (
+            {(hostStatus) => {
+              const receiveState = remoteHostReceiveState(hostStatus);
+              return (
               <>
                 <div
                   data-gpv="remote-receive-state"
-                  data-state={
-                    !hostStatus.enabled ? "off" : hostStatus.listening ? "listening" : "notListening"
-                  }
+                  data-state={receiveState}
                   className="flex items-center gap-2"
                 >
                   <span
                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      !hostStatus.enabled ? "bg-fg-dim" : hostStatus.listening ? "bg-ok" : "bg-warn"
+                      receiveState === "off" ? "bg-fg-dim" : receiveState === "listening" ? "bg-ok" : "bg-warn"
                     }`}
                   />
-                  <span className="min-w-0 flex-1">
-                    {!hostStatus.enabled
-                      ? t.receiveOff
-                      : hostStatus.listening
-                        ? t.receiveListening
-                        : t.receiveNotListening}
-                  </span>
-                  {/* 모아보기 별도 창에는 설정 화면이 없다 — 메인 창에서 켠다. */}
-                  {!hostStatus.enabled && !IS_AGGREGATE_WINDOW && (
+                  <span className="min-w-0 flex-1">{remotePanelReceiveText(t, receiveState)}</span>
+                  {/* 모아보기 별도 창에는 설정 화면이 없다 — 메인 창에서 켠다. 받을 수 없는 실행에서는 켜기가 거절되니 권하지 않는다. */}
+                  {receiveState === "off" && !IS_AGGREGATE_WINDOW && (
                     <button
                       data-gpv="remote-enable-in-settings"
                       onClick={openRemoteSettings}
@@ -207,6 +220,9 @@ export function RemotePanel({
                     </button>
                   )}
                 </div>
+                {hostStatus.unavailableReason !== null && (
+                  <div className="text-[11px] text-warn">{hostStatus.unavailableReason}</div>
+                )}
                 {hostStatus.error && (
                   <div className="text-[11px] text-warn">{hostStatus.error}</div>
                 )}
@@ -218,7 +234,8 @@ export function RemotePanel({
                   />
                 )}
               </>
-            )}
+              );
+            }}
           </RemoteQueryGate>
           <div className="pt-1 text-[11px] text-fg-muted">{t.thisPcAddressLabel}</div>
           <RemoteQueryGate query={hostAddress}>

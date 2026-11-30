@@ -346,7 +346,35 @@ console.log("뷰어 창 — 호스트의 모니터 구성 변경");
   view = session.applyRemoteViewerLinkMessage(view, displaysMessage(three));
   check("목록을 갈아 끼운다(툴바의 모니터 선택이 따라간다)", view.link.phase === "connected" && view.link.displays.length === 3, JSON.stringify(view.link));
   check("권한 · 호스트 OS 는 그대로다", view.link.permission === "view" && view.link.hostOs === "windows");
-  check("보던 화면 번호는 다음 VideoHeader 가 바꾼다", view.displayId === 2);
+  check("번호가 없는 목록(옛 호스트)이면 보던 화면 번호는 다음 VideoHeader 가 바꾼다", view.displayId === 2);
+  // 보던 2번이 사라졌다 — 호스트가 주 모니터(0번)로 옮겼다고 번호를 실어 보낸다(일시정지 중이라 VideoHeader 는 오지 않는다)
+  view = session.applyRemoteViewerLinkMessage(view, { type: "Displays", displays: three.slice(0, 2), captureDisplayId: 0 });
+  check("번호가 같이 오면 툴바의 모니터 선택을 바로 맞춘다", view.displayId === 0, String(view.displayId));
+  view = session.applyRemoteViewerLinkMessage(view, { type: "Notice", kind: "displayMoved" });
+  view = session.applyRemoteViewerLinkMessage(view, { type: "Notice", kind: "displayMoved" });
+  check("옮겨 간 알림은 한 줄로 접힌다", view.notices.map((n) => n.kind).join(",") === "displayMoved");
+  check("알림을 닫을 수 있다", session.dismissRemoteHostNotice(view, "displayMoved").notices.length === 0);
+  const beforeVideo = session.applyRemoteViewerLinkMessage(
+    session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, {
+      type: "State",
+      state: { phase: "connected", minor: 0, permission: "view", hostOs: "windows", displays: five, notices: [] },
+    }),
+    { type: "Displays", displays: three, captureDisplayId: 1 },
+  );
+  check("영상을 받기 전이면 번호를 두지 않는다('영상 기다리는 중' 표시가 남는다)", beforeVideo.displayId === null);
+}
+
+// ── 설정 · 패널의 받기 상태(관리자 권한 실행 — 설계서 §13-Q38) ─────────────────
+console.log("받기 상태 — 이 실행에서는 받을 수 없음");
+{
+  const { remoteHostReceiveState } = await load("remote-host-receive-state.ts");
+  const state = (enabled, listening, unavailableReason = null) =>
+    remoteHostReceiveState({ enabled, listening, unavailableReason });
+  check("꺼짐 · 받는 중 · 켜져 있지만 못 받음", state(false, false) === "off" && state(true, true) === "listening" && state(true, false) === "notListening");
+  check("끄는 중이라 enabled 가 먼저 내려가도 실제로 받으면 받는 중이다", state(false, true) === "listening");
+  const reason = "관리자 권한으로 실행된 Gitpervisor 에서는 …";
+  check("사유가 있으면 host.json 이 켜져 있어도 '받을 수 없음'이다", state(true, false, reason) === "unavailable");
+  check("꺼져 있어도 '받을 수 없음'이다(켜기가 거절되니 '설정에서 켜기'를 권하지 않는다)", state(false, false, reason) === "unavailable");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

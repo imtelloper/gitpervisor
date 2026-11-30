@@ -6,9 +6,11 @@ import { Pencil, Trash2 } from "lucide-react";
 import { useState } from "react";
 
 import { fmtDateTime } from "../../../i18n/format-locale";
+import type { Messages } from "../../../i18n/messages";
 import { useMessages } from "../../../i18n/ui-language";
 import { ipc, type RemoteHostPeer } from "../../../lib/ipc";
 import { isMac, isWindows } from "../../../lib/platform";
+import { remoteHostReceiveState, type RemoteHostReceiveState } from "../../../lib/remote-host-receive-state";
 import { parseRemoteRelayUrls, remoteIdTail } from "../../../lib/remote-pairing-ids";
 import { REMOTE_QUERY_KEYS } from "../../../stores/remote";
 import { useUi } from "../../../stores/ui";
@@ -28,6 +30,23 @@ const REMOTE_AUDIT_TAIL_LIMIT = 50;
 const remoteSectionBtnCls =
   "shrink-0 rounded border border-edge px-2 py-1 text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-50";
 const remotePeerIconBtnCls = "shrink-0 rounded p-1 text-fg-dim hover:bg-raised hover:text-fg";
+
+function remoteSettingsStateText(t: Messages["remote"]["settings"], state: RemoteHostReceiveState): string {
+  switch (state) {
+    case "off":
+      return t.statusOff;
+    case "listening":
+      return t.statusListening;
+    case "notListening":
+      return t.statusNotListening;
+    case "unavailable":
+      return t.statusUnavailable;
+    default: {
+      const never: never = state;
+      return never;
+    }
+  }
+}
 
 export function RemoteSection() {
   const msg = useMessages();
@@ -122,7 +141,9 @@ export function RemoteSection() {
         {(s) => {
           // 스위치는 "받게 돼 있거나 실제로 받고 있다"를 보인다 — 실제 수신(listening)만 보이면 켜져 있는데 못 받는
           // 상태에서 끌 방법이 없어진다. 실제로 받고 있는지는 바로 옆 상태 줄이 말한다(§9.4).
+          // 받을 수 없는 실행(관리자 권한)에서도 스위치는 host.json 의 값이다 — 켜진 채 남은 것을 [끄기]로 내릴 수 있어야 한다.
           const on = s.enabled || s.listening;
+          const state = remoteHostReceiveState(s);
           return (
             <>
               <label className="flex items-center gap-2">
@@ -137,13 +158,18 @@ export function RemoteSection() {
                 <span>{t.enabled}</span>
                 <span
                   data-gpv="remote-host-state"
-                  data-state={!on ? "off" : s.listening ? "listening" : "notListening"}
-                  className={`ml-2 text-[11px] ${on && !s.listening ? "text-warn" : "text-fg-dim"}`}
+                  data-state={state}
+                  className={`ml-2 text-[11px] ${state === "notListening" || state === "unavailable" ? "text-warn" : "text-fg-dim"}`}
                 >
-                  {!on ? t.statusOff : s.listening ? t.statusListening : t.statusNotListening}
+                  {remoteSettingsStateText(t, state)}
                 </span>
               </label>
-              {on && (
+              {s.unavailableReason !== null && (
+                <div data-gpv="remote-host-unavailable" className="text-[11px] text-warn">
+                  {s.unavailableReason}
+                </div>
+              )}
+              {state !== "unavailable" && on && (
                 <ul className="space-y-0.5 pl-6 text-[11px] text-fg-muted">
                   <li className={s.relay === "connected" || s.relay === "connecting" ? "" : "text-warn"}>
                     {t.relayState(s.relay)}

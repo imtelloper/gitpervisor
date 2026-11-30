@@ -609,7 +609,7 @@ async fn run_host_session(
                     // 모니터 구성이 바뀌었다(§11.3). 캡쳐를 다시 띄우는 것은 도우미다 — 여기는 번호를 따라가고 뷰어에 목록을 넘긴다
                     Some(HostAgentEvent::Message(AgentToNetMessage::Displays { displays, capture_display_id })) => {
                         video.display_id = capture_display_id.unwrap_or_else(|| primary_display_id(&displays));
-                        (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Displays { displays }).await)
+                        (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Displays { displays, capture_display_id }).await)
                     }
                 },
                 _ = path_poll.tick() => {

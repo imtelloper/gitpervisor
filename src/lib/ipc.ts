@@ -3266,6 +3266,11 @@ export interface RemoteHostStatus {
   pendingApproval: RemoteHostApprovalRequest | null;
   /** 켜져 있는데 못 받는 사유·릴레이가 거절한 사유 — 현재 UI 언어의 문구. 없으면 null. */
   error: string | null;
+  /**
+   * 이 실행에서는 받을 수 없는 사유(관리자 권한 실행 — 호스트 net 을 띄우지 못한다). 그때 나머지 값은 `host.json` 만 읽은
+   * 것이다(enabled 는 그 값, listening 은 false). 스위치는 그대로 끌 수 있고, 켜기는 같은 사유로 거절된다.
+   */
+  unavailableReason: string | null;
 }
 
 /** `remote_host_config_get` — 호스트 net 의 `host.json` 에서 사용자가 고치는 값(켬/끔은 `RemoteHostStatus.enabled`). */
@@ -3353,6 +3358,8 @@ export type RemoteHostNoticeKind =
   | "captureToolMissing"
   /** `detail` = 지난 접속 이후 PIN 실패 횟수. */
   | "pinFailuresSinceLastSession"
+  /** 모니터 구성이 바뀌어 보던 디스플레이가 사라졌고 원격 PC 가 주 모니터로 옮겨 보여 준다. */
+  | "displayMoved"
   | "unknown";
 
 export interface RemoteHostNotice {
@@ -3421,8 +3428,11 @@ export type ViewerNetToGuiMessage =
   | { type: "Path"; path: RemoteConnectionPath; rttMs: number }
   | ({ type: "VideoHeader" } & RemoteVideoStreamHeader)
   | ({ type: "Notice" } & RemoteHostNotice)
-  /** 세션 도중 바뀐 호스트의 디스플레이 목록(모니터 구성 변경) — connected 의 `displays` 를 갈아 끼운다. */
-  | { type: "Displays"; displays: RemoteDisplay[] };
+  /**
+   * 세션 도중 바뀐 호스트의 디스플레이 목록(모니터 구성 변경) — connected 의 `displays` 를 갈아 끼운다.
+   * `captureDisplayId` = 보던 디스플레이의 새 번호(옛 호스트 · 아직 잡은 적 없음이면 없다).
+   */
+  | { type: "Displays"; displays: RemoteDisplay[]; captureDisplayId?: number };
 
 /** `remote_viewer_bootstrap` — 뷰어 창은 일반 커맨드를 못 부르므로 화면을 그리는 데 필요한 것을 전부 여기서 받는다. */
 export interface RemoteViewerBootstrap {

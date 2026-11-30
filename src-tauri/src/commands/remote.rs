@@ -22,7 +22,7 @@ use gpv_remote_core::host_address::{
 };
 use gpv_remote_core::host_control_messages::{
     HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, RemoteApprovalDecision, RemoteAuditEntry, RemoteHostAddress,
-    RemoteHostApprovalRequest, RemoteHostConfig, RemoteHostConfigPatch, RemoteHostPeer, RemoteHostStatus,
+    RemoteHostApprovalRequest, RemoteHostConfig, RemoteHostConfigPatch, RemoteHostPeer,
 };
 use gpv_remote_core::local_frame::GuiToViewerNetMessage;
 use gpv_remote_core::redacted::Redacted;
@@ -33,7 +33,10 @@ use tauri::{AppHandle, Listener, Manager, State, WebviewUrl, WebviewWindowBuilde
 
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::{text_git_net, text_remote};
-use crate::remote_host_link::{host_net_request, remote_binary_paths, remote_host_status_for_ui, wait_or_kill_remote_child, REMOTE_HOST_APPROVAL_EVENT};
+use crate::remote_host_link::{
+    host_net_request, host_status_without_host_net, remote_binary_paths, remote_host_status_for_ui, wait_or_kill_remote_child, RemoteHostStatusForUi,
+    REMOTE_HOST_APPROVAL_EVENT,
+};
 use crate::remote_viewer_link::{
     bind_remote_viewer_target, bound_remote_viewer_target, viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_video_frames_done, RemoteViewerTarget,
     REMOTE_VIEWER_WINDOW_LABEL,
@@ -445,10 +448,15 @@ fn host_net_saved_peer(app: &AppHandle, request: HostControlRequest, request_nam
 
 /// 저장된 값이 아니라 지금 실제 상태 — 설정의 상태 줄이 2초마다 묻는다.
 #[tauri::command(async)]
-pub fn remote_host_status(app: AppHandle) -> Result<RemoteHostStatus<String>, IpcError> {
-    match host_net_reply(&app, HostControlRequest::Status)? {
-        HostControlReply::Status { status } => Ok(remote_host_status_for_ui(status)),
-        _ => Err(unexpected_host_net_reply("Status")),
+pub fn remote_host_status(app: AppHandle) -> Result<RemoteHostStatusForUi, IpcError> {
+    if let Some(status) = host_status_without_host_net(&app)? {
+        return Ok(status);
+    }
+    match host_net_reply(&app, HostControlRequest::Status) {
+        Ok(HostControlReply::Status { status }) => Ok(remote_host_status_for_ui(status)),
+        Ok(_) => Err(unexpected_host_net_reply("Status")),
+        // 이 조회가 처음으로 net 을 띄우다 승격 거부를 만났을 수 있다(앱 시작의 띄우기보다 먼저 온 조회)
+        Err(failure) => host_status_without_host_net(&app)?.ok_or(failure),
     }
 }
 

@@ -121,6 +121,8 @@ pub enum RemoteHostNoticeKind {
     CaptureToolMissing,
     /// `detail` = 지난 접속 이후 PIN 실패 횟수(§5.5).
     PinFailuresSinceLastSession,
+    /// 세션 도중 모니터 구성이 바뀌어 잡던 디스플레이가 사라졌고 도우미가 주 모니터로 옮겨 잡았다(§11.3). 옛 뷰어는 `Unknown`.
+    DisplayMoved,
     #[serde(other)]
     Unknown,
 }
@@ -259,9 +261,13 @@ pub enum HostToViewerMessage {
     },
     HostNotice(RemoteHostNotice),
     /// 세션 도중 호스트의 모니터 구성이 바뀌었다(§11.3) — `HelloAck.displays` 를 갈아 끼운다. 이 메시지 전의 뷰어는 `Unknown` 으로
-    /// 읽고 버린다(목록이 옛것으로 남을 뿐이다) — 그래서 minor 를 올리지 않았다.
+    /// 읽고 버린다(목록이 옛것으로 남을 뿐이다) — 그래서 minor 를 올리지 않았다. `capture_display_id` = 잡던 디스플레이의 새 번호
+    /// (`AgentToNetMessage::Displays` 그대로) — 뷰어가 다음 영상 머리를 기다리지 않고(일시정지 중에도) 모니터 선택을 맞춘다.
+    /// 이 필드 전의 호스트는 싣지 않는다 — 그때는 다음 머리가 맞춘다.
     Displays {
         displays: Vec<RemoteDisplay>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_display_id: Option<u32>,
     },
     Ping {
         nonce: u32,
@@ -452,10 +458,15 @@ mod tests {
         // 뷰어 창(TS)이 이 글자로 가른다 — 승격 창 · 보안 화면의 표시를 내리는 신호다
         let restored = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::ControlRestored, detail: None });
         assert_eq!(&encode_control_frame(&restored).unwrap()[4..], br#"{"type":"HostNotice","kind":"controlRestored"}"#);
-        let displays = HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }] };
+        let displays = HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) };
         let frame = encode_control_frame(&displays).unwrap();
-        assert_eq!(&frame[4..], br#"{"type":"Displays","displays":[{"id":0,"width":1920,"height":1080,"primary":true}]}"#);
+        assert_eq!(&frame[4..], br#"{"type":"Displays","displays":[{"id":0,"width":1920,"height":1080,"primary":true}],"captureDisplayId":0}"#);
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), displays);
+        // 번호 필드 전의 호스트
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(br#"{"type":"Displays","displays":[]}"#).unwrap(), HostToViewerMessage::Displays { displays: vec![], capture_display_id: None });
+        // 뷰어 창(TS)이 이 글자로 가른다 — 옛 뷰어는 모르는 종류로 읽는다
+        let moved = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayMoved, detail: None });
+        assert_eq!(&encode_control_frame(&moved).unwrap()[4..], br#"{"type":"HostNotice","kind":"displayMoved"}"#);
     }
 
     #[test]

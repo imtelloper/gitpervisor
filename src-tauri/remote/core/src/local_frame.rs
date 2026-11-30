@@ -232,8 +232,12 @@ pub enum ViewerNetToGuiMessage {
     Path { path: RemoteConnectionPath, rtt_ms: u32 },
     VideoHeader(RemoteVideoStreamHeader),
     Notice(RemoteHostNotice),
-    /// 세션 도중 바뀐 호스트의 디스플레이 목록(`HostToViewerMessage::Displays` 그대로 — §11.3).
-    Displays { displays: Vec<RemoteDisplay> },
+    /// 세션 도중 바뀐 호스트의 디스플레이 목록과 잡던 디스플레이의 새 번호(`HostToViewerMessage::Displays` 그대로 — §11.3).
+    Displays {
+        displays: Vec<RemoteDisplay>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_display_id: Option<u32>,
+    },
 }
 
 #[cfg(test)]
