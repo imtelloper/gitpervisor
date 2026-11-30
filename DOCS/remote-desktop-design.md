@@ -609,7 +609,7 @@ A는 C의 왕복을 그대로 치르면서 토큰·5분 타이머·시도 계수
 | Windows | 도우미의 Win32 항상 위 창(`windows-sys` 0.59의 `Win32_UI_WindowsAndMessaging` · `Win32_Graphics_Gdi` · `Win32_System_LibraryLoader` · `Win32_Globalization` — **메인 `Cargo.toml`이 아니라 `remote/agent/Cargo.toml`**에 켰다. 새 크레이트 없음). **콘솔 사용자 토큰으로 도는 도우미가 그린다**(SYSTEM 소유 창을 사용자 데스크톱에 두지 않는다 — §5.6) | 잠금·UAC 데스크톱에서는 그리지 않는다(사용자 데스크톱이 아니다) → **무인 접속의 첫 구간(잠금 화면에서 암호 입력)은 화면 표시가 없다** — 한계(§10). 감사 로그와 부재 중 요약이 그 구간을 덮는다. **`[실측 — M1b]` Windows 11(26300)의 잠금 화면 첫 단계는 보안 데스크톱이 아니라 기본 데스크톱 위의 창이다** — explorer의 `LockScreenBackstopFrame`(화면 전체 · 항상 위 · 배너가 넘지 못한다)이 배너를 덮고 전경은 LockApp이다. 그래서 **유인 세션은 호스트가 잠기면 배너 감시가 약 4~5초 뒤 `bannerLost`로 끊는다**(§7.5 · §11.2 · §13-Q39) |
 | macOS | 도우미의 `NSPanel`(objc2-app-kit) | 실기 필수 |
 | GNOME Wayland | **직접 못 그린다**(일반 클라이언트는 항상 위 창을 못 만든다) → 도우미가 `org.freedesktop.Notifications`로 **세션 내내 남는 알림**(긴급도 critical · resident · [끊기] 액션)을 띄우고, 60초마다 살아 있는지 봐서 닫혔으면 다시 띄운다(`zbus` — `ashpd`가 이미 끌고 온다). 이것이 GNOME의 배너 구현이다 | 알림이 세션 내내 남는지·액션이 도는지는 **M0 L5 게이트**. 셸의 공유 표시기는 있으면 덤이고 거기에 기대지 않는다 |
-| X11 | override-redirect 창(`x11rb`) | X11 호스트를 지원할 때(M4) |
+| X11 | override-redirect 창(`x11rb` 0.13.2 — 도우미 크레이트의 Linux 전용 직접 의존, 새 크레이트 없음). **구현 — 2026-11-30 앞당겨 구현(Ubuntu 22.04 Xorg 실기 서버, `banner_x11.rs`)**: 주 모니터(RandR 주 모니터 — 지정이 없으면 첫 모니터, 루트 창 좌표) **∩ 작업 영역(`_NET_WORKAREA`)**의 위쪽 가운데 — 그놈의 위쪽 막대 자리에 두면 보이기는 해도 클릭을 그놈 셸(합성 오버레이 창 안의 무대)이 가져가 [끊기]가 먹지 않는다(2026-11-30 실기에서 발견 · `x11_session_banner_area`) · `WM_CLASS` = `GpvRemoteSessionBanner` · 포커스를 청하지 않는다 · 글자는 X 코어 글꼴 두 벌을 섞는다(라틴 `-misc-fixed-bold-r-normal--18-…-c-90-iso10646-1` → 없으면 `fixed`, 한글 `-misc-fixed-medium-r-normal-ko-18-…`) — 한국어 글꼴이 없으면 영어 문구로 낸다 · 언어는 LC_ALL > LC_MESSAGES > LANG · 96 DPI 고정. 창은 주 스레드가 만들고 이벤트(다시 그리기 · [끊기] · 창 없어짐)는 배너 전용 연결의 스레드가 받는다 | X11에는 "항상 위" 속성이 없다 — 감시의 "맨 위" = 쌓임 순서에서 배너 위에 있는 **보이는(InputOutput · Viewable) 창이 배너 자리와 겹치지 않는가**, 가림 = 그런 창이 배너 한가운데를 덮는가(`x11_banner_coverage`), 복구 = `MapWindow` + `ConfigureWindow(제자리, StackMode::Above)`. 루트 창의 자식이 아니면(다른 창 밑으로 옮겨짐) 맨 위도 아니고 가려진 것으로 친다. 합성 관리자가 X 쌓임 순서 밖에서 그리는 것(그놈 셸 개요 · 자기 오버레이)은 감시가 못 본다(§14-A85). `[실측 — Xvfb 21.1.4]` 13.5ms에 뜸 · 숨김 · 이동 · 덮기가 감시 한 번 뒤 0.1ms 안팎에 복구 · XTEST 클릭: 문구 위는 무시, [끊기] 위는 6ms에 끊기 요청 · 남이 창을 없애면 다음 감시가 즉시 끊는다. `[실측 — Ubuntu 22.04 그놈 Xorg, 2026-11-30 사용자 허락]` 작업 영역(48, 27, 1872×1053) 위 (698, 27)에 571×36 · 13ms에 뜸 · 숨김 · 이동 · 덮기 0.5~0.7ms에 복구 · XTEST 클릭 때 포인터 아래 창 = 배너 · [끊기] 1.2ms. 모니터 맨 위(y=0)에 두었던 첫 판은 클릭 아래 창이 합성 오버레이 창(0x1dd)이라 [끊기]가 먹지 않았다 |
 
 - **배너 감시**(Windows·macOS): 제어 권한 상대는 같은 권한으로 배너 창을 숨기거나(`ShowWindowAsync(SW_HIDE)`) 다른 창으로 덮을 수
   있다. 도우미가 1초마다 배너의 가시성·위치·최상위·가림(배너 사각형의 `WindowFromPoint`가 자기 창인가)을 보고 어긋나면 복구하며,
@@ -909,7 +909,7 @@ ffmpeg의 `ddagrab`·인코더가 실시간으로 도는가다 — 실기 필수
 | **Windows** | `ddagrab`(DXGI Desktop Duplication) `draw_mouse=1:dup_frames=1`(**고정 fps** — 초안의 `dup_frames=0`에서 물러났다`[실측 ① V1]`, 아래) — `record.rs:119`의 인자 모양, 출력 번호는 DXGI 열거(M1b — `displays_windows.rs`). **`dup_frames=0` + `h264_nvenc` 직결은 금지** | **캡쳐 출력의 어댑터 `VendorId`로 거른 뒤**(§6.1 — M1b의 실제 후보: NVIDIA `[nvenc, x264]` · AMD `[amf, x264]` · Intel `[qsv, x264]` · 그 밖 `[x264]`): `h264_nvenc`(`-preset p1 -tune ull -zerolatency 1 -delay 0 -profile:v high -rc vbr -cq 25 -b:v 0 -maxrate <단별> -bf 0` — 이 인자로 동작 확인) → `h264_amf`(`-usage ultralowlatency -latency 1` + 예방용 `-bsf:v filter_units=remove_types=7-8` — 이 PC에는 AMD가 없어 인코더가 열리지 않는다: "DLL amfrt64.dll failed to open". **품질 · 상한 인자가 없다**(ffmpeg 기본 비트레이트) — §14-A72) → `h264_qsv`(`-low_delay_brc 1 -async_depth 1 -global_quality 25 -bsf:v filter_units=remove_types=7-8` — **캡쳐 어댑터가 Intel일 때만 후보**. `-global_quality`만이라 ICQ고 **단별 상한이 실리지 않는다**) → `libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -crf 25 -maxrate <단별> -bufsize <단별>`(버퍼 1초치 — §6.1의 "품질 고정 + 상한". `-vf hwdownload,format=bgra` 경유, **`dup_frames=0`** — §13-Q25 (a)) — `Pipeline::PROBE_ORDER`(`record.rs:88`)와 같은 순서. 전 후보 꼬리에 `-enc_time_base 1:1000`(§6.7). amf·qsv 옵션 **이름**은 이 개발기의 ffmpeg 8.0 `-h encoder=`로 확인했다(2026-11-26) | ffmpeg | RDP 세션, ARM64(x64 에뮬레이션의 실시간성), 로컬 LLM이 GPU·VRAM을 채운 상태(V1 미측정), **AMD·Intel 어댑터가 화면을 구동하는 PC**(amf · qsv 직결의 지연과 avcC · 프레임 안 SPS 여부 — §6.5), **출력이 두 어댑터에 갈린 PC**(§6.8) |
 | **macOS** | `avfoundation` `capture_cursor 1`(ffmpeg에 ScreenCaptureKit 입력은 없다`[화면]`) | `h264_videotoolbox -realtime 1 -flags +low_delay`(비트레이트 지정 필수`[화면]`) → `libx264 -tune zerolatency` | ffmpeg | **TCC가 자식 ffmpeg에 어떻게 귀속되는가**, 자체 서명 업데이트 뒤 유지, macOS 27의 별도 "Remote Desktop" 항목`[화면]`, 지연·CPU 합격선(M5) |
 | **Linux Wayland** | 포털 `RemoteDesktop` + `ScreenCast`를 **한 세션**으로(동의 창 1번, 좌표가 스트림 기준이라 입력과 묶어야 한다`[입력 S11·S17]`) → PipeWire fd·노드. **어느 모니터를 공유할지는 앱이 아니라 동의 창에서 사용자가 고른다**(§6.8) | VA(있으면) → `x264enc tune=zerolatency` → `h264parse ! flvmux streamable=true` | **`gst-launch-1.0 pipewiresrc …`** — ffmpeg에는 PipeWire 입력이 없다`[화면]` | **전부.** 패키지 의존(`gstreamer1.0-tools` · `pipewiresrc` · `x264enc`(plugins-ugly) · `h264parse`(plugins-bad)) — 없으면 `ToolNotFound` + 설치 안내. 기본이 소프트웨어 인코더라 지연·CPU 합격선을 L1에서 숫자로 잰다 |
-| Linux X11(M4) | `x11grab` | `libx264 -tune zerolatency`(관리 ffmpeg에 VAAPI가 있는지 미확인) | ffmpeg | 22.04 Xorg 세션 |
+| Linux X11 — **2026-11-30 앞당겨 구현(Ubuntu 22.04 Xorg 실기 서버)** | `-f x11grab -framerate <단의 소프트웨어 fps> -video_size <모니터 W×H> -draw_mouse 1 -i $DISPLAY+x,y`(RandR 모니터 하나 — 루트 창 좌표 · `displays_x11.rs`). 줄이면 `-vf scale=W:H`(단 0/1/2 · 뷰어 상자 min · 짝수 — Windows와 같은 `capture_frame_size`) | **`libx264` 하나**(`-preset veryfast -tune zerolatency -pix_fmt yuv420p -crf 25 -maxrate <단별> -bufsize <단별>` + `-enc_time_base 1:1000` + FLV 꼬리 — Windows x264 후보와 같은 함수 `x264_encoder_args`). x11grab은 화면이 멈춰 있어도 framerate마다 긁어서(바뀐 곳만 내는 장치가 없다) fps는 소프트웨어 값(30/30/15)이다. **VAAPI · NVENC는 아직 후보가 아니다**(서버의 ffmpeg 4.4.2에 `h264_vaapi` · `h264_nvenc`가 있지만 지연 · avcC를 재지 않았다 — §13-Q43) | ffmpeg(앱이 찾은 것 — `--capture-tool`, 시험은 `GPV_REMOTE_TEST_FFMPEG`, 기본 `/usr/bin/ffmpeg`). 자식은 `PR_SET_PDEATHSIG(SIGKILL)`로 도우미에 묶인다(기존 Linux 코드) | `[실측 — Xvfb 1366×768, ffmpeg 4.4.2]` 단 0/1/2 = 1366×768 · 910×512 · 682×384, 첫 프레임 143~179ms, 2초에 62 · 62 · 32프레임, avcC `avc1.640020`(High) — 뷰어 검사(`avc_stream_shape` · 프레임 안 SPS 없음) 통과. 실제 Xorg 화면 · 다중 모니터 · 4K 부하는 미실측(§14-A83) |
 
 **Windows 캡쳐 — 실측으로 정한 것**`[실측 ① V1]`. 설정당 색 바꿈 30회, 지연 = 칠하기 직전 → 그 색이 처음 보인 프레임 태그의 stdout
 도착. 값은 p50 / p95 / max(ms).
@@ -1431,7 +1431,7 @@ net이 정리 보고를 기다리는 3초보다 짧아야 남은 정리 단계�
 | Windows | `SendInput`(`KEYEVENTF_SCANCODE`, 확장 키는 E0 플래그). 서비스 모드에서는 **세션 권한에 맞는 토큰의 도우미**가 부른다(§5.6) — SYSTEM으로 부르면 UIPI가 사라진다. **M1b**: 반환이 모자란 것은 건수만 세어 처음 한 번 + 10초 간격(`INJECTION_DROP_REPORT_INTERVAL`)으로 `GetLastError` 값과 함께 로그에 남긴다 — 세션을 끊거나 알림을 보내는 데는 쓰지 않는다 | 없음. 승격 창은 UIPI에 막히고 **반환값으로 알 수 없다**`[입력 S1]` | 도우미 크레이트(`remote/agent/Cargo.toml`)의 `windows-sys` 0.59에 `Win32_UI_Input_KeyboardAndMouse` · `Win32_UI_WindowsAndMessaging` · `Win32_System_StationsAndDesktops`를 켰다(M1b — 메인 `Cargo.toml`이 아니다) | Administrator protection을 켠 Windows 11`[입력 S6]`, 혼합 DPI(도우미의 DPI 인식 선언) |
 | macOS | `CGEventPost`(HID 탭). **마우스 의미를 도우미가 만들어야 한다**: ① 클릭 횟수 — 시스템이 세어 주지 않으므로 시간·거리로 계산해(`NSEvent.doubleClickInterval`) 두 번째 클릭의 down/up에 `kCGMouseEventClickState=2`를 넣는다(안 넣으면 더블클릭이 안 된다) ② 버튼을 누른 채 이동은 `MouseMoved`가 아니라 `Left/Right/OtherMouseDragged`로 보낸다(안 그러면 창 드래그·텍스트 선택이 안 된다) ③ 수식키 플래그를 이벤트에 명시. **입력 소스 전환**은 호스트의 단축키를 흉내 내지 않고(도우미가 그 설정을 알 수 없다) Text Input Sources API(`TISSelectInputSource`)로 직접 바꾼다`[바인딩·동작 실기 — M0 I3]`. Caps Lock은 키코드 주입만으로 토글되지 않는다는 보고가 있다`[M0 I3]` | 손쉬운 사용(TCC). `CGPreflightPostEventAccess`는 실행 중 갱신 안 된다는 보고`[입력 S7]` | `objc2-core-graphics 0.3.2`(Cargo.lock, 전이 의존) | 자체 서명에서 승인 유지, 암호 필드(Secure Input), 잠금 화면, **더블클릭·드래그·Caps Lock·키 반복** |
 | GNOME Wayland | 포털 `RemoteDesktop.Notify*` — 캡쳐와 **같은 세션** | `Start` 때 동의 창, `persist_mode` + `restore_token`(1회용 — 쓸 때마다 새 것으로 저장)`[입력 S11]`. **새 토큰 저장은 `Start` 응답 처리의 첫 동작**이다(tmp + fsync + rename). 저장에 실패하면 세션을 올리지 않는다 — 응답과 저장 사이에 도우미가 죽으면(systemd-oomd는 이 앱의 실제 사고 이력이다) 토큰이 사라지고 다음 시작은 현장 동의 창이라, 그 호스트의 무인 접속이 사람이 갈 때까지 끊긴다. 토큰은 **모드별 파일**이고 서비스 모드의 최초 동의는 [무인 접속 설치]의 마지막 단계에서 **서비스 모드 도우미가 직접** 받는다(포털이 토큰을 호출 앱 ID에 묶고, 그 ID가 유닛·스코프 이름에서 나오므로 자식 모드에서 받은 토큰이 유닛에서 안 통할 수 있다`[M0 L2]`) | `zbus 5.16.0`(Cargo.lock). **새 의존성 `ashpd`** | 전부 |
-| X11(M4) | XTEST | 없음`[입력 S10]` | `x11rb 0.13.2`(Cargo.lock) | — |
+| X11 — **2026-11-30 앞당겨 구현**(`inject_x11.rs`) | XTEST `FakeInput`. 키 = evdev 코드 + 8(core 표의 evdev 열 — X 키코드 8~255 밖은 버리고 센다) · **`repeat` keydown은 버린다**(`host_injects_key_repeat(Linux)` — 포커스 클라이언트가 스스로 반복한다) · 이동 = 잡은 모니터 사각형 안의 루트 창 좌표(`display_pixel_from_normalized` — 끝값은 마지막 픽셀, i16로 묶음) · 버튼 DOM 0/1/2/3/4 → X 1/2/3/8/9(주 · 가운데 · 보조의 순서가 같다) · 휠 120 단위 → 버튼 5(아래)/4(위) · 7(오른쪽)/6(왼쪽) 클릭, 한 칸 미만은 `WheelStepAccumulator`로 쌓는다 · 툴바 [한/영] = 지금 키 배치에서 keysym `Hangul`(0xff31)을 내는 키를 눌렀다 뗀다(없으면 버리고 센다 — §13-Q44). 한 묶음을 보낸 뒤 확인 왕복 한 번으로 서버가 거부한 수를 센다(Windows와 같이 처음 + 10초 간격 로그) | 없음`[입력 S10]`. 승격 창 · 보안 데스크톱 개념이 없어 `control_reach`는 늘 `Reachable`(잠금 화면은 그 프로그램이 입력을 잡은(grab) 창일 뿐이라 가를 표준 질의가 없다) | `x11rb 0.13.2`(`randr` · `xtest` 피처 — `remote/agent/Cargo.toml`의 Linux 전용 의존, Cargo.lock에 새 크레이트 없음) | `[실측 — Xvfb]` 자기 창에 이동 (120, 80) 오차 0px · 버튼 1 · 3 · 5 · 8 · 키 50 · 114 · 105(반복 버림)가 그대로 닿았다. 실제 Xorg 세션 · IME(ibus/fcitx) 한/영 토글 · 왼손잡이 버튼 매핑은 미실측(§14-A84 · A86) |
 
 `enigo`를 쓰지 않는 이유: Windows·macOS는 있는 바인딩으로 충분하고, Wayland에서는 입력이 캡쳐와 같은 포털 세션이어야 하는데 enigo가
 세션을 따로 열면 동의 창이 두 번 뜬다`[입력, 내부 구조 미확인]`. uinput은 쓰지 않는다(루트 서비스 + 머신 전체 주입).
@@ -1673,7 +1673,12 @@ src-tauri/
       session_guard.rs       세션 상태 · 종료 정리(키 해제 → 캡쳐 정지 → 배너 내림 → 잠금 → 확인) · net 링크 끊김/종료 신호/패닉 훅 ·
                              (M1b) 1초 세션 틱(배너 감시 + 입력 도달 조사)
       desktop_backend.rs     OS 백엔드 경계 — 가짜 · (M1b) Windows(캡쳐 · 주입 · 배너 · 입력 도달)
-      inject_windows.rs · inject_macos.rs · portal_linux.rs(캡쳐+입력 한 세션) · inject_x11.rs(M4)
+      inject_windows.rs · inject_macos.rs · portal_linux.rs(캡쳐+입력 한 세션) · inject_x11.rs(2026-11-30 — XTEST)
+      display_layout.rs      (2026-11-30) 디스플레이 번호 · 주 모니터 · 구성 변경 판정(Windows · X11 공용 순수 함수 — displays_windows에서 옮김)
+      displays_x11.rs        (2026-11-30) X 연결 · RandR 1.5 모니터 열거(없으면 루트 창 하나)
+      desktop_x11.rs         (2026-11-30) X11 백엔드(세션 종류 판정 · 캡쳐 인자 · 주입 · 배너 묶음) · 시험용 Xvfb
+      banner_layout.rs       (2026-11-30) 배너 배치 · 감시 판정(Windows · X11 공용 순수 함수 — banner_windows에서 옮김)
+      banner_x11.rs          (2026-11-30) override-redirect 배너 · 감시 · 코어 글꼴 두 벌
       control_reach.rs       (M1b — 계획에 없던 것) "입력이 닿는가" 알림 규칙(전 OS · 바뀔 때만 · controlRestored)
       control_reach_windows.rs  (M1b) 전경 창 무결성 · 입력 데스크톱 조회 · 자기 토큰 검사(--elevated-token-check)
       banner_windows.rs · banner_macos.rs · banner_linux_notify.rs(세션 내내 남는 알림)
@@ -1682,8 +1687,9 @@ src-tauri/
       admin_confirm_windows.rs  --admin: 승격된 확인 창 → 관리자 전용 pipe(§5.7)
       banner_text.rs         배너 문구(한·영) — 이 크레이트의 한글은 여기에만
       (위 agent 목록에서 지금 있는 것: capture_args · capture_supervisor · session_guard · desktop_backend(M1a) +
-       displays_windows · inject_windows · control_reach · control_reach_windows · banner_windows · banner_text(M1b).
-       session_lock(잠금 둘은 M2 몫으로 그대로) · macOS · Linux 파일 · 런처 · 관리자 확인 창은 아직 없다)
+       displays_windows · inject_windows · control_reach · control_reach_windows · banner_windows · banner_text(M1b) +
+       display_layout · banner_layout · displays_x11 · desktop_x11 · inject_x11 · banner_x11(X11 호스트, 2026-11-30).
+       session_lock(잠금 둘은 M2 몫으로 그대로) · macOS · Wayland(portal_linux · banner_linux_notify) 파일 · 런처 · 관리자 확인 창은 아직 없다)
     bins/   gpv-remote-bins       실행 파일 둘의 패키지 — 메인 패키지의 bin이 아니다(아래 「두 실행 파일의 배치」)
       src/bin/gitpervisor-remote-net.rs · gitpervisor-remote-agent.rs   크레이트의 run() 호출
       build.rs               src-tauri/Cargo.toml의 version → GPV_APP_VERSION(§8.5)
@@ -2229,6 +2235,14 @@ net이 패닉·OOM·서비스 재시작으로 죽으면 수식키는 눌린 채 
   크기는 띄울 때 값으로 남는다(다음 세션부터 맞는다). ~~뷰어 툴바의 선택 값은 다음 스트림 머리가 올 때까지 옛 번호다~~ → `Displays.captureDisplayId`로
   고침(§13-Q42). 가짜 도우미는 디스플레이가 하나라 이 경로를 타지 않는다(세션 가드 배선은 가짜 백엔드의 시험용 값으로 잰다).
 
+**X11 구현(2026-11-30 앞당겨 구현)**: 같은 1초 감시 · 같은 판정이다 — `plan_display_change` · `current_display_id`를 OS 공용 순수
+함수로 옮기고(`display_layout.rs`, 트레잇 `LayoutDisplayOutput`) Windows와 X11이 같이 쓴다. X11은 RandR 1.5 `GetMonitors`(켜진
+모니터만)를 다시 센다 — 왕복 한 번. "같은 디스플레이" = **모니터 이름 아톰**(`DP-1`), "캡쳐 인자가 그대로" = 루트 창 위의 사각형이
+같다(x11grab은 자리와 크기를 받는다). RRScreenChangeNotify 이벤트를 기다리지 않는 까닭은 Windows가 `WM_DISPLAYCHANGE`를 택하지 않은
+것과 같다. 배너는 다음 감시에서 새 주 모니터 위쪽 가운데로 옮겨 간다(그 순간 모니터를 못 세면 마지막 주 모니터). 판정 벡터는
+`displays_x11.rs`의 테스트(왼쪽 모니터를 뽑아 오른쪽이 원점으로 → `Restart`, 잡던 것이 사라짐 → `Move`, 주 모니터만 바뀜 → `Keep`).
+Xvfb는 RandR 출력 · `--setmonitor`를 바꿀 수 없어(실측 — 모니터 1개로 고정) **실제 구성 변경은 X11에서도 미실측**이다(§14-A83).
+
 ### 11.4 자식 프로세스 정리 — 이 저장소가 가장 크게 데인 자리
 
 2026-08-01 OOM 사건의 원인이 "남은 자식"이었다(`DOCS/process-leak-postmortem.md`). 세션 하나에 프로세스가 셋(net · 도우미 · 캡쳐
@@ -2458,10 +2472,10 @@ M1의 두 대 실기 전에, 실제 앱 `perMachine` 설치본·passive 업데�
 | M1a 뼈대 — **한 대로 완결** · **끝남(2026-11-27)** | 워크스페이스 · `core`(와이어·FLV·주소 문자열·키 표) · `net`(호스트·뷰어) · **가짜 도우미** · 두 실행 파일(`remote/bins`) · 뷰어 창(커맨드 제한·역압 포함) · 설정 범주 · 로컬 테스트 릴레이 · (추가) 보안 검토와 수정 · Tauri Channel 큐 패치 | Rust 약 2.5~3.5천 줄, TS 약 1.5천 줄 | `cargo test`(§12.3 ①, 릴레이 경유 통합 테스트 포함) + e2e 74 + prod 블록이 초록 — **채웠다**(아래). 실제 화면·입력은 아직 없다 |
 | M1b Windows 호스트 — **구현됨 · 실기 미완(2026-11-27)** | `agent`의 Windows 몫(캡쳐 감독·`SendInput`·배너·`session_guard`) · NSIS 훅(도우미 종료 — **하지 않았다**, 번들 작업과 같이) | Rust 약 1천 줄(실제는 새 파일 6개 + 기존 파일 수정 — 줄 수는 다시 세지 않았다) | Windows ↔ Windows 유인 세션 실기 + 변이(세션 중 net kill → 키 해제) — **아직 채우지 못했다**(아래) |
 | M1c macOS 호스트·뷰어 | `inject_macos`(클릭 횟수·Dragged·입력 소스) · 배너 · keyring `apple-native` · 수식키 자리 바꿈 · universal lipo 단계 | Rust 약 0.7천 줄 | macOS가 낀 5칸 실기 |
-| M1d GNOME 호스트·뷰어 | `portal_linux`(캡쳐+입력 한 세션) · `gst-launch` · 알림 배너 · 패키지 `recommends` | Rust 약 0.7천 줄 | 9조합 실기 체크리스트 통과 = **M1 끝** |
+| M1d GNOME 호스트·뷰어 | `portal_linux`(캡쳐+입력 한 세션) · `gst-launch` · 알림 배너 · 패키지 `recommends`. **(앞당김) Linux X11 호스트 — 구현됨 · 실기 미완(2026-11-30, Ubuntu 22.04 Xorg 실기 서버)**: `displays_x11`(RandR) · `capture_args`의 x11grab + x264 · `inject_x11`(XTEST) · `banner_x11` · 승격 거부(실효 UID 0 → 종료 코드 7 → net 4). Wayland 세션에서는 지금처럼 `Unavailable`(사유를 로그에) — 포털 몫은 그대로 남았다 | Rust 약 0.7천 줄(X11: 새 파일 6개 — 공용으로 옮긴 2개 포함) | 9조합 실기 체크리스트 통과 = **M1 끝**. X11 몫: 실제 Xorg 세션의 `#[ignore]` 시험 셋(캡쳐 1920×1080 · 1280×720 · 960×540 / 입력 오차 0px / 배너) **2026-11-30 초록**. 남은 기준: Linux 호스트 ↔ 뷰어 유인 세션 실기(§14-A83~A86) |
 | **M2 무인 1단계** — 상태 (a)+(b), OS별 세 조각 | 공통: 무인 PIN·연속 실패 정지·선점·종료 잠금(도우미)·부재 중 요약·미사용 해제·절전/유휴 방지·모니터 전환·관리자 재인증 경로. **M2a Windows**: 서비스 2개(권한 깎기) + 세션 권한별 토큰 도우미(로그온 화면도 같이 된다) + 관리자 확인 창 + ffmpeg 고정 경로 + 서비스 훅. **M2b Ubuntu**: systemd 유닛(`remote-bin` 복사) + `restore_token` + logind 해제 + `gnome-session-inhibit`. **M2c macOS**: LaunchAgent(1단계) | Rust 약 2~3천 줄(대부분 M2a의 `launcher_windows.rs`와 설치) | 조각마다: 호스트를 잠그고 자리를 비운 채 접속·조작·종료 후 **다시 잠겼는가**, 그리고 세션 중 net을 죽여도 잠기는가 |
 | **M3 무인 2단계** — 상태 (c) | macOS LaunchDaemon + LoginWindow 에이전트(`/Library/PrivilegedHelperTools`, 관리자 인증 상승 경로) · Ubuntu 자동 로그인 + autostart 즉시 잠금 · 무인 호스트 업데이트 절차 확정 | macOS 실기 결과에 좌우 | **호스트 OS 3 × 상태 (a)(b)(c) 아홉 칸이 각각 "됨" 또는 "사용자가 승인한 예외"** = 완료 정의(§12 머리) |
-| M4 요구가 생기면 | 클립보드 텍스트 · X11 호스트 · 커서 모양 채널 · OS 단축키 가로채기 · GOP당 스트림 · 직접 주소 · 재접속 유예(재개 토큰) · 여러 호스트 동시 보기 · `SendSAS` · 다중 계정 SID 귀속 | 각각 작다 | — |
+| M4 요구가 생기면 | 클립보드 텍스트 · ~~X11 호스트~~(2026-11-30 앞당겨 구현 — M1d 행) · X11 하드웨어 인코더(§13-Q43) · 커서 모양 채널 · OS 단축키 가로채기 · GOP당 스트림 · 직접 주소 · 재접속 유예(재개 토큰) · 여러 호스트 동시 보기 · `SendSAS` · 다중 계정 SID 귀속 | 각각 작다 | — |
 
 - **조각마다 main에 올린다**(이 저장소는 main에서 바로 작업한다 — CLAUDE.md). 기능이 기본 꺼짐이고 설정 범주는 세 OS 호스트가 다 될
   때까지 디버그 빌드에만 보이게 둔다. **공개(릴리스 노트에 싣고 설정에 드러내기)는 M1d 뒤**다 — Windows 전용 1차안은 거절된 전례가
@@ -2707,7 +2721,7 @@ D-U1~3은 확정이다. 아래는 사용자가 정해야 하는 것이고, 답�
 전부 권장안으로 M1a를 진행할 수 있고, 뒤집혀도 고칠 곳이 좁다(인자 한 줄·피처 하나·검사 한 곳). **Q31~Q35는 M1a 통합 · 보안
 검토(2026-11-27)에서 나왔다** — 구현은 전부 "지금 값" 칸대로 들어가 있고, 그중 Q32 · Q33은 보안 수정이 정상 사용을 좁힌 자리다.
 **Q36~Q41은 M1b(Windows 호스트 구현, 2026-11-27)에서 나왔다** — 역시 구현은 "권장 기본값" 칸대로 들어가 있다. M1b가 Q25 · Q27을
-권장안대로 닫았다.
+권장안대로 닫았다. **Q43~Q45는 Linux X11 호스트(2026-11-30 앞당겨 구현)에서 나왔다** — 구현은 "권장 기본값" 칸대로다.
 
 | # | 질문 | 선택지 | 권장 기본값 |
 |---|---|---|---|
@@ -2718,7 +2732,7 @@ D-U1~3은 확정이다. 아래는 사용자가 정해야 하는 것이고, 답�
 | **Q5** | Windows 서비스 모드에서 **승격된 것**(UAC 보안 데스크톱 · 기본 데스크톱의 관리자 창)에 입력을 넣을 수 있는 범위 = 원격에서 관리자 권한을 쓸 수 있는 범위. 검토로 구조가 정해졌다 — 주입기의 권한이 세션의 권한을 따른다(§5.6) | **PIN을 통과한 무인 세션만**(SYSTEM 주입기) / 모든 제어 세션(초안이 사실상 이랬다 — 유인 전용 기기가 관리자 창을 만진다) / 누구도 안 됨 | **PIN을 통과한 무인 세션만** — 그 기기는 어차피 잠금 화면에서 OS 암호를 친다. 그 기기는 "이 PC의 관리자와 같다"고 정의한다. "누구도 안 됨"이면 원격 업데이트·설치가 막힌다 |
 | **Q6** | Ubuntu 잠금 화면 | logind `UnlockSession`(root 없음, **앱 인증만으로 풀려 OS 암호가 방어선에서 빠진다**) / root KMS + uinput(진짜 잠금·GDM 화면, root 서비스, RustDesk도 프리뷰 단계) | **logind**. PIN이 그 자리를 메운다. **M0 L2·L3이 실패하면 "불가"로 닫지 않고 이 질문을 다시 올린다**(§12 완료 정의) |
 | **Q7** | macOS 주기적 화면 기록 재확인 — Apple Developer Program에 가입해 `persistent-content-capture` entitlement를 신청할 것인가 | 신청 / 안 함(약 30일마다 현장 재확인 가능성 감수) | **안 함**으로 시작, M0 M3에서 실제 영향을 보고 다시 |
-| **Q8** | Ubuntu 22.04 | 유인만(매번 동의 창) / Xorg 세션에 한해 무인(M4의 X11 호스트) / 미지원 | **유인만**. 무인은 24.04 이상 |
+| **Q8** | Ubuntu 22.04 | 유인만(매번 동의 창) / Xorg 세션에 한해 무인(X11 호스트 — 유인 몫은 2026-11-30 앞당겨 구현, 무인은 M2b와 같이) / 미지원 | **유인만**. 무인은 24.04 이상 |
 | **Q9** | 릴레이 접근 제어의 기본 안내 | `allowlist`(안전, 기기를 추가할 때마다 서버 설정 수정 + 재시작) / `everyone` + 속도 제한(편함, URL을 아는 누구에게나 중계) | **`allowlist`** + 앱의 [allowlist 줄 복사]. 페어링이 "뷰어 ID를 먼저 호스트에 넣는" 순서라(§5.1) 줄이 한 번에 나온다. allowlist는 **잃어버린 기기를 멀리서 끊는 수단**이기도 하다(§5.7) |
 | **Q10** | 도메인 없는 릴레이(IP + 자체 서명 인증서) | 지원(인증서를 설정·호스트 주소 문자열에 싣는다) / 미지원 | **미지원**(도메인 + Let's Encrypt만) |
 | **Q11** | `portmapper`(UPnP/PCP로 라우터에 포트 열기) | 끔 / 켬 / 설정 토글 | **끔**. M0 N3에서 직결률 차이가 크거나, N2에서 "릴레이를 호스트와 같은 공유기 뒤에 두는 배치"를 지원해야 한다는 결론이 나면 토글로 |
@@ -2753,6 +2767,10 @@ D-U1~3은 확정이다. 아래는 사용자가 정해야 하는 것이고, 답�
 | **Q40** | (M1b) **배너 언어가 GUI 설정이 아니라 Windows 표시 언어를 따른다** — `SessionStart`에 언어가 없고 `host.json`에도 그 값이 없다(§5.4 · §9.5). GUI에서 영어를 고른 한국어 Windows 사용자는 한국어 배너를 본다 | (a) 지금대로 OS 표시 언어 / (b) `SessionStart`에 언어 필드를 더한다(core · net · GUI — net은 GUI가 준 값을 그대로 넘긴다) / (c) `host.json`에 둔다(설계 원안 — 서비스 모드에서도 GUI 없이 읽힌다) | **(a)로 두고 서비스 모드(M2a) 때 (c)** — 자식 모드에서는 GUI의 "시스템 언어"와 같은 답이라 어긋나는 사람이 적고, 서비스 모드에서는 GUI가 꺼져 있을 수 있어 `SessionStart`(net이 채운다)보다 `host.json`이 맞다 |
 | **Q41** | (M1b) **Windows 호스트의 한/영 · 한자 · Pause · NumLock** — 이 PC의 한국어 배열은 `Lang1`(0x72)을 모르고 오른쪽 Alt = 한/영 · 오른쪽 Ctrl = 한자다(2026-11-30 실제 주입으로 확인: 뷰어의 `ControlRight`가 호스트 창에 VK_PROCESSKEY + VK_HANJA 로 닿았다 — 호스트에서 Ctrl 조합이 오른쪽 Ctrl로는 안 된다). 뷰어의 한/영이 `Lang1`로 오면 IME가 안 바뀌고 뷰어의 오른쪽 Ctrl이 호스트에서 한자가 된다. Pause는 스캔코드로 넣을 수 없어 버리고, NumLock은 0x45로 넣는다(근거는 배열 조회 — §7.2) | 한/영: (a) 호스트 배열을 보고 `Lang1`을 VK_HANGUL로 넣는다 / (b) 툴바 [한/영] 버튼의 전용 경로(호스트가 VK_HANGUL을 넣는다)만 믿는다 / (c) 그대로(키 위치 그대로) · Pause: (가) 가상 키(VK_PAUSE)로 넣는다 / (나) 전달하지 않는다(지금) | **실제 주입(§14-A74) 뒤에 정한다** — 무엇을 넣어야 토글되는지는 실기 없이 정할 수 없다. 그 전까지 한/영은 (c), Pause는 (나). 권장 방향은 한/영 **(b)를 먼저**(물리 키 모드의 원칙을 깨지 않는다). **→ 2026-11-30 (b) 구현**(§7.2 「툴바 [한/영] 구현」) — 물리 한/영 키는 (c) 그대로. 오른쪽 Ctrl 은 VK_RCONTROL 로 넣어 Ctrl 이 되게 고쳤다(§7.2). [한자] 버튼은 없다. **Pause 는 2026-11-30 (가) 구현** — VK_PAUSE 가상 키(스캔코드 칸 0, §7.2). 실기 시험에 단계를 더했고 미실행. NumLock 은 그대로 0x45 |
 | **Q42** | (M1b) **잡던 모니터가 사라져 주 모니터로 옮겨 갔을 때 뷰어에 알릴까** — 지금은 목록(`HostToViewerMessage::Displays`)과 새 스트림 머리만 간다(§11.3). 뷰어는 말없이 다른 화면을 보게 되고, 툴바의 선택 값은 다음 머리가 올 때까지(뷰어가 멈춰 둔 동안은 계속) 옛 번호다 | (a) 그대로 — 목록 · 머리가 바뀌는 것으로 충분하다 / (b) `HostNotice`에 새 종류(예: `displayMoved`)를 더해 뷰어 창이 한 줄 보인다(core · TS · i18n · 옛 뷰어는 `unknown`으로 버린다) / (c) 뷰어가 `Displays`를 받으면 지금 번호가 목록에 없을 때 선택 값을 주 모니터로 맞춘다(프런트만) | **→ 2026-11-30: (b)로 닫았다.** 도우미가 `Move`일 때만 목록 뒤에 `HostNotice { displayMoved }`를 보내고(`Keep` · `Restart`는 알리지 않는다 — `DisplayChangeCapture::viewer_notice`), 뷰어 창은 닫을 수 있는 한 줄로 보인다(종류마다 최근 것 하나). 선택 값은 (c)처럼 추측하지 않고 호스트가 아는 번호를 싣는다 — `HostToViewerMessage::Displays`/`ViewerNetToGuiMessage::Displays`에 `captureDisplayId?`(`#[serde(default)]`)를 더해 리듀서가 바로 `displayId`를 바꾼다(멈춰 둔 동안에도 맞다). 옛 뷰어는 알림을 `unknown`으로 · 번호를 모르는 필드로 넘긴다. 시험: 세션 가드 배선(`a_display_change_is_announced_…` — Move만 알림, 멈춤 중 포함) · net ↔ 뷰어 net 실제 링크(`a_monitor_change_reaches_the_viewer_…`) · 프런트 리듀서(`check-remote-frontend.mjs`). 실기는 A81 |
+| **Q43** | (X11) **X11 호스트의 하드웨어 인코더** — 지금 후보는 `libx264` 하나다(§6.2). 실기 서버의 ffmpeg 4.4.2에는 `h264_vaapi` · `h264_nvenc`가 있다. 1080p30 x264는 코어 하나 안팎이지만 4K · 60fps는 못 따라간다(§6.7) | (a) 그대로 x264 하나 / (b) Windows처럼 장치를 보고 거른 후보 `[vaapi 또는 nvenc, x264]`(x11grab → `hwupload` · `-vaapi_device`, nvenc는 CPU 프레임 그대로) — 지연 · avcC(프레임 안 SPS · 참조 수 · 프로필) · 첫 프레임 2초 규칙을 실기에서 잰 뒤 / (c) 관리 ffmpeg(§9.8)의 빌드에 VAAPI가 들어가는지부터 정한다 | **(a)로 두고 (b)를 실기 측정과 같이** — 추측으로 인자를 미리 써 두지 않는다(§6.2 원칙). 측정할 것: Intel/AMD(VAAPI) · NVIDIA(nvenc) 화면에서 V1과 같은 지연 표, avcC가 core의 허용 범위(profile 66/77/100 · 4:2:0 8비트 · 참조 ≤4)인가 |
+| **Q44** | (X11) **툴바 [한/영]을 X11 호스트에서 무엇으로 넣을까** — X11에는 배치와 무관하게 IME를 토글하는 가상 키(Windows의 `VK_HANGUL`)가 없다. 지금은 키 배치에서 keysym `Hangul`(0xff31)을 내는 키를 눌렀다 떼고, 그런 키가 없으면 버리고 센다(§7.4) | (a) 지금대로 keysym `Hangul`의 키 / (b) 키가 없으면 키 배치에 임시로 넣는다(`ChangeKeyboardMapping` — 호스트의 배치를 바꾸는 부작용) / (c) IME 프레임워크의 D-Bus(ibus · fcitx5)로 직접 바꾼다 | **(a)** — 한국어 배치를 쓰는 호스트에는 그 키가 있고(evdev 130), 없는 호스트는 애초에 한글 IME를 쓰지 않을 가능성이 높다. ibus-hangul · fcitx5-hangul이 실제로 토글하는지는 실기(§14-A86). 안 되면 (c) |
+| **Q45** | (X11) **배너 감시의 "맨 위"를 무엇으로 볼까** — X11에는 항상 위 속성이 없다. 지금은 "쌓임 순서에서 배너 위의 보이는 창이 배너 자리와 겹치지 않는가"이고, 겹치면 `StackMode::Above`로 다시 올린다(§5.4). 알림 · 툴팁 · 메뉴처럼 스스로 맨 위로 오는 override-redirect 창이 배너 자리를 자주 지나가면 복구가 잦아지고, 5초 넘게 머무는 창(화면 보호기 · 잠금 화면 · 전체 화면 게임)은 세션을 끊는다 | (a) 지금대로 겹침 기준 / (b) 가운데 한 점만 본다(Windows와 같은 강도 — 모서리를 덮는 알림은 무시) / (c) `_NET_WM_STATE_ABOVE` 창으로 만들어 창 관리자에 맡긴다(override-redirect를 버린다 — 창 관리자가 장식 · 포커스를 다룬다) | **(a)** — 겹침은 복구만 하고 끊지 않는다(연달아 5번일 때만 끊는다). 실제 그놈 · KDE 세션에서 헛된 복구 · 끊김이 보이면 (b). 잠금 화면이 배너를 덮어 끊기는 것은 Windows(§13-Q39)와 같은 결과다 |
+| **Q46** | (M1b) **화면 보호기 · 다른 입력 데스크톱 중에 캡쳐가 "인코더 실패"로 오판된다** — 2026-11-30 두 번째 PC 실측: 입력 데스크톱이 화면 보호기일 때 ddagrab 이 `Desktop duplication access denied` 로 바로 끝나는데, 감독 루프는 이것을 인코더 실패로 세어 h264_nvenc → libx264 로 내려가고 x264 도 다섯 번 실패하자 포기했다 (세션이면 `captureFailed`, 그리고 그 세션은 화면 보호기가 풀려도 nvenc 로 돌아오지 않는다) | (a) 지금대로 — 화면 보호기는 드물고 끊긴 뒤 다시 붙으면 된다 / (b) 캡쳐 자식이 바로 끝나면 입력 데스크톱 이름(`OpenInputDesktop` · `GetUserObjectInformation`)을 보고 Default 가 아니면 인코더를 내리지 않고 기다리며, 뷰어에는 기존 `secureDesktop` 알림을 보내고 돌아오면 같은 후보로 캡쳐를 다시 띄운다 | **(b)** — 무인 접속(M2)에서는 화면 보호기 · 잠금이 오히려 흔한 시작 상태다. 제어 도달 조사가 이미 입력 데스크톱을 열어 보므로 그 판정을 감독 루프의 실패 분류에 넘기면 된다. 화면 보호기 위에서 주입이 그것을 깨우는가는 미실측 |
 
 ---
 
@@ -2761,7 +2779,8 @@ D-U1~3은 확정이다. 아래는 사용자가 정해야 하는 것이고, 답�
 본문의 `[가정]`·"실기 필수"를 모은 것. 왼쪽이 틀리면 오른쪽 절이 바뀐다. **M0 묶음 ①(2026-11-27)로 닫히거나 뒤집힌 것은 지우지
 않고 "→ 실측 ①:"로 적었다**(전부 이 개발기 한 대 — 한계는 §12.1 「묶음 ① 결과」). 묶음 ①에서 새로 생긴 미실측은 A42부터다.
 M1a(2026-11-27)가 닫거나 뒤집은 것은 "→ M1a:"로 적었고, **M1a 통합 · 보안 검토에서 새로 생긴 것은 A61부터다.** M1b(Windows 호스트
-구현, 2026-11-27)가 바꾼 것은 "→ M1b:"로 적었고, **M1b에서 새로 생긴 것은 A72부터다.**
+구현, 2026-11-27)가 바꾼 것은 "→ M1b:"로 적었고, **M1b에서 새로 생긴 것은 A72부터다.** **Linux X11 호스트(2026-11-30 앞당겨
+구현)에서 새로 생긴 것은 A83부터다.**
 
 | # | 가정 | 확인 | 틀리면 바뀌는 곳 |
 |---|---|---|---|
@@ -2847,6 +2866,11 @@ M1a(2026-11-27)가 닫거나 뒤집은 것은 "→ M1a:"로 적었고, **M1a 통
 | A80 | (M1b) **화면 · 배너 · 입력이 같이 도는 실제 세션이 된다** — 한 번도 돌지 않았다(dev 앱 · e2e 74 · 전체 e2e 미실행). net ↔ 뷰어 구간에서 `hostStopped` · `bannerLost`가 실제 `Bye`로 가는 것은 단위 테스트와 기존 경로에 기댄다. e2e 74가 `elevatedWindow` · `secureDesktop`을 따로 띄우는 것을 기대한다면 고쳐야 한다(스위트에서 그 문자열은 찾지 못했다) | dev 앱 `GPV_REMOTE_DEV_RELAY=1`(진짜 도우미 — 의도한 시험으로) · `GPV_E2E_ONLY=74` · M1b의 끝난 기준(Windows ↔ Windows 실기 + 세션 중 net kill 변이) | §12.2 M1b |
 | A81 | (M1b) **세션 도중 모니터 구성 변경이 같은 세션 안에서 따라온다**(§11.3) — 판정 순수 함수 벡터 · 세션 가드 배선(가짜 백엔드) · net ↔ 뷰어 net 실제 링크 시험(`a_monitor_change_reaches_the_viewer_…`)까지만 쟀다. 못 잰 것: 실제로 모니터를 뽑기 · 꽂기 · 해상도 변경 · 주 모니터 바꾸기에서 DXGI 열거가 1초 안에 새 목록을 내는가, `DeviceName`이 꽂고 뽑는 동안 같은 출력에 붙어 있는가, ddagrab 자식이 그 순간 어떻게 끝나는가(감독 루프의 재시도가 엉뚱한 출력을 잡는 1초가 있는가), 다시 띄운 캡쳐의 첫 프레임까지 걸리는 시간, 뷰어 툴바 목록 · 선택 값의 실제 갱신과 `displayMoved` 알림 줄(Q42 — 2026-11-30 구현), iGPU · dGPU 혼합 PC에서 어댑터가 바뀌는 경우 | 두 대 실기 — 호스트에서 디스플레이 설정을 바꾸는 것은 사용자가 직접 한다(자동 시험 금지) | §11.3 · §6.8 · §7.3 |
 | A82 | (M1b) **관리자 권한으로 띄운 GUI에서 설정 › 원격이 막히지 않는다**(§7.5 · §13-Q38) — host.json이 켜진 PC에서 승격 GUI를 띄우면 net이 종료 코드 4로 거부하고, 받기 상태가 '받을 수 없음' + 사유 줄로 보이며, [끄기]가 host.json의 `enabled`를 내리고, 켜기가 같은 문구로 거절된다. 잰 것은 상태 판정 순수 함수(`an_elevated_run_answers_status_from_host_json_as_unavailable`) · 화면 상태 판정(`check-remote-frontend.mjs`) · host.json 끄기 쓰기(`turning_reception_off_is_written_…`)까지다. 못 잰 것: 실제 승격 실행(UAC) — 앱 시작의 띄우기와 첫 상태 조회가 겹칠 때 첫 조회가 6초 기한 안에 답하는가, 종료 코드 4가 Windows에서 실제로 그대로 읽히는가 | 관리자 권한으로 GUI를 띄워 사용자가 직접 본다(자동 시험 금지 — UAC) | §7.5 · §9.4 |
+| A83 | (X11) **실제 Xorg 화면의 캡쳐가 Xvfb에서처럼 된다** — 잰 것은 Xvfb(1366×768 · 1280×720) 위의 단 0/1/2 연기 시험뿐이다(첫 프레임 143~179ms · 30/30/15fps · avcC High). 못 잰 것: 실제 Xorg(합성 관리자가 도는 그놈) 화면 · 거울 모드 · 다중 모니터 · 오른쪽 모니터 오프셋(`+1920,0`) · 4K에서 x264의 CPU · 종단 지연 · 세션 도중 모니터를 꽂고 뽑기 · 해상도 · 주 모니터 바꾸기(Xvfb는 RandR 구성을 바꿀 수 없다) | 사용자 허락으로 `the_real_x_screen_is_captured_as_flv_the_viewer_accepts`(`#[ignore]`) + Linux 호스트 ↔ 뷰어 실기. 구성 변경은 사용자가 직접 | §6.2 · §11.3 |
+| A84 | (X11) **실제 그놈 Xorg 세션에서 XTEST 입력과 배너가 Xvfb에서처럼 된다** — 창 관리자 · 합성 관리자가 있으면 override-redirect 시험 창의 포커스 · 쌓임이 달라질 수 있다. 배너가 그놈 셸의 상단 표시줄 · 알림 · 개요 화면과 어떻게 겹치는지, 감시가 헛되이 복구 · 끊지 않는지, 화면 잠금 때 몇 초 뒤 `bannerLost`로 끝나는지 미실측 | 사용자 허락으로 `real_input_reaches_a_window_on_the_real_x_display` · `the_real_session_banner_on_x11_stays_in_view_and_only_its_button_disconnects`(`#[ignore]`) | §5.4 · §7.4 · §13-Q45 |
+| A85 | (X11) 합성 관리자가 X 쌓임 순서 밖에서 그리는 것(그놈 셸 개요 · 화면 공유 표시 · 자기 오버레이)은 배너 감시에 보이지 않는다 — 배너가 실제로는 가려져 있어도 감시가 "제자리"라고 볼 수 있다 | 실기에서 눈으로 | §5.4 |
+| A86 | (X11) **툴바 [한/영]이 한국어 IME(ibus-hangul · fcitx5-hangul)를 실제로 토글한다** · 왼손잡이 버튼 바꿈(`xmodmap`)이 XTEST 장치에도 걸리는가(걸리면 Windows처럼 뒤집어야 한다) · HiDPI(Xft.dpi · 정수 배율)에서 배너가 작게 나오는가 · `geteuid() == 0` 거부가 실제 root 실행에서 net 종료 코드 4로 GUI까지 가는가 | 실기 | §7.4 · §13-Q44 · §5.4 · §7.5 |
+| A87 | (M1b) **다른 Windows PC에서도 호스트 반쪽이 이 PC처럼 돈다** — 2026-11-30 두 번째 PC(Windows 11 26300 · RTX 5070 Ti + UHD 770 · 모니터 2대, 주 2560×1080)에서 20dc07d 기준 원격 크레이트 전부 초록(core 54 · agent 54 · fake-agent 70 + 8 시나리오 · net 51 + 21 · bins 9, 콘솔 세션 1 · Medium 무결성으로). **실제 승격 토큰의 거부를 처음 실측**: OpenSSH 로 들어간 관리자 셸(High 0x3000)에서 도우미가 exit 7, 호스트 net 이 "host mode does not start with an elevated token"으로 거절했다. 실기 셋 중 배너는 통과(9.5ms에 올라옴 · 숨김 · 이동 · 항상 위 해제를 1.4ms 안에 되돌림). 캡쳐 · 입력은 그 PC 의 화면 보호기(scrnsave.scr — 별도 데스크톱)가 떠 있어 `Desktop duplication access denied` · `GetCursorPos` 실패로 재지 못했다(§13-Q46) | 화면 보호기를 끈 상태에서 같은 `--ignored` 셋 재실행 + 두 대 세션 | §6.2 · §7.5 · §12.2 |
 
 ---
 
@@ -3312,3 +3336,22 @@ github.com/tauri-apps/tauri `crates/tauri-cli/src/interface/rust/desktop.rs`(uni
   않는다. net의 `VIEWER_HOST_NOTICES_PER_WINDOW_MAX`를 바꾸면 같이 본다.
 - 실제 인코더 FLV 픽스처(§12.3 ③ prod 행)를 만들지 않았다.
 - 새 파일 6개가 git에 추가되지 않았다(§12.2).
+
+### D-5 Linux X11 호스트(2026-11-30 앞당겨 구현)에서 설계와 다르게(또는 설계가 비워 둔 것을) 정한 것
+
+설계서는 X11 호스트를 M4(요구가 생기면)에 두었다. 2026-11-30에 Ubuntu 22.04 Xorg 실기 서버를 두고 앞당겨 구현했다 — 세 절(§6.2 ·
+§7.4 · §5.4)의 X11 행 그대로다. Wayland(포털 + PipeWire)는 이번 범위가 아니다. 미결은 §13-Q43~Q45, 미실측은 §14-A83~A86.
+
+| 설계서 | 구현 | 이유 · 근거 | 반영한 절 |
+|---|---|---|---|
+| X11 호스트 = M4 | 도우미의 `DesktopBackend::X11`(`#[cfg(target_os = "linux")]`) — 새 파일 `displays_x11.rs` · `desktop_x11.rs` · `inject_x11.rs` · `banner_x11.rs` | 실기 서버(22.04 Xorg)가 생겼고, 계약(캡쳐 자식 · 입력 이벤트 · 배너 감시)이 Windows 판에서 굳었다 | §6.2 · §7.4 · §5.4 · §12.2 |
+| 백엔드 선택(비워 둠) | 순수 함수 `x11_display_for_session(DISPLAY, WAYLAND_DISPLAY, XDG_SESSION_TYPE)`: 세션이 `wayland`면 거부 · `x11`이면 DISPLAY · 세션 종류를 모르면 `WAYLAND_DISPLAY`가 있을 때 거부 · DISPLAY가 없으면 거부. 그다음 X 서버에 붙지 못해도 `Unavailable`. 사유는 도우미 로그에 | XWayland의 루트 창에는 X 클라이언트만 보이고 XTEST도 X 클라이언트에만 닿는다 — Wayland 세션에서 되는 척하지 않는다 | §6.2 |
+| 디스플레이 열거 · 구성 변경 판정(Windows 파일 안) | 판정 함수를 OS 공용으로 옮겼다 — `display_layout.rs`(`LayoutDisplayOutput` 트레잇: 주 모니터 · 크기 · 같은 디스플레이 · 같은 캡쳐 인자). X11 = RandR 1.5 `GetMonitors(켜진 것만)` · 이름 아톰 · 루트 창 사각형, 주 모니터가 지정되지 않았으면 첫 모니터(정확히 하나로 맞춘다), 거울 모드는 둘 다 남긴다. RandR 1.5가 없으면 루트 창 하나 | 같은 규칙을 두 번 쓰지 않는다(Windows 시험이 그대로 공용 함수를 잰다) | §11.3 |
+| 배너 판정(Windows 파일 안) | 배치 · 감시 판정을 `banner_layout.rs`로 옮겼다. `session_banner_desktop_rect`가 주 모니터 사각형을 받는다(X11의 주 모니터는 루트 창 원점에 있지 않을 수 있다 — Windows는 원점 사각형을 넘긴다) | 같은 판정 · 같은 임계(5번) | §5.4 |
+| 배너 글자(비워 둠) | X 코어 글꼴 두 벌(라틴 9×18 굵은 · 한글 18×18ko)을 글자마다 골라 이어 그린다 · 한국어 글꼴이 없으면 영어 · 문구가 길면 자른다(말줄임표 없음) | x11rb로는 Xft · fontconfig를 쓸 수 없다. 한국어 글꼴은 모든 글자가 18px 한 칸이라 라틴 글자가 성기다. Xvfb에서 두 언어를 캡쳐해 눈으로 확인했다 | §5.4 |
+| 승격 거부(Windows의 토큰 검사) | Linux = 실효 UID 0이면 `--elevated-token-check` · `--child`가 종료 코드 7 → net 4(기존 경로 그대로) — `linux_child_mode_refusal` | root 도우미는 모든 창에 입력을 넣고 화면을 잡는 일을 root로 한다 | §7.5 |
+| 입력 도달 조사 | X11은 늘 `Reachable` | 승격 창 · 보안 데스크톱이 없다. 화면 잠금은 잠금 프로그램이 입력을 잡은 창일 뿐이라 가를 표준 질의가 없다 | §7.5 |
+| 시험(비워 둠) | 테스트가 자기 Xvfb를 띄운다(`XvfbForTest` — `-displayfd`로 빈 화면 번호를 받는다). 열거 · 캡쳐(단 0/1/2) · XTEST 입력 · 배너(숨김 · 이동 · 덮기 · 클릭 · 없어짐)가 기본 `cargo test`에서 돈다 — Xvfb · ffmpeg가 없으면 SKIPPED. 지금 쓰는 화면(`DISPLAY`)에 닿는 시험 셋은 `#[ignore]` | 실기 서버의 로그인 세션(:0)을 건드리지 않고 실제 X 서버를 잰다 | §12.3 |
+
+**남은 것**: 실제 그놈 Xorg 세션의 세 `#[ignore]` 시험(사용자 허락 필요) · Linux 호스트 ↔ 뷰어 실제 세션 · 하드웨어 인코더(Q43) ·
+IME 토글(Q44 · A86) · 합성 관리자 위의 배너(A85) · HiDPI 배너 크기 · 세션 도중 모니터 구성 변경(A83). 새 파일 6개는 git에 추가되지 않았다.

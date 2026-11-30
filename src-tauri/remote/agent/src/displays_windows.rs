@@ -5,9 +5,8 @@
 //! DXGI 를 직접 센다. 그 함수는 어댑터 0 만 보지만 여기는 전부 본다: 캡쳐 인자가 어댑터를 고를 수 있다(`capture_args`).
 
 use gpv_remote_core::pointer::DesktopPixelRect;
-use gpv_remote_core::wire::RemoteDisplay;
 
-use crate::desktop_backend::{DisplayChange, DisplayChangeCapture};
+use crate::display_layout::LayoutDisplayOutput;
 
 /// 데스크톱에 붙어 있는 DXGI 출력 하나.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,66 +24,24 @@ pub(crate) struct DxgiDisplayOutput {
     pub(crate) device_name: [u16; 32],
 }
 
-impl DxgiDisplayOutput {
+impl LayoutDisplayOutput for DxgiDisplayOutput {
     /// Windows 는 주 모니터의 왼쪽 위를 가상 데스크톱의 원점에 둔다.
-    pub(crate) fn is_primary(&self) -> bool {
+    fn is_primary(&self) -> bool {
         self.desktop_rect.left == 0 && self.desktop_rect.top == 0
     }
 
-    /// ddagrab 인자를 정하는 값 — 이것이 그대로면 돌던 캡쳐를 다시 띄울 까닭이 없다.
-    fn capture_source(&self) -> (u32, u32, u32, u32) {
-        (self.adapter_index, self.output_index, self.desktop_rect.width, self.desktop_rect.height)
+    fn size(&self) -> (u32, u32) {
+        (self.desktop_rect.width, self.desktop_rect.height)
     }
-}
 
-/// 뷰어에 보내는 목록. `id` 는 열거한 목록에서의 자리다 — 모니터를 꽂고 뽑으면 같은 번호가 다른 출력을 가리킬 수 있어, 구성이
-/// 바뀌면 목록을 다시 보내고 잡던 디스플레이의 새 번호를 net 에 알린다(`plan_display_change`). 장치 이름에서 뽑은 고정 번호로 바꾸지
-/// 않은 까닭: `RemoteDisplay.id` 가 u32 라 이름을 담지 못하고(해시는 겹칠 수 있다), 뷰어가 가진 번호는 어차피 마지막으로 들은
-/// 목록의 것이라 다시 보내기만 하면 맞는다.
-pub(crate) fn remote_displays_from_dxgi_outputs(outputs: &[DxgiDisplayOutput]) -> Vec<RemoteDisplay> {
-    outputs
-        .iter()
-        .enumerate()
-        .map(|(id, output)| RemoteDisplay { id: id as u32, width: output.desktop_rect.width, height: output.desktop_rect.height, primary: output.is_primary() })
-        .collect()
-}
-
-/// `CaptureStart.display_id` 가 가리키는 출력. 그 번호가 사라졌으면 주 모니터로 돌아간다(§11.3). None = 잡을 출력이 없다.
-pub(crate) fn dxgi_output_for_display(outputs: &[DxgiDisplayOutput], display_id: u32) -> Option<&DxgiDisplayOutput> {
-    outputs.get(display_id as usize).or_else(|| outputs.get(fallback_display_index(outputs)?))
-}
-
-/// 고른 디스플레이가 없을 때 가는 곳: 주 모니터, 원점에 아무것도 없으면(열거가 중간에 끊겼다) 첫 출력.
-fn fallback_display_index(outputs: &[DxgiDisplayOutput]) -> Option<usize> {
-    outputs.iter().position(DxgiDisplayOutput::is_primary).or((!outputs.is_empty()).then_some(0))
-}
-
-/// net 이 고른 번호(마지막으로 알린 목록 `offered` 의 자리)를 지금 목록의 자리로 옮긴다. 구성이 바뀐 뒤 1초 감시가 아직 새 목록을
-/// 알리기 전에 온 `CaptureStart`(사다리 · Resume)도 net 이 뜻한 디스플레이를 잡게 한다.
-pub(crate) fn current_display_id(offered: &[DxgiDisplayOutput], now: &[DxgiDisplayOutput], display_id: u32) -> u32 {
-    let Some(wanted) = offered.get(display_id as usize) else { return display_id };
-    // 그 디스플레이가 사라졌으면 주 모니터 — 같은 자리의 다른 출력을 잡지 않는다
-    now.iter().position(|output| output.device_name == wanted.device_name).or_else(|| fallback_display_index(now)).map_or(display_id, |index| index as u32)
-}
-
-/// 세션 도중 다시 센 출력(`now`)을 마지막으로 알린 목록(`offered`)과 견준다(§11.3). None = 그대로다. `captured` = 지금 캡쳐 ·
-/// 포인터가 가리키는 출력 — 새 목록에서 장치 이름으로 찾는다.
-pub(crate) fn plan_display_change(offered: &[DxgiDisplayOutput], now: &[DxgiDisplayOutput], captured: Option<&DxgiDisplayOutput>) -> Option<DisplayChange> {
-    if offered == now {
-        return None;
+    fn is_same_display(&self, other: &Self) -> bool {
+        self.device_name == other.device_name
     }
-    let capture = match captured {
-        None => DisplayChangeCapture::NoTarget,
-        Some(captured) => match now.iter().position(|output| output.device_name == captured.device_name) {
-            Some(index) if now[index].capture_source() == captured.capture_source() => DisplayChangeCapture::Keep { display_id: index as u32 },
-            Some(index) => DisplayChangeCapture::Restart { display_id: index as u32 },
-            None => match fallback_display_index(now) {
-                Some(index) => DisplayChangeCapture::Move { display_id: index as u32 },
-                None => DisplayChangeCapture::NoTarget,
-            },
-        },
-    };
-    Some(DisplayChange { displays: remote_displays_from_dxgi_outputs(now), capture })
+
+    /// ddagrab 인자를 정하는 값.
+    fn has_same_capture_source(&self, other: &Self) -> bool {
+        (self.adapter_index, self.output_index, self.desktop_rect.width, self.desktop_rect.height) == (other.adapter_index, other.output_index, other.desktop_rect.width, other.desktop_rect.height)
+    }
 }
 
 /// 지금 데스크톱에 붙어 있는 출력을 어댑터 순 · 출력 순으로 센다. 실패는 로그에 남기고 센 데까지 돌려준다 — 빈 목록이면
@@ -167,6 +124,9 @@ pub(crate) fn declare_per_monitor_dpi_awareness() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_backend::DisplayChangeCapture;
+    use crate::display_layout::{current_display_id, display_output_for_id, plan_display_change, remote_displays_from_outputs};
+    use gpv_remote_core::wire::RemoteDisplay;
 
     fn output_at(left: i32, top: i32, width: u32, height: u32) -> DxgiDisplayOutput {
         DxgiDisplayOutput { adapter_index: 0, adapter_vendor_id: 0x10DE, output_index: 0, desktop_rect: DesktopPixelRect { left, top, width, height }, device_name: [0; 32] }
@@ -177,25 +137,25 @@ mod tests {
         // 주 모니터가 첫 출력이라는 보장은 없다. 원점의 왼쪽 · 위쪽 모니터는 좌표가 음수다(이 개발기의 내장 패널이 그렇다)
         let outputs = [output_at(-2560, 966, 2560, 1600), output_at(0, 0, 3840, 2160), output_at(3840, 11, 3840, 2160)];
         assert_eq!(
-            remote_displays_from_dxgi_outputs(&outputs),
+            remote_displays_from_outputs(&outputs),
             [
                 RemoteDisplay { id: 0, width: 2560, height: 1600, primary: false },
                 RemoteDisplay { id: 1, width: 3840, height: 2160, primary: true },
                 RemoteDisplay { id: 2, width: 3840, height: 2160, primary: false },
             ]
         );
-        assert!(remote_displays_from_dxgi_outputs(&[]).is_empty());
+        assert!(remote_displays_from_outputs::<DxgiDisplayOutput>(&[]).is_empty());
     }
 
     #[test]
     fn a_display_that_is_gone_falls_back_to_the_primary_one() {
         let outputs = [output_at(-2560, 966, 2560, 1600), output_at(0, 0, 3840, 2160)];
-        assert_eq!(dxgi_output_for_display(&outputs, 0), Some(&outputs[0]));
-        assert_eq!(dxgi_output_for_display(&outputs, 1), Some(&outputs[1]));
-        assert_eq!(dxgi_output_for_display(&outputs, 7), Some(&outputs[1]));
+        assert_eq!(display_output_for_id(&outputs, 0), Some(&outputs[0]));
+        assert_eq!(display_output_for_id(&outputs, 1), Some(&outputs[1]));
+        assert_eq!(display_output_for_id(&outputs, 7), Some(&outputs[1]));
         // 원점에 아무것도 없는 목록(열거가 중간에 끊겼다)에서도 잡을 것이 있으면 잡는다
-        assert_eq!(dxgi_output_for_display(&outputs[..1], 7), Some(&outputs[0]));
-        assert_eq!(dxgi_output_for_display(&[], 0), None);
+        assert_eq!(display_output_for_id(&outputs[..1], 7), Some(&outputs[0]));
+        assert_eq!(display_output_for_id::<DxgiDisplayOutput>(&[], 0), None);
     }
 
     /// `\\.\DISPLAY<n>` 이고 어댑터 0 의 출력 `output_index`.
@@ -214,7 +174,7 @@ mod tests {
 
     fn plan(offered: &[DxgiDisplayOutput], now: &[DxgiDisplayOutput], captured: Option<usize>) -> Option<DisplayChangeCapture> {
         let change = plan_display_change(offered, now, captured.map(|index| &offered[index]))?;
-        assert_eq!(change.displays, remote_displays_from_dxgi_outputs(now));
+        assert_eq!(change.displays, remote_displays_from_outputs(now));
         Some(change.capture)
     }
 
@@ -267,9 +227,9 @@ mod tests {
         assert_eq!(current_display_id(&before, &fewer, 0), 0);
         // 사라진 디스플레이는 주 모니터로 — 같은 자리(1번)에 온 오른쪽 4K 를 잡지 않는다
         assert_eq!(current_display_id(&before, &fewer, 1), 0);
-        // 알린 적 없는 번호는 그대로 둔다 — `dxgi_output_for_display` 가 주 모니터로 돌린다
+        // 알린 적 없는 번호는 그대로 둔다 — `display_output_for_id` 가 주 모니터로 돌린다
         assert_eq!(current_display_id(&before, &fewer, 9), 9);
-        assert_eq!(dxgi_output_for_display(&fewer, current_display_id(&before, &fewer, 9)), Some(&fewer[0]));
+        assert_eq!(display_output_for_id(&fewer, current_display_id(&before, &fewer, 9)), Some(&fewer[0]));
     }
 
     /// 실제 DXGI 를 센다 — 화면을 잡지 않고 읽기만 한다. 출력이 없는 기계(헤드리스 빌드 서버)에서는 잴 것이 없다.

@@ -21,7 +21,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON, XBUTTON1, XBUTTON2};
 
-use crate::displays_windows::{dxgi_output_for_display, DxgiDisplayOutput};
+use crate::display_layout::display_output_for_id;
+use crate::displays_windows::DxgiDisplayOutput;
 
 /// 포인터 좌표를 환산할 사각형 둘(가상 데스크톱 위의 물리 픽셀).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +46,7 @@ fn virtual_desktop_rect_of_outputs(outputs: &[DxgiDisplayOutput]) -> Option<Desk
 /// `CaptureStart.display_id` 가 고른 디스플레이의 포인터 기준. 캡쳐 인자와 같은 규칙으로 고른다(사라진 번호 → 주 모니터) —
 /// 화면에 보이는 디스플레이와 포인터가 가는 디스플레이가 갈라지면 안 된다. None = 잡을 출력이 없다.
 pub(crate) fn windows_pointer_target(outputs: &[DxgiDisplayOutput], display_id: u32) -> Option<WindowsPointerTarget> {
-    Some(WindowsPointerTarget { display: dxgi_output_for_display(outputs, display_id)?.desktop_rect, virtual_desktop: virtual_desktop_rect_of_outputs(outputs)? })
+    Some(WindowsPointerTarget { display: display_output_for_id(outputs, display_id)?.desktop_rect, virtual_desktop: virtual_desktop_rect_of_outputs(outputs)? })
 }
 
 /// `SendInput` 에 넘길 INPUT 하나의 내용. 스캔코드와 좌표가 들어 있어 출하 빌드에는 Debug 를 달지 않는다(§11.6).
@@ -663,6 +664,7 @@ mod tests {
         let started = Instant::now();
         crate::displays_windows::declare_per_monitor_dpi_awareness();
         let outputs = crate::displays_windows::enumerate_dxgi_display_outputs();
+        use crate::display_layout::LayoutDisplayOutput;
         let primary_id = outputs.iter().position(DxgiDisplayOutput::is_primary).expect("this machine has no primary display") as u32;
         let pointer = windows_pointer_target(&outputs, primary_id).unwrap();
 

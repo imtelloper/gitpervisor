@@ -1,8 +1,8 @@
 //! 캡쳐 자식의 인자 조립(설계서 §6.1·§6.2·§6.7). 순수 함수만 둔다 — 스폰은 `capture_supervisor` 가, 디스플레이 열거는
-//! `displays_windows` 가 한다.
+//! `displays_windows` · `displays_x11` 이 한다.
 //!
-//! 후보는 가짜 모드의 testsrc2 와 Windows 의 ddagrab 넷이다. 다른 OS 의 후보는 그 OS 에서 잰 뒤에 더한다 — 추측으로 미리
-//! 써 두지 않는다.
+//! 후보는 가짜 모드의 testsrc2, Windows 의 ddagrab 넷, Linux X11 의 x11grab 하나다. 다른 후보는 그 OS · 장치에서 잰 뒤에
+//! 더한다 — 추측으로 미리 써 두지 않는다.
 
 use crate::desktop_backend::ViewerCaptureBox;
 
@@ -52,17 +52,19 @@ pub(crate) fn fake_capture_child_args(viewer_box: ViewerCaptureBox) -> Vec<Strin
 }
 
 /// 품질 사다리의 단 하나가 캡쳐 인자에 싣는 것(§6.7 의 표 — 값은 아직 [가정]이다).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct QualityRungCapture {
     /// 원본 크기에 곱하는 분수(분자, 분모).
     scale: (u32, u32),
+    // X11 의 후보는 x264 하나다(하드웨어 인코더는 아직 없다 — 설계서 §6.2).
+    #[cfg_attr(not(windows), allow(dead_code))]
     hardware_fps: u32,
     /// CPU 인코딩은 4K 60fps 를 못 따라간다 — 프레임을 흘리느니 30 으로 고르게 낸다(`commands/record.rs` 와 같은 규칙).
     software_fps: u32,
     max_rate: &'static str,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn quality_rung_capture(rung: u8) -> QualityRungCapture {
     match rung {
         0 => QualityRungCapture { scale: (1, 1), hardware_fps: 60, software_fps: 30, max_rate: "8M" },
@@ -73,7 +75,7 @@ fn quality_rung_capture(rung: u8) -> QualityRungCapture {
 }
 
 /// 그 단에서 내보낼 그림 크기: 단의 분수를 곱한 뒤 뷰어 상자 안으로(`fit_inside_viewer_box`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn capture_frame_size(display_width: u32, display_height: u32, rung: u8, viewer_box: ViewerCaptureBox) -> (u32, u32) {
     let (numerator, denominator) = quality_rung_capture(rung).scale;
     let scaled = |side: u32| u64::from(side) * u64::from(numerator) / u64::from(denominator);
@@ -162,14 +164,48 @@ fn windows_capture_output_args(encoder: WindowsCaptureEncoder, rung: u8) -> Vec<
         WindowsCaptureEncoder::Qsv => {
             vec!["-c:v", "h264_qsv", "-low_delay_brc", "1", "-async_depth", "1", "-global_quality", "25", "-bsf:v", STRIP_PARAMETER_SETS_FROM_FRAMES]
         }
-        // 품질 고정(crf) + VBV 상한. 버퍼는 1초치다.
-        WindowsCaptureEncoder::X264 => {
-            vec!["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-crf", "25", "-maxrate", max_rate, "-bufsize", max_rate]
-        }
+        WindowsCaptureEncoder::X264 => x264_encoder_args(max_rate).to_vec(),
     };
-    // `-enc_time_base 1:1000`: FLV 타임스탬프에 캡쳐 시각이 ms 로 실린다 — 품질 사다리가 "호스트 최신 캡쳐 시각"으로 쓴다(§6.7).
-    // 기본 눈금은 1/fps(60fps 면 16.7ms)다.
-    encoder_args.into_iter().chain(["-enc_time_base", "1:1000"]).chain(CAPTURE_FLV_TO_STDOUT_ARGS).map(str::to_string).collect()
+    encoded_flv_output_args(&encoder_args)
+}
+
+/// 품질 고정(crf) + VBV 상한. 버퍼는 1초치다. Windows 의 마지막 후보이자 X11 의 유일한 후보다.
+#[cfg(any(windows, target_os = "linux"))]
+fn x264_encoder_args(max_rate: &str) -> [&str; 14] {
+    ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-crf", "25", "-maxrate", max_rate, "-bufsize", max_rate]
+}
+
+/// 인코더 인자 뒤의 꼬리. `-enc_time_base 1:1000`: FLV 타임스탬프에 캡쳐 시각이 ms 로 실린다 — 품질 사다리가 "호스트 최신 캡쳐
+/// 시각"으로 쓴다(§6.7). 기본 눈금은 1/fps(60fps 면 16.7ms)다.
+#[cfg(any(windows, target_os = "linux"))]
+fn encoded_flv_output_args(encoder_args: &[&str]) -> Vec<String> {
+    encoder_args.iter().copied().chain(["-enc_time_base", "1:1000"]).chain(CAPTURE_FLV_TO_STDOUT_ARGS).map(str::to_string).collect()
+}
+
+/// X11 의 캡쳐 후보 이름(`HostNotice { encoderFallback }.detail` 과 로그). 하드웨어 인코더(VAAPI · NVENC)는 아직 후보가 아니다 —
+/// 지연 · avcC 를 실기에서 재지 않았다(설계서 §6.2 · 미결 사항).
+#[cfg(target_os = "linux")]
+pub(crate) const X11_CAPTURE_ENCODER_NAME: &str = "libx264";
+
+/// X11 화면의 한 모니터(루트 창 좌표의 사각형)를 x11grab 으로 잡아 x264 로 낸다. `display_name` 은 `$DISPLAY` 그대로다 — ffmpeg 가
+/// 같은 X 서버에 따로 붙는다(XAUTHORITY 는 도우미의 환경을 물려받는다).
+#[cfg(target_os = "linux")]
+pub(crate) fn x11_capture_child_args(display_name: &str, monitor: gpv_remote_core::pointer::DesktopPixelRect, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<String> {
+    let rung_capture = quality_rung_capture(rung);
+    // x11grab 은 화면이 멈춰 있어도 framerate 마다 한 장씩 긁는다(바뀐 곳만 내는 장치가 없다) — 정지 화면의 x264 프레임은 작아
+    // 대역은 거의 들지 않지만 긁기 · 색 변환 · 인코딩에 CPU 는 계속 든다. 그래서 하드웨어 fps 가 아니라 소프트웨어 fps(단 0 = 30)다.
+    let fps = rung_capture.software_fps.to_string();
+    let grab_size = format!("{}x{}", monitor.width, monitor.height);
+    // 루트 창 좌표는 0 이상이다 — RandR 모니터는 루트 창 안에 있다.
+    let grab_source = format!("{display_name}+{},{}", monitor.left, monitor.top);
+    let mut args: Vec<String> = CAPTURE_TOOL_QUIET_ARGS.iter().map(|arg| arg.to_string()).collect();
+    args.extend(["-f", "x11grab", "-framerate", &fps, "-video_size", &grab_size, "-draw_mouse", "1", "-i", &grab_source].map(str::to_string));
+    let (width, height) = capture_frame_size(monitor.width, monitor.height, rung, viewer_box);
+    if (width, height) != (monitor.width, monitor.height) {
+        args.extend(["-vf".to_string(), format!("scale={width}:{height}")]);
+    }
+    args.extend(encoded_flv_output_args(&x264_encoder_args(rung_capture.max_rate)));
+    args
 }
 
 #[cfg(windows)]
@@ -447,5 +483,66 @@ mod windows_tests {
         println!("  encoders measured on this machine: {measured:?}");
         // x264 는 드라이버가 필요 없다 — 이것조차 안 열리면 위 루프는 아무것도 재지 않았다
         assert!(measured.contains(&"libx264"), "{measured:?}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod x11_tests {
+    use super::*;
+    use gpv_remote_core::pointer::DesktopPixelRect;
+
+    const DEFAULT_BOX: ViewerCaptureBox = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
+    const RIGHT_FHD: DesktopPixelRect = DesktopPixelRect { left: 1920, top: 0, width: 1920, height: 1080 };
+
+    #[test]
+    fn the_x11_argument_shape_is_kept_word_for_word() {
+        assert_eq!(
+            x11_capture_child_args(":0", RIGHT_FHD, 0, DEFAULT_BOX).join(" "),
+            "-hide_banner -loglevel warning -nostats -nostdin -f x11grab -framerate 30 -video_size 1920x1080 -draw_mouse 1 -i :0+1920,0 \
+             -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -crf 25 -maxrate 8M -bufsize 8M \
+             -enc_time_base 1:1000 -bf 0 -f flv -flvflags no_duration_filesize pipe:1"
+        );
+        // 단 2: 15fps · 절반 크기 · 1.5M. 화면 번호가 붙은 DISPLAY 도 그대로 넘긴다
+        assert_eq!(
+            x11_capture_child_args(":1.0", DesktopPixelRect { left: 0, top: 360, width: 2560, height: 1440 }, 2, DEFAULT_BOX).join(" "),
+            "-hide_banner -loglevel warning -nostats -nostdin -f x11grab -framerate 15 -video_size 2560x1440 -draw_mouse 1 -i :1.0+0,360 -vf scale=1280:720 \
+             -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -crf 25 -maxrate 1500k -bufsize 1500k \
+             -enc_time_base 1:1000 -bf 0 -f flv -flvflags no_duration_filesize pipe:1"
+        );
+    }
+
+    #[test]
+    fn no_x11_candidate_breaks_the_rules_the_viewer_sets() {
+        let monitors = [
+            RIGHT_FHD,
+            // 홀수 크기 · 5K · 세로로 세운 4K
+            DesktopPixelRect { left: 0, top: 0, width: 1366, height: 767 },
+            DesktopPixelRect { left: 0, top: 0, width: 5120, height: 2880 },
+            DesktopPixelRect { left: 3840, top: 0, width: 2160, height: 3840 },
+        ];
+        let small_box = ViewerCaptureBox { max_width: 1280, max_height: 800 };
+        let mut checked = 0;
+        for monitor in monitors {
+            for rung in 0..=2 {
+                for viewer_box in [DEFAULT_BOX, small_box] {
+                    let args = x11_capture_child_args(":0", monitor, rung, viewer_box);
+                    let line = args.join(" ");
+                    // 잡는 것은 언제나 모니터 전체 — 줄이는 것은 그 뒤의 scale 이다
+                    assert!(has_option(&args, "-video_size", &format!("{}x{}", monitor.width, monitor.height)), "{line}");
+                    assert!(has_option(&args, "-i", &format!(":0+{},{}", monitor.left, monitor.top)), "{line}");
+                    let (width, height) = capture_frame_size(monitor.width, monitor.height, rung, viewer_box);
+                    // 4:2:0 은 짝수만 담는다 · 뷰어 상자를 넘지 않는다
+                    assert!(width % 2 == 0 && height % 2 == 0 && width <= viewer_box.max_width && height <= viewer_box.max_height, "{line}");
+                    assert_eq!(has_option(&args, "-vf", &format!("scale={width}:{height}")), (width, height) != (monitor.width, monitor.height), "{line}");
+                    // core 의 avcC 검사가 받는 모양: 4:2:0 8비트 · B 프레임 없음 · ms 타임스탬프
+                    assert!(has_option(&args, "-c:v", "libx264") && has_option(&args, "-pix_fmt", "yuv420p") && has_option(&args, "-tune", "zerolatency"), "{line}");
+                    assert!(has_option(&args, "-bf", "0") && has_option(&args, "-enc_time_base", "1:1000") && has_option(&args, "-f", "flv"), "{line}");
+                    assert_eq!(args.last().map(String::as_str), Some("pipe:1"), "{line}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 24);
+        assert_eq!(X11_CAPTURE_ENCODER_NAME, "libx264");
     }
 }

@@ -36,6 +36,11 @@ windows-sys = { version = "0.59", features = ["Win32_UI_Input_Ime"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# X11 호스트(설계서 §6 · §7 · §5.4 의 Linux X11 행): RandR 1.5 모니터 열거 · XTEST 입력 주입 · 세션 배너 창. 순수 Rust 연결이라
+# libxcb 를 링크하지 않는다. 메인 패키지의 의존성(arboard · global-hotkey)이 이미 쓰는 0.13.2 라 Cargo.lock 에 새 크레이트가 생기지 않는다.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["randr", "xtest"] }
+
 # 실제 프로세스 시험: 이 테스트 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄운다. libtest 가 stdout 에
 # 찍는 줄이 프레임 스트림을 깨므로 하네스를 끈다.
 [[test]]

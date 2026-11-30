@@ -335,7 +335,7 @@ fn kill_child_when_spawning_thread_dies(command: &mut Command) {
 
 /// 테스트가 "살아 있을 때 받아 둔 PID"로 캡쳐 자식을 잰다 — 감독 스레드 밖에서는 자식을 볼 길이 없다.
 #[cfg(test)]
-static LAST_SPAWNED_CAPTURE_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static LAST_SPAWNED_CAPTURE_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// 이 프로세스가 들어간 잡(null = 들어가지 못했다). 닫지 않는다 — 이 프로세스가 (강제로든) 끝나며 마지막 핸들이 닫히는 순간이
 /// "잡이 닫힘"이다. 읽는 곳은 테스트뿐이다(캡쳐 자식이 정말 이 잡 안에 있는가).

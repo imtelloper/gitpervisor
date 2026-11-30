@@ -27,23 +27,35 @@ macro_rules! agent_log {
     };
 }
 
-// 세션 배너를 그리는 백엔드는 아직 Windows 뿐이다 — 다른 OS 의 배너가 생기면 문구(banner_text)의 cfg 를 푼다.
-#[cfg(windows)]
+// 세션 배너를 그리는 백엔드는 Windows 와 Linux X11 이다 — macOS 의 배너가 생기면 배치 · 문구(banner_layout · banner_text)의 cfg 를 푼다.
+#[cfg(any(windows, target_os = "linux"))]
+mod banner_layout;
+#[cfg(any(windows, target_os = "linux"))]
 mod banner_text;
 #[cfg(windows)]
 mod banner_windows;
-// 인자를 조립할 후보가 있는 빌드에만: 가짜(testsrc2)와 Windows(ddagrab).
-#[cfg(any(windows, feature = "fake-agent"))]
+#[cfg(target_os = "linux")]
+mod banner_x11;
+// 인자를 조립할 후보가 있는 빌드에만: 가짜(testsrc2) · Windows(ddagrab) · Linux X11(x11grab).
+#[cfg(any(windows, target_os = "linux", feature = "fake-agent"))]
 mod capture_args;
 mod capture_supervisor;
 mod control_reach;
 #[cfg(windows)]
 mod control_reach_windows;
 mod desktop_backend;
+#[cfg(target_os = "linux")]
+mod desktop_x11;
+#[cfg(any(windows, target_os = "linux"))]
+mod display_layout;
 #[cfg(windows)]
 mod displays_windows;
+#[cfg(target_os = "linux")]
+mod displays_x11;
 #[cfg(windows)]
 mod inject_windows;
+#[cfg(target_os = "linux")]
+mod inject_x11;
 mod session_guard;
 
 use capture_supervisor::CaptureSupervisor;
@@ -65,8 +77,8 @@ pub const AGENT_EXIT_STARTUP_FAILED: i32 = 6;
 /// 어느 스레드든 패닉했다 — 세션을 정리하고 끝났다(Rust 의 패닉 종료 코드와 같은 값).
 pub const AGENT_EXIT_PANICKED: i32 = 101;
 
-/// Windows 세션 배너 창의 클래스 이름. 시험과 검증 도구가 이 이름(과 도우미의 PID)으로 배너 창을 찾는다.
-#[cfg(windows)]
+/// 세션 배너 창의 클래스 이름(Windows 의 창 클래스 · X11 의 WM_CLASS). 시험과 검증 도구가 이 이름(과 도우미의 PID)으로 배너 창을 찾는다.
+#[cfg(any(windows, target_os = "linux"))]
 pub const AGENT_SESSION_BANNER_WINDOW_CLASS: &str = "GpvRemoteSessionBanner";
 
 /// 주 루프가 아직 꺼내지 않은 net 메시지의 상한. 읽기 스레드는 세션의 끝을 바로 보려고 주 루프를 기다리지 않고 읽으므로,
@@ -104,7 +116,7 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     };
     // 가짜 도우미도 같이 거부한다 — 가르면 dev 와 e2e 가 출하 경로와 다른 시작을 잰다.
     if let Some(refusal) = agent_child_mode_refusal() {
-        agent_log!("the agent does not run in child mode: {refusal}. An elevated agent would let the remote side control elevated windows — start Gitpervisor without administrator rights");
+        agent_log!("the agent does not run in child mode: {refusal}. An elevated agent would let the remote side control elevated windows — start Gitpervisor without administrator (root) rights");
         return AGENT_EXIT_ELEVATED_TOKEN;
     }
     let Some(options) = options else { return AGENT_EXIT_OK };
@@ -125,7 +137,7 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     #[cfg(not(feature = "fake-agent"))]
     let backend = DesktopBackend::for_this_os(on_banner_disconnect_clicked);
     if matches!(backend, DesktopBackend::Unavailable) {
-        agent_log!("this build has no desktop backend for this OS yet: sessions get no video and input is dropped");
+        agent_log!("no desktop backend is available here: sessions get no video and input is dropped");
     }
 
     // 다른 스레드를 띄우기 전에 부른다 — 이후의 스레드가 막힌 신호 마스크를 물려받아야 한다.
@@ -149,11 +161,22 @@ fn agent_child_mode_refusal() -> Option<String> {
     {
         control_reach_windows::child_mode_token_refusal(&control_reach_windows::this_process_integrity_rid())
     }
-    // 다른 OS 에는 실제 백엔드가 아직 없다 — 넣을 입력이 없으니 가릴 토큰도 없다.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_child_mode_refusal(unsafe { libc::geteuid() })
+    }
+    // macOS 에는 실제 백엔드가 아직 없다 — 넣을 입력이 없으니 가릴 권한도 없다.
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
+}
+
+/// Linux 판의 승격 검사: root 로 뜬 도우미는 X 서버의 모든 창에 입력을 넣고 화면을 잡는 일을 root 로 한다 — GUI 를 sudo 로 띄운
+/// 김에 원격 조작자가 root 프로세스를 얻는 길을 닫는다. 보는 것은 실효 UID 다(setuid 로 뜬 경우도 막는다).
+#[cfg(any(target_os = "linux", test))]
+fn linux_child_mode_refusal(effective_uid: u32) -> Option<String> {
+    (effective_uid == 0).then(|| "this process runs as root (effective uid 0)".to_string())
 }
 
 /// 모르는 인자는 조용히 넘기지 않는다 — 피처가 꺼진 빌드가 `--fake` 를 받으면 여기서 끝난다.
@@ -649,6 +672,12 @@ mod tests {
             assert_eq!(parse(&["--child", "--fake"]).unwrap_err(), "--fake and --fake-input-log go together");
             assert_eq!(parse(&["--child", "--fake-input-log", "log.jsonl"]).unwrap_err(), "--fake and --fake-input-log go together");
         }
+    }
+
+    #[test]
+    fn a_root_agent_refuses_child_mode_on_linux() {
+        assert_eq!(linux_child_mode_refusal(0).as_deref(), Some("this process runs as root (effective uid 0)"));
+        assert_eq!(linux_child_mode_refusal(1000), None);
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! 도우미가 OS 에 하는 일(디스플레이 열거 · 입력 주입 · 세션 배너 · 잠금)의 호출 지점.
 //!
-//! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나이고 한 빌드에 사는 것은 많아야 둘(실제 + 가짜)이다. 실제 백엔드가
-//! 있는 OS 는 Windows 뿐이다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 세션 배너. 잠금은 무인 접속(M2)의 몫이라 그 분기는 하지 않은
+//! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나이고 한 빌드에 사는 것은 많아야 둘(실제 + 가짜)이다. 실제 백엔드는
+//! Windows 와 Linux X11 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 세션 배너. 잠금은 무인 접속(M2)의 몫이라 그 분기는 하지 않은
 //! 일을 로그에 말하기만 한다(M1 의 세션은 전부 유인이고 유인 세션의 정리는 잠그지 않는다 — 설계서 §9.1 의 `session_lock.rs`).
-//! 다른 OS 의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
+//! 그 밖(macOS · Wayland 세션 · X 서버에 붙지 못한 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이
+//! 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
 
 use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 
@@ -12,29 +13,29 @@ use crate::control_reach::DesktopControlReach;
 
 /// 뷰어가 선언한 상자(`CaptureStart.max_width`/`max_height`). 기본 상자보다 크게 선언해도 기본 상자까지만 쓴다(`capture_args`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(any(windows, feature = "fake-agent")), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 pub(crate) struct ViewerCaptureBox {
     pub(crate) max_width: u32,
     pub(crate) max_height: u32,
 }
 
-/// 세션 도중 바뀐 모니터 구성(§11.3)과 그에 따라 캡쳐에 할 일. 판정은 Windows 백엔드의 `plan_display_change`.
-// 구성 변화를 재는 백엔드는 아직 Windows 뿐이다(가짜는 테스트만 만든다).
-#[cfg_attr(not(windows), allow(dead_code))]
+/// 세션 도중 바뀐 모니터 구성(§11.3)과 그에 따라 캡쳐에 할 일. 판정은 `display_layout::plan_display_change`.
+// 구성 변화를 재는 백엔드는 Windows 와 X11 이다(가짜는 테스트만 만든다).
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DisplayChange {
     pub(crate) displays: Vec<RemoteDisplay>,
     pub(crate) capture: DisplayChangeCapture,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DisplayChangeCapture {
     /// 잡을 디스플레이가 없다(아직 잡지 않았거나 남은 출력이 없다) — 목록만 알린다.
     NoTarget,
     /// 잡던 디스플레이의 캡쳐 인자가 그대로다 — 목록과 (자리가 바뀌었을 수 있는) 번호만 알린다.
     Keep { display_id: u32 },
-    /// 잡던 디스플레이가 남아 있지만 크기나 DXGI 출력 자리가 바뀌었다 — 그 번호로 캡쳐를 다시 띄운다.
+    /// 잡던 디스플레이가 남아 있지만 캡쳐 인자(크기 · DXGI 출력 자리 · X11 루트 창의 자리)가 바뀌었다 — 그 번호로 캡쳐를 다시 띄운다.
     Restart { display_id: u32 },
     /// 잡던 디스플레이가 사라졌다 — 주 모니터로 옮겨 다시 띄운다.
     Move { display_id: u32 },
@@ -73,24 +74,38 @@ pub(crate) enum DesktopBackend {
     Unavailable,
     #[cfg(windows)]
     Windows(WindowsDesktop),
+    #[cfg(target_os = "linux")]
+    X11(crate::desktop_x11::X11Desktop),
     #[cfg(feature = "fake-agent")]
     Fake(FakeDesktop),
 }
 
-// 가짜가 없는 빌드에서는 남는 분기들이 인자 일부를 쓰지 않는다(Unavailable 은 전부, Windows 는 배너에 싣지 않는 무인 여부 ·
+// 가짜가 없는 빌드에서는 남는 분기들이 인자 일부를 쓰지 않는다(Unavailable 은 전부, Windows · X11 은 배너에 싣지 않는 무인 여부 ·
 // 종료 사유) — 모든 OS 의 실제 백엔드가 그 인자를 쓰게 되면 지운다.
 #[cfg_attr(not(feature = "fake-agent"), allow(unused_variables))]
 impl DesktopBackend {
     /// 가짜가 아닌 실행이 쓰는 백엔드. `on_banner_disconnect_clicked` 는 세션 배너의 [끊기]가 눌릴 때 배너의 창 스레드에서
     /// 불린다 — 주 루프에 이벤트를 넣기만 해야 한다.
-    // 배너를 그리는 백엔드는 아직 Windows 뿐이다.
-    #[cfg_attr(not(windows), allow(unused_variables))]
+    // 배너를 그리는 백엔드는 Windows 와 X11 이다.
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
     pub(crate) fn for_this_os(on_banner_disconnect_clicked: impl Fn() + Send + Sync + 'static) -> Self {
         #[cfg(windows)]
         {
             Self::Windows(WindowsDesktop::new(std::sync::Arc::new(on_banner_disconnect_clicked)))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let env = |name: &str| std::env::var(name).ok();
+            let display = crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref());
+            match display.and_then(|display| crate::desktop_x11::X11Desktop::connect(&display, std::sync::Arc::new(on_banner_disconnect_clicked))) {
+                Ok(desktop) => Self::X11(desktop),
+                Err(reason) => {
+                    agent_log!("no desktop backend: {reason}");
+                    Self::Unavailable
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             Self::Unavailable
         }
@@ -104,8 +119,10 @@ impl DesktopBackend {
             Self::Windows(desktop) => {
                 desktop.offered = crate::displays_windows::enumerate_dxgi_display_outputs();
                 desktop.captured = None;
-                crate::displays_windows::remote_displays_from_dxgi_outputs(&desktop.offered)
+                crate::display_layout::remote_displays_from_outputs(&desktop.offered)
             }
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.displays(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => {
                 vec![RemoteDisplay { id: 0, width: crate::capture_args::FAKE_CAPTURE_WIDTH, height: crate::capture_args::FAKE_CAPTURE_HEIGHT, primary: true }]
@@ -115,20 +132,22 @@ impl DesktopBackend {
 
     /// 그 디스플레이를 그 품질 단으로, 뷰어 상자 안으로 잡는 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
     /// 이 호출부터 포인터 좌표는 그 디스플레이 안의 자리로 읽힌다 — 뷰어가 보는 화면과 포인터가 가는 화면이 같아야 한다.
-    // 디스플레이 번호와 품질 단을 쓰는 백엔드는 아직 Windows 뿐이다(가짜는 둘 다 없다).
-    #[cfg_attr(not(windows), allow(unused_variables))]
+    // 디스플레이 번호와 품질 단을 쓰는 백엔드는 Windows 와 X11 이다(가짜는 둘 다 없다).
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
     pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
         match self {
             Self::Unavailable => Vec::new(),
             #[cfg(windows)]
             Self::Windows(desktop) => {
-                use crate::displays_windows::{current_display_id, dxgi_output_for_display, enumerate_dxgi_display_outputs};
-                let outputs = enumerate_dxgi_display_outputs();
+                use crate::display_layout::{current_display_id, display_output_for_id};
+                let outputs = crate::displays_windows::enumerate_dxgi_display_outputs();
                 let display_id = current_display_id(&desktop.offered, &outputs, display_id);
                 desktop.input.aim_pointer_at(crate::inject_windows::windows_pointer_target(&outputs, display_id));
-                desktop.captured = dxgi_output_for_display(&outputs, display_id).copied();
+                desktop.captured = display_output_for_id(&outputs, display_id).copied();
                 windows_capture_child_specs(&outputs, display_id, rung, viewer_box)
             }
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
             // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => vec![CaptureChildSpec { encoder_name: crate::capture_args::FAKE_CAPTURE_ENCODER_NAME, args: crate::capture_args::fake_capture_child_args(viewer_box) }],
@@ -145,13 +164,15 @@ impl DesktopBackend {
             #[cfg(windows)]
             Self::Windows(desktop) => {
                 let outputs = crate::displays_windows::enumerate_dxgi_display_outputs();
-                let change = crate::displays_windows::plan_display_change(&desktop.offered, &outputs, desktop.captured.as_ref())?;
+                let change = crate::display_layout::plan_display_change(&desktop.offered, &outputs, desktop.captured.as_ref())?;
                 let display_id = change.capture.display_id();
                 desktop.input.aim_pointer_at(display_id.and_then(|id| crate::inject_windows::windows_pointer_target(&outputs, id)));
                 desktop.captured = display_id.and_then(|id| outputs.get(id as usize).copied());
                 desktop.offered = outputs;
                 Some(change)
             }
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.display_change(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.display_change.take(),
         }
@@ -164,6 +185,8 @@ impl DesktopBackend {
             Self::Unavailable => {}
             #[cfg(windows)]
             Self::Windows(desktop) => desktop.raise_session_banner(label, permission),
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.raise_session_banner(label, permission),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 fake.lock_requested = false;
@@ -177,6 +200,8 @@ impl DesktopBackend {
             Self::Unavailable => {}
             #[cfg(windows)]
             Self::Windows(desktop) => desktop.input.inject(events),
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.inject(events),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 for event in events {
@@ -200,6 +225,8 @@ impl DesktopBackend {
                 }
                 desktop.input.inject(up_events);
             }
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.release_inputs(up_events),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.append_line(serde_json::json!({ "marker": "releaseAll", "released": up_events }).to_string()),
         }
@@ -211,6 +238,10 @@ impl DesktopBackend {
             Self::Unavailable => DesktopControlReach::Reachable,
             #[cfg(windows)]
             Self::Windows(desktop) => crate::control_reach_windows::observe_windows_control_reach(desktop.own_integrity_rid),
+            // X 서버에는 승격 창(UIPI)도 보안 데스크톱도 없다 — XTEST 입력은 어느 창에나 닿는다. 화면 보호기 · 잠금 화면은 그 프로그램이
+            // 키보드 · 포인터를 잡은(grab) 창일 뿐이라 입력이 그 창으로 가는데, 그것을 "닿지 않음"으로 가를 표준 질의가 없다.
+            #[cfg(target_os = "linux")]
+            Self::X11(_) => DesktopControlReach::Reachable,
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.control_reach,
         }
@@ -226,6 +257,8 @@ impl DesktopBackend {
                     agent_log!("the session banner was lowered");
                 }
             }
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.lower_session_banner(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.append_line(serde_json::json!({ "marker": "sessionEnd", "reason": reason }).to_string()),
         }
@@ -239,6 +272,8 @@ impl DesktopBackend {
             Self::Unavailable => false,
             #[cfg(windows)]
             Self::Windows(desktop) => desktop.session_banner_is_lost(),
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.session_banner_is_lost(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.session_banner_lost,
         }
@@ -250,6 +285,8 @@ impl DesktopBackend {
             // 잠금은 무인 접속(M2)과 같이 들어온다. M1 의 net 은 유인 세션만 열고, 유인 세션의 정리는 여기까지 오지 않는다.
             #[cfg(windows)]
             Self::Windows(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
+            #[cfg(target_os = "linux")]
+            Self::X11(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 fake.lock_requested = true;
@@ -265,6 +302,8 @@ impl DesktopBackend {
             // 잠그지 않았으니 잠겼다고 하지 않는다.
             #[cfg(windows)]
             Self::Windows(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::X11(_) => false,
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.lock_requested,
         }
@@ -362,7 +401,7 @@ impl WindowsDesktop {
 #[cfg(windows)]
 fn windows_capture_child_specs(outputs: &[crate::displays_windows::DxgiDisplayOutput], display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
     use crate::capture_args::{windows_capture_child_args, windows_capture_encoders_for_adapter, WindowsCaptureSource};
-    let Some(output) = crate::displays_windows::dxgi_output_for_display(outputs, display_id) else { return Vec::new() };
+    let Some(output) = crate::display_layout::display_output_for_id(outputs, display_id) else { return Vec::new() };
     let source = WindowsCaptureSource { adapter_index: output.adapter_index, output_index: output.output_index, width: output.desktop_rect.width, height: output.desktop_rect.height };
     windows_capture_encoders_for_adapter(output.adapter_vendor_id)
         .iter()
