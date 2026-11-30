@@ -232,6 +232,42 @@ impl DesktopBackend {
         }
     }
 
+    /// 세션 시작과 그 뒤 1초마다: 잠금 없는 화면 보호기가 떠 있으면 걷고, 세션 동안 화면이 꺼지거나 화면 보호기로 넘어가지 않게 한다
+    /// (§13-Q46 · Q39 ②). 그 위에서는 화면도 못 잡고 입력도 화면 보호기로 간다 — 원격 PC 앞에 사람이 없어도 접속이 되어야 한다.
+    /// 배너를 띄우지 않는 테스트 백엔드는 지금 쓰고 있는 PC 의 화면 보호기를 건드리지 않는다.
+    pub(crate) fn keep_screen_awake(&mut self) {
+        match self {
+            Self::Unavailable => {}
+            #[cfg(windows)]
+            Self::Windows(desktop) => {
+                if desktop.on_banner_disconnect_clicked.is_none() {
+                    return;
+                }
+                crate::screen_saver_windows::close_unlocked_screen_saver();
+                if desktop.display_kept_on.is_none() {
+                    match crate::screen_saver_windows::DisplayKeptOn::request() {
+                        Ok(kept) => desktop.display_kept_on = Some(kept),
+                        // 다음 확인 때 다시 건다 — 그동안 화면 보호기가 뜨면 위에서 걷는다.
+                        Err(error) => agent_log!("the display could not be kept on for the session: {error}"),
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.keep_screen_awake(),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(_) => {}
+        }
+    }
+
+    /// 캡쳐 감독 루프가 "인코더 탓이 아닌 끝남"을 가르는 데 쓰는 질의(§13-Q46). 입력 데스크톱이 따로 없는 백엔드는 언제나 false.
+    pub(crate) fn capture_desktop_probe(&self) -> fn() -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(_) => crate::screen_saver_windows::input_desktop_is_elsewhere,
+            _ => || false,
+        }
+    }
+
     /// 지금 원격 입력이 닿는가(§7.5). 잴 수단이 없는 백엔드는 닿는다고 답한다 — 뷰어에 알릴 것이 없다.
     pub(crate) fn control_reach(&self) -> DesktopControlReach {
         match self {
@@ -256,6 +292,8 @@ impl DesktopBackend {
                     banner.lower();
                     agent_log!("the session banner was lowered");
                 }
+                // 화면 유지 요청은 세션과 수명이 같다 — 세션 정리에서 언제나 도는 이 단계에서 같이 놓는다.
+                desktop.display_kept_on = None;
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.lower_session_banner(),
@@ -329,6 +367,8 @@ pub(crate) struct WindowsDesktop {
     offered: Vec<crate::displays_windows::DxgiDisplayOutput>,
     /// 지금 캡쳐 · 포인터가 가리키는 출력. None = 이 세션에서 아직 잡지 않았다.
     captured: Option<crate::displays_windows::DxgiDisplayOutput>,
+    /// 세션 동안만 Some — 화면이 꺼지거나 화면 보호기로 넘어가지 않게 거는 전원 요청(`keep_screen_awake`).
+    display_kept_on: Option<crate::screen_saver_windows::DisplayKeptOn>,
 }
 
 #[cfg(windows)]
@@ -393,7 +433,7 @@ impl WindowsDesktop {
             agent_log!("the integrity level of this process could not be read, so elevated windows are judged against a medium level: {error}");
             crate::control_reach_windows::MEDIUM_INTEGRITY_RID
         });
-        Self { input, own_integrity_rid, on_banner_disconnect_clicked, banner: None, offered: Vec::new(), captured: None }
+        Self { input, own_integrity_rid, on_banner_disconnect_clicked, banner: None, offered: Vec::new(), captured: None, display_kept_on: None }
     }
 }
 

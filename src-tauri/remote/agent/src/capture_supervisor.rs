@@ -25,6 +25,8 @@ use crate::NetFrameWriter;
 const CAPTURE_OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 /// stdout 을 닫은 자식이 종료 코드를 남기고 끝나기를 기다리는 시간. 넘으면 죽인다.
 const CAPTURE_EXIT_GRACE_MS: u64 = 500;
+/// 입력 데스크톱이 사용자 것이 아니라서 캡쳐가 끝났을 때 같은 후보로 다시 띄우기까지(§13-Q46).
+const CAPTURE_DESKTOP_RETRY_MS: u64 = 1_000;
 /// `stop_and_wait` 의 기한 — 감독 스레드가 막혀도 세션 종료 정리(배너 · 잠금)는 이어져야 한다. net 이 그 정리를 기다리는
 /// 3초(`AGENT_SESSION_END_TIMEOUT_MS`)보다 짧아야 한다: 길면 정리의 남은 단계가 돌기 전에 net 이 도우미를 끝낸다.
 /// 정상 정지는 kill + wait + 합류로 수십 ms 다(M0: p50 24~42ms).
@@ -60,13 +62,15 @@ pub(crate) struct CaptureSupervisor {
 impl CaptureSupervisor {
     /// 감독 스레드를 띄운다. 그 스레드는 끝나지 않는다 — 프로세스와 같이 사라진다.
     /// `on_gave_up(request_id)`: 마지막 후보까지 연속 실패해 그 요청의 캡쳐를 포기했다(§6.9).
-    pub(crate) fn spawn_thread(net: NetFrameWriter, on_gave_up: impl Fn(u64) + Send + 'static) -> io::Result<Self> {
+    /// `desktop_is_elsewhere()`: 지금 입력 데스크톱이 사용자 것이 아니다(화면 보호기 · UAC · 잠금) — 그때 끝난 실행은 인코더 탓이 아니다.
+    pub(crate) fn spawn_thread(net: NetFrameWriter, desktop_is_elsewhere: fn() -> bool, on_gave_up: impl Fn(u64) + Send + 'static) -> io::Result<Self> {
         #[cfg(windows)]
         bind_child_processes_to_agent_lifetime();
         let (events, incoming) = mpsc::channel();
         let supervision = CaptureSupervision {
             events: events.clone(),
             net,
+            desktop_is_elsewhere,
             on_gave_up: Box::new(on_gave_up),
             next_run: 0,
             wanted: None,
@@ -103,6 +107,8 @@ struct WantedCapture {
     request_id: u64,
     request: CaptureRequest,
     fallback: EncoderFallback,
+    /// 입력 데스크톱이 돌아오기를 기다리는 중 — 로그를 한 번만 남긴다.
+    waiting_for_desktop: bool,
 }
 
 enum CapturePhase {
@@ -117,6 +123,7 @@ struct CaptureSupervision {
     /// 캡쳐 출력 읽기 스레드에 넘길 사본.
     events: mpsc::Sender<CaptureSupervisorEvent>,
     net: NetFrameWriter,
+    desktop_is_elsewhere: fn() -> bool,
     on_gave_up: Box<dyn Fn(u64) + Send>,
     next_run: u64,
     wanted: Option<WantedCapture>,
@@ -146,7 +153,7 @@ impl CaptureSupervision {
                 Some(CaptureSupervisorEvent::Start { request_id, request }) => {
                     self.stop_running_child();
                     let fallback = EncoderFallback::new(request.candidates.len());
-                    self.wanted = Some(WantedCapture { request_id, request, fallback });
+                    self.wanted = Some(WantedCapture { request_id, request, fallback, waiting_for_desktop: false });
                     self.launch_current_candidate();
                 }
                 Some(CaptureSupervisorEvent::Stop { stopped }) => {
@@ -192,6 +199,17 @@ impl CaptureSupervision {
         let code = child.reap(exit_grace);
         self.net.send_message(&AgentToNetMessage::CaptureExited { code });
         let Some(wanted) = &mut self.wanted else { return };
+        // 화면 보호기 · UAC 동안 ddagrab 은 인코더와 상관없이 바로 끝난다. 이것을 실패로 세면 nvenc → x264 로 내려가고 끝내 세션을
+        // 끊는다(2026-11-30 실측) — 후보를 그대로 두고 데스크톱이 돌아오기를 기다린다.
+        if (self.desktop_is_elsewhere)() {
+            if !wanted.waiting_for_desktop {
+                agent_log!("capture stopped while the input desktop is not the user's (screen saver, UAC or lock); retrying the same encoder until it returns");
+                wanted.waiting_for_desktop = true;
+            }
+            self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(CAPTURE_DESKTOP_RETRY_MS) };
+            return;
+        }
+        wanted.waiting_for_desktop = false;
         match failure(&mut wanted.fallback) {
             EncoderFallbackStep::Retry { delay_ms } => self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(delay_ms) },
             EncoderFallbackStep::NextCandidate { candidate } => {
@@ -444,7 +462,7 @@ mod tests {
     fn a_capture_tool_that_keeps_exiting_falls_back_then_gives_up() {
         let (net, written) = memory_net_writer();
         let (gave_up, wait_gave_up) = mpsc::channel();
-        let mut supervisor = CaptureSupervisor::spawn_thread(net, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
+        let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
         // 이 테스트 바이너리 자신을 캡쳐 도구로 쓴다: 모르는 옵션이라 프레임을 한 장도 못 내고 곧바로 끝난다.
         let dying_tool = std::env::current_exe().unwrap();
         let dying_spec = |encoder_name| CaptureChildSpec { encoder_name, args: vec!["--gpv-not-a-libtest-option".to_string()] };
@@ -469,9 +487,27 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_that_ends_while_the_desktop_is_elsewhere_keeps_its_encoder_and_waits() {
+        let (net, written) = memory_net_writer();
+        let mut supervisor = CaptureSupervisor::spawn_thread(net, || true, |_| panic!("a screen saver is not an encoder failure")).unwrap();
+        let dying_tool = std::env::current_exe().unwrap();
+        let dying_spec = |encoder_name| CaptureChildSpec { encoder_name, args: vec!["--gpv-not-a-libtest-option".to_string()] };
+        supervisor.start(CaptureRequest { tool: dying_tool, candidates: vec![dying_spec("first"), dying_spec("second")] });
+        // 실패로 셌다면 이 사이에 후보를 넘기고(알림) 백오프 끝에 포기했다(3.7초)
+        std::thread::sleep(Duration::from_millis(4_500));
+        supervisor.stop_and_wait();
+
+        let written = written_net_frames(&written);
+        let messages = exited_frames(&written);
+        assert!(messages.iter().all(|message| matches!(message, AgentToNetMessage::CaptureExited { .. })), "{messages:?}");
+        // 1초마다 같은 후보로 다시 띄웠다
+        assert!(messages.len() >= 3, "{messages:?}");
+    }
+
+    #[test]
     fn a_missing_capture_tool_is_reported_once_and_not_retried() {
         let (net, written) = memory_net_writer();
-        let mut supervisor = CaptureSupervisor::spawn_thread(net, |_| panic!("a tool that never started is not an encoder failure")).unwrap();
+        let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, |_| panic!("a tool that never started is not an encoder failure")).unwrap();
         let missing_tool = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-tool");
         supervisor.start(CaptureRequest { tool: missing_tool, candidates: vec![CaptureChildSpec { encoder_name: "any", args: Vec::new() }] });
         // 정지 확인이 돌아왔으면 감독 스레드는 앞선 Start 를 이미 처리했다
@@ -546,7 +582,7 @@ mod tests {
         let first_candidate = candidates[0].encoder_name.to_string();
         let (net, written) = memory_net_writer();
         let (gave_up, wait_gave_up) = mpsc::channel();
-        let mut supervisor = CaptureSupervisor::spawn_thread(net, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
+        let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
         let started = Instant::now();
         supervisor.start(CaptureRequest { tool: tool.to_path_buf(), candidates });
         // 5ms 마다 본다 — 적히는 시간은 그만큼 늦을 수 있다.

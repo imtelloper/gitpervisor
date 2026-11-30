@@ -151,6 +151,17 @@ impl X11Desktop {
         self.input.inject(up_events);
     }
 
+    /// X 서버의 화면 보호기를 걷고 유휴 시간을 0 으로 되돌린다(`ForceScreenSaver(Reset)`) — 1초마다 불리므로 세션 동안 다시 뜨지
+    /// 않는다. 데스크톱 환경의 잠금(gnome-screensaver · light-locker)은 별도 프로그램이라 걷지 않는다: 잠금은 자식 모드가 넘지 못한다(§11.2).
+    pub(crate) fn keep_screen_awake(&mut self) {
+        if self.on_banner_disconnect_clicked.is_none() {
+            return;
+        }
+        if let Err(error) = x11rb::protocol::xproto::ConnectionExt::force_screen_saver(&self.x.conn, x11rb::protocol::xproto::ScreenSaver::RESET).map(|_| ()).and_then(|()| x11rb::connection::Connection::flush(&self.x.conn)) {
+            agent_log!("the X screen saver could not be reset: {error}");
+        }
+    }
+
     pub(crate) fn lower_session_banner(&mut self) {
         if let Some(banner) = self.banner.take() {
             banner.lower();
@@ -287,7 +298,7 @@ mod tests {
         for rung in 0..=2u8 {
             let (net, written) = memory_net_writer();
             // 후보가 하나뿐이라 포기는 곧 "프레임이 오지 않는다"다 — 아래의 기한이 잡는다.
-            let mut supervisor = CaptureSupervisor::spawn_thread(net, |_| {}).unwrap();
+            let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, |_| {}).unwrap();
             let started = Instant::now();
             supervisor.start(CaptureRequest { tool: ffmpeg.to_path_buf(), candidates: desktop.capture_child_specs(primary.id, rung, DEFAULT_BOX) });
             // 첫 프레임이 오고 나서 CAPTURE_FOR 만큼 더 둔다

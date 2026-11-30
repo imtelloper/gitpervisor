@@ -142,6 +142,8 @@ impl SessionGuard {
             self.end_session(SessionEndTrigger::BannerLost);
             return;
         }
+        // 캡쳐가 뜨기 전에 — 화면 보호기 위에서는 첫 실행이 바로 끝난다.
+        self.backend.keep_screen_awake();
         let displays = self.backend.displays();
         let no_display = displays.is_empty();
         self.net.send_message(&AgentToNetMessage::Displays { displays, capture_display_id: None });
@@ -231,6 +233,7 @@ impl SessionGuard {
             self.end_session(SessionEndTrigger::BannerLost);
             return;
         }
+        self.backend.keep_screen_awake();
         if let Some(change) = self.backend.display_change() {
             self.follow_display_change(change);
         }
@@ -303,7 +306,7 @@ mod tests {
 
     fn fake_guard(input_log: &TempFakeInputLog, capture_tool: Option<PathBuf>) -> (SessionGuard, Arc<Mutex<Vec<u8>>>) {
         let (net, written) = memory_net_writer();
-        let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
         (SessionGuard::new(DesktopBackend::Fake(FakeDesktop::open(&input_log.0).unwrap()), capture, capture_tool, net), written)
     }
 
@@ -546,7 +549,7 @@ mod control_reach_tests {
 
     fn guard_without_a_desktop_backend() -> (SessionGuard, Arc<Mutex<Vec<u8>>>) {
         let (net, written) = memory_net_writer();
-        let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
         (SessionGuard::new(DesktopBackend::Unavailable, capture, None, net), written)
     }
 
@@ -629,7 +632,7 @@ mod windows_backend_tests {
     fn windows_guard() -> (SessionGuard, RecordedWindowsInputs, Arc<Mutex<Vec<u8>>>) {
         let recorded = RecordedWindowsInputs::default();
         let (net, written) = memory_net_writer();
-        let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
         let backend = DesktopBackend::Windows(WindowsDesktop::recording_inputs(Arc::clone(&recorded)));
         (SessionGuard::new(backend, capture, None, net), recorded, written)
     }
@@ -774,7 +777,7 @@ mod windows_backend_tests {
         let (events, incoming) = std::sync::mpsc::channel();
         let recorded = RecordedWindowsInputs::default();
         let (net, written) = memory_net_writer();
-        let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
         // [끊기]가 주 루프에 닿는 길은 출하 경로의 것 그대로다
         let backlog = Arc::new(NetInputBacklog::default());
         let on_banner_disconnect_clicked = Arc::new(session_banner_disconnect_poster(events.clone(), Arc::clone(&backlog)));

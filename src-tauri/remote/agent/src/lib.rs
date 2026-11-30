@@ -56,6 +56,8 @@ mod displays_x11;
 mod inject_windows;
 #[cfg(target_os = "linux")]
 mod inject_x11;
+#[cfg(windows)]
+mod screen_saver_windows;
 mod session_guard;
 
 use capture_supervisor::CaptureSupervisor;
@@ -318,7 +320,7 @@ fn serve_net_link(
         return AGENT_EXIT_LINK_BROKEN;
     }
     let capture_gave_up = events.clone();
-    let capture = CaptureSupervisor::spawn_thread(net.clone(), move |request_id| {
+    let capture = CaptureSupervisor::spawn_thread(net.clone(), backend.capture_desktop_probe(), move |request_id| {
         // 주 루프가 이미 끝났으면 프로세스가 내려가는 중이다 — 알릴 곳이 없다.
         let _ = capture_gave_up.send(AgentLoopEvent::CaptureGaveUp { request_id });
     });
@@ -624,7 +626,7 @@ mod tests {
     /// 읽기 스레드가 끝을 먼저 본 순간 그 앞의 일이 건너뛰어진다(`work_queued_ahead_of_a_session_end_gives_way_to_it`).
     fn run_net_messages_in_order(messages: Vec<NetToAgentMessage>, backend: DesktopBackend) -> (i32, Vec<WrittenNetFrame>) {
         let (net, written) = memory_net_writer();
-        let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
         let mut guard = SessionGuard::new(backend, capture, None, net);
         let (events, incoming) = mpsc::channel();
         for message in messages {
@@ -801,7 +803,7 @@ mod tests {
         for (index, (ending, expected_exit, expected_reason)) in endings.into_iter().enumerate() {
             let input_log = TempFakeInputLog::new(&format!("loop-ending-{index}"));
             let (net, written) = memory_net_writer();
-            let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+            let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
             let mut guard = SessionGuard::new(fake_backend(&input_log), capture, None, net);
             let (events, incoming) = mpsc::channel();
             let session_start = NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: true };
@@ -833,7 +835,7 @@ mod tests {
         use serde_json::json;
         let input_log = TempFakeInputLog::new("banner-disconnect");
         let (net, written) = memory_net_writer();
-        let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
         let mut guard = SessionGuard::new(fake_backend(&input_log), capture, None, net);
         let (events, incoming) = mpsc::channel();
         let backlog = Arc::new(NetInputBacklog::default());
@@ -872,7 +874,7 @@ mod tests {
         use serde_json::json;
         let input_log = TempFakeInputLog::new("end-overtakes-backlog");
         let (net, written) = memory_net_writer();
-        let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
         let mut guard = SessionGuard::new(fake_backend(&input_log), capture, None, net);
         let inject = |code: &str| NetToAgentMessage::Inject { events: Redacted::new(vec![key(code, true)]) };
         // 끝이 오기 전에 처리된 것: 세션이 열렸고 Ctrl 이 눌려 있다
@@ -932,7 +934,7 @@ mod tests {
             let mut fake = desktop_backend::FakeDesktop::open(&input_log.0).unwrap();
             fake.control_reach = control_reach::DesktopControlReach::ElevatedWindowInFront;
             let (net, written) = memory_net_writer();
-            let capture = CaptureSupervisor::spawn_thread(net.clone(), |_| {}).unwrap();
+            let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
             let mut guard = SessionGuard::new(DesktopBackend::Fake(fake), capture, None, net);
             let (events, incoming) = mpsc::channel();
             events.send(AgentLoopEvent::FromNet(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false })).unwrap();
