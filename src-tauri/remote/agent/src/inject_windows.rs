@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_HANGUL,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_HANGUL, VK_RCONTROL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON, XBUTTON1, XBUTTON2};
 
@@ -53,7 +53,7 @@ pub(crate) fn windows_pointer_target(outputs: &[DxgiDisplayOutput], display_id: 
 #[cfg_attr(test, derive(Debug))]
 pub(crate) enum WindowsInjectedInput {
     Key { scancode: u16, flags: u32 },
-    /// 가상 키로 넣는 키 — 툴바의 [한/영](VK_HANGUL)뿐이다. 스캔코드는 호스트 배열에서 그 가상 키를 내는 키(없으면 0)다.
+    /// 가상 키로 넣는 키 — 툴바의 [한/영](VK_HANGUL)과 오른쪽 Ctrl(VK_RCONTROL). 스캔코드는 그 키의 자리(없으면 0)다.
     VirtualKey { virtual_key: u16, scancode: u16, extended: bool, up: bool },
     Mouse { dx: i32, dy: i32, mouse_data: i32, flags: u32 },
 }
@@ -91,6 +91,13 @@ fn push_windows_inputs_for_event(event: &RemoteInputEvent, pointer: Option<&Wind
             let Some(key) = windows_scancode_for_key_code(code) else { return false };
             // `SendInput` 으로 넣은 keydown 은 스스로 반복되지 않는다 — 뷰어가 보낸 반복을 그대로 넣어야 누르고 있는 Backspace 가 이어진다.
             if *repeat && !host_injects_key_repeat(RemoteOs::Windows) {
+                return true;
+            }
+            // 오른쪽 Ctrl 은 가상 키로 넣는다 — 한국어 배열은 E0 1D 를 한자(VK_HANJA)로 바꿔 Ctrl 조합이 안 된다(2026-11-30 실기:
+            // keydown VK_PROCESSKEY + VK_HANJA). W3C `ControlRight` 의 뜻대로 Ctrl 을 준다. 다른 배열에서는 배열이 내는 것과 같다.
+            // 오른쪽 Alt(이 배열: 한/영)는 그대로 둔다 — 한국어 키보드 뷰어의 한/영 키가 그 자리로 온다.
+            if code == "ControlRight" {
+                inputs.push(WindowsInjectedInput::VirtualKey { virtual_key: VK_RCONTROL, scancode: u16::from(key.scancode), extended: key.extended, up: !*down });
                 return true;
             }
             let mut flags = KEYEVENTF_SCANCODE;
@@ -322,11 +329,27 @@ mod tests {
         // 같은 스캔코드를 E0 로만 가르는 쌍 — 플래그가 빠지면 화살표가 숫자패드 8 이 된다
         assert_eq!(scancode("ArrowUp", true), (0x48, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
         assert_eq!(scancode("Numpad8", true), (0x48, KEYEVENTF_SCANCODE));
-        assert_eq!(scancode("ControlRight", false), (0x1d, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
         assert_eq!(scancode("ControlLeft", false), (0x1d, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
         assert_eq!(scancode("MetaLeft", true), (0x5b, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
         // 한/영 — 글자가 아니라 키 자리를 넣는다(조합은 호스트의 IME 가 한다)
         assert_eq!(scancode("Lang1", true), (0x72, KEYEVENTF_SCANCODE));
+    }
+
+    #[test]
+    fn the_right_control_goes_in_as_vk_rcontrol_so_a_korean_layout_does_not_turn_it_into_hanja() {
+        let (inputs, dropped) = convert(&[key("ControlRight", true), key("ControlRight", false)], None);
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            inputs,
+            [
+                WindowsInjectedInput::VirtualKey { virtual_key: VK_RCONTROL, scancode: 0x1d, extended: true, up: false },
+                WindowsInjectedInput::VirtualKey { virtual_key: VK_RCONTROL, scancode: 0x1d, extended: true, up: true },
+            ]
+        );
+        let release = unsafe { win32_input(&inputs[1]).Anonymous.ki };
+        assert_eq!((release.wVk, release.wScan, release.dwFlags), (0xa3, 0x1d, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
+        // 왼쪽 Ctrl 은 그대로 스캔코드다
+        assert_eq!(convert(&[key("ControlLeft", true)], None).0, [WindowsInjectedInput::Key { scancode: 0x1d, flags: KEYEVENTF_SCANCODE }]);
     }
 
     #[test]
@@ -711,12 +734,14 @@ mod tests {
         seen.clear();
         injector.inject(&[key("ControlRight", true), key("ControlRight", false)]);
         collect_window_messages(window, &mut seen, |seen| has(seen, WM_KEYUP));
-        let right_control: Vec<String> = seen
+        // 창 메시지의 wParam 은 좌우를 가르지 않는 VK_CONTROL(0x11)이다. 한국어 배열에서 스캔코드로 넣었을 때는 VK_PROCESSKEY + VK_HANJA 였다.
+        println!("  ControlRight → window got {:?}", key_lines(&seen));
+        let right_control: Vec<(u32, usize, isize, isize)> = seen
             .iter()
             .filter(|(message, _, _)| matches!(*message, WM_KEYDOWN | WM_KEYUP))
-            .map(|(message, virtual_key, detail)| format!("{} vk=0x{virtual_key:02x} scan=0x{:02x} ext={}", if *message == WM_KEYDOWN { "down" } else { "up" }, (*detail >> 16) & 0xff, (*detail >> 24) & 1))
+            .map(|(message, virtual_key, detail)| (*message, *virtual_key, (*detail >> 16) & 0xff, (*detail >> 24) & 1))
             .collect();
-        println!("  ControlRight on this keyboard layout: {right_control:?}");
+        assert_eq!(right_control, [(WM_KEYDOWN, 0x11, 0x1d, 1), (WM_KEYUP, 0x11, 0x1d, 1)], "the right Ctrl did not reach the test window as a Ctrl key");
 
         drop(test_window);
         let elapsed = started.elapsed();

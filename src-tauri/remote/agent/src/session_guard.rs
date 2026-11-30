@@ -521,7 +521,7 @@ mod windows_backend_tests {
     use gpv_remote_core::wire::INPUT_EVENTS_PER_BATCH_MAX;
     use std::sync::{Arc, Mutex};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     };
 
@@ -578,8 +578,10 @@ mod windows_backend_tests {
                 RemoteInputEvent::Button { n: 2, down: true },
                 RemoteInputEvent::Button { n: 0, down: true },
             ]));
+            // 오른쪽 Ctrl 은 가상 키로 넣는다(inject_windows.rs — 한국어 배열의 한자 키 회피)
+            let right_control = |up| WindowsInjectedInput::VirtualKey { virtual_key: 0xa3, scancode: 0x1d, extended: true, up };
             let pressed = [
-                key(0x1d, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY),
+                right_control(false),
                 key(0x2a, KEYEVENTF_SCANCODE),
                 key(0x1e, KEYEVENTF_SCANCODE),
                 key(0x1e, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP),
@@ -596,7 +598,7 @@ mod windows_backend_tests {
                     button(MOUSEEVENTF_LEFTUP),
                     button(MOUSEEVENTF_RIGHTUP),
                     key(0x2a, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP),
-                    key(0x1d, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                    right_control(true),
                 ],
                 "{trigger:?}"
             );
