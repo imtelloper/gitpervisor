@@ -76,7 +76,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
     agent.send(&NetToAgentMessage::SessionStart { label: "M1b automated test".into(), permission: RemotePermission::View, unattended: false });
     // 실제 백엔드는 세션 동안 1초마다 이 PC 의 데스크톱을 잰다 — 시험 도중 화면이 잠기면(또는 느린 회차라 1초를 넘기면) 그 알림이 낀다
     let mut agent = SkippingControlReachNotices(agent);
-    let AgentToNetMessage::Displays { displays } = agent.next_message() else { panic!("the first message of a session is not Displays") };
+    let AgentToNetMessage::Displays { displays, .. } = agent.next_message() else { panic!("the first message of a session is not Displays") };
     println!("  real-backend: {} displays {displays:?}", displays.len());
     // 배너는 Displays 보다 먼저 올라간다 — 표시 없이 화면을 알리지 않는다
     #[cfg(windows)]
@@ -87,7 +87,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
             assert!(cfg!(windows), "only the Windows backend enumerates displays so far");
             assert_eq!(displays.iter().filter(|display| display.primary).count(), 1, "{displays:?}");
             assert!(displays.iter().enumerate().all(|(index, display)| display.id == index as u32 && display.width >= 2 && display.height >= 2), "{displays:?}");
-            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0 });
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160 });
             // 후보는 있는데 띄울 도구가 없다
             assert_eq!(agent.next_message(), AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: None }));
         }
@@ -95,7 +95,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
         None => {
             assert!(displays.is_empty(), "{displays:?}");
             assert_eq!(agent.next_message(), no_display);
-            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 });
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 });
             assert_eq!(agent.next_message(), no_display);
         }
     }
@@ -160,7 +160,7 @@ fn a_backlog_of_capture_restarts_does_not_delay_session_end() {
     let mut restarts_then_end = Vec::new();
     for _ in 0..2_000 {
         restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStop).unwrap());
-        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 }).unwrap());
+        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 }).unwrap());
     }
     restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }).unwrap());
     let asked_at = Instant::now();
@@ -241,7 +241,7 @@ impl AgentUnderTest {
         fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(input_log).arg("--capture-tool").arg(ffmpeg);
         let mut agent = Self::spawn(&mut fake_agent);
         agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
-        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 });
         agent
     }
 
@@ -458,7 +458,7 @@ fn closing_the_link_stops_capture_then_ends_the_session(ffmpeg: &Path) {
     let mut agent = AgentUnderTest::start_session(ffmpeg, &input_log.0);
     assert!(matches!(agent.next_output(), AgentOutput::Version(version) if version == TEST_APP_VERSION));
     let expected_displays = vec![RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }];
-    assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::Displays { displays }) if displays == expected_displays));
+    assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::Displays { displays, .. }) if displays == expected_displays));
     let capture_child = WatchedProcess::open(agent.capture_child_pid());
 
     let (avcc, thirty_frames_took) = agent.read_video_frames(31);

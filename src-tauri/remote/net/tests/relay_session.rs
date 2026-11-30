@@ -403,11 +403,11 @@ impl PairedHost {
         // 캡쳐는 HelloAck 뒤에만 시작한다: 디스플레이 목록을 보내기 전에는 CaptureStart 가 오지 않는다
         let displays = vec![RemoteDisplay { id: 3, width: 1280, height: 1024, primary: false }, RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true }];
         agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264\u{202E}".into()) })).await;
-        agent.send(AgentToNetMessage::Displays { displays: displays.clone() }).await;
+        agent.send(AgentToNetMessage::Displays { displays: displays.clone(), capture_display_id: None }).await;
         let connected = viewer.next_state().await;
         let expected_notices = vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }];
         assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices });
-        assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0 }));
+        assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160 }));
         (viewer, agent, session)
     }
 }
@@ -679,7 +679,7 @@ async fn pause_then_resume_starts_a_new_run_with_its_own_header() {
     viewer.send(GuiToViewerNetMessage::Pause).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
     viewer.send(GuiToViewerNetMessage::Resume).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0 }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160 }));
     // 새 캡쳐 자식의 출력 = 새 실행: 머리(새 run_id)와 키프레임부터 다시 온다
     agent.send_capture_output(FLV_FIXTURE).await;
     let (second, frames) = viewer.video_run(8).await;
@@ -691,6 +691,40 @@ async fn pause_then_resume_starts_a_new_run_with_its_own_header() {
     agent.send(AgentToNetMessage::CaptureExited { code: Some(1) }).await;
     agent.send_capture_output(FLV_FIXTURE).await;
     assert_eq!(viewer.video_run(8).await.0.run_id, 3);
+
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_monitor_change_reaches_the_viewer_and_the_next_runs_carry_the_new_display_number() {
+    let mut paired = PairedHost::start("monitors", true).await;
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::View, RemoteApprovalDecision::View).await;
+    agent.send_capture_output(FLV_FIXTURE).await;
+    assert_eq!(viewer.video_run(8).await.0.display_id, FAKE_DISPLAY_ID);
+
+    // 도우미가 본 것: 출력이 줄어 잡던 디스플레이가 0번이 됐다. 목록을 알리고 캡쳐를 스스로 다시 띄운다(§11.3)
+    let fewer = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }];
+    agent.send(AgentToNetMessage::Displays { displays: fewer.clone(), capture_display_id: Some(0) }).await;
+    agent.send(AgentToNetMessage::CaptureExited { code: None }).await;
+    agent.send_capture_output(FLV_FIXTURE).await;
+    let shown = loop {
+        match viewer.next().await {
+            ViewerOutput::Message(ViewerNetToGuiMessage::Path { .. }) => {}
+            ViewerOutput::Message(ViewerNetToGuiMessage::Displays { displays }) => break displays,
+            ViewerOutput::Message(other) => panic!("디스플레이 목록을 기다리는데 {other:?}"),
+            ViewerOutput::Video { .. } => panic!("디스플레이 목록보다 영상 프레임이 먼저 왔다"),
+        }
+    };
+    assert_eq!(shown, fewer);
+    let (header, _) = viewer.video_run(8).await;
+    assert_eq!((header.run_id, header.display_id), (2, 0));
+    // net 이 다시 띄우는 캡쳐(사다리 · Resume)도 새 번호를 싣는다
+    viewer.send(GuiToViewerNetMessage::Pause).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    viewer.send(GuiToViewerNetMessage::Resume).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 }));
 
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
@@ -831,10 +865,10 @@ async fn a_second_device_is_told_busy_and_a_waiting_viewer_can_leave() {
     assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View }).await, Ok(HostControlReply::Done));
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionStart { label: "laptop".into(), permission: RemotePermission::View, unattended: false }));
-    agent.send(AgentToNetMessage::Displays { displays: vec![] }).await;
+    agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
     assert!(matches!(laptop.next_state().await, RemoteViewerLinkState::Connected { permission: RemotePermission::View, .. }));
     // 디스플레이 목록이 비어 있으면 0번으로 시작한다
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 }));
 
     // 세션이 있는 동안 온 다른 기기는 busy — 승인 창도 뜨지 않는다
     let mut desk = ViewerGui::connect(&paired.viewer_key_file, &paired.host_address, RemotePermission::View).await;
@@ -977,13 +1011,14 @@ async fn a_viewer_that_grants_no_video_stream_does_not_jam_the_video_queue() {
         .unwrap();
     let conn = within("the stingy viewer to connect", stingy.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
     let (mut control_tx, mut control_rx) = conn.open_bi().await.unwrap();
-    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 3840, max_height: 2160 }).await.unwrap();
+    // 뷰어가 선언한 상자는 절대 상한(7680×4320)으로 잘려 도우미까지 간다
+    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 1280, max_height: u32::MAX }).await.unwrap();
     let request = paired.approval_request().await;
     assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View }).await, Ok(HostControlReply::Done));
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
     assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { .. })));
-    agent.send(AgentToNetMessage::Displays { displays: vec![] }).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 }));
+    agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1280, max_height: 4320 }));
 
     // 캡쳐 자식이 죽고 다시 뜨기를 되풀이한다(도우미의 감독 루프). 실행마다 머리 1 + 프레임 8 이 송신 대기에 선다 —
     // 20회면 180개로 대기 120칸을 넘는다

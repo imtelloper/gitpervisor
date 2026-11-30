@@ -21,7 +21,7 @@ use gpv_remote_core::host_control_messages::{
 };
 use gpv_remote_core::local_frame::{
     check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, parse_local_frame_prefix,
-    LocalFrameError, LocalFrameKind, LOCAL_FRAME_PREFIX_BYTES,
+    LocalFrameError, LocalFrameKind, LOCAL_FRAME_PREFIX_BYTES, REMOTE_NET_EXIT_ELEVATED_TOKEN,
 };
 use gpv_remote_core::peer_text::sanitize_peer_text;
 use sha2::{Digest, Sha256};
@@ -276,10 +276,34 @@ struct HostNetLink {
     last_failure: Option<Instant>,
     /// 앱 종료 정리가 지나갔다 — 그 뒤의 요청이 net 을 다시 띄우면 고아가 된다.
     shut_down: bool,
+    /// net 이 승격된 토큰이라 거부했다 — net 은 이 앱의 토큰을 물려받고, 그 토큰은 앱이 사는 동안 바뀌지 않는다. 다시 띄우지 않는다.
+    elevated_token_refused: bool,
 }
 
 /// 호스트 net 은 앱당 하나다(수신 세션이 동시에 하나 — §5.3).
-static HOST_NET_LINK: Mutex<HostNetLink> = Mutex::new(HostNetLink { child: None, quick_failures: 0, last_failure: None, shut_down: false });
+static HOST_NET_LINK: Mutex<HostNetLink> =
+    Mutex::new(HostNetLink { child: None, quick_failures: 0, last_failure: None, shut_down: false, elevated_token_refused: false });
+
+/// 시작하다 실패한 net 이 왜 끝났는지. 승격 거부는 `Version` 을 쓰기 전에 끝나서 GUI 에는 "보내지 못했다" · "응답 전에
+/// 끝났다"로만 보인다 — 사유를 아는 것은 종료 코드뿐이다(사유 문장은 net 의 stderr → 앱 로그에만 간다).
+enum HostNetStartFailure {
+    /// 띄웠는데 못 쓴다 — 연달아 실패로 센다.
+    Failed(IpcError),
+    /// §7.5 · §13-Q38. 연달아 실패로 세지 않는다 — 세면 세 번째부터 "연달아 실패" 문구가 진짜 사유를 가린다.
+    ElevatedToken,
+}
+
+fn host_net_start_failure_for_exit_code(exit_code: Option<i32>, otherwise: IpcError) -> HostNetStartFailure {
+    if exit_code == Some(REMOTE_NET_EXIT_ELEVATED_TOKEN) {
+        HostNetStartFailure::ElevatedToken
+    } else {
+        HostNetStartFailure::Failed(otherwise)
+    }
+}
+
+fn host_net_elevated_token_error() -> IpcError {
+    IpcError::new(ErrorCode::Unsupported, text_remote::remote_host_elevated_token_refused())
+}
 
 /// 죽은 net 은 다음 요청이 다시 띄우지만, 연달아 실패하면 `HOST_NET_RETRY_COOLDOWN` 에 한 번만 시도한다 —
 /// 설정 화면이 2초마다 상태를 묻기 때문에, 제한이 없으면 뜨자마자 죽는 net 을 2초마다 띄운다.
@@ -338,6 +362,9 @@ fn ensure_host_net_child<'a>(link: &'a mut HostNetLink, app: &AppHandle) -> Resu
     let child = match link.child.take() {
         Some(child) => child,
         None => {
+            if link.elevated_token_refused {
+                return Err(host_net_elevated_token_error());
+            }
             if !host_net_restart_allowed(link.quick_failures, link.last_failure.map(|at| at.elapsed())) {
                 return Err(IpcError::new(
                     ErrorCode::Network,
@@ -348,7 +375,11 @@ fn ensure_host_net_child<'a>(link: &'a mut HostNetLink, app: &AppHandle) -> Resu
             let command = host_net_command(app)?;
             match start_host_net_child(app, command) {
                 Ok(child) => child,
-                Err(e) => {
+                Err(HostNetStartFailure::ElevatedToken) => {
+                    link.elevated_token_refused = true;
+                    return Err(host_net_elevated_token_error());
+                }
+                Err(HostNetStartFailure::Failed(e)) => {
                     note_host_net_failure(link, Duration::ZERO);
                     return Err(e);
                 }
@@ -378,23 +409,37 @@ fn host_net_command(app: &AppHandle) -> Result<Command, IpcError> {
     Ok(command)
 }
 
-/// 띄우고 `Version` 을 맞춰 본다. 여기서의 실패는 "띄웠는데 못 쓴다"라 연달아 실패로 센다.
-fn start_host_net_child(app: &AppHandle, mut command: Command) -> Result<HostNetChild, IpcError> {
+/// 스스로 끝나는 중인 net 을 거두고 종료 코드를 읽는다. 기한을 넘기면 kill 하고 None.
+fn reap_exiting_host_net(process: &mut Child) -> Option<i32> {
+    match wait_or_kill_remote_child(process, HOST_NET_EXIT_GRACE) {
+        Ok(status) => status.and_then(|status| status.code()),
+        Err(e) => {
+            log::warn!("[remote] could not reap host net (pid {}): {e}", process.id());
+            None
+        }
+    }
+}
+
+/// 띄우고 `Version` 을 맞춰 본다. 여기서의 실패는 "띄웠는데 못 쓴다"라 연달아 실패로 센다(승격 거부만 빼고).
+fn start_host_net_child(app: &AppHandle, mut command: Command) -> Result<HostNetChild, HostNetStartFailure> {
     let spawn_failed = |program: &std::ffi::OsStr, e: &dyn std::fmt::Display| {
-        IpcError::new(ErrorCode::Io, text_remote::remote_host_net_spawn_failed(&Path::new(program).display(), e))
+        HostNetStartFailure::Failed(IpcError::new(ErrorCode::Io, text_remote::remote_host_net_spawn_failed(&Path::new(program).display(), e)))
     };
     let mut process = command.spawn().map_err(|e| spawn_failed(command.get_program(), &e))?;
     let (Some(mut stdin), Some(stdout), Some(stderr)) = (process.stdin.take(), process.stdout.take(), process.stderr.take()) else {
         stop_host_net_process(&mut process);
         return Err(spawn_failed(command.get_program(), &"stdio pipes were not created"));
     };
+    // `Version` 을 쓰기 전에 붙인다 — 일찍 끝난 net 이 stderr 에 남긴 사유가 쓰기 실패로 돌아가는 길에서도 로그에 남게
+    std::thread::spawn(move || log_host_net_stderr(stderr));
     let sent = encode_local_version_frame(REMOTE_APP_VERSION)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         .and_then(|frame| stdin.write_all(&frame))
         .and_then(|()| stdin.flush());
     if let Err(e) = sent {
-        stop_host_net_process(&mut process);
-        return Err(IpcError::new(ErrorCode::Network, text_remote::remote_host_net_send_failed(&e)));
+        // 쓰기 실패는 대개 net 이 이미 끝났다는 뜻이다(파이프가 닫혔다) — 종료 코드로 사유를 가른다
+        let exit_code = reap_exiting_host_net(&mut process);
+        return Err(host_net_start_failure_for_exit_code(exit_code, IpcError::new(ErrorCode::Network, text_remote::remote_host_net_send_failed(&e))));
     }
 
     let reply_waiters = Arc::new(Mutex::new(HostNetReplyWaiters::default()));
@@ -402,7 +447,6 @@ fn start_host_net_child(app: &AppHandle, mut command: Command) -> Result<HostNet
     let reader_app = app.clone();
     let reader_waiters = reply_waiters.clone();
     std::thread::spawn(move || read_host_net_stdout(reader_app, stdout, reader_waiters, version_tx));
-    std::thread::spawn(move || log_host_net_stderr(stderr));
 
     let refused = match version_rx.recv_timeout(HOST_NET_HANDSHAKE_TIMEOUT) {
         Ok(Ok(())) => {
@@ -416,10 +460,14 @@ fn start_host_net_child(app: &AppHandle, mut command: Command) -> Result<HostNet
         Err(mpsc::RecvTimeoutError::Timeout) => {
             IpcError::new(ErrorCode::Timeout, text_remote::remote_host_net_no_handshake(HOST_NET_HANDSHAKE_TIMEOUT.as_secs()))
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => IpcError::new(ErrorCode::Network, text_remote::remote_host_net_exited()),
+        // 첫 프레임 전에 stdout 이 닫혔다 = net 이 끝나는 중이다
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let exit_code = reap_exiting_host_net(&mut process);
+            return Err(host_net_start_failure_for_exit_code(exit_code, IpcError::new(ErrorCode::Network, text_remote::remote_host_net_exited())));
+        }
     };
     stop_host_net_process(&mut process);
-    Err(refused)
+    Err(HostNetStartFailure::Failed(refused))
 }
 
 fn read_host_net_stdout(
@@ -772,6 +820,23 @@ mod tests {
         // 오래 살다 죽은 것은 새로 센다
         assert_eq!(quick_failures_after_host_net_exit(7, HOST_NET_STABLE_AFTER), 1);
         assert_eq!(quick_failures_after_host_net_exit(u32::MAX, Duration::ZERO), u32::MAX);
+    }
+
+    #[test]
+    fn only_the_host_nets_elevated_token_exit_code_turns_a_start_failure_into_the_elevated_reason() {
+        let generic = || IpcError::new(ErrorCode::Network, "generic");
+        assert!(matches!(host_net_start_failure_for_exit_code(Some(REMOTE_NET_EXIT_ELEVATED_TOKEN), generic()), HostNetStartFailure::ElevatedToken));
+        // 도우미의 승격 거부 코드(7)는 net 의 종료 코드가 아니다 · 죽인 net(None) · 다른 실패는 부르는 쪽의 문구 그대로
+        for exit_code in [None, Some(0), Some(1), Some(2), Some(3), Some(gpv_remote_core::local_frame::AGENT_EXIT_ELEVATED_TOKEN)] {
+            match host_net_start_failure_for_exit_code(exit_code, generic()) {
+                HostNetStartFailure::Failed(e) => assert_eq!((e.code, e.message.as_str()), (ErrorCode::Network, "generic"), "{exit_code:?}"),
+                HostNetStartFailure::ElevatedToken => panic!("{exit_code:?} became the elevated-token reason"),
+            }
+        }
+        // 그 사유는 사용자에게 보이는 문구다(일반 문구가 아니다)
+        let shown = host_net_elevated_token_error();
+        assert_eq!(shown.message, text_remote::remote_host_elevated_token_refused());
+        assert_ne!(shown.message, text_remote::remote_host_net_exited());
     }
 
     #[test]

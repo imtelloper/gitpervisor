@@ -27,7 +27,10 @@ use gpv_remote_core::local_frame::{
     RemoteViewerDisconnectReason, RemoteViewerLinkState, ViewerNetToGuiMessage, LOCAL_FRAME_PREFIX_BYTES,
 };
 use gpv_remote_core::redacted::Redacted;
-use gpv_remote_core::wire::{decode_video_frame_meta, RemoteDisplay, RemoteInputEvent, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, VIDEO_FRAME_META_BYTES};
+use gpv_remote_core::wire::{
+    decode_video_frame_meta, RemoteDisplay, RemoteInputEvent, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT,
+    VIEWER_MAX_WIDTH_DEFAULT,
+};
 use serde_json::json;
 
 const REMOTE_NET_EXE: &str = env!("CARGO_BIN_EXE_gitpervisor-remote-net");
@@ -41,6 +44,8 @@ const LEFTOVER_PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const PEER_NAME: &str = "process-test";
 /// 도우미가 캡쳐 자식을 띄울 때마다 stderr 에 남기는 줄의 머리 — 그 stderr 는 호스트 net 의 것을 물려받는다.
 const CAPTURE_CHILD_PID_LOG: &str = "capture child spawned pid=";
+/// GUI 가 싣는 값(`VIEWER_MAX_WIDTH_DEFAULT` × `VIEWER_MAX_HEIGHT_DEFAULT`).
+const VIEWER_BOX_DEFAULT: (u32, u32) = (VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT);
 
 /// 시나리오마다 릴레이 · net 둘 · 도우미 · ffmpeg 가 뜬다. 겹쳐 돌리면 느린 회차에서 기한 단언이 서로를 깨뜨린다.
 static ONE_SCENARIO_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -378,8 +383,13 @@ struct ViewerNetUnderTest {
 impl ViewerNetUnderTest {
     /// `--dev-insecure-relay`: 호스트의 로컬 테스트 릴레이는 자체 서명 인증서다.
     fn connect(key_file: &Path, host_address: &str, want: RemotePermission) -> Self {
+        Self::connect_declaring(key_file, host_address, want, VIEWER_BOX_DEFAULT)
+    }
+
+    /// `max_size` = `Start` 의 `maxWidth`/`maxHeight` — 뷰어 net 이 `Hello` 에 싣고, 그것을 넘는 스트림에서 끊는다.
+    fn connect_declaring(key_file: &Path, host_address: &str, want: RemotePermission, (max_width, max_height): (u32, u32)) -> Self {
         let mut viewer = Self { net: RemoteNetUnderTest::start("viewer", os_args(&[&"--viewer", &"--key-file", &key_file, &"--dev-insecure-relay"])) };
-        viewer.send(&GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width: 3840, max_height: 2160, viewer_key: None });
+        viewer.send(&GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width, max_height, viewer_key: None });
         viewer
     }
 
@@ -510,6 +520,11 @@ struct LiveRemoteSession {
 impl LiveRemoteSession {
     /// 호스트를 켜고 · 뷰어를 등록하고 · 뷰어가 제어를 청하고 · 호스트가 `decision` 으로 승인한다.
     fn start(scenario: &str, decision: RemoteApprovalDecision) -> Self {
+        Self::start_declaring(scenario, decision, VIEWER_BOX_DEFAULT, (1280, 720))
+    }
+
+    /// 뷰어가 `viewer_box` 를 선언하고, 첫 실행의 그림이 `expected_picture` 여야 한다(가짜 도우미의 원본은 1280×720).
+    fn start_declaring(scenario: &str, decision: RemoteApprovalDecision, viewer_box: (u32, u32), expected_picture: (u32, u32)) -> Self {
         let scratch = ScratchDir::new(scenario);
         let (state_dir, viewer_key, fake_agent_log) = (scratch.file("remote-host"), scratch.file("remote-viewer.key"), scratch.file("fake-agent-input.jsonl"));
         let ffmpeg = test_ffmpeg();
@@ -523,7 +538,7 @@ impl LiveRemoteSession {
         host.add_peer(&viewer_id);
 
         let connecting_since = Instant::now();
-        let viewer = ViewerNetUnderTest::connect(&viewer_key, &host_address, RemotePermission::Control);
+        let viewer = ViewerNetUnderTest::connect_declaring(&viewer_key, &host_address, RemotePermission::Control, viewer_box);
         assert_eq!(viewer.next_state("its first state"), RemoteViewerLinkState::Connecting);
         assert_eq!(viewer.next_state("the approval wait"), RemoteViewerLinkState::AwaitingApproval);
         let session = host.approve(&viewer_id, decision);
@@ -543,7 +558,8 @@ impl LiveRemoteSession {
             let header = viewer.video_run_after(0, 5);
             // 뷰어 net 은 머리의 크기를 avcC 의 SPS 에서 읽은 값으로 바꿔 넘긴다 — 같은 avcC 를 core 파서로 다시 읽어 맞춰 본다
             let picture = avc_stream_shape(&header.avcc_bytes().unwrap()).unwrap().picture;
-            assert_eq!((picture.width, picture.height, header.width, header.height, header.display_id), (1280, 720, 1280, 720, 0));
+            assert_eq!((picture.width, picture.height), expected_picture);
+            assert_eq!((header.width, header.height, header.display_id), (expected_picture.0, expected_picture.1, 0));
             first_run = Some(header);
         }
         Self { viewer, host, agent, capture_children, first_run, fake_agent_log, scratch }
@@ -640,6 +656,36 @@ fn a_whole_session_runs_over_real_processes() {
 
     assert_eq!(session.host.close_link_and_exit_code(), 0);
     assert!(!session.state_dir().join("host.pid").exists(), "a host net that exited normally leaves no host.pid");
+}
+
+/// 기본값보다 작게 선언한 뷰어(§13-Q28 (a)): 호스트가 그 상자 안으로 줄여 보내야 한다 — 그러지 않으면 뷰어 net 이 첫 실행의
+/// 머리에서 `protocolViolation` 으로 끊는다(§6.5). 품질 단이 바뀐 실행 · Resume 으로 다시 뜬 실행도 같은 상자다.
+#[test]
+fn a_viewer_that_declares_a_smaller_picture_gets_one_and_stays_connected() {
+    let _one_at_a_time = ONE_SCENARIO_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // 1280×720 원본이 폭에 묶여 800×450 이 된다
+    let mut session = LiveRemoteSession::start_declaring("smaller-viewer-box", RemoteApprovalDecision::Control, (800, 600), (800, 450));
+    let Some(first_run) = session.first_run.clone() else {
+        println!("SKIPPED a_viewer_that_declares_a_smaller_picture_gets_one_and_stays_connected: it needs ffmpeg for the video");
+        assert_eq!(session.host.close_link_and_exit_code(), 0);
+        return;
+    };
+    session.viewer.send(&GuiToViewerNetMessage::Pause);
+    session.viewer.send(&GuiToViewerNetMessage::Resume);
+    let resumed = session.viewer.video_run_after(first_run.run_id, 10);
+    assert_eq!((resumed.width, resumed.height), (800, 450));
+
+    session.watch_capture_children_spawned_so_far();
+    let stopped_at = Instant::now();
+    session.viewer.send(&GuiToViewerNetMessage::Stop);
+    // 그 사이에 끊겼다면 여기서 Stopped 가 아니라 protocolViolation 이 나온다
+    assert_eq!(session.viewer.disconnect_reason(), RemoteViewerDisconnectReason::Stopped);
+    assert_eq!(session.viewer.net.exit_code_after(stopped_at), 0);
+    session.host.event("the session to end", |message| matches!(message, HostNetToGuiMessage::SessionChanged { session: None }).then_some(()));
+    let audit = session.host.audit();
+    assert!(matches!(&audit[0], RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::ViewerLeft, .. }), "{audit:?}");
+    session.assert_agent_and_capture_children_are_gone(stopped_at);
+    assert_eq!(session.host.close_link_and_exit_code(), 0);
 }
 
 #[test]

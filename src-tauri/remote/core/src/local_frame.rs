@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::redacted::Redacted;
 use crate::wire::{
     RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
-    RemoteVideoStreamHeader, VIDEO_FRAME_MAX_BYTES,
+    RemoteVideoStreamHeader, VIDEO_FRAME_MAX_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
 };
 
 pub const LOCAL_FRAME_PREFIX_BYTES: usize = 5;
@@ -122,13 +122,30 @@ pub const AGENT_EXIT_ELEVATED_TOKEN: i32 = 7;
 /// 호스트 net 이 같은 이유로 시작을 거부했다 — GUI 가 종료 코드로 사유를 가른다.
 pub const REMOTE_NET_EXIT_ELEVATED_TOKEN: i32 = 4;
 
+fn capture_box_width_default() -> u32 {
+    VIEWER_MAX_WIDTH_DEFAULT
+}
+
+fn capture_box_height_default() -> u32 {
+    VIEWER_MAX_HEIGHT_DEFAULT
+}
+
 /// 호스트 net → 도우미. **이 일곱뿐이다** — 배너를 내리거나 잠금을 건너뛰게 하는 명령은 없다(§5.4, §11.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum NetToAgentMessage {
     /// `label` 은 호스트가 붙인 기기 이름 — 도우미가 `peer_text::sanitize_peer_text` 를 한 번 더 건다.
     SessionStart { label: String, permission: RemotePermission, unattended: bool },
-    CaptureStart { display_id: u32, rung: u8 },
+    /// `max_width`/`max_height` = 뷰어가 `Hello` 로 선언한 상자(net 이 절대 상한으로 자른 값). 도우미는 그것과 기본 상자 중
+    /// 작은 쪽 안으로 줄인다 — 넘는 스트림은 뷰어 net 이 끊는다(§6.5). 없으면(이 필드 전의 net) 기본 상자다.
+    CaptureStart {
+        display_id: u32,
+        rung: u8,
+        #[serde(default = "capture_box_width_default")]
+        max_width: u32,
+        #[serde(default = "capture_box_height_default")]
+        max_height: u32,
+    },
     CaptureStop,
     /// net 이 §7.6 검증을 끝낸 것. 도우미는 `wire::retain_injectable_input_events` 로 한 번 더 본다.
     Inject { events: Redacted<Vec<RemoteInputEvent>> },
@@ -141,7 +158,14 @@ pub enum NetToAgentMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum AgentToNetMessage {
-    Displays { displays: Vec<RemoteDisplay> },
+    /// 세션 시작에 한 번, 그 뒤로는 모니터 구성이 바뀔 때마다(§11.3). `capture_display_id` = 잡던 디스플레이가 새 목록에서 갖는
+    /// 번호(사라졌으면 도우미가 옮겨 간 주 모니터) — net 이 다음 `CaptureStart` 와 스트림 머리에 싣는다. 디스플레이 번호가 목록의
+    /// 자리라 꽂고 뽑으면 바뀌기 때문이다. None = 아직 잡은 적이 없다(세션 시작).
+    Displays {
+        displays: Vec<RemoteDisplay>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_display_id: Option<u32>,
+    },
     Notice(RemoteHostNotice),
     CaptureExited { code: Option<i32> },
     /// 세션 종료 정리가 끝났다. `reason` 은 도우미가 실제로 정리한 사유다 — net 의 `SessionEnd` 에 답한 것이면 그 사유 그대로,
@@ -208,6 +232,8 @@ pub enum ViewerNetToGuiMessage {
     Path { path: RemoteConnectionPath, rtt_ms: u32 },
     VideoHeader(RemoteVideoStreamHeader),
     Notice(RemoteHostNotice),
+    /// 세션 도중 바뀐 호스트의 디스플레이 목록(`HostToViewerMessage::Displays` 그대로 — §11.3).
+    Displays { displays: Vec<RemoteDisplay> },
 }
 
 #[cfg(test)]
@@ -241,6 +267,16 @@ mod tests {
         assert_eq!(&frame[5..], br#"{"type":"SessionStart","label":"desk","permission":"control","unattended":false}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(start));
 
+        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440 };
+        let frame = encode_local_json_frame(&capture).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":1,"rung":2,"maxWidth":2560,"maxHeight":1440}"#);
+        assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(capture));
+        // 상자를 싣기 전의 net 이 보낸 모양은 기본 상자로 읽는다
+        assert_eq!(
+            decode_local_json_body::<NetToAgentMessage>(br#"{"type":"CaptureStart","displayId":0,"rung":1}"#),
+            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160 })
+        );
+
         let inject: NetToAgentMessage = decode_local_json_body(br#"{"type":"Inject","events":[{"t":"key","code":"KeyP","down":true}]}"#).unwrap();
         assert!(!format!("{inject:?}").contains("KeyP"));
         let gui_start = GuiToViewerNetMessage::Start { host: "gpv-rh1:AA".into(), want: RemotePermission::View, max_width: 3840, max_height: 2160, viewer_key: Some(Redacted::new("secret-key".into())) };
@@ -253,6 +289,12 @@ mod tests {
         let json = String::from_utf8(encode_local_json_frame(&pin_required).unwrap()[5..].to_vec()).unwrap();
         assert_eq!(json, r#"{"type":"State","state":{"phase":"pinRequired","attemptsLeft":4}}"#);
         assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(json.as_bytes()), Ok(pin_required));
+        let moved = AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) };
+        let frame = encode_local_json_frame(&moved).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"Displays","displays":[{"id":0,"width":1920,"height":1080,"primary":true}],"captureDisplayId":0}"#);
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(moved));
+        // 세션 시작의 목록(과 이 필드 전의 도우미)은 번호 없이 온다
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(br#"{"type":"Displays","displays":[]}"#), Ok(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }));
         let exited = AgentToNetMessage::CaptureExited { code: None };
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&encode_local_json_frame(&exited).unwrap()[5..]), Ok(exited));
         let ended = AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::CaptureFailed };

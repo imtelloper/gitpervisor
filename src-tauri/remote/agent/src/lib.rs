@@ -669,7 +669,7 @@ mod tests {
     fn a_build_without_a_desktop_backend_says_so_instead_of_pretending() {
         let messages = vec![
             NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: true },
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 },
             NetToAgentMessage::Inject { events: Redacted::new(vec![key("KeyA", true)]) },
             NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft },
         ];
@@ -678,7 +678,7 @@ mod tests {
         assert_eq!(
             written,
             [
-                WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: Vec::new() }),
+                WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: Vec::new(), capture_display_id: None }),
                 notice(RemoteHostNoticeKind::NoDisplay),
                 notice(RemoteHostNoticeKind::NoDisplay),
                 WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None }),
@@ -725,7 +725,7 @@ mod tests {
         ];
         let messages = vec![
             NetToAgentMessage::SessionStart { label: "desk\u{202e}\r\n".into(), permission: RemotePermission::Control, unattended: false },
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 },
             NetToAgentMessage::Inject { events: Redacted::new(events) },
             NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft },
         ];
@@ -735,7 +735,8 @@ mod tests {
             written,
             [
                 WrittenNetFrame::Message(AgentToNetMessage::Displays {
-                    displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }]
+                    displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }],
+                    capture_display_id: None,
                 }),
                 // --capture-tool 없이 띄웠다
                 notice(RemoteHostNoticeKind::CaptureToolMissing),
@@ -852,7 +853,7 @@ mod tests {
         let (events, incoming) = mpsc::channel();
         let queued = [
             // 읽기 스레드가 `SessionEnd` 를 봤을 때 아직 줄 서 있던 일 — 하나씩 하면 그만큼 눌린 키 해제가 늦는다
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 },
             inject("KeyA"),
             NetToAgentMessage::ReleaseAll,
             NetToAgentMessage::CaptureStop,
@@ -885,7 +886,7 @@ mod tests {
                 json!({ "marker": "sessionEnd", "reason": "connectionLost" }),
             ]
         );
-        let displays = || WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }] });
+        let displays = || WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }], capture_display_id: None });
         let ended = |reason| WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason });
         // CaptureStart 가 돌았으면 CaptureToolMissing · CaptureExited 가 끼어 있다
         assert_eq!(written_net_frames(&written), [displays(), ended(RemoteSessionEndReason::ViewerLeft), displays(), ended(RemoteSessionEndReason::ConnectionLost)]);

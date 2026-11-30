@@ -4,6 +4,8 @@
 //! 후보는 가짜 모드의 testsrc2 와 Windows 의 ddagrab 넷이다. 다른 OS 의 후보는 그 OS 에서 잰 뒤에 더한다 — 추측으로 미리
 //! 써 두지 않는다.
 
+use crate::desktop_backend::ViewerCaptureBox;
+
 /// 캡쳐 도구가 stderr 에 진행 표시를 쏟지 않고 stdin 을 읽지 않게 한다.
 const CAPTURE_TOOL_QUIET_ARGS: [&str; 5] = ["-hide_banner", "-loglevel", "warning", "-nostats", "-nostdin"];
 /// 모든 후보의 꼬리. `-bf 0` 이면 FLV 태그 순서가 곧 화면 순서라 net 이 태그를 그대로 프레임으로 가른다(§6.3).
@@ -22,10 +24,29 @@ const FAKE_CAPTURE_FPS: u32 = 30;
 #[cfg(feature = "fake-agent")]
 pub(crate) const FAKE_CAPTURE_ENCODER_NAME: &str = "libx264";
 
+/// 그림을 종횡비대로 min(기본 상자, 뷰어 상자) 안으로 줄이고 짝수로 내린다. 상자보다 작으면 짝수로만 내린다.
+/// 넘는 스트림은 뷰어 net 이 끊는다(§6.5) — 기본 상자는 세로로 세운 4K 처럼 뷰어가 기본값을 실은 경우의 상한이다.
+fn fit_inside_viewer_box(width: u64, height: u64, viewer_box: ViewerCaptureBox) -> (u32, u32) {
+    use gpv_remote_core::wire::{VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
+    let max_width = u64::from(viewer_box.max_width.min(VIEWER_MAX_WIDTH_DEFAULT));
+    let max_height = u64::from(viewer_box.max_height.min(VIEWER_MAX_HEIGHT_DEFAULT));
+    let (mut width, mut height) = (width, height);
+    if width > max_width {
+        (width, height) = (max_width, height * max_width / width);
+    }
+    if height > max_height {
+        (width, height) = (width * max_height / height, max_height);
+    }
+    // 4:2:0 은 홀수 크기를 담지 못한다.
+    let even = |side: u64| (side & !1).max(2) as u32;
+    (even(width), even(height))
+}
+
 #[cfg(feature = "fake-agent")]
-pub(crate) fn fake_capture_child_args() -> Vec<String> {
+pub(crate) fn fake_capture_child_args(viewer_box: ViewerCaptureBox) -> Vec<String> {
+    let (width, height) = fit_inside_viewer_box(u64::from(FAKE_CAPTURE_WIDTH), u64::from(FAKE_CAPTURE_HEIGHT), viewer_box);
     // -re: lavfi 입력은 시계가 없어서, 이것이 없으면 인코더가 낼 수 있는 만큼(초당 수백 장) 쏟아낸다.
-    let source = format!("testsrc2=size={FAKE_CAPTURE_WIDTH}x{FAKE_CAPTURE_HEIGHT}:rate={FAKE_CAPTURE_FPS}");
+    let source = format!("testsrc2=size={width}x{height}:rate={FAKE_CAPTURE_FPS}");
     let source_and_encoder = ["-re", "-f", "lavfi", "-i", &source, "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"];
     CAPTURE_TOOL_QUIET_ARGS.iter().chain(&source_and_encoder).chain(&CAPTURE_FLV_TO_STDOUT_ARGS).map(|arg| arg.to_string()).collect()
 }
@@ -51,24 +72,12 @@ fn quality_rung_capture(rung: u8) -> QualityRungCapture {
     }
 }
 
-/// 그 단에서 내보낼 그림 크기. `CaptureStart` 는 뷰어가 `Hello` 로 선언한 최대 해상도를 싣지 않는다 — 그 기본값
-/// (3840×2160)을 넘는 스트림은 뷰어 net 이 끊으므로(§6.5) 단 0 도 그 안으로 줄인다. 세로로 세운 4K 모니터가 그 경우다.
+/// 그 단에서 내보낼 그림 크기: 단의 분수를 곱한 뒤 뷰어 상자 안으로(`fit_inside_viewer_box`).
 #[cfg(windows)]
-pub(crate) fn capture_frame_size(display_width: u32, display_height: u32, rung: u8) -> (u32, u32) {
-    use gpv_remote_core::wire::{VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
+pub(crate) fn capture_frame_size(display_width: u32, display_height: u32, rung: u8, viewer_box: ViewerCaptureBox) -> (u32, u32) {
     let (numerator, denominator) = quality_rung_capture(rung).scale;
     let scaled = |side: u32| u64::from(side) * u64::from(numerator) / u64::from(denominator);
-    let (mut width, mut height) = (scaled(display_width), scaled(display_height));
-    let (max_width, max_height) = (u64::from(VIEWER_MAX_WIDTH_DEFAULT), u64::from(VIEWER_MAX_HEIGHT_DEFAULT));
-    if width > max_width {
-        (width, height) = (max_width, height * max_width / width);
-    }
-    if height > max_height {
-        (width, height) = (width * max_height / height, max_height);
-    }
-    // 4:2:0 은 홀수 크기를 담지 못한다.
-    let even = |side: u64| (side & !1).max(2) as u32;
-    (even(width), even(height))
+    fit_inside_viewer_box(scaled(display_width), scaled(display_height), viewer_box)
 }
 
 /// Windows 의 인코더 후보(§6.2). 시도 순서는 `windows_capture_encoders_for_adapter` 가 정한다.
@@ -164,7 +173,7 @@ fn windows_capture_output_args(encoder: WindowsCaptureEncoder, rung: u8) -> Vec<
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_capture_child_args(encoder: WindowsCaptureEncoder, source: &WindowsCaptureSource, rung: u8) -> Vec<String> {
+pub(crate) fn windows_capture_child_args(encoder: WindowsCaptureEncoder, source: &WindowsCaptureSource, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<String> {
     let rung_capture = quality_rung_capture(rung);
     let software = encoder == WindowsCaptureEncoder::X264;
     let fps = if software { rung_capture.software_fps } else { rung_capture.hardware_fps };
@@ -174,7 +183,7 @@ pub(crate) fn windows_capture_child_args(encoder: WindowsCaptureEncoder, source:
     // 프레임의 p50 45~79ms 지연이고, `hwdownload` 가 캡쳐와 인코더의 장치를 가르므로 nvenc 같은 붕괴는 없다.
     let dup_frames = u8::from(!software);
     let mut filters = vec![format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse=1:dup_frames={dup_frames}", source.output_index)];
-    let (width, height) = capture_frame_size(source.width, source.height, rung);
+    let (width, height) = capture_frame_size(source.width, source.height, rung, viewer_box);
     let scaled = (width, height) != (source.width, source.height);
     // GPU 에 머무는 후보는 GPU 에서 줄인다. `format=nv12` 가 없으면 필터가 출력 형식을 정하지 못해 인코더가 열리지 않는다
     // (ffmpeg 8.0 실측: "Unsupported pixel format: (null)").
@@ -228,7 +237,7 @@ mod fake_tests {
 
     #[test]
     fn fake_capture_writes_low_delay_flv_to_stdout() {
-        let args = fake_capture_child_args();
+        let args = fake_capture_child_args(ViewerCaptureBox { max_width: 3840, max_height: 2160 });
         assert!(has_option(&args, "-f", "flv"), "{args:?}");
         assert!(has_option(&args, "-bf", "0"), "{args:?}");
         assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
@@ -238,6 +247,21 @@ mod fake_tests {
         // 화면을 잡는 입력이 섞여 들어오면 e2e 가 개발자의 화면을 내보낸다
         assert!(!args.iter().any(|arg| ["ddagrab", "gdigrab", "avfoundation", "x11grab"].iter().any(|grab| arg.contains(grab))), "{args:?}");
         assert_eq!(FAKE_CAPTURE_ENCODER_NAME, "libx264");
+    }
+
+    #[test]
+    fn fake_capture_shrinks_into_a_smaller_viewer_box() {
+        let size_in = |max_width, max_height| {
+            let args = fake_capture_child_args(ViewerCaptureBox { max_width, max_height });
+            args.iter().find_map(|arg| arg.strip_prefix("testsrc2=size=")?.split(':').next().map(str::to_string)).unwrap()
+        };
+        assert_eq!(size_in(800, 600), "800x450");
+        // 높이가 묶는 상자 · 홀수로 선언한 상자 · 그림보다 큰 상자
+        assert_eq!(size_in(1000, 400), "710x400");
+        assert_eq!(size_in(641, 999), "640x360");
+        assert_eq!(size_in(7680, 4320), "1280x720");
+        // 0 을 실은 상자도 나눗셈 없이 가장 작은 짝수 그림이 된다
+        assert_eq!(size_in(0, 0), "2x2");
     }
 }
 
@@ -250,9 +274,10 @@ mod windows_tests {
 
     const ALL_ENCODERS: [WindowsCaptureEncoder; 4] = [Nvenc, Amf, Qsv, X264];
     const UHD_ON_ADAPTER_0: WindowsCaptureSource = WindowsCaptureSource { adapter_index: 0, output_index: 0, width: 3840, height: 2160 };
+    const DEFAULT_BOX: ViewerCaptureBox = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
 
     fn args_line(encoder: WindowsCaptureEncoder, source: &WindowsCaptureSource, rung: u8) -> String {
-        windows_capture_child_args(encoder, source, rung).join(" ")
+        windows_capture_child_args(encoder, source, rung, DEFAULT_BOX).join(" ")
     }
 
     #[test]
@@ -268,21 +293,37 @@ mod windows_tests {
 
     #[test]
     fn frame_size_follows_the_rung_and_stays_inside_what_viewers_accept() {
-        assert_eq!(capture_frame_size(3840, 2160, 0), (3840, 2160));
-        assert_eq!(capture_frame_size(3840, 2160, 1), (2560, 1440));
-        assert_eq!(capture_frame_size(3840, 2160, 2), (1920, 1080));
-        assert_eq!(capture_frame_size(2560, 1600, 0), (2560, 1600));
+        assert_eq!(capture_frame_size(3840, 2160, 0, DEFAULT_BOX), (3840, 2160));
+        assert_eq!(capture_frame_size(3840, 2160, 1, DEFAULT_BOX), (2560, 1440));
+        assert_eq!(capture_frame_size(3840, 2160, 2, DEFAULT_BOX), (1920, 1080));
+        assert_eq!(capture_frame_size(2560, 1600, 0, DEFAULT_BOX), (2560, 1600));
         // 짝수로 내린다
-        assert_eq!(capture_frame_size(2560, 1600, 1), (1706, 1066));
-        assert_eq!(capture_frame_size(1366, 768, 2), (682, 384));
+        assert_eq!(capture_frame_size(2560, 1600, 1, DEFAULT_BOX), (1706, 1066));
+        assert_eq!(capture_frame_size(1366, 768, 2, DEFAULT_BOX), (682, 384));
         // 뷰어의 기본 상한 3840×2160 을 넘는 원본: 5K · 세로로 세운 4K · 32:9
-        assert_eq!(capture_frame_size(5120, 2880, 0), (3840, 2160));
-        assert_eq!(capture_frame_size(2160, 3840, 0), (1214, 2160));
-        assert_eq!(capture_frame_size(7680, 2160, 0), (3840, 1080));
-        assert_eq!(capture_frame_size(5120, 2880, 1), (3412, 1920));
+        assert_eq!(capture_frame_size(5120, 2880, 0, DEFAULT_BOX), (3840, 2160));
+        assert_eq!(capture_frame_size(2160, 3840, 0, DEFAULT_BOX), (1214, 2160));
+        assert_eq!(capture_frame_size(7680, 2160, 0, DEFAULT_BOX), (3840, 1080));
+        assert_eq!(capture_frame_size(5120, 2880, 1, DEFAULT_BOX), (3412, 1920));
         // 모르는 단은 바닥 단이다
-        assert_eq!(capture_frame_size(3840, 2160, 9), (1920, 1080));
-        assert_eq!(capture_frame_size(1, 1, 2), (2, 2));
+        assert_eq!(capture_frame_size(3840, 2160, 9, DEFAULT_BOX), (1920, 1080));
+        assert_eq!(capture_frame_size(1, 1, 2, DEFAULT_BOX), (2, 2));
+        // 뷰어가 작게 선언한 상자(소프트웨어 디코드 뷰어의 1440p · §13-Q28 (a))는 단마다 그 안으로
+        let qhd = ViewerCaptureBox { max_width: 2560, max_height: 1440 };
+        assert_eq!(capture_frame_size(3840, 2160, 0, qhd), (2560, 1440));
+        assert_eq!(capture_frame_size(3840, 2160, 1, qhd), (2560, 1440));
+        assert_eq!(capture_frame_size(3840, 2160, 2, qhd), (1920, 1080));
+        assert_eq!(capture_frame_size(2160, 3840, 0, qhd), (810, 1440));
+        // 크게 선언해도 기본 상자까지다
+        assert_eq!(capture_frame_size(7680, 4320, 0, ViewerCaptureBox { max_width: 7680, max_height: 4320 }), (3840, 2160));
+    }
+
+    #[test]
+    fn a_smaller_viewer_box_reaches_the_scale_filter() {
+        let line = windows_capture_child_args(Nvenc, &UHD_ON_ADAPTER_0, 0, ViewerCaptureBox { max_width: 1280, max_height: 800 }).join(" ");
+        assert!(line.contains("-vf scale_d3d11=1280:720:format=nv12 "), "{line}");
+        let line = windows_capture_child_args(X264, &UHD_ON_ADAPTER_0, 0, ViewerCaptureBox { max_width: 1280, max_height: 800 }).join(" ");
+        assert!(line.contains("-vf hwdownload,format=bgra,scale=1280:720 "), "{line}");
     }
 
     #[test]
@@ -332,7 +373,7 @@ mod windows_tests {
         for encoder in ALL_ENCODERS {
             for source in &sources {
                 for rung in 0..=2 {
-                    let args = windows_capture_child_args(encoder, source, rung);
+                    let args = windows_capture_child_args(encoder, source, rung, DEFAULT_BOX);
                     let line = args.join(" ");
                     let grab = args.iter().find(|arg| arg.starts_with("ddagrab=")).unwrap_or_else(|| panic!("no ddagrab in {line}"));
                     let downloads_frames = line.contains("hwdownload");

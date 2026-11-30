@@ -94,6 +94,14 @@ pub fn remote_host_net_exited() -> &'static str {
     }
 }
 
+/// 호스트 net 이 승격된 토큰이라 시작을 거부했다(설계서 §7.5 · §13-Q38). 앱을 다시 띄우기 전에는 바뀌지 않는다.
+pub fn remote_host_elevated_token_refused() -> &'static str {
+    match lang() {
+        Lang::Ko => "관리자 권한으로 실행된 Gitpervisor 에서는 원격 접속 받기를 켤 수 없습니다 — Gitpervisor 를 일반 권한으로 다시 실행하세요. UAC 를 끈 PC 나 내장 Administrator 계정에서는 모든 프로그램이 관리자 권한으로 돌아 이 PC 가 원격 접속을 받을 수 없습니다",
+        Lang::En => "Remote access can't be received while Gitpervisor runs with administrator rights — restart Gitpervisor without them. On a PC with UAC turned off, or in the built-in Administrator account, every program runs with administrator rights, so this PC can't receive remote access",
+    }
+}
+
 pub fn remote_host_net_send_failed(err: &dyn Display) -> String {
     match lang() {
         Lang::Ko => format!("원격 수신 프로세스에 요청을 보내지 못했습니다: {err}"),

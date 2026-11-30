@@ -258,6 +258,11 @@ pub enum HostToViewerMessage {
         notices: Vec<RemoteHostNotice>,
     },
     HostNotice(RemoteHostNotice),
+    /// 세션 도중 호스트의 모니터 구성이 바뀌었다(§11.3) — `HelloAck.displays` 를 갈아 끼운다. 이 메시지 전의 뷰어는 `Unknown` 으로
+    /// 읽고 버린다(목록이 옛것으로 남을 뿐이다) — 그래서 minor 를 올리지 않았다.
+    Displays {
+        displays: Vec<RemoteDisplay>,
+    },
     Ping {
         nonce: u32,
     },
@@ -447,6 +452,10 @@ mod tests {
         // 뷰어 창(TS)이 이 글자로 가른다 — 승격 창 · 보안 화면의 표시를 내리는 신호다
         let restored = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::ControlRestored, detail: None });
         assert_eq!(&encode_control_frame(&restored).unwrap()[4..], br#"{"type":"HostNotice","kind":"controlRestored"}"#);
+        let displays = HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }] };
+        let frame = encode_control_frame(&displays).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"Displays","displays":[{"id":0,"width":1920,"height":1080,"primary":true}]}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), displays);
     }
 
     #[test]

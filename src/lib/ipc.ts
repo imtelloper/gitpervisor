@@ -3420,7 +3420,9 @@ export type ViewerNetToGuiMessage =
   | { type: "State"; state: RemoteViewerLinkState }
   | { type: "Path"; path: RemoteConnectionPath; rttMs: number }
   | ({ type: "VideoHeader" } & RemoteVideoStreamHeader)
-  | ({ type: "Notice" } & RemoteHostNotice);
+  | ({ type: "Notice" } & RemoteHostNotice)
+  /** 세션 도중 바뀐 호스트의 디스플레이 목록(모니터 구성 변경) — connected 의 `displays` 를 갈아 끼운다. */
+  | { type: "Displays"; displays: RemoteDisplay[] };
 
 /** `remote_viewer_bootstrap` — 뷰어 창은 일반 커맨드를 못 부르므로 화면을 그리는 데 필요한 것을 전부 여기서 받는다. */
 export interface RemoteViewerBootstrap {

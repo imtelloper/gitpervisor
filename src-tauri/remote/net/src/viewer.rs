@@ -143,6 +143,7 @@ enum ViewerHostMessageAction {
     End(RemoteViewerDisconnectReason),
     Connect { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice> },
     ShowNotice(RemoteHostNotice),
+    ShowDisplays(Vec<RemoteDisplay>),
     ReplyPong { nonce: u32 },
     Ignore,
 }
@@ -160,6 +161,8 @@ fn route_host_message(connected: bool, message: HostToViewerMessage, to_gui: &mu
         }
         // 연결 전의 알림은 버린다 — 아직 승인하지도 받지도 않은 세션의 상태를 화면에 올릴 이유가 없다
         HostToViewerMessage::HostNotice(notice) if connected => within_limit(Action::ShowNotice(sanitized_host_notice(notice))),
+        // 모니터 구성 변경(§11.3)도 호스트가 고른 때에 오는 것이라 알림과 같은 건수에 친다
+        HostToViewerMessage::Displays { displays } if connected => within_limit(Action::ShowDisplays(displays)),
         HostToViewerMessage::Ping { nonce } => Action::ReplyPong { nonce },
         // Granted 뒤에는 HelloAck 가 온다 · 두 번째 HelloAck · 연결 전의 HostNotice · Pong · 모르는 type
         _ => Action::Ignore,
@@ -496,6 +499,7 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
                         (Ok(()), connected)
                     }
                     ViewerHostMessageAction::ShowNotice(notice) => (Ok(()), sink.message(&ViewerNetToGuiMessage::Notice(notice)).await),
+                    ViewerHostMessageAction::ShowDisplays(displays) => (Ok(()), sink.message(&ViewerNetToGuiMessage::Displays { displays }).await),
                     ViewerHostMessageAction::ReplyPong { nonce } => (write_control_message(&mut control_tx, &ViewerToHostMessage::Pong { nonce }).await, Ok(())),
                     ViewerHostMessageAction::Ignore => (Ok(()), Ok(())),
                 }
@@ -710,6 +714,12 @@ mod tests {
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }],
         };
         assert_eq!(route_host_message(false, hello_ack(), &mut to_gui, 0), connect);
+        // 세션 도중의 디스플레이 목록은 연결 뒤에만, 알림과 같은 건수 안에서 넘긴다
+        let displays = || HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }] };
+        let mut limited = HostTimedGuiMessageWindow::new(1);
+        assert_eq!(route_host_message(false, displays(), &mut limited, 0), Action::Ignore);
+        assert_eq!(route_host_message(true, displays(), &mut limited, 0), Action::ShowDisplays(vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }]));
+        assert_eq!(route_host_message(true, displays(), &mut limited, 0), violation);
         // 두 번째 HelloAck · Granted · Pong · 모르는 type
         for ignored in [hello_ack(), HostToViewerMessage::Granted { permission: RemotePermission::Control }, HostToViewerMessage::Pong { nonce: 1 }, HostToViewerMessage::Unknown] {
             assert_eq!(route_host_message(true, ignored, &mut to_gui, 0), Action::Ignore);

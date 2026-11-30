@@ -115,6 +115,10 @@ export function applyRemoteViewerLinkMessage(
       return { ...view, path: { path: message.path, rttMs: message.rttMs } };
     case "VideoHeader":
       return { ...view, displayId: message.displayId };
+    case "Displays":
+      // 호스트의 모니터 구성이 바뀌었다(§11.3). 잡던 화면의 새 번호는 뒤따르는 새 run 의 VideoHeader 가 가져온다
+      if (view.link.phase !== "connected") return view;
+      return { ...view, link: { ...view.link, displays: message.displays } };
     case "Notice":
       return {
         ...view,

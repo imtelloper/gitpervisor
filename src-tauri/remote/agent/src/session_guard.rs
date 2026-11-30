@@ -16,7 +16,7 @@ use gpv_remote_core::wire::{retain_injectable_input_events, RemoteHostNotice, Re
 
 use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
 use crate::control_reach::{ControlReachNotices, DesktopControlReach, CONTROL_REACH_PROBE_INTERVAL_MS};
-use crate::desktop_backend::DesktopBackend;
+use crate::desktop_backend::{DesktopBackend, DisplayChange, ViewerCaptureBox};
 use crate::NetFrameWriter;
 
 /// 세션을 끝내는 계기. 무엇이든 같은 정리(`session_teardown_steps`)가 돈다.
@@ -78,12 +78,20 @@ struct ActiveSession {
     permission: RemotePermission,
     unattended: bool,
     pressed: PressedKeyLedger,
-    /// 이 세션이 마지막으로 건 캡쳐 요청 — 감독 루프의 포기 통보가 옛 세션의 것인지 가린다.
-    capture_request: Option<u64>,
+    /// 돌고 있는 캡쳐(`CaptureStop` 이 비운다). 요청 번호는 감독 루프의 포기 통보가 옛 것인지 가르고, 단 · 상자는 모니터 구성이
+    /// 바뀌어 도우미가 스스로 다시 띄울 때(§11.3) 그대로 쓴다.
+    capture: Option<SessionCapture>,
     /// 입력이 닿지 않는 상태(승격 창 · 보안 화면)를 뷰어에 어디까지 알렸는가(§7.5).
     control_reach: ControlReachNotices,
     /// 다음에 데스크톱을 잴 때: 세션 배너 감시(§5.4)와 입력 도달 여부(§7.5)가 같은 1초 틱을 쓴다.
     next_desktop_probe: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SessionCapture {
+    request_id: u64,
+    rung: u8,
+    viewer_box: ViewerCaptureBox,
 }
 
 pub(crate) struct SessionGuard {
@@ -102,8 +110,13 @@ impl SessionGuard {
     pub(crate) fn on_net_message(&mut self, message: NetToAgentMessage) {
         match message {
             NetToAgentMessage::SessionStart { label, permission, unattended } => self.start_session(&label, permission, unattended),
-            NetToAgentMessage::CaptureStart { display_id, rung } => self.start_capture(display_id, rung),
-            NetToAgentMessage::CaptureStop => self.capture.stop_and_wait(),
+            NetToAgentMessage::CaptureStart { display_id, rung, max_width, max_height } => self.start_capture(display_id, rung, ViewerCaptureBox { max_width, max_height }),
+            NetToAgentMessage::CaptureStop => {
+                self.capture.stop_and_wait();
+                if let Some(session) = &mut self.active {
+                    session.capture = None;
+                }
+            }
             NetToAgentMessage::Inject { events } => self.inject(events.into_inner()),
             NetToAgentMessage::ReleaseAll => self.release_held_inputs(),
             // 잠금 해제는 무인 접속(M2)의 일이다.
@@ -120,7 +133,7 @@ impl SessionGuard {
             permission,
             unattended,
             pressed: PressedKeyLedger::new(),
-            capture_request: None,
+            capture: None,
             control_reach: ControlReachNotices::new(),
             next_desktop_probe: Instant::now() + Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS),
         });
@@ -131,18 +144,18 @@ impl SessionGuard {
         }
         let displays = self.backend.displays();
         let no_display = displays.is_empty();
-        self.net.send_message(&AgentToNetMessage::Displays { displays });
+        self.net.send_message(&AgentToNetMessage::Displays { displays, capture_display_id: None });
         if no_display {
             self.send_notice(RemoteHostNoticeKind::NoDisplay);
         }
     }
 
-    fn start_capture(&mut self, display_id: u32, rung: u8) {
-        match self.capture_request_for_session(display_id, rung) {
+    fn start_capture(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) {
+        match self.capture_request_for_session(display_id, rung, viewer_box) {
             Ok(request) => {
                 let request_id = self.capture.start(request);
                 if let Some(session) = &mut self.active {
-                    session.capture_request = Some(request_id);
+                    session.capture = Some(SessionCapture { request_id, rung, viewer_box });
                 }
             }
             Err(notice) => {
@@ -156,13 +169,13 @@ impl SessionGuard {
     }
 
     /// Err = 캡쳐를 띄우지 않는 이유(뷰어에 알릴 것이 있으면 Some).
-    fn capture_request_for_session(&mut self, display_id: u32, rung: u8) -> Result<CaptureRequest, Option<RemoteHostNoticeKind>> {
+    fn capture_request_for_session(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Result<CaptureRequest, Option<RemoteHostNoticeKind>> {
         if self.active.is_none() {
             // 세션(= 세션 표시) 없이는 화면을 잡지 않는다.
             agent_log!("CaptureStart without a session was refused");
             return Err(None);
         }
-        let candidates = self.backend.capture_child_specs(display_id, rung);
+        let candidates = self.backend.capture_child_specs(display_id, rung, viewer_box);
         if candidates.is_empty() {
             return Err(Some(RemoteHostNoticeKind::NoDisplay));
         }
@@ -218,8 +231,25 @@ impl SessionGuard {
             self.end_session(SessionEndTrigger::BannerLost);
             return;
         }
+        if let Some(change) = self.backend.display_change() {
+            self.follow_display_change(change);
+        }
         let observed = self.backend.control_reach();
         self.note_control_reach(observed);
+    }
+
+    /// 모니터 구성이 바뀌었다(§11.3): net 에 새 목록과 잡던 디스플레이의 새 번호를 알리고(net 이 뷰어에 넘긴다), 돌던 캡쳐가
+    /// 옛 인자로 남으면 새 인자로 다시 띄운다. 목록이 캡쳐보다 먼저 나간다 — net 이 새 실행의 머리에 새 번호를 싣게.
+    fn follow_display_change(&mut self, change: DisplayChange) {
+        agent_log!("the display layout changed: {} displays now, capture {:?}", change.displays.len(), change.capture);
+        let no_display = change.displays.is_empty();
+        self.net.send_message(&AgentToNetMessage::Displays { displays: change.displays, capture_display_id: change.capture.display_id() });
+        if no_display {
+            self.send_notice(RemoteHostNoticeKind::NoDisplay);
+        }
+        // 멈춰 있는 캡쳐는 net 이 다음 `CaptureStart` 에 새 번호를 실어 띄운다
+        let (Some(display_id), Some(running)) = (change.capture.restart_display_id(), self.active.as_ref().and_then(|session| session.capture)) else { return };
+        self.start_capture(display_id, running.rung, running.viewer_box);
     }
 
     fn note_control_reach(&mut self, observed: DesktopControlReach) {
@@ -230,7 +260,7 @@ impl SessionGuard {
     }
 
     pub(crate) fn on_capture_gave_up(&mut self, request_id: u64) {
-        if self.active.as_ref().is_some_and(|session| session.capture_request == Some(request_id)) {
+        if self.active.as_ref().is_some_and(|session| session.capture.is_some_and(|capture| capture.request_id == request_id)) {
             self.end_session(SessionEndTrigger::CaptureGaveUp);
         }
     }
@@ -383,12 +413,65 @@ mod tests {
         let missing_tool = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-tool");
         let (mut guard, written) = fake_guard(&input_log, Some(missing_tool));
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 });
         guard.on_capture_gave_up(41);
         assert_eq!(markers(&input_log), ["sessionStart"]);
         guard.on_capture_gave_up(0);
         assert_eq!(input_log.lines().last(), Some(&json!({ "marker": "sessionEnd", "reason": "captureFailed" })));
         assert_eq!(written_net_frames(&written).last(), Some(&WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::CaptureFailed })));
+    }
+
+    #[test]
+    fn a_display_change_is_announced_and_restarts_only_a_running_capture() {
+        use crate::desktop_backend::DisplayChangeCapture::{Keep, Move, NoTarget, Restart};
+        use gpv_remote_core::wire::RemoteDisplay;
+        let input_log = TempFakeInputLog::new("display-change");
+        let missing_tool = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-tool");
+        let (mut guard, written) = fake_guard(&input_log, Some(missing_tool));
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720 });
+        let one_display = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }];
+        let mut due = guard.desktop_probe_due_at().expect("a session schedules a probe");
+        let mut probe_with = |guard: &mut SessionGuard, capture| {
+            let DesktopBackend::Fake(fake) = &mut guard.backend else { panic!("these tests run on the fake backend") };
+            let displays = if capture == NoTarget { Vec::new() } else { one_display.clone() };
+            fake.display_change = Some(DisplayChange { displays, capture });
+            guard.probe_desktop_if_due(due);
+            due += Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS);
+        };
+        let running = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.rung, capture.viewer_box));
+        let announced = || {
+            written_net_frames(&written)
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    WrittenNetFrame::Message(AgentToNetMessage::Displays { displays, capture_display_id }) => Some((displays.len(), capture_display_id)),
+                    WrittenNetFrame::Message(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, .. })) => Some((usize::MAX, None)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let viewer_box = ViewerCaptureBox { max_width: 1280, max_height: 720 };
+        assert_eq!(running(&guard), Some((0, 2, viewer_box)));
+
+        // 번호만 바뀌었다 — 알리기만 하고 캡쳐는 그대로
+        probe_with(&mut guard, Keep { display_id: 0 });
+        assert_eq!(announced()[1..], [(1, Some(0))]);
+        assert_eq!(running(&guard), Some((0, 2, viewer_box)));
+        // 잡던 디스플레이가 사라졌다 — 알린 뒤 같은 단 · 같은 상자로 새 요청을 건다
+        probe_with(&mut guard, Move { display_id: 0 });
+        assert_eq!(announced()[2..], [(1, Some(0))]);
+        assert_eq!(running(&guard), Some((1, 2, viewer_box)));
+        // 뷰어가 멈춰 둔 캡쳐는 다시 띄우지 않는다 — net 이 다음 CaptureStart 에 새 번호를 싣는다
+        guard.on_net_message(NetToAgentMessage::CaptureStop);
+        probe_with(&mut guard, Restart { display_id: 0 });
+        assert_eq!(announced()[3..], [(1, Some(0))]);
+        assert_eq!(running(&guard), None);
+        // 출력이 하나도 안 남았다 — 빈 목록과 noDisplay
+        probe_with(&mut guard, NoTarget);
+        assert_eq!(announced()[4..], [(0, None), (usize::MAX, None)]);
+        // 세션은 그대로다
+        assert!(guard.active.is_some());
+        assert_eq!(markers(&input_log), ["sessionStart"]);
     }
 
     fn lose_the_session_banner(guard: &mut SessionGuard) {
@@ -433,7 +516,7 @@ mod tests {
         // Displays 가 나가지 않았다 — net 은 HelloAck 를 보내기 전에 세션의 끝을 듣는다
         assert_eq!(written_net_frames(&written), [WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::BannerLost })]);
         // 세션이 없으니 화면도 잡지 않는다
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0 });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 });
         assert_eq!(written_net_frames(&written).last(), Some(&WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None })));
         assert_eq!(markers(&input_log), ["sessionStart", "releaseAll", "sessionEnd"]);
     }

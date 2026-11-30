@@ -10,6 +10,54 @@ use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent, RemotePermission, R
 use crate::capture_supervisor::CaptureChildSpec;
 use crate::control_reach::DesktopControlReach;
 
+/// 뷰어가 선언한 상자(`CaptureStart.max_width`/`max_height`). 기본 상자보다 크게 선언해도 기본 상자까지만 쓴다(`capture_args`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, feature = "fake-agent")), allow(dead_code))]
+pub(crate) struct ViewerCaptureBox {
+    pub(crate) max_width: u32,
+    pub(crate) max_height: u32,
+}
+
+/// 세션 도중 바뀐 모니터 구성(§11.3)과 그에 따라 캡쳐에 할 일. 판정은 Windows 백엔드의 `plan_display_change`.
+// 구성 변화를 재는 백엔드는 아직 Windows 뿐이다(가짜는 테스트만 만든다).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DisplayChange {
+    pub(crate) displays: Vec<RemoteDisplay>,
+    pub(crate) capture: DisplayChangeCapture,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayChangeCapture {
+    /// 잡을 디스플레이가 없다(아직 잡지 않았거나 남은 출력이 없다) — 목록만 알린다.
+    NoTarget,
+    /// 잡던 디스플레이의 캡쳐 인자가 그대로다 — 목록과 (자리가 바뀌었을 수 있는) 번호만 알린다.
+    Keep { display_id: u32 },
+    /// 잡던 디스플레이가 남아 있지만 크기나 DXGI 출력 자리가 바뀌었다 — 그 번호로 캡쳐를 다시 띄운다.
+    Restart { display_id: u32 },
+    /// 잡던 디스플레이가 사라졌다 — 주 모니터로 옮겨 다시 띄운다.
+    Move { display_id: u32 },
+}
+
+impl DisplayChangeCapture {
+    /// net 이 다음 `CaptureStart` 와 스트림 머리에 실을 번호.
+    pub(crate) fn display_id(self) -> Option<u32> {
+        match self {
+            Self::NoTarget => None,
+            Self::Keep { display_id } | Self::Restart { display_id } | Self::Move { display_id } => Some(display_id),
+        }
+    }
+
+    /// 돌던 캡쳐를 새 인자로 다시 띄워야 하면 그 번호.
+    pub(crate) fn restart_display_id(self) -> Option<u32> {
+        match self {
+            Self::NoTarget | Self::Keep { .. } => None,
+            Self::Restart { display_id } | Self::Move { display_id } => Some(display_id),
+        }
+    }
+}
+
 pub(crate) enum DesktopBackend {
     /// 이 OS·빌드에 실제 백엔드가 아직 없다 — 화면은 잡히지 않고 입력은 버려진다.
     // Windows 빌드는 이 변형을 만들지 않는다(테스트만 쓴다).
@@ -40,12 +88,16 @@ impl DesktopBackend {
         }
     }
 
-    /// 비어 있으면 잡을 화면이 없다 — 세션 가드가 `HostNotice { noDisplay }` 를 보낸다.
+    /// 세션 시작에 뷰어에 알릴 목록. 비어 있으면 잡을 화면이 없다 — 세션 가드가 `HostNotice { noDisplay }` 를 보낸다.
     pub(crate) fn displays(&mut self) -> Vec<RemoteDisplay> {
         match self {
             Self::Unavailable => Vec::new(),
             #[cfg(windows)]
-            Self::Windows(_) => crate::displays_windows::remote_displays_from_dxgi_outputs(&crate::displays_windows::enumerate_dxgi_display_outputs()),
+            Self::Windows(desktop) => {
+                desktop.offered = crate::displays_windows::enumerate_dxgi_display_outputs();
+                desktop.captured = None;
+                crate::displays_windows::remote_displays_from_dxgi_outputs(&desktop.offered)
+            }
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => {
                 vec![RemoteDisplay { id: 0, width: crate::capture_args::FAKE_CAPTURE_WIDTH, height: crate::capture_args::FAKE_CAPTURE_HEIGHT, primary: true }]
@@ -53,22 +105,47 @@ impl DesktopBackend {
         }
     }
 
-    /// 그 디스플레이를 그 품질 단으로 잡는 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
+    /// 그 디스플레이를 그 품질 단으로, 뷰어 상자 안으로 잡는 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
     /// 이 호출부터 포인터 좌표는 그 디스플레이 안의 자리로 읽힌다 — 뷰어가 보는 화면과 포인터가 가는 화면이 같아야 한다.
     // 디스플레이 번호와 품질 단을 쓰는 백엔드는 아직 Windows 뿐이다(가짜는 둘 다 없다).
     #[cfg_attr(not(windows), allow(unused_variables))]
-    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8) -> Vec<CaptureChildSpec> {
+    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
         match self {
             Self::Unavailable => Vec::new(),
             #[cfg(windows)]
             Self::Windows(desktop) => {
-                let outputs = crate::displays_windows::enumerate_dxgi_display_outputs();
+                use crate::displays_windows::{current_display_id, dxgi_output_for_display, enumerate_dxgi_display_outputs};
+                let outputs = enumerate_dxgi_display_outputs();
+                let display_id = current_display_id(&desktop.offered, &outputs, display_id);
                 desktop.input.aim_pointer_at(crate::inject_windows::windows_pointer_target(&outputs, display_id));
-                windows_capture_child_specs(&outputs, display_id, rung)
+                desktop.captured = dxgi_output_for_display(&outputs, display_id).copied();
+                windows_capture_child_specs(&outputs, display_id, rung, viewer_box)
             }
-            // 가짜는 디스플레이가 하나이고 품질 단이 없다.
+            // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
             #[cfg(feature = "fake-agent")]
-            Self::Fake(_) => vec![CaptureChildSpec { encoder_name: crate::capture_args::FAKE_CAPTURE_ENCODER_NAME, args: crate::capture_args::fake_capture_child_args() }],
+            Self::Fake(_) => vec![CaptureChildSpec { encoder_name: crate::capture_args::FAKE_CAPTURE_ENCODER_NAME, args: crate::capture_args::fake_capture_child_args(viewer_box) }],
+        }
+    }
+
+    /// 마지막으로 알린 뒤 모니터 구성이 바뀌었는가(§11.3) — 세션 동안 1초마다 불린다. 바뀌었으면 포인터 기준을 새 배치로 옮기고
+    /// 할 일을 돌려준다(목록을 알리고 캡쳐를 다시 띄우는 것은 세션 가드).
+    pub(crate) fn display_change(&mut self) -> Option<DisplayChange> {
+        match self {
+            Self::Unavailable => None,
+            // 꽂고 뽑기 · 해상도 · 주 모니터를 바꿀 때 오는 창 메시지(WM_DISPLAYCHANGE)는 배너 창에만 오고 테스트 백엔드에는 창이 없다.
+            // DXGI 를 다시 세는 값(이 개발기 출력 5개, 디버그 빌드 0.7~2.4ms)이 1초 틱에 싸고, 캡쳐가 쓰는 바로 그 목록이라 놓치는 변화가 없다.
+            #[cfg(windows)]
+            Self::Windows(desktop) => {
+                let outputs = crate::displays_windows::enumerate_dxgi_display_outputs();
+                let change = crate::displays_windows::plan_display_change(&desktop.offered, &outputs, desktop.captured.as_ref())?;
+                let display_id = change.capture.display_id();
+                desktop.input.aim_pointer_at(display_id.and_then(|id| crate::inject_windows::windows_pointer_target(&outputs, id)));
+                desktop.captured = display_id.and_then(|id| outputs.get(id as usize).copied());
+                desktop.offered = outputs;
+                Some(change)
+            }
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => fake.display_change.take(),
         }
     }
 
@@ -201,6 +278,10 @@ pub(crate) struct WindowsDesktop {
     on_banner_disconnect_clicked: Option<BannerDisconnectClicked>,
     /// 떠 있는 배너. 세션 중인데 None 이면 올리지 못한 것이다(`session_banner_is_lost`).
     banner: Option<crate::banner_windows::SessionBannerWindow>,
+    /// 뷰어(net)에 마지막으로 알린 목록 — net 이 쓰는 디스플레이 번호는 이 목록의 자리다(§11.3).
+    offered: Vec<crate::displays_windows::DxgiDisplayOutput>,
+    /// 지금 캡쳐 · 포인터가 가리키는 출력. None = 이 세션에서 아직 잡지 않았다.
+    captured: Option<crate::displays_windows::DxgiDisplayOutput>,
 }
 
 #[cfg(windows)]
@@ -265,19 +346,19 @@ impl WindowsDesktop {
             agent_log!("the integrity level of this process could not be read, so elevated windows are judged against a medium level: {error}");
             crate::control_reach_windows::MEDIUM_INTEGRITY_RID
         });
-        Self { input, own_integrity_rid, on_banner_disconnect_clicked, banner: None }
+        Self { input, own_integrity_rid, on_banner_disconnect_clicked, banner: None, offered: Vec::new(), captured: None }
     }
 }
 
 /// 고른 출력의 어댑터가 정하는 후보 순서대로. 출력이 하나도 없으면 빈 목록이다 — 세션 가드가 `noDisplay` 를 알린다.
 #[cfg(windows)]
-fn windows_capture_child_specs(outputs: &[crate::displays_windows::DxgiDisplayOutput], display_id: u32, rung: u8) -> Vec<CaptureChildSpec> {
+fn windows_capture_child_specs(outputs: &[crate::displays_windows::DxgiDisplayOutput], display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
     use crate::capture_args::{windows_capture_child_args, windows_capture_encoders_for_adapter, WindowsCaptureSource};
     let Some(output) = crate::displays_windows::dxgi_output_for_display(outputs, display_id) else { return Vec::new() };
     let source = WindowsCaptureSource { adapter_index: output.adapter_index, output_index: output.output_index, width: output.desktop_rect.width, height: output.desktop_rect.height };
     windows_capture_encoders_for_adapter(output.adapter_vendor_id)
         .iter()
-        .map(|encoder| CaptureChildSpec { encoder_name: encoder.encoder_name(), args: windows_capture_child_args(*encoder, &source, rung) })
+        .map(|encoder| CaptureChildSpec { encoder_name: encoder.encoder_name(), args: windows_capture_child_args(*encoder, &source, rung, viewer_box) })
         .collect()
 }
 
@@ -292,6 +373,8 @@ pub(crate) struct FakeDesktop {
     pub(crate) control_reach: DesktopControlReach,
     /// `session_banner_is_lost` 의 답. 가짜의 세션 표시는 기록 파일의 줄이라 잃을 일이 없다 — 세션 가드의 배선을 재는 테스트만 바꾼다.
     pub(crate) session_banner_lost: bool,
+    /// `display_change` 의 답(한 번 꺼내면 비워진다). 가짜의 디스플레이는 하나라 바뀔 일이 없다 — 세션 가드의 배선을 재는 테스트만 넣는다.
+    pub(crate) display_change: Option<DisplayChange>,
 }
 
 #[cfg(feature = "fake-agent")]
@@ -299,7 +382,7 @@ impl FakeDesktop {
     pub(crate) fn open(input_log_path: &std::path::Path) -> std::io::Result<Self> {
         // 이어 쓴다 — 도우미는 세션마다 새로 뜨고 e2e 는 한 파일에서 여러 세션을 읽는다.
         let input_log = std::fs::OpenOptions::new().create(true).append(true).open(input_log_path)?;
-        Ok(Self { input_log_path: input_log_path.to_path_buf(), input_log, lock_requested: false, control_reach: DesktopControlReach::Reachable, session_banner_lost: false })
+        Ok(Self { input_log_path: input_log_path.to_path_buf(), input_log, lock_requested: false, control_reach: DesktopControlReach::Reachable, session_banner_lost: false, display_change: None })
     }
 
     /// 한 줄 = write 한 번. `File` 에는 사용자 공간 버퍼가 없어 이것이 곧 flush 다 — e2e 가 줄이 적히는 즉시 읽는다.
@@ -318,6 +401,8 @@ mod windows_tests {
     use crate::displays_windows::DxgiDisplayOutput;
     use gpv_remote_core::pointer::DesktopPixelRect;
 
+    const DEFAULT_BOX: ViewerCaptureBox = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
+
     #[test]
     fn capture_candidates_follow_the_chosen_displays_adapter() {
         let output = |adapter_index, adapter_vendor_id, output_index, left| DxgiDisplayOutput {
@@ -325,11 +410,12 @@ mod windows_tests {
             adapter_vendor_id,
             output_index,
             desktop_rect: DesktopPixelRect { left, top: 0, width: 1920, height: 1080 },
+            device_name: [0; 32],
         };
         // 내장 패널은 Intel 이, 외장 모니터 둘은 NVIDIA 가 구동하는 노트북
         let outputs = [output(0, 0x8086, 0, -1920), output(1, 0x10DE, 0, 0), output(1, 0x10DE, 1, 1920)];
         let names_and_grab = |display_id| -> Vec<(&'static str, String)> {
-            windows_capture_child_specs(&outputs, display_id, 0)
+            windows_capture_child_specs(&outputs, display_id, 0, DEFAULT_BOX)
                 .into_iter()
                 .map(|spec| (spec.encoder_name, spec.args.iter().find(|arg| arg.contains("ddagrab=")).cloned().unwrap_or_default()))
                 .collect()
@@ -341,9 +427,9 @@ mod windows_tests {
         assert_eq!(on_nvidia.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["h264_nvenc", "libx264"]);
         assert!(on_nvidia.iter().all(|(_, grab)| grab.starts_with("ddagrab=output_idx=1:")), "{on_nvidia:?}");
         // 그 어댑터의 장치를 고르는 인자가 같이 간다
-        assert!(windows_capture_child_specs(&outputs, 2, 0).iter().all(|spec| spec.args.iter().any(|arg| arg == "d3d11va=dda:1")));
+        assert!(windows_capture_child_specs(&outputs, 2, 0, DEFAULT_BOX).iter().all(|spec| spec.args.iter().any(|arg| arg == "d3d11va=dda:1")));
         // 사라진 번호는 주 모니터(원점의 출력)로 돌아간다
         assert_eq!(names_and_grab(9), names_and_grab(1));
-        assert!(windows_capture_child_specs(&[], 0, 0).is_empty());
+        assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX).is_empty());
     }
 }

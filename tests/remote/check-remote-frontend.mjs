@@ -329,5 +329,25 @@ console.log("뷰어 창 — 입력이 닿지 않는 상태의 알림");
   check("접속할 때 실려 온 알림에도 같은 규칙이 걸린다", kinds(fromHelloAck) === "noDisplay", kinds(fromHelloAck));
 }
 
+// ── 뷰어 창의 디스플레이 목록 갱신(설계서 §11.3) ─────────────────────────────
+console.log("뷰어 창 — 호스트의 모니터 구성 변경");
+{
+  const session = await load("remote-viewer-session.ts");
+  const five = [0, 1, 2, 3, 4].map((id) => ({ id, width: 1920, height: 1080, primary: id === 0 }));
+  const three = five.slice(0, 3);
+  const displaysMessage = (displays) => ({ type: "Displays", displays });
+  const early = session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, displaysMessage(three));
+  check("연결 전의 목록은 버린다", early.link.phase === "connecting");
+  let view = session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, {
+    type: "State",
+    state: { phase: "connected", minor: 0, permission: "view", hostOs: "windows", displays: five, notices: [] },
+  });
+  view = session.applyRemoteViewerLinkMessage(view, { type: "VideoHeader", runId: 1, displayId: 2, width: 1920, height: 1080, fps: 30, rung: 0, avcc: "" });
+  view = session.applyRemoteViewerLinkMessage(view, displaysMessage(three));
+  check("목록을 갈아 끼운다(툴바의 모니터 선택이 따라간다)", view.link.phase === "connected" && view.link.displays.length === 3, JSON.stringify(view.link));
+  check("권한 · 호스트 OS 는 그대로다", view.link.permission === "view" && view.link.hostOs === "windows");
+  check("보던 화면 번호는 다음 VideoHeader 가 바꾼다", view.displayId === 2);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

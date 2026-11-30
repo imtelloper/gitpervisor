@@ -617,6 +617,7 @@ mod tests {
     #[ignore = "captures the real screen"]
     fn the_real_primary_display_is_captured_as_flv_the_viewer_accepts() {
         use crate::desktop_backend::DesktopBackend;
+        use gpv_remote_core::wire::{VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
         const CAPTURE_FOR: Duration = Duration::from_millis(2_500);
         const HARDWARE_FPS_BY_RUNG: [usize; 3] = [60, 30, 15];
         let ffmpeg = std::env::var_os("GPV_REMOTE_TEST_FFMPEG").map_or_else(|| PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"), PathBuf::from);
@@ -626,9 +627,10 @@ mod tests {
         let displays = backend.displays();
         let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary display among {displays:?}"));
         println!("  capturing display {} of {}: {}x{}", primary.id, displays.len(), primary.width, primary.height);
+        let viewer_box = crate::desktop_backend::ViewerCaptureBox { max_width: VIEWER_MAX_WIDTH_DEFAULT, max_height: VIEWER_MAX_HEIGHT_DEFAULT };
         for rung in 0..=2u8 {
-            let software_only: Vec<_> = backend.capture_child_specs(primary.id, rung).into_iter().filter(|spec| spec.encoder_name == "libx264").collect();
-            for candidates in [backend.capture_child_specs(primary.id, rung), software_only] {
+            let software_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box).into_iter().filter(|spec| spec.encoder_name == "libx264").collect();
+            for candidates in [backend.capture_child_specs(primary.id, rung, viewer_box), software_only] {
                 let candidate_names: Vec<&str> = candidates.iter().map(|spec| spec.encoder_name).collect();
                 let run = capture_the_real_screen(&ffmpeg, candidates, CAPTURE_FOR);
                 println!(
@@ -636,7 +638,7 @@ mod tests {
                     run.adopted_encoder, run.first_frame_after, run.frames, run.flv_bytes, run.picture.0, run.picture.1, run.codec
                 );
                 // 열거한 크기가 물리 픽셀이 아니면(DPI 인식 선언이 빠지면) 여기서 어긋난다 — ddagrab 은 언제나 물리 픽셀을 낸다
-                assert_eq!(run.picture, crate::capture_args::capture_frame_size(primary.width, primary.height, rung), "rung {rung} {}", run.adopted_encoder);
+                assert_eq!(run.picture, crate::capture_args::capture_frame_size(primary.width, primary.height, rung, viewer_box), "rung {rung} {}", run.adopted_encoder);
                 // 고정 fps 후보는 화면이 멈춰 있어도 프레임을 낸다 — 첫 프레임 뒤 남은 시간의 절반은 채워야 한다. x264 는 화면이 변할 때만 낸다.
                 let least_frames = if run.adopted_encoder == "libx264" {
                     1

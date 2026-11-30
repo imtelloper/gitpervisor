@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_HANGUL, VK_RCONTROL,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_HANGUL, VK_PAUSE, VK_RCONTROL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON, XBUTTON1, XBUTTON2};
 
@@ -53,7 +53,7 @@ pub(crate) fn windows_pointer_target(outputs: &[DxgiDisplayOutput], display_id: 
 #[cfg_attr(test, derive(Debug))]
 pub(crate) enum WindowsInjectedInput {
     Key { scancode: u16, flags: u32 },
-    /// 가상 키로 넣는 키 — 툴바의 [한/영](VK_HANGUL)과 오른쪽 Ctrl(VK_RCONTROL). 스캔코드는 그 키의 자리(없으면 0)다.
+    /// 가상 키로 넣는 키 — 툴바의 [한/영](VK_HANGUL) · 오른쪽 Ctrl(VK_RCONTROL) · Pause(VK_PAUSE). 스캔코드는 그 키의 자리(없으면 0)다.
     VirtualKey { virtual_key: u16, scancode: u16, extended: bool, up: bool },
     Mouse { dx: i32, dy: i32, mouse_data: i32, flags: u32 },
 }
@@ -88,6 +88,14 @@ fn push_windows_inputs_for_event(event: &RemoteInputEvent, pointer: Option<&Wind
     let mouse = |flags, mouse_data| WindowsInjectedInput::Mouse { dx: 0, dy: 0, mouse_data, flags };
     match event {
         RemoteInputEvent::Key { code, down, repeat } => {
+            // Pause 는 가상 키로 넣는다 — 실제 키는 E1 1D 45 를 내는데 `SendInput` 의 스캔코드로는 E1 접두를 못 실어서 core 는
+            // 스캔코드를 주지 않는다(`windows_scancode_for_key_code`). 반복은 다른 키와 같이 그대로 넣는다(Windows 는 넣은 키가
+            // 스스로 반복되지 않는다). Ctrl+Pause 는 실제 키보드처럼 VK_CANCEL 이 되지 않고 Ctrl + VK_PAUSE 로 간다(설계서 Q41).
+            if code == "Pause" {
+                let (scancode, extended) = windows_scancode_for_virtual_key(VK_PAUSE);
+                inputs.push(WindowsInjectedInput::VirtualKey { virtual_key: VK_PAUSE, scancode, extended, up: !*down });
+                return true;
+            }
             let Some(key) = windows_scancode_for_key_code(code) else { return false };
             // `SendInput` 으로 넣은 keydown 은 스스로 반복되지 않는다 — 뷰어가 보낸 반복을 그대로 넣어야 누르고 있는 Backspace 가 이어진다.
             if *repeat && !host_injects_key_repeat(RemoteOs::Windows) {
@@ -143,11 +151,20 @@ fn push_windows_inputs_for_event(event: &RemoteInputEvent, pointer: Option<&Wind
     true
 }
 
-/// 호스트 배열에서 그 가상 키를 내는 (스캔코드, E0 여부). 배열에 없으면 (0, false).
+/// 호스트 배열에서 그 가상 키를 내는 (스캔코드, E0 여부). 배열에 없거나 E0 로 실을 수 없는 스캔코드면 (0, false).
 fn windows_scancode_for_virtual_key(virtual_key: u16) -> (u16, bool) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
-    let prefixed = unsafe { MapVirtualKeyW(u32::from(virtual_key), MAPVK_VK_TO_VSC_EX) };
-    ((prefixed & 0xff) as u16, prefixed & 0xff00 == 0xe000)
+    windows_scancode_of_prefixed(unsafe { MapVirtualKeyW(u32::from(virtual_key), MAPVK_VK_TO_VSC_EX) })
+}
+
+/// `MAPVK_VK_TO_VSC_EX` 의 값(상위 바이트 = 접두) → `KEYBDINPUT` 의 (wScan, EXTENDEDKEY).
+fn windows_scancode_of_prefixed(prefixed: u32) -> (u16, bool) {
+    match prefixed & 0xff00 {
+        0 => ((prefixed & 0xff) as u16, false),
+        0xe000 => ((prefixed & 0xff) as u16, true),
+        // E1(Pause 의 E1 1D): KEYBDINPUT 에는 E1 칸이 없다. 1D 만 실으면 스캔코드를 읽는 앱(원시 입력 · 저수준 훅)에는 왼쪽 Ctrl 로 보인다
+        _ => (0, false),
+    }
 }
 
 /// (넣을 INPUT 들, 바꾸지 못해 버린 이벤트 수). 묶음 크기와 권한은 세션 가드가 먼저 걸렀다(`SessionGuard::inject`).
@@ -296,7 +313,7 @@ mod tests {
     }
 
     fn output_at(left: i32, top: i32, width: u32, height: u32) -> DxgiDisplayOutput {
-        DxgiDisplayOutput { adapter_index: 0, adapter_vendor_id: 0x10DE, output_index: 0, desktop_rect: DesktopPixelRect { left, top, width, height } }
+        DxgiDisplayOutput { adapter_index: 0, adapter_vendor_id: 0x10DE, output_index: 0, desktop_rect: DesktopPixelRect { left, top, width, height }, device_name: [0; 32] }
     }
 
     /// 이 개발기의 배치(M1b 캡쳐 단계 실측): 주 모니터 왼쪽에 내장 패널(원점 음수), 오른쪽에 4K 하나, 아래에 FHD 둘.
@@ -364,6 +381,29 @@ mod tests {
         let release = unsafe { win32_input(&WindowsInjectedInput::VirtualKey { virtual_key: 0x15, scancode: 0x38, extended: true, up: true }).Anonymous.ki };
         // SCANCODE 플래그가 붙으면 wVk 를 무시하고 배열이 스캔코드로 고른 키(한국어가 아닌 배열이면 오른쪽 Alt)가 눌린다
         assert_eq!((release.wVk, release.wScan, release.dwFlags), (0x15, 0x38, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
+    }
+
+    #[test]
+    fn pause_goes_in_as_vk_pause_because_its_e1_scancode_cannot() {
+        let held_pause = RemoteInputEvent::Key { code: "Pause".into(), down: true, repeat: true };
+        let (inputs, dropped) = convert(&[key("Pause", true), held_pause, key("Pause", false)], None);
+        assert_eq!(dropped, 0);
+        // 배열은 VK_PAUSE 를 E1 1D 로 안다 — 실을 수 없는 접두라 스캔코드 칸은 0 이다
+        let pause = |up| WindowsInjectedInput::VirtualKey { virtual_key: 0x13, scancode: 0, extended: false, up };
+        assert_eq!(inputs, [pause(false), pause(false), pause(true)]);
+        let release = unsafe { win32_input(&inputs[2]).Anonymous.ki };
+        assert_eq!((release.wVk, release.wScan, release.dwFlags), (0x13, 0, KEYEVENTF_KEYUP));
+        // 스캔코드 0x45(E0 없음)는 NumLock 이다 — Pause 가 그것으로 가면 안 된다
+        assert!(!inputs.iter().any(|input| matches!(input, WindowsInjectedInput::Key { scancode: 0x45, .. })));
+    }
+
+    #[test]
+    fn prefixed_scancodes_keep_only_what_keybdinput_can_carry() {
+        assert_eq!(windows_scancode_of_prefixed(0x001d), (0x1d, false));
+        assert_eq!(windows_scancode_of_prefixed(0xe038), (0x38, true));
+        // E1 1D(Pause) — 1D 만 남기면 왼쪽 Ctrl 이 된다
+        assert_eq!(windows_scancode_of_prefixed(0xe11d), (0, false));
+        assert_eq!(windows_scancode_of_prefixed(0), (0, false));
     }
 
     #[test]
@@ -568,7 +608,7 @@ mod tests {
     /// 실제 입력을 넣는다 — **사용자가 허락했을 때만** 돌린다:
     /// `cargo test -p gpv-remote-agent -- --ignored --nocapture real_input_reaches`
     /// 맨 위 창 하나를 주 모니터에 만들고 그 창 안으로만 넣는다: 이동 · 왼쪽 클릭(이 클릭으로 창이 전경이 된다) · 휠, 그리고 창이
-    /// 전경이 된 것을 확인한 뒤에만 수식키 둘(왼쪽 Shift · 오른쪽 Ctrl — 다른 창으로 새도 글자가 찍히지 않는 키). 커서는 제자리로 돌린다.
+    /// 전경이 된 것을 확인한 뒤에만 글자를 찍지 않는 키들(왼쪽 Shift · 오른쪽 화살표 · 한/영 두 번 · 오른쪽 Ctrl · Pause). 커서는 제자리로 돌린다.
     #[test]
     #[ignore = "injects real input — run only with the user's go-ahead"]
     fn real_input_reaches_a_window_of_this_test_and_nothing_else() {
@@ -742,6 +782,14 @@ mod tests {
             .map(|(message, virtual_key, detail)| (*message, *virtual_key, (*detail >> 16) & 0xff, (*detail >> 24) & 1))
             .collect();
         assert_eq!(right_control, [(WM_KEYDOWN, 0x11, 0x1d, 1), (WM_KEYUP, 0x11, 0x1d, 1)], "the right Ctrl did not reach the test window as a Ctrl key");
+
+        // Pause — 스캔코드로는 넣을 수 없어 VK_PAUSE 로 간다. 글자를 찍지 않는 키다. 스캔코드 칸은 찍기만 한다(0 이 그대로 오는지 · OS 가 채우는지).
+        seen.clear();
+        injector.inject(&[key("Pause", true), key("Pause", false)]);
+        collect_window_messages(window, &mut seen, |seen| has(seen, WM_KEYUP));
+        println!("  Pause → window got {:?}", key_lines(&seen));
+        let pause: Vec<(u32, usize)> = seen.iter().filter(|(message, _, _)| matches!(*message, WM_KEYDOWN | WM_KEYUP)).map(|(message, virtual_key, _)| (*message, *virtual_key)).collect();
+        assert_eq!(pause, [(WM_KEYDOWN, 0x13), (WM_KEYUP, 0x13)], "Pause did not reach the test window as VK_PAUSE");
 
         drop(test_window);
         let elapsed = started.elapsed();

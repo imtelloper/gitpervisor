@@ -178,7 +178,8 @@ pub fn key_code_is_known(code: &str) -> bool {
 /// — 키를 실제로 넣어 본 것은 아니다): 0x45 → VK_NUMLOCK, E0 45 → 없음.
 /// - `NumLock`: 표는 0xe045(창 메시지가 NumLock 에 확장 비트를 붙여 보여 준다)지만 넣는 값은 E0 없는 0x45 다.
 /// - `Pause`: 표의 0x0045 를 넣으면 **NumLock 이 눌린다.** 실제 Pause 키는 E1 1D 45 를 내는데 `SendInput` 의 스캔코드로는
-///   E1 접두를 넣지 못한다 → None(Windows 호스트에는 Pause 가 전달되지 않는다). 가상 키로 넣는 길은 실기로 정한다.
+///   E1 접두를 넣지 못한다 → None. 스캔코드가 없을 뿐 Windows 호스트에 전달은 된다 — 도우미가 이 키만 가상 키 VK_PAUSE 로
+///   넣는다(agent `inject_windows.rs`).
 pub fn windows_scancode_for_key_code(code: &str) -> Option<WindowsKeyScancode> {
     match code {
         "NumLock" => Some(WindowsKeyScancode { scancode: 0x45, extended: false }),
@@ -220,7 +221,8 @@ mod tests {
 
         let mut without_macos = Vec::new();
         for code in &codes {
-            // Pause 는 SendInput 의 스캔코드로 넣을 수 없는 유일한 키다(`windows_scancode_for_key_code`)
+            // Pause 는 SendInput 의 스캔코드로 넣을 수 없는 유일한 키다(`windows_scancode_for_key_code`) — 도우미가 VK_PAUSE 로 넣는다.
+            // 다른 키가 여기서 빠지면 도우미에 특례가 없어 Windows 호스트에서 버려진다
             assert_eq!(windows_scancode_for_key_code(code).is_some_and(|w| w.scancode != 0), *code != "Pause", "{code}: Windows 값");
             assert!(evdev_keycode_for_key_code(code).is_some_and(|e| e != 0), "{code}: evdev 값이 없다");
             if macos_keycode_for_key_code(code).is_none() {
@@ -274,7 +276,7 @@ mod tests {
         // 표의 값(0xe045 · 0x0045)과 SendInput 이 받는 값이 다른 쌍 — 표대로 넣으면 Pause 가 NumLock 을 누른다
         assert_eq!(scancode("NumLock"), WindowsKeyScancode { scancode: 0x45, extended: false });
         assert_eq!(windows_scancode_for_key_code("Pause"), None);
-        assert!(key_code_is_known("Pause"), "Pause 는 표에는 있다 — Linux 호스트에는 간다");
+        assert!(key_code_is_known("Pause"), "Pause 는 표에 있다 — 호스트 net 이 버리지 않는다(Windows 도우미는 VK_PAUSE 로 넣는다)");
         // 0x45 를 내는 code 는 NumLock 하나뿐이다
         assert!(KEYMAP_ROWS.iter().all(|row| row.0 == "NumLock" || windows_scancode_for_key_code(row.0) != Some(WindowsKeyScancode { scancode: 0x45, extended: false })));
     }
