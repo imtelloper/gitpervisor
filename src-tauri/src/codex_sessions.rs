@@ -1223,6 +1223,8 @@ mod tests {
         LiveTui { pid, start_ms, cwd, resume_id: None }
     }
 
+    // Windows 경로의 같음(대소문자 · `\\?\` · 끝 구분자)을 전제로 짠 벡터다 — cwd_key 는 다른 OS 에서 그 규칙을 쓰지 않는다
+    #[cfg(windows)]
     #[test]
     fn codex_sessions_pick_thread_heuristic() {
         let cwd = r"F:\work";
@@ -1673,6 +1675,7 @@ mod tests {
         assert_eq!(project_prompts(home, r"F:\work").len(), 2, "grown file is re-parsed");
     }
 
+    #[cfg(windows)] // 위와 같은 이유 — Windows 경로 벡터
     #[test]
     fn codex_sessions_newest_rollout_for_cwd_takes_tui_threads_only() {
         let dir = tempfile::tempdir().unwrap();

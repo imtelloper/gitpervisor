@@ -1224,7 +1224,11 @@ mod tests {
         let start = i64::try_from(me.start).unwrap();
         assert!((now - 3600..=now).contains(&start), "시작 {start} / 지금 {now}");
         let exe = std::env::current_exe().unwrap();
-        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let mut name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        // Linux 의 프로세스 이름은 커널의 comm 이라 15바이트에서 잘린다(테스트 exe 는 gitpervisor_lib-<해시>)
+        if cfg!(target_os = "linux") {
+            name.truncate(15);
+        }
         assert!(table.pids_named(|n| n.eq_ignore_ascii_case(&name)).contains(&std::process::id()), "find self by name {name}");
     }
 
