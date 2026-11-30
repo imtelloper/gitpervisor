@@ -255,6 +255,11 @@ function RemoteViewerSession({ bootstrap }: { bootstrap: RemoteViewerBootstrap }
         view={view}
         userPaused={userPaused}
         onTogglePause={() => setUserPaused((p) => !p)}
+        onToggleHangul={
+          controlActive
+            ? () => void ipc.remoteViewerInput([{ t: "hangulToggle" }]).catch((e: unknown) => warnRemoteViewerHotPathFailure("input", e))
+            : undefined
+        }
         onSelectDisplay={(displayId) =>
           void enqueueRemoteViewerCommand("select_display", () => ipc.remoteViewerSelectDisplay(displayId))
         }

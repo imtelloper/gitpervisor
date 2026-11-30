@@ -3375,7 +3375,9 @@ export type RemoteInputEvent =
   /** `n` = DOM `MouseEvent.button`(0 왼쪽 · 1 가운데 · 2 오른쪽 · 3 뒤로 · 4 앞으로). */
   | { t: "button"; n: number; down: boolean }
   /** 휠 한 칸 = 120, 부호는 DOM `WheelEvent` 와 같다(dy > 0 = 아래로). */
-  | { t: "wheel"; dx: number; dy: number };
+  | { t: "wheel"; dx: number; dy: number }
+  /** 툴바의 [한/영] — 키 위치가 아니라 "호스트의 한/영을 바꿔라"(Windows 호스트는 VK_HANGUL). 옛 호스트는 버린다. */
+  | { t: "hangulToggle" };
 
 /** 캡쳐 run 하나의 머리 — 인코더 실행 1회 = run 1개. `avcc` 는 base64. */
 export interface RemoteVideoStreamHeader {

@@ -29,6 +29,10 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globali
 # 디스플레이 열거(ddagrab 의 output_idx · 어댑터 VendorId · 가상 데스크톱 좌표). Graphics_Gdi 는 DXGI_OUTPUT_DESC 의 HMONITOR 타입.
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
 
+# 실제 주입 시험(inject_windows.rs 의 #[ignore])이 툴바 [한/영] 뒤 시험 창의 IME 변환 모드가 바뀌었는지 읽는다 — 시험에서만 쓴다.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_Ime"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

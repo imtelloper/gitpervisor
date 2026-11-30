@@ -158,6 +158,10 @@ pub enum RemoteInputEvent {
     Button { n: u8, down: bool },
     /// 1/120 칸 단위, 부호는 DOM `WheelEvent` 와 같다(dy > 0 = 아래로).
     Wheel { dx: i16, dy: i16 },
+    /// 뷰어 툴바의 [한/영] — 키 위치가 아니라 "호스트의 한/영을 바꿔라"다(§7.2 · §13-Q41). 한/영 키의 `code`(`Lang1` · `AltRight`)와
+    /// 호스트 배열이 맞는 키가 PC 마다 달라서, 물리 키 경로와 따로 둔다. Windows 호스트는 VK_HANGUL 을 넣는다.
+    /// 옛 호스트는 `Unknown` 으로 읽어 버린다.
+    HangulToggle,
     #[serde(other)]
     Unknown,
 }
@@ -169,6 +173,7 @@ impl std::fmt::Debug for RemoteInputEvent {
             Self::Move { .. } => "Move(<redacted>)",
             Self::Button { .. } => "Button(<redacted>)",
             Self::Wheel { .. } => "Wheel(<redacted>)",
+            Self::HangulToggle => "HangulToggle",
             Self::Unknown => "Unknown",
         })
     }
@@ -184,7 +189,7 @@ pub fn retain_injectable_input_events(events: Vec<RemoteInputEvent>) -> (Vec<Rem
         .filter(|event| match event {
             RemoteInputEvent::Key { code, .. } => key_code_is_known(code),
             RemoteInputEvent::Button { n, .. } => *n < MOUSE_BUTTON_COUNT,
-            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } => true,
+            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::HangulToggle => true,
             RemoteInputEvent::Unknown => false,
         })
         .collect();
@@ -402,13 +407,15 @@ mod tests {
         assert!(!format!("{back:?}").contains("4821"));
 
         let input: ViewerToHostMessage = decode_control_frame_body(
-            br#"{"type":"Input","events":[{"t":"key","code":"KeyQ","down":true},{"t":"move","x":65535,"y":0},{"t":"button","n":0,"down":true},{"t":"wheel","dx":0,"dy":-120},{"t":"pen","p":1}]}"#,
+            br#"{"type":"Input","events":[{"t":"key","code":"KeyQ","down":true},{"t":"move","x":65535,"y":0},{"t":"button","n":0,"down":true},{"t":"wheel","dx":0,"dy":-120},{"t":"pen","p":1},{"t":"hangulToggle"}]}"#,
         )
         .unwrap();
         let ViewerToHostMessage::Input { events } = &input else { panic!("Input 이 아니다") };
-        assert_eq!(events.expose().len(), 5);
+        assert_eq!(events.expose().len(), 6);
         assert!(events.expose()[0] == RemoteInputEvent::Key { code: "KeyQ".into(), down: true, repeat: false });
         assert!(events.expose()[4] == RemoteInputEvent::Unknown);
+        assert!(events.expose()[5] == RemoteInputEvent::HangulToggle);
+        assert_eq!(retain_injectable_input_events(events.expose().clone()).0.last(), Some(&RemoteInputEvent::HangulToggle));
         assert!(!format!("{input:?}").contains("KeyQ"));
         assert!(!format!("{:?}", events.expose()).contains("KeyQ"));
 

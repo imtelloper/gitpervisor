@@ -14,6 +14,7 @@ export function RemoteViewerToolbar({
   view,
   userPaused,
   onTogglePause,
+  onToggleHangul,
   onSelectDisplay,
   onDisconnect,
 }: {
@@ -21,6 +22,8 @@ export function RemoteViewerToolbar({
   view: RemoteViewerSessionView;
   userPaused: boolean;
   onTogglePause: () => void;
+  /** 입력이 나갈 때(제어 · 접속 중 · 일시정지 아님)만 준다 — 없으면 버튼을 그리지 않는다. */
+  onToggleHangul?: () => void;
   onSelectDisplay: (displayId: number) => void;
   onDisconnect: () => void;
 }) {
@@ -73,6 +76,18 @@ export function RemoteViewerToolbar({
                 ))}
               </select>
             </label>
+          )}
+          {onToggleHangul && (
+            <button
+              data-gpv="remote-viewer-hangul"
+              title={t.hangulToggleTitle}
+              // 포커스를 canvas 에 둔다 — 버튼이 가져가면 canvas blur 가 눌린 키를 전부 떼고, 다음 타자가 원격으로 안 간다
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onToggleHangul}
+              className={remoteViewerToolBtnCls}
+            >
+              {t.hangulToggle}
+            </button>
           )}
           <button
             data-gpv="remote-viewer-pause"

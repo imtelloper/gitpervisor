@@ -33,7 +33,8 @@ impl PressedKeyLedger {
                     self.mouse_buttons.push(*n);
                 }
             }
-            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::Unknown => {}
+            // HangulToggle 은 누름과 뗌을 한 번에 넣는다 — 눌린 채 남을 것이 없다
+            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::HangulToggle | RemoteInputEvent::Unknown => {}
         }
     }
 

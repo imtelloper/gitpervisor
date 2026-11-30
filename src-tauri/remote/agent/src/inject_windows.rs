@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_HANGUL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON, XBUTTON1, XBUTTON2};
 
@@ -53,6 +53,8 @@ pub(crate) fn windows_pointer_target(outputs: &[DxgiDisplayOutput], display_id: 
 #[cfg_attr(test, derive(Debug))]
 pub(crate) enum WindowsInjectedInput {
     Key { scancode: u16, flags: u32 },
+    /// 가상 키로 넣는 키 — 툴바의 [한/영](VK_HANGUL)뿐이다. 스캔코드는 호스트 배열에서 그 가상 키를 내는 키(없으면 0)다.
+    VirtualKey { virtual_key: u16, scancode: u16, extended: bool, up: bool },
     Mouse { dx: i32, dy: i32, mouse_data: i32, flags: u32 },
 }
 
@@ -120,9 +122,25 @@ fn push_windows_inputs_for_event(event: &RemoteInputEvent, pointer: Option<&Wind
                 inputs.push(mouse(MOUSEEVENTF_HWHEEL, i32::from(*dx)));
             }
         }
+        RemoteInputEvent::HangulToggle => {
+            // 스캔코드로는 넣지 않는다 — 한/영이 어느 스캔코드인지는 배열마다 다르다(이 개발기: 0x72 는 모르고 E0 38 이 한/영).
+            // 가상 키 VK_HANGUL 은 배열과 무관하게 한국어 IME 가 토글로 받는다. 누름과 뗌을 같은 묶음에 넣어 눌린 채 남지 않는다.
+            // 실제 키보드처럼 그 가상 키를 내는 스캔코드를 같이 싣는다(이 배열: E0 38) — 창이 받는 메시지가 물리 한/영 키와 같아진다
+            // (2026-11-30 실기: keydown VK_PROCESSKEY · keyup VK_HANGUL, IME 가 한↔영 토글). 스캔코드 0 이 실패하는지는 재지 않았다.
+            let (scancode, extended) = windows_scancode_for_virtual_key(VK_HANGUL);
+            inputs.push(WindowsInjectedInput::VirtualKey { virtual_key: VK_HANGUL, scancode, extended, up: false });
+            inputs.push(WindowsInjectedInput::VirtualKey { virtual_key: VK_HANGUL, scancode, extended, up: true });
+        }
         RemoteInputEvent::Unknown => return false,
     }
     true
+}
+
+/// 호스트 배열에서 그 가상 키를 내는 (스캔코드, E0 여부). 배열에 없으면 (0, false).
+fn windows_scancode_for_virtual_key(virtual_key: u16) -> (u16, bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
+    let prefixed = unsafe { MapVirtualKeyW(u32::from(virtual_key), MAPVK_VK_TO_VSC_EX) };
+    ((prefixed & 0xff) as u16, prefixed & 0xff00 == 0xe000)
 }
 
 /// (넣을 INPUT 들, 바꾸지 못해 버린 이벤트 수). 묶음 크기와 권한은 세션 가드가 먼저 걸렀다(`SessionGuard::inject`).
@@ -136,6 +154,11 @@ fn win32_input(input: &WindowsInjectedInput) -> INPUT {
     match *input {
         // wVk 는 0 이다 — SCANCODE 면 OS 가 호스트의 자판 배열로 가상 키를 정한다(한/영 · 한글 조합은 호스트의 IME 가 한다).
         WindowsInjectedInput::Key { scancode, flags } => INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: scancode, dwFlags: flags, time: 0, dwExtraInfo: 0 } } },
+        WindowsInjectedInput::VirtualKey { virtual_key, scancode, extended, up } => {
+            // SCANCODE 플래그는 주지 않는다 — 주면 wVk 를 무시하고 배열이 스캔코드에서 가상 키를 다시 고른다
+            let flags = if up { KEYEVENTF_KEYUP } else { 0 } | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: virtual_key, wScan: scancode, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+        }
         WindowsInjectedInput::Mouse { dx, dy, mouse_data, flags } => {
             // mouseData 는 DWORD 지만 휠에서는 부호 있는 값이다 — 비트 그대로 옮긴다.
             INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: mouse_data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
@@ -304,6 +327,20 @@ mod tests {
         assert_eq!(scancode("MetaLeft", true), (0x5b, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
         // 한/영 — 글자가 아니라 키 자리를 넣는다(조합은 호스트의 IME 가 한다)
         assert_eq!(scancode("Lang1", true), (0x72, KEYEVENTF_SCANCODE));
+    }
+
+    #[test]
+    fn the_toolbar_hangul_toggle_goes_in_as_a_vk_hangul_press_and_release() {
+        let (inputs, dropped) = convert(&[RemoteInputEvent::HangulToggle], None);
+        assert_eq!(dropped, 0);
+        let (scancode, extended) = windows_scancode_for_virtual_key(0x15);
+        assert_eq!(
+            inputs,
+            [WindowsInjectedInput::VirtualKey { virtual_key: 0x15, scancode, extended, up: false }, WindowsInjectedInput::VirtualKey { virtual_key: 0x15, scancode, extended, up: true }]
+        );
+        let release = unsafe { win32_input(&WindowsInjectedInput::VirtualKey { virtual_key: 0x15, scancode: 0x38, extended: true, up: true }).Anonymous.ki };
+        // SCANCODE 플래그가 붙으면 wVk 를 무시하고 배열이 스캔코드로 고른 키(한국어가 아닌 배열이면 오른쪽 Alt)가 눌린다
+        assert_eq!((release.wVk, release.wScan, release.dwFlags), (0x15, 0x38, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
     }
 
     #[test]
@@ -515,8 +552,8 @@ mod tests {
         use windows_sys::Win32::Foundation::{HWND, POINT};
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, PeekMessageW, RegisterClassW, SetCursorPos, ShowWindow,
-            UnregisterClassW, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSW, WS_EX_TOOLWINDOW,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, PeekMessageW, RegisterClassW, SetCursorPos, ShowWindow, TranslateMessage,
+            UnregisterClassW, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSW, WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST, WS_POPUP,
         };
 
@@ -549,7 +586,11 @@ mod tests {
                     if message.hwnd == window {
                         seen.push((message.message, message.wParam, message.lParam));
                     }
-                    unsafe { DispatchMessageW(&message) };
+                    // 실제 앱의 루프처럼 TranslateMessage 를 거친다 — IME 는 VK_PROCESSKEY 로 가로챈 키를 여기서 처리한다(한/영 토글 포함).
+                    unsafe {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -634,6 +675,38 @@ mod tests {
         collect_window_messages(window, &mut seen, |seen| key_messages(seen, WM_KEYUP).len() >= 2);
         assert_eq!(key_messages(&seen, WM_KEYDOWN), [(0x2a, 0), (0x4d, 1)]);
         assert_eq!(key_messages(&seen, WM_KEYUP), [(0x2a, 0), (0x4d, 1)]);
+
+        // 툴바 [한/영](VK_HANGUL) — 이 창의 IME 변환 모드에서 한글(NATIVE) 비트가 뒤집히는지 본다. 두 번 넣어 처음 상태로 돌린다.
+        let hangul_mode = || unsafe {
+            use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmGetConversionStatus, ImmReleaseContext, IME_CMODE_NATIVE};
+            let context = ImmGetContext(window);
+            assert!(!context.is_null(), "the test window has no IME context — the Hangul toggle cannot be checked on this machine");
+            let (mut conversion, mut sentence) = (0, 0);
+            let read = ImmGetConversionStatus(context, &mut conversion, &mut sentence);
+            ImmReleaseContext(window, context);
+            assert_ne!(read, 0, "the IME conversion mode was not read");
+            conversion & IME_CMODE_NATIVE != 0
+        };
+        let key_lines = |seen: &[(u32, usize, isize)]| -> Vec<String> {
+            seen.iter()
+                .filter(|(message, _, _)| matches!(*message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP))
+                .map(|(message, virtual_key, detail)| format!("0x{message:04x} vk=0x{virtual_key:02x} scan=0x{:02x} ext={}", (*detail >> 16) & 0xff, (*detail >> 24) & 1))
+                .collect()
+        };
+        let hangul_before = hangul_mode();
+        println!("  VK_HANGUL goes in with scancode/E0 {:?}", windows_scancode_for_virtual_key(VK_HANGUL));
+        for expected in [!hangul_before, hangul_before] {
+            seen.clear();
+            injector.inject(&[RemoteInputEvent::HangulToggle]);
+            let flipped_at = Instant::now() + STEP_TIMEOUT;
+            while hangul_mode() != expected && Instant::now() < flipped_at {
+                collect_window_messages(window, &mut seen, |_| false);
+            }
+            // 판정보다 먼저 찍는다 — 빨갛게 끝나도 창이 무엇을 받았는지 남아야 원인을 가른다
+            println!("  Hangul toggle → window got {:?}, Hangul mode now {} (want {expected})", key_lines(&seen), hangul_mode());
+            assert_eq!(hangul_mode(), expected, "the toolbar Hangul toggle did not switch the IME of the test window (Hangul mode before: {hangul_before})");
+        }
+        println!("  toolbar Hangul toggle switched the IME and back (Hangul mode before: {hangul_before})");
 
         seen.clear();
         injector.inject(&[key("ControlRight", true), key("ControlRight", false)]);
