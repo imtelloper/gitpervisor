@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "gitpervisor"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
