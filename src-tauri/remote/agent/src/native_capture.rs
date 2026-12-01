@@ -159,15 +159,8 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
     match (request.source, request.encoder) {
         #[cfg(feature = "fake-agent")]
         (NativeCaptureSource::TestPattern, NativeCaptureEncoder::OpenH264) => {
-            let mut encoder = match crate::h264_openh264::OpenH264ScreenEncoder::open(request.width, request.height, request.fps, request.max_kbps) {
-                Ok(encoder) => encoder,
-                Err(problem) => {
-                    agent_log!("capture: {problem}");
-                    return CAPTURE_EXIT_ENCODER_OPEN_FAILED;
-                }
-            };
             let mut source = crate::capture_test_pattern::TestPatternSource::new(request.width, request.height);
-            stream_frames_as_flv(&mut source, &mut encoder, request.fps, &mut std::io::stdout().lock())
+            run_bgra_capture_with_openh264(&mut source, &request, std::io::stdout().lock())
         }
         (source, encoder) => {
             agent_log!("capture: source {source:?} with encoder {} is not in this build", encoder.name());
@@ -176,75 +169,113 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
     }
 }
 
-/// fps 간격으로 한 장씩 인코딩해 FLV 로 쓴다. 첫 SPS/PPS 로 파일 머리 + avcC 태그를 한 번 쓰고, 그 뒤로는 프레임 태그만 —
-/// 건너뛴 장(빈 출력)은 태그를 쓰지 않는다. 쓰기가 실패하면(부모가 파이프를 닫음) 조용히 `CAPTURE_EXIT_OK` 로 끝난다.
-/// 원본은 지금 시험 무늬 하나다 — N2 · N3 의 원본이 들어올 때 받는 모양을 넓힌다.
-#[cfg(feature = "fake-agent")]
-fn stream_frames_as_flv(
-    source: &mut crate::capture_test_pattern::TestPatternSource,
-    encoder: &mut crate::h264_openh264::OpenH264ScreenEncoder,
-    fps: u32,
-    output: &mut impl std::io::Write,
-) -> i32 {
-    use std::time::{Duration, Instant};
+/// BGRA 프레임을 내는 캡쳐 원본 — 시험 무늬 · X11 · Windows 의 CPU 경로가 구현한다.
+// 실제 원본(N2 · N3)이 채울 때까지 가짜 모드만 쓴다.
+#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+pub(crate) trait CaptureBgraSource {
+    /// `wait_until` 까지 새 그림을 기다린다.
+    /// Ok(Some(bgra)) = 내보낼 크기(`--size`)의 BGRA 한 장(행 간격 = 폭 × 4), Ok(None) = 그때까지 화면이 바뀌지 않았다(아무것도 내지 않는다),
+    /// Err(code) = 그 종료 코드로 캡쳐를 끝낸다.
+    fn next_frame(&mut self, wait_until: std::time::Instant) -> Result<Option<&[u8]>, i32>;
+}
 
-    use gpv_remote_core::avc::{annexb_access_unit_to_avcc, avcc_from_parameter_sets};
-    use gpv_remote_core::flv::{flv_avc_config_tag, flv_avc_frame_tag, flv_file_header};
-    use gpv_remote_core::wire::VIDEO_FRAME_MAX_BYTES;
+/// 인코더가 낸 액세스 유닛(Annex B)을 FLV 로 쓴다 — 첫 SPS/PPS 로 파일 머리 + avcC 태그를 한 번, 그 뒤로는 프레임 태그만.
+// 실제 원본(N2 · N3)이 채울 때까지 가짜 모드만 쓴다.
+#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+pub(crate) struct FlvStreamWriter<W: std::io::Write> {
+    output: W,
+    wrote_config: bool,
+}
 
-    let frame_interval = Duration::from_secs(1) / fps;
-    let started = Instant::now();
-    let mut next_frame_at = started;
-    let mut wrote_config = false;
-    loop {
-        let now = Instant::now();
-        if next_frame_at > now {
-            std::thread::sleep(next_frame_at - now);
-        }
-        // 한 장이 간격보다 오래 걸렸으면 밀린 장을 몰아 내지 않고 지금부터 다시 센다.
-        next_frame_at = (next_frame_at + frame_interval).max(Instant::now());
-        // FLV 타임스탬프는 32비트 ms 다 — 49일 뒤에는 되돌아간다(파서도 같은 폭이다).
-        let ts_ms = started.elapsed().as_millis() as u32;
-        let unit = match encoder.encode_bgra(source.next_frame(), ts_ms) {
-            Ok(annexb) => annexb_access_unit_to_avcc(annexb),
-            Err(problem) => {
-                agent_log!("capture: {problem}");
-                return CAPTURE_EXIT_ENCODE_FAILED;
-            }
-        };
+#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+impl<W: std::io::Write> FlvStreamWriter<W> {
+    pub(crate) fn new(output: W) -> Self {
+        Self { output, wrote_config: false }
+    }
+
+    /// 빈 유닛(건너뛴 장)은 아무것도 쓰지 않는다. Err(code) = 그 종료 코드로 끝낸다 — 파이프가 닫힌 것은 `CAPTURE_EXIT_OK`.
+    pub(crate) fn write_access_unit(&mut self, annexb: &[u8], ts_ms: u32) -> Result<(), i32> {
+        use gpv_remote_core::avc::{annexb_access_unit_to_avcc, avcc_from_parameter_sets};
+        use gpv_remote_core::flv::{flv_avc_config_tag, flv_avc_frame_tag, flv_file_header};
+        use gpv_remote_core::wire::VIDEO_FRAME_MAX_BYTES;
+
+        let unit = annexb_access_unit_to_avcc(annexb);
         let mut chunk = Vec::new();
-        if !wrote_config {
+        if !self.wrote_config {
             match (&unit.sps, &unit.pps) {
                 (Some(sps), Some(pps)) => {
                     let Some(avcc) = avcc_from_parameter_sets(sps, pps) else {
                         agent_log!("capture: the encoder's SPS ({} bytes) and PPS ({} bytes) do not fit an avcC", sps.len(), pps.len());
-                        return CAPTURE_EXIT_ENCODE_FAILED;
+                        return Err(CAPTURE_EXIT_ENCODE_FAILED);
                     };
                     chunk = flv_file_header();
                     chunk.extend(flv_avc_config_tag(&avcc));
-                    wrote_config = true;
+                    self.wrote_config = true;
                 }
-                _ if unit.avcc_frame.is_empty() => continue,
+                _ if unit.avcc_frame.is_empty() => return Ok(()),
                 _ => {
                     agent_log!("capture: the encoder's first frame carries no SPS/PPS");
-                    return CAPTURE_EXIT_ENCODE_FAILED;
+                    return Err(CAPTURE_EXIT_ENCODE_FAILED);
                 }
             }
         }
         if unit.avcc_frame.len() > VIDEO_FRAME_MAX_BYTES {
             // net 의 FLV 파서가 이 태그에서 스트림을 끊는다 — 보내지 않고 끝내 감독 루프가 다시 띄우게 한다.
             agent_log!("capture: an encoded frame of {} bytes exceeds the {VIDEO_FRAME_MAX_BYTES} byte limit", unit.avcc_frame.len());
-            return CAPTURE_EXIT_ENCODE_FAILED;
+            return Err(CAPTURE_EXIT_ENCODE_FAILED);
         }
         if !unit.avcc_frame.is_empty() {
             chunk.extend(flv_avc_frame_tag(unit.keyframe, ts_ms, &unit.avcc_frame));
         }
         if chunk.is_empty() {
-            continue;
+            return Ok(());
         }
         // Rust 의 stdout 은 파이프여도 줄 단위로 모은다 — 프레임마다 밀어내야 감독 루프의 첫 프레임 기한 안에 닿는다.
-        if output.write_all(&chunk).and_then(|()| output.flush()).is_err() {
-            return CAPTURE_EXIT_OK;
+        // 쓰기가 실패하면(부모가 파이프를 닫음) 조용히 정상 끝이다.
+        self.output.write_all(&chunk).and_then(|()| self.output.flush()).map_err(|_| CAPTURE_EXIT_OK)
+    }
+}
+
+/// BGRA 원본을 OpenH264 로 인코딩해 FLV 로 낸다. 한 장을 낸 뒤 1/fps 가 지나기 전에는 다음 장을 청하지 않는다.
+// 실제 원본(N2 · N3)이 채울 때까지 가짜 모드만 쓴다.
+#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource, request: &NativeCaptureArgs, output: impl std::io::Write) -> i32 {
+    use std::time::{Duration, Instant};
+
+    let mut encoder = match crate::h264_openh264::OpenH264ScreenEncoder::open(request.width, request.height, request.fps, request.max_kbps) {
+        Ok(encoder) => encoder,
+        Err(problem) => {
+            agent_log!("capture: {problem}");
+            return CAPTURE_EXIT_ENCODER_OPEN_FAILED;
+        }
+    };
+    let mut writer = FlvStreamWriter::new(output);
+    let frame_interval = Duration::from_secs(1) / request.fps;
+    let started = Instant::now();
+    let mut earliest = started;
+    loop {
+        let now = Instant::now();
+        if earliest > now {
+            std::thread::sleep(earliest - now);
+        }
+        let bgra = match source.next_frame(Instant::now() + Duration::from_secs(1)) {
+            Ok(Some(bgra)) => bgra,
+            Ok(None) => continue,
+            Err(code) => return code,
+        };
+        // 한 장이 간격보다 오래 걸려도 밀린 장을 몰아 내지 않는다 — 낸 시각부터 다시 센다.
+        earliest = Instant::now() + frame_interval;
+        // FLV 타임스탬프는 32비트 ms 다 — 49일 뒤에는 되돌아간다(파서도 같은 폭이다).
+        let ts_ms = started.elapsed().as_millis() as u32;
+        let annexb = match encoder.encode_bgra(bgra, ts_ms) {
+            Ok(annexb) => annexb,
+            Err(problem) => {
+                agent_log!("capture: {problem}");
+                return CAPTURE_EXIT_ENCODE_FAILED;
+            }
+        };
+        if let Err(code) = writer.write_access_unit(annexb, ts_ms) {
+            return code;
         }
     }
 }
@@ -363,11 +394,11 @@ mod tests {
         use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
         const FPS: u32 = 30;
         let (width, height) = (640, 360);
-        let mut encoder = crate::h264_openh264::OpenH264ScreenEncoder::open(width, height, FPS, 1500).unwrap();
+        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: FPS, max_kbps: 1500 };
         let mut source = crate::capture_test_pattern::TestPatternSource::new(width, height);
         let mut pipe = ClosingPipe { written: Vec::new(), writes_left: 10 };
         let started = Instant::now();
-        assert_eq!(stream_frames_as_flv(&mut source, &mut encoder, FPS, &mut pipe), CAPTURE_EXIT_OK);
+        assert_eq!(run_bgra_capture_with_openh264(&mut source, &request, &mut pipe), CAPTURE_EXIT_OK);
         // 열 번의 쓰기는 fps 간격이다 — 인코더가 낼 수 있는 만큼 쏟아내지 않는다
         assert!(started.elapsed() >= Duration::from_millis(9 * 1000 / u64::from(FPS) - 20), "{:?}", started.elapsed());
 
@@ -390,5 +421,46 @@ mod tests {
         for (_, _, data) in &frames {
             check_avcc_frame_carries_no_parameter_sets(data, shape.nal_length_bytes).unwrap();
         }
+    }
+
+    /// 쓰기가 늘 실패하는 출력 — 부모가 파이프를 닫은 뒤.
+    struct BrokenOutput;
+
+    impl std::io::Write for BrokenOutput {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_flv_writer_writes_the_head_once_skips_empty_units_and_ends_quietly_on_a_closed_pipe() {
+        use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
+        // SPS · PPS · IDR 조각 하나, 그리고 SPS/PPS 없는 P 조각
+        let idr: &[u8] = &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0xda, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00];
+        let p_frame: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x04];
+        let mut writer = FlvStreamWriter::new(Vec::new());
+        assert_eq!(writer.write_access_unit(&[], 0), Ok(()));
+        assert!(writer.output.is_empty(), "an empty unit before the head writes nothing");
+        assert_eq!(writer.write_access_unit(idr, 0), Ok(()));
+        assert_eq!(&writer.output[..3], b"FLV");
+        let after_head = writer.output.len();
+        assert_eq!(writer.write_access_unit(&[], 33), Ok(()));
+        assert_eq!(writer.output.len(), after_head, "an empty unit writes nothing");
+        assert_eq!(writer.write_access_unit(p_frame, 33), Ok(()));
+        let mut parser = FlvVideoParser::new();
+        parser.feed(&writer.output);
+        let (mut configs, mut frames) = (0, 0);
+        while let Some(item) = parser.next_item().unwrap() {
+            match item {
+                FlvVideoItem::AvcConfig(_) => configs += 1,
+                FlvVideoItem::Frame { .. } => frames += 1,
+            }
+        }
+        assert_eq!((configs, frames), (1, 2), "avcC once, then one tag per non-empty unit");
+        assert_eq!(FlvStreamWriter::new(BrokenOutput).write_access_unit(idr, 0), Err(CAPTURE_EXIT_OK));
     }
 }

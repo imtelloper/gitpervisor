@@ -28,6 +28,14 @@ impl TestPatternSource {
     }
 }
 
+// 기다리지 않는다 — 장 사이 간격은 `run_bgra_capture_with_openh264` 의 루프가 맞춘다. 같은 이름의 고유 메서드가 먼저 불리므로
+// `next_frame()` 호출처(테스트)는 그대로다.
+impl crate::native_capture::CaptureBgraSource for TestPatternSource {
+    fn next_frame(&mut self, _wait_until: std::time::Instant) -> Result<Option<&[u8]>, i32> {
+        Ok(Some(TestPatternSource::next_frame(self)))
+    }
+}
+
 /// 색상환 위의 자리 `position / span` 의 채도 · 명도 최대 색(B, G, R).
 fn hue_bgr(position: usize, span: usize) -> [u8; 3] {
     let scaled = position * 6 * 255 / span.max(1);

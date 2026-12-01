@@ -349,6 +349,8 @@ fn viewer_window_sink(webview: &tauri::Webview, to_window: Channel<Response>) ->
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewerWindowMessageKind {
     State,
+    /// 끊김(Disconnected) — 마지막 상태이고, 이 뒤로 그 접속은 다른 Channel 로 갈아탈 수 없다.
+    Ended,
     Displays,
     Other,
 }
@@ -361,16 +363,20 @@ struct ViewerWindowLink {
     last_displays: Option<Vec<u8>>,
     /// 탭을 새 창으로 옮기는 중이다 — 새 창이 붙기 전에 옛 창이 닫혀 보내기가 실패해도 세션을 끝내지 않는다(그 사이 것은 버린다).
     moving: bool,
+    /// 창에 끊김을 보냈다. 뷰어 net 은 그 뒤 엔드포인트를 닫느라 ~1초 더 살아 있다 — 그 사이의 [다시 접속]이 이 접속에 갈아타면
+    /// 새 시도는 끊김만 다시 받고 호스트에는 아무것도 가지 않는다(2026-12-01 e2e 74). 이 락 아래에서 판정해야 보내기와 엇갈리지 않는다.
+    ended: bool,
 }
 
 impl ViewerWindowLink {
     fn new(sink: ViewerWindowSink) -> Self {
-        Self { sink, last_state: None, last_displays: None, moving: false }
+        Self { sink, last_state: None, last_displays: None, moving: false, ended: false }
     }
 
     fn send(&mut self, bytes: Vec<u8>, kind: ViewerWindowMessageKind) -> bool {
         match kind {
             ViewerWindowMessageKind::State => (self.last_state, self.last_displays) = (Some(bytes.clone()), None),
+            ViewerWindowMessageKind::Ended => (self.last_state, self.last_displays, self.ended) = (Some(bytes.clone()), None, true),
             ViewerWindowMessageKind::Displays => self.last_displays = Some(bytes.clone()),
             ViewerWindowMessageKind::Other => {}
         }
@@ -812,6 +818,7 @@ fn send_to_viewer_window(to_window: &Channel<Response>, bytes: Vec<u8>) -> bool 
 
 fn send_viewer_link_message(to_window: &mut impl FnMut(Vec<u8>, ViewerWindowMessageKind) -> bool, message: &ViewerNetToGuiMessage) -> bool {
     let kind = match message {
+        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { .. } } => ViewerWindowMessageKind::Ended,
         ViewerNetToGuiMessage::State { .. } => ViewerWindowMessageKind::State,
         ViewerNetToGuiMessage::Displays { .. } => ViewerWindowMessageKind::Displays,
         _ => ViewerWindowMessageKind::Other,
@@ -988,8 +995,13 @@ fn write_viewer_net_input(mut stdin: ChildStdin, from_window: mpsc::Receiver<Vec
 /// 살아 있는 세션의 받는 곳을 새 창(의 새 Channel)으로 바꾼다 — 접속 · 승인은 그대로다. 그 창은 이 세션이 어디까지 왔는지 모르므로
 /// 마지막 상태를 먼저 보내고, 영상은 새 캡쳐 run(키프레임부터)을 청한다(창의 디코더 복구와 같은 pause → resume — 연결 전이면 뷰어
 /// net 이 둘 다 버린다). 옛 창이 끝냈다고 돌려주지 않은 몫은 셈에서 뺀다. 돌려주는 값: 옛 받는 곳(그 창의 큐를 치울지는 부른 쪽이 본다).
-fn rebind_viewer_net_session(session: &ViewerNetSession, sink: ViewerWindowSink) -> ViewerWindowSink {
+/// 끊김이 이미 창에 갔으면 None — 갈아타지 않는다(부른 쪽이 새로 건다).
+fn rebind_viewer_net_session(session: &ViewerNetSession, sink: ViewerWindowSink) -> Option<ViewerWindowSink> {
     let mut window = session.window();
+    if window.ended {
+        log::info!("[remote-viewer] session #{} (connect #{}) already ended — not rebinding it to {}", session.session_id, session.connect_seq, sink.label);
+        return None;
+    }
     let previous = std::mem::replace(&mut window.sink, sink);
     window.moving = false;
     session.video.forget_unfinished();
@@ -1008,11 +1020,13 @@ fn rebind_viewer_net_session(session: &ViewerNetSession, sink: ViewerWindowSink)
         }
     }
     log::info!("[remote-viewer] session #{} now reaches {} (was {})", session.session_id, session.window().sink.label, previous.label);
-    previous
+    Some(previous)
 }
 
 /// 그 탭의 접속을 시작하고 곧바로 돌아온다 — 이후 진행은 `to_window` 로 간다. 그 탭의 접속이 이미 살아 있으면(새 창으로 옮겼다 ·
-/// 창이 리로드됐다) 새로 걸지 않고 받는 곳만 이 Channel 로 바꾼다 — 승인을 다시 받지 않는다.
+/// 창이 리로드됐다) 새로 걸지 않고 받는 곳만 이 Channel 로 바꾼다 — 승인을 다시 받지 않는다. 끝이 정해진 접속(끊김이 창에 갔다 ·
+/// 끝내는 중)은 뷰어 net 이 아직 떠 있어도 살아 있는 것이 아니다 — 그것을 끝내고 새로 건다. 판정은 창이 보낸 의도가 아니라 접속의
+/// 상태로 한다(창은 남의 접속이나 끝난 접속을 붙잡아 둘 수 없다).
 ///
 /// 뷰어 창만, 그 탭의 주인 창만 부를 수 있다: 접속이 끝나면 **그 창 몫의 Tauri 큐를 버리는데**(다른 탭이 쓰지 않을 때), 그 창에 다른
 /// Channel(메인 창이라면 터미널 출력)이 있으면 그것들이 멎는다. 뷰어 창의 큰 Channel 메시지는 탭들의 접속 몫뿐이다(창 알림은 작다).
@@ -1032,8 +1046,9 @@ pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_wi
         link.connects_begun += 1;
         let connect_seq = link.connects_begun;
         let tab = link.tab_owned_by(session_id, &window)?;
-        if let Some(live) = tab.net.as_ref().filter(|net| !net.video.is_ending()) {
-            let previous_sink = rebind_viewer_net_session(live, viewer_window_sink(&webview, to_window));
+        // Channel 의 복제는 같은 받는 곳을 가리킨다 — 갈아타지 못하면(끝난 접속) 원본으로 새로 건다
+        let rebound = tab.net.as_ref().filter(|net| !net.video.is_ending()).and_then(|live| rebind_viewer_net_session(live, viewer_window_sink(&webview, to_window.clone())));
+        if let Some(previous_sink) = rebound {
             // 옛 창이 이미 닫혔으면 그 몫을 가져갈 페이지가 없다 — 그 창을 쓰는 접속이 더 없을 때만 치운다
             if previous_sink.label != window && !link.window_queue_in_use(&previous_sink.label, None) {
                 log_discarded_viewer_window_queue((previous_sink.discard_queue)(), session_id, connect_seq);
@@ -1810,7 +1825,7 @@ mod tests {
             assert!(window.send(vec![2, 1, 0, 0, 0, 0, 0xBB], ViewerWindowMessageKind::Other));
         }
 
-        let previous = rebind_viewer_net_session(&session, recording_sink("remote-viewer-test-new", true, new_sent.clone(), Arc::default()));
+        let previous = rebind_viewer_net_session(&session, recording_sink("remote-viewer-test-new", true, new_sent.clone(), Arc::default())).expect("a live session is rebound");
         assert_eq!(previous.label, "remote-viewer-test-old");
         let replayed = [connected, displays(3)];
         assert_eq!(*new_sent.lock().unwrap_or_else(|e| e.into_inner()), replayed, "새 창은 마지막 상태와 그 뒤의 모니터 목록부터 받는다");
@@ -1825,6 +1840,28 @@ mod tests {
         window.sink = recording_sink("remote-viewer-test-new", false, new_sent.clone(), Arc::default());
         assert!(!window.send(vec![2, 1, 0, 0, 0, 0, 0xCC], ViewerWindowMessageKind::Other));
         drop(window);
+        end_viewer_net_session(session);
+    }
+
+    /// 호스트가 끊어(Bye) 창에 끊김이 간 뒤, 뷰어 net 이 엔드포인트를 닫느라(~1초) 아직 살아 있는 사이에 [다시 접속]이 오면 새 접속이다.
+    /// 갈아타면 새 시도의 Channel 은 끝난 접속의 끊김만 다시 받고 호스트에는 아무것도 가지 않는다(2026-12-01 e2e 74 "다시 접속 → 승인 모달").
+    #[test]
+    fn a_session_whose_end_reached_the_window_is_not_rebound_while_its_net_is_still_exiting() {
+        let (old_sent, new_sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (session, from_gui) = test_session(u64::MAX - 51, recording_sink("remote-viewer-test-bye", true, old_sent.clone(), Arc::default()));
+        let host_stopped = ViewerNetToGuiMessage::State {
+            state: RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Bye { reason: gpv_remote_core::wire::RemoteSessionEndReason::HostStopped } },
+        };
+        assert!(send_viewer_link_message(&mut |bytes, kind| session.window().send(bytes, kind), &host_stopped));
+        assert_eq!(old_sent.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        // 읽기 스레드는 아직 net 의 EOF 를 못 봤다 — 끝내기가 시작되지 않았다
+        assert!(!session.video.is_ending());
+
+        let rebound = rebind_viewer_net_session(&session, recording_sink("remote-viewer-test-retry", true, new_sent.clone(), Arc::default()));
+        assert!(rebound.is_none(), "끝이 창에 간 접속을 다시 접속 시도에 갈아태웠다");
+        assert!(new_sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "새 시도의 Channel 이 끝난 접속의 메시지를 받았다");
+        assert_eq!(from_gui.try_iter().count(), 0, "끝난 접속의 net 에 새 run 을 청했다");
+        assert_eq!(session.window().sink.label, "remote-viewer-test-bye");
         end_viewer_net_session(session);
     }
 
