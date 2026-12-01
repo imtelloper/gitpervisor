@@ -598,8 +598,7 @@ async fn run_host_session(
                         video.abandon_run();
                         (Ok(()), Ok(()))
                     }
-                    // 청하지 않은 SessionEnded = 도우미가 스스로 세션을 끝냈다(마지막 인코더 후보까지 실패 · 세션 배너의 [끊기] ·
-                    // 배너를 복구하지 못함).
+                    // 청하지 않은 SessionEnded = 도우미가 스스로 세션을 끝냈다(마지막 인코더 후보까지 실패 · 종료 신호 · 패닉).
                     // 사유는 도우미가 실어 보낸다 — 여기서 추정하지 않는다
                     Some(HostAgentEvent::Message(AgentToNetMessage::SessionEnded { reason, .. })) => {
                         let reason = session_end_reason_reported_by_agent(reason);

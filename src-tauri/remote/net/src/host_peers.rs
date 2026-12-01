@@ -7,7 +7,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use gpv_remote_core::host_address::{decode_viewer_id, validate_relay_urls, ENDPOINT_ID_BYTES};
-use gpv_remote_core::host_control_messages::RemoteHostPeer;
+use gpv_remote_core::host_control_messages::{RemoteHostPeer, DEFAULT_HOST_RELAY_URLS};
 use serde::{Deserialize, Serialize};
 
 pub const HOST_CONFIG_FILE_NAME: &str = "host.json";
@@ -37,6 +37,10 @@ pub struct HostConfigFile {
 }
 
 impl HostConfigFile {
+    pub fn never_enabled() -> Self {
+        Self { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect(), ..Self::default() }
+    }
+
     pub fn peer_index_of_key(&self, viewer_key: &[u8; ENDPOINT_ID_BYTES]) -> Option<usize> {
         self.peers.iter().position(|record| decode_viewer_id(&record.peer.viewer_id).as_ref() == Ok(viewer_key))
     }
@@ -59,13 +63,13 @@ impl HostStateDir {
         std::fs::create_dir_all(&self.dir)
     }
 
-    /// 파일이 없으면 한 번도 켠 적 없는 것 — 기본값(꺼짐 · 릴레이 없음 · 기기 없음).
+    /// 파일이 없으면 한 번도 켠 적 없는 것 — 기본값(꺼짐 · 기본 릴레이 · 기기 없음).
     /// 손으로 고친 파일의 릴레이 URL·뷰어 ID 가 규칙 밖이면 통째로 거절한다: 일부만 읽으면 지운 적 없는 기기가 사라져 보인다.
     pub fn load_config(&self) -> io::Result<HostConfigFile> {
         let path = self.file(HOST_CONFIG_FILE_NAME);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HostConfigFile::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HostConfigFile::never_enabled()),
             Err(e) => return Err(e),
         };
         let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {what}", path.display()));
@@ -113,7 +117,7 @@ mod tests {
     fn config_round_trips_and_a_missing_file_means_never_enabled() {
         let dir = scratch_state_dir("peers");
         let store = HostStateDir::new(dir.clone());
-        assert_eq!(store.load_config().unwrap(), HostConfigFile::default());
+        assert_eq!(store.load_config().unwrap(), HostConfigFile::never_enabled());
         assert!(!store.load_config().unwrap().enabled);
 
         let key = [7u8; ENDPOINT_ID_BYTES];
@@ -121,7 +125,7 @@ mod tests {
             enabled: true,
             relay_urls: vec!["https://relay.example.com".into()],
             peers: vec![HostPeerRecord {
-                peer: RemoteHostPeer { viewer_id: encode_viewer_id(&key), name: "desk".into(), allow_control: true, added_at_ms: 5, last_connected_at_ms: None },
+                peer: RemoteHostPeer { viewer_id: encode_viewer_id(&key), name: "desk".into(), allow_control: true, added_at_ms: 5, last_connected_at_ms: None, auto_approve: false },
                 control_granted_before: false,
             }],
         };

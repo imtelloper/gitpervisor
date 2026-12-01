@@ -86,10 +86,12 @@ function RemoteHostApprovalCard({ request }: { request: RemoteHostApprovalReques
   const controlWaitSecs = remoteApprovalControlWaitSecs(request.firstControlApproval, shownAtMs, nowMs);
   // 요청하지 않은 권한을 얹어 주지 않고, 설정에서 제어를 꺼 둔 기기에는 내놓지 않는다(백엔드도 거절한다).
   const controlOffered = request.want === "control" && request.allowControl;
+  // [제어 허용]과 같은 요청으로 보낸다 — 세션이 서고 나서 따로 켜면 세션 잠금(busy)에 걸린다. 보기 승인에는 싣지 않는다.
+  const [rememberControl, setRememberControl] = useState(false);
 
   const send = (decision: RemoteApprovalDecision) =>
     void decide.run(async () => {
-      await ipc.remoteHostSessionDecide(request.requestId, decision);
+      await ipc.remoteHostSessionDecide(request.requestId, decision, decision === "control" && rememberControl);
       dismissRemoteHostApproval(request.requestId);
     });
 
@@ -128,6 +130,19 @@ function RemoteHostApprovalCard({ request }: { request: RemoteHostApprovalReques
         </div>
         {request.want === "control" && !request.allowControl && (
           <div className="text-[11px] text-fg-dim">{t.controlNotAllowed}</div>
+        )}
+        {controlOffered && (
+          <label title={t.rememberControlHint} className="flex items-center gap-1.5 text-[12px]">
+            <input
+              type="checkbox"
+              data-gpv="remote-approval-remember"
+              checked={rememberControl}
+              disabled={decide.busy}
+              onChange={(e) => setRememberControl(e.target.checked)}
+              className="accent-accent"
+            />
+            {t.rememberControl}
+          </label>
         )}
         {decide.error && <RemoteErrorLine text={msg.remote.actionFailed(decide.error)} />}
         <div className="flex items-center gap-2">

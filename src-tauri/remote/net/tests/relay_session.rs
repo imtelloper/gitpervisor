@@ -387,11 +387,20 @@ impl PairedHost {
 
     /// 뷰어가 붙고 → 승인 창에 `decision` 을 누르고 → 도우미가 떠서 디스플레이를 알리고 → 뷰어가 Connected 를 받고 → 캡쳐가 시작되기까지.
     async fn session(&mut self, want: RemotePermission, decision: RemoteApprovalDecision) -> (ViewerGui, FakeAgent, RemoteHostSession) {
+        self.session_deciding(want, decision, false).await
+    }
+
+    async fn session_deciding(&mut self, want: RemotePermission, decision: RemoteApprovalDecision, remember: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
         let mut viewer = ViewerGui::connect(&self.viewer_key_file, &self.host_address, want).await;
         assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
         let request = self.approval_request().await;
         assert_eq!((request.viewer_id.as_str(), request.name.as_str(), request.want), (self.viewer_id.as_str(), "desk", want));
-        assert_eq!(self.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision }).await, Ok(HostControlReply::Done));
+        assert_eq!(self.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision, remember }).await, Ok(HostControlReply::Done));
+        self.session_comes_up(viewer).await
+    }
+
+    /// 세션이 섰다는 이벤트부터 → 도우미가 떠서 디스플레이를 알리고 → 뷰어가 Connected 를 받고 → 캡쳐가 시작되기까지.
+    async fn session_comes_up(&mut self, mut viewer: ViewerGui) -> (ViewerGui, FakeAgent, RemoteHostSession) {
         let session = self.host.event("the session to start", |event| match event {
             HostNetToGuiMessage::SessionChanged { session: Some(session) } => Some(session.clone()),
             _ => None,
@@ -495,7 +504,7 @@ async fn an_approved_control_session_carries_video_out_and_input_in() {
     assert_eq!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Busy);
     let relay_change = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec!["https://other-relay.example.com".into()]) } };
     assert_eq!(paired.host.request(relay_change).await.unwrap_err().code, HostControlFailureCode::Busy);
-    let rename = HostControlRequest::PeerUpdate { viewer_id: paired.viewer_id.clone(), name: "desk (study)".into(), allow_control: true };
+    let rename = HostControlRequest::PeerUpdate { viewer_id: paired.viewer_id.clone(), name: "desk (study)".into(), allow_control: true, auto_approve: false };
     assert!(matches!(paired.host.request(rename).await, Ok(HostControlReply::Peer { peer }) if peer.name == "desk (study)" && peer.last_connected_at_ms.is_some()));
 
     // 뷰어가 떠난다: 도우미는 세션 종료를 받고, 뷰어 net 은 사유를 알린 뒤 0 으로 끝난다
@@ -509,7 +518,35 @@ async fn an_approved_control_session_carries_video_out_and_input_in() {
     assert_eq!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Busy);
     let audit = paired.host.audit().await;
     assert!(matches!(&audit[0], RemoteAuditEvent::SessionEnded { name, permission: RemotePermission::Control, reason: RemoteSessionEndReason::ViewerLeft, path: Some(_), .. } if name == "desk"), "{:?}", audit[0]);
-    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control }));
+    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: false }));
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remembered_control_approval_lets_the_next_connection_in_without_asking() {
+    let mut paired = PairedHost::start("auto-approve", true).await;
+    let (mut viewer, mut agent, first) = paired.session_deciding(RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    assert_eq!(first.permission, RemotePermission::Control);
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Stopped);
+    paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
+    let peers = paired.host.request(HostControlRequest::Peers).await;
+    assert!(matches!(&peers, Ok(HostControlReply::Peers { peers }) if peers[0].auto_approve), "{peers:?}");
+
+    // 다음 접속은 아무도 승인하지 않는데 Connected 까지 간다(승인 요청이 섰다면 세션이 서지 않아 시간 초과다).
+    // 뷰어는 바뀐 것이 없다 — 늘 하던 대로 승인 대기를 거쳐 곧바로 연결된다
+    let mut viewer = ViewerGui::connect(&paired.viewer_key_file, &paired.host_address, RemotePermission::Control).await;
+    assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
+    let (mut viewer, mut agent, second) = paired.session_comes_up(viewer).await;
+    assert_eq!(second.permission, RemotePermission::Control);
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
+    let audit = paired.host.audit().await;
+    assert!(audit.contains(&RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: paired.viewer_id.clone(), allow_control: true, auto_approve: true }), "{audit:?}");
+    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: false }));
+    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: true }));
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
@@ -826,11 +863,11 @@ async fn a_rejected_request_reaches_the_viewer_and_cannot_be_repeated_at_once() 
     let request = paired.approval_request().await;
     assert!(request.allow_control && request.first_control_approval);
     assert_eq!(paired.host.status().await.pending_approval, Some(request.clone()), "상태 조회만으로 승인 창을 되살릴 수 있어야 한다");
-    assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id.clone(), decision: RemoteApprovalDecision::Reject }).await, Ok(HostControlReply::Done));
+    assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id.clone(), decision: RemoteApprovalDecision::Reject, remember: false }).await, Ok(HostControlReply::Done));
     assert!(viewer.next_state().await == RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::Rejected } });
     paired.host.event("the approval to be cleared", |event| matches!(event, HostNetToGuiMessage::ApprovalChanged { request: None }).then_some(())).await;
     // 이미 처리된 요청을 다시 누르면 없는 요청이다
-    let late = paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View }).await;
+    let late = paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View, remember: false }).await;
     assert_eq!(late.unwrap_err().code, HostControlFailureCode::NotFound);
 
     // 거절 직후의 재시도는 승인 창을 다시 띄우지 못한다
@@ -863,9 +900,9 @@ async fn a_second_device_is_told_busy_and_a_waiting_viewer_can_leave() {
     assert!(laptop.next_state().await == RemoteViewerLinkState::AwaitingApproval);
     let request = paired.approval_request().await;
     assert!(!request.allow_control);
-    let refused = paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id.clone(), decision: RemoteApprovalDecision::Control }).await;
+    let refused = paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id.clone(), decision: RemoteApprovalDecision::Control, remember: false }).await;
     assert_eq!(refused.unwrap_err().code, HostControlFailureCode::PermissionDenied);
-    assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View }).await, Ok(HostControlReply::Done));
+    assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View, remember: false }).await, Ok(HostControlReply::Done));
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionStart { label: "laptop".into(), permission: RemotePermission::View, unattended: false }));
     agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
@@ -1017,7 +1054,7 @@ async fn a_viewer_that_grants_no_video_stream_does_not_jam_the_video_queue() {
     // 뷰어가 선언한 상자는 절대 상한(7680×4320)으로 잘려 도우미까지 간다
     write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 1280, max_height: u32::MAX }).await.unwrap();
     let request = paired.approval_request().await;
-    assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View }).await, Ok(HostControlReply::Done));
+    assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View, remember: false }).await, Ok(HostControlReply::Done));
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
     assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { .. })));
     agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;

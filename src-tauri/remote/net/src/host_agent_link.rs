@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::remote_frame_io::{decode_local_json_message, local_json_frame, read_local_frame, write_message_frame};
 
-/// 도우미의 세션 종료 정리(눌린 키 해제 → 캡쳐 자식 kill + wait → 배너 내림 → 잠금 → 확인)를 기다리는 기한.
+/// 도우미의 세션 종료 정리(눌린 키 해제 → 캡쳐 자식 kill + wait → 화면 유지 해제 → 잠금 → 확인)를 기다리는 기한.
 /// 넘기면 링크를 닫는다 — 도우미는 링크가 끊겨도 같은 정리를 스스로 한다(§11.1).
 pub const AGENT_SESSION_END_TIMEOUT_MS: u64 = 3_000;
 /// 링크를 닫은 뒤 도우미가 그 정리를 마치고 스스로 끝나기를 기다리는 기한. 위 기한에 이어서 따로 잰다: 같은 기한을 다시 쓰면
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn a_reason_the_agent_reports_ends_the_session_as_the_agents_own_failure() {
-        // 캡쳐 포기 · 종료 신호 · 패닉 · 세션 배너의 [끊기](hostStopped) · 배너를 지키지 못함은 도우미가 말한 그대로 간다 —
+        // 캡쳐 포기 · 종료 신호 · 패닉 · 옛 도우미의 배너 [끊기](hostStopped) · 배너를 지키지 못함은 도우미가 말한 그대로 간다 —
         // 뷰어는 그 사유의 Bye 를 받는다
         let agent_sides = [
             RemoteSessionEndReason::CaptureFailed,

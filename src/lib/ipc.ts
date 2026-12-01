@@ -2913,12 +2913,14 @@ export const ipc = {
   remoteHostPeers: () => call<RemoteHostPeer[]>("remote_host_peers"),
   remoteHostPeerAdd: (viewerId: string, name: string, allowControl: boolean) =>
     callMutating<RemoteHostPeer>("remote_host_peer_add", { viewerId, name, allowControl }),
-  remoteHostPeerUpdate: (viewerId: string, name: string, allowControl: boolean) =>
-    callMutating<RemoteHostPeer>("remote_host_peer_update", { viewerId, name, allowControl }),
+  // autoApprove 는 allowControl 이 false 면 백엔드가 false 로 저장한다.
+  remoteHostPeerUpdate: (viewerId: string, name: string, allowControl: boolean, autoApprove: boolean) =>
+    callMutating<RemoteHostPeer>("remote_host_peer_update", { viewerId, name, allowControl, autoApprove }),
   remoteHostPeerRemove: (viewerId: string) =>
     callMutating<void>("remote_host_peer_remove", { viewerId }),
-  remoteHostSessionDecide: (requestId: string, decision: RemoteApprovalDecision) =>
-    callMutating<void>("remote_host_session_decide", { requestId, decision }),
+  // remember: 제어 승인과 같은 요청에서 그 기기에 autoApprove 를 켠다(따로 보내면 막 시작한 세션 때문에 busy).
+  remoteHostSessionDecide: (requestId: string, decision: RemoteApprovalDecision, remember: boolean) =>
+    callMutating<void>("remote_host_session_decide", { requestId, decision, remember }),
   // sessionId 가 지금 세션과 다르면 no-op — 늦은 클릭이 그 사이 새로 붙은 세션을 끊지 않게.
   remoteHostSessionStop: (sessionId: string) =>
     callMutating<void>("remote_host_session_stop", { sessionId }),
@@ -3302,6 +3304,8 @@ export interface RemoteHostPeer {
   allowControl: boolean;
   addedAtMs: number;
   lastConnectedAtMs: number | null;
+  /** 승인 없이 바로 접속 — allowControl 이 켜진 기기에서만 true 일 수 있다(§5.5 2026-12-01 결정). */
+  autoApprove: boolean;
 }
 
 /** 이벤트 `remote://host-approval` 의 payload — 미결 요청이 사라지면(응답·시간 초과·상대가 끊음) null 이 온다. */
@@ -3456,11 +3460,12 @@ export interface RemoteViewerLastDrawnFrame {
 /** `remote_host_audit_tail` 의 한 줄(최신이 먼저) — net 은 문구를 만들지 않고 코드로 올린다(§9.5). */
 export type RemoteAuditEntry = { atMs: number } & (
   | { kind: "peerAdded"; name: string; viewerId: string; allowControl: boolean }
-  | { kind: "peerUpdated"; name: string; viewerId: string; allowControl: boolean }
+  | { kind: "peerUpdated"; name: string; viewerId: string; allowControl: boolean; autoApprove: boolean }
   | { kind: "peerRemoved"; name: string; viewerId: string }
   /** 등록되지 않은 키의 접속 — 잡음으로 기록을 밀어내지 못하게 건수로 뭉친다. */
   | { kind: "unknownKeyRefused"; count: number }
-  | { kind: "sessionStarted"; name: string; viewerId: string; permission: RemotePermission }
+  /** autoApproved: 승인 창 없이 기기의 autoApprove 로 섰다. */
+  | { kind: "sessionStarted"; name: string; viewerId: string; permission: RemotePermission; autoApproved: boolean }
   | {
       kind: "sessionEnded";
       name: string;

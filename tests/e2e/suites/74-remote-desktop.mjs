@@ -375,7 +375,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
       allowed.ok ? J(allowed.r) : `${allowed.code} ${allowed.message}`,
     );
 
-    // (b) 플러그인 커맨드 — 이 창은 어떤 capability 에도 없다.
+    // (b) 플러그인 커맨드 — 이 창의 capability 는 자기 창 끌기 · 최소화 · 최대화뿐이다(capabilities/remote-viewer.json). 이벤트 · 창 목록은 없다.
     const listenArgs = { event: "gpv74://nothing", target: { kind: "Any" }, handler: 0 };
     const viewerListen = await callIn(viewer, "plugin:event|listen", listenArgs);
     const viewerWindows = await callIn(viewer, "plugin:window|get_all_windows");
@@ -514,7 +514,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     if (prod) {
       // 승인 대기 중의 입력은 어디에도 닿지 않는다(세션이 아직 없다)
       await callIn(viewer, "remote_viewer_input", { events: [{ t: "key", code: "KeyB", down: true, repeat: false }] });
-      const decided = await callIn(main, "remote_host_session_decide", { requestId: request.requestId, decision: "view" });
+      const decided = await callIn(main, "remote_host_session_decide", { requestId: request.requestId, decision: "view", remember: false });
       if (!r.check("(prod) 보기만 허용(remote_host_session_decide)", decided.ok, decided.ok ? "" : `${decided.code} ${decided.message}`)) return;
     } else {
       if (!r.check("메인 창에 승인 모달이 뜬다", !!(await waitApproval()))) return;
@@ -820,7 +820,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
       request3?.want === "control" && request3.firstControlApproval === false, J(request3 && { want: request3.want, first: request3.firstControlApproval }))) return;
     // 승인은 커맨드로 곧바로 한다 — 화면의 1.5초를 기다리면 옛 접속의 정리(뷰어 net 종료를 최대 2초 기다린다)가 늘 먼저 끝나,
     // "옛 정리가 새 접속의 프레임을 지운다"가 일어날 틈이 아예 없어진다.
-    const decided3 = await callIn(main, "remote_host_session_decide", { requestId: request3.requestId, decision: "control" });
+    const decided3 = await callIn(main, "remote_host_session_decide", { requestId: request3.requestId, decision: "control", remember: false });
     const permission3 = await poll(() => dom(viewer, '[data-gpv="remote-viewer-permission"]'), (v) => !!v, 80, 250);
     r.check("곧바로 제어를 허용하면 다시 연 창이 connected · 권한 '제어'", decided3.ok && permission3?.data.permission === "control", `${decided3.ok ? "" : decided3.message} ${await viewerState()} · 끝 사유=${await endReason()}`);
     const pic3 = await waitForPicture();

@@ -355,7 +355,7 @@ impl HostNetUnderTest {
             _ => None,
         });
         assert_eq!((request.viewer_id.as_str(), request.name.as_str(), request.want), (viewer_id, PEER_NAME, RemotePermission::Control));
-        assert_eq!(self.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision }), Ok(HostControlReply::Done));
+        assert_eq!(self.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision, remember: false }), Ok(HostControlReply::Done));
         self.event("the session to start", |message| match message {
             HostNetToGuiMessage::SessionChanged { session: Some(session) } => Some(session.clone()),
             _ => None,

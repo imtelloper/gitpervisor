@@ -1,10 +1,12 @@
 // 뷰어 창 위쪽 줄(DOCS/remote-desktop-design.md §5.4·§6.8) — 누구에게 · 어떤 권한으로 · 어떤 경로로 붙어 있는지와
-// 모니터 선택 · 일시정지 · 끊기. 창 테두리는 OS 것을 쓰므로(창 플러그인 권한을 하나도 받지 않는다) 여기에 창 버튼은 없다.
+// 모니터 선택 · 일시정지 · 끊기, 그리고 창 제목줄 몫(끌기 · 창 버튼). OS 제목줄은 끈다 — 흰 OS 제목줄이 어두운 앱과 따로 놀았다
+// (2026-12-01 사용자). 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 · 최대화뿐이다(capabilities/remote-viewer.json).
 import { ChevronDown, Eye, Languages, Monitor, MousePointer2, Pause, Play, ScreenShare, Unplug } from "lucide-react";
 
 import { useMessages } from "../../i18n/ui-language";
 import type { RemoteConnectionPath } from "../../lib/ipc";
 import type { RemoteViewerSessionView } from "../../lib/remote-viewer-session";
+import { WindowControls } from "../WindowControls";
 
 const remoteViewerFocusCls = "outline-none focus-visible:ring-1 focus-visible:ring-accent";
 const remoteViewerToolBtnBaseCls = `flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11px] transition-colors ${remoteViewerFocusCls}`;
@@ -34,6 +36,7 @@ export function RemoteViewerToolbar({
   onToggleHangul,
   onSelectDisplay,
   onDisconnect,
+  onCloseWindow,
 }: {
   hostName: string;
   view: RemoteViewerSessionView;
@@ -43,13 +46,15 @@ export function RemoteViewerToolbar({
   onToggleHangul?: () => void;
   onSelectDisplay: (displayId: number) => void;
   onDisconnect: () => void;
+  /** 창 닫기(X) — 접속 정리를 거치는 뷰어의 닫기 커맨드. */
+  onCloseWindow: () => void;
 }) {
   const msg = useMessages();
   const t = msg.remote.viewer;
   const link = view.link;
   return (
-    <header className="flex h-8 shrink-0 select-none items-center gap-2 border-b border-edge bg-panel px-3 text-[12px] text-fg">
-      <div className="flex min-w-0 items-center gap-2">
+    <header data-tauri-drag-region className="flex h-8 shrink-0 select-none items-center gap-2 border-b border-edge bg-panel pl-3 text-[12px] text-fg">
+      <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
         <ScreenShare size={14} className="shrink-0 text-accent" aria-hidden />
         <span className="min-w-0 truncate font-semibold tracking-wide">{hostName}</span>
         {link.phase === "connected" && (
@@ -80,8 +85,8 @@ export function RemoteViewerToolbar({
           </>
         )}
       </div>
-      <div className="min-w-0 flex-1" />
-      <div className="flex shrink-0 items-center gap-1">
+      <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
+      <div data-tauri-drag-region className="flex shrink-0 items-center gap-1">
         {link.phase === "connected" && (
           <>
             {link.displays.length > 0 && (
@@ -148,6 +153,8 @@ export function RemoteViewerToolbar({
           </>
         )}
       </div>
+      <span className={remoteViewerDividerCls} aria-hidden />
+      <WindowControls onClose={onCloseWindow} />
     </header>
   );
 }

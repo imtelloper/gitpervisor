@@ -106,9 +106,10 @@ export function RemoteSection() {
       await reloadHostSide();
     });
 
-  const updatePeer = (p: RemoteHostPeer, name: string, allowControl: boolean) =>
+  // 제어를 끄면 바로 접속도 같이 꺼진다(백엔드도 그렇게 저장한다).
+  const updatePeer = (p: RemoteHostPeer, name: string, allowControl: boolean, autoApprove: boolean) =>
     void peerAction.run(async () => {
-      await ipc.remoteHostPeerUpdate(p.viewerId, name, allowControl);
+      await ipc.remoteHostPeerUpdate(p.viewerId, name, allowControl, allowControl && autoApprove);
       await reloadPeers();
     });
   const renamePeer = (p: RemoteHostPeer) =>
@@ -116,7 +117,7 @@ export function RemoteSection() {
       title: t.peerRename,
       defaultValue: p.name,
       validate: (v) => (v.trim() ? null : t.peerRenameEmpty),
-      onConfirm: (v) => updatePeer(p, v, p.allowControl),
+      onConfirm: (v) => updatePeer(p, v, p.allowControl, p.autoApprove),
     });
   const removePeer = (p: RemoteHostPeer) =>
     useUi.getState().askConfirm({
@@ -286,10 +287,24 @@ export function RemoteSection() {
                       data-gpv="remote-peer-allow-control"
                       checked={p.allowControl}
                       disabled={peerAction.busy}
-                      onChange={(e) => updatePeer(p, p.name, e.target.checked)}
+                      onChange={(e) => updatePeer(p, p.name, e.target.checked, p.autoApprove)}
                       className="accent-accent"
                     />
                     {t.peerAllowControl}
+                  </label>
+                  <label
+                    title={t.peerAutoApproveTitle}
+                    className={`flex shrink-0 items-center gap-1 text-[12px] ${p.allowControl ? "" : "opacity-50"}`}
+                  >
+                    <input
+                      type="checkbox"
+                      data-gpv="remote-peer-auto-approve"
+                      checked={p.autoApprove}
+                      disabled={peerAction.busy || !p.allowControl}
+                      onChange={(e) => updatePeer(p, p.name, p.allowControl, e.target.checked)}
+                      className="accent-accent"
+                    />
+                    {t.peerAutoApprove}
                   </label>
                   <button
                     data-gpv="remote-peer-rename"

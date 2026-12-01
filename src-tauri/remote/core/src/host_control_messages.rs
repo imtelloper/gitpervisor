@@ -108,6 +108,11 @@ impl RemoteHostStatus<RemoteHostListenFailure> {
     }
 }
 
+/// 한 번도 켠 적 없는 호스트(host.json 없음)가 쓰는 릴레이 — 설치 직후 바로 받게 한다(2026-12-01 사용자 결정).
+/// n0 공개 릴레이 중에서도 QAD(공인 주소 조회)에 답하는 곳이어야 다른 망 사이에 직결이 선다 — aps1 은 답하지 않아 늘 중계였다
+/// (설계서 §12.2 M1d 실측). 자체 호스팅 릴레이를 정하면 여기만 바꾼다.
+pub const DEFAULT_HOST_RELAY_URLS: &[&str] = &["https://use1-1.relay.n0.iroh.link"];
+
 /// `host.json` 에서 사용자가 고치는 값. 켬/끔은 `RemoteHostStatus.enabled` 로 읽는다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +150,10 @@ pub struct RemoteHostPeer {
     pub allow_control: bool,
     pub added_at_ms: u64,
     pub last_connected_at_ms: Option<u64>,
+    /// 승인 없이 바로 접속(2026-12-01 결정, 설계서 §5.5) — `allow_control` 이 켜진 기기에서만 참일 수 있다.
+    /// 기기 키만으로 세션이 서므로 PIN 무인 접속(M2)과는 별개다.
+    #[serde(default)]
+    pub auto_approve: bool,
 }
 
 /// 접속 기록 한 줄. 디스크의 `audit.log` 형식이 아니라 GUI 로 올리는 모양이다(프런트 타입과 같게 `atMs` 가 평평하다).
@@ -160,11 +169,24 @@ pub struct RemoteAuditEntry {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RemoteAuditEvent {
     PeerAdded { name: String, viewer_id: String, allow_control: bool },
-    PeerUpdated { name: String, viewer_id: String, allow_control: bool },
+    PeerUpdated {
+        name: String,
+        viewer_id: String,
+        allow_control: bool,
+        #[serde(default)]
+        auto_approve: bool,
+    },
     PeerRemoved { name: String, viewer_id: String },
     /// 미등록 키의 접속 — 잡음으로 기록을 밀어내지 못하게 건수로 뭉친다(§5.7).
     UnknownKeyRefused { count: u32 },
-    SessionStarted { name: String, viewer_id: String, permission: RemotePermission },
+    SessionStarted {
+        name: String,
+        viewer_id: String,
+        permission: RemotePermission,
+        /// 승인 창 없이 기기의 `auto_approve` 로 섰다.
+        #[serde(default)]
+        auto_approved: bool,
+    },
     SessionEnded {
         name: String,
         viewer_id: String,
@@ -188,9 +210,23 @@ pub enum HostControlRequest {
     Address,
     Peers,
     PeerAdd { viewer_id: String, name: String, allow_control: bool },
-    PeerUpdate { viewer_id: String, name: String, allow_control: bool },
+    PeerUpdate {
+        viewer_id: String,
+        name: String,
+        allow_control: bool,
+        /// `allow_control` 이 거짓이면 net 이 거짓으로 저장한다.
+        #[serde(default)]
+        auto_approve: bool,
+    },
     PeerRemove { viewer_id: String },
-    SessionDecide { request_id: String, decision: RemoteApprovalDecision },
+    SessionDecide {
+        request_id: String,
+        decision: RemoteApprovalDecision,
+        /// 제어 승인과 함께 그 기기에 `auto_approve` 를 켠다. 따로 `PeerUpdate` 로 보내면 막 시작한 세션 때문에 Busy 에 걸린다.
+        /// 보기 승인에는 켜지 않는다.
+        #[serde(default)]
+        remember: bool,
+    },
     /// `session_id` 가 지금 세션과 다르면 아무것도 하지 않는다 — 늦은 클릭이 그 사이 새로 붙은 세션을 끊지 않게.
     SessionStop { session_id: String },
     AuditTail { limit: u32 },
@@ -277,7 +313,7 @@ mod tests {
     }
 
     fn desk_peer() -> RemoteHostPeer {
-        RemoteHostPeer { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, added_at_ms: 1_700_000_000_000, last_connected_at_ms: None }
+        RemoteHostPeer { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, added_at_ms: 1_700_000_000_000, last_connected_at_ms: None, auto_approve: false }
     }
 
     fn desk_approval() -> RemoteHostApprovalRequest {
@@ -335,7 +371,10 @@ mod tests {
         let for_ui = idle_status().with_error_text(|failure| format!("text for {failure:?}"));
         assert!(json_of(&for_ui).ends_with(r#""pendingApproval":null,"error":"text for RelayRefused"}"#));
 
-        assert_eq!(json_of(&desk_peer()), r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#);
+        assert_eq!(json_of(&desk_peer()), r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null,"autoApprove":false}"#);
+        // 옛 host.json · 옛 net 이 올린 항목에는 autoApprove 가 없다 — 꺼짐이다
+        let old_peer: RemoteHostPeer = serde_json::from_str(r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#).unwrap();
+        assert_eq!(old_peer, desk_peer());
         assert_eq!(json_of(&RemoteHostAddress { address: None, allowlist_line: None }), r#"{"address":null,"allowlistLine":null}"#);
         assert_eq!(json_of(&RemoteHostConfig { relay_urls: vec!["https://relay.example".into()] }), r#"{"relayUrls":["https://relay.example"]}"#);
         assert_eq!(json_of(&[RemoteApprovalDecision::View, RemoteApprovalDecision::Control, RemoteApprovalDecision::Reject]), r#"["view","control","reject"]"#);
@@ -353,14 +392,14 @@ mod tests {
                 r#"{"atMs":5,"kind":"peerAdded","name":"desk","viewerId":"gpv-rv1:AA","allowControl":false}"#,
             ),
             (
-                RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), allow_control: true },
-                r#"{"atMs":5,"kind":"peerUpdated","name":"desk","viewerId":"gpv-rv1:AA","allowControl":true}"#,
+                RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), allow_control: true, auto_approve: true },
+                r#"{"atMs":5,"kind":"peerUpdated","name":"desk","viewerId":"gpv-rv1:AA","allowControl":true,"autoApprove":true}"#,
             ),
             (RemoteAuditEvent::PeerRemoved { name: "desk".into(), viewer_id: "gpv-rv1:AA".into() }, r#"{"atMs":5,"kind":"peerRemoved","name":"desk","viewerId":"gpv-rv1:AA"}"#),
             (RemoteAuditEvent::UnknownKeyRefused { count: 12 }, r#"{"atMs":5,"kind":"unknownKeyRefused","count":12}"#),
             (
-                RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::Control },
-                r#"{"atMs":5,"kind":"sessionStarted","name":"desk","viewerId":"gpv-rv1:AA","permission":"control"}"#,
+                RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::Control, auto_approved: true },
+                r#"{"atMs":5,"kind":"sessionStarted","name":"desk","viewerId":"gpv-rv1:AA","permission":"control","autoApproved":true}"#,
             ),
             (
                 RemoteAuditEvent::SessionEnded {
@@ -382,6 +421,11 @@ mod tests {
             assert_eq!(json_of(&entry), json);
             assert_eq!(serde_json::from_str::<RemoteAuditEntry>(json).unwrap(), entry);
         }
+        // 이 필드들이 생기기 전에 적힌 audit.log 줄도 읽힌다 — 자동 승인 · 바로 접속은 꺼짐으로
+        let old_started: RemoteAuditEntry = serde_json::from_str(r#"{"atMs":5,"kind":"sessionStarted","name":"desk","viewerId":"gpv-rv1:AA","permission":"view"}"#).unwrap();
+        assert_eq!(old_started.event, RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::View, auto_approved: false });
+        let old_updated: RemoteAuditEntry = serde_json::from_str(r#"{"atMs":5,"kind":"peerUpdated","name":"desk","viewerId":"gpv-rv1:AA","allowControl":true}"#).unwrap();
+        assert_eq!(old_updated.event, RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), allow_control: true, auto_approve: false });
     }
 
     #[test]
@@ -404,9 +448,9 @@ mod tests {
             (HostControlRequest::Address, "Address"),
             (HostControlRequest::Peers, "Peers"),
             (HostControlRequest::PeerAdd { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true }, "PeerAdd"),
-            (HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: false }, "PeerUpdate"),
+            (HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: true }, "PeerUpdate"),
             (HostControlRequest::PeerRemove { viewer_id: "gpv-rv1:AA".into() }, "PeerRemove"),
-            (HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject }, "SessionDecide"),
+            (HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject, remember: false }, "SessionDecide"),
             (HostControlRequest::SessionStop { session_id: "s1".into() }, "SessionStop"),
             (HostControlRequest::AuditTail { limit: 50 }, "AuditTail"),
         ];
@@ -419,8 +463,13 @@ mod tests {
             assert_eq!(decode_local_json_body::<GuiToHostNetMessage>(body), Ok(message));
         }
         // 인자 키는 Tauri 커맨드의 인자(`ipc.remoteHost*`)와 같은 camelCase 다
-        let decide = GuiToHostNetMessage { id: 9, request: HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Control } };
-        assert_eq!(json_of(&decide), r#"{"id":9,"request":{"type":"SessionDecide","requestId":"r1","decision":"control"}}"#);
+        let decide = GuiToHostNetMessage { id: 9, request: HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Control, remember: true } };
+        assert_eq!(json_of(&decide), r#"{"id":9,"request":{"type":"SessionDecide","requestId":"r1","decision":"control","remember":true}}"#);
+        // 새 필드가 빠진 요청(옛 GUI)은 기억하지 않음 · 바로 접속 끔이다
+        let old_decide: GuiToHostNetMessage = serde_json::from_str(r#"{"id":9,"request":{"type":"SessionDecide","requestId":"r1","decision":"control"}}"#).unwrap();
+        assert_eq!(old_decide.request, HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Control, remember: false });
+        let old_update: GuiToHostNetMessage = serde_json::from_str(r#"{"id":9,"request":{"type":"PeerUpdate","viewerId":"gpv-rv1:AA","name":"desk","allowControl":true}}"#).unwrap();
+        assert_eq!(old_update.request, HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: false });
         let patch = GuiToHostNetMessage { id: 10, request: HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec![]) } } };
         assert_eq!(json_of(&patch), r#"{"id":10,"request":{"type":"ConfigSet","patch":{"relayUrls":[]}}}"#);
     }
@@ -432,7 +481,7 @@ mod tests {
         let response_json = json_of(&response);
         assert_eq!(
             response_json,
-            r#"{"type":"Response","id":7,"result":{"Ok":{"type":"Peer","peer":{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null}}}}"#
+            r#"{"type":"Response","id":7,"result":{"Ok":{"type":"Peer","peer":{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null,"autoApprove":false}}}}"#
         );
         match serde_json::from_str::<HostNetToGuiMessage>(&response_json).unwrap() {
             HostNetToGuiMessage::Response { id, result } => {

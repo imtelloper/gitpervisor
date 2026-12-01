@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "remote-viewer-window",
+  "description": "Remote viewer window: only moving and sizing its own window (custom title bar). No events, no window listing, no other plugins — its app commands pass a separate allowlist (remote_viewer_link.rs).",
+  "windows": ["remote-viewer"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized"
+  ]
+}

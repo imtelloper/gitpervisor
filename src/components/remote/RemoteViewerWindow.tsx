@@ -24,6 +24,7 @@ import {
   type RemoteViewerEndReason,
   type RemoteViewerSessionView,
 } from "../../lib/remote-viewer-session";
+import { WindowControls } from "../WindowControls";
 import { RemoteViewerToolbar } from "./RemoteViewerToolbar";
 
 export type RemoteViewerBoot =
@@ -77,12 +78,18 @@ export function RemoteViewerWindow({ boot }: { boot: RemoteViewerBoot }) {
     <div
       data-gpv="remote-viewer-root"
       data-state="bootFailed"
-      className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-base p-6 text-center text-[12px] text-fg"
+      className="flex h-screen w-screen flex-col bg-base text-[12px] text-fg"
     >
-      <div className="max-w-md break-words text-danger">{msg.remote.viewer.bootstrapFailed(boot.error)}</div>
-      <button onClick={closeRemoteViewerWindow} className={remoteViewerCardBtnCls}>
-        {msg.remote.viewer.close}
-      </button>
+      {/* OS 제목줄이 없는 창이다 — 툴바가 없는 이 화면에도 끌기 · 창 버튼은 있어야 한다 */}
+      <header data-tauri-drag-region className="flex h-8 shrink-0 select-none items-center justify-end border-b border-edge bg-panel">
+        <WindowControls onClose={closeRemoteViewerWindow} />
+      </header>
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+        <div className="max-w-md break-words text-danger">{msg.remote.viewer.bootstrapFailed(boot.error)}</div>
+        <button onClick={closeRemoteViewerWindow} className={remoteViewerCardBtnCls}>
+          {msg.remote.viewer.close}
+        </button>
+      </div>
     </div>
   );
 }
@@ -264,6 +271,7 @@ function RemoteViewerSession({ bootstrap }: { bootstrap: RemoteViewerBootstrap }
           void enqueueRemoteViewerCommand("select_display", () => ipc.remoteViewerSelectDisplay(displayId))
         }
         onDisconnect={() => endSessionRef.current?.({ kind: "stopped" })}
+        onCloseWindow={closeRemoteViewerWindow}
       />
       {connected &&
         view.notices.map((notice) => (

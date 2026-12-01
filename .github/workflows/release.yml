@@ -179,6 +179,13 @@ jobs:
           fi
           echo "APPLE_SIGNING_IDENTITY=$HASH" >> "$GITHUB_ENV"
 
+      # 원격 데스크톱 exe 둘(net · 도우미) — 메인과 다른 패키지라 Tauri CLI 가 빌드하지 않는다. 릴리스로 따로 빌드해
+      # externalBin 자리(src-tauri/binaries/<이름>-<트리플>)에 놓으면 번들러가 메인 exe 옆에 싣는다(DOCS/remote-desktop-design.md §9.8).
+      # macOS 는 universal 번들이라 두 아키텍처를 lipo 로 합친다 — Tauri 는 메인 exe 만 합쳐 준다.
+      - name: Build remote desktop executables
+        shell: bash
+        run: node scripts/stage-remote-bins.mjs ${{ matrix.platform == 'macos-latest' && '--universal' || '' }}
+
       - name: Build & release Tauri app
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -202,7 +209,31 @@ jobs:
           # 태그 푸시(진짜 릴리스)는 false → 정식 공개.
           prerelease: ${{ github.event_name == 'workflow_dispatch' }}
           # TAURI_SIGN_ARGS: Windows 서명 스텝이 시크릿 존재 시에만 --config 주입(없으면 빈 값)
-          args: ${{ matrix.args }} ${{ env.TAURI_SIGN_ARGS }}
+          # tauri.remote-bins.conf.json: 원격 exe 둘을 externalBin 으로 싣는다 — 릴리스에서만 넘긴다(dev · e2e 빌드는 그 파일이 없다)
+          args: ${{ matrix.args }} --config src-tauri/tauri.remote-bins.conf.json ${{ env.TAURI_SIGN_ARGS }}
+
+      # 원격 exe 가 빠진 채 나가면 원격 버튼은 보여도 켜기 · 접속이 "구성 요소를 찾을 수 없습니다"로 끝난다 — 겉으로는 멀쩡한 유형이다.
+      - name: Verify remote desktop executables in the bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            windows-latest)
+              NSI="src-tauri/target/release/nsis/x64/installer.nsi"
+              grep -c "gitpervisor-remote-net.exe" "$NSI"
+              grep -c "gitpervisor-remote-agent.exe" "$NSI" ;;
+            macos-latest)
+              BIN="src-tauri/target/universal-apple-darwin/release/bundle/macos/Gitpervisor.app/Contents/MacOS"
+              ls -la "$BIN"
+              for name in gitpervisor-remote-net gitpervisor-remote-agent; do
+                ARCHS="$(lipo -archs "$BIN/$name")"; echo "$name: $ARCHS"
+                [[ "$ARCHS" == *x86_64* && "$ARCHS" == *arm64* ]]
+              done ;;
+            ubuntu-*)
+              DEB="$(ls src-tauri/target/release/bundle/deb/*.deb | head -1)"
+              dpkg-deb -c "$DEB" | grep -E "usr/bin/gitpervisor-remote-(net|agent)$"
+              test "$(dpkg-deb -c "$DEB" | grep -cE "usr/bin/gitpervisor-remote-(net|agent)$")" = 2 ;;
+          esac
 
       # 릴리스는 위 단계에서 이미 공개됐다 — 여기서 빨개지는 것은 "서명이 빠진 채 나갔다"는 경보다.
       # 신원이 바뀌면 모든 사용자의 권한 허용이 한 번씩 풀리므로, 인증서 SHA-1까지 맞는지 본다.

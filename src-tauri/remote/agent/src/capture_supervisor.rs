@@ -27,7 +27,7 @@ const CAPTURE_OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 const CAPTURE_EXIT_GRACE_MS: u64 = 500;
 /// 입력 데스크톱이 사용자 것이 아니라서 캡쳐가 끝났을 때 같은 후보로 다시 띄우기까지(§13-Q46).
 const CAPTURE_DESKTOP_RETRY_MS: u64 = 1_000;
-/// `stop_and_wait` 의 기한 — 감독 스레드가 막혀도 세션 종료 정리(배너 · 잠금)는 이어져야 한다. net 이 그 정리를 기다리는
+/// `stop_and_wait` 의 기한 — 감독 스레드가 막혀도 세션 종료 정리(화면 유지 해제 · 잠금)는 이어져야 한다. net 이 그 정리를 기다리는
 /// 3초(`AGENT_SESSION_END_TIMEOUT_MS`)보다 짧아야 한다: 길면 정리의 남은 단계가 돌기 전에 net 이 도우미를 끝낸다.
 /// 정상 정지는 kill + wait + 합류로 수십 ms 다(M0: p50 24~42ms).
 const CAPTURE_STOP_TIMEOUT_MS: u64 = 2_000;
@@ -658,8 +658,8 @@ mod tests {
         const HARDWARE_FPS_BY_RUNG: [usize; 3] = [60, 30, 15];
         let ffmpeg = std::env::var_os("GPV_REMOTE_TEST_FFMPEG").map_or_else(|| PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"), PathBuf::from);
         assert!(ffmpeg.is_file(), "no ffmpeg at {} (set GPV_REMOTE_TEST_FFMPEG to its path)", ffmpeg.display());
-        // 세션을 열지 않는다(디스플레이 열거와 캡쳐 인자만 쓴다) — 배너가 뜨지 않으니 [끊기]도 눌리지 않는다
-        let mut backend = DesktopBackend::for_this_os(|| {});
+        // 세션을 열지 않는다(디스플레이 열거와 캡쳐 인자만 쓴다)
+        let mut backend = DesktopBackend::for_this_os();
         let displays = backend.displays();
         let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary display among {displays:?}"));
         println!("  capturing display {} of {}: {}x{}", primary.id, displays.len(), primary.width, primary.height);

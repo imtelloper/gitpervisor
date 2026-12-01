@@ -130,7 +130,7 @@ fn capture_box_height_default() -> u32 {
     VIEWER_MAX_HEIGHT_DEFAULT
 }
 
-/// 호스트 net → 도우미. **이 일곱뿐이다** — 배너를 내리거나 잠금을 건너뛰게 하는 명령은 없다(§5.4, §11.1).
+/// 호스트 net → 도우미. **이 일곱뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum NetToAgentMessage {
@@ -169,8 +169,8 @@ pub enum AgentToNetMessage {
     Notice(RemoteHostNotice),
     CaptureExited { code: Option<i32> },
     /// 세션 종료 정리가 끝났다. `reason` 은 도우미가 실제로 정리한 사유다 — net 의 `SessionEnd` 에 답한 것이면 그 사유 그대로,
-    /// 청하지 않았는데 온 것이면 도우미가 스스로 끝낸 이유(캡쳐 포기 = `captureFailed` · 배너의 [끊기] = `hostStopped` ·
-    /// 배너를 지키지 못함 = `bannerLost`)라 net 이 추정하지 않는다.
+    /// 청하지 않았는데 온 것이면 도우미가 스스로 끝낸 이유(캡쳐 포기 = `captureFailed` · 종료 신호 = `hostShutdown` ·
+    /// 패닉 = `unknown`)라 net 이 추정하지 않는다.
     SessionEnded { locked: bool, reason: RemoteSessionEndReason },
 }
 

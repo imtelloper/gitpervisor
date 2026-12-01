@@ -97,6 +97,7 @@ pub enum RemoteSessionEndReason {
     /// 마지막 인코더 후보까지 연속 실패(§6.9).
     CaptureFailed,
     /// 호스트의 세션 배너를 올리지 못했거나, 숨겨지고 가려진 것을 되돌리지 못해 도우미가 끊었다(§5.4 배너 감시).
+    /// 2026-12-01 배너를 없애 이제 만드는 곳이 없다 — 옛 호스트가 보낼 수 있어 뷰어가 읽도록 남긴다.
     BannerLost,
     #[serde(other)]
     Unknown,

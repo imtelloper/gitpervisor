@@ -1,6 +1,6 @@
 //! X11 의 디스플레이 연결과 모니터 열거(RandR 1.5 `GetMonitors` — 설계서 §6.8 의 Linux X11 판).
 //!
-//! 좌표는 루트 창의 픽셀이다. x11grab 의 `+x,y` · XTEST 의 절대 이동 · 배너 창의 자리가 같은 좌표를 받는다 — Windows 의 DPI
+//! 좌표는 루트 창의 픽셀이다. x11grab 의 `+x,y` 와 XTEST 의 절대 이동이 같은 좌표를 받는다 — Windows 의 DPI
 //! 가상화 같은 갈림이 없다.
 
 use gpv_remote_core::pointer::DesktopPixelRect;
@@ -88,7 +88,7 @@ impl LayoutDisplayOutput for X11DisplayMonitor {
 }
 
 /// `GetMonitors` 의 답 → 목록. 주 모니터는 정확히 하나로 맞춘다: 지정된 것이 없으면(`xrandr --primary` 를 한 적 없는 구성) 첫
-/// 모니터다 — 뷰어는 주 모니터를 첫 화면으로 고르고, 배너는 주 모니터에 뜬다. 거울 모드(같은 사각형의 모니터 둘)는 둘 다 남긴다 —
+/// 모니터다 — 뷰어는 주 모니터를 첫 화면으로 고른다. 거울 모드(같은 사각형의 모니터 둘)는 둘 다 남긴다 —
 /// 어느 쪽을 잡아도 같은 화면이다.
 fn x11_monitors_from_randr(monitors: &[MonitorInfo]) -> Vec<X11DisplayMonitor> {
     let mut found: Vec<X11DisplayMonitor> = monitors

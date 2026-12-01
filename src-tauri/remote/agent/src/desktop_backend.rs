@@ -1,7 +1,7 @@
-//! 도우미가 OS 에 하는 일(디스플레이 열거 · 입력 주입 · 세션 배너 · 잠금)의 호출 지점.
+//! 도우미가 OS 에 하는 일(디스플레이 열거 · 입력 주입 · 화면 유지 · 잠금)의 호출 지점.
 //!
 //! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나이고 한 빌드에 사는 것은 많아야 둘(실제 + 가짜)이다. 실제 백엔드는
-//! Windows 와 Linux X11 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 세션 배너. 잠금은 무인 접속(M2)의 몫이라 그 분기는 하지 않은
+//! Windows 와 Linux X11 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 화면 유지. 잠금은 무인 접속(M2)의 몫이라 그 분기는 하지 않은
 //! 일을 로그에 말하기만 한다(M1 의 세션은 전부 유인이고 유인 세션의 정리는 잠그지 않는다 — 설계서 §9.1 의 `session_lock.rs`).
 //! 그 밖(macOS · Wayland 세션 · X 서버에 붙지 못한 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이
 //! 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
@@ -80,24 +80,21 @@ pub(crate) enum DesktopBackend {
     Fake(FakeDesktop),
 }
 
-// 가짜가 없는 빌드에서는 남는 분기들이 인자 일부를 쓰지 않는다(Unavailable 은 전부, Windows · X11 은 배너에 싣지 않는 무인 여부 ·
-// 종료 사유) — 모든 OS 의 실제 백엔드가 그 인자를 쓰게 되면 지운다.
+// 가짜가 없는 빌드에서는 남는 분기들이 인자 일부를 쓰지 않는다(세션 시작 · 끝의 상대 이름 · 권한 · 무인 여부 · 종료 사유는 가짜의
+// 기록에만 실린다) — 실제 백엔드가 그 인자를 쓰게 되면 지운다.
 #[cfg_attr(not(feature = "fake-agent"), allow(unused_variables))]
 impl DesktopBackend {
-    /// 가짜가 아닌 실행이 쓰는 백엔드. `on_banner_disconnect_clicked` 는 세션 배너의 [끊기]가 눌릴 때 배너의 창 스레드에서
-    /// 불린다 — 주 루프에 이벤트를 넣기만 해야 한다.
-    // 배너를 그리는 백엔드는 Windows 와 X11 이다.
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
-    pub(crate) fn for_this_os(on_banner_disconnect_clicked: impl Fn() + Send + Sync + 'static) -> Self {
+    /// 가짜가 아닌 실행이 쓰는 백엔드.
+    pub(crate) fn for_this_os() -> Self {
         #[cfg(windows)]
         {
-            Self::Windows(WindowsDesktop::new(std::sync::Arc::new(on_banner_disconnect_clicked)))
+            Self::Windows(WindowsDesktop::new())
         }
         #[cfg(target_os = "linux")]
         {
             let env = |name: &str| std::env::var(name).ok();
             let display = crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref());
-            match display.and_then(|display| crate::desktop_x11::X11Desktop::connect(&display, std::sync::Arc::new(on_banner_disconnect_clicked))) {
+            match display.and_then(|display| crate::desktop_x11::X11Desktop::connect(&display)) {
                 Ok(desktop) => Self::X11(desktop),
                 Err(reason) => {
                     agent_log!("no desktop backend: {reason}");
@@ -159,7 +156,7 @@ impl DesktopBackend {
     pub(crate) fn display_change(&mut self) -> Option<DisplayChange> {
         match self {
             Self::Unavailable => None,
-            // 꽂고 뽑기 · 해상도 · 주 모니터를 바꿀 때 오는 창 메시지(WM_DISPLAYCHANGE)는 배너 창에만 오고 테스트 백엔드에는 창이 없다.
+            // 꽂고 뽑기 · 해상도 · 주 모니터를 바꿀 때 오는 창 메시지(WM_DISPLAYCHANGE)는 최상위 창에만 오는데 도우미에는 창이 없다.
             // DXGI 를 다시 세는 값(이 개발기 출력 5개, 디버그 빌드 0.7~2.4ms)이 1초 틱에 싸고, 캡쳐가 쓰는 바로 그 목록이라 놓치는 변화가 없다.
             #[cfg(windows)]
             Self::Windows(desktop) => {
@@ -178,15 +175,15 @@ impl DesktopBackend {
         }
     }
 
-    /// 세션 표시를 올린다. 내리는 것은 `lower_session_banner` 뿐이고 그것은 세션 종료 정리에서만 불린다 —
-    /// net 이 세션 도중 표시를 끌 길이 없다(§5.4).
-    pub(crate) fn raise_session_banner(&mut self, label: &str, permission: RemotePermission, unattended: bool) {
+    /// 세션이 열렸다. 실제 백엔드에는 할 일이 없다(화면 유지는 `keep_screen_awake` 가 건다) — 가짜만 기록에 남긴다.
+    /// 짝은 세션 종료 정리의 `finish_desktop_session` 이다.
+    pub(crate) fn start_desktop_session(&mut self, label: &str, permission: RemotePermission, unattended: bool) {
         match self {
             Self::Unavailable => {}
             #[cfg(windows)]
-            Self::Windows(desktop) => desktop.raise_session_banner(label, permission),
+            Self::Windows(_) => {}
             #[cfg(target_os = "linux")]
-            Self::X11(desktop) => desktop.raise_session_banner(label, permission),
+            Self::X11(_) => {}
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 fake.lock_requested = false;
@@ -234,13 +231,13 @@ impl DesktopBackend {
 
     /// 세션 시작과 그 뒤 1초마다: 잠금 없는 화면 보호기가 떠 있으면 걷고, 세션 동안 화면이 꺼지거나 화면 보호기로 넘어가지 않게 한다
     /// (§13-Q46 · Q39 ②). 그 위에서는 화면도 못 잡고 입력도 화면 보호기로 간다 — 원격 PC 앞에 사람이 없어도 접속이 되어야 한다.
-    /// 배너를 띄우지 않는 테스트 백엔드는 지금 쓰고 있는 PC 의 화면 보호기를 건드리지 않는다.
+    /// 테스트 백엔드(`wakes_the_screen` 이 false)는 지금 쓰고 있는 PC 의 화면 보호기 · 전원 요청을 건드리지 않는다.
     pub(crate) fn keep_screen_awake(&mut self) {
         match self {
             Self::Unavailable => {}
             #[cfg(windows)]
             Self::Windows(desktop) => {
-                if desktop.on_banner_disconnect_clicked.is_none() {
+                if !desktop.wakes_the_screen {
                     return;
                 }
                 crate::screen_saver_windows::close_unlocked_screen_saver();
@@ -283,37 +280,18 @@ impl DesktopBackend {
         }
     }
 
-    pub(crate) fn lower_session_banner(&mut self, reason: RemoteSessionEndReason) {
+    /// 세션 종료 정리의 한 단계(캡쳐가 멎은 뒤).
+    pub(crate) fn finish_desktop_session(&mut self, reason: RemoteSessionEndReason) {
         match self {
             Self::Unavailable => {}
+            // 화면 유지 요청은 세션과 수명이 같다 — 세션 정리에서 언제나 도는 이 단계에서 놓는다.
             #[cfg(windows)]
-            Self::Windows(desktop) => {
-                if let Some(banner) = desktop.banner.take() {
-                    banner.lower();
-                    agent_log!("the session banner was lowered");
-                }
-                // 화면 유지 요청은 세션과 수명이 같다 — 세션 정리에서 언제나 도는 이 단계에서 같이 놓는다.
-                desktop.display_kept_on = None;
-            }
+            Self::Windows(desktop) => desktop.display_kept_on = None,
+            // X 서버의 화면 보호기는 1초마다 유휴 시간을 되돌릴 뿐이라 놓을 것이 없다.
             #[cfg(target_os = "linux")]
-            Self::X11(desktop) => desktop.lower_session_banner(),
+            Self::X11(_) => {}
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.append_line(serde_json::json!({ "marker": "sessionEnd", "reason": reason }).to_string()),
-        }
-    }
-
-    /// 세션 표시를 지키지 못했는가(§5.4 배너 감시). 숨겨지고 옮겨지고 덮인 배너는 여기서 되돌려 놓고, 되돌려지지 않거나 애초에
-    /// 올리지 못했으면 true 다 — 세션 가드가 세션을 끊는다(T7). 세션 시작 직후와 그 뒤 1초마다 불린다.
-    pub(crate) fn session_banner_is_lost(&mut self) -> bool {
-        match self {
-            // 표시를 그릴 수단이 없는 백엔드는 화면도 잡지 않고 입력도 넣지 않는다 — 지킬 표시가 없다.
-            Self::Unavailable => false,
-            #[cfg(windows)]
-            Self::Windows(desktop) => desktop.session_banner_is_lost(),
-            #[cfg(target_os = "linux")]
-            Self::X11(desktop) => desktop.session_banner_is_lost(),
-            #[cfg(feature = "fake-agent")]
-            Self::Fake(fake) => fake.session_banner_lost,
         }
     }
 
@@ -348,21 +326,15 @@ impl DesktopBackend {
     }
 }
 
-/// 배너의 [끊기]가 눌리면 배너의 창 스레드가 부르는 것.
-#[cfg(windows)]
-type BannerDisconnectClicked = std::sync::Arc<dyn Fn() + Send + Sync>;
-
 /// Windows 의 실제 백엔드.
 #[cfg(windows)]
 pub(crate) struct WindowsDesktop {
     input: crate::inject_windows::WindowsInputInjector,
     /// 전경 창의 무결성 수준과 견줄 이 프로세스의 값(§7.5).
     own_integrity_rid: u32,
-    /// None = 세션 배너를 띄우지 않는 백엔드. 테스트의 `recording_inputs` 뿐이다 — `cargo test` 가 돌 때마다 지금 쓰고 있는
-    /// PC 의 화면에 창이 뜨지 않게 한다. 출하 경로(`new`)는 언제나 Some 이다.
-    on_banner_disconnect_clicked: Option<BannerDisconnectClicked>,
-    /// 떠 있는 배너. 세션 중인데 None 이면 올리지 못한 것이다(`session_banner_is_lost`).
-    banner: Option<crate::banner_windows::SessionBannerWindow>,
+    /// 세션 동안 화면 보호기를 걷고 화면 유지를 요청하는가(`keep_screen_awake`). 출하 경로(`new`)는 언제나 true, 테스트의
+    /// `recording_inputs` 만 false 다 — `cargo test` 가 지금 쓰고 있는 PC 의 화면 보호기 · 전원 요청을 건드리지 않게 한다.
+    wakes_the_screen: bool,
     /// 뷰어(net)에 마지막으로 알린 목록 — net 이 쓰는 디스플레이 번호는 이 목록의 자리다(§11.3).
     offered: Vec<crate::displays_windows::DxgiDisplayOutput>,
     /// 지금 캡쳐 · 포인터가 가리키는 출력. None = 이 세션에서 아직 잡지 않았다.
@@ -373,59 +345,19 @@ pub(crate) struct WindowsDesktop {
 
 #[cfg(windows)]
 impl WindowsDesktop {
-    /// 다른 스레드나 창이 생기기 전에 만든다 — DPI 인식은 프로세스가 좌표를 처음 다루기 전에 선언해야 한다.
-    pub(crate) fn new(on_banner_disconnect_clicked: BannerDisconnectClicked) -> Self {
-        Self::with_input_injector(crate::inject_windows::WindowsInputInjector::sending_to_os(), Some(on_banner_disconnect_clicked))
+    /// 다른 스레드가 생기기 전에 만든다 — DPI 인식은 프로세스가 좌표를 처음 다루기 전에 선언해야 한다.
+    pub(crate) fn new() -> Self {
+        Self::with_input_injector(crate::inject_windows::WindowsInputInjector::sending_to_os(), true)
     }
 
-    /// 넣을 입력을 `recorded` 에 모으기만 하고 배너를 띄우지 않는 백엔드 — 테스트가 실제 키보드 · 마우스 · 화면을 건드리지 않고
-    /// 세션을 Windows 변환까지 돌린다. 디스플레이 열거와 `control_reach` 는 실제 OS 를 읽는다(읽기만 한다).
+    /// 넣을 입력을 `recorded` 에 모으기만 하고 화면 보호기 · 전원 요청을 건드리지 않는 백엔드 — 테스트가 실제 키보드 · 마우스 ·
+    /// 화면을 건드리지 않고 세션을 Windows 변환까지 돌린다. 디스플레이 열거와 `control_reach` 는 실제 OS 를 읽는다(읽기만 한다).
     #[cfg(test)]
     pub(crate) fn recording_inputs(recorded: std::sync::Arc<std::sync::Mutex<Vec<crate::inject_windows::WindowsInjectedInput>>>) -> Self {
-        Self::with_input_injector(crate::inject_windows::WindowsInputInjector::recording(recorded), None)
+        Self::with_input_injector(crate::inject_windows::WindowsInputInjector::recording(recorded), false)
     }
 
-    /// 입력은 기록으로만 가고 **배너는 실제로 뜬다** — 실제 창을 띄우는 #[ignore] 시험만 쓴다.
-    #[cfg(test)]
-    pub(crate) fn recording_inputs_and_showing_the_banner(
-        recorded: std::sync::Arc<std::sync::Mutex<Vec<crate::inject_windows::WindowsInjectedInput>>>,
-        on_banner_disconnect_clicked: BannerDisconnectClicked,
-    ) -> Self {
-        Self::with_input_injector(crate::inject_windows::WindowsInputInjector::recording(recorded), Some(on_banner_disconnect_clicked))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn session_banner(&self) -> Option<&crate::banner_windows::SessionBannerWindow> {
-        self.banner.as_ref()
-    }
-
-    fn raise_session_banner(&mut self, peer_name: &str, permission: RemotePermission) {
-        let Some(on_banner_disconnect_clicked) = &self.on_banner_disconnect_clicked else { return };
-        // 앞 세션의 배너는 그 세션의 종료 정리가 내렸다. 남아 있다면 그 단계가 패닉으로 끊긴 것이다 — 두 장을 겹쳐 두지 않는다.
-        if let Some(left_over) = self.banner.take() {
-            left_over.lower();
-        }
-        match crate::banner_windows::SessionBannerWindow::raise(peer_name, permission, std::sync::Arc::clone(on_banner_disconnect_clicked)) {
-            Ok(banner) => {
-                agent_log!("the session banner is up");
-                self.banner = Some(banner);
-            }
-            // 세션 가드가 바로 이어 `session_banner_is_lost` 를 묻고 세션을 끝낸다 — 표시 없이 가는 세션은 없다.
-            Err(error) => agent_log!("the session banner was not shown: {error}"),
-        }
-    }
-
-    fn session_banner_is_lost(&mut self) -> bool {
-        if self.on_banner_disconnect_clicked.is_none() {
-            return false;
-        }
-        match &mut self.banner {
-            Some(banner) => banner.watch(),
-            None => true,
-        }
-    }
-
-    fn with_input_injector(input: crate::inject_windows::WindowsInputInjector, on_banner_disconnect_clicked: Option<BannerDisconnectClicked>) -> Self {
+    fn with_input_injector(input: crate::inject_windows::WindowsInputInjector, wakes_the_screen: bool) -> Self {
         crate::displays_windows::declare_per_monitor_dpi_awareness();
         let own_integrity_rid = crate::control_reach_windows::this_process_integrity_rid().unwrap_or_else(|error| {
             // 시작 검사(`run_remote_agent`)가 같은 값을 읽고 통과한 뒤다. 그래도 못 읽으면 일반 사용자 프로세스의 수준으로 견준다 —
@@ -433,7 +365,7 @@ impl WindowsDesktop {
             agent_log!("the integrity level of this process could not be read, so elevated windows are judged against a medium level: {error}");
             crate::control_reach_windows::MEDIUM_INTEGRITY_RID
         });
-        Self { input, own_integrity_rid, on_banner_disconnect_clicked, banner: None, offered: Vec::new(), captured: None, display_kept_on: None }
+        Self { input, own_integrity_rid, wakes_the_screen, offered: Vec::new(), captured: None, display_kept_on: None }
     }
 }
 
@@ -458,8 +390,6 @@ pub(crate) struct FakeDesktop {
     lock_requested: bool,
     /// `control_reach` 의 답. 가짜에는 승격 창도 보안 화면도 없어 늘 "닿는다"다 — 주 루프의 알림 배선을 재는 테스트만 바꾼다.
     pub(crate) control_reach: DesktopControlReach,
-    /// `session_banner_is_lost` 의 답. 가짜의 세션 표시는 기록 파일의 줄이라 잃을 일이 없다 — 세션 가드의 배선을 재는 테스트만 바꾼다.
-    pub(crate) session_banner_lost: bool,
     /// `display_change` 의 답(한 번 꺼내면 비워진다). 가짜의 디스플레이는 하나라 바뀔 일이 없다 — 세션 가드의 배선을 재는 테스트만 넣는다.
     pub(crate) display_change: Option<DisplayChange>,
 }
@@ -469,7 +399,7 @@ impl FakeDesktop {
     pub(crate) fn open(input_log_path: &std::path::Path) -> std::io::Result<Self> {
         // 이어 쓴다 — 도우미는 세션마다 새로 뜨고 e2e 는 한 파일에서 여러 세션을 읽는다.
         let input_log = std::fs::OpenOptions::new().create(true).append(true).open(input_log_path)?;
-        Ok(Self { input_log_path: input_log_path.to_path_buf(), input_log, lock_requested: false, control_reach: DesktopControlReach::Reachable, session_banner_lost: false, display_change: None })
+        Ok(Self { input_log_path: input_log_path.to_path_buf(), input_log, lock_requested: false, control_reach: DesktopControlReach::Reachable, display_change: None })
     }
 
     /// 한 줄 = write 한 번. `File` 에는 사용자 공간 버퍼가 없어 이것이 곧 flush 다 — e2e 가 줄이 적히는 즉시 읽는다.

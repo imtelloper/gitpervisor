@@ -180,13 +180,13 @@ function koAuditLine(entry: RemoteAuditEntry): string {
     case "peerAdded":
       return `기기 추가: ${entry.name}${entry.allowControl ? " (제어 허용)" : ""}`;
     case "peerUpdated":
-      return `기기 설정 변경: ${entry.name} (제어 허용 ${entry.allowControl ? "켬" : "끔"})`;
+      return `기기 설정 변경: ${entry.name} (제어 허용 ${entry.allowControl ? "켬" : "끔"} · 승인 없이 바로 접속 ${entry.autoApprove ? "켬" : "끔"})`;
     case "peerRemoved":
       return `기기 삭제: ${entry.name}`;
     case "unknownKeyRefused":
       return `등록하지 않은 기기의 접속 ${fmtInt(entry.count)}건을 끊었습니다`;
     case "sessionStarted":
-      return `접속 시작: ${entry.name} · ${koPermission(entry.permission)}`;
+      return `접속 시작: ${entry.name} · ${koPermission(entry.permission)}${entry.autoApproved ? " · 자동 승인(승인 없이 바로 접속)" : ""}`;
     case "sessionEnded":
       return [
         `접속 종료: ${entry.name}`,
@@ -215,13 +215,13 @@ function enAuditLine(entry: RemoteAuditEntry): string {
     case "peerAdded":
       return `Device added: ${entry.name}${entry.allowControl ? " (control allowed)" : ""}`;
     case "peerUpdated":
-      return `Device changed: ${entry.name} (control ${entry.allowControl ? "allowed" : "not allowed"})`;
+      return `Device changed: ${entry.name} (control ${entry.allowControl ? "allowed" : "not allowed"} · connect without approval ${entry.autoApprove ? "on" : "off"})`;
     case "peerRemoved":
       return `Device removed: ${entry.name}`;
     case "unknownKeyRefused":
       return `Refused ${fmtInt(entry.count)} ${plural(entry.count, "connection", "connections")} from unregistered devices`;
     case "sessionStarted":
-      return `Session started: ${entry.name} · ${enPermission(entry.permission)}`;
+      return `Session started: ${entry.name} · ${enPermission(entry.permission)}${entry.autoApproved ? " · approved automatically (connect without approval)" : ""}`;
     case "sessionEnded":
       return [
         `Session ended: ${entry.name}`,
@@ -561,7 +561,7 @@ const ko = {
     sessionStop: "끊기",
     relayLabel: "내 릴레이 URL",
     relayHint:
-      "다른 PC가 이 PC를 찾아오는 데 쓰는 내 릴레이 서버 주소입니다(https://…, 보통 1개 · 서버를 옮기는 동안만 2개를 공백으로 구분). 비워 두면 이 PC는 원격에서 접속되지 않습니다.",
+      "다른 PC가 이 PC를 찾아오는 데 쓰는 릴레이 서버 주소입니다. 처음에는 공개 릴레이(n0)가 들어 있고, 내 릴레이 서버가 있으면 바꿔 넣으세요(https://…, 보통 1개 · 서버를 옮기는 동안만 2개를 공백으로 구분). 비워 두면 이 PC는 원격에서 접속되지 않습니다.",
     relayInvalid: "https:// 로 시작하는 주소를 2개까지 넣으세요",
     relayApply: "적용",
     addressLabel: "이 PC의 호스트 주소",
@@ -576,6 +576,9 @@ const ko = {
     peerAllowControl: "제어 허용",
     peerAllowControlTitle:
       "끄면 이 기기에는 보기만 허용할 수 있습니다. 켜도 접속할 때마다 승인 창에서 따로 고릅니다.",
+    peerAutoApprove: "승인 없이 바로 접속",
+    peerAutoApproveTitle:
+      "켜면 이 기기가 접속할 때 승인 창 없이 바로 보기·제어가 시작됩니다. 이 기기를 잃어버리면 그 기기로 이 PC를 제어할 수 있으니 주의하세요. 제어 허용이 켜진 기기에서만 켤 수 있고, 원격 세션 중이거나 제어 세션이 끝난 뒤 10분 동안은 켤 수 없습니다. 끄면 다음 접속부터 다시 승인 창이 뜹니다.",
     peerIdTail: (tail: string) => `ID 끝 12자 ${tail}`,
     peerRename: "이름 바꾸기",
     peerRenameEmpty: "이름을 입력하세요",
@@ -630,6 +633,8 @@ const ko = {
     allowControl: "제어 허용",
     allowControlWait: (seconds: number) => `제어 허용 (${seconds})`,
     controlNotAllowed: "이 기기는 설정에서 제어 허용이 꺼져 있습니다",
+    rememberControl: "다음부터 이 기기는 묻지 않고 바로 허용",
+    rememberControlHint: "[제어 허용]을 누를 때만 적용됩니다. 설정 › 원격의 기기 목록에서 끌 수 있습니다.",
   },
   // 뷰어 창(라벨 "remote-viewer") — 접속한 원격 PC 의 화면을 보고 조작하는 새 창.
   viewer: {
@@ -758,7 +763,7 @@ export const remoteText = defineText(ko, {
       sessionStop: "Disconnect",
       relayLabel: "My relay URL",
       relayHint:
-        "The address of your relay server, which other PCs use to find this PC (https://…, usually 1 · 2 separated by a space only while moving servers). If empty, this PC cannot be reached remotely.",
+        "The relay server address other PCs use to find this PC. It starts with a public relay (n0); replace it if you run your own relay (https://…, usually 1 · 2 separated by a space only while moving servers). If empty, this PC cannot be reached remotely.",
       relayInvalid: "Enter up to 2 addresses starting with https://",
       relayApply: "Apply",
       addressLabel: "This PC's host address",
@@ -773,6 +778,9 @@ export const remoteText = defineText(ko, {
       peerAllowControl: "Allow control",
       peerAllowControlTitle:
         "When off, this device can only be allowed to view. When on, you still choose in the approval dialog on every connection.",
+      peerAutoApprove: "Connect without approval",
+      peerAutoApproveTitle:
+        "When on, this device starts viewing and controlling right away without the approval dialog. If you lose that device, it can be used to control this PC. Only available when control is allowed, and it cannot be turned on during a remote session or for 10 minutes after a control session ends. When turned off, the approval dialog returns from the next connection.",
       peerIdTail: (tail) => `ID ends with ${tail}`,
       peerRename: "Rename",
       peerRenameEmpty: "Enter a name",
@@ -828,6 +836,8 @@ export const remoteText = defineText(ko, {
       allowControl: "Allow control",
       allowControlWait: (seconds) => `Allow control (${seconds})`,
       controlNotAllowed: "Control is turned off for this device in Settings",
+      rememberControl: "From now on, allow this device right away without asking",
+      rememberControlHint: "Applies only when you press [Allow control]. You can turn it off in the device list under Settings › Remote.",
     },
     viewer: {
       bootstrapFailed: (error) => `Could not prepare the remote window — ${error}`,

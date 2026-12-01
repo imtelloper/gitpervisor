@@ -107,7 +107,7 @@ pub(crate) fn enumerate_dxgi_display_outputs() -> Vec<DxgiDisplayOutput> {
 }
 
 /// 이 프로세스가 좌표를 물리 픽셀로 받게 한다. 선언하지 않으면 배율 150% 인 4K 모니터가 2560×1440 으로 보고돼 뷰어에 보낸
-/// 크기 · 캡쳐한 크기(ddagrab 은 언제나 물리 픽셀이다) · 입력 좌표 · 배너 위치가 서로 어긋난다. 창이나 좌표를 다루는 API 보다
+/// 크기 · 캡쳐한 크기(ddagrab 은 언제나 물리 픽셀이다) · 입력 좌표가 서로 어긋난다. 창이나 좌표를 다루는 API 보다
 /// 먼저 불러야 한다 — 한 번 정해진 뒤에는 바꾸지 못한다.
 pub(crate) fn declare_per_monitor_dpi_awareness() {
     use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};

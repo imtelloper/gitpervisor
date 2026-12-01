@@ -1,12 +1,10 @@
-//! Linux X11 의 실제 백엔드(설계서 §6 · §7 · §5.4 의 X11 행): RandR 모니터 열거 · x11grab 캡쳐 인자 · XTEST 입력 · 세션 배너.
+//! Linux X11 의 실제 백엔드(설계서 §6 · §7 의 X11 행): RandR 모니터 열거 · x11grab 캡쳐 인자 · XTEST 입력 · 화면 보호기 걷기.
 //! Wayland 세션은 이 백엔드를 쓰지 않는다 — XWayland 의 루트 창에는 X 클라이언트만 보이고 XTEST 입력도 X 클라이언트에만 닿는다.
 
 use std::sync::Arc;
 
-use gpv_remote_core::pointer::DesktopPixelRect;
-use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent, RemotePermission};
+use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent};
 
-use crate::banner_x11::SessionBannerX11;
 use crate::capture_supervisor::CaptureChildSpec;
 use crate::desktop_backend::{DisplayChange, ViewerCaptureBox};
 use crate::display_layout::{current_display_id, display_output_for_id, plan_display_change, remote_displays_from_outputs};
@@ -46,16 +44,12 @@ fn x11_display_by_session_type(display: Option<&str>, wayland_display: Option<&s
     }
 }
 
-/// 배너의 [끊기]가 눌리면 배너의 이벤트 스레드가 부르는 것.
-pub(crate) type X11BannerDisconnectClicked = Arc<dyn Fn() + Send + Sync>;
-
 pub(crate) struct X11Desktop {
     x: Arc<X11DisplayConnection>,
     input: X11InputInjector,
-    /// None = 세션 배너를 띄우지 않는 백엔드. 테스트의 `recording_inputs` 뿐이다. 출하 경로(`connect`)는 언제나 Some 이다.
-    on_banner_disconnect_clicked: Option<X11BannerDisconnectClicked>,
-    /// 떠 있는 배너. 세션 중인데 None 이면 올리지 못한 것이다(`session_banner_is_lost`).
-    banner: Option<SessionBannerX11>,
+    /// 세션 동안 X 서버의 화면 보호기를 걷는가(`keep_screen_awake`). 출하 경로(`connect`)는 언제나 true, 테스트의 `recording_inputs`
+    /// 만 false 다 — 테스트가 지금 쓰고 있는 화면의 화면 보호기를 건드리지 않게 한다.
+    wakes_the_screen: bool,
     /// 뷰어(net)에 마지막으로 알린 목록 — net 이 쓰는 디스플레이 번호는 이 목록의 자리다(§11.3).
     offered: Vec<X11DisplayMonitor>,
     /// 지금 캡쳐 · 포인터가 가리키는 모니터. None = 이 세션에서 아직 잡지 않았다.
@@ -63,17 +57,17 @@ pub(crate) struct X11Desktop {
 }
 
 impl X11Desktop {
-    pub(crate) fn connect(display_name: &str, on_banner_disconnect_clicked: X11BannerDisconnectClicked) -> Result<Self, String> {
+    pub(crate) fn connect(display_name: &str) -> Result<Self, String> {
         let x = Arc::new(X11DisplayConnection::open(display_name)?);
         let input = X11InputInjector::sending_to(Arc::clone(&x));
-        Ok(Self { x, input, on_banner_disconnect_clicked: Some(on_banner_disconnect_clicked), banner: None, offered: Vec::new(), captured: None })
+        Ok(Self { x, input, wakes_the_screen: true, offered: Vec::new(), captured: None })
     }
 
-    /// 넣을 입력을 `recorded` 에 모으기만 하고 배너를 띄우지 않는 백엔드 — 모니터 열거는 그 X 서버를 읽는다(읽기만 한다).
+    /// 넣을 입력을 `recorded` 에 모으기만 하고 화면 보호기를 건드리지 않는 백엔드 — 모니터 열거는 그 X 서버를 읽는다(읽기만 한다).
     #[cfg(test)]
     pub(crate) fn recording_inputs(display_name: &str, recorded: Arc<std::sync::Mutex<Vec<crate::inject_x11::X11InjectedInput>>>) -> Result<Self, String> {
         let x = Arc::new(X11DisplayConnection::open(display_name)?);
-        Ok(Self { x, input: X11InputInjector::recording(recorded), on_banner_disconnect_clicked: None, banner: None, offered: Vec::new(), captured: None })
+        Ok(Self { x, input: X11InputInjector::recording(recorded), wakes_the_screen: false, offered: Vec::new(), captured: None })
     }
 
     pub(crate) fn displays(&mut self) -> Vec<RemoteDisplay> {
@@ -104,42 +98,6 @@ impl X11Desktop {
         Some(change)
     }
 
-    /// 배너를 둘 곳: 지금의 주 모니터. 모니터가 하나도 없으면 둘 곳이 없다.
-    fn primary_monitor_rect(&self) -> Option<DesktopPixelRect> {
-        enumerate_x11_monitors(&self.x).into_iter().find(|monitor| monitor.primary).map(|monitor| monitor.root_rect)
-    }
-
-    pub(crate) fn raise_session_banner(&mut self, peer_name: &str, permission: RemotePermission) {
-        let Some(on_banner_disconnect_clicked) = &self.on_banner_disconnect_clicked else { return };
-        // 앞 세션의 배너가 남아 있다면 그 정리가 패닉으로 끊긴 것이다 — 두 장을 겹쳐 두지 않는다.
-        if let Some(left_over) = self.banner.take() {
-            left_over.lower();
-        }
-        let Some(primary) = self.primary_monitor_rect() else {
-            // 세션 가드가 바로 이어 `session_banner_is_lost` 를 묻고 세션을 끝낸다.
-            agent_log!("the session banner was not shown: the X display {} has no monitor", self.x.display_name);
-            return;
-        };
-        match SessionBannerX11::raise(&self.x.display_name, primary, peer_name, permission, Arc::clone(on_banner_disconnect_clicked)) {
-            Ok(banner) => {
-                agent_log!("the session banner is up");
-                self.banner = Some(banner);
-            }
-            Err(error) => agent_log!("the session banner was not shown: {error}"),
-        }
-    }
-
-    pub(crate) fn session_banner_is_lost(&mut self) -> bool {
-        if self.on_banner_disconnect_clicked.is_none() {
-            return false;
-        }
-        let primary = self.primary_monitor_rect();
-        match &mut self.banner {
-            Some(banner) => banner.watch(primary),
-            None => true,
-        }
-    }
-
     pub(crate) fn inject(&mut self, events: &[RemoteInputEvent]) {
         self.input.inject(events);
     }
@@ -154,23 +112,16 @@ impl X11Desktop {
     /// X 서버의 화면 보호기를 걷고 유휴 시간을 0 으로 되돌린다(`ForceScreenSaver(Reset)`) — 1초마다 불리므로 세션 동안 다시 뜨지
     /// 않는다. 데스크톱 환경의 잠금(gnome-screensaver · light-locker)은 별도 프로그램이라 걷지 않는다: 잠금은 자식 모드가 넘지 못한다(§11.2).
     pub(crate) fn keep_screen_awake(&mut self) {
-        if self.on_banner_disconnect_clicked.is_none() {
+        if !self.wakes_the_screen {
             return;
         }
         if let Err(error) = x11rb::protocol::xproto::ConnectionExt::force_screen_saver(&self.x.conn, x11rb::protocol::xproto::ScreenSaver::RESET).map(|_| ()).and_then(|()| x11rb::connection::Connection::flush(&self.x.conn)) {
             agent_log!("the X screen saver could not be reset: {error}");
         }
     }
-
-    pub(crate) fn lower_session_banner(&mut self) {
-        if let Some(banner) = self.banner.take() {
-            banner.lower();
-            agent_log!("the session banner was lowered");
-        }
-    }
 }
 
-/// 테스트만의 X 서버: Xvfb 를 띄워 그 위에서 열거 · 캡쳐 · 입력 · 배너를 잰다 — 지금 누가 쓰고 있을 수 있는 화면(`$DISPLAY`)을
+/// 테스트만의 X 서버: Xvfb 를 띄워 그 위에서 열거 · 캡쳐 · 입력을 잰다 — 지금 누가 쓰고 있을 수 있는 화면(`$DISPLAY`)을
 /// 건드리지 않는다. 화면 번호는 Xvfb 가 비어 있는 것을 골라 알려 준다(`-displayfd`) — 겹쳐 도는 테스트끼리 부딪히지 않는다.
 #[cfg(test)]
 pub(crate) struct XvfbForTest {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpv_remote_core::host_address::{decode_viewer_id, encode_host_address, DecodedHostAddress, ENDPOINT_ID_BYTES};
 use gpv_remote_core::host_control_messages::{
     GuiToHostNetMessage, HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteAuditEvent, RemoteHostAddress,
-    RemoteHostConfig, RemoteHostListenFailure, RemoteHostStatus, RemoteRelayState,
+    RemoteHostConfig, RemoteHostListenFailure, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
 };
 use gpv_remote_core::wire::{RemoteConnectionPath, RemoteDeniedReason, RemoteSessionEndReason, APPROVAL_TIMEOUT_MS};
 use iroh::endpoint::{Incoming, IncomingAddr};
@@ -377,6 +377,11 @@ impl HostRuntime {
                     });
                     self.gui.send(HostNetToGuiMessage::ApprovalChanged { request: Some(request) });
                 }
+                // 승인 창도 알림도 없다 — GUI 에는 세션이 섰다는 것만 간다
+                HostHelloOutcome::AutoGranted(session) => {
+                    self.live_commands.insert(conn_serial, commands);
+                    self.start_granted_session(conn_serial, session, true, now_ms);
+                }
             },
             HostEvent::PathChanged { conn_serial, path } => {
                 if let Some(session) = self.policy.note_session_path(conn_serial, path) {
@@ -463,22 +468,21 @@ impl HostRuntime {
                     Err(host_io_failure(HOST_AUDIT_FILE_NAME))
                 }
             },
-            HostControlRequest::SessionDecide { request_id, decision } => {
-                let outcome = self.policy.on_gui_decision(&request_id, decision, now_ms)?;
+            HostControlRequest::SessionDecide { request_id, decision, remember } => {
+                let outcome = self.policy.on_gui_decision(&request_id, decision, remember, now_ms)?;
                 self.gui.send(HostNetToGuiMessage::ApprovalChanged { request: None });
                 match outcome {
                     HostApprovalOutcome::Rejected { conn_serial } => {
                         self.command_connection(conn_serial, HostConnCommand::Deny(RemoteDeniedReason::Rejected));
                         self.live_commands.remove(&conn_serial);
                     }
-                    HostApprovalOutcome::Granted { conn_serial, session } => {
-                        // 마지막 접속 시각 · 제어 허용 이력. 못 써도 승인은 유효하다 — 세션을 막을 이유가 못 된다
-                        if let Err(e) = self.store.save_config(self.policy.config()) {
-                            eprintln!("remote-net: {} could not be written: {e}", self.store.file(HOST_CONFIG_FILE_NAME).display());
+                    HostApprovalOutcome::Granted { conn_serial, session, remembered } => {
+                        // 바로 접속을 켠 것도 설정 변경이다 — 설정에서 켠 것과 같은 줄로 남긴다
+                        if remembered {
+                            let event = RemoteAuditEvent::PeerUpdated { name: session.name.clone(), viewer_id: session.viewer_id.clone(), allow_control: true, auto_approve: true };
+                            self.record_audit(now_ms, event);
                         }
-                        self.record_audit(now_ms, RemoteAuditEvent::SessionStarted { name: session.name.clone(), viewer_id: session.viewer_id.clone(), permission: session.permission });
-                        self.command_connection(conn_serial, HostConnCommand::Grant(session.clone()));
-                        self.gui.send(HostNetToGuiMessage::SessionChanged { session: Some(session) });
+                        self.start_granted_session(conn_serial, session, false, now_ms);
                     }
                 }
                 Ok(HostControlReply::Done)
@@ -496,6 +500,17 @@ impl HostRuntime {
             }
             HostControlRequest::Unknown => Err(HostControlFailure { code: HostControlFailureCode::Unsupported, target: None }),
         }
+    }
+
+    fn start_granted_session(&mut self, conn_serial: u64, session: RemoteHostSession, auto_approved: bool, now_ms: u64) {
+        // 마지막 접속 시각 · 제어 허용 이력 · 바로 접속. 못 써도 승인은 유효하다 — 세션을 막을 이유가 못 된다
+        if let Err(e) = self.store.save_config(self.policy.config()) {
+            eprintln!("remote-net: {} could not be written: {e}", self.store.file(HOST_CONFIG_FILE_NAME).display());
+        }
+        let event = RemoteAuditEvent::SessionStarted { name: session.name.clone(), viewer_id: session.viewer_id.clone(), permission: session.permission, auto_approved };
+        self.record_audit(now_ms, event);
+        self.command_connection(conn_serial, HostConnCommand::Grant(session.clone()));
+        self.gui.send(HostNetToGuiMessage::SessionChanged { session: Some(session) });
     }
 
     async fn apply_config_request(&mut self, request: &HostControlRequest, now_ms: u64) -> Result<HostControlReply, HostControlFailure> {
@@ -618,7 +633,7 @@ mod tests {
     /// 기기 "desk" 하나가 등록된, 엔드포인트를 열지 않은 런타임. 같이 돌려주는 것은 GUI 링크의 반대쪽 끝 — 놓으면 GUI 가 떠난 것이 된다.
     async fn runtime_with_one_peer(label: &str) -> (HostRuntime, PathBuf, impl Sized) {
         let dir = scratch_state_dir(label);
-        let peer = RemoteHostPeer { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None };
+        let peer = RemoteHostPeer { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None, auto_approve: false };
         HostStateDir::new(dir.clone()).save_config(&HostConfigFile { enabled: false, relay_urls: vec![], peers: vec![HostPeerRecord { peer, control_granted_before: false }] }).unwrap();
         let (mut gui_to_net, net_reader) = tokio::io::duplex(64 * 1024);
         let (net_writer, mut net_to_gui) = tokio::io::duplex(64 * 1024);
@@ -649,6 +664,26 @@ mod tests {
         let (commands, _alive) = mpsc::unbounded_channel();
         runtime.on_host_event(HostEvent::Hello { conn_serial: 2, viewer: DESK, want: RemotePermission::View, commands });
         assert!(runtime.policy.pending_approval().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_auto_approve_hello_grants_the_connection_and_records_it_as_auto_approved() {
+        let (mut runtime, dir, _gui) = runtime_with_one_peer("auto-approve").await;
+        let turn_on = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true };
+        runtime.apply_config_request(&turn_on, epoch_ms_now()).await.unwrap();
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 3, viewer: DESK, want: RemotePermission::Control, commands });
+        assert!(runtime.policy.pending_approval().is_none());
+        match receiver.try_recv() {
+            Ok(HostConnCommand::Grant(session)) => assert_eq!(session.permission, RemotePermission::Control),
+            _ => panic!("바로 접속 기기의 연결은 곧바로 Grant 를 받아야 한다"),
+        }
+        let audit = runtime.audit.tail(10, epoch_ms_now()).unwrap();
+        assert!(audit.iter().any(|entry| matches!(&entry.event, RemoteAuditEvent::SessionStarted { auto_approved: true, permission: RemotePermission::Control, .. })), "{audit:?}");
+        // 마지막 접속 시각이 디스크에도 남는다
+        assert!(HostStateDir::new(dir.clone()).load_config().unwrap().peers[0].peer.last_connected_at_ms.is_some());
+        runtime.finish_connection(3, RemoteSessionEndReason::ViewerLeft, None, epoch_ms_now());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

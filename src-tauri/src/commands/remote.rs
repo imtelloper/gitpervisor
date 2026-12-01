@@ -271,8 +271,9 @@ pub fn open_remote_viewer_window(app: AppHandle, origin: String, host_id: String
             .inner_size(1280.0, 800.0)
             .min_inner_size(640.0, 400.0)
             .center()
-            // 다른 보조 창과 달리 OS 기본 테두리다 — 이 창의 페이지는 창 플러그인 권한이 없어 끌기·최소화·닫기를 스스로 못 한다
-            .decorations(true)
+            // 다른 창처럼 OS 제목줄 없이 툴바가 제목줄을 맡는다(흰 OS 제목줄이 어두운 앱과 따로 놀았다 — 2026-12-01 사용자). 이 창이 받는
+            // 창 권한은 자기 창 끌기 · 최소화 · 최대화뿐이고(capabilities/remote-viewer.json) 닫기는 접속을 정리하는 앱 커맨드로 한다
+            .decorations(false)
             .background_color(tauri::window::Color(30, 31, 34, 255))
             .gpv_webview_env()
             // 메인 창과 origin 이 같아도 웹 저장소(localStorage · IndexedDB · 쿠키)는 따로 쓴다 — 같이 쓰면 이 창의 스크립트가 커맨드
@@ -496,8 +497,8 @@ pub fn remote_host_peer_add(app: AppHandle, viewer_id: String, name: String, all
 }
 
 #[tauri::command(async)]
-pub fn remote_host_peer_update(app: AppHandle, viewer_id: String, name: String, allow_control: bool) -> Result<RemoteHostPeer, IpcError> {
-    host_net_saved_peer(&app, HostControlRequest::PeerUpdate { viewer_id, name, allow_control }, "PeerUpdate")
+pub fn remote_host_peer_update(app: AppHandle, viewer_id: String, name: String, allow_control: bool, auto_approve: bool) -> Result<RemoteHostPeer, IpcError> {
+    host_net_saved_peer(&app, HostControlRequest::PeerUpdate { viewer_id, name, allow_control, auto_approve }, "PeerUpdate")
 }
 
 #[tauri::command(async)]
@@ -507,8 +508,8 @@ pub fn remote_host_peer_remove(app: AppHandle, viewer_id: String) -> Result<(), 
 
 /// 승인 창의 응답. 제어를 꺼 둔 기기에 대한 `control` 은 net 이 거절한다 — 화면의 버튼 숨김에 기대지 않는다.
 #[tauri::command(async)]
-pub fn remote_host_session_decide(app: AppHandle, request_id: String, decision: RemoteApprovalDecision) -> Result<(), IpcError> {
-    host_net_done(&app, HostControlRequest::SessionDecide { request_id, decision }, "SessionDecide")
+pub fn remote_host_session_decide(app: AppHandle, request_id: String, decision: RemoteApprovalDecision, remember: bool) -> Result<(), IpcError> {
+    host_net_done(&app, HostControlRequest::SessionDecide { request_id, decision, remember }, "SessionDecide")
 }
 
 #[tauri::command(async)]

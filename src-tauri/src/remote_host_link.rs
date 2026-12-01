@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use gpv_remote_core::host_control_messages::{
     GuiToHostNetMessage, HostControlFailure, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteHostAddress,
-    RemoteHostApprovalRequest, RemoteHostConfig, RemoteHostListenFailure, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
+    RemoteHostApprovalRequest, RemoteHostConfig, DEFAULT_HOST_RELAY_URLS, RemoteHostListenFailure, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
 };
 use gpv_remote_core::local_frame::{
     check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, parse_local_frame_prefix,
@@ -634,7 +634,7 @@ fn host_reply_before_first_enable(request: &HostControlRequest, capture_tool_fou
                 error: None,
             },
         }),
-        HostControlRequest::ConfigGet => Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: Vec::new() } }),
+        HostControlRequest::ConfigGet => Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect() } }),
         HostControlRequest::Address => Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } }),
         HostControlRequest::Peers => Some(HostControlReply::Peers { peers: Vec::new() }),
         HostControlRequest::AuditTail { .. } => Some(HostControlReply::Audit { entries: Vec::new() }),
@@ -950,7 +950,7 @@ mod tests {
         assert_eq!((status.session, status.pending_approval, status.error), (None, None, None));
         // 응답 변형이 요청과 맞아야 커맨드가 받는다
         let never = || -> bool { panic!("only Status asks for the capture tool") };
-        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet, never), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: vec![] } }));
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet, never), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: vec!["https://use1-1.relay.n0.iroh.link".into()] } }));
         assert_eq!(
             host_reply_before_first_enable(&HostControlRequest::Address, never),
             Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } })
@@ -963,9 +963,9 @@ mod tests {
         for change in [
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: None } },
             HostControlRequest::PeerAdd { viewer_id: viewer_id(), name: "desk".into(), allow_control: true },
-            HostControlRequest::PeerUpdate { viewer_id: viewer_id(), name: "desk".into(), allow_control: false },
+            HostControlRequest::PeerUpdate { viewer_id: viewer_id(), name: "desk".into(), allow_control: false, auto_approve: false },
             HostControlRequest::PeerRemove { viewer_id: viewer_id() },
-            HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject },
+            HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject, remember: false },
             HostControlRequest::SessionStop { session_id: "s1".into() },
             HostControlRequest::Unknown,
         ] {

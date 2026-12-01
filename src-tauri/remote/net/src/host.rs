@@ -61,12 +61,15 @@ pub enum HostHelloOutcome {
     NotPaired,
     Denied(RemoteDeniedReason),
     AskGui(RemoteHostApprovalRequest),
+    /// 승인 없이 바로 접속하는 기기(`RemoteHostPeer.auto_approve`) — 승인 창 없이 세션이 이미 섰다.
+    AutoGranted(RemoteHostSession),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostApprovalOutcome {
     Rejected { conn_serial: u64 },
-    Granted { conn_serial: u64, session: RemoteHostSession },
+    /// `remembered`: 이 승인으로 그 기기의 `auto_approve` 가 새로 켜졌다.
+    Granted { conn_serial: u64, session: RemoteHostSession, remembered: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +186,7 @@ impl HostPolicy {
     }
 
     /// `viewer` 는 TLS 가 인증한 상대(`conn.remote_id()`)다. 유예는 없다 — 방금 끊긴 기기도 승인부터 다시 받는다(§5.2).
+    /// 예외는 호스트가 "승인 없이 바로 접속"을 켠 기기뿐이고, 그 기기도 아래 거절 규칙(세션 중 · GUI 없음 · 거절 뒤 대기)을 먼저 지난다.
     pub fn on_hello(&mut self, conn_serial: u64, viewer: &ViewerKey, want: RemotePermission, now_ms: u64) -> HostHelloOutcome {
         let Some(index) = self.config.peer_index_of_key(viewer) else { return HostHelloOutcome::NotPaired };
         if self.session.is_some() || self.pending.is_some() {
@@ -194,6 +198,10 @@ impl HostPolicy {
         let record = self.config.peers[index].clone();
         if self.approval_cooldowns.iter().any(|cooldown| cooldown.viewer_id == record.peer.viewer_id && now_ms < cooldown.until_ms) {
             return HostHelloOutcome::Denied(RemoteDeniedReason::Rejected);
+        }
+        // 청한 권한 그대로다 — 보기만 청했으면 보기. allow_control 은 저장 때 이미 묶였지만 손으로 고친 host.json 에도 기대지 않는다
+        if record.peer.auto_approve && record.peer.allow_control {
+            return HostHelloOutcome::AutoGranted(self.start_session(conn_serial, index, want, now_ms));
         }
         let request = RemoteHostApprovalRequest {
             request_id: self.next_id('a'),
@@ -208,7 +216,7 @@ impl HostPolicy {
         HostHelloOutcome::AskGui(request)
     }
 
-    pub fn on_gui_decision(&mut self, request_id: &str, decision: RemoteApprovalDecision, now_ms: u64) -> Result<HostApprovalOutcome, HostControlFailure> {
+    pub fn on_gui_decision(&mut self, request_id: &str, decision: RemoteApprovalDecision, remember: bool, now_ms: u64) -> Result<HostApprovalOutcome, HostControlFailure> {
         let not_found = || host_control_failure(HostControlFailureCode::NotFound, Some(request_id));
         let pending = self.pending.as_ref().filter(|pending| pending.request.request_id == request_id).ok_or_else(not_found)?;
         let (conn_serial, viewer_id, want) = (pending.conn_serial, pending.request.viewer_id.clone(), pending.request.want);
@@ -218,20 +226,30 @@ impl HostPolicy {
             return Ok(HostApprovalOutcome::Rejected { conn_serial });
         }
         // 그 사이 기기가 지워졌으면 승인할 대상이 없다
-        let record = self.config.peers.iter_mut().find(|record| record.peer.viewer_id == viewer_id).ok_or_else(not_found)?;
+        let index = self.config.peers.iter().position(|record| record.peer.viewer_id == viewer_id).ok_or_else(not_found)?;
+        let record = &mut self.config.peers[index];
         if decision == RemoteApprovalDecision::Control && !record.peer.allow_control {
             return Err(host_control_failure(HostControlFailureCode::PermissionDenied, Some(&viewer_id)));
         }
         // 뷰어가 보기만 청했으면 제어를 눌러도 보기다 — 청하지 않은 권한을 얹지 않는다
         let permission = if decision == RemoteApprovalDecision::Control && want == RemotePermission::Control { RemotePermission::Control } else { RemotePermission::View };
+        // 세션 잠금(Busy)을 거치지 않는다: 사람이 승인 창에서 한 결정이고, 승인 대기 동안의 입력은 주입되지 않는다(T14)
+        let remembered = remember && permission == RemotePermission::Control && !record.peer.auto_approve;
+        record.peer.auto_approve |= remembered;
+        self.pending = None;
+        let session = self.start_session(conn_serial, index, permission, now_ms);
+        Ok(HostApprovalOutcome::Granted { conn_serial, session, remembered })
+    }
+
+    fn start_session(&mut self, conn_serial: u64, peer_index: usize, permission: RemotePermission, now_ms: u64) -> RemoteHostSession {
+        let record = &mut self.config.peers[peer_index];
         record.peer.last_connected_at_ms = Some(now_ms);
         record.control_granted_before |= permission == RemotePermission::Control;
-        let name = record.peer.name.clone();
-        self.pending = None;
+        let (viewer_id, name) = (record.peer.viewer_id.clone(), record.peer.name.clone());
         self.approval_cooldowns.retain(|cooldown| cooldown.viewer_id != viewer_id);
         let session = RemoteHostSession { session_id: self.next_id('s'), viewer_id, name, permission, started_at_ms: now_ms, path: None };
         self.session = Some(HostLiveSession { conn_serial, info: session.clone() });
-        Ok(HostApprovalOutcome::Granted { conn_serial, session })
+        session
     }
 
     /// 60초 안에 응답이 없었다. 돌려주는 것은 거절을 알릴 연결.
@@ -294,7 +312,7 @@ impl HostPolicy {
     }
 
     /// 설정을 바꾸는 네 요청(`ConfigSet` · `PeerAdd` · `PeerUpdate` · `PeerRemove`)의 판정.
-    /// 올리는 변경 = 수신 켜기 · 릴레이 목록 변경 · 기기 추가 · 제어 허용을 켜는 수정. 내리는 변경은 언제나 된다.
+    /// 올리는 변경 = 수신 켜기 · 릴레이 목록 변경 · 기기 추가 · 제어 허용이나 바로 접속을 켜는 수정. 내리는 변경은 언제나 된다.
     pub fn plan_config_request(&self, request: &HostControlRequest, now_ms: u64) -> Result<HostPlannedChange, HostControlFailure> {
         let busy_if_locked = |elevating: bool| if elevating && self.elevating_changes_locked(now_ms) { Err(host_control_failure(HostControlFailureCode::Busy, None)) } else { Ok(()) };
         let mut config = self.config.clone();
@@ -341,23 +359,27 @@ impl HostPolicy {
                 if config.peer_index_of_key(&key).is_some() {
                     return Err(host_control_failure(HostControlFailureCode::AlreadyExists, Some(&viewer_id)));
                 }
-                let peer = RemoteHostPeer { name: host_peer_name(name, &viewer_id), viewer_id, allow_control: *allow_control, added_at_ms: now_ms, last_connected_at_ms: None };
+                let peer = RemoteHostPeer { name: host_peer_name(name, &viewer_id), viewer_id, allow_control: *allow_control, added_at_ms: now_ms, last_connected_at_ms: None, auto_approve: false };
                 config.peers.push(HostPeerRecord { peer: peer.clone(), control_granted_before: false });
                 let audit = vec![RemoteAuditEvent::PeerAdded { name: peer.name.clone(), viewer_id: peer.viewer_id.clone(), allow_control: peer.allow_control }];
                 Ok(change(config, audit, HostControlReply::Peer { peer }))
             }
-            HostControlRequest::PeerUpdate { viewer_id, name, allow_control } => {
+            HostControlRequest::PeerUpdate { viewer_id, name, allow_control, auto_approve } => {
                 let index = self.peer_index_of_viewer_id(viewer_id)?;
                 let record = &mut config.peers[index];
-                busy_if_locked(*allow_control && !record.peer.allow_control)?;
+                // 바로 접속은 제어 허용 위에서만 뜻이 있다 — 제어를 끄면 같이 꺼진다
+                let auto_approve = *auto_approve && *allow_control;
+                busy_if_locked((*allow_control && !record.peer.allow_control) || (auto_approve && !record.peer.auto_approve))?;
                 let revokes_control = record.peer.allow_control && !*allow_control;
                 record.peer.name = host_peer_name(name, &record.peer.viewer_id);
                 record.peer.allow_control = *allow_control;
+                // 끄는 것은 다음 접속부터다 — 진행 중인 세션은 승인받은 그대로 둔다
+                record.peer.auto_approve = auto_approve;
                 let peer = record.peer.clone();
                 // 제어를 거둔 기기가 지금 제어 중이면 그 세션은 끊는다 — 다시 붙으면 보기만 승인할 수 있다
                 let in_control_session = self.session.as_ref().is_some_and(|live| live.info.viewer_id == peer.viewer_id && live.info.permission == RemotePermission::Control);
                 let disconnects = (revokes_control && in_control_session).then(|| (peer.viewer_id.clone(), RemoteSessionEndReason::HostStopped));
-                let audit = vec![RemoteAuditEvent::PeerUpdated { name: peer.name.clone(), viewer_id: peer.viewer_id.clone(), allow_control: peer.allow_control }];
+                let audit = vec![RemoteAuditEvent::PeerUpdated { name: peer.name.clone(), viewer_id: peer.viewer_id.clone(), allow_control: peer.allow_control, auto_approve: peer.auto_approve }];
                 Ok(HostPlannedChange { disconnects, ..change(config, audit, HostControlReply::Peer { peer }) })
             }
             HostControlRequest::PeerRemove { viewer_id } => {
@@ -378,7 +400,7 @@ impl HostPolicy {
     }
 }
 
-/// 승인 창·배너·기록에 뜨는 이름은 호스트 사용자가 붙인 이 라벨뿐이다(§5.1). 비어 있으면 ID 끝 12자로 대신한다.
+/// 승인 창·기록에 뜨는 이름은 호스트 사용자가 붙인 이 라벨뿐이다(§5.1). 비어 있으면 ID 끝 12자로 대신한다.
 fn host_peer_name(given: &str, viewer_id: &str) -> String {
     let name = sanitize_peer_text(given.trim(), PEER_NAME_MAX_CHARS);
     if !name.is_empty() {
@@ -501,7 +523,7 @@ mod tests {
 
     fn record(key: &ViewerKey, name: &str, allow_control: bool) -> HostPeerRecord {
         HostPeerRecord {
-            peer: RemoteHostPeer { viewer_id: encode_viewer_id(key), name: name.into(), allow_control, added_at_ms: T0 - 1_000, last_connected_at_ms: None },
+            peer: RemoteHostPeer { viewer_id: encode_viewer_id(key), name: name.into(), allow_control, added_at_ms: T0 - 1_000, last_connected_at_ms: None, auto_approve: false },
             control_granted_before: false,
         }
     }
@@ -522,7 +544,7 @@ mod tests {
     /// desk 가 붙어 `decision` 으로 승인받은 세션.
     fn start_desk_session(policy: &mut HostPolicy, conn_serial: u64, decision: RemoteApprovalDecision, now_ms: u64) -> RemoteHostSession {
         let request = ask(policy, conn_serial, &DESK, RemotePermission::Control, now_ms);
-        match policy.on_gui_decision(&request.request_id, decision, now_ms).unwrap() {
+        match policy.on_gui_decision(&request.request_id, decision, false, now_ms).unwrap() {
             HostApprovalOutcome::Granted { session, .. } => session,
             other => panic!("expected a grant, got {other:?}"),
         }
@@ -600,7 +622,7 @@ mod tests {
         assert_eq!(policy.on_hello(3, &DESK, RemotePermission::View, T0), HostHelloOutcome::Denied(RemoteDeniedReason::Busy));
 
         // 거절 · 시간 초과 · 뷰어가 기다리다 떠남 — 어느 것도 접속 시각을 남기지 않는다
-        assert_eq!(policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Reject, T0 + 1), Ok(HostApprovalOutcome::Rejected { conn_serial: 1 }));
+        assert_eq!(policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Reject, false, T0 + 1), Ok(HostApprovalOutcome::Rejected { conn_serial: 1 }));
         let request = ask(&mut policy, 4, &LAPTOP, RemotePermission::View, T0 + 2);
         assert_eq!(policy.on_approval_expired(&request.request_id, T0 + 2 + APPROVAL_TIMEOUT_MS), Some(4));
         assert_eq!(policy.on_approval_expired(&request.request_id, T0 + 2 + APPROVAL_TIMEOUT_MS), None);
@@ -617,7 +639,7 @@ mod tests {
         assert_eq!(policy.session(), Some(&session));
         assert_eq!(last_connected(&policy, &DESK), Some(granted_at));
         // 늦은 클릭: 이미 처리된 요청 id 는 없는 것이다
-        assert_eq!(policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::View, granted_at + 1).unwrap_err().code, HostControlFailureCode::NotFound);
+        assert_eq!(policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::View, false, granted_at + 1).unwrap_err().code, HostControlFailureCode::NotFound);
     }
 
     #[test]
@@ -626,16 +648,16 @@ mod tests {
         // laptop 은 제어를 꺼 둔 기기 — 제어 승인은 거절되고 요청은 그대로 남는다(보기로 다시 누를 수 있다)
         let request = ask(&mut policy, 1, &LAPTOP, RemotePermission::Control, T0);
         assert!(!request.allow_control);
-        let refused = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Control, T0).unwrap_err();
+        let refused = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Control, false, T0).unwrap_err();
         assert_eq!((refused.code, refused.target), (HostControlFailureCode::PermissionDenied, Some(request.viewer_id.clone())));
         assert_eq!(policy.pending_approval(), Some(&request));
-        let Ok(HostApprovalOutcome::Granted { session, .. }) = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::View, T0) else { panic!("보기 승인이 통과해야 한다") };
+        let Ok(HostApprovalOutcome::Granted { session, .. }) = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::View, false, T0) else { panic!("보기 승인이 통과해야 한다") };
         assert_eq!(session.permission, RemotePermission::View);
         policy.on_connection_gone(1, T0 + 1);
 
         // 보기만 청한 접속에 제어를 눌러도 보기다
         let request = ask(&mut policy, 2, &DESK, RemotePermission::View, T0 + 2);
-        let Ok(HostApprovalOutcome::Granted { session, .. }) = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Control, T0 + 2) else { panic!("승인이 통과해야 한다") };
+        let Ok(HostApprovalOutcome::Granted { session, .. }) = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Control, false, T0 + 2) else { panic!("승인이 통과해야 한다") };
         assert_eq!(session.permission, RemotePermission::View);
         policy.on_connection_gone(2, T0 + 3);
 
@@ -661,7 +683,7 @@ mod tests {
         // 1초 뒤에 다시 붙어도 유예는 없다 — 세션이 아니라 새 승인 요청이 생긴다
         let again = ask(&mut policy, 3, &DESK, RemotePermission::Control, T0 + 1_000);
         assert!(policy.session().is_none());
-        let second = match policy.on_gui_decision(&again.request_id, RemoteApprovalDecision::Control, T0 + 1_001).unwrap() {
+        let second = match policy.on_gui_decision(&again.request_id, RemoteApprovalDecision::Control, false, T0 + 1_001).unwrap() {
             HostApprovalOutcome::Granted { session, .. } => session,
             other => panic!("expected a grant, got {other:?}"),
         };
@@ -679,7 +701,7 @@ mod tests {
         let mut now = T0;
         for rejection in 1..=APPROVAL_REJECT_STREAK_LEN {
             let request = ask(&mut policy, u64::from(rejection), &DESK, RemotePermission::Control, now);
-            policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Reject, now).unwrap();
+            policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Reject, false, now).unwrap();
             let wait = if rejection < APPROVAL_REJECT_STREAK_LEN { APPROVAL_COOLDOWN_AFTER_REJECT_MS } else { APPROVAL_COOLDOWN_AFTER_REJECT_STREAK_MS };
             // 기다리는 동안에는 승인 창을 다시 띄우지 않는다. 다른 기기는 상관없다
             assert_eq!(policy.on_hello(90, &DESK, RemotePermission::Control, now + wait - 1), HostHelloOutcome::Denied(RemoteDeniedReason::Rejected));
@@ -693,7 +715,7 @@ mod tests {
         start_desk_session(&mut policy, 60, RemoteApprovalDecision::View, now);
         policy.on_connection_gone(60, now + 1);
         let request = ask(&mut policy, 61, &DESK, RemotePermission::Control, now + 2);
-        policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Reject, now + 2).unwrap();
+        policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Reject, false, now + 2).unwrap();
         assert!(matches!(policy.on_hello(62, &DESK, RemotePermission::Control, now + 2 + APPROVAL_COOLDOWN_AFTER_REJECT_MS), HostHelloOutcome::AskGui(_)));
     }
 
@@ -726,7 +748,8 @@ mod tests {
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec!["https://other.example.com".into()]) } },
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec![]) } },
             HostControlRequest::PeerAdd { viewer_id: encode_viewer_id(&STRANGER), name: "new".into(), allow_control: false },
-            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true, auto_approve: false },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true },
         ]
     }
 
@@ -735,8 +758,10 @@ mod tests {
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(false), relay_urls: None } },
             // 이미 켜져 있고 릴레이도 그대로 — 바뀌는 것이 없다
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: Some(vec!["https://relay.example.com".into()]) } },
-            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "renamed".into(), allow_control: false },
-            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "renamed".into(), allow_control: false },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "renamed".into(), allow_control: false, auto_approve: false },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "renamed".into(), allow_control: false, auto_approve: false },
+            // 제어를 끄는 수정에 실린 바로 접속은 켜지지 않는다 — 올리는 변경이 아니다
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: false, auto_approve: true },
             HostControlRequest::PeerRemove { viewer_id: encode_viewer_id(&DESK) },
             HostControlRequest::PeerRemove { viewer_id: encode_viewer_id(&LAPTOP) },
         ]
@@ -764,7 +789,7 @@ mod tests {
         let request = ask(&mut policy, 1, &DESK, RemotePermission::Control, T0);
         assert_all(&policy, T0, true);
 
-        policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Control, T0).unwrap();
+        policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Control, false, T0).unwrap();
         assert_all(&policy, T0 + 60_000, false);
         let ended = T0 + 120_000;
         policy.on_connection_gone(1, ended);
@@ -824,7 +849,7 @@ mod tests {
         let unnamed = plan(&policy, HostControlRequest::PeerAdd { viewer_id: encode_viewer_id(&STRANGER), name: " \n".into(), allow_control: false }).unwrap();
         assert_eq!(unnamed.config.peers[2].peer.name, encode_viewer_id(&STRANGER)[8 + 43 - 12..]);
 
-        assert_eq!(failure(&policy, HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&STRANGER), name: "x".into(), allow_control: false }).code, HostControlFailureCode::NotFound);
+        assert_eq!(failure(&policy, HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&STRANGER), name: "x".into(), allow_control: false, auto_approve: false }).code, HostControlFailureCode::NotFound);
         assert_eq!(failure(&policy, HostControlRequest::PeerRemove { viewer_id: "garbage".into() }).code, HostControlFailureCode::NotFound);
         assert_eq!(failure(&policy, HostControlRequest::Status).code, HostControlFailureCode::Unsupported);
 
@@ -834,12 +859,134 @@ mod tests {
         let removed = plan(&policy, HostControlRequest::PeerRemove { viewer_id: desk_id.clone() }).unwrap();
         assert_eq!(removed.disconnects, Some((desk_id.clone(), RemoteSessionEndReason::PeerRemoved)));
         assert_eq!(removed.audit, vec![RemoteAuditEvent::PeerRemoved { name: "desk".into(), viewer_id: desk_id.clone() }]);
-        let revoked = plan(&policy, HostControlRequest::PeerUpdate { viewer_id: desk_id.clone(), name: "desk".into(), allow_control: false }).unwrap();
+        let revoked = plan(&policy, HostControlRequest::PeerUpdate { viewer_id: desk_id.clone(), name: "desk".into(), allow_control: false, auto_approve: false }).unwrap();
         assert_eq!(revoked.disconnects, Some((desk_id.clone(), RemoteSessionEndReason::HostStopped)));
-        let renamed = plan(&policy, HostControlRequest::PeerUpdate { viewer_id: desk_id, name: "desk 2".into(), allow_control: true }).unwrap();
+        let renamed = plan(&policy, HostControlRequest::PeerUpdate { viewer_id: desk_id, name: "desk 2".into(), allow_control: true, auto_approve: false }).unwrap();
         assert_eq!(renamed.disconnects, None);
         // 계획만으로는 아무것도 바뀌지 않는다
         assert_eq!(policy.config().peers.len(), 2);
+    }
+
+    fn auto_approve_of(policy: &HostPolicy, key: &ViewerKey) -> bool {
+        policy.config().peers[policy.config().peer_index_of_key(key).unwrap()].peer.auto_approve
+    }
+
+    fn set_desk_auto_approve(policy: &mut HostPolicy, allow_control: bool, auto_approve: bool, now_ms: u64) -> HostPlannedChange {
+        let request = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control, auto_approve };
+        let plan = policy.plan_config_request(&request, now_ms).unwrap();
+        policy.commit_config(plan.config.clone());
+        plan
+    }
+
+    #[test]
+    fn an_auto_approve_device_gets_its_session_without_an_approval_request() {
+        let mut policy = policy_with_two_peers();
+        let plan = set_desk_auto_approve(&mut policy, true, true, T0);
+        assert_eq!(plan.audit, vec![RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: encode_viewer_id(&DESK), allow_control: true, auto_approve: true }]);
+
+        // 청한 권한 그대로 곧바로 세션이다 — 승인 요청이 생기지 않는다
+        let HostHelloOutcome::AutoGranted(session) = policy.on_hello(1, &DESK, RemotePermission::Control, T0 + 1) else { panic!("바로 접속 기기는 승인 없이 세션이어야 한다") };
+        assert_eq!((session.permission, session.started_at_ms, session.name.as_str()), (RemotePermission::Control, T0 + 1, "desk"));
+        assert!(policy.pending_approval().is_none());
+        assert_eq!(policy.session(), Some(&session));
+        assert_eq!(last_connected(&policy, &DESK), Some(T0 + 1));
+        assert_eq!(policy.live_connection_of_viewer(&session.viewer_id), Some(HostLiveConnection::InSession { conn_serial: 1 }));
+        // 제어 세션이라 세션 잠금도 그대로 걸린다
+        assert!(policy.elevating_changes_locked(T0 + 2));
+        assert_eq!(policy.on_connection_gone(1, T0 + 3), HostConnectionEnd::SessionEnded(session));
+
+        // 보기만 청하면 보기다
+        let HostHelloOutcome::AutoGranted(session) = policy.on_hello(2, &DESK, RemotePermission::View, T0 + 4) else { panic!("보기 요청도 바로 접속이어야 한다") };
+        assert_eq!(session.permission, RemotePermission::View);
+        policy.on_connection_gone(2, T0 + 5);
+
+        // 일반 기기는 그대로 승인 창으로 간다
+        let request = ask(&mut policy, 3, &LAPTOP, RemotePermission::View, T0 + 6);
+        assert_eq!(policy.pending_approval(), Some(&request));
+        assert!(policy.session().is_none());
+    }
+
+    #[test]
+    fn auto_approve_still_passes_the_refusal_rules_first() {
+        let mut policy = policy_with_two_peers();
+        set_desk_auto_approve(&mut policy, true, true, T0);
+        // 다른 세션 중 · 승인 대기 중이면 바로 접속 기기도 busy
+        let laptop = ask(&mut policy, 1, &LAPTOP, RemotePermission::View, T0);
+        assert_eq!(policy.on_hello(2, &DESK, RemotePermission::Control, T0), HostHelloOutcome::Denied(RemoteDeniedReason::Busy));
+        policy.on_gui_decision(&laptop.request_id, RemoteApprovalDecision::View, false, T0).unwrap();
+        assert_eq!(policy.on_hello(3, &DESK, RemotePermission::Control, T0 + 1), HostHelloOutcome::Denied(RemoteDeniedReason::Busy));
+        assert_eq!(policy.session().map(|session| session.name.as_str()), Some("laptop"));
+        policy.on_connection_gone(1, T0 + 2);
+        // GUI 가 없으면 거절이다
+        policy.set_gui_attached(false);
+        assert_eq!(policy.on_hello(4, &DESK, RemotePermission::Control, T0 + 3), HostHelloOutcome::Denied(RemoteDeniedReason::NoUi));
+        policy.set_gui_attached(true);
+        // 손으로 고친 host.json 이 제어를 끈 채 바로 접속만 켜 두었어도 승인 창으로 간다
+        let mut config = policy.config().clone();
+        config.peers[0].peer.allow_control = false;
+        config.peers[0].peer.auto_approve = true;
+        policy.commit_config(config);
+        assert!(matches!(policy.on_hello(5, &DESK, RemotePermission::View, T0 + 4), HostHelloOutcome::AskGui(_)));
+        // 그 요청을 철회하면 거절 뒤 대기에 든다 — 바로 접속으로 되돌려도 대기가 먼저다
+        policy.on_connection_gone(5, T0 + 5);
+        set_desk_auto_approve(&mut policy, true, true, T0 + 6);
+        assert_eq!(policy.on_hello(6, &DESK, RemotePermission::View, T0 + 6), HostHelloOutcome::Denied(RemoteDeniedReason::Rejected));
+        assert!(matches!(policy.on_hello(7, &DESK, RemotePermission::View, T0 + 5 + APPROVAL_COOLDOWN_AFTER_REJECT_MS), HostHelloOutcome::AutoGranted(_)));
+    }
+
+    #[test]
+    fn remembering_a_control_approval_makes_the_next_request_automatic() {
+        let mut policy = policy_with_two_peers();
+        // 보기 승인에 실린 기억은 아무것도 켜지 않는다
+        let request = ask(&mut policy, 1, &DESK, RemotePermission::Control, T0);
+        let Ok(HostApprovalOutcome::Granted { remembered, .. }) = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::View, true, T0) else { panic!("보기 승인이 통과해야 한다") };
+        assert!(!remembered && !auto_approve_of(&policy, &DESK));
+        policy.on_connection_gone(1, T0 + 1);
+        // 보기만 청한 접속에 [제어 허용]을 눌러도 보기라 켜지 않는다
+        let request = ask(&mut policy, 2, &DESK, RemotePermission::View, T0 + 2);
+        let Ok(HostApprovalOutcome::Granted { remembered, .. }) = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Control, true, T0 + 2) else { panic!("승인이 통과해야 한다") };
+        assert!(!remembered && !auto_approve_of(&policy, &DESK));
+        policy.on_connection_gone(2, T0 + 3);
+
+        // 제어 승인과 같이 켠다 — 막 세션이 섰어도(세션 잠금 중이어도) 같은 요청이라 걸리지 않는다
+        let request = ask(&mut policy, 3, &DESK, RemotePermission::Control, T0 + 4);
+        let Ok(HostApprovalOutcome::Granted { session, remembered, .. }) = policy.on_gui_decision(&request.request_id, RemoteApprovalDecision::Control, true, T0 + 4) else { panic!("제어 승인이 통과해야 한다") };
+        assert_eq!(session.permission, RemotePermission::Control);
+        assert!(remembered && auto_approve_of(&policy, &DESK));
+        // 따로 보낸 PeerUpdate 였다면 이 세션 때문에 Busy 였다
+        let separate = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true, auto_approve: true };
+        assert_eq!(policy.plan_config_request(&separate, T0 + 5).unwrap_err().code, HostControlFailureCode::Busy);
+        policy.on_connection_gone(3, T0 + 6);
+
+        // 다음 요청은 승인 창 없이 선다
+        assert!(matches!(policy.on_hello(4, &DESK, RemotePermission::Control, T0 + 7), HostHelloOutcome::AutoGranted(_)));
+        assert!(policy.pending_approval().is_none());
+    }
+
+    #[test]
+    fn turning_control_off_turns_auto_approve_off_and_turning_it_off_never_disconnects() {
+        let mut policy = policy_with_two_peers();
+        set_desk_auto_approve(&mut policy, true, true, T0);
+        assert!(auto_approve_of(&policy, &DESK));
+        // 제어를 끄면 바로 접속도 같이 꺼진다
+        let plan = set_desk_auto_approve(&mut policy, false, true, T0 + 1);
+        assert!(!auto_approve_of(&policy, &DESK) && !policy.config().peers[0].peer.allow_control);
+        assert_eq!(plan.audit, vec![RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: encode_viewer_id(&DESK), allow_control: false, auto_approve: false }]);
+        assert!(matches!(policy.on_hello(1, &DESK, RemotePermission::View, T0 + 2), HostHelloOutcome::AskGui(_)));
+        policy.on_connection_gone(1, T0 + 3);
+
+        // 바로 접속을 끄는 것은 세션 중에도 되고 그 세션을 끊지 않는다 — 다음 접속부터다
+        let after_wait = T0 + 3 + APPROVAL_COOLDOWN_AFTER_REJECT_MS;
+        set_desk_auto_approve(&mut policy, true, true, after_wait);
+        let HostHelloOutcome::AutoGranted(session) = policy.on_hello(2, &DESK, RemotePermission::Control, after_wait) else { panic!("바로 접속이어야 한다") };
+        let off = set_desk_auto_approve(&mut policy, true, false, after_wait + 1);
+        assert_eq!(off.disconnects, None);
+        assert_eq!(policy.session(), Some(&session));
+        // 다시 켜는 것은 올리는 변경이라 세션 중에는 Busy
+        let on = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true };
+        assert_eq!(policy.plan_config_request(&on, after_wait + 2).unwrap_err().code, HostControlFailureCode::Busy);
+        policy.on_connection_gone(2, after_wait + 3);
+        assert!(matches!(policy.on_hello(3, &DESK, RemotePermission::Control, after_wait + 4), HostHelloOutcome::AskGui(_)));
     }
 
     #[test]
