@@ -35,6 +35,9 @@ if (universal) {
   const triples = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
   const dirs = triples.map(build);
   for (const name of NAMES) {
+    // universal 빌드도 아키텍처마다 한 번씩 컴파일하고 그때마다 tauri-build 가 <이름>-<그 트리플> 을 찾는다 — 합친 것만
+    // 두면 "resource path … -aarch64-apple-darwin doesn't exist" 로 멈춘다(v0.18.0 첫 CI). 셋 다 둔다.
+    triples.forEach((triple, i) => copyFileSync(join(dirs[i], name), join(outDir, `${name}-${triple}`)));
     const out = join(outDir, `${name}-universal-apple-darwin`);
     run("lipo", ["-create", "-output", out, ...dirs.map((dir) => join(dir, name))]);
     run("lipo", ["-archs", out]);
