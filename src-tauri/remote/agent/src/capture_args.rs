@@ -1,16 +1,18 @@
 //! 캡쳐 자식의 인자 조립(설계서 §6.1·§6.2·§6.7). 순수 함수만 둔다 — 스폰은 `capture_supervisor` 가, 디스플레이 열거는
 //! `displays_windows` · `displays_x11` 이 한다.
 //!
-//! 후보는 가짜 모드의 testsrc2, Windows 의 ddagrab 넷, Linux X11 의 x11grab 하나다. 다른 후보는 그 OS · 장치에서 잰 뒤에
-//! 더한다 — 추측으로 미리 써 두지 않는다.
+//! 후보는 가짜 모드의 시험 무늬(도우미 자신의 `--capture` — `native_capture`), Windows 의 ddagrab 넷, Linux X11 의 x11grab
+//! 하나다. 다른 후보는 그 OS · 장치에서 잰 뒤에 더한다 — 추측으로 미리 써 두지 않는다.
 
 use crate::desktop_backend::ViewerCaptureBox;
 
 /// 캡쳐 도구가 stderr 에 진행 표시를 쏟지 않고 stdin 을 읽지 않게 한다.
+#[cfg(any(windows, target_os = "linux"))]
 const CAPTURE_TOOL_QUIET_ARGS: [&str; 5] = ["-hide_banner", "-loglevel", "warning", "-nostats", "-nostdin"];
 /// 모든 후보의 꼬리. `-bf 0` 이면 FLV 태그 순서가 곧 화면 순서라 net 이 태그를 그대로 프레임으로 가른다(§6.3).
 /// `no_duration_filesize`: 되감을 수 없는 stdout 에 길이를 고쳐 쓰려다 내는 종료 경고를 없앤다.
 /// `-flush_packets` 는 주지 않는다 — ffmpeg 8.0 은 기본값에서도 패킷마다 내보낸다(M0 V1: 유무 차이 없음).
+#[cfg(any(windows, target_os = "linux"))]
 const CAPTURE_FLV_TO_STDOUT_ARGS: [&str; 7] = ["-bf", "0", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"];
 
 #[cfg(feature = "fake-agent")]
@@ -19,10 +21,9 @@ pub(crate) const FAKE_CAPTURE_WIDTH: u32 = 1280;
 pub(crate) const FAKE_CAPTURE_HEIGHT: u32 = 720;
 #[cfg(feature = "fake-agent")]
 const FAKE_CAPTURE_FPS: u32 = 30;
-
-/// 화면을 잡지 않는 lavfi testsrc2 → libx264(가짜 모드). `HostNotice { encoderFallback }.detail` 과 로그에 싣는 이름.
+/// 가짜에는 품질 단이 없다 — 1280x720 이 드는 사다리의 가운데 단(4M) 상한이다.
 #[cfg(feature = "fake-agent")]
-pub(crate) const FAKE_CAPTURE_ENCODER_NAME: &str = "libx264";
+const FAKE_CAPTURE_MAX_KBPS: u32 = 4_000;
 
 /// 그림을 종횡비대로 min(기본 상자, 뷰어 상자) 안으로 줄이고 짝수로 내린다. 상자보다 작으면 짝수로만 내린다.
 /// 넘는 스트림은 뷰어 net 이 끊는다(§6.5) — 기본 상자는 세로로 세운 4K 처럼 뷰어가 기본값을 실은 경우의 상한이다.
@@ -42,13 +43,14 @@ fn fit_inside_viewer_box(width: u64, height: u64, viewer_box: ViewerCaptureBox) 
     (even(width), even(height))
 }
 
+/// 화면을 잡지 않는 시험 무늬 → OpenH264(가짜 모드). 띄우는 것은 도우미 자신이다(`DesktopBackend::capture_child_program`).
 #[cfg(feature = "fake-agent")]
-pub(crate) fn fake_capture_child_args(viewer_box: ViewerCaptureBox) -> Vec<String> {
+pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
+    use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder, NativeCaptureSource};
     let (width, height) = fit_inside_viewer_box(u64::from(FAKE_CAPTURE_WIDTH), u64::from(FAKE_CAPTURE_HEIGHT), viewer_box);
-    // -re: lavfi 입력은 시계가 없어서, 이것이 없으면 인코더가 낼 수 있는 만큼(초당 수백 장) 쏟아낸다.
-    let source = format!("testsrc2=size={width}x{height}:rate={FAKE_CAPTURE_FPS}");
-    let source_and_encoder = ["-re", "-f", "lavfi", "-i", &source, "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"];
-    CAPTURE_TOOL_QUIET_ARGS.iter().chain(&source_and_encoder).chain(&CAPTURE_FLV_TO_STDOUT_ARGS).map(|arg| arg.to_string()).collect()
+    let encoder = NativeCaptureEncoder::OpenH264;
+    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FAKE_CAPTURE_FPS, max_kbps: FAKE_CAPTURE_MAX_KBPS };
+    crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args() }
 }
 
 /// 품질 사다리의 단 하나가 캡쳐 인자에 싣는 것(§6.7 의 표 — 값은 아직 [가정]이다).
@@ -262,7 +264,7 @@ pub(crate) fn windows_capture_child_args(encoder: WindowsCaptureEncoder, source:
     args
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 fn has_option(args: &[String], name: &str, value: &str) -> bool {
     args.windows(2).any(|pair| pair[0] == name && pair[1] == value)
 }
@@ -272,24 +274,19 @@ mod fake_tests {
     use super::*;
 
     #[test]
-    fn fake_capture_writes_low_delay_flv_to_stdout() {
-        let args = fake_capture_child_args(ViewerCaptureBox { max_width: 3840, max_height: 2160 });
-        assert!(has_option(&args, "-f", "flv"), "{args:?}");
-        assert!(has_option(&args, "-bf", "0"), "{args:?}");
-        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-        assert!(has_option(&args, "-i", "testsrc2=size=1280x720:rate=30"), "{args:?}");
-        assert!(has_option(&args, "-c:v", "libx264") && has_option(&args, "-tune", "zerolatency"), "{args:?}");
-        assert!(args.iter().any(|arg| arg == "-re"), "{args:?}");
-        // 화면을 잡는 입력이 섞여 들어오면 e2e 가 개발자의 화면을 내보낸다
-        assert!(!args.iter().any(|arg| ["ddagrab", "gdigrab", "avfoundation", "x11grab"].iter().any(|grab| arg.contains(grab))), "{args:?}");
-        assert_eq!(FAKE_CAPTURE_ENCODER_NAME, "libx264");
+    fn fake_capture_runs_the_test_pattern_through_openh264() {
+        let spec = fake_capture_child_spec(ViewerCaptureBox { max_width: 3840, max_height: 2160 });
+        assert_eq!(spec.encoder_name, "openh264");
+        assert_eq!(spec.args.join(" "), "--capture --source test-pattern --encoder openh264 --size 1280x720 --fps 30 --max-kbps 4000");
+        // 화면을 잡는 원본이 섞여 들어오면 e2e 가 개발자의 화면을 내보낸다
+        assert!(!spec.args.iter().any(|arg| ["dxgi", "x11", "ddagrab", "gdigrab", "avfoundation", "x11grab"].iter().any(|grab| arg.contains(grab))), "{:?}", spec.args);
     }
 
     #[test]
     fn fake_capture_shrinks_into_a_smaller_viewer_box() {
         let size_in = |max_width, max_height| {
-            let args = fake_capture_child_args(ViewerCaptureBox { max_width, max_height });
-            args.iter().find_map(|arg| arg.strip_prefix("testsrc2=size=")?.split(':').next().map(str::to_string)).unwrap()
+            let args = fake_capture_child_spec(ViewerCaptureBox { max_width, max_height }).args;
+            args.windows(2).find(|pair| pair[0] == "--size").map(|pair| pair[1].clone()).unwrap()
         };
         assert_eq!(size_in(800, 600), "800x450");
         // 높이가 묶는 상자 · 홀수로 선언한 상자 · 그림보다 큰 상자

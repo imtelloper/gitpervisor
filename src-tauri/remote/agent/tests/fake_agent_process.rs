@@ -1,6 +1,6 @@
-//! 실제 프로세스 시험. 이 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄워 testsrc2 캡쳐 자식(ffmpeg)을
-//! 돌린다 — 화면을 잡지 않고 입력을 주입하지 않으므로 사용자에게 보이는 것이 없다. ffmpeg 가 없으면 그것을 쓰는
-//! 시나리오를 건너뛰고 그 사실을 출력에 남긴다. 시나리오 둘만 `--fake` 없이(출하되는 실행 경로) 띄운다 — 토큰 검사 모드, 그리고
+//! 실제 프로세스 시험. 이 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄우고, 그 도우미가 또 자기 자신을
+//! `--capture --source test-pattern` 캡쳐 자식으로 띄운다 — 화면을 잡지 않고 입력을 주입하지 않으므로 사용자에게 보이는 것이 없고,
+//! ffmpeg 도 필요 없다. 시나리오 둘만 `--fake` 없이(출하되는 실행 경로) 띄운다 — 토큰 검사 모드, 그리고
 //! 캡쳐 도구 없이 · 입력 없이 · 유인 세션으로 돌아 화면을 잡지도 입력을 넣지도 PC 를 잠그지도 않는 세션 하나.
 //!
 //! 프로세스가 사라졌는지는 **살아 있을 때 받아 둔 PID** 로 잰다 — 부모가 죽은 뒤에 "이 부모의 자식"을 세면 정의상 0 이다.
@@ -21,7 +21,9 @@ use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNotice, RemoteHostNoticeKin
 use serde_json::json;
 
 const TEST_APP_VERSION: &str = "0.0.0-test";
-const DEFAULT_FFMPEG: &str = if cfg!(windows) { r"C:\ffmpeg\bin\ffmpeg.exe" } else { "/usr/bin/ffmpeg" };
+/// 가짜 도우미에 이 환경 변수를 주면 그것이 띄우는 캡쳐 자식(이 바이너리의 `--capture`)이 "화면이 멈춰 아무것도 쓰지 않는
+/// 캡쳐 자식" 역을 한다 — 환경 변수는 도우미에서 캡쳐 자식으로 물려 내려간다.
+const SILENT_CAPTURE_CHILD_ENV: &str = "GPV_FAKE_AGENT_PROCESS_SILENT_CAPTURE";
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 단언이 기다리는 1초보다 훨씬 길어야 판별이 된다. 단언이 실패해 남더라도 이만큼 뒤에는 스스로 끝난다.
 const SILENT_CAPTURE_TOOL_LIFETIME: Duration = Duration::from_secs(30);
@@ -29,13 +31,12 @@ const SILENT_CAPTURE_TOOL_LIFETIME: Duration = Duration::from_secs(30);
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("--child") | Some(AGENT_ELEVATED_TOKEN_CHECK_ARG) => std::process::exit(gpv_remote_agent::run_remote_agent(TEST_APP_VERSION, args)),
-        Some("--stand-in-net") => stand_in_net(Path::new(&args[1]), Path::new(&args[2])),
-        // 도우미가 캡쳐 도구에 넘기는 인자의 머리 — "화면이 멈춰 아무것도 쓰지 않는 캡쳐 자식" 역이다.
-        Some("-hide_banner") => {
+        Some("--capture") if std::env::var_os(SILENT_CAPTURE_CHILD_ENV).is_some() => {
             std::thread::sleep(SILENT_CAPTURE_TOOL_LIFETIME);
             return;
         }
+        Some("--child") | Some("--capture") | Some(AGENT_ELEVATED_TOKEN_CHECK_ARG) => std::process::exit(gpv_remote_agent::run_remote_agent(TEST_APP_VERSION, args)),
+        Some("--stand-in-net") => stand_in_net(Path::new(&args[1])),
         _ => {}
     }
     the_token_check_mode_answers_with_its_exit_code_and_nothing_else();
@@ -46,16 +47,11 @@ fn main() {
     if cfg!(target_os = "macos") {
         println!("SKIPPED the_capture_child_dies_with_a_killed_agent(silent child): macOS cannot bind a child to its parent's lifetime");
     } else {
-        the_capture_child_dies_with_a_killed_agent(&std::env::current_exe().unwrap(), "silent-child", 0);
+        the_capture_child_dies_with_a_killed_agent(CaptureChild::Silent, "silent-child", 0);
     }
-    let ffmpeg = std::env::var_os("GPV_REMOTE_TEST_FFMPEG").map_or_else(|| PathBuf::from(DEFAULT_FFMPEG), PathBuf::from);
-    if !ffmpeg.is_file() {
-        println!("SKIPPED the 3 ffmpeg scenarios of fake_agent_process: no ffmpeg at {} (set GPV_REMOTE_TEST_FFMPEG to its path)", ffmpeg.display());
-        return;
-    }
-    closing_the_link_stops_capture_then_ends_the_session(&ffmpeg);
-    a_killed_net_still_gets_keys_released_and_the_desktop_locked(&ffmpeg);
-    the_capture_child_dies_with_a_killed_agent(&ffmpeg, "ffmpeg", 5);
+    closing_the_link_stops_capture_then_ends_the_session();
+    a_killed_net_still_gets_keys_released_and_the_desktop_locked();
+    the_capture_child_dies_with_a_killed_agent(CaptureChild::TestPattern, "test-pattern", 5);
     println!("fake_agent_process: 8 scenarios passed");
 }
 
@@ -126,7 +122,7 @@ impl SkippingControlReachNotices {
 fn a_backlog_of_capture_restarts_does_not_delay_session_end() {
     const NET_WAITS_FOR_SESSION_END: Duration = Duration::from_secs(3);
     let input_log = HarnessInputLog::new("restart-backlog");
-    let mut agent = AgentUnderTest::start_session(&std::env::current_exe().unwrap(), &input_log.0);
+    let mut agent = AgentUnderTest::start_session(CaptureChild::Silent, &input_log.0);
     agent.send(&control_left_down());
     wait_for_input_log_lines(&input_log.0, 2);
 
@@ -165,7 +161,7 @@ fn a_backlog_of_capture_restarts_does_not_delay_session_end() {
 /// 인코더를 못 열고도 끝나지 않는 캡쳐 도구(M0 V2 의 amf) 역 — 종료를 기다리지 않고 첫 프레임 기한에 죽여야 한다.
 fn a_capture_child_without_a_first_frame_is_killed_at_the_deadline() {
     let input_log = HarnessInputLog::new("first-frame-deadline");
-    let mut agent = AgentUnderTest::start_session(&std::env::current_exe().unwrap(), &input_log.0);
+    let mut agent = AgentUnderTest::start_session(CaptureChild::Silent, &input_log.0);
     let silent_child = WatchedProcess::open(agent.capture_child_pid());
     let spawned_at = Instant::now();
     let exit_code = loop {
@@ -182,6 +178,15 @@ fn a_capture_child_without_a_first_frame_is_killed_at_the_deadline() {
     // 감독 루프는 재시도 대기 중이거나 자식을 다시 띄웠다 — 링크를 닫으면 어느 쪽이든 거두고 끝난다.
     agent.to_agent = None;
     assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
+}
+
+/// 가짜 도우미가 띄우는 캡쳐 자식이 무엇을 하는가.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureChild {
+    /// 시험 무늬를 OpenH264 로 낸다(제품의 가짜 모드 그대로).
+    TestPattern,
+    /// 아무것도 쓰지 않고 `SILENT_CAPTURE_TOOL_LIFETIME` 동안 산다.
+    Silent,
 }
 
 enum AgentOutput {
@@ -208,10 +213,13 @@ impl Drop for AgentUnderTest {
 }
 
 impl AgentUnderTest {
-    /// 가짜 도우미를 띄우고 무인 제어 세션과 캡쳐를 시작시킨다.
-    fn start_session(ffmpeg: &Path, input_log: &Path) -> Self {
+    /// 가짜 도우미를 띄우고 무인 제어 세션과 캡쳐를 시작시킨다. `--capture-tool` 은 주지 않는다 — 가짜 모드는 도우미 자신을 띄운다.
+    fn start_session(capture_child: CaptureChild, input_log: &Path) -> Self {
         let mut fake_agent = Command::new(std::env::current_exe().unwrap());
-        fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(input_log).arg("--capture-tool").arg(ffmpeg);
+        fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(input_log);
+        if capture_child == CaptureChild::Silent {
+            fake_agent.env(SILENT_CAPTURE_CHILD_ENV, "1");
+        }
         let mut agent = Self::spawn(&mut fake_agent);
         agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
         agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 });
@@ -426,9 +434,9 @@ fn expected_unattended_session_log() -> Vec<serde_json::Value> {
     ]
 }
 
-fn closing_the_link_stops_capture_then_ends_the_session(ffmpeg: &Path) {
+fn closing_the_link_stops_capture_then_ends_the_session() {
     let input_log = HarnessInputLog::new("link-closed");
-    let mut agent = AgentUnderTest::start_session(ffmpeg, &input_log.0);
+    let mut agent = AgentUnderTest::start_session(CaptureChild::TestPattern, &input_log.0);
     assert!(matches!(agent.next_output(), AgentOutput::Version(version) if version == TEST_APP_VERSION));
     let expected_displays = vec![RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }];
     assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::Displays { displays, .. }) if displays == expected_displays));
@@ -437,7 +445,7 @@ fn closing_the_link_stops_capture_then_ends_the_session(ffmpeg: &Path) {
     let (avcc, thirty_frames_took) = agent.read_video_frames(31);
     let codec = gpv_remote_core::avc::avc_codec_string(&avcc).unwrap();
     println!("  link-closed: codec {codec}, 30 frame intervals in {thirty_frames_took:?}");
-    // 30fps 로 흐른다 — 인코더가 낼 수 있는 만큼 쏟아내는 것이 아니다(-re)
+    // 30fps 로 흐른다 — 인코더가 낼 수 있는 만큼 쏟아내는 것이 아니다
     assert!(thirty_frames_took >= Duration::from_millis(700), "{thirty_frames_took:?}");
 
     agent.send(&control_left_down());
@@ -461,9 +469,9 @@ fn closing_the_link_stops_capture_then_ends_the_session(ffmpeg: &Path) {
     assert_eq!(input_log.lines(), expected_unattended_session_log());
 }
 
-/// `--stand-in-net <ffmpeg> <input log>`: net 역을 하는 중간 프로세스. 세션을 열어 두고 PID 들을 알린 뒤 죽기를 기다린다.
-fn stand_in_net(ffmpeg: &Path, input_log: &Path) -> ! {
-    let mut agent = AgentUnderTest::start_session(ffmpeg, input_log);
+/// `--stand-in-net <input log>`: net 역을 하는 중간 프로세스. 세션을 열어 두고 PID 들을 알린 뒤 죽기를 기다린다.
+fn stand_in_net(input_log: &Path) -> ! {
+    let mut agent = AgentUnderTest::start_session(CaptureChild::TestPattern, input_log);
     let capture_child_pid = agent.capture_child_pid();
     agent.read_video_frames(5);
     agent.send(&control_left_down());
@@ -474,11 +482,10 @@ fn stand_in_net(ffmpeg: &Path, input_log: &Path) -> ! {
     std::process::exit(1)
 }
 
-fn a_killed_net_still_gets_keys_released_and_the_desktop_locked(ffmpeg: &Path) {
+fn a_killed_net_still_gets_keys_released_and_the_desktop_locked() {
     let input_log = HarnessInputLog::new("net-killed");
     let mut net = Command::new(std::env::current_exe().unwrap())
         .arg("--stand-in-net")
-        .arg(ffmpeg)
         .arg(&input_log.0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -504,11 +511,11 @@ fn a_killed_net_still_gets_keys_released_and_the_desktop_locked(ffmpeg: &Path) {
     assert_eq!(input_log.lines(), expected_unattended_session_log());
 }
 
-/// `capture_tool` 이 이 테스트 바이너리 자신이면 아무것도 쓰지 않는 자식이다. 그 경우가 판별력이 있다 — 프레임을
-/// 쓰는 ffmpeg 는 묶어 두지 않아도 다음 프레임에서 깨진 파이프를 만나 곧 끝난다(M0 V7: 잡 없이 98ms / 정지 화면 13초 이상).
-fn the_capture_child_dies_with_a_killed_agent(capture_tool: &Path, scenario: &str, frames_before_kill: usize) {
+/// `CaptureChild::Silent` 쪽이 판별력이 있다 — 프레임을 쓰는 자식은 묶어 두지 않아도 다음 프레임에서 깨진 파이프를 만나
+/// 곧 끝난다(M0 V7: 잡 없이 98ms / 정지 화면 13초 이상).
+fn the_capture_child_dies_with_a_killed_agent(capture_child: CaptureChild, scenario: &str, frames_before_kill: usize) {
     let input_log = HarnessInputLog::new(&format!("agent-killed-{scenario}"));
-    let mut agent = AgentUnderTest::start_session(capture_tool, &input_log.0);
+    let mut agent = AgentUnderTest::start_session(capture_child, &input_log.0);
     let capture_child = WatchedProcess::open(agent.capture_child_pid());
     if frames_before_kill > 0 {
         agent.read_video_frames(frames_before_kill);

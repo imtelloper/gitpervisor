@@ -3,8 +3,8 @@
 //! 프레임으로 말한다. 크레이트 쪽 통합 테스트(remote/net/tests)는 같은 함수를 메모리 파이프로 불렀을 뿐이라 인자 파서 ·
 //! 도우미 스폰 · host.pid · stdin EOF 종료 · 강제 종료 뒤의 정리는 여기서만 잰다.
 //!
-//! 화면을 잡지 않고 입력을 주입하지 않는다: 도우미는 `--fake`(testsrc2 캡쳐 · 입력은 기록 파일에만)이고 릴레이는 호스트 net 이
-//! 자기 안에 띄운 127.0.0.1 테스트 릴레이다. ffmpeg 가 없으면 영상 단언만 건너뛰고 그 사실을 출력에 남긴다.
+//! 화면을 잡지 않고 입력을 주입하지 않는다: 도우미는 `--fake`(자기 자신의 `--capture --source test-pattern` 캡쳐 · 입력은 기록
+//! 파일에만)이고 릴레이는 호스트 net 이 자기 안에 띄운 127.0.0.1 테스트 릴레이다. ffmpeg 는 필요 없다.
 //!
 //! 프로세스가 사라졌는지는 **살아 있을 때 받아 둔 PID** 로 잰다 — 부모가 죽은 뒤에 "이 부모의 자식"을 세면 정의상 0 이다.
 
@@ -37,7 +37,6 @@ const REMOTE_NET_EXE: &str = env!("CARGO_BIN_EXE_gitpervisor-remote-net");
 const REMOTE_AGENT_EXE: &str = env!("CARGO_BIN_EXE_gitpervisor-remote-agent");
 /// 두 bin 이 `Version` 프레임에 싣는 값 — 이 패키지의 build.rs 가 메인 패키지(src-tauri/Cargo.toml)에서 읽어 넘긴 앱 버전.
 const APP_VERSION: &str = env!("GPV_APP_VERSION");
-const DEFAULT_FFMPEG: &str = if cfg!(windows) { r"C:\ffmpeg\bin\ffmpeg.exe" } else { "/usr/bin/ffmpeg" };
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// 세션이 끝나거나 호스트 net 이 죽은 뒤 도우미·캡쳐 자식이 사라져야 하는 기한(net 의 도우미 정리 기한 3초 + 여유).
 const LEFTOVER_PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,17 +46,8 @@ const CAPTURE_CHILD_PID_LOG: &str = "capture child spawned pid=";
 /// GUI 가 싣는 값(`VIEWER_MAX_WIDTH_DEFAULT` × `VIEWER_MAX_HEIGHT_DEFAULT`).
 const VIEWER_BOX_DEFAULT: (u32, u32) = (VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT);
 
-/// 시나리오마다 릴레이 · net 둘 · 도우미 · ffmpeg 가 뜬다. 겹쳐 돌리면 느린 회차에서 기한 단언이 서로를 깨뜨린다.
+/// 시나리오마다 릴레이 · net 둘 · 도우미 · 캡쳐 자식이 뜬다. 겹쳐 돌리면 느린 회차에서 기한 단언이 서로를 깨뜨린다.
 static ONE_SCENARIO_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn test_ffmpeg() -> Option<PathBuf> {
-    let ffmpeg = std::env::var_os("GPV_REMOTE_TEST_FFMPEG").map_or_else(|| PathBuf::from(DEFAULT_FFMPEG), PathBuf::from);
-    if ffmpeg.is_file() {
-        return Some(ffmpeg);
-    }
-    println!("SKIPPED the video assertions of remote_processes: no ffmpeg at {} (set GPV_REMOTE_TEST_FFMPEG to its path)", ffmpeg.display());
-    None
-}
 
 /// 시나리오마다 따로 쓰는 폴더. 끝나면(실패해도) 지운다 — 이 테스트가 만든 경로만.
 struct ScratchDir(PathBuf);
@@ -83,7 +73,7 @@ impl Drop for ScratchDir {
 }
 
 /// 살아 있을 때 잡아 둔 프로세스. Windows 는 핸들을 쥐고 있어 그 PID 가 다른 프로세스로 재사용되지 않는다.
-/// 놓을 때까지 살아 있으면 끝낸다 — 단언이 실패한 회차가 도우미·ffmpeg 를 남기지 않게.
+/// 놓을 때까지 살아 있으면 끝낸다 — 단언이 실패한 회차가 도우미·캡쳐 자식을 남기지 않게.
 struct WatchedProcess {
     pid: u32,
     #[cfg(windows)]
@@ -264,9 +254,9 @@ struct HostNetUnderTest {
     events: VecDeque<HostNetToGuiMessage>,
 }
 
+/// `--capture-tool` 은 주지 않는다 — 가짜 도우미는 자기 자신을 캡쳐 자식으로 띄운다.
 struct HostNetLaunch<'a> {
     state_dir: &'a Path,
-    capture_tool: Option<&'a Path>,
     /// Some = `--dev-local-relay --dev-fake-agent-log <파일>`.
     fake_agent_log: Option<&'a Path>,
 }
@@ -274,9 +264,6 @@ struct HostNetLaunch<'a> {
 impl HostNetUnderTest {
     fn start(launch: &HostNetLaunch) -> Self {
         let mut args = os_args(&[&"--host", &"--state-dir", &launch.state_dir, &"--agent-exe", &REMOTE_AGENT_EXE]);
-        if let Some(tool) = launch.capture_tool {
-            args.extend(os_args(&[&"--capture-tool", &tool]));
-        }
         if let Some(log) = launch.fake_agent_log {
             args.extend(os_args(&[&"--dev-local-relay", &"--dev-fake-agent-log", &log]));
         }
@@ -510,9 +497,9 @@ struct LiveRemoteSession {
     viewer: ViewerNetUnderTest,
     host: HostNetUnderTest,
     agent: WatchedProcess,
-    /// 지금까지 뜬 캡쳐 자식 전부(실행마다 새로 뜬다). ffmpeg 가 없으면 비어 있다.
+    /// 지금까지 뜬 캡쳐 자식 전부(실행마다 새로 뜬다).
     capture_children: Vec<WatchedProcess>,
-    first_run: Option<RemoteVideoStreamHeader>,
+    first_run: RemoteVideoStreamHeader,
     fake_agent_log: PathBuf,
     scratch: ScratchDir,
 }
@@ -527,13 +514,13 @@ impl LiveRemoteSession {
     fn start_declaring(scenario: &str, decision: RemoteApprovalDecision, viewer_box: (u32, u32), expected_picture: (u32, u32)) -> Self {
         let scratch = ScratchDir::new(scenario);
         let (state_dir, viewer_key, fake_agent_log) = (scratch.file("remote-host"), scratch.file("remote-viewer.key"), scratch.file("fake-agent-input.jsonl"));
-        let ffmpeg = test_ffmpeg();
         let viewer_id = viewer_id_of_key_file(&viewer_key);
 
-        let mut host = HostNetUnderTest::start(&HostNetLaunch { state_dir: &state_dir, capture_tool: ffmpeg.as_deref(), fake_agent_log: Some(&fake_agent_log) });
+        let mut host = HostNetUnderTest::start(&HostNetLaunch { state_dir: &state_dir, fake_agent_log: Some(&fake_agent_log) });
         let status = host.status();
         assert!(!status.enabled && !status.listening && status.session.is_none() && status.pending_approval.is_none(), "{status:?}");
-        assert_eq!(status.capture_tool_found, ffmpeg.is_some());
+        // 상태의 "캡쳐 도구"는 ffmpeg 를 뜻한다(Windows · X11 의 실제 캡쳐) — 가짜 모드의 영상은 그것 없이 아래에서 온다
+        assert!(!status.capture_tool_found, "{status:?}");
         let host_address = host.enable_and_get_address();
         host.add_peer(&viewer_id);
 
@@ -552,16 +539,12 @@ impl LiveRemoteSession {
         println!("  {scenario}: viewer connected {:?} after Start", connecting_since.elapsed());
 
         let agent = WatchedProcess::open(agent_pid_in_host_pid_file(&state_dir, host.net.process.id()));
-        let (mut capture_children, mut first_run) = (Vec::new(), None);
-        if ffmpeg.is_some() {
-            capture_children.push(WatchedProcess::open(host.net.logged_number_after(CAPTURE_CHILD_PID_LOG)));
-            let header = viewer.video_run_after(0, 5);
-            // 뷰어 net 은 머리의 크기를 avcC 의 SPS 에서 읽은 값으로 바꿔 넘긴다 — 같은 avcC 를 core 파서로 다시 읽어 맞춰 본다
-            let picture = avc_stream_shape(&header.avcc_bytes().unwrap()).unwrap().picture;
-            assert_eq!((picture.width, picture.height), expected_picture);
-            assert_eq!((header.width, header.height, header.display_id), (expected_picture.0, expected_picture.1, 0));
-            first_run = Some(header);
-        }
+        let capture_children = vec![WatchedProcess::open(host.net.logged_number_after(CAPTURE_CHILD_PID_LOG))];
+        let first_run = viewer.video_run_after(0, 5);
+        // 뷰어 net 은 머리의 크기를 avcC 의 SPS 에서 읽은 값으로 바꿔 넘긴다 — 같은 avcC 를 core 파서로 다시 읽어 맞춰 본다
+        let picture = avc_stream_shape(&first_run.avcc_bytes().unwrap()).unwrap().picture;
+        assert_eq!((picture.width, picture.height), expected_picture);
+        assert_eq!((first_run.width, first_run.height, first_run.display_id), (expected_picture.0, expected_picture.1, 0));
         Self { viewer, host, agent, capture_children, first_run, fake_agent_log, scratch }
     }
 
@@ -628,16 +611,14 @@ fn a_whole_session_runs_over_real_processes() {
     );
 
     // 디코더 오류에서 되살아나는 길: Pause → Resume 이면 새 실행의 머리와 키프레임이 온다
-    if let Some(first_run) = &session.first_run {
-        session.viewer.send(&GuiToViewerNetMessage::Pause);
-        session.viewer.send(&GuiToViewerNetMessage::Resume);
-        let resumed = session.viewer.video_run_after(first_run.run_id, 3);
-        assert_eq!((resumed.width, resumed.height), (1280, 720));
-        // 캡쳐 자식이 새로 떴다 — 멈춘 실행의 것은 그 전에 거둬졌어야 한다
-        let resumed_capture_child = WatchedProcess::open(session.host.net.logged_number_after(CAPTURE_CHILD_PID_LOG));
-        assert!(session.capture_children.iter().all(|paused| paused.exits_within(Duration::ZERO)), "a paused capture child kept running after the resumed run began");
-        session.capture_children.push(resumed_capture_child);
-    }
+    session.viewer.send(&GuiToViewerNetMessage::Pause);
+    session.viewer.send(&GuiToViewerNetMessage::Resume);
+    let resumed = session.viewer.video_run_after(session.first_run.run_id, 3);
+    assert_eq!((resumed.width, resumed.height), (1280, 720));
+    // 캡쳐 자식이 새로 떴다 — 멈춘 실행의 것은 그 전에 거둬졌어야 한다
+    let resumed_capture_child = WatchedProcess::open(session.host.net.logged_number_after(CAPTURE_CHILD_PID_LOG));
+    assert!(session.capture_children.iter().all(|paused| paused.exits_within(Duration::ZERO)), "a paused capture child kept running after the resumed run began");
+    session.capture_children.push(resumed_capture_child);
 
     session.watch_capture_children_spawned_so_far();
     let stopped_at = Instant::now();
@@ -665,14 +646,9 @@ fn a_viewer_that_declares_a_smaller_picture_gets_one_and_stays_connected() {
     let _one_at_a_time = ONE_SCENARIO_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // 1280×720 원본이 폭에 묶여 800×450 이 된다
     let mut session = LiveRemoteSession::start_declaring("smaller-viewer-box", RemoteApprovalDecision::Control, (800, 600), (800, 450));
-    let Some(first_run) = session.first_run.clone() else {
-        println!("SKIPPED a_viewer_that_declares_a_smaller_picture_gets_one_and_stays_connected: it needs ffmpeg for the video");
-        assert_eq!(session.host.close_link_and_exit_code(), 0);
-        return;
-    };
     session.viewer.send(&GuiToViewerNetMessage::Pause);
     session.viewer.send(&GuiToViewerNetMessage::Resume);
-    let resumed = session.viewer.video_run_after(first_run.run_id, 10);
+    let resumed = session.viewer.video_run_after(session.first_run.run_id, 10);
     assert_eq!((resumed.width, resumed.height), (800, 450));
 
     session.watch_capture_children_spawned_so_far();
@@ -735,7 +711,7 @@ fn a_killed_host_net_still_gets_keys_released_and_leaves_no_process() {
     // 죽은 인스턴스가 남긴 host.pid 를 다음 실행이 넘겨받고 평소대로 답한다
     assert!(session.state_dir().join("host.pid").exists());
     let restarted_at = Instant::now();
-    let mut restarted = HostNetUnderTest::start(&HostNetLaunch { state_dir: &session.state_dir(), capture_tool: None, fake_agent_log: Some(&session.fake_agent_log) });
+    let mut restarted = HostNetUnderTest::start(&HostNetLaunch { state_dir: &session.state_dir(), fake_agent_log: Some(&session.fake_agent_log) });
     let status = restarted.status();
     println!("  host-net-killed: the next host net answered {:?} after it was started", restarted_at.elapsed());
     assert!(status.enabled && status.session.is_none(), "{status:?}");
@@ -771,7 +747,7 @@ fn an_unpaired_viewer_key_is_turned_away_without_an_approval_request() {
     let _one_at_a_time = ONE_SCENARIO_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let scratch = ScratchDir::new("unpaired-viewer");
     let (state_dir, fake_agent_log) = (scratch.file("remote-host"), scratch.file("fake-agent-input.jsonl"));
-    let mut host = HostNetUnderTest::start(&HostNetLaunch { state_dir: &state_dir, capture_tool: None, fake_agent_log: Some(&fake_agent_log) });
+    let mut host = HostNetUnderTest::start(&HostNetLaunch { state_dir: &state_dir, fake_agent_log: Some(&fake_agent_log) });
     let host_address = host.enable_and_get_address();
     // 다른 기기는 등록돼 있다 — "목록이 비어서"가 아니라 "이 키가 없어서" 거절되는지 본다
     host.add_peer(&viewer_id_of_key_file(&scratch.file("paired-viewer.key")));
@@ -800,7 +776,7 @@ fn the_first_change_while_reception_is_off_is_kept_for_the_next_start() {
     let state_dir = scratch.file("remote-host");
     let viewer_id = viewer_id_of_key_file(&scratch.file("remote-viewer.key"));
     // dev 플래그 없이 — 출하 모양의 인자 그대로
-    let launch = HostNetLaunch { state_dir: &state_dir, capture_tool: None, fake_agent_log: None };
+    let launch = HostNetLaunch { state_dir: &state_dir, fake_agent_log: None };
 
     let mut host = HostNetUnderTest::start(&launch);
     assert!(!host.status().enabled);
@@ -828,11 +804,11 @@ fn without_the_dev_flag_a_self_signed_relay_is_not_trusted() {
     let _one_at_a_time = ONE_SCENARIO_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let scratch = ScratchDir::new("relay-certificate");
     // 자체 서명 릴레이를 빌려 줄 호스트 — 로컬 테스트 릴레이를 자기 안에 띄운다
-    let mut relay_owner = HostNetUnderTest::start(&HostNetLaunch { state_dir: &scratch.file("relay-owner"), capture_tool: None, fake_agent_log: Some(&scratch.file("unused-fake-agent-input.jsonl")) });
+    let mut relay_owner = HostNetUnderTest::start(&HostNetLaunch { state_dir: &scratch.file("relay-owner"), fake_agent_log: Some(&scratch.file("unused-fake-agent-input.jsonl")) });
     let self_signed_relay_urls = decode_host_address(&relay_owner.enable_and_get_address()).unwrap().relay_urls;
 
     // dev 플래그 없이 띄운 호스트에 그 릴레이를 설정한다
-    let mut host = HostNetUnderTest::start(&HostNetLaunch { state_dir: &scratch.file("remote-host"), capture_tool: None, fake_agent_log: None });
+    let mut host = HostNetUnderTest::start(&HostNetLaunch { state_dir: &scratch.file("remote-host"), fake_agent_log: None });
     let configure = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: Some(self_signed_relay_urls) } };
     assert_eq!(host.request(configure), Ok(HostControlReply::Done));
     let configured_at = Instant::now();

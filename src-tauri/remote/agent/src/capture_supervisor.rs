@@ -41,6 +41,39 @@ pub(crate) struct CaptureChildSpec {
     pub(crate) args: Vec<String>,
 }
 
+/// 캡쳐 자식으로 띄우는 실행 파일. 백엔드가 고른다(`DesktopBackend::capture_child_program`) — 한 백엔드의 후보는 전부 같은 것을
+/// 띄우므로 후보마다 싣지 않는다(DOCS/remote-native-capture-design.md §6 D2: OS 마다 ffmpeg 후보를 네이티브와 섞지 않고 통째로 바꾼다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureChildProgram {
+    /// GUI 가 `--capture-tool` 로 넘긴 ffmpeg — Windows · X11 의 후보(N2 · N3 에서 없어진다).
+    CaptureTool,
+    /// 도우미 자신의 `--capture` 모드(`native_capture`). 지금은 가짜 모드만 — N2 부터 Windows 가 쓴다.
+    #[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+    ThisAgent,
+}
+
+/// `CaptureChildProgram` 이 가리키는 경로들. None 인 것을 띄워야 하면 세션 가드가 `CaptureToolMissing` 을 알린다.
+pub(crate) struct CaptureChildPrograms {
+    pub(crate) capture_tool: Option<PathBuf>,
+    /// `current_exe()` — 시작할 때 한 번 읽는다.
+    pub(crate) this_agent: Option<PathBuf>,
+}
+
+impl CaptureChildPrograms {
+    /// 아무것도 띄우지 않는다 — 캡쳐 자식 없이 세션을 재는 테스트.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self { capture_tool: None, this_agent: None }
+    }
+
+    pub(crate) fn path_of(&self, program: CaptureChildProgram) -> Option<PathBuf> {
+        match program {
+            CaptureChildProgram::CaptureTool => self.capture_tool.clone(),
+            CaptureChildProgram::ThisAgent => self.this_agent.clone(),
+        }
+    }
+}
+
 pub(crate) struct CaptureRequest {
     pub(crate) tool: PathBuf,
     /// 시도 순서대로(§6.2).

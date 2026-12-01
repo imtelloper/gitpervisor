@@ -1,7 +1,7 @@
 // 원격 데스크톱(M1a) — **같은 앱이 호스트이자 뷰어**가 되어 자기 자신에게 접속한다(DOCS/remote-desktop-design.md §12.3 ③).
 //
 // 제품과 같은 경로로 붙는다: 샤드 드라이버가 `remote-dev-tools` 피처로 빌드한 앱을 `GPV_REMOTE_E2E=1` 로 띄우면 호스트 net 이
-// 로컬 테스트 릴레이를 같이 띄우고, 도우미는 **가짜 모드**로 돈다(화면을 잡지 않고 ffmpeg testsrc2 를 내며, 입력은 주입하지 않고
+// 로컬 테스트 릴레이를 같이 띄우고, 도우미는 **가짜 모드**로 돈다(화면을 잡지 않고 자기 자신의 `--capture` 로 시험 무늬를 내며 — ffmpeg 없이 —, 입력은 주입하지 않고
 // `<데이터 폴더>/remote-host/fake-agent-input.jsonl` 에 적는다). 그래서 이 스위트는 개발자의 화면도 마우스도 건드리지 않는다.
 //
 // **샤드 드라이버 밖에서는 돌지 않는다**(`GPV_E2E_DATA_DIR` 가 없으면 통째로 skip). 떠 있는 dev 앱에 붙여 돌리면 진짜 도우미가
@@ -233,11 +233,11 @@ export async function run({ cdp: main, report: r, fix, port }) {
   };
   const viewerState = () => dom(viewer, '[data-gpv="remote-viewer-root"]').then((d) => d?.data.state ?? null);
   const endReason = () => dom(viewer, '[data-gpv="remote-viewer-end-reason"]').then((d) => d?.data.reason ?? null);
-  /** 프레임이 그려졌는가 — testsrc2 는 색 막대와 움직이는 무늬라 색 가짓수가 많고 채도가 높다. 빈 canvas 는 0×0 이다. */
+  /** 프레임이 그려졌는가 — 시험 무늬(remote/agent/src/capture_test_pattern.rs)는 색 막대와 색상환 띠라 색 가짓수가 많고 채도가 높다. 빈 canvas 는 0×0 이다. */
   const showsTestPattern = (s) => !!s && s.w === 1280 && s.h === 720 && s.colors >= 12 && s.saturated >= 200;
   const waitForPicture = () => poll(() => viewer.eval(SAMPLE_CANVAS).catch(() => null), showsTestPattern, 80, 250);
   const pictureDetail = (s) => (s ? `${s.w}×${s.h} · 색 ${s.colors}가지 · 채도 높은 점 ${s.saturated}/5184` : "canvas 를 읽지 못함");
-  /** 그 뒤로도 **계속** 그려지는가 — 간격을 두고 세 번 읽어 전부 달라야 한다(testsrc2 는 매 프레임 움직인다). */
+  /** 그 뒤로도 **계속** 그려지는가 — 간격을 두고 세 번 읽어 전부 달라야 한다(시험 무늬는 매 프레임 움직인다). */
   const pictureKeepsMoving = async () => {
     const hashes = [];
     for (let i = 0; i < 3; i++) {
@@ -445,10 +445,6 @@ export async function run({ cdp: main, report: r, fix, port }) {
       listening.ok ? `relay=${listening.r.relay} error=${listening.r.error}` : `${listening.code} ${listening.message}`)) return;
     // 키가 빠지면(undefined) 화면의 `unavailableReason !== null` 판정이 받는 중인 PC 를 '받을 수 없음'으로 그린다
     r.check("net 이 답한 상태에는 '받을 수 없음' 사유가 null 로 실려 있다", listening.r.unavailableReason === null, J(listening.r.unavailableReason));
-    if (!listening.r.captureToolFound) {
-      r.check("캡쳐 도구(ffmpeg)를 찾았다 — 없으면 가짜 도우미가 영상을 못 낸다", false, "설정의 ffmpeg 경로 · PATH · 관례 설치 경로를 보라");
-      return;
-    }
     const address = await poll(() => callIn(main, "remote_host_address"), (a) => a.ok && !!a.r.address, 40, 250);
     hostAddress = address.ok ? address.r.address : null;
     if (!r.check("이 PC 주소가 나온다(gpv-rh1:…)", /^gpv-rh1:.{20,}/.test(hostAddress ?? ""), String(hostAddress).slice(0, 24))) return;
@@ -559,13 +555,13 @@ export async function run({ cdp: main, report: r, fix, port }) {
       connected1 === "connected" && permission1?.data.permission === "view", `${connected1} · ${J(permission1?.data)} · 끝 사유=${await endReason()}`)) return;
     const pic1 = await waitForPicture();
     r.check(
-      `${prod ? "(prod · CSP 아래) " : ""}뷰어 canvas 에 testsrc2 가 그려진다 — 1280×720 이고 색이 여러 가지다(빈 canvas 는 0×0)`,
+      `${prod ? "(prod · CSP 아래) " : ""}뷰어 canvas 에 시험 무늬가 그려진다 — 1280×720 이고 색이 여러 가지다(빈 canvas 는 0×0)`,
       showsTestPattern(pic1) && pic1.invisible === false,
       pictureDetail(pic1),
     );
     const moving1 = await pictureKeepsMoving();
     r.check(`${prod ? "(prod) " : ""}그 뒤로도 프레임이 계속 그려진다(1.2초 간격 세 번이 전부 다르다 — 첫 장에서 멎으면 같다)`, moving1.ok, J(moving1.hashes));
-    await shot(viewer, prod ? "04-viewer-testsrc2-prod.png" : "04-viewer-testsrc2.png");
+    await shot(viewer, prod ? "04-viewer-test-pattern-prod.png" : "04-viewer-test-pattern.png");
     if (prod) {
       // 빈 모듈(매직+버전 8바이트) 컴파일 — CSP 가 막으면 CompileError. 72 와 같은 대조다.
       const wasm = await viewer.eval(`WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(() => "compiled", (e) => "refused: " + e.message)`);
@@ -766,11 +762,11 @@ export async function run({ cdp: main, report: r, fix, port }) {
         return [];
       }
     })();
-    const sessionPids = { viewerNet: connect2?.pid, agent: hostPids[1], ffmpeg: capturePids().at(-1) };
+    const sessionPids = { viewerNet: connect2?.pid, agent: hostPids[1], capture: capturePids().at(-1) };
     const hostNetPid = hostPids[0];
     r.check(
-      "세션 중: 뷰어 net · 도우미 · 캡쳐(ffmpeg) · 호스트 net 의 PID 를 읽었고 넷 다 살아 있다",
-      [sessionPids.viewerNet, sessionPids.agent, sessionPids.ffmpeg, hostNetPid].every((p) => Number.isInteger(p) && pidAlive(p)),
+      "세션 중: 뷰어 net · 도우미 · 캡쳐 자식 · 호스트 net 의 PID 를 읽었고 넷 다 살아 있다",
+      [sessionPids.viewerNet, sessionPids.agent, sessionPids.capture, hostNetPid].every((p) => Number.isInteger(p) && pidAlive(p)),
       J({ ...sessionPids, hostNet: hostNetPid }),
     );
 
@@ -819,7 +815,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     if (!r.check("닫은 직후 같은 PC 로 다시 연다", reopened.ok && !!(await attachViewer()), reopened.ok ? "" : `${reopened.code} ${reopened.message}`)) return;
     const gone = await poll(async () => Object.entries(sessionPids).filter(([, p]) => pidAlive(p)).map(([n]) => n), (alive) => alive.length === 0, 60, 250);
     r.check(
-      "뷰어 창을 닫으면 세션 중에 적어 둔 PID(뷰어 net · 도우미 · ffmpeg)가 15초 안에 전부 사라진다 — 호스트 net 은 남아 다음 접속을 받는다",
+      "뷰어 창을 닫으면 세션 중에 적어 둔 PID(뷰어 net · 도우미 · 캡쳐 자식)가 15초 안에 전부 사라진다 — 호스트 net 은 남아 다음 접속을 받는다",
       gone.length === 0 && pidAlive(hostNetPid),
       gone.length ? `아직 살아 있음: ${gone.join(", ")}` : `${((Date.now() - closedAt) / 1000).toFixed(1)}s 안 · 호스트 net ${pidAlive(hostNetPid) ? "생존" : "사라짐!"}`,
     );

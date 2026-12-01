@@ -224,6 +224,96 @@ pub fn check_avcc_frame_carries_no_parameter_sets(frame: &[u8], nal_length_bytes
     Ok(())
 }
 
+const NAL_TYPE_IDR: u8 = 5;
+const NAL_TYPE_AUD: u8 = 9;
+
+/// 인코더가 낸 액세스 유닛 하나(Annex B)를 가른 결과. Debug 는 길이만 찍는다 — 화면 내용은 로그에 쓰지 않는다(§11.6).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnnexBAccessUnit {
+    /// 이 유닛에 있던 SPS(7) · PPS(8) — 없으면 None. 여러 개면 마지막 것.
+    pub sps: Option<Vec<u8>>,
+    pub pps: Option<Vec<u8>>,
+    /// IDR 슬라이스(5)가 있다.
+    pub keyframe: bool,
+    /// SPS · PPS · AUD 를 뗀 나머지 NAL 을 4바이트 빅엔디언 길이 접두로 이은 것. 남는 NAL 이 없으면 빈 Vec.
+    pub avcc_frame: Vec<u8>,
+}
+
+impl std::fmt::Debug for AnnexBAccessUnit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "AnnexBAccessUnit(sps={:?} bytes, pps={:?} bytes, keyframe={}, {} bytes)",
+            self.sps.as_ref().map(Vec::len),
+            self.pps.as_ref().map(Vec::len),
+            self.keyframe,
+            self.avcc_frame.len()
+        )
+    }
+}
+
+/// Annex B 를 NAL 로 가른다. 시작 코드는 3바이트(`00 00 01`)로 찾는다 — 4바이트 코드의 앞 `00` 은 앞 NAL 의 trailing zero 로
+/// 잘려 나간다. 시작 코드가 없으면 NAL 도 없다.
+fn annexb_nals(annexb: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while at + 3 <= annexb.len() {
+        if annexb[at..at + 3] == [0, 0, 1] {
+            starts.push(at);
+            at += 3;
+        } else {
+            at += 1;
+        }
+    }
+    let mut nals = Vec::new();
+    for (index, &start) in starts.iter().enumerate() {
+        let nal = &annexb[start + 3..starts.get(index + 1).copied().unwrap_or(annexb.len())];
+        // NAL 은 stop bit(1)로 끝나 0x00 으로 끝나지 않는다 — 끝의 0 은 다음 4바이트 코드의 앞 바이트이거나 인코더가 유닛
+        // 뒤에 붙인 trailing zero 다. 마지막 NAL 도 같다: 떼지 않으면 프레임에 딸려 간다
+        let nal = &nal[..nal.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1)];
+        if !nal.is_empty() {
+            nals.push(nal);
+        }
+    }
+    nals
+}
+
+pub fn annexb_access_unit_to_avcc(annexb: &[u8]) -> AnnexBAccessUnit {
+    let mut unit = AnnexBAccessUnit { sps: None, pps: None, keyframe: false, avcc_frame: Vec::new() };
+    for nal in annexb_nals(annexb) {
+        match nal[0] & 0x1f {
+            NAL_TYPE_SPS => unit.sps = Some(nal.to_vec()),
+            NAL_TYPE_PPS => unit.pps = Some(nal.to_vec()),
+            NAL_TYPE_AUD => {}
+            nal_type => {
+                unit.keyframe |= nal_type == NAL_TYPE_IDR;
+                unit.avcc_frame.extend((nal.len() as u32).to_be_bytes());
+                unit.avcc_frame.extend_from_slice(nal);
+            }
+        }
+    }
+    unit
+}
+
+/// avcC(configurationVersion 1, lengthSizeMinusOne 3, SPS 1개 · PPS 1개). High(100)는 규격이 요구하는 꼬리 확장 필드
+/// (4:2:0 · 8비트 · 확장 없음)를 붙인다 — `avc_stream_shape` 가 허용하는 값과 같고 NVENC 가 내는 avcC 와 바이트가 같다.
+pub fn avcc_from_parameter_sets(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+    if sps.len() < 4 {
+        return None;
+    }
+    let (sps_len, pps_len) = (u16::try_from(sps.len()).ok()?, u16::try_from(pps.len()).ok()?);
+    let mut avcc = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+    avcc.extend(sps_len.to_be_bytes());
+    avcc.extend_from_slice(sps);
+    avcc.push(1);
+    avcc.extend(pps_len.to_be_bytes());
+    avcc.extend_from_slice(pps);
+    if u32::from(sps[1]) == AVC_PROFILE_HIGH {
+        avcc.extend([0xfd, 0xf8, 0xf8, 0]);
+    }
+    Some(avcc)
+}
+
 fn sps_picture_size(nal: &[u8]) -> Result<AvcPictureSize, AvcBitstreamError> {
     use AvcBitstreamError::MalformedConfig;
     let not_allowed = |field: &'static str, value: u32| AvcBitstreamError::SpsNotAllowed { field, value };
@@ -721,6 +811,69 @@ mod tests {
         assert_eq!(check_avcc_frame_carries_no_parameter_sets(&[0, 1, 0x65, 0, 0, 0, 2, 0x41, 9], 2), Ok(()));
         assert_eq!(check_avcc_frame_carries_no_parameter_sets(&[0, 1, 0x65, 0, 1, 0x67], 2), Err(AvcBitstreamError::ParameterSetInFrame { nal_type: 7 }));
         assert_eq!(check_avcc_frame_carries_no_parameter_sets(&[], 4), Ok(()));
+    }
+
+    const OPENH264_AVCC: &str = "0142c028ffe100136742c0288c680780227e59a80808083c2211a801000468ce3c80";
+    const OPENH264_SPS: &str = "6742c0288c680780227e59a80808083c2211a8";
+    const NVENC_4K_AVCC: &str = "01640034ffe1001d67640034ac2b401e0021f602d404040500000303e80001d4c00f1c2aa001000468ee3cb0fdf8f800";
+
+    #[test]
+    fn avcc_is_rebuilt_from_parameter_sets_byte_for_byte() {
+        let (sps, pps) = (bytes_from_hex(OPENH264_SPS), bytes_from_hex("68ce3c80"));
+        let avcc = avcc_from_parameter_sets(&sps, &pps).unwrap();
+        assert_eq!(avcc, bytes_from_hex(OPENH264_AVCC));
+        let picture = avc_stream_shape(&avcc).unwrap().picture;
+        assert_eq!((picture.width, picture.height, picture.coded_width, picture.coded_height), (1920, 1080, 1920, 1088));
+
+        // High 는 꼬리 확장 필드까지 NVENC 의 avcC 와 같다 — 꼬리가 있어도 shape 가 3840x2160 을 준다
+        let nvenc = bytes_from_hex(NVENC_4K_AVCC);
+        let (sps, pps) = (&nvenc[8..8 + 29], &nvenc[8 + 29 + 3..8 + 29 + 3 + 4]);
+        assert_eq!(pps, [0x68, 0xee, 0x3c, 0xb0]);
+        let rebuilt = avcc_from_parameter_sets(sps, pps).unwrap();
+        assert_eq!(rebuilt, nvenc);
+        let picture = avc_stream_shape(&rebuilt).unwrap().picture;
+        assert_eq!((picture.width, picture.height), (3840, 2160));
+        // 꼬리가 없어도 shape 는 통과한다(허용 꼬리는 비어 있거나 4바이트뿐) — 붙이는 것은 규격을 따르기 위해서다
+        assert!(avc_stream_shape(&nvenc[..nvenc.len() - 4]).is_ok());
+
+        assert_eq!(avcc_from_parameter_sets(&[0x67, 0x42, 0xc0], &pps), None);
+        assert_eq!(avcc_from_parameter_sets(&sps, &vec![0x68; 0x1_0000]), None);
+        assert_eq!(avcc_from_parameter_sets(&vec![0x67; 0x1_0000], &pps), None);
+    }
+
+    #[test]
+    fn annexb_access_unit_splits_parameter_sets_from_the_frame() {
+        let (sps, pps) = (bytes_from_hex(OPENH264_SPS), bytes_from_hex("68ce3c80"));
+        let idr = [0x65, 0x88, 0x84, 0x21];
+        let annexb = [&[0, 0, 0, 1, 0x09, 0xf0][..], &[0, 0, 0, 1], &sps, &[0, 0, 1], &pps, &[0, 0, 1], &idr].concat();
+        let unit = annexb_access_unit_to_avcc(&annexb);
+        assert_eq!((unit.sps.as_ref(), unit.pps.as_ref(), unit.keyframe), (Some(&sps), Some(&pps), true));
+        assert_eq!(unit.avcc_frame, [0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21]);
+        assert_eq!(check_avcc_frame_carries_no_parameter_sets(&unit.avcc_frame, 4), Ok(()));
+        // Debug 는 길이만
+        assert_eq!(format!("{unit:?}"), "AnnexBAccessUnit(sps=Some(19) bytes, pps=Some(4) bytes, keyframe=true, 8 bytes)");
+
+        let p_frame = annexb_access_unit_to_avcc(&[0, 0, 0, 1, 0x41, 0x9a, 0x24, 0, 0, 1, 0x06, 0x05]);
+        assert!(!p_frame.keyframe && p_frame.sps.is_none() && p_frame.pps.is_none());
+        assert_eq!(p_frame.avcc_frame, [0, 0, 0, 3, 0x41, 0x9a, 0x24, 0, 0, 0, 2, 0x06, 0x05]);
+    }
+
+    #[test]
+    fn annexb_start_codes_trailing_zeros_and_garbage_are_handled() {
+        // trailing zero 는 NAL 에 넣지 않는다 — 4바이트 코드의 앞 00 · NAL 끝의 00 · 마지막 NAL 뒤에 인코더가 붙인 00
+        let unit = annexb_access_unit_to_avcc(&[0, 0, 1, 0x41, 0x9a, 0, 0, 0, 0, 1, 0x41, 0x80, 0, 0, 0]);
+        assert_eq!(unit.avcc_frame, [0, 0, 0, 2, 0x41, 0x9a, 0, 0, 0, 2, 0x41, 0x80]);
+        // 빈 NAL(시작 코드 연속)은 버린다
+        let unit = annexb_access_unit_to_avcc(&[0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0x41, 0x9a]);
+        assert_eq!(unit.avcc_frame, [0, 0, 0, 2, 0x41, 0x9a]);
+        // SPS/PPS 가 여럿이면 마지막 것
+        let unit = annexb_access_unit_to_avcc(&[0, 0, 1, 0x67, 1, 0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x68, 4]);
+        assert_eq!((unit.sps, unit.pps, unit.avcc_frame.is_empty()), (Some(vec![0x67, 2]), Some(vec![0x68, 4]), true));
+
+        for no_nal in [&[][..], &[0, 0], &[0x65, 0x88, 0x84], &[0, 0, 0, 0, 0], &[0, 1, 0x65, 0x88]] {
+            let unit = annexb_access_unit_to_avcc(no_nal);
+            assert!(unit.sps.is_none() && unit.pps.is_none() && !unit.keyframe && unit.avcc_frame.is_empty(), "{no_nal:?}");
+        }
     }
 
     #[test]

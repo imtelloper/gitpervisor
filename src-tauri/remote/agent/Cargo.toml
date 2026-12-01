@@ -15,6 +15,10 @@ fake-agent = []
 [dependencies]
 gpv-remote-core = { path = "../core" }
 serde_json = "1"
+# `--capture` 모드의 소프트웨어 H.264 인코더(DOCS/remote-native-capture-design.md §3 · §5). 기본 피처 `source` 는 C 소스를 빌드해
+# 정적 링크한다 — 빌드 때도 실행 때도 아무것도 받지 않는다. x86 · x86_64 는 NASM 이 PATH 에 없으면 조용히 C 로만 빌드돼 약 5배
+# 느려진다(§8) — `remote/bins/build.rs` 가 release 에서 막는다.
+openh264 = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 # 메인 패키지와 같은 0.59. JobObjects(+Security: CreateJobObjectW 의 인자 타입) = 캡쳐 자식을 도우미 수명에 묶는다.

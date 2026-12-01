@@ -137,6 +137,37 @@ impl FlvVideoParser {
     }
 }
 
+/// 파일 머리(9바이트) + 첫 PreviousTagSize(0). 영상만 있다고 적는다(flags 0x01).
+pub fn flv_file_header() -> Vec<u8> {
+    let mut header = b"FLV\x01\x01".to_vec();
+    header.extend((FLV_FILE_HEADER_BYTES as u32).to_be_bytes());
+    header.extend(0u32.to_be_bytes());
+    header
+}
+
+/// 영상 태그 하나(머리 + 본문 + PreviousTagSize). 본문이 `FLV_TAG_DATA_MAX_BYTES` 를 넘으면 파서가 거절하므로
+/// 그 상한은 부르는 쪽이 지킨다.
+fn flv_avc_video_tag(frame_type: u8, avc_packet_type: u8, ts_ms: u32, body: &[u8]) -> Vec<u8> {
+    let data_len = (FLV_AVC_VIDEO_HEAD_BYTES + body.len()) as u32;
+    let (len, ts) = (data_len.to_be_bytes(), ts_ms.to_be_bytes());
+    // 타임스탬프는 하위 24비트 뒤에 상위 8비트가 따로 간다 — 파서(`next_item`)의 짝
+    let mut tag = vec![FLV_TAG_VIDEO, len[1], len[2], len[3], ts[1], ts[2], ts[3], ts[0], 0, 0, 0];
+    tag.extend([frame_type << 4 | FLV_CODEC_AVC, avc_packet_type, 0, 0, 0]);
+    tag.extend_from_slice(body);
+    tag.extend((FLV_TAG_HEADER_BYTES as u32 + data_len).to_be_bytes());
+    tag
+}
+
+/// avcC 를 싣는 첫 영상 태그. ts 는 0.
+pub fn flv_avc_config_tag(avcc: &[u8]) -> Vec<u8> {
+    flv_avc_video_tag(FLV_FRAME_TYPE_KEY, FLV_AVC_PACKET_CONFIG, 0, avcc)
+}
+
+/// 프레임 하나(AVCC — 길이 접두 NAL)를 싣는 영상 태그. 합성 시각 오프셋은 0 이다(B 프레임 없음).
+pub fn flv_avc_frame_tag(keyframe: bool, ts_ms: u32, avcc_frame: &[u8]) -> Vec<u8> {
+    flv_avc_video_tag(if keyframe { FLV_FRAME_TYPE_KEY } else { 2 }, FLV_AVC_PACKET_NALU, ts_ms, avcc_frame)
+}
+
 fn flv_video_item(data: &[u8], ts_ms: u32) -> Result<Option<FlvVideoItem>, FlvError> {
     if data.len() < FLV_AVC_VIDEO_HEAD_BYTES {
         return Err(FlvError::VideoTagTooShort { len: data.len() });
@@ -266,6 +297,29 @@ pub(crate) mod tests {
         assert!(!flv_chunk_starts_new_file(b"FLV\x01\x01\x00\x00\x00\x0a"));
         assert!(!flv_chunk_starts_new_file(b"FLV\x01\x03\x00\x00\x00\x09"));
         assert!(flv_chunk_starts_new_file(b"FLV\x01\x05\x00\x00\x00\x09"));
+    }
+
+    #[test]
+    fn written_flv_parses_back_to_the_same_items() {
+        assert!(flv_chunk_starts_new_file(&flv_file_header()));
+        let avcc = vec![1, 0x42, 0xc0, 0x28, 0xff, 0xe1, 0, 0];
+        let frames: [(bool, u32, Vec<u8>); 5] = [
+            (true, 0, vec![0, 0, 0, 2, 0x65, 0x88]),
+            (false, 1, vec![0, 0, 0, 2, 0x41, 0x9a]),
+            (false, 0x00ff_ffff, vec![0, 0, 0, 1, 0x41]),
+            (true, 0x0100_0000, vec![0, 0, 0, 1, 0x65]),
+            (false, u32::MAX, vec![0, 0, 0, 3, 0x41, 1, 2]),
+        ];
+        let mut bytes = flv_file_header();
+        bytes.extend(flv_avc_config_tag(&avcc));
+        let mut expected = vec![FlvVideoItem::AvcConfig(avcc)];
+        for (keyframe, ts_ms, data) in frames {
+            bytes.extend(flv_avc_frame_tag(keyframe, ts_ms, &data));
+            expected.push(FlvVideoItem::Frame { keyframe, ts_ms, data });
+        }
+        for chunk_len in [7, 1, bytes.len()] {
+            assert!(parse_flv_in_chunks(&bytes, chunk_len) == expected, "조각 {chunk_len}바이트");
+        }
     }
 
     #[test]

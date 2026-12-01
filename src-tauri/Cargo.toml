@@ -223,6 +223,17 @@ codegen-units = 1
 lto = "thin"
 strip = true
 
+# 원격 도우미의 OpenH264(C 소스 · BGRA → YUV 변환의 SIMD 크레이트)는 디버그 최적화 0 이면 1280x720 한 장에 약 110ms 다(실측) —
+# dev 앱 · e2e 74 의 가짜 모드(디버그 빌드)가 초당 9장밖에 못 낸다. 이 넷만 최적화하면 약 17ms 다.
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+[profile.dev.package.openh264]
+opt-level = 3
+[profile.dev.package.wide]
+opt-level = 3
+[profile.dev.package.safe_arch]
+opt-level = 3
+
 
 # tao 0.35.3(tauri =2.11.2 가 고정) 의 Windows 키보드 교착(tao#1379)을 고친 사본 — 2026-11-06 설치본이 한/영(오른쪽 Alt) 키를
 # 뗄 때 UI 스레드가 자기 잠금을 기다리며 90분 멈췄다(덤프로 확인). 고친 곳은 vendor/tao/src/platform_impl/windows/event_loop.rs 의

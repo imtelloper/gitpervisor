@@ -6,7 +6,6 @@
 //! 전부 주 루프의 이벤트로 들어오므로 정리는 한 번에 하나만 돈다.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpv_remote_core::local_frame::{AgentToNetMessage, NetToAgentMessage};
@@ -14,7 +13,7 @@ use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::pressed_keys::PressedKeyLedger;
 use gpv_remote_core::wire::{retain_injectable_input_events, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 
-use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
+use crate::capture_supervisor::{CaptureChildPrograms, CaptureRequest, CaptureSupervisor};
 use crate::control_reach::{ControlReachNotices, DesktopControlReach, CONTROL_REACH_PROBE_INTERVAL_MS};
 use crate::desktop_backend::{DesktopBackend, DisplayChange, ViewerCaptureBox};
 use crate::NetFrameWriter;
@@ -91,14 +90,14 @@ struct SessionCapture {
 pub(crate) struct SessionGuard {
     backend: DesktopBackend,
     capture: CaptureSupervisor,
-    capture_tool: Option<PathBuf>,
+    capture_programs: CaptureChildPrograms,
     net: NetFrameWriter,
     active: Option<ActiveSession>,
 }
 
 impl SessionGuard {
-    pub(crate) fn new(backend: DesktopBackend, capture: CaptureSupervisor, capture_tool: Option<PathBuf>, net: NetFrameWriter) -> Self {
-        Self { backend, capture, capture_tool, net, active: None }
+    pub(crate) fn new(backend: DesktopBackend, capture: CaptureSupervisor, capture_programs: CaptureChildPrograms, net: NetFrameWriter) -> Self {
+        Self { backend, capture, capture_programs, net, active: None }
     }
 
     pub(crate) fn on_net_message(&mut self, message: NetToAgentMessage) {
@@ -170,7 +169,7 @@ impl SessionGuard {
         if candidates.is_empty() {
             return Err(Some(RemoteHostNoticeKind::NoDisplay));
         }
-        let tool = self.capture_tool.clone().ok_or(Some(RemoteHostNoticeKind::CaptureToolMissing))?;
+        let tool = self.capture_programs.path_of(self.backend.capture_child_program()).ok_or(Some(RemoteHostNoticeKind::CaptureToolMissing))?;
         Ok(CaptureRequest { tool, candidates })
     }
 
@@ -287,12 +286,15 @@ mod tests {
     use crate::test_support::{memory_net_writer, written_net_frames, TempFakeInputLog, WrittenNetFrame};
     use gpv_remote_core::redacted::Redacted;
     use serde_json::json;
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    fn fake_guard(input_log: &TempFakeInputLog, capture_tool: Option<PathBuf>) -> (SessionGuard, Arc<Mutex<Vec<u8>>>) {
+    /// `capture_program` = 가짜 백엔드가 띄울 실행 파일(도우미 자신 자리). None 이면 캡쳐는 `CaptureToolMissing` 으로 뜨지 않는다.
+    fn fake_guard(input_log: &TempFakeInputLog, capture_program: Option<PathBuf>) -> (SessionGuard, Arc<Mutex<Vec<u8>>>) {
         let (net, written) = memory_net_writer();
         let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
-        (SessionGuard::new(DesktopBackend::Fake(FakeDesktop::open(&input_log.0).unwrap()), capture, capture_tool, net), written)
+        let programs = CaptureChildPrograms { capture_tool: None, this_agent: capture_program };
+        (SessionGuard::new(DesktopBackend::Fake(FakeDesktop::open(&input_log.0).unwrap()), capture, programs, net), written)
     }
 
     fn session_start(permission: RemotePermission, unattended: bool) -> NetToAgentMessage {
@@ -485,7 +487,7 @@ mod control_reach_tests {
     fn guard_without_a_desktop_backend() -> (SessionGuard, Arc<Mutex<Vec<u8>>>) {
         let (net, written) = memory_net_writer();
         let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
-        (SessionGuard::new(DesktopBackend::Unavailable, capture, None, net), written)
+        (SessionGuard::new(DesktopBackend::Unavailable, capture, CaptureChildPrograms::none(), net), written)
     }
 
     fn notices(written: &Mutex<Vec<u8>>) -> Vec<RemoteHostNoticeKind> {
@@ -569,7 +571,7 @@ mod windows_backend_tests {
         let (net, written) = memory_net_writer();
         let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
         let backend = DesktopBackend::Windows(WindowsDesktop::recording_inputs(Arc::clone(&recorded)));
-        (SessionGuard::new(backend, capture, None, net), recorded, written)
+        (SessionGuard::new(backend, capture, CaptureChildPrograms::none(), net), recorded, written)
     }
 
     fn attended_session(permission: RemotePermission) -> NetToAgentMessage {

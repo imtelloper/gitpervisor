@@ -8,7 +8,7 @@
 
 use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 
-use crate::capture_supervisor::CaptureChildSpec;
+use crate::capture_supervisor::{CaptureChildProgram, CaptureChildSpec};
 use crate::control_reach::DesktopControlReach;
 
 /// 뷰어가 선언한 상자(`CaptureStart.max_width`/`max_height`). 기본 상자보다 크게 선언해도 기본 상자까지만 쓴다(`capture_args`).
@@ -147,7 +147,17 @@ impl DesktopBackend {
             Self::X11(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
             // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
             #[cfg(feature = "fake-agent")]
-            Self::Fake(_) => vec![CaptureChildSpec { encoder_name: crate::capture_args::FAKE_CAPTURE_ENCODER_NAME, args: crate::capture_args::fake_capture_child_args(viewer_box) }],
+            Self::Fake(_) => vec![crate::capture_args::fake_capture_child_spec(viewer_box)],
+        }
+    }
+
+    /// `capture_child_specs` 의 후보를 띄울 실행 파일. Windows · X11 은 N2 · N3 까지 ffmpeg 이고, 가짜는 도우미 자신의 시험 무늬다 —
+    /// 가짜 모드가 화면을 내는 데 ffmpeg 이 필요 없다.
+    pub(crate) fn capture_child_program(&self) -> CaptureChildProgram {
+        match self {
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(_) => CaptureChildProgram::ThisAgent,
+            _ => CaptureChildProgram::CaptureTool,
         }
     }
 
