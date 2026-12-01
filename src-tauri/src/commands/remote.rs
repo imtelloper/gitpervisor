@@ -1,10 +1,10 @@
 //! 원격 데스크톱 커맨드(DOCS/remote-desktop-design.md §9.2) — M1a 의 호스트 쪽 11개, 뷰어 쪽 저장소 5개,
-//! 뷰어 창을 여는 것 1개와 그 창이 부르는 10개.
+//! 뷰어 창(탭)을 여는 것 1개와 그 창이 부르는 13개.
 //!
 //! 호스트 쪽은 호스트 net 에 그대로 넘긴다(remote_host_link.rs) — 반환 타입은 net 이 준 것(`gpv_remote_core` 의 타입)이고
 //! JSON 모양이 `src/lib/ipc.ts` 의 `RemoteHost*` 와 같다. 뷰어 쪽 저장소는 GUI 데이터 폴더의 `remote-hosts.json` 이며
-//! 네트워크를 타지 않는다. 뷰어 창의 10개는 그 창의 접속 하나(remote_viewer_link.rs)에만 작용한다 — 뷰어 창이 부를 수 있는
-//! 앱 커맨드는 그 10개뿐이라(`REMOTE_VIEWER_WINDOW_COMMANDS`), 여기에 뷰어 창용 커맨드를 더하면 그 목록도 같이 정한다.
+//! 네트워크를 타지 않는다. 뷰어 창의 13개는 부른 창의 탭(세션)에만 작용한다(remote_viewer_link.rs) — 뷰어 창이 부를 수 있는
+//! 앱 커맨드는 그 13개뿐이라(`REMOTE_VIEWER_WINDOW_COMMANDS`), 여기에 뷰어 창용 커맨드를 더하면 그 목록도 같이 정한다.
 //!
 //! **원격에서 받은 입력을 이 PC 에 넣는 커맨드는 두지 않는다**(§2.3 원칙 3) — 그 길은 net → 도우미뿐이고,
 //! lib.rs 의 구조 테스트가 이 파일의 커맨드 이름을 본다(`remote_viewer_input` 은 내 입력을 상대 PC 로 보내는 쪽이다).
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpv_remote_core::host_address::{
@@ -38,8 +38,8 @@ use crate::remote_host_link::{
     REMOTE_HOST_APPROVAL_EVENT,
 };
 use crate::remote_viewer_link::{
-    bind_remote_viewer_target, bound_remote_viewer_target, viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_video_frames_done, RemoteViewerTarget,
-    REMOTE_VIEWER_WINDOW_LABEL,
+    is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, restore_viewer_tab_owner, viewer_net_connect, viewer_net_disconnect, viewer_net_send,
+    viewer_tab_close, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
 };
 use crate::state::AppState;
 use crate::WebviewEnv;
@@ -238,40 +238,21 @@ pub fn remote_viewer_forget_host(app: AppHandle, host_id: String) -> Result<(), 
     save_remote_viewer_hosts(&app, &hosts)
 }
 
-// ── 뷰어 창(라벨 `remote-viewer`)과 그 창의 접속 하나 ────────────────────────
+// ── 뷰어 창(라벨 `remote-viewer-<n>`)과 그 창의 탭들 ─────────────────────────
 
-/// 원격 제어 화면을 새 창으로 띄운다(§9.3) — 메인 창이 부른다. **접속할 PC 와 요청 권한은 여기서 정해져 Rust 에 남는다**:
-/// 그 창은 상대가 보낸 비트스트림을 푸는 창이라, 창의 스크립트가 접속 대상을 고를 수 있으면 안 된다.
-///
-/// 만드는 방법은 다른 보조 창과 같다(async 커맨드 + `run_on_main_thread` + 메인 창의 origin + `gpv_webview_env`).
-/// 싱글턴 — 이미 떠 있으면 앞으로 가져오고, 대상이 다르면 묶음을 바꾼 뒤 페이지를 다시 로드시킨다.
-#[tauri::command(async)]
-pub fn open_remote_viewer_window(app: AppHandle, origin: String, host_id: String, want: RemotePermission) -> Result<(), IpcError> {
+/// 뷰어 창 하나를 만든다 — 만들어졌는지(또는 왜 못 만들었는지)까지 기다린다. 부른 쪽이 실패면 탭 묶음을 되돌린다.
+/// 만드는 방법은 다른 보조 창과 같다(async 커맨드 + `run_on_main_thread` + 앱의 origin + `gpv_webview_env`).
+fn build_remote_viewer_window(app: &AppHandle, label: String, url: tauri::Url, title: String) -> Result<(), IpcError> {
     let window_failed = |e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_failed(e));
-    let url = tauri::Url::parse(&origin).map_err(|e| window_failed(&e))?;
-    // 제목의 이름은 내가 붙인 것이다(§5.1) — 상대에게서 받은 문자열이 아니다
-    let title = text_remote::remote_viewer_window_title(&saved_remote_viewer_host(&app, &host_id)?.name);
-    let target = RemoteViewerTarget { host_id, want };
-
-    if let Some(window) = app.get_webview_window(REMOTE_VIEWER_WINDOW_LABEL) {
-        if bound_remote_viewer_target().as_ref() != Some(&target) {
-            // 페이지는 bootstrap 을 로드 때 한 번만 읽는다
-            bind_remote_viewer_target(target);
-            window.set_title(&title).map_err(|e| window_failed(&e))?;
-            window.reload().map_err(|e| window_failed(&e))?;
-        }
-        crate::focus_window(&window);
-        return Ok(());
-    }
-    bind_remote_viewer_target(target);
+    let (built_tx, built_rx) = mpsc::channel::<Result<(), String>>();
     let builder_app = app.clone();
     app.run_on_main_thread(move || {
-        let built = WebviewWindowBuilder::new(&builder_app, REMOTE_VIEWER_WINDOW_LABEL, WebviewUrl::External(url))
+        let built = WebviewWindowBuilder::new(&builder_app, &label, WebviewUrl::External(url))
             .title(title)
             .inner_size(1280.0, 800.0)
             .min_inner_size(640.0, 400.0)
             .center()
-            // 다른 창처럼 OS 제목줄 없이 툴바가 제목줄을 맡는다(흰 OS 제목줄이 어두운 앱과 따로 놀았다 — 2026-12-01 사용자). 이 창이 받는
+            // 다른 창처럼 OS 제목줄 없이 탭 줄이 제목줄을 맡는다(흰 OS 제목줄이 어두운 앱과 따로 놀았다 — 2026-12-01 사용자). 이 창이 받는
             // 창 권한은 자기 창 끌기 · 최소화 · 최대화뿐이고(capabilities/remote-viewer.json) 닫기는 접속을 정리하는 앱 커맨드로 한다
             .decorations(false)
             .background_color(tauri::window::Color(30, 31, 34, 255))
@@ -282,55 +263,84 @@ pub fn open_remote_viewer_window(app: AppHandle, origin: String, host_id: String
             // 디버그의 CDP 포트 하나에 이 창이 나오지 않고(e2e 가 못 붙는다), 창이 닫힌 뒤 디스크에 남는 것이 없다
             .incognito(true)
             .build();
-        if let Err(e) = built {
-            log::error!("[remote-viewer] could not create the viewer window: {e}");
+        if let Err(e) = &built {
+            log::error!("[remote-viewer] could not create the viewer window {label}: {e}");
         }
+        // 받는 쪽은 이 답을 기다리는 커맨드다 — 그쪽이 먼저 떠났으면(그럴 길이 없다) 위 로그가 남는다
+        let _ = built_tx.send(built.map(drop).map_err(|e| e.to_string()));
     })
-    .map_err(|e| window_failed(&e))
+    .map_err(|e| window_failed(&e))?;
+    // 이 클로저가 돌지 못하고 버려지면(앱이 끝나는 중) 보내는 쪽이 사라져 recv 가 바로 깬다
+    built_rx.recv().map_err(|e| window_failed(&e))?.map_err(|e| window_failed(&e))
+}
+
+/// 원격 제어 화면을 탭으로 연다(§9.3 · D-U5) — 메인 창이 부른다. 열린 뷰어 창(여럿이면 마지막으로 포커스된 것)에 새 탭으로
+/// 붙고, 없으면 새 창을 만든다. 같은 PC 의 탭이 이미 있으면 새 접속 대신 그 탭을 고른다. **접속할 PC 와 요청 권한은 여기서
+/// 정해져 Rust 에 남는다**: 그 창은 상대가 보낸 비트스트림을 푸는 창이라, 창의 스크립트가 접속 대상을 고를 수 있으면 안 된다.
+#[tauri::command(async)]
+pub fn open_remote_viewer_window(app: AppHandle, origin: String, host_id: String, want: RemotePermission) -> Result<(), IpcError> {
+    let window_failed = |e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_failed(e));
+    let url = tauri::Url::parse(&origin).map_err(|e| window_failed(&e))?;
+    // 탭의 이름은 내가 붙인 것이다(§5.1) — 상대에게서 받은 문자열이 아니다
+    let host_name = saved_remote_viewer_host(&app, &host_id)?.name;
+    let open_windows: Vec<String> = app.webview_windows().into_keys().filter(|label| is_remote_viewer_window_label(label)).collect();
+    let placement = place_remote_viewer_tab(RemoteViewerTarget { host_id, want }, &host_name, &open_windows)?;
+    let title = text_remote::remote_viewer_window_title(&placement.tab.host_name);
+    if !placement.new_window {
+        // 아직 만들어지는 중인 창이면 여기서 못 찾는다 — 탭은 그 창이 붙을 때 받는 목록에 있다
+        if let Some(window) = app.get_webview_window(&placement.window) {
+            window.set_title(&title).map_err(|e| window_failed(&e))?;
+            crate::focus_window(&window);
+        }
+        return Ok(());
+    }
+    build_remote_viewer_window(&app, placement.window.clone(), url, title).inspect_err(|_| viewer_window_destroyed(&placement.window))
 }
 
 /// `remote_viewer_bootstrap` — 뷰어 창은 일반 커맨드를 못 부르므로 화면을 그리는 데 필요한 것을 여기서 한 번에 받는다.
-/// `src/lib/ipc.ts` 의 `RemoteViewerBootstrap`.
+/// `src/lib/ipc.ts` 의 `RemoteViewerBootstrap`. 탭 목록은 `remote_viewer_window_attach` 가 준다.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteViewerBootstrap {
     /// "ko" | "en" — `ui_language_resolved` 와 같은 판정값.
     pub ui_language: String,
     pub theme: String,
-    pub host_name: String,
-    pub want: RemotePermission,
     /// 호스트에 선언하는 최대 해상도 — 뷰어 net 의 `Start` 에 싣는 값과 같아야 한다(창이 그려진 프레임 크기를 이것과 견준다).
     pub max_width: u32,
     pub max_height: u32,
 }
 
-/// 조회뿐이다(프런트 `call` 이 다시 부를 수 있다). 창이 리로드될 때마다 온다 — 묶인 대상은 창이 떠 있는 동안 그대로다.
+/// 조회뿐이다(프런트 `call` 이 다시 부를 수 있다). 창이 리로드될 때마다 온다.
 #[tauri::command(async)]
-pub fn remote_viewer_bootstrap(app: AppHandle, state: State<'_, AppState>) -> Result<RemoteViewerBootstrap, IpcError> {
-    let target = bound_remote_viewer_target().ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_remote::remote_viewer_no_target()))?;
-    let host = saved_remote_viewer_host(&app, &target.host_id)?;
+pub fn remote_viewer_bootstrap(state: State<'_, AppState>) -> Result<RemoteViewerBootstrap, IpcError> {
     Ok(RemoteViewerBootstrap {
         ui_language: crate::i18n::lang().code().to_string(),
         theme: state.settings.read().unwrap_or_else(|e| e.into_inner()).theme.clone(),
-        host_name: host.name,
-        want: target.want,
         max_width: VIEWER_MAX_WIDTH_DEFAULT,
         max_height: VIEWER_MAX_HEIGHT_DEFAULT,
     })
 }
 
-/// 접속 대상을 인자로 받지 않는다 — 창을 열 때 묶어 둔 것으로만 붙는다. 접속 시도를 시작하면 곧바로 돌아오고,
-/// 이후 진행은 `on_message` 로 간다: `[0x01][JSON ViewerNetToGuiMessage]` · `[0x02][flags][ts_ms LE][AVCC]`.
-/// `webview` 는 부른 창이다(Tauri 가 넣는다 — 인자가 아니다): 역압과 접속 뒤 정리가 그 창 몫의 Channel 큐를 본다.
+/// 뷰어 창의 페이지가 뜰 때 한 번 — 이 창의 탭 목록을 돌려주고, 이후 이 창에 붙는 탭은 `on_event` 로 알린다. **페이지가 접속을
+/// 걸기 전에** 불러야 한다(여기서 이 창 몫의 Channel 큐를 비운다 — 앞 페이지의 것이다).
 #[tauri::command(async)]
-pub fn remote_viewer_connect(webview: tauri::Webview, on_message: Channel<Response>) -> Result<(), IpcError> {
-    viewer_net_connect(webview, on_message)
+pub fn remote_viewer_window_attach(webview: tauri::Webview, on_event: Channel<RemoteViewerWindowEvent>) -> Result<Vec<RemoteViewerTab>, IpcError> {
+    viewer_window_attached(&webview, on_event)
+}
+
+/// 그 탭의 접속 — 대상은 인자로 받지 않는다(메인 창이 탭을 열 때 정했다). 접속 시도를 시작하면 곧바로 돌아오고, 이후 진행은
+/// `on_message` 로 간다: `[0x01][JSON ViewerNetToGuiMessage]` · `[0x02][flags][ts_ms LE][AVCC]`. 그 탭이 이미 접속해 있으면(새 창으로
+/// 옮겼다 · 창이 리로드됐다) 새로 걸지 않고 이 Channel 로 갈아 탄다. `webview` 는 부른 창이다(Tauri 가 넣는다 — 인자가 아니다):
+/// 그 창이 탭의 주인이어야 하고, 역압과 접속 뒤 정리가 그 창 몫의 Channel 큐를 본다.
+#[tauri::command(async)]
+pub fn remote_viewer_connect(webview: tauri::Webview, session_id: u64, on_message: Channel<Response>) -> Result<(), IpcError> {
+    viewer_net_connect(webview, session_id, on_message)
 }
 
 /// 상대 PC 로 보낼 내 입력 묶음. 창이 이미 걸렀지만 개수·모양을 다시 거른다 — 그 창의 스크립트는 믿지 않는다.
 /// 수식키 자리 바꿈(Alt↔Meta)과 macOS ⌘ keyup 보정은 뷰어 net 이 한다 — 여기서도 걸면 두 번 걸려 원래대로 돌아간다.
 #[tauri::command(async)]
-pub fn remote_viewer_input(events: Vec<RemoteInputEvent>) -> Result<(), IpcError> {
+pub fn remote_viewer_input(webview: tauri::Webview, session_id: u64, events: Vec<RemoteInputEvent>) -> Result<(), IpcError> {
     let (events, dropped) = retain_injectable_input_events(events);
     if dropped > 0 {
         // 호스트가 주입하지 않는 키(매핑 없는 code)는 평소에도 온다 — 건수만 남긴다
@@ -339,7 +349,7 @@ pub fn remote_viewer_input(events: Vec<RemoteInputEvent>) -> Result<(), IpcError
     if events.is_empty() {
         return Ok(());
     }
-    viewer_net_send(&GuiToViewerNetMessage::Input { events: Redacted::new(events) })
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::Input { events: Redacted::new(events) })
 }
 
 /// `src/lib/ipc.ts` 의 `RemoteViewerLastDrawnFrame`.
@@ -352,49 +362,84 @@ pub struct RemoteViewerLastDrawnFrame {
 
 /// 창이 다 처리한 Channel 메시지의 바이트 — 역압의 재료다(§6.5). 영상(종류 2)은 디코드·표시를 끝냈거나 버렸을 때, JSON(종류 1)은
 /// 받았을 때 센다(읽지 못해 버린 것도). `bytes` 의 단위는 종류를 가리지 않고 Channel 메시지의 전체 길이(종류 바이트 포함)다 —
-/// 창이 돌려주지 않은 메시지는 상한에 영구히 남는다. 접속이 없어도 오류가 아니다(끝난 접속의 늦은 보고).
+/// 창이 돌려주지 않은 메시지는 상한에 영구히 남는다. 닫힌 탭 · 끝난 접속이어도 오류가 아니다(늦은 보고).
 #[tauri::command(async)]
-pub fn remote_viewer_frames_done(bytes: u64, last_drawn: Option<RemoteViewerLastDrawnFrame>, decode_queue: u32) -> Result<(), IpcError> {
-    viewer_video_frames_done(bytes, last_drawn.map(|frame| (frame.run_id, frame.ts_ms)), decode_queue);
-    Ok(())
+pub fn remote_viewer_frames_done(
+    webview: tauri::Webview,
+    session_id: u64,
+    bytes: u64,
+    last_drawn: Option<RemoteViewerLastDrawnFrame>,
+    decode_queue: u32,
+) -> Result<(), IpcError> {
+    viewer_video_frames_done(webview.label(), session_id, bytes, last_drawn.map(|frame| (frame.run_id, frame.ts_ms)), decode_queue)
 }
 
 #[tauri::command(async)]
-pub fn remote_viewer_release_all() -> Result<(), IpcError> {
-    viewer_net_send(&GuiToViewerNetMessage::ReleaseAll)
+pub fn remote_viewer_release_all(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::ReleaseAll)
 }
 
 #[tauri::command(async)]
-pub fn remote_viewer_pause() -> Result<(), IpcError> {
-    viewer_net_send(&GuiToViewerNetMessage::Pause)
+pub fn remote_viewer_pause(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::Pause)
 }
 
-/// 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 창의 디코더 오류 복구도 pause → resume 이다.
+/// 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 창의 디코더 오류 복구 · 숨었던 탭이 다시 보일 때도 pause → resume 이다.
 #[tauri::command(async)]
-pub fn remote_viewer_resume() -> Result<(), IpcError> {
-    viewer_net_send(&GuiToViewerNetMessage::Resume)
+pub fn remote_viewer_resume(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::Resume)
 }
 
 #[tauri::command(async)]
-pub fn remote_viewer_select_display(display_id: u32) -> Result<(), IpcError> {
-    viewer_net_send(&GuiToViewerNetMessage::SelectDisplay { display_id })
+pub fn remote_viewer_select_display(webview: tauri::Webview, session_id: u64, display_id: u32) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::SelectDisplay { display_id })
 }
 
-/// 접속이 없어도 성공이다. 돌아온 시점에는 뷰어 net 이 사라져 있다 — 바로 이어지는 connect 가 깨끗이 시작한다.
+/// 그 탭의 접속만 끊는다(탭은 남는다 — 끊김 화면 · 다시 접속). 접속이 없어도 성공이다. 돌아온 시점에는 뷰어 net 이 사라져 있다 —
+/// 바로 이어지는 connect 가 깨끗이 시작한다.
 #[tauri::command(async)]
-pub fn remote_viewer_disconnect() -> Result<(), IpcError> {
-    viewer_net_disconnect();
-    Ok(())
+pub fn remote_viewer_disconnect(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_net_disconnect(webview.label(), session_id)
+}
+
+/// 탭 닫기 = 그 접속 끊기. 이미 닫힌 탭이면 성공이다.
+#[tauri::command(async)]
+pub fn remote_viewer_close_tab(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_tab_close(webview.label(), session_id)
+}
+
+/// 탭을 새 뷰어 창으로 띄운다 — 접속을 끊지 않고 승인도 다시 받지 않는다. 새 창이 그 세션에 새 Channel 로 붙고(`remote_viewer_connect`)
+/// 영상은 키프레임부터 다시 받는다. 성공 답을 받은 뒤에 부른 창이 그 탭을 지운다. 새 창의 주소는 부른 창의 것이 아니라 메인 창의
+/// origin 이다 — 부른 창의 스크립트가 자기 주소를 바꿔 두었을 수 있다.
+#[tauri::command(async)]
+pub fn remote_viewer_move_tab_to_new_window(app: AppHandle, webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    let window_failed = |e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_failed(e));
+    let main = app.get_webview_window("main").ok_or_else(|| window_failed(&"the main window is gone"))?;
+    let mut url = main.url().map_err(|e| window_failed(&e))?;
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    let caller = webview.label().to_string();
+    let (window, tab) = move_viewer_tab_to_new_window(&caller, session_id)?;
+    let title = text_remote::remote_viewer_window_title(&tab.host_name);
+    build_remote_viewer_window(&app, window.clone(), url, title).inspect_err(|_| restore_viewer_tab_owner(session_id, &window, &caller))
 }
 
 /// 뷰어 창을 닫는다. 창 플러그인의 close 를 그 창에 주지 않으려고 둔 커맨드다(그 권한은 라벨 인자로 메인 창도 닫는다).
-/// 부른 창이 아니라 라벨로 고른다 — 누가 불러도 닫히는 것은 뷰어 창뿐이다. 접속은 Destroyed 훅이 끝낸다.
+/// 뷰어 창이 부르면 **그 창만**, 다른 창(메인 · e2e 정리)이 부르면 뷰어 창 전부를 닫는다 — 누가 불러도 닫히는 것은 뷰어 창뿐이다.
+/// 그 창들의 탭(접속)은 Destroyed 훅이 끝낸다.
 #[tauri::command(async)]
-pub fn remote_viewer_close_window(app: AppHandle) -> Result<(), IpcError> {
-    match app.get_webview_window(REMOTE_VIEWER_WINDOW_LABEL) {
-        Some(window) => window.close().map_err(|e| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_close_failed(&e))),
-        None => Ok(()),
+pub fn remote_viewer_close_window(app: AppHandle, webview: tauri::Webview) -> Result<(), IpcError> {
+    let close_failed = |e: tauri::Error| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_close_failed(&e));
+    if is_remote_viewer_window_label(webview.label()) {
+        return webview.window().close().map_err(close_failed);
     }
+    for (label, window) in app.webview_windows() {
+        if is_remote_viewer_window_label(&label) {
+            window.close().map_err(close_failed)?;
+        }
+    }
+    Ok(())
 }
 
 // ── 호스트 쪽(이 PC 를 받게 하기) — 전부 호스트 net 으로 간다 ────────────────
@@ -649,13 +694,16 @@ mod tests {
         }
     }
 
-    // 아래 JSON 은 `src/lib/ipc.ts` 의 `RemoteViewerBootstrap` · `RemoteViewerLastDrawnFrame` 이다 — 바꾸면 TS 타입도 같은 커밋에서 바꾼다.
+    // 아래 JSON 은 `src/lib/ipc.ts` 의 `RemoteViewerBootstrap` · `RemoteViewerTab` · `RemoteViewerWindowEvent` · `RemoteViewerLastDrawnFrame` 이다 — 바꾸면 TS 타입도 같은 커밋에서 바꾼다.
     #[test]
     fn viewer_window_types_keep_the_json_shape_of_the_ipc_ts_types() {
-        let bootstrap = RemoteViewerBootstrap { ui_language: "ko".into(), theme: "darcula".into(), host_name: "office".into(), want: RemotePermission::Control, max_width: 3840, max_height: 2160 };
+        let bootstrap = RemoteViewerBootstrap { ui_language: "ko".into(), theme: "darcula".into(), max_width: 3840, max_height: 2160 };
+        assert_eq!(serde_json::to_string(&bootstrap).unwrap(), r#"{"uiLanguage":"ko","theme":"darcula","maxWidth":3840,"maxHeight":2160}"#);
+        let tab = RemoteViewerTab { session_id: 7, host_name: "office".into(), want: RemotePermission::Control };
+        assert_eq!(serde_json::to_string(&tab).unwrap(), r#"{"sessionId":7,"hostName":"office","want":"control"}"#);
         assert_eq!(
-            serde_json::to_string(&bootstrap).unwrap(),
-            r#"{"uiLanguage":"ko","theme":"darcula","hostName":"office","want":"control","maxWidth":3840,"maxHeight":2160}"#
+            serde_json::to_string(&RemoteViewerWindowEvent::FocusTab { tab }).unwrap(),
+            r#"{"type":"focusTab","tab":{"sessionId":7,"hostName":"office","want":"control"}}"#
         );
         let drawn: Option<RemoteViewerLastDrawnFrame> = serde_json::from_str(r#"{"runId":3,"tsMs":41250}"#).unwrap();
         assert_eq!(drawn.map(|frame| (frame.run_id, frame.ts_ms)), Some((3, 41_250)));

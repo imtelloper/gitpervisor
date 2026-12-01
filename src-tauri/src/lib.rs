@@ -1045,9 +1045,9 @@ fn reset_close_guard() {
 /// **캡쳐 오버레이(`capture`)도 여기 있어야 한다** — 한 번 만들면 숨긴 채 상주하는 창이라(재사용, 설계 D4) 빠지면 캡쳐를
 /// 한 번이라도 쓴 뒤 메인을 닫았을 때 프로세스가 창 없이 남는다. 설치본은 single-instance 라 다시 실행해도 그 유령에게
 /// 넘어가 앱이 안 열린다(2026-11-10 녹화 검증 중 발견 — M1 부터 있던 결함).
-/// 원격 뷰어 창(`remote-viewer`)도 메인과 같이 닫힌다 — 그 창의 접속은 Destroyed 훅과 종료 정리의 `remote-viewer` 단계가 끝낸다.
-const AUX_WINDOW_LABELS: [&str; 5] =
-    ["sysmon", "aggregate", commands::REC_FRAME_LABEL, commands::CAPTURE_OVERLAY_LABEL, remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL];
+/// 원격 뷰어 창(`remote-viewer-<n>`)도 메인과 같이 닫힌다(`is_secondary_window`) — 그 창의 접속은 Destroyed 훅과 종료 정리의
+/// `remote-viewer` 단계가 끝낸다.
+const AUX_WINDOW_LABELS: [&str; 4] = ["sysmon", "aggregate", commands::REC_FRAME_LABEL, commands::CAPTURE_OVERLAY_LABEL];
 
 /// 메인 창이 사라질 때 같이 닫아야 하는 창인가.
 ///
@@ -1061,6 +1061,7 @@ fn is_secondary_window(label: &str) -> bool {
     label.starts_with(FLOAT_LABEL_PREFIX)
         || label.starts_with(DOC_LABEL_PREFIX)
         || AUX_WINDOW_LABELS.contains(&label)
+        || remote_viewer_link::is_remote_viewer_window_label(label)
 }
 
 /// 종료 정리가 이미 돌았는가 — 종료 경로가 여러 개라 중복 실행을 막는다.
@@ -1757,10 +1758,11 @@ pub fn run() {
             commands::remote_host_session_decide,
             commands::remote_host_session_stop,
             commands::remote_host_audit_tail,
-            // 뷰어 창을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 10개가 곧
+            // 뷰어 창(탭)을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 13개가 곧
             // remote_viewer_link::REMOTE_VIEWER_WINDOW_COMMANDS 다(구조 테스트가 둘을 맞춰 본다).
             commands::open_remote_viewer_window,
             commands::remote_viewer_bootstrap,
+            commands::remote_viewer_window_attach,
             commands::remote_viewer_connect,
             commands::remote_viewer_input,
             commands::remote_viewer_frames_done,
@@ -1769,11 +1771,17 @@ pub fn run() {
             commands::remote_viewer_resume,
             commands::remote_viewer_select_display,
             commands::remote_viewer_disconnect,
+            commands::remote_viewer_close_tab,
+            commands::remote_viewer_move_tab_to_new_window,
             commands::remote_viewer_close_window,
         ]))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(focused) = event {
                 webview_guard::on_window_focus(window, *focused);
+                if *focused {
+                    // 다음 [접속]의 새 탭이 마지막으로 본 뷰어 창에 붙는다
+                    remote_viewer_link::note_viewer_window_focused(window.label());
+                }
                 return;
             }
             // 메인 창을 실수로 닫는 경로가 두 개 있다: 최대화 버튼 옆 X 오클릭, 그리고 Alt+F4.
@@ -1874,10 +1882,10 @@ pub fn run() {
                             serde_json::json!({ "open": false, "shutdown": shutdown }),
                         );
                     });
-                } else if label == remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL {
-                    // 창을 X 로 닫으면 페이지는 끊기를 부르지 못한다 — 뷰어 net 을 여기서 끝낸다(§11.4).
+                } else if remote_viewer_link::is_remote_viewer_window_label(label) {
+                    // 창을 닫으면 페이지는 끊기를 부르지 못한다 — 그 창의 탭(뷰어 net)을 여기서 전부 끝낸다(§11.4). 다른 창의 탭은 그대로다.
                     // 세션을 떼어 내기만 하고 net 의 종료는 다른 스레드가 기다린다(이 훅은 메인 이벤트 루프다).
-                    shutdown_step("remote-viewer-close", remote_viewer_link::viewer_window_destroyed);
+                    shutdown_step("remote-viewer-close", || remote_viewer_link::viewer_window_destroyed(label));
                 }
             }
         })
@@ -1965,9 +1973,13 @@ mod tests {
         assert!(!"aggregate".starts_with(FLOAT_LABEL_PREFIX));
         assert!(!"sysmon".starts_with(FLOAT_LABEL_PREFIX));
         // 원격 뷰어 창: 메인과 같이 닫히되, float 분기(라벨 뒷부분을 PTY id 로 본다)에도 문서 창 풀에도 걸리지 않아야 한다
-        let viewer = remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL;
-        assert!(is_secondary_window(viewer), "뷰어 창만 남으면 앱이 안 닫히고 뷰어 net 이 산다");
-        assert!(!viewer.starts_with(FLOAT_LABEL_PREFIX) && !viewer.starts_with(DOC_LABEL_PREFIX));
+        for viewer in ["remote-viewer-1", "remote-viewer-12"] {
+            assert!(remote_viewer_link::is_remote_viewer_window_label(viewer));
+            assert!(is_secondary_window(viewer), "뷰어 창만 남으면 앱이 안 닫히고 뷰어 net 이 산다");
+            assert!(!viewer.starts_with(FLOAT_LABEL_PREFIX) && !viewer.starts_with(DOC_LABEL_PREFIX));
+        }
+        let stem = remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL_STEM;
+        assert!(!stem.starts_with(FLOAT_LABEL_PREFIX) && !stem.starts_with(DOC_LABEL_PREFIX));
     }
 
     /// 지난 자리는 지금 모니터와 가로 100px 이상 겹치고 제목줄이 그 모니터 안일 때만 쓴다(태스크 78 D3).

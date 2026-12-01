@@ -8,11 +8,14 @@ import { ConnectionDialog } from "./components/db/ConnectionDialog";
 import { TranslateHost } from "./components/common/TranslateCard";
 import { FloatTitleBar } from "./components/FloatTitleBar";
 import { AgentUsageBars } from "./components/StatusBar";
+import { FavoritesButton, GlobalMemoButton, RemoteButton, ReportButton } from "./components/TitleBar";
+import { PromptHistoryButton } from "./components/workspace/TermSessionControls";
 import { GitDialog } from "./components/git/GitDialog";
 import { SessionHistoryDialog } from "./components/sessions/SessionHistoryDialog";
 import { FileTreeDialog } from "./components/tree/FileTreeDialog";
 import { useMessages } from "./i18n/ui-language";
 import { announceAggregateWindow, persistAggregateWindowGeom } from "./lib/aggregate-window";
+import { isRemoteFeatureVisible } from "./lib/remote-availability";
 import { refreshTerminalThemes } from "./lib/terminal";
 import { useSettings } from "./queries";
 import { useAgentScanner } from "./stores/agentActivity";
@@ -63,6 +66,17 @@ export function AggregateWindow() {
       <FloatTitleBar
         title={msg.windows.aggregateWindow.title}
         badge={msg.windows.aggregateWindow.badge}
+        // 메인 TitleBar 가운데와 같은 도구 줄(모아보기 토글만 뺌 — 이 창이 모아보기다). 이 창엔 TitleBar가 없어서, 없으면 스크린샷
+        // 경로를 집거나 메모를 열려고 메인 창으로 건너가야 한다. 버튼은 TitleBar 것을 그대로 쓴다(두 벌이면 한쪽만 고쳐진다).
+        center={
+          <div data-gpv="aggregate-titlebar-tools" className="flex h-full items-center pl-2.5">
+            <FavoritesButton />
+            <ReportButton />
+            <PromptHistoryButton />
+            <GlobalMemoButton />
+            {isRemoteFeatureVisible() && <RemoteButton />}
+          </div>
+        }
         actions={
           <div className="mr-2 flex min-w-0 shrink text-[11px] text-fg-dim">
             <AgentUsageBars now={now} />

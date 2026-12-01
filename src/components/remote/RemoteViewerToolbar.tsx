@@ -1,11 +1,13 @@
-// 뷰어 창 위쪽 줄(DOCS/remote-desktop-design.md §5.4·§6.8) — 누구에게 · 어떤 권한으로 · 어떤 경로로 붙어 있는지와
-// 모니터 선택 · 일시정지 · 끊기, 그리고 창 제목줄 몫(끌기 · 창 버튼). OS 제목줄은 끈다 — 흰 OS 제목줄이 어두운 앱과 따로 놀았다
-// (2026-12-01 사용자). 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 · 최대화뿐이다(capabilities/remote-viewer.json).
-import { ChevronDown, Eye, Languages, Monitor, MousePointer2, Pause, Play, ScreenShare, Unplug } from "lucide-react";
+// 뷰어 창 위쪽 줄(DOCS/remote-desktop-design.md §5.4·§6.8·§9.3) — 왼쪽에 탭(접속 하나 = 탭 하나), 오른쪽에 **보이는 탭**의 권한 ·
+// 경로 · 모니터 선택 · 한/영 · 일시정지 · 끊기, 그리고 창 제목줄 몫(끌기 · 창 버튼). OS 제목줄은 끈다 — 흰 OS 제목줄이 어두운 앱과
+// 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
+// 최대화뿐이다(capabilities/remote-viewer.json).
+import { ChevronDown, Eye, Languages, Monitor, MousePointer2, Pause, Play, Unplug, X } from "lucide-react";
+import type { Ref } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
-import type { RemoteConnectionPath } from "../../lib/ipc";
-import type { RemoteViewerSessionView } from "../../lib/remote-viewer-session";
+import type { RemoteConnectionPath, RemoteViewerTab } from "../../lib/ipc";
+import type { RemoteViewerLinkView, RemoteViewerSessionView } from "../../lib/remote-viewer-session";
 import { WindowControls } from "../WindowControls";
 
 const remoteViewerFocusCls = "outline-none focus-visible:ring-1 focus-visible:ring-accent";
@@ -13,13 +15,19 @@ const remoteViewerToolBtnBaseCls = `flex h-6 shrink-0 items-center gap-1.5 round
 const remoteViewerToolBtnCls = `${remoteViewerToolBtnBaseCls} text-fg-muted hover:bg-raised hover:text-fg`;
 const remoteViewerDividerCls = "h-4 w-px shrink-0 bg-edge";
 
-function remoteViewerPathDotCls(path: RemoteConnectionPath | undefined): string {
+/** 탭 줄에 그리는 그 탭의 요약 — 탭 컴포넌트가 올려 준다. */
+export interface RemoteViewerTabSummary {
+  phase: RemoteViewerLinkView["phase"];
+  path: RemoteConnectionPath | null;
+}
+
+function remoteViewerPathDotCls(path: RemoteConnectionPath | null): string {
   switch (path) {
     case "direct":
       return "bg-ok";
     case "relayed":
       return "bg-warn";
-    case undefined:
+    case null:
       return "animate-pulse bg-fg-dim";
     default: {
       const unreachable: never = path;
@@ -28,17 +36,119 @@ function remoteViewerPathDotCls(path: RemoteConnectionPath | undefined): string 
   }
 }
 
-export function RemoteViewerToolbar({
-  hostName,
+function remoteViewerTabDotCls(summary: RemoteViewerTabSummary | undefined): string {
+  if (!summary) return "animate-pulse bg-fg-dim";
+  switch (summary.phase) {
+    case "connected":
+      return remoteViewerPathDotCls(summary.path);
+    case "connecting":
+    case "awaitingApproval":
+      return "animate-pulse bg-fg-dim";
+    case "disconnected":
+      return "bg-fg-dim";
+    default: {
+      const unreachable: never = summary.phase;
+      return unreachable;
+    }
+  }
+}
+
+export function RemoteViewerTabBar({
+  tabs,
+  selected,
+  summaries,
+  controlsSlotRef,
+  onSelect,
+  onCloseTab,
+  onTabMenu,
+  onCloseWindow,
+}: {
+  tabs: RemoteViewerTab[];
+  selected: number | null;
+  summaries: Record<number, RemoteViewerTabSummary>;
+  /** 보이는 탭이 자기 조작 버튼을 이 자리에 그린다(portal). */
+  controlsSlotRef: Ref<HTMLDivElement>;
+  onSelect: (sessionId: number) => void;
+  onCloseTab: (sessionId: number) => void;
+  onTabMenu: (sessionId: number, x: number, y: number) => void;
+  /** 창 닫기(X) — 이 창의 탭(접속)을 전부 끝내는 뷰어의 닫기 커맨드. */
+  onCloseWindow: () => void;
+}) {
+  const msg = useMessages();
+  const t = msg.remote.viewer;
+  return (
+    <header data-tauri-drag-region className="flex h-8 shrink-0 select-none items-stretch border-b border-edge bg-panel text-[12px] text-fg">
+      <div role="tablist" aria-label={t.tabsLabel} className="flex min-w-0 shrink items-stretch overflow-x-auto [scrollbar-width:none]">
+        {tabs.map((tab) => {
+          const isSelected = tab.sessionId === selected;
+          const summary = summaries[tab.sessionId];
+          const ended = summary?.phase === "disconnected";
+          return (
+            <div
+              key={tab.sessionId}
+              role="tab"
+              tabIndex={isSelected ? 0 : -1}
+              aria-selected={isSelected}
+              data-gpv="remote-viewer-tab"
+              data-session-id={tab.sessionId}
+              data-selected={isSelected}
+              data-state={summary?.phase ?? "connecting"}
+              title={tab.hostName}
+              // 포커스를 가져가지 않는다 — 원격 PC 에 치던 타자가 탭 줄로 새지 않게(고른 탭의 canvas 가 받는다)
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onSelect(tab.sessionId)}
+              onAuxClick={(e) => {
+                if (e.button === 1) onCloseTab(tab.sessionId);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onTabMenu(tab.sessionId, e.clientX, e.clientY);
+              }}
+              className={`group relative flex min-w-[96px] max-w-[220px] shrink cursor-default items-center gap-1.5 border-r border-edge pl-3 pr-1 transition-colors ${remoteViewerFocusCls} ${
+                isSelected
+                  ? "bg-base text-fg before:absolute before:inset-x-0 before:top-0 before:h-0.5 before:bg-accent"
+                  : "text-fg-muted hover:bg-raised hover:text-fg"
+              } ${ended ? "opacity-55" : ""}`}
+            >
+              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${remoteViewerTabDotCls(summary)}`} aria-hidden />
+              <span className="min-w-0 flex-1 truncate font-medium">{tab.hostName}</span>
+              <button
+                data-gpv="remote-viewer-tab-close"
+                title={t.closeTabTitle(tab.hostName)}
+                aria-label={t.closeTabTitle(tab.hostName)}
+                tabIndex={-1}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(tab.sessionId);
+                }}
+                className={`flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-muted hover:bg-raised hover:text-fg ${
+                  isSelected ? "" : "opacity-0 group-hover:opacity-100"
+                }`}
+              >
+                <X size={12} aria-hidden />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      <div data-tauri-drag-region className="h-full min-w-4 flex-1" />
+      <div ref={controlsSlotRef} data-tauri-drag-region className="flex shrink-0 items-center gap-1 pr-2" />
+      <span className={`self-center ${remoteViewerDividerCls}`} aria-hidden />
+      <WindowControls onClose={onCloseWindow} />
+    </header>
+  );
+}
+
+/** 보이는 탭의 조작 — 그 탭이 탭 줄의 자리에 portal 로 그린다. */
+export function RemoteViewerSessionControls({
   view,
   userPaused,
   onTogglePause,
   onToggleHangul,
   onSelectDisplay,
   onDisconnect,
-  onCloseWindow,
 }: {
-  hostName: string;
   view: RemoteViewerSessionView;
   userPaused: boolean;
   onTogglePause: () => void;
@@ -46,115 +156,100 @@ export function RemoteViewerToolbar({
   onToggleHangul?: () => void;
   onSelectDisplay: (displayId: number) => void;
   onDisconnect: () => void;
-  /** 창 닫기(X) — 접속 정리를 거치는 뷰어의 닫기 커맨드. */
-  onCloseWindow: () => void;
 }) {
   const msg = useMessages();
   const t = msg.remote.viewer;
   const link = view.link;
   return (
-    <header data-tauri-drag-region className="flex h-8 shrink-0 select-none items-center gap-2 border-b border-edge bg-panel pl-3 text-[12px] text-fg">
-      <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
-        <ScreenShare size={14} className="shrink-0 text-accent" aria-hidden />
-        <span className="min-w-0 truncate font-semibold tracking-wide">{hostName}</span>
-        {link.phase === "connected" && (
-          <>
-            <span className={remoteViewerDividerCls} aria-hidden />
-            <span
-              data-gpv="remote-viewer-permission"
-              data-permission={link.permission}
-              title={t.permissionTitle(link.permission)}
-              className="flex h-5 shrink-0 items-center gap-1 rounded-full bg-raised px-2 text-[11px] capitalize text-fg-muted"
-            >
-              {link.permission === "control" ? (
-                <MousePointer2 size={11} className="text-warn" aria-hidden />
-              ) : (
-                <Eye size={11} aria-hidden />
-              )}
-              {t.permission(link.permission)}
-            </span>
-            <span
-              data-gpv="remote-viewer-path"
-              data-path={view.path?.path ?? ""}
-              title={view.path ? t.pathTitle(view.path.path) : undefined}
-              className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-fg-muted"
-            >
-              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${remoteViewerPathDotCls(view.path?.path)}`} aria-hidden />
-              {view.path ? t.pathLine(view.path.path, view.path.rttMs) : t.pathUnknown}
-            </span>
-          </>
-        )}
-      </div>
-      <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
-      <div data-tauri-drag-region className="flex shrink-0 items-center gap-1">
-        {link.phase === "connected" && (
-          <>
-            {link.displays.length > 0 && (
-              <label
-                className={`relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent ${
-                  link.displays.length > 1 ? "hover:border-fg-dim" : ""
-                }`}
-                title={t.displayLabel}
-              >
-                <Monitor size={12} className="pointer-events-none absolute left-2" aria-hidden />
-                <select
-                  data-gpv="remote-viewer-display-select"
-                  aria-label={t.displayLabel}
-                  disabled={link.displays.length < 2}
-                  value={view.displayId ?? link.displays.find((d) => d.primary)?.id ?? link.displays[0].id}
-                  onChange={(e) => onSelectDisplay(Number(e.target.value))}
-                  className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none disabled:cursor-default disabled:pr-2.5"
-                >
-                  {link.displays.map((display, index) => (
-                    <option key={display.id} value={display.id} className="bg-panel">
-                      {t.displayOption(index + 1, display)}
-                    </option>
-                  ))}
-                </select>
-                {link.displays.length > 1 && <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />}
-              </label>
+    <>
+      {link.phase === "connected" && (
+        <>
+          <span
+            data-gpv="remote-viewer-permission"
+            data-permission={link.permission}
+            title={t.permissionTitle(link.permission)}
+            className="flex h-5 shrink-0 items-center gap-1 rounded-full bg-raised px-2 text-[11px] capitalize text-fg-muted"
+          >
+            {link.permission === "control" ? (
+              <MousePointer2 size={11} className="text-warn" aria-hidden />
+            ) : (
+              <Eye size={11} aria-hidden />
             )}
-            {onToggleHangul && (
-              <button
-                data-gpv="remote-viewer-hangul"
-                title={t.hangulToggleTitle}
-                // 포커스를 canvas 에 둔다 — 버튼이 가져가면 canvas blur 가 눌린 키를 전부 떼고, 다음 타자가 원격으로 안 간다
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={onToggleHangul}
-                className={remoteViewerToolBtnCls}
+            {t.permission(link.permission)}
+          </span>
+          <span
+            data-gpv="remote-viewer-path"
+            data-path={view.path?.path ?? ""}
+            title={view.path ? t.pathTitle(view.path.path) : undefined}
+            className="ml-1 flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-fg-muted"
+          >
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${remoteViewerPathDotCls(view.path?.path ?? null)}`} aria-hidden />
+            {view.path ? t.pathLine(view.path.path, view.path.rttMs) : t.pathUnknown}
+          </span>
+          <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />
+          {link.displays.length > 0 && (
+            <label
+              className={`relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent ${
+                link.displays.length > 1 ? "hover:border-fg-dim" : ""
+              }`}
+              title={t.displayLabel}
+            >
+              <Monitor size={12} className="pointer-events-none absolute left-2" aria-hidden />
+              <select
+                data-gpv="remote-viewer-display-select"
+                aria-label={t.displayLabel}
+                disabled={link.displays.length < 2}
+                value={view.displayId ?? link.displays.find((d) => d.primary)?.id ?? link.displays[0].id}
+                onChange={(e) => onSelectDisplay(Number(e.target.value))}
+                className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none disabled:cursor-default disabled:pr-2.5"
               >
-                <Languages size={12} aria-hidden />
-                {t.hangulToggle}
-              </button>
-            )}
+                {link.displays.map((display, index) => (
+                  <option key={display.id} value={display.id} className="bg-panel">
+                    {t.displayOption(index + 1, display)}
+                  </option>
+                ))}
+              </select>
+              {link.displays.length > 1 && <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />}
+            </label>
+          )}
+          {onToggleHangul && (
             <button
-              data-gpv="remote-viewer-pause"
-              aria-pressed={userPaused}
-              title={userPaused ? t.resumeTitle : t.pauseTitle}
-              onClick={onTogglePause}
-              className={userPaused ? `${remoteViewerToolBtnBaseCls} bg-accent/15 text-accent hover:bg-accent/25` : remoteViewerToolBtnCls}
+              data-gpv="remote-viewer-hangul"
+              title={t.hangulToggleTitle}
+              // 포커스를 canvas 에 둔다 — 버튼이 가져가면 canvas blur 가 눌린 키를 전부 떼고, 다음 타자가 원격으로 안 간다
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onToggleHangul}
+              className={remoteViewerToolBtnCls}
             >
-              {userPaused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
-              {userPaused ? t.resume : t.pause}
+              <Languages size={12} aria-hidden />
+              {t.hangulToggle}
             </button>
-          </>
-        )}
-        {link.phase !== "disconnected" && (
-          <>
-            {link.phase === "connected" && <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />}
-            <button
-              data-gpv="remote-viewer-disconnect"
-              onClick={onDisconnect}
-              className={`flex h-6 shrink-0 items-center gap-1.5 rounded-md bg-danger/10 px-2.5 text-[11px] font-medium text-danger transition-colors hover:bg-danger/20 ${remoteViewerFocusCls} focus-visible:ring-danger`}
-            >
-              <Unplug size={12} aria-hidden />
-              {t.disconnect}
-            </button>
-          </>
-        )}
-      </div>
-      <span className={remoteViewerDividerCls} aria-hidden />
-      <WindowControls onClose={onCloseWindow} />
-    </header>
+          )}
+          <button
+            data-gpv="remote-viewer-pause"
+            aria-pressed={userPaused}
+            title={userPaused ? t.resumeTitle : t.pauseTitle}
+            onClick={onTogglePause}
+            className={userPaused ? `${remoteViewerToolBtnBaseCls} bg-accent/15 text-accent hover:bg-accent/25` : remoteViewerToolBtnCls}
+          >
+            {userPaused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
+            {userPaused ? t.resume : t.pause}
+          </button>
+        </>
+      )}
+      {link.phase !== "disconnected" && (
+        <>
+          {link.phase === "connected" && <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />}
+          <button
+            data-gpv="remote-viewer-disconnect"
+            onClick={onDisconnect}
+            className={`flex h-6 shrink-0 items-center gap-1.5 rounded-md bg-danger/10 px-2.5 text-[11px] font-medium text-danger transition-colors hover:bg-danger/20 ${remoteViewerFocusCls} focus-visible:ring-danger`}
+          >
+            <Unplug size={12} aria-hidden />
+            {t.disconnect}
+          </button>
+        </>
+      )}
+    </>
   );
 }

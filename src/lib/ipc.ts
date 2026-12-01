@@ -2874,35 +2874,51 @@ export const ipc = {
     callMutating<RemoteViewerHost>("remote_viewer_edit_host", { hostId, name, relayUrls }),
   remoteViewerForgetHost: (hostId: string) =>
     callMutating<void>("remote_viewer_forget_host", { hostId }),
-  // 뷰어 창(싱글턴 라벨 "remote-viewer") — 이미 떠 있으면 그 창을 앞으로. origin 전달은 openSysmonWindow 와 같다.
+  // 뷰어 창(라벨 "remote-viewer-<n>")에 탭으로 연다 — 열린 뷰어 창(여럿이면 마지막으로 포커스된 것)에 붙고, 없으면 새 창.
+  // 같은 PC 의 탭이 이미 있으면 새 접속 대신 그 탭을 고른다. origin 전달은 openSysmonWindow 와 같다.
   openRemoteViewerWindow: (hostId: string, want: RemotePermission) =>
     callMutating<void>("open_remote_viewer_window", { origin: window.location.origin, hostId, want }),
-  // ---- 뷰어 창(라벨 "remote-viewer") 안에서만 부른다 — 그 창은 remote_viewer_* 커맨드만 부를 수 있다(§9.3) ----
+  // ---- 뷰어 창(라벨 "remote-viewer-<n>") 안에서만 부른다 — 그 창은 허용 목록의 remote_viewer_* 커맨드만 부를 수 있다(§9.3) ----
+  // 세션 id 를 받는 것은 전부 **그 탭의 주인 창**에서만 듣는다(Rust 가 거절한다).
   remoteViewerBootstrap: () => call<RemoteViewerBootstrap>("remote_viewer_bootstrap"),
-  // 접속 대상은 인자로 받지 않는다 — 메인 창이 open_remote_viewer_window 로 정한 것에 Rust 가 묶어 둔다.
+  // 페이지가 뜰 때 한 번, 접속을 걸기 **전에** — 이 창의 탭 목록을 받고, 이후 이 창에 붙는 탭은 onEvent 로 온다.
+  remoteViewerWindowAttach: (onEvent: (event: RemoteViewerWindowEvent) => void) => {
+    const channel = new Channel<RemoteViewerWindowEvent>();
+    channel.onmessage = onEvent;
+    return callMutating<RemoteViewerTab[]>("remote_viewer_window_attach", { onEvent: channel });
+  },
+  // 접속 대상은 인자로 받지 않는다 — 메인 창이 탭을 열 때 정한 것에 Rust 가 묶어 둔다. 그 탭이 이미 접속해 있으면(새 창으로
+  // 옮겼다 · 창을 다시 로드했다) 새로 걸지 않고 이 Channel 로 갈아 탄다.
   // Channel 은 **호출마다 새로** 만든다(다시 접속도) — 같은 Channel 을 두 번 넘기면 메시지가 조용히 영구 정지한다(CLAUDE.md).
   // 메시지 하나 = [u8 종류][본문]. 푸는 곳은 lib/remote-video-decoder.ts 의 parseRemoteViewerLinkMessage.
-  remoteViewerConnect: (onLinkMessage: (message: ArrayBuffer) => void) => {
+  remoteViewerConnect: (sessionId: number, onLinkMessage: (message: ArrayBuffer) => void) => {
     const onMessage = new Channel<ArrayBuffer>();
     onMessage.onmessage = onLinkMessage;
-    return callMutating<void>("remote_viewer_connect", { onMessage });
+    return callMutating<void>("remote_viewer_connect", { sessionId, onMessage });
   },
   // 초당 수십 회 경로다 — call(같은 인자를 합치고 재시도한다)도 callMutating(호출마다 180초 타이머를 남긴다)도 쓰지 않는다.
-  remoteViewerInput: (events: RemoteInputEvent[]) => invoke<void>("remote_viewer_input", { events }),
+  remoteViewerInput: (sessionId: number, events: RemoteInputEvent[]) =>
+    invoke<void>("remote_viewer_input", { sessionId, events }),
   remoteViewerFramesDone: (
+    sessionId: number,
     bytes: number,
     lastDrawn: RemoteViewerLastDrawnFrame | null,
     decodeQueue: number,
-  ) => invoke<void>("remote_viewer_frames_done", { bytes, lastDrawn, decodeQueue }),
-  remoteViewerReleaseAll: () => callMutating<void>("remote_viewer_release_all", {}),
-  remoteViewerPause: () => callMutating<void>("remote_viewer_pause", {}),
-  // 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 디코더 오류 복구도 pause → resume 이다.
-  remoteViewerResume: () => callMutating<void>("remote_viewer_resume", {}),
-  remoteViewerSelectDisplay: (displayId: number) =>
-    callMutating<void>("remote_viewer_select_display", { displayId }),
-  // 접속이 없어도 오류가 아니다(이미 끊긴 뒤의 정리 호출).
-  remoteViewerDisconnect: () => callMutating<void>("remote_viewer_disconnect", {}),
-  // 창 플러그인의 close 를 쓰지 않는다 — 그 권한은 라벨 인자로 다른 창(메인)도 닫을 수 있다.
+  ) => invoke<void>("remote_viewer_frames_done", { sessionId, bytes, lastDrawn, decodeQueue }),
+  remoteViewerReleaseAll: (sessionId: number) => callMutating<void>("remote_viewer_release_all", { sessionId }),
+  remoteViewerPause: (sessionId: number) => callMutating<void>("remote_viewer_pause", { sessionId }),
+  // 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 디코더 오류 복구 · 숨었던 탭의 복귀도 pause → resume 이다.
+  remoteViewerResume: (sessionId: number) => callMutating<void>("remote_viewer_resume", { sessionId }),
+  remoteViewerSelectDisplay: (sessionId: number, displayId: number) =>
+    callMutating<void>("remote_viewer_select_display", { sessionId, displayId }),
+  // 그 탭의 접속만 끊는다(탭은 남는다). 접속이 없어도 오류가 아니다(이미 끊긴 뒤의 정리 호출).
+  remoteViewerDisconnect: (sessionId: number) => callMutating<void>("remote_viewer_disconnect", { sessionId }),
+  // 탭 닫기 = 그 접속 끊기.
+  remoteViewerCloseTab: (sessionId: number) => callMutating<void>("remote_viewer_close_tab", { sessionId }),
+  // 접속을 끊지 않고 그 탭을 새 뷰어 창으로 옮긴다 — 성공한 뒤에 이 창에서 그 탭을 지운다.
+  remoteViewerMoveTabToNewWindow: (sessionId: number) =>
+    callMutating<void>("remote_viewer_move_tab_to_new_window", { sessionId }),
+  // 창 플러그인의 close 를 쓰지 않는다 — 그 권한은 라벨 인자로 다른 창(메인)도 닫을 수 있다. 부른 창만 닫힌다.
   remoteViewerCloseWindow: () => callMutating<void>("remote_viewer_close_window", {}),
   // 호스트 쪽(이 PC 를 받게 하기). 상태 줄이 2초마다 다시 묻는다 — 재시도는 다음 주기가 한다.
   remoteHostStatus: () => call<RemoteHostStatus>("remote_host_status", {}, { attempts: 1 }),
@@ -3338,7 +3354,7 @@ export type RemoteSessionEndReason =
   /** 이 앱이 모르는 사유 — 더 새 버전의 상대가 보낸 값(Rust `#[serde(other)]`). */
   | "unknown";
 
-// ---- 뷰어 창(라벨 "remote-viewer") ----
+// ---- 뷰어 창(라벨 "remote-viewer-<n>") ----
 // 아래 모양의 정본은 Rust `remote/core` 의 serde 타입이다(wire.rs · local_frame.rs) — 여기서 새 모양을 만들지 않는다.
 
 export type RemoteOs = "windows" | "macos" | "linux";
@@ -3442,14 +3458,24 @@ export type ViewerNetToGuiMessage =
 export interface RemoteViewerBootstrap {
   uiLanguage: UiLocale;
   theme: ThemeId;
-  /** 접속 대상에 내가 붙인 이름(`RemoteViewerHost.name`). */
-  hostName: string;
-  /** 메인 창이 고른 요청 권한. 허락된 권한은 `RemoteViewerLinkState` 의 connected 에 온다. */
-  want: RemotePermission;
   /** 호스트에 선언한 최대 해상도 — 이보다 큰 프레임이 디코더에서 나오면 뷰어 창이 스스로 끊는다. */
   maxWidth: number;
   maxHeight: number;
 }
+
+/** 뷰어 창의 탭 하나 = 접속 하나(Rust `RemoteViewerTab`). */
+export interface RemoteViewerTab {
+  sessionId: number;
+  /** 접속 대상에 내가 붙인 이름(`RemoteViewerHost.name`). */
+  hostName: string;
+  /** 메인 창이 고른 요청 권한. 허락된 권한은 `RemoteViewerLinkState` 의 connected 에 온다. */
+  want: RemotePermission;
+}
+
+/** `remote_viewer_window_attach` 의 Channel 로 오는 알림(Rust `RemoteViewerWindowEvent`). */
+export type RemoteViewerWindowEvent =
+  /** 이 탭이 이 창의 것이다 — 없으면 붙이고, 있으면 고른다(끝난 탭이면 다시 접속한다). */
+  { type: "focusTab"; tab: RemoteViewerTab };
 
 /** `remote_viewer_frames_done` 에 싣는, 마지막으로 그린 프레임 — 호스트의 품질 판단(VideoAck)에 쓰인다. */
 export interface RemoteViewerLastDrawnFrame {

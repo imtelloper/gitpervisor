@@ -527,7 +527,7 @@ const ko = {
     addressBadPrefix: "호스트 주소는 gpv-rh1: 로 시작합니다",
     savedHeading: "저장된 PC",
     savedEmpty: "저장된 PC가 없습니다",
-    savedConnectTitle: (name: string) => `${name}에 접속 — 원격 제어 화면이 새 창으로 열립니다`,
+    savedConnectTitle: (name: string) => `${name}에 접속 — 원격 제어 화면에 탭으로 열립니다`,
     rename: "이름 바꾸기",
     renameEmpty: "이름을 입력하세요",
     editRelay: "릴레이 URL 고치기",
@@ -636,7 +636,7 @@ const ko = {
     rememberControl: "다음부터 이 기기는 묻지 않고 바로 허용",
     rememberControlHint: "[제어 허용]을 누를 때만 적용됩니다. 설정 › 원격의 기기 목록에서 끌 수 있습니다.",
   },
-  // 뷰어 창(라벨 "remote-viewer") — 접속한 원격 PC 의 화면을 보고 조작하는 새 창.
+  // 뷰어 창(라벨 "remote-viewer-<n>") — 접속한 원격 PC 의 화면을 보고 조작하는 창. 접속마다 탭 하나.
   viewer: {
     bootstrapFailed: (error: string) => `원격 창을 준비하지 못했습니다 — ${error}`,
     connecting: (name: string) => `${name}에 연결하는 중…`,
@@ -689,6 +689,10 @@ const ko = {
     reconnect: "다시 접속",
     reconnectHint: "다시 접속하면 원격 PC에서 승인을 다시 받아야 합니다.",
     close: "닫기",
+    tabsLabel: "원격 접속 탭",
+    closeTab: "탭 닫기",
+    closeTabTitle: (name: string) => `${name} 탭 닫기 — 그 접속을 끊습니다`,
+    moveTabToNewWindow: "새 창으로 띄우기",
   },
 };
 
@@ -729,7 +733,7 @@ export const remoteText = defineText(ko, {
       addressBadPrefix: "A host address starts with gpv-rh1:",
       savedHeading: "Saved PCs",
       savedEmpty: "No saved PCs",
-      savedConnectTitle: (name) => `Connect to ${name} — the remote screen opens in a new window`,
+      savedConnectTitle: (name) => `Connect to ${name} — the remote screen opens as a tab`,
       rename: "Rename",
       renameEmpty: "Enter a name",
       editRelay: "Edit relay URL",
@@ -892,6 +896,10 @@ export const remoteText = defineText(ko, {
       reconnect: "Reconnect",
       reconnectHint: "Reconnecting requires approval on the remote PC again.",
       close: "Close",
+      tabsLabel: "Remote sessions",
+      closeTab: "Close tab",
+      closeTabTitle: (name) => `Close ${name} — disconnects that session`,
+      moveTabToNewWindow: "Open in new window",
     },
   },
 });

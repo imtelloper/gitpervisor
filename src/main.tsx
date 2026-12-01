@@ -115,7 +115,8 @@ const label = (() => {
 // 원격 뷰어 창은 `remote_viewer_*` 커맨드만 부를 수 있고 플러그인 권한도 받지 않는다(DOCS/remote-desktop-design.md §9.3).
 // 아래 공통 초기화 가운데 IPC·플러그인을 타는 것(UI 언어 조회 · 로그 플러그인 · 클립보드)은 이 창에서 건너뛴다 —
 // 언어와 테마는 그 창이 `remote_viewer_bootstrap` 으로 받는다.
-const isRemoteViewerWindow = label === "remote-viewer";
+// 라벨은 창마다 `remote-viewer-<n>` 이다 — Rust 의 커맨드 가드와 같은 줄기로 가른다(remote_viewer_link.rs `is_remote_viewer_window_label`).
+const isRemoteViewerWindow = label.startsWith("remote-viewer");
 // 첫 화면 전에 이 창의 UI 언어를 정한다 — 안 그러면 영어 사용자가 창을 열 때마다 한국어 화면을 한 프레임
 // 본다. 모든 창 갈래가 이 한 곳을 지난다(initUiLanguage 는 던지지 않고 1.5초 넘게 붙잡지 않는다).
 const uiLanguageReady = isRemoteViewerWindow ? Promise.resolve() : initUiLanguage();

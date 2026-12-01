@@ -33,6 +33,7 @@ const HOST_NAME = "gpv74-self";
 const PEER_NAME = "gpv74-viewer";
 const TERM_ID = "gpv-e2e-74-term";
 const BROWSER_ID = "gpv-e2e-74-browser";
+// 뷰어 창은 창마다 `remote-viewer-<n>` 이다(n 은 앱이 떠 있는 동안 다시 쓰지 않는다) — 줄기로 찾는다.
 const VIEWER = "remote-viewer";
 
 async function poll(fn, ok, tries, ms) {
@@ -202,7 +203,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
   const viewerConnects = () => {
     const log = appLog();
     const out = new Map();
-    for (const m of log.matchAll(/viewer net started \(pid (\d+), connect #(\d+)\)/g)) out.set(Number(m[2]), { pid: Number(m[1]) });
+    for (const m of log.matchAll(/viewer net started \(pid (\d+), connect #(\d+)[,)]/g)) out.set(Number(m[2]), { pid: Number(m[1]) });
     for (const m of log.matchAll(/\(connect #(\d+)[^)]*\) — sent to the window (\d+) B, window finished (\d+) B/g)) {
       const c = out.get(Number(m[1])) ?? {};
       out.set(Number(m[1]), { ...c, sent: Number(m[2]), finished: Number(m[3]) });
@@ -219,9 +220,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
   let viewer = null;
   const attachViewer = async () => {
     viewer?.close();
-    viewer = await connectLabel(VIEWER, { port }).catch(() => null);
+    viewer = await connectLabel(VIEWER, { port, prefix: true }).catch(() => null);
     return viewer;
   };
+  /** 뷰어 창에서 보이는 탭의 세션 id — 탭에 작용하는 커맨드는 이것을 받는다. */
+  const viewerSessionId = () =>
+    dom(viewer, '[data-gpv="remote-viewer-tab"][data-selected="true"]').then((d) => (d ? Number(d.data.sessionId) : null));
   /** 뷰어 창이 사라졌는가 — 제목(원격 — <붙인 이름>)으로 CDP 타깃 목록을 본다. */
   const viewerWindowGone = async () => {
     const list = await fetch(`http://127.0.0.1:${port}/json`).then((x) => x.json()).catch(() => null);
@@ -371,7 +375,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     const allowed = await callIn(viewer, "remote_viewer_bootstrap");
     r.check(
       `${tag}(a) 반증: 같은 창에서 허용 목록 안의 remote_viewer_bootstrap 은 된다(거절이 "이 창은 아무것도 못 부른다"가 아니다)`,
-      allowed.ok === true && allowed.r?.hostName === HOST_NAME,
+      allowed.ok === true && allowed.r?.maxWidth > 0,
       allowed.ok ? J(allowed.r) : `${allowed.code} ${allowed.message}`,
     );
 
@@ -513,7 +517,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
 
     if (prod) {
       // 승인 대기 중의 입력은 어디에도 닿지 않는다(세션이 아직 없다)
-      await callIn(viewer, "remote_viewer_input", { events: [{ t: "key", code: "KeyB", down: true, repeat: false }] });
+      await callIn(viewer, "remote_viewer_input", { sessionId: await viewerSessionId(), events: [{ t: "key", code: "KeyB", down: true, repeat: false }] });
       const decided = await callIn(main, "remote_host_session_decide", { requestId: request.requestId, decision: "view", remember: false });
       if (!r.check("(prod) 보기만 허용(remote_host_session_decide)", decided.ok, decided.ok ? "" : `${decided.code} ${decided.message}`)) return;
     } else {
@@ -542,7 +546,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
       );
       // 승인 창이 떠 있는 동안: canvas 이벤트도, 커맨드를 직접 불러도 도우미에 닿지 않는다
       await viewer.eval(SEND_INPUT).catch(() => null);
-      await callIn(viewer, "remote_viewer_input", { events: [{ t: "key", code: "KeyB", down: true, repeat: false }] });
+      await callIn(viewer, "remote_viewer_input", { sessionId: await viewerSessionId(), events: [{ t: "key", code: "KeyB", down: true, repeat: false }] });
       await sleep(600);
       r.check("승인 모달이 떠 있는 동안 보낸 입력은 가짜 도우미의 기록에 없다(세션 줄조차 없다)", fakeSessions().length === 0, `세션 ${fakeSessions().length}개`);
       const control = await dom(main, '[data-gpv="remote-approval-control"]');
@@ -576,7 +580,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
 
     // 보기 전용: canvas 이벤트로도, 커맨드를 직접 불러도 입력이 기록되지 않는다(뒤의 것은 호스트 net 이 버려야 한다)
     await viewer.eval(SEND_INPUT);
-    const direct = await callIn(viewer, "remote_viewer_input", { events: [{ t: "key", code: "KeyB", down: true, repeat: false }, { t: "move", x: 1, y: 1 }, { t: "hangulToggle" }] });
+    const direct = await callIn(viewer, "remote_viewer_input", { sessionId: await viewerSessionId(), events: [{ t: "key", code: "KeyB", down: true, repeat: false }, { t: "move", x: 1, y: 1 }, { t: "hangulToggle" }] });
     const hangulInViewOnly = await dom(viewer, '[data-gpv="remote-viewer-hangul"]');
     await sleep(1200);
     const view = lastSession();
@@ -596,12 +600,24 @@ export async function run({ cdp: main, report: r, fix, port }) {
     }
 
     // ── 뷰어 창 밖에서의 connect — 메인 창이 부르면 그 창 몫의 Channel 큐를 통째로 버리게 된다 ──
+    const liveSessionId = await viewerSessionId();
     const wrongWindow = await main.eval(`(async () => { const T = window.__TAURI_INTERNALS__;
-      try { await T.invoke("remote_viewer_connect", { onMessage: "__CHANNEL__:" + T.transformCallback(() => {}) }); return { ok: true }; }
+      try { await T.invoke("remote_viewer_connect", { sessionId: ${J(liveSessionId)}, onMessage: "__CHANNEL__:" + T.transformCallback(() => {}) }); return { ok: true }; }
       catch (e) { return { ok: false, code: e && e.code, message: e && e.message }; } })()`);
     r.check("메인 창에서 remote_viewer_connect 를 부르면 거절된다(PERMISSION_DENIED) — 접속은 원격 창에서만 시작한다",
       wrongWindow.ok === false && wrongWindow.code === "PERMISSION_DENIED", J(wrongWindow));
-    r.check("그 호출이 지금 접속을 끊지 않았다", (await viewerState()) === "connected", String(await viewerState()));
+    // 세션 id 를 받는 커맨드는 그 탭의 주인 창만 다룬다 — 다른 창(여기서는 메인)이 남의 탭에 입력 · 끊기를 넣지 못한다
+    const notOwner = [];
+    for (const [cmd, args] of [
+      ["remote_viewer_input", { sessionId: liveSessionId, events: [{ t: "key", code: "KeyC", down: true, repeat: false }] }],
+      ["remote_viewer_disconnect", { sessionId: liveSessionId }],
+      ["remote_viewer_close_tab", { sessionId: liveSessionId }],
+      ["remote_viewer_move_tab_to_new_window", { sessionId: liveSessionId }],
+    ]) notOwner.push([cmd, await callIn(main, cmd, args)]);
+    r.check("다른 창이 그 탭의 세션 id 로 입력 · 끊기 · 닫기 · 옮기기를 부르면 거절된다(PERMISSION_DENIED)",
+      Number.isInteger(liveSessionId) && notOwner.every(([, res]) => res.ok === false && res.code === "PERMISSION_DENIED"),
+      `세션 #${liveSessionId} · ` + J(notOwner.map(([cmd, res]) => `${cmd}:${res.ok ? "통과!" : res.code}`)));
+    r.check("그 호출들이 지금 접속을 끊지 않았다", (await viewerState()) === "connected", String(await viewerState()));
 
     // ════ (d) 남의 Channel 데이터 — 뷰어 창과 인앱 브라우저의 외부 페이지가 메인 창의 터미널 출력을 꺼내 가지 못한다 ════
     {

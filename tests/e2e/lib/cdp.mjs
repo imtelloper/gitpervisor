@@ -279,7 +279,8 @@ export async function connect({ port } = {}) {
  * 새 OS 창은 웹뷰 초기화까지 시간이 걸리므로 20회 × 500ms 재시도한다. 못 찾으면 throw —
  * 호출부가 "창을 못 찾음"과 "창에서 단언 실패"를 구분할 수 있어야 한다.
  */
-export async function connectLabel(label, { port } = {}) {
+/** `prefix: true` 면 라벨이 `label` 로 시작하는 첫 창에 붙는다(원격 뷰어 창은 창마다 `remote-viewer-<n>` 이다). */
+export async function connectLabel(label, { port, prefix = false } = {}) {
   const explicit = port || Number(process.env.GPV_E2E_PORT) || null;
   const ports = explicit ? [explicit] : SCAN_PORTS;
   for (let attempt = 0; attempt < 20; attempt++) {
@@ -289,7 +290,8 @@ export async function connectLabel(label, { port } = {}) {
       for (const page of list.filter((t) => t.type === "page")) {
         const c = await attach(page);
         if (!c) continue;
-        if ((await c.eval(LABEL_EXPR).catch(() => null)) === label) {
+        const found = await c.eval(LABEL_EXPR).catch(() => null);
+        if (found === label || (prefix && typeof found === "string" && found.startsWith(label))) {
           c.pageUrl = page.url;
           c.cdpPort = p;
           c.devPort = Number(new URL(page.url).port) || null;

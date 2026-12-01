@@ -377,5 +377,45 @@ console.log("받기 상태 — 이 실행에서는 받을 수 없음");
   check("꺼져 있어도 '받을 수 없음'이다(켜기가 거절되니 '설정에서 켜기'를 권하지 않는다)", state(false, false, reason) === "unavailable");
 }
 
+// ── 뷰어 창의 탭(설계서 §9.3 D-U5 — 접속 하나 = 탭 하나) ─────────────────────
+console.log("뷰어 창 — 탭 목록");
+{
+  const tabs = await load("remote-viewer-tabs.ts");
+  const tab = (sessionId, hostName = `pc${sessionId}`, want = "control") => ({ sessionId, hostName, want });
+  const ids = (state) => state.tabs.map((t) => t.sessionId).join(",");
+
+  let state = tabs.remoteViewerTabsFromAttach([tab(3), tab(5)]);
+  check("붙을 때 받은 목록의 마지막 탭을 보인다(방금 연 · 옮겨 온 탭)", state.selected === 5 && ids(state) === "3,5");
+  check("빈 목록이면 보일 탭이 없다", tabs.remoteViewerTabsFromAttach([]).selected === null);
+
+  state = tabs.focusRemoteViewerTab(state, tab(8));
+  check("새 탭은 맨 뒤에 붙고 그 탭을 보인다", ids(state) === "3,5,8" && state.selected === 8);
+  check("처음 붙는 탭에는 다시 접속 신호가 없다(어차피 접속부터 한다)", state.focusCounts[8] === undefined);
+  state = tabs.focusRemoteViewerTab(state, tab(3, "renamed", "view"));
+  check("이미 있는 탭이면 늘지 않고 그 탭을 보인다", ids(state) === "3,5,8" && state.selected === 3);
+  check("다시 가리킨 탭은 다시 접속 신호를 받는다(끝난 탭이면 거기서 다시 접속)", state.focusCounts[3] === 1);
+  check("이름 · 요청 권한은 새로 받는다", state.tabs[0].hostName === "renamed" && state.tabs[0].want === "view");
+  check("같은 탭을 또 가리키면 신호가 또 바뀐다", tabs.focusRemoteViewerTab(state, tab(3)).focusCounts[3] === 2);
+
+  check("없는 탭은 고르지 못한다", tabs.selectRemoteViewerTab(state, 99) === state);
+  state = tabs.selectRemoteViewerTab(state, 5);
+  check("탭을 고른다", state.selected === 5);
+  let closed = tabs.removeRemoteViewerTab(state, 5);
+  check("보이던 탭을 닫으면 오른쪽 탭을 보인다", ids(closed) === "3,8" && closed.selected === 8);
+  closed = tabs.removeRemoteViewerTab(tabs.selectRemoteViewerTab(state, 8), 8);
+  check("오른쪽이 없으면 왼쪽 탭을 보인다", ids(closed) === "3,5" && closed.selected === 5);
+  closed = tabs.removeRemoteViewerTab(state, 3);
+  check("다른 탭을 닫으면 보이던 탭은 그대로다", closed.selected === 5 && closed.focusCounts[3] === undefined);
+  closed = tabs.removeRemoteViewerTab(tabs.removeRemoteViewerTab(tabs.removeRemoteViewerTab(state, 3), 5), 8);
+  check("마지막 탭을 닫으면 보일 탭이 없다(창을 닫는다)", closed.tabs.length === 0 && closed.selected === null);
+  check("없는 탭을 닫아도 그대로다", tabs.removeRemoteViewerTab(state, 99) === state);
+
+  const paused = (userPaused, windowHidden, selected) => tabs.remoteViewerTabPaused({ userPaused, windowHidden, selected });
+  check("보이는 탭만 영상을 받는다 — 숨은 탭은 일시정지", paused(false, false, true) === false && paused(false, false, false) === true);
+  check("사용자 일시정지 · 창 최소화도 일시정지다", paused(true, false, true) && paused(false, true, true));
+  check("탭이 하나면 메뉴에 새 창으로 띄우기가 없다", tabs.remoteViewerTabMenuItems(1).join(",") === "close");
+  check("탭이 둘 이상이면 새 창으로 띄우기 · 탭 닫기", tabs.remoteViewerTabMenuItems(2).join(",") === "moveToNewWindow,close");
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

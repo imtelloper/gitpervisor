@@ -327,15 +327,22 @@ pub fn remote_viewer_window_close_failed(err: &dyn Display) -> String {
 
 pub fn remote_viewer_connect_cancelled() -> &'static str {
     match lang() {
-        Lang::Ko => "원격 창이 닫혔거나 접속할 PC가 바뀌어 이 접속을 시작하지 않습니다",
-        Lang::En => "The remote window was closed or its target PC changed — this connection is not started",
+        Lang::Ko => "원격 탭이 닫혔거나 앱이 종료되는 중이라 이 접속을 시작하지 않습니다",
+        Lang::En => "The remote tab was closed or the app is shutting down — this connection is not started",
     }
 }
 
-pub fn remote_viewer_no_target() -> &'static str {
+pub fn remote_viewer_tab_not_found(session_id: u64) -> String {
     match lang() {
-        Lang::Ko => "접속할 PC가 정해지지 않았습니다 — 원격 패널에서 다시 접속하세요",
-        Lang::En => "No PC is selected to connect to — connect again from the Remote panel",
+        Lang::Ko => format!("원격 탭이 이미 닫혔습니다 — 원격 패널에서 다시 접속하세요(세션 #{session_id})"),
+        Lang::En => format!("The remote tab is already closed — connect again from the Remote panel (session #{session_id})"),
+    }
+}
+
+pub fn remote_viewer_tab_not_yours(session_id: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("다른 원격 창의 탭은 다룰 수 없습니다(세션 #{session_id})"),
+        Lang::En => format!("This tab belongs to another remote window (session #{session_id})"),
     }
 }
 
