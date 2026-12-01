@@ -214,13 +214,15 @@ impl ViewerVideoBackpressure {
     /// 해도 줄지 않는다(보고만 보면 탈취된 창이 상한을 풀어 이 프로세스의 메모리를 끝없이 키운다).
     /// 걸려 있으면 기다린다 — 기한은 보고가 오거나 큐가 줄 때마다 다시 잰다(느리지만 나아가는 창을 끊지 않는다).
     fn wait_for_room(&self, stall_timeout: Duration, window_queue_bytes: &impl Fn() -> u64) -> ViewerVideoRoom {
-        let mut progress = self.progress();
-        let mut last_advance = (Instant::now(), progress.finished_bytes, u64::MAX);
+        let mut last_advance = (Instant::now(), self.progress().finished_bytes, u64::MAX);
         loop {
+            // 락 순서는 창 → progress 다(옮기기는 창 락 아래에서 progress 를 고친다) — 큐 조회는 창 락을 잡으므로 progress 를 놓고 한다.
+            // 그 사이의 보고는 아래에서 다시 읽고, 큐 변화는 어차피 폴링으로 본다
+            let queued = window_queue_bytes();
+            let progress = self.progress();
             if progress.ending {
                 return ViewerVideoRoom::Ending;
             }
-            let queued = window_queue_bytes();
             if progress.sent_bytes - progress.finished_bytes <= VIEWER_VIDEO_UNFINISHED_MAX_BYTES && queued <= VIEWER_VIDEO_UNFINISHED_MAX_BYTES {
                 return ViewerVideoRoom::Open;
             }
@@ -230,7 +232,7 @@ impl ViewerVideoBackpressure {
             let Some(left) = stall_timeout.checked_sub(last_advance.0.elapsed()).filter(|left| !left.is_zero()) else {
                 return ViewerVideoRoom::Stalled;
             };
-            progress = self.progress_changed.wait_timeout(progress, left.min(VIEWER_WINDOW_QUEUE_POLL)).unwrap_or_else(|e| e.into_inner()).0;
+            drop(self.progress_changed.wait_timeout(progress, left.min(VIEWER_WINDOW_QUEUE_POLL)).unwrap_or_else(|e| e.into_inner()));
         }
     }
 
@@ -355,7 +357,8 @@ enum ViewerWindowMessageKind {
     Other,
 }
 
-/// 읽기 스레드와 "다른 창으로 옮기기"가 같이 쓴다. 락 순서는 `VIEWER_LINK` → 이것이다(거꾸로 잡지 않는다).
+/// 읽기 스레드와 "다른 창으로 옮기기"가 같이 쓴다. 락 순서는 `VIEWER_LINK` → 이것 → `ViewerVideoBackpressure::progress` 다(거꾸로
+/// 잡지 않는다) — 옮기기는 끝난 접속 판정 · 받는 곳 교체 · 다시 보낸 몫의 셈을 이 락 하나 아래에서 해야 보내기와 엇갈리지 않는다.
 struct ViewerWindowLink {
     sink: ViewerWindowSink,
     /// 마지막 `State` 와 그 뒤의 마지막 `Displays` — 창 메시지 그대로.
@@ -1862,6 +1865,43 @@ mod tests {
         assert!(new_sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "새 시도의 Channel 이 끝난 접속의 메시지를 받았다");
         assert_eq!(from_gui.try_iter().count(), 0, "끝난 접속의 net 에 새 run 을 청했다");
         assert_eq!(session.window().sink.label, "remote-viewer-test-bye");
+        end_viewer_net_session(session);
+    }
+
+    /// 영상이 상한에 걸려 읽기 스레드가 기다리는 중에 탭을 새 창으로 옮긴다 — 둘이 progress · 창 락을 엇갈린 순서로 잡으면 서로를 영영
+    /// 기다린다. 읽기 스레드의 첫 큐 조회를 늦춰, 옮기기가 창 락을 먼저 쥐는 엇갈림을 매번 만든다.
+    #[test]
+    fn moving_a_tab_while_the_reader_waits_for_room_does_not_deadlock() {
+        let (session, _from_gui) = test_session(u64::MAX - 61, recording_sink("remote-viewer-test-held", true, Arc::default(), Arc::default()));
+        session.window().last_state = Some(viewer_window_json_message(&ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::AwaitingApproval }).unwrap());
+        session.video.note_sent(MAX + 1);
+        let session = Arc::new(session);
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let (video, window, reader_done) = (session.video.clone(), session.window.clone(), done_tx.clone());
+        std::thread::spawn(move || {
+            let first_look = std::sync::atomic::AtomicBool::new(true);
+            let window_queue_bytes = || {
+                if first_look.swap(false, Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                (lock_viewer_window(&window).sink.queued_bytes)()
+            };
+            let room = video.wait_for_room(Duration::from_secs(1), &window_queue_bytes);
+            drop(reader_done.send(format!("reader: {room:?}")));
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        let mover = session.clone();
+        std::thread::spawn(move || {
+            let rebound = rebind_viewer_net_session(&mover, recording_sink("remote-viewer-test-new", true, Arc::default(), Arc::default()));
+            drop(done_tx.send(format!("rebind: {}", rebound.is_some())));
+        });
+
+        let mut finished: Vec<String> = (0..2).map(|_| done_rx.recv_timeout(Duration::from_secs(2)).expect("읽기 스레드와 옮기기가 서로를 기다린다(교착)")).collect();
+        finished.sort();
+        // 옮기기가 옛 창의 미완 몫을 지워 상한이 풀린다 — 기한(Stalled)이 아니라 자리가 나서 돌아온다
+        assert_eq!(finished, ["reader: Open", "rebind: true"]);
+        let Ok(session) = Arc::try_unwrap(session) else { panic!("the test threads still hold the session") };
         end_viewer_net_session(session);
     }
 
