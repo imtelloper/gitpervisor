@@ -950,7 +950,7 @@ mod tests {
         assert_eq!((status.session, status.pending_approval, status.error), (None, None, None));
         // 응답 변형이 요청과 맞아야 커맨드가 받는다
         let never = || -> bool { panic!("only Status asks for the capture tool") };
-        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet, never), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: vec!["https://use1-1.relay.n0.iroh.link".into()] } }));
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet, never), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect() } }));
         assert_eq!(
             host_reply_before_first_enable(&HostControlRequest::Address, never),
             Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } })
