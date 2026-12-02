@@ -1,7 +1,7 @@
 //! 실제 프로세스 시험. 이 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄우고, 그 도우미가 또 자기 자신을
 //! `--capture --source test-pattern` 캡쳐 자식으로 띄운다 — 화면을 잡지 않고 입력을 주입하지 않으므로 사용자에게 보이는 것이 없고,
 //! ffmpeg 도 필요 없다. 시나리오 둘만 `--fake` 없이(출하되는 실행 경로) 띄운다 — 토큰 검사 모드, 그리고
-//! 캡쳐 도구 없이 · 입력 없이 · 유인 세션으로 돌아 화면을 잡지도 입력을 넣지도 PC 를 잠그지도 않는 세션 하나.
+//! 잠자코 있는 캡쳐 자식으로 · 입력 없이 · 유인 세션으로 돌아 화면을 잡지도 입력을 넣지도 PC 를 잠그지도 않는 세션 하나.
 //!
 //! 프로세스가 사라졌는지는 **살아 있을 때 받아 둔 PID** 로 잰다 — 부모가 죽은 뒤에 "이 부모의 자식"을 세면 정의상 0 이다.
 
@@ -63,11 +63,13 @@ fn the_token_check_mode_answers_with_its_exit_code_and_nothing_else() {
     assert!(answered.stdout.is_empty(), "the token check wrote {} bytes to stdout", answered.stdout.len());
 }
 
-/// `--fake` 없이 띄운 도우미 — 출하되는 실행 경로다. 이 PC 의 실제 디스플레이를 세지만 캡쳐 도구를 주지 않아 화면은 잡히지 않고,
-/// 입력은 한 건도 보내지 않는다(**`Inject` 를 더하지 마라 — 이 도우미는 실제 키보드 · 마우스에 넣는다**).
+/// `--fake` 없이 띄운 도우미 — 출하되는 실행 경로다. 이 PC 의 실제 디스플레이를 세고 실제 백엔드대로 도우미 자신(이 바이너리)을
+/// 캡쳐 자식으로 띄우지만, 그 자식은 `SILENT_CAPTURE_CHILD_ENV` 로 화면을 잡지 않고 잠자코 있는 역이다(실제 화면 캡쳐는
+/// capture_supervisor.rs 의 `#[ignore]` 시험). 입력은 한 건도 보내지 않는다(**`Inject` 를 더하지 마라 — 이 도우미는 실제 키보드 ·
+/// 마우스에 넣는다**).
 /// **유인 · 보기 전용 세션이어야 한다**: 무인으로 바꾸면 세션이 끝날 때 도우미가 이 PC 를 잠근다.
 fn the_real_backend_lists_displays_without_capturing_or_locking() {
-    let mut agent = AgentUnderTest::spawn(Command::new(std::env::current_exe().unwrap()).arg("--child"));
+    let mut agent = AgentUnderTest::spawn(Command::new(std::env::current_exe().unwrap()).arg("--child").env(SILENT_CAPTURE_CHILD_ENV, "1"));
     agent.send(&NetToAgentMessage::SessionStart { label: "M1b automated test".into(), permission: RemotePermission::View, unattended: false });
     // 실제 백엔드는 세션 동안 1초마다 이 PC 의 데스크톱을 잰다 — 시험 도중 화면이 잠기면(또는 느린 회차라 1초를 넘기면) 그 알림이 낀다
     let mut agent = SkippingControlReachNotices(agent);
@@ -80,8 +82,12 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
             assert_eq!(displays.iter().filter(|display| display.primary).count(), 1, "{displays:?}");
             assert!(displays.iter().enumerate().all(|(index, display)| display.id == index as u32 && display.width >= 2 && display.height >= 2), "{displays:?}");
             agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160 });
-            // 후보는 있는데 띄울 도구가 없다
-            assert_eq!(agent.next_message(), AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: None }));
+            // 캡쳐 자식은 도우미 자신이다(여기서는 조용한 대역) — 따로 넘겨받는 실행 파일이 없다
+            let silent_child = WatchedProcess::open(agent.0.capture_child_pid());
+            // 첫 프레임 기한(2초) 전에 세션을 끝낸다 — 정리가 돌던 캡쳐 자식을 거둔 뒤에 끝을 알린다
+            agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
+            assert_eq!(agent.next_message(), AgentToNetMessage::CaptureExited { code: None });
+            assert!(silent_child.exits_within(Duration::ZERO), "CaptureExited was sent while the capture child was still running");
         }
         // 실제 백엔드가 없는 OS, 또는 모니터가 없는 기계
         None => {
@@ -89,10 +95,10 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
             assert_eq!(agent.next_message(), no_display);
             agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 });
             assert_eq!(agent.next_message(), no_display);
+            assert_eq!(agent.next_message(), AgentToNetMessage::CaptureExited { code: None });
+            agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
         }
     }
-    assert_eq!(agent.next_message(), AgentToNetMessage::CaptureExited { code: None });
-    agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
     assert_eq!(agent.next_message(), AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ViewerLeft });
     let mut agent = agent.0;
     agent.to_agent = None;
@@ -213,7 +219,7 @@ impl Drop for AgentUnderTest {
 }
 
 impl AgentUnderTest {
-    /// 가짜 도우미를 띄우고 무인 제어 세션과 캡쳐를 시작시킨다. `--capture-tool` 은 주지 않는다 — 가짜 모드는 도우미 자신을 띄운다.
+    /// 가짜 도우미를 띄우고 무인 제어 세션과 캡쳐를 시작시킨다. 캡쳐 자식은 도우미 자신이다(가짜 모드는 시험 무늬).
     fn start_session(capture_child: CaptureChild, input_log: &Path) -> Self {
         let mut fake_agent = Command::new(std::env::current_exe().unwrap());
         fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(input_log);

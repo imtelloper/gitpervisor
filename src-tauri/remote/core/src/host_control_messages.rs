@@ -86,7 +86,6 @@ pub struct RemoteHostStatus<E = RemoteHostListenFailure> {
     pub listening: bool,
     pub relay: RemoteRelayState,
     pub public_address_known: bool,
-    pub capture_tool_found: bool,
     pub session: Option<RemoteHostSession>,
     /// 메인 창이 리로드되면 승인 이벤트를 놓쳐 승인 창이 사라진다 — 상태 조회만으로 되살릴 수 있게 같이 싣는다.
     pub pending_approval: Option<RemoteHostApprovalRequest>,
@@ -100,7 +99,6 @@ impl RemoteHostStatus<RemoteHostListenFailure> {
             listening: self.listening,
             relay: self.relay,
             public_address_known: self.public_address_known,
-            capture_tool_found: self.capture_tool_found,
             session: self.session,
             pending_approval: self.pending_approval,
             error: self.error.map(text_of),
@@ -334,7 +332,6 @@ mod tests {
             listening: false,
             relay: RemoteRelayState::Failed,
             public_address_known: false,
-            capture_tool_found: true,
             session: None,
             pending_approval: None,
             error: Some(RemoteHostListenFailure::RelayRefused),
@@ -354,7 +351,7 @@ mod tests {
         };
         let status = RemoteHostStatus { listening: true, relay: RemoteRelayState::Connected, session: Some(session), pending_approval: Some(desk_approval()), error: None, ..idle_status() };
         let status_json = concat!(
-            r#"{"enabled":true,"listening":true,"relay":"connected","publicAddressKnown":false,"captureToolFound":true,"#,
+            r#"{"enabled":true,"listening":true,"relay":"connected","publicAddressKnown":false,"#,
             r#""session":{"sessionId":"s1","viewerId":"gpv-rv1:AA","name":"desk","permission":"view","startedAtMs":1700000000000,"path":"direct"},"#,
             r#""pendingApproval":{"requestId":"r1","viewerId":"gpv-rv1:AA","name":"desk","want":"control","allowControl":true,"firstControlApproval":true,"expiresAtMs":1700000060000},"#,
             r#""error":null}"#
@@ -365,7 +362,7 @@ mod tests {
         // null 필드는 빠지지 않고 null 로 나간다 — 프런트 타입이 `| null` 이지 `?` 가 아니다
         assert_eq!(
             json_of(&idle_status()),
-            r#"{"enabled":true,"listening":false,"relay":"failed","publicAddressKnown":false,"captureToolFound":true,"session":null,"pendingApproval":null,"error":"relayRefused"}"#
+            r#"{"enabled":true,"listening":false,"relay":"failed","publicAddressKnown":false,"session":null,"pendingApproval":null,"error":"relayRefused"}"#
         );
         // GUI 가 코드를 문구로 바꾸면 프런트의 `error: string | null` 이 된다
         let for_ui = idle_status().with_error_text(|failure| format!("text for {failure:?}"));

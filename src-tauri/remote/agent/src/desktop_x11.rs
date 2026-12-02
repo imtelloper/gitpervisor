@@ -1,4 +1,4 @@
-//! Linux X11 의 실제 백엔드(설계서 §6 · §7 의 X11 행): RandR 모니터 열거 · x11grab 캡쳐 인자 · XTEST 입력 · 화면 보호기 걷기.
+//! Linux X11 의 실제 백엔드(설계서 §6 · §7 의 X11 행): RandR 모니터 열거 · `--capture` 캡쳐 인자 · XTEST 입력 · 화면 보호기 걷기.
 //! Wayland 세션은 이 백엔드를 쓰지 않는다 — XWayland 의 루트 창에는 X 클라이언트만 보이고 XTEST 입력도 X 클라이언트에만 닿는다.
 
 use std::sync::Arc;
@@ -76,15 +76,14 @@ impl X11Desktop {
         remote_displays_from_outputs(&self.offered)
     }
 
-    /// 후보는 x264 하나다. 비어 있으면 잡을 모니터가 없다.
+    /// 후보는 도우미 자신의 `--capture`(OpenH264) 하나다. 비어 있으면 잡을 모니터가 없다.
     pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
         let monitors = enumerate_x11_monitors(&self.x);
         let display_id = current_display_id(&self.offered, &monitors, display_id);
         self.captured = display_output_for_id(&monitors, display_id).copied();
         self.input.aim_pointer_at(self.captured.map(|monitor| monitor.root_rect));
         let Some(monitor) = self.captured else { return Vec::new() };
-        let args = crate::capture_args::x11_capture_child_args(&self.x.display_name, monitor.root_rect, rung, viewer_box);
-        vec![CaptureChildSpec { encoder_name: crate::capture_args::X11_CAPTURE_ENCODER_NAME, args }]
+        vec![crate::capture_args::x11_capture_child_spec(monitor.root_rect, rung, viewer_box)]
     }
 
     /// RandR 를 다시 세는 값은 왕복 한 번이라 1초 틱에 싸고, 캡쳐가 쓰는 바로 그 목록이라 놓치는 변화가 없다(RRScreenChangeNotify
@@ -224,117 +223,14 @@ mod tests {
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert!(recorded.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         let specs = desktop.capture_child_specs(0, 0, DEFAULT_BOX);
-        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["libx264"]);
-        assert!(specs[0].args.windows(2).any(|pair| pair[0] == "-i" && pair[1] == format!("{}+0,0", xvfb.display_name)), "{:?}", specs[0].args);
+        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["openh264"]);
+        assert!(specs[0].args.windows(2).any(|pair| pair[0] == "--source" && pair[1] == "x11:0,0,1280x720"), "{:?}", specs[0].args);
         // 사라진 번호는 주 모니터로 간다
         assert_eq!(desktop.capture_child_specs(7, 0, DEFAULT_BOX)[0].args, specs[0].args);
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert_eq!(recorded.lock().unwrap_or_else(|e| e.into_inner()).as_slice(), [X11InjectedInput::Motion { x: 1279, y: 719 }]);
         // 구성이 그대로면 할 일이 없다
         assert_eq!(desktop.display_change(), None);
-    }
-
-    /// 실제 화면을 잡는다 — 그 화면이 이 테스트의 Xvfb 면 기본으로 돌고, 지금 쓰는 화면이면 사용자가 허락했을 때만 돈다(아래 #[ignore]).
-    fn capture_every_rung_of_the_primary_monitor(display_name: &str, ffmpeg: &std::path::Path) {
-        use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
-        use crate::test_support::memory_net_writer;
-        use gpv_remote_core::avc::{avc_codec_string, avc_stream_shape, check_avcc_frame_carries_no_parameter_sets};
-        use gpv_remote_core::flv::{flv_chunk_starts_new_file, FlvVideoItem, FlvVideoParser};
-        use gpv_remote_core::local_frame::{decode_local_json_body, parse_local_frame_prefix, AgentToNetMessage, LocalFrameKind, LOCAL_FRAME_PREFIX_BYTES};
-        const CAPTURE_FOR: Duration = Duration::from_millis(2_000);
-
-        let mut desktop = X11Desktop::recording_inputs(display_name, Arc::default()).unwrap();
-        let displays = desktop.displays();
-        let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary monitor among {displays:?}")).clone();
-        for rung in 0..=2u8 {
-            let (net, written) = memory_net_writer();
-            // 후보가 하나뿐이라 포기는 곧 "프레임이 오지 않는다"다 — 아래의 기한이 잡는다.
-            let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, |_| {}).unwrap();
-            let started = Instant::now();
-            supervisor.start(CaptureRequest { tool: ffmpeg.to_path_buf(), candidates: desktop.capture_child_specs(primary.id, rung, DEFAULT_BOX) });
-            // 첫 프레임이 오고 나서 CAPTURE_FOR 만큼 더 둔다
-            let frames_in = |written: &Mutex<Vec<u8>>| -> (Vec<u8>, Vec<AgentToNetMessage>) {
-                let written = written.lock().unwrap_or_else(|e| e.into_inner());
-                let (mut flv, mut messages, mut rest) = (Vec::new(), Vec::new(), written.as_slice());
-                while !rest.is_empty() {
-                    let (kind, body_len) = parse_local_frame_prefix(rest[..LOCAL_FRAME_PREFIX_BYTES].try_into().unwrap()).unwrap();
-                    let body = &rest[LOCAL_FRAME_PREFIX_BYTES..LOCAL_FRAME_PREFIX_BYTES + body_len];
-                    match kind {
-                        LocalFrameKind::Json => messages.push(decode_local_json_body(body).unwrap()),
-                        LocalFrameKind::Video => {
-                            assert!(!flv_chunk_starts_new_file(body) || flv.is_empty(), "the capture restarted within one request");
-                            flv.extend_from_slice(body);
-                        }
-                    }
-                    rest = &rest[LOCAL_FRAME_PREFIX_BYTES + body_len..];
-                }
-                (flv, messages)
-            };
-            let items = |flv: &[u8]| {
-                let mut parser = FlvVideoParser::new();
-                parser.feed(flv);
-                std::iter::from_fn(move || parser.next_item().expect("capture output is FLV video")).collect::<Vec<_>>()
-            };
-            let first_frame_after = loop {
-                if items(&frames_in(&written).0).iter().any(|item| matches!(item, FlvVideoItem::Frame { .. })) {
-                    break started.elapsed();
-                }
-                assert!(started.elapsed() < Duration::from_secs(15), "rung {rung}: no frame within 15 s");
-                std::thread::sleep(Duration::from_millis(5));
-            };
-            std::thread::sleep(CAPTURE_FOR);
-            supervisor.stop_and_wait();
-            let child_pid = crate::capture_supervisor::LAST_SPAWNED_CAPTURE_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
-            assert!(!std::path::Path::new(&format!("/proc/{child_pid}")).exists(), "capture child {child_pid} was still there after the stop was confirmed");
-
-            let (flv, messages) = frames_in(&written);
-            assert_eq!(messages.last(), Some(&AgentToNetMessage::CaptureExited { code: None }), "{messages:?}");
-            let mut items = items(&flv).into_iter();
-            let Some(FlvVideoItem::AvcConfig(avcc)) = items.next() else { panic!("rung {rung}: the first video tag is not an avcC") };
-            let shape = avc_stream_shape(&avcc).unwrap_or_else(|error| panic!("rung {rung}: the viewer would refuse the avcC: {error}"));
-            let (mut frames, mut last_ts_ms) = (0, None);
-            for item in items {
-                let FlvVideoItem::Frame { keyframe, ts_ms, data } = item else { panic!("rung {rung}: a second avcC in one run") };
-                assert!(keyframe || frames > 0, "rung {rung}: the run does not start with a keyframe");
-                assert!(last_ts_ms.is_none_or(|last| ts_ms > last), "rung {rung}: frame {frames} has timestamp {ts_ms} after {last_ts_ms:?}");
-                check_avcc_frame_carries_no_parameter_sets(&data, shape.nal_length_bytes).unwrap_or_else(|error| panic!("rung {rung}: the viewer would refuse frame {frames}: {error}"));
-                last_ts_ms = Some(ts_ms);
-                frames += 1;
-            }
-            let picture = (shape.picture.width, shape.picture.height);
-            println!("  rung {rung}: first frame after {first_frame_after:?}, {frames} frames in {CAPTURE_FOR:?}, {} bytes of FLV, {}x{} {}", flv.len(), picture.0, picture.1, avc_codec_string(&avcc).unwrap());
-            assert_eq!(picture, crate::capture_args::capture_frame_size(primary.width, primary.height, rung, DEFAULT_BOX), "rung {rung}");
-            // x11grab 은 화면이 멈춰 있어도 framerate 마다 긁는다 — 그 절반은 와야 한다
-            let fps = [30, 30, 15][usize::from(rung)];
-            assert!(frames >= fps * CAPTURE_FOR.as_millis() as usize / 1_000 / 2, "rung {rung}: {frames} frames in {CAPTURE_FOR:?}");
-        }
-    }
-
-    fn test_ffmpeg(test_name: &str) -> Option<std::path::PathBuf> {
-        let ffmpeg = std::env::var_os("GPV_REMOTE_TEST_FFMPEG").map_or_else(|| std::path::PathBuf::from("/usr/bin/ffmpeg"), std::path::PathBuf::from);
-        if ffmpeg.is_file() {
-            return Some(ffmpeg);
-        }
-        println!("SKIPPED {test_name}: no ffmpeg at {} (set GPV_REMOTE_TEST_FFMPEG to its path)", ffmpeg.display());
-        None
-    }
-
-    #[test]
-    fn a_virtual_x_screen_is_captured_as_flv_the_viewer_accepts() {
-        const NAME: &str = "a_virtual_x_screen_is_captured_as_flv_the_viewer_accepts";
-        let Some(ffmpeg) = test_ffmpeg(NAME) else { return };
-        let Some(xvfb) = XvfbForTest::start(NAME, 1366, 768) else { return };
-        capture_every_rung_of_the_primary_monitor(&xvfb.display_name, &ffmpeg);
-    }
-
-    /// 지금 쓰는 X 화면을 잡는다 — **사용자가 허락했을 때만**:
-    /// `DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority cargo test -p gpv-remote-agent -- --ignored --nocapture the_real_x_screen_is_captured`
-    #[test]
-    #[ignore = "captures the real screen"]
-    fn the_real_x_screen_is_captured_as_flv_the_viewer_accepts() {
-        let display_name = std::env::var("DISPLAY").expect("set DISPLAY (and XAUTHORITY) to the X display to capture");
-        let ffmpeg = test_ffmpeg("the_real_x_screen_is_captured_as_flv_the_viewer_accepts").expect("no ffmpeg");
-        capture_every_rung_of_the_primary_monitor(&display_name, &ffmpeg);
     }
 
     /// 이 테스트만의 창 하나에 입력을 넣고 그 창이 받았는지 본다. 창은 override-redirect 라 창 관리자가 옮기지 않는다. 키는 키보드

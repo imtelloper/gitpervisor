@@ -314,7 +314,7 @@ mod tests {
     }
 
     fn output_at(left: i32, top: i32, width: u32, height: u32) -> DxgiDisplayOutput {
-        DxgiDisplayOutput { adapter_index: 0, adapter_vendor_id: 0x10DE, output_index: 0, desktop_rect: DesktopPixelRect { left, top, width, height }, device_name: [0; 32] }
+        DxgiDisplayOutput { adapter_index: 0, output_index: 0, desktop_rect: DesktopPixelRect { left, top, width, height }, device_name: [0; 32] }
     }
 
     /// 이 개발기의 배치(M1b 캡쳐 단계 실측): 주 모니터 왼쪽에 내장 패널(원점 음수), 오른쪽에 4K 하나, 아래에 FHD 둘.

@@ -227,12 +227,19 @@ strip = true
 # dev 앱 · e2e 74 의 가짜 모드(디버그 빌드)가 초당 9장밖에 못 낸다. 이 넷만 최적화하면 약 17ms 다.
 [profile.dev.package.openh264-sys2]
 opt-level = 3
+# 이 PC 의 NASM 3.02 는 `-g` 를 주면 OpenH264 어셈블리 23개 중 11개에서 segfault 한다(2026-12-02 실측). nasm-rs 는 빌드 스크립트의
+# DEBUG 로 `-g` 를 붙이고, 실패하면 openh264-sys2 가 조용히 C 판으로 내려간다(약 5배 느림) — 이 패키지만 디버그 정보를 끈다.
+debug = false
 [profile.dev.package.openh264]
 opt-level = 3
 [profile.dev.package.wide]
 opt-level = 3
 [profile.dev.package.safe_arch]
 opt-level = 3
+# 원격 도우미 자신: 최적화 0 이면 BGRA 축소(capture_frame_scale.rs)가 1080p → 720p 한 장 21~30ms 다(릴리스 4.5ms) — dev 앱 ·
+# e2e 74 의 캡쳐 자식이 제 속도로 돌게 한다. debug-assertions 는 dev 기본값 그대로 켜져 있다.
+[profile.dev.package.gpv-remote-agent]
+opt-level = 2
 
 
 # tao 0.35.3(tauri =2.11.2 가 고정) 의 Windows 키보드 교착(tao#1379)을 고친 사본 — 2026-11-06 설치본이 한/영(오른쪽 Alt) 키를

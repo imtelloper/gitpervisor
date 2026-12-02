@@ -21,7 +21,7 @@ pub enum EncoderFallbackStep {
     EndSession,
 }
 
-/// 후보 목록(예: nvenc → amf → qsv → x264)은 도우미가 갖고, 여기는 번호만 다룬다. 채택 결과는 세션 동안만 산다.
+/// 후보 목록(예: Windows 의 h264_mf → openh264)은 도우미가 갖고, 여기는 번호만 다룬다. 채택 결과는 세션 동안만 산다.
 #[derive(Debug, Clone)]
 pub struct EncoderFallback {
     candidate_count: usize,

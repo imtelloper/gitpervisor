@@ -54,7 +54,6 @@ pub enum RemoteNetCommand {
     Host {
         state_dir: PathBuf,
         agent_exe: PathBuf,
-        capture_tool: Option<PathBuf>,
         #[cfg(feature = "local-test-relay")]
         dev_local_relay: bool,
         #[cfg(feature = "local-test-relay")]
@@ -70,7 +69,7 @@ pub enum RemoteNetCommand {
     },
 }
 
-const HOST_VALUE_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--state-dir", "--agent-exe", "--capture-tool", "--dev-fake-agent-log"] } else { &["--state-dir", "--agent-exe", "--capture-tool"] };
+const HOST_VALUE_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--state-dir", "--agent-exe", "--dev-fake-agent-log"] } else { &["--state-dir", "--agent-exe"] };
 const HOST_SWITCH_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--dev-local-relay"] } else { &[] };
 const VIEWER_SWITCH_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--dev-insecure-relay"] } else { &[] };
 
@@ -122,7 +121,6 @@ pub fn parse_remote_net_args(args: &[String]) -> Result<RemoteNetCommand, String
             Ok(RemoteNetCommand::Host {
                 state_dir: flags.required_path("--state-dir")?,
                 agent_exe: flags.required_path("--agent-exe")?,
-                capture_tool: flags.path("--capture-tool"),
                 #[cfg(feature = "local-test-relay")]
                 dev_local_relay: flags.has("--dev-local-relay"),
                 #[cfg(feature = "local-test-relay")]
@@ -190,7 +188,6 @@ async fn run_remote_net_command(app_version: String, command: RemoteNetCommand) 
         RemoteNetCommand::Host {
             state_dir,
             agent_exe,
-            capture_tool,
             #[cfg(feature = "local-test-relay")]
             dev_local_relay,
             #[cfg(feature = "local-test-relay")]
@@ -216,14 +213,12 @@ async fn run_remote_net_command(app_version: String, command: RemoteNetCommand) 
             };
             let agent_launcher = child_agent_launcher(HostAgentCommandLine {
                 agent_exe,
-                capture_tool: capture_tool.clone(),
                 #[cfg(feature = "local-test-relay")]
                 fake_input_log: dev_fake_agent_log,
             });
             let options = HostNetOptions {
                 app_version,
                 state_dir,
-                capture_tool,
                 agent_launcher,
                 #[cfg(feature = "local-test-relay")]
                 relay_override,
@@ -259,18 +254,16 @@ mod tests {
     #[test]
     fn every_mode_parses_its_arguments_and_nothing_else() {
         assert_eq!(
-            parse(&["--host", "--state-dir", "C:/state dir", "--agent-exe", "agent.exe", "--capture-tool", "ffmpeg.exe"]),
+            parse(&["--host", "--state-dir", "C:/state dir", "--agent-exe", "agent.exe"]),
             Ok(RemoteNetCommand::Host {
                 state_dir: "C:/state dir".into(),
                 agent_exe: "agent.exe".into(),
-                capture_tool: Some("ffmpeg.exe".into()),
                 #[cfg(feature = "local-test-relay")]
                 dev_local_relay: false,
                 #[cfg(feature = "local-test-relay")]
                 dev_fake_agent_log: None,
             })
         );
-        assert!(matches!(parse(&["--host", "--agent-exe", "a", "--state-dir", "s"]), Ok(RemoteNetCommand::Host { capture_tool: None, .. })));
         assert_eq!(parse(&["--viewer-id", "--key-file", "k"]), Ok(RemoteNetCommand::ViewerId { key_file: "k".into() }));
         assert!(matches!(parse(&["--viewer", "--key-file", "k"]), Ok(RemoteNetCommand::Viewer { .. })));
 
@@ -282,6 +275,8 @@ mod tests {
             (&["--host", "--state-dir"][..], "missing value for --state-dir"),
             (&["--host", "--state-dir", "s", "--state-dir", "t", "--agent-exe", "a"][..], "duplicate argument: --state-dir"),
             (&["--host", "--state-dir", "s", "--agent-exe", "a", "--unattended"][..], "unknown argument: --unattended"),
+            // 옛 GUI 가 넘기던 ffmpeg 경로(N4 에서 없어졌다)
+            (&["--host", "--state-dir", "s", "--agent-exe", "a", "--capture-tool", "ffmpeg.exe"][..], "unknown argument: --capture-tool"),
             (&["--viewer"][..], "missing argument: --key-file"),
             (&["--viewer", "--key-file", "k", "--state-dir", "s"][..], "unknown argument: --state-dir"),
             (&["--viewer-id", "--key-file", "k", "--dev-insecure-relay"][..], "unknown argument: --dev-insecure-relay"),
@@ -299,7 +294,7 @@ mod tests {
     fn dev_flags_parse_when_the_feature_is_compiled_in() {
         assert_eq!(
             parse(&["--host", "--state-dir", "s", "--agent-exe", "a", "--dev-local-relay", "--dev-fake-agent-log", "in.jsonl"]),
-            Ok(RemoteNetCommand::Host { state_dir: "s".into(), agent_exe: "a".into(), capture_tool: None, dev_local_relay: true, dev_fake_agent_log: Some("in.jsonl".into()) })
+            Ok(RemoteNetCommand::Host { state_dir: "s".into(), agent_exe: "a".into(), dev_local_relay: true, dev_fake_agent_log: Some("in.jsonl".into()) })
         );
         assert_eq!(parse(&["--viewer", "--key-file", "k", "--dev-insecure-relay"]), Ok(RemoteNetCommand::Viewer { key_file: "k".into(), dev_insecure_relay: true }));
         // 모드에 맞지 않는 dev 플래그는 여전히 모르는 인자다

@@ -48,22 +48,18 @@ pub type HostAgentLauncher = Arc<dyn Fn() -> io::Result<HostAgentLink> + Send + 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAgentCommandLine {
     pub agent_exe: PathBuf,
-    /// GUI 가 찾은 ffmpeg 경로. 자식 모드에서는 세 프로세스가 같은 권한이라 실행 인자로 그대로 내려간다(§6.1).
-    pub capture_tool: Option<PathBuf>,
     #[cfg(feature = "local-test-relay")]
     pub fake_input_log: Option<PathBuf>,
 }
 
+// 출하 빌드에는 인자가 `--child` 하나뿐이다 — 가짜 도우미의 기록 파일만 명령줄에서 온다.
+#[cfg_attr(not(feature = "local-test-relay"), allow(unused_variables))]
 pub fn child_agent_args(command_line: &HostAgentCommandLine) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["--child".into()];
     #[cfg(feature = "local-test-relay")]
     if let Some(log) = &command_line.fake_input_log {
-        args.extend(["--fake".into(), "--fake-input-log".into(), log.clone().into_os_string()]);
+        return vec!["--child".into(), "--fake".into(), "--fake-input-log".into(), log.clone().into_os_string()];
     }
-    if let Some(tool) = &command_line.capture_tool {
-        args.extend(["--capture-tool".into(), tool.clone().into_os_string()]);
-    }
-    args
+    vec!["--child".into()]
 }
 
 pub fn child_agent_launcher(command_line: HostAgentCommandLine) -> HostAgentLauncher {
@@ -323,20 +319,16 @@ mod tests {
     }
 
     #[test]
-    fn agent_is_started_as_a_child_with_the_capture_tool_passed_through() {
+    fn agent_is_started_as_a_child() {
         let plain = HostAgentCommandLine {
             agent_exe: "agent".into(),
-            capture_tool: None,
             #[cfg(feature = "local-test-relay")]
             fake_input_log: None,
         };
+        // 캡쳐 자식은 도우미 자신이다 — 넘겨줄 캡쳐 도구 경로가 없다(N4)
         assert_eq!(child_agent_args(&plain), ["--child"]);
-        assert_eq!(child_agent_args(&HostAgentCommandLine { capture_tool: Some("C:/ffmpeg/bin/ffmpeg.exe".into()), ..plain.clone() }), ["--child", "--capture-tool", "C:/ffmpeg/bin/ffmpeg.exe"]);
         #[cfg(feature = "local-test-relay")]
-        assert_eq!(
-            child_agent_args(&HostAgentCommandLine { capture_tool: Some("ffmpeg".into()), fake_input_log: Some("in.jsonl".into()), ..plain }),
-            ["--child", "--fake", "--fake-input-log", "in.jsonl", "--capture-tool", "ffmpeg"]
-        );
+        assert_eq!(child_agent_args(&HostAgentCommandLine { fake_input_log: Some("in.jsonl".into()), ..plain }), ["--child", "--fake", "--fake-input-log", "in.jsonl"]);
     }
 
     #[test]

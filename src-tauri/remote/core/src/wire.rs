@@ -119,6 +119,8 @@ pub enum RemoteHostNoticeKind {
     AwaitingHostConfirm,
     /// `detail` = 내려간 뒤의 인코더 이름.
     EncoderFallback,
+    /// 호스트에 캡쳐 도구(ffmpeg)가 없었다. 2026-12-02 캡쳐가 네이티브가 되어(N4) 이제 만드는 곳이 없다 — 옛 호스트가 보낼 수 있어
+    /// 뷰어가 읽도록 남긴다.
     CaptureToolMissing,
     /// `detail` = 지난 접속 이후 PIN 실패 횟수(§5.5).
     PinFailuresSinceLastSession,

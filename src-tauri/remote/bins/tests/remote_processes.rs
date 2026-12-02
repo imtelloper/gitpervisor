@@ -254,7 +254,7 @@ struct HostNetUnderTest {
     events: VecDeque<HostNetToGuiMessage>,
 }
 
-/// `--capture-tool` 은 주지 않는다 — 가짜 도우미는 자기 자신을 캡쳐 자식으로 띄운다.
+/// 캡쳐 도구 경로는 없다 — 도우미는(가짜든 진짜든) 자기 자신을 캡쳐 자식으로 띄운다.
 struct HostNetLaunch<'a> {
     state_dir: &'a Path,
     /// Some = `--dev-local-relay --dev-fake-agent-log <파일>`.
@@ -519,8 +519,6 @@ impl LiveRemoteSession {
         let mut host = HostNetUnderTest::start(&HostNetLaunch { state_dir: &state_dir, fake_agent_log: Some(&fake_agent_log) });
         let status = host.status();
         assert!(!status.enabled && !status.listening && status.session.is_none() && status.pending_approval.is_none(), "{status:?}");
-        // 상태의 "캡쳐 도구"는 ffmpeg 를 뜻한다(Windows · X11 의 실제 캡쳐) — 가짜 모드의 영상은 그것 없이 아래에서 온다
-        assert!(!status.capture_tool_found, "{status:?}");
         let host_address = host.enable_and_get_address();
         host.add_peer(&viewer_id);
 

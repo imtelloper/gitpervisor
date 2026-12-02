@@ -872,7 +872,8 @@ ffmpeg의 `ddagrab`·인코더가 실시간으로 도는가다 — 실기 필수
 ### 6.1 계약 하나 — "캡쳐 자식의 stdout = FLV에 담긴 H.264"
 
 > **2026-12-01**: 캡쳐 자식을 ffmpeg 에서 도우미 자신의 `--capture` 모드(OS 캡쳐 API + 하드웨어 MFT / OpenH264)로 바꾸는 설계가
-> `DOCS/remote-native-capture-design.md` 에 있다 — 이 절의 계약(stdout = FLV)은 그대로고 자식만 바뀐다. 구현 전이다.
+> `DOCS/remote-native-capture-design.md` 에 있다 — 이 절의 계약(stdout = FLV)은 그대로고 자식만 바뀐다. **N1~N4 구현됨(2026-12-02)** — 아래
+> §6.1~§6.3 의 ffmpeg 서술은 역사 기록이고, 지금 동작은 그 문서가 기준이다.
 
 호스트 쪽은 OS마다 **자식 프로세스의 인자만** 다르다. 도우미는 그 stdout을 net에 그대로 넘기고, net이 FLV 태그를 프레임으로 가른다.
 캡쳐·인코더 네이티브 코드는 0줄이다. 인자 조립은 `record.rs`의 모양(파이프라인 enum + 후보 순서)을 **본뜨되 코드를 옮기지 않는다** —

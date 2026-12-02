@@ -53,7 +53,6 @@ pub struct HostRelayOverride {
 pub struct HostNetOptions {
     pub app_version: String,
     pub state_dir: PathBuf,
-    pub capture_tool: Option<PathBuf>,
     pub agent_launcher: HostAgentLauncher,
     #[cfg(feature = "local-test-relay")]
     pub relay_override: Option<HostRelayOverride>,
@@ -427,7 +426,6 @@ impl HostRuntime {
             listening: relay == RemoteRelayState::Connected,
             relay,
             public_address_known,
-            capture_tool_found: self.options.capture_tool.as_ref().is_some_and(|tool| tool.is_file()),
             session: self.policy.session().cloned(),
             pending_approval: self.policy.pending_approval().cloned(),
             error: if self.state_store_unusable { Some(RemoteHostListenFailure::StateStoreUnusable) } else { self.listen_failure.or(relay_failure) },
@@ -642,7 +640,6 @@ mod tests {
         let options = HostNetOptions {
             app_version: "test".into(),
             state_dir: dir.clone(),
-            capture_tool: None,
             agent_launcher: Arc::new(|| Err(std::io::Error::other("no agent in this test"))),
             #[cfg(feature = "local-test-relay")]
             relay_override: None,

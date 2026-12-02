@@ -3277,8 +3277,6 @@ export interface RemoteHostStatus {
   relay: RemoteRelayState;
   /** 직접 연결(홀펀칭)에 필요한 공인 주소를 확인했는가. */
   publicAddressKnown: boolean;
-  /** 화면 캡쳐 도구(ffmpeg, Linux Wayland 는 gst-launch)가 있는가. */
-  captureToolFound: boolean;
   session: RemoteHostSession | null;
   /** 지금 미결인 승인 요청 — `remote://host-approval` 이벤트를 놓친 창(리로드 직후)이 승인 창을 되살리는 데 쓴다. */
   pendingApproval: RemoteHostApprovalRequest | null;
@@ -3375,6 +3373,7 @@ export type RemoteHostNoticeKind =
   | "awaitingHostConfirm"
   /** `detail` = 내려간 뒤의 인코더 이름. */
   | "encoderFallback"
+  /** 옛 호스트만 보낸다 — 캡쳐 도구(ffmpeg)를 쓰던 판. 지금 호스트는 화면을 직접 잡는다. */
   | "captureToolMissing"
   /** `detail` = 지난 접속 이후 PIN 실패 횟수. */
   | "pinFailuresSinceLastSession"

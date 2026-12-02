@@ -138,12 +138,6 @@ fn host_net_state_dir(app: &AppHandle) -> Result<PathBuf, IpcError> {
         .ok_or_else(|| IpcError::new(ErrorCode::Io, text_git_net::data_folder_not_found()))
 }
 
-fn remote_capture_tool(app: &AppHandle) -> Option<PathBuf> {
-    let state = app.try_state::<crate::state::AppState>()?;
-    // 못 찾은 것은 링크의 실패가 아니다 — net 이 상태의 captureToolFound=false 로 알리고 화면이 안내한다
-    crate::commands::find_ffmpeg(app, state.inner()).ok().map(|bin| bin.ffmpeg)
-}
-
 /// dev·e2e 스위치(§9.7 · §12.3 ③). `remote-dev-tools` 피처로 빌드된 것에서만 켜진다 — 프로필이 아니라 피처로 가른다:
 /// 릴리스 빌드에는 컴파일되지 않고, prod 모드 e2e 빌드는 켤 수 있다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,12 +182,8 @@ pub(crate) fn remote_dev_tools() -> Result<RemoteDevTools, IpcError> {
     Ok(dev_tools)
 }
 
-fn host_net_args(state_dir: &Path, agent_exe: &Path, capture_tool: Option<&Path>, dev_tools: RemoteDevTools) -> Vec<OsString> {
+fn host_net_args(state_dir: &Path, agent_exe: &Path, dev_tools: RemoteDevTools) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--host".into(), "--state-dir".into(), state_dir.into(), "--agent-exe".into(), agent_exe.into()];
-    if let Some(tool) = capture_tool {
-        args.push("--capture-tool".into());
-        args.push(tool.into());
-    }
     if dev_tools.uses_local_test_relay() {
         args.push("--dev-local-relay".into());
     }
@@ -397,7 +387,7 @@ fn host_net_command(app: &AppHandle) -> Result<Command, IpcError> {
     std::fs::create_dir_all(&state_dir).map_err(|e| IpcError::new(ErrorCode::Io, text_remote::remote_state_dir_unusable(&state_dir.display(), &e)))?;
     let mut command = Command::new(&binaries.net);
     command
-        .args(host_net_args(&state_dir, &binaries.agent, remote_capture_tool(app).as_deref(), dev_tools))
+        .args(host_net_args(&state_dir, &binaries.agent, dev_tools))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -568,10 +558,10 @@ pub(crate) fn host_status_without_host_net(app: &AppHandle) -> Result<Option<Rem
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(IpcError::new(ErrorCode::Io, text_remote::remote_host_config_unreadable(&host_config.display(), &e))),
     };
-    Ok(Some(host_status_while_host_net_refused(text.as_deref(), remote_capture_tool(app).is_some())))
+    Ok(Some(host_status_while_host_net_refused(text.as_deref())))
 }
 
-fn host_status_while_host_net_refused(host_config_text: Option<&str>, capture_tool_found: bool) -> RemoteHostStatusForUi {
+fn host_status_while_host_net_refused(host_config_text: Option<&str>) -> RemoteHostStatusForUi {
     // 읽히지 않는 host.json 으로는 net 도 받지 않는다(stateStoreUnusable) — 꺼짐으로 보이는 것이 사실이고, 사유 줄은 그대로 붙는다
     let enabled = host_config_text
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
@@ -583,7 +573,6 @@ fn host_status_while_host_net_refused(host_config_text: Option<&str>, capture_to
             listening: false,
             relay: RemoteRelayState::NotConfigured,
             public_address_known: false,
-            capture_tool_found,
             session: None,
             pending_approval: None,
             error: None,
@@ -620,7 +609,7 @@ fn log_host_net_stderr(stderr: ChildStderr) {
 /// 한 번도 켠 적 없는 PC(host.json 없음 · 자식 없음)의 조회에는 프로세스를 띄우지 않고 답한다 — 타이틀바 버튼이 앱 시작 때
 /// 상태를 묻는데, 그것만으로 모든 사용자에게 net 이 뜨면 "host.json 이 있을 때만 띄운다"(§3.2)가 무의미해진다.
 /// 답은 net 이 그 상태에서 줄 것과 같다(꺼짐 · 키 없음 · 기기 없음). 바꾸는 요청은 None — net 을 띄워 보낸다.
-fn host_reply_before_first_enable(request: &HostControlRequest, capture_tool_found: impl FnOnce() -> bool) -> Option<HostControlReply> {
+fn host_reply_before_first_enable(request: &HostControlRequest) -> Option<HostControlReply> {
     match request {
         HostControlRequest::Status => Some(HostControlReply::Status {
             status: RemoteHostStatus {
@@ -628,7 +617,6 @@ fn host_reply_before_first_enable(request: &HostControlRequest, capture_tool_fou
                 listening: false,
                 relay: RemoteRelayState::NotConfigured,
                 public_address_known: false,
-                capture_tool_found: capture_tool_found(),
                 session: None,
                 pending_approval: None,
                 error: None,
@@ -719,7 +707,7 @@ fn host_net_request_over_link(app: &AppHandle, request: HostControlRequest) -> R
         let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
         reap_dead_host_net(&mut link);
         if link.child.is_none() && !host_net_state_dir(app)?.join(HOST_CONFIG_FILE_NAME).is_file() {
-            if let Some(reply) = host_reply_before_first_enable(&request, || remote_capture_tool(app).is_some()) {
+            if let Some(reply) = host_reply_before_first_enable(&request) {
                 return Ok(Ok(reply));
             }
         }
@@ -798,22 +786,16 @@ mod tests {
     #[test]
     fn host_net_args_follow_the_process_contract() {
         let state_dir = Path::new("data").join("remote-host");
-        let args = |capture_tool: Option<&Path>, dev_tools| -> Vec<String> {
-            host_net_args(&state_dir, Path::new("bin/agent.exe"), capture_tool, dev_tools).iter().map(|a| a.to_string_lossy().into_owned()).collect()
-        };
+        let args = |dev_tools| -> Vec<String> { host_net_args(&state_dir, Path::new("bin/agent.exe"), dev_tools).iter().map(|a| a.to_string_lossy().into_owned()).collect() };
         let state = state_dir.to_string_lossy().into_owned();
-        assert_eq!(args(None, RemoteDevTools::Off), ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe"]);
-        assert_eq!(
-            args(Some(Path::new("tools/ffmpeg.exe")), RemoteDevTools::Off),
-            ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe", "--capture-tool", "tools/ffmpeg.exe"]
-        );
-        // 스위치가 꺼져 있으면 dev 플래그는 하나도 나가지 않는다 — 피처 없는 net 은 그것을 "알 수 없는 인자"로 거절한다
-        assert!(!args(Some(Path::new("ffmpeg")), RemoteDevTools::Off).iter().any(|a| a.starts_with("--dev-")));
+        // 스위치가 꺼져 있으면 dev 플래그는 하나도 나가지 않는다 — 피처 없는 net 은 그것을 "알 수 없는 인자"로 거절한다. 캡쳐 도구
+        // 경로(옛 `--capture-tool`)도 없다 — 캡쳐 자식은 도우미 자신이다(N4)
+        assert_eq!(args(RemoteDevTools::Off), ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe"]);
         // 릴레이만: 도우미는 진짜여야 한다 — 가짜 기록 파일 인자가 붙으면 net 이 도우미를 --fake 로 띄운다
-        assert_eq!(args(None, RemoteDevTools::LocalTestRelay), ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe", "--dev-local-relay"]);
+        assert_eq!(args(RemoteDevTools::LocalTestRelay), ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe", "--dev-local-relay"]);
         let fake_log = state_dir.join("fake-agent-input.jsonl").to_string_lossy().into_owned();
         assert_eq!(
-            args(None, RemoteDevTools::LocalTestRelayAndFakeAgent),
+            args(RemoteDevTools::LocalTestRelayAndFakeAgent),
             ["--host", "--state-dir", state.as_str(), "--agent-exe", "bin/agent.exe", "--dev-local-relay", "--dev-fake-agent-log", fake_log.as_str()]
         );
     }
@@ -942,21 +924,20 @@ mod tests {
 
     #[test]
     fn only_queries_are_answered_before_the_first_enable() {
-        let Some(HostControlReply::Status { status }) = host_reply_before_first_enable(&HostControlRequest::Status, || true) else {
+        let Some(HostControlReply::Status { status }) = host_reply_before_first_enable(&HostControlRequest::Status) else {
             panic!("a Status request must get a Status reply");
         };
-        assert!(!status.enabled && !status.listening && status.capture_tool_found);
+        assert!(!status.enabled && !status.listening);
         assert_eq!(status.relay, RemoteRelayState::NotConfigured);
         assert_eq!((status.session, status.pending_approval, status.error), (None, None, None));
         // 응답 변형이 요청과 맞아야 커맨드가 받는다
-        let never = || -> bool { panic!("only Status asks for the capture tool") };
-        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet, never), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect() } }));
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect() } }));
         assert_eq!(
-            host_reply_before_first_enable(&HostControlRequest::Address, never),
+            host_reply_before_first_enable(&HostControlRequest::Address),
             Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } })
         );
-        assert_eq!(host_reply_before_first_enable(&HostControlRequest::Peers, never), Some(HostControlReply::Peers { peers: vec![] }));
-        assert_eq!(host_reply_before_first_enable(&HostControlRequest::AuditTail { limit: 50 }, never), Some(HostControlReply::Audit { entries: vec![] }));
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::Peers), Some(HostControlReply::Peers { peers: vec![] }));
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::AuditTail { limit: 50 }), Some(HostControlReply::Audit { entries: vec![] }));
 
         // 바꾸는 요청은 여기서 답하지 않는다 — net 이 받아 host.json 에 남겨야 한다
         let viewer_id = || "gpv-rv1:AA".to_string();
@@ -969,7 +950,7 @@ mod tests {
             HostControlRequest::SessionStop { session_id: "s1".into() },
             HostControlRequest::Unknown,
         ] {
-            assert_eq!(host_reply_before_first_enable(&change, never), None, "{change:?}");
+            assert_eq!(host_reply_before_first_enable(&change), None, "{change:?}");
         }
     }
 
@@ -1005,8 +986,7 @@ mod tests {
         assert_eq!(std::fs::read(&host_config).unwrap(), b"{ \"enabled\": true, ");
     }
 
-    const REMOTE_HOST_STATUS_UI_KEYS: [&str; 9] =
-        ["captureToolFound", "enabled", "error", "listening", "pendingApproval", "publicAddressKnown", "relay", "session", "unavailableReason"];
+    const REMOTE_HOST_STATUS_UI_KEYS: [&str; 8] = ["enabled", "error", "listening", "pendingApproval", "publicAddressKnown", "relay", "session", "unavailableReason"];
 
     fn remote_host_status_json_keys(status: &RemoteHostStatusForUi) -> Vec<String> {
         let json = serde_json::to_value(status).unwrap();
@@ -1017,12 +997,12 @@ mod tests {
 
     #[test]
     fn an_elevated_run_answers_status_from_host_json_as_unavailable() {
-        let status_of = |text: Option<&str>| host_status_while_host_net_refused(text, true);
+        let status_of = |text: Option<&str>| host_status_while_host_net_refused(text);
         // 켠 채로 둔 PC: 스위치는 켜짐으로 보여야 [끄기]를 누를 수 있다 — 받지는 않는다
         let on = status_of(Some(r#"{ "enabled": true, "relayUrls": ["https://relay.example.com"], "peers": [] }"#));
         assert!(on.status.enabled && !on.status.listening);
         assert_eq!(on.unavailable_reason.as_deref(), Some(text_remote::remote_host_elevated_token_refused()));
-        assert_eq!((on.status.relay, on.status.public_address_known, on.status.capture_tool_found), (RemoteRelayState::NotConfigured, false, true));
+        assert_eq!((on.status.relay, on.status.public_address_known), (RemoteRelayState::NotConfigured, false));
         assert!(on.status.session.is_none() && on.status.pending_approval.is_none() && on.status.error.is_none());
         // 끈 PC · 켠 적 없는 PC · 읽히지 않는 파일 · enabled 가 참이 아닌 값 — 전부 꺼짐이고 사유는 그대로 붙는다
         for text in [Some(r#"{ "enabled": false }"#), None, Some("{ \"enabled\": true, "), Some(r#"{ "enabled": "true" }"#), Some("[]")] {
@@ -1042,7 +1022,6 @@ mod tests {
             listening: false,
             relay: RemoteRelayState::Failed,
             public_address_known: false,
-            capture_tool_found: true,
             session: None,
             pending_approval: None,
             error: Some(RemoteHostListenFailure::RelayRefused),

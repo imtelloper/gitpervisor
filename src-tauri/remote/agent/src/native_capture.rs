@@ -1,9 +1,9 @@
 //! 캡쳐 자식의 `--capture` 모드(DOCS/remote-native-capture-design.md §2 · §4): 원본에서 한 장 → H.264 → stdout 에 FLV.
-//! 감독 루프(`capture_supervisor`)가 ffmpeg 자리에 도우미 자신을 이 모드로 띄운다 — stdout 계약은 ffmpeg 때와 같다(머리 9B →
+//! 감독 루프(`capture_supervisor`)가 도우미 자신을 이 모드로 띄운다 — stdout 계약은 ffmpeg 를 띄우던 때(N1 이전)와 같다(머리 9B →
 //! avcC 태그 → 영상 태그 …). stderr 에는 사유 한 줄만 쓴다. 화면 내용 · 픽셀은 어디에도 찍지 않는다(본 설계서 §11.6).
 //!
-//! 지금 도는 조합은 `test-pattern` + `openh264`(가짜 모드)뿐이다. `dxgi:` · `x11:` · `mf-hw` 는 인자로는 읽지만 N2 · N3 가 채울
-//! 때까지 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
+//! 도는 조합: Windows 의 `dxgi:` + `mf-hw` · `openh264`, Linux 의 `x11:` + `openh264`, `fake-agent` 빌드의 `test-pattern` + `openh264`.
+//! 그 밖(macOS 전부, 다른 OS 의 원본)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
 
 /// 부모(도우미)가 stdout 을 닫았다 — 거둬 가는 정상 끝이다.
 pub const CAPTURE_EXIT_OK: i32 = 0;
@@ -62,9 +62,9 @@ pub(crate) struct NativeCaptureArgs {
 }
 
 impl NativeCaptureArgs {
-    /// 캡쳐 자식의 명령줄(`NATIVE_CAPTURE_ARG` 부터). `parse_native_capture_args` 의 짝이다. 지금은 가짜 모드만 조립한다 —
-    /// N2 · N3 의 Windows · X11 후보도 이것으로 조립한다.
-    #[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+    /// 캡쳐 자식의 명령줄(`NATIVE_CAPTURE_ARG` 부터). `parse_native_capture_args` 의 짝이다 — 후보 조립(`capture_args`)이 쓴다.
+    // macOS 에는 캡쳐 원본이 아직 없다(후보 조립도 없다).
+    #[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
     pub(crate) fn to_child_args(&self) -> Vec<String> {
         let source = match self.source {
             NativeCaptureSource::TestPattern => "test-pattern".to_string(),
@@ -162,6 +162,37 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             let mut source = crate::capture_test_pattern::TestPatternSource::new(request.width, request.height);
             run_bgra_capture_with_openh264(&mut source, &request, std::io::stdout().lock())
         }
+        #[cfg(target_os = "linux")]
+        (NativeCaptureSource::X11 { left, top, width, height }, NativeCaptureEncoder::OpenH264) => {
+            // 도우미와 같은 판정으로 고른다 — 네트워크 너머의 X 서버(TCP)에는 붙지 않는다(desktop_x11.rs).
+            let env = |name: &str| std::env::var(name).ok();
+            let display = match crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref()) {
+                Ok(display) => display,
+                Err(reason) => {
+                    agent_log!("capture: no X display to capture: {reason}");
+                    return CAPTURE_EXIT_SOURCE_OPEN_FAILED;
+                }
+            };
+            let Some(rect) = crate::capture_x11::X11CaptureRect::from_source(left, top, width, height) else {
+                agent_log!("capture: {width}x{height}+{left}+{top} does not fit X coordinates");
+                return CAPTURE_EXIT_BAD_ARGS;
+            };
+            match crate::capture_x11::X11CaptureSource::open(&display, rect, &request) {
+                Ok(mut source) => run_bgra_capture_with_openh264(&mut source, &request, std::io::stdout().lock()),
+                Err(code) => code,
+            }
+        }
+        #[cfg(windows)]
+        (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::MfHardware) => {
+            crate::capture_dxgi_windows::run_dxgi_capture_with_hardware_h264(adapter_index, output_index, &request)
+        }
+        #[cfg(windows)]
+        (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::OpenH264) => {
+            match crate::capture_dxgi_windows::DxgiBgraSource::open(adapter_index, output_index, &request) {
+                Ok(mut source) => run_bgra_capture_with_openh264(&mut source, &request, std::io::stdout().lock()),
+                Err(code) => code,
+            }
+        }
         (source, encoder) => {
             agent_log!("capture: source {source:?} with encoder {} is not in this build", encoder.name());
             CAPTURE_EXIT_NOT_IN_THIS_BUILD
@@ -170,8 +201,8 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
 }
 
 /// BGRA 프레임을 내는 캡쳐 원본 — 시험 무늬 · X11 · Windows 의 CPU 경로가 구현한다.
-// 실제 원본(N2 · N3)이 채울 때까지 가짜 모드만 쓴다.
-#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+// macOS 에는 캡쳐 원본이 아직 없다.
+#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 pub(crate) trait CaptureBgraSource {
     /// `wait_until` 까지 새 그림을 기다린다.
     /// Ok(Some(bgra)) = 내보낼 크기(`--size`)의 BGRA 한 장(행 간격 = 폭 × 4), Ok(None) = 그때까지 화면이 바뀌지 않았다(아무것도 내지 않는다),
@@ -180,14 +211,14 @@ pub(crate) trait CaptureBgraSource {
 }
 
 /// 인코더가 낸 액세스 유닛(Annex B)을 FLV 로 쓴다 — 첫 SPS/PPS 로 파일 머리 + avcC 태그를 한 번, 그 뒤로는 프레임 태그만.
-// 실제 원본(N2 · N3)이 채울 때까지 가짜 모드만 쓴다.
-#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+// macOS 에는 캡쳐 원본이 아직 없다.
+#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 pub(crate) struct FlvStreamWriter<W: std::io::Write> {
     output: W,
     wrote_config: bool,
 }
 
-#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 impl<W: std::io::Write> FlvStreamWriter<W> {
     pub(crate) fn new(output: W) -> Self {
         Self { output, wrote_config: false }
@@ -236,9 +267,9 @@ impl<W: std::io::Write> FlvStreamWriter<W> {
     }
 }
 
-/// BGRA 원본을 OpenH264 로 인코딩해 FLV 로 낸다. 한 장을 낸 뒤 1/fps 가 지나기 전에는 다음 장을 청하지 않는다.
-// 실제 원본(N2 · N3)이 채울 때까지 가짜 모드만 쓴다.
-#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+/// BGRA 원본을 OpenH264 로 인코딩해 FLV 로 낸다. 한 장을 청한 뒤 1/fps 가 지나기 전에는 다음 장을 청하지 않는다.
+// macOS 에는 캡쳐 원본이 아직 없다.
+#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource, request: &NativeCaptureArgs, output: impl std::io::Write) -> i32 {
     use std::time::{Duration, Instant};
 
@@ -252,19 +283,24 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
     let mut writer = FlvStreamWriter::new(output);
     let frame_interval = Duration::from_secs(1) / request.fps;
     let started = Instant::now();
-    let mut earliest = started;
+    let mut next_request = started;
     loop {
+        // 간격은 한 장을 청하기 시작한 시각부터 센다 — 돌아온 뒤부터 세면 긁는 시간(X11 약 5ms)만큼 주기가 늘어 30fps 요청이 27fps 가
+        // 됐다(N3 실측). 한 장이 간격보다 오래 걸렸으면 밀린 장을 몰아 내지 않고 지금부터 다시 센다. 원본이 None 을 돌려줘도 다음
+        // 요청은 이 시각을 기다리므로 바쁜 루프가 되지 않는다.
         let now = Instant::now();
-        if earliest > now {
-            std::thread::sleep(earliest - now);
-        }
+        let request_started = if next_request > now {
+            std::thread::sleep(next_request - now);
+            next_request
+        } else {
+            now
+        };
+        next_request = request_started + frame_interval;
         let bgra = match source.next_frame(Instant::now() + Duration::from_secs(1)) {
             Ok(Some(bgra)) => bgra,
             Ok(None) => continue,
             Err(code) => return code,
         };
-        // 한 장이 간격보다 오래 걸려도 밀린 장을 몰아 내지 않는다 — 낸 시각부터 다시 센다.
-        earliest = Instant::now() + frame_interval;
         // FLV 타임스탬프는 32비트 ms 다 — 49일 뒤에는 되돌아간다(파서도 같은 폭이다).
         let ts_ms = started.elapsed().as_millis() as u32;
         let annexb = match encoder.encode_bgra(bgra, ts_ms) {
@@ -356,7 +392,15 @@ mod tests {
     #[test]
     fn sources_this_build_lacks_end_with_their_own_code() {
         let line = |source: &str, encoder: &str| args(&format!("--source {source} --encoder {encoder} --size 640x360 --fps 30 --max-kbps 1500"));
+        // Windows 에서는 화면을 잡는다(그 시험은 capture_supervisor.rs 의 #[ignore]) — 여기서는 없는 어댑터로 여는 데서 끝나는 것만 본다.
+        #[cfg(not(windows))]
         assert_eq!(run_native_capture(&line("dxgi:0:0", "mf-hw")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
+        #[cfg(windows)]
+        for encoder in ["mf-hw", "openh264"] {
+            assert_eq!(run_native_capture(&line("dxgi:99:0", encoder)), CAPTURE_EXIT_SOURCE_OPEN_FAILED, "{encoder}");
+        }
+        // Linux 에서는 화면을 잡는다(그 시험은 tests/x11_capture_process.rs) — 여기서 부르면 테스트의 stdout 에 FLV 를 쏟는다.
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(run_native_capture(&line("x11:0,0,640x360", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         assert_eq!(run_native_capture(&line("test-pattern", "mf-hw")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         #[cfg(not(feature = "fake-agent"))]

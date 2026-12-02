@@ -1,7 +1,7 @@
 //! 세션 동안 화면 보호기를 걷고 다시 뜨지 않게 한다(설계서 §13-Q46 · Q39 ②).
 //!
-//! 잠금 없는 화면 보호기는 별도 데스크톱("Screen-saver")에 뜬다 — 그동안 ddagrab 은 `Desktop duplication access denied` 로 바로
-//! 끝나고 주입한 입력도 그 데스크톱으로 간다. 그래서 그 위에서 시작한 세션은 화면을 한 장도 못 받고 `captureFailed` 로 끝났다
+//! 잠금 없는 화면 보호기는 별도 데스크톱("Screen-saver")에 뜬다 — 그동안 Desktop Duplication 은 접근 거부로 바로 끝나고(당시 ffmpeg
+//! ddagrab 의 `Desktop duplication access denied`) 주입한 입력도 그 데스크톱으로 간다. 그래서 그 위에서 시작한 세션은 화면을 한 장도 못 받고 `captureFailed` 로 끝났다
 //! (2026-11-30 두 번째 PC 실측). 암호를 거는 화면 보호기는 걷어도 잠금 화면이 나올 뿐이고 자식 모드는 잠금을 넘지 못하므로
 //! (§11.2) 건드리지 않는다.
 

@@ -190,6 +190,38 @@ gitpervisor-remote-agent --capture
 - 색: `read_bgra8` 는 BT.601 제한 범위 행렬이다(§8 의 "BT.709" 와 다르다) — VUI 의 행렬을 BT.601(SMPTE 170M)로, 원색 · 전달 특성은 BT.709 로 적는다.
 - 빌드: `openh264-sys2` 는 aarch64(리눅스 · macOS)에서 NASM 을 쓰지 않고 NEON `.S` 를 C 컴파일러로 넣는다(Windows ARM64 는 C 로만). x86 계열은 `remote/bins/build.rs` 가 release 에서 NASM 이 없으면 멈추고, 릴리스 CI 세 OS 가 NASM 을 깐다. 디버그(dev 앱 · e2e)는 `profile.dev.package` 로 OpenH264 계열만 최적화한다(720p 한 장 110 → 17ms).
 
+**N2 구현 기록(2026-12-02)** — Windows.
+- 파일: agent `capture_dxgi_windows.rs`(Desktop Duplication · 커서 세 종류 섞기 — 순수 함수 · D3D11 비디오 프로세서 · 하드웨어 경로 루프 · 소프트웨어 경로의 `DxgiBgraSource`), `h264_mf_windows.rs`(MFTEnum2 + 캡쳐 어댑터 LUID, 비동기 MFT, 이벤트 스레드가 바로 FLV 를 쓴다), `capture_args.rs` 의 `windows_capture_child_specs_for_source`(후보 `[h264_mf, openh264]` — 소프트웨어는 `software_encoder_frame_size`), `desktop_backend.rs` 의 Windows → `ThisAgent`, 감독 루프는 `CAPTURE_EXIT_SOURCE_ACCESS_DENIED` · `SOURCE_CHANGED` 를 "입력 데스크톱이 다른 곳"과 같이 받는다(같은 후보로 1초 뒤). ddagrab 후보 · 어댑터 제조사 표 · ffmpeg 실행 시험 · `DxgiDisplayOutput.adapter_vendor_id` 를 지웠다(D2).
+- 레이트 컨트롤: **PeakConstrainedVBR — 평균 = 상한 × 3/4, 최대 = 상한, `AVEncCommonBufferSize` = 상한 × 250ms**(스파이크 `vbv` 의 비율). 레이트 컨트롤 · 평균 · 최대가 거부되면 연 것으로 치지 않는다(`ENCODER_OPEN_FAILED`). NVIDIA 는 `AVEncMPVDefaultBPictureCount` 만 거부한다(B 프레임은 그래도 없다).
+- 잠금 화면(LockApp)은 입력 데스크톱을 바꾸지 않는다 — 잠긴 동안 `OpenInputDesktop` 은 "Default" 인데 복제는 열리고 프레임은 한 장도 오지 않았다. 세션의 잠김 표시(`WTSSessionInfoEx`)도 같이 보고 `SOURCE_ACCESS_DENIED` 로 끝낸다(열 때 · 화면이 멈춘 동안의 시간 초과 때).
+- 실측(RTX 5070 Ti Laptop · 주 모니터 3840×2160 · 16×9 칸이 15ms 마다 바뀌는 640×360 창, 디버그 빌드, 각 3초):
+
+  | 단 | h264_mf | openh264 |
+  |---|---|---|
+  | 0 (상한 8000k) | 3840×2160 High(avc1.640034) · 첫 프레임 0.46초(새 exe 첫 실행 1.1초) · 57.5fps · 4824~6016k | 2560×1440 CB(42c032) · 0.39초 · 5.7fps · 1568k |
+  | 1 (4000k) | 2560×1440 High · 0.52초 · 29.5fps · 2196k | 2560×1440 · 0.44초 · 5.5fps · 1355k |
+  | 2 (1500k) | 1920×1080 High · 0.48초 · 15.1fps · 969k | 1920×1080 · 0.38초 · 6.5fps · 1112k |
+
+  avcC 는 `avc_stream_shape` 를, 모든 프레임이 `check_avcc_frame_carries_no_parameter_sets` 를 통과했다. PATH 에서 ffmpeg 을 뺀 실제 백엔드(`--child`, `--capture-tool` 없음)가 0.93초에 30장을 보냈다. openh264 의 fps 가 낮은 것은 이 개발기의 디버그 빌드가 NASM 을 PATH 에 두고도 "Failed to compile NASM files" 로 C 판으로 굽힌 탓이다(§8 의 C 판 수치와 맞는다) — 출하 빌드는 `bins/build.rs` 가 막는다.
+- 못 잰 것: Intel · AMD MFT, 하이브리드 GPU(출력이 전부 NVIDIA), 돌린 모니터(비디오 프로세서 회전 방향은 Microsoft 예제의 사각형 변환에서 읽었다 — 회전을 못 하는 어댑터면 `SOURCE_OPEN_FAILED`), `ACCESS_LOST` 뒤 다시 복제 · 보안 데스크톱 뒤 복귀(잠금 중 `22` 로 끝나는 것만 봤다), 진짜 커서 모양 세 종류(입력을 만들지 않았다 — 섞기는 단위 테스트만), 종단 지연(이 시험은 재지 않는다 — §8 의 스파이크 수치), NASM 판 OpenH264 의 Windows fps.
+
+**N3 구현 기록(2026-12-01)** — Linux X11.
+- 파일: agent `capture_x11.rs`(MIT-SHM 긁기 · XFixes 커서 · 안 바뀌면 `None` · 화소 형식 검사 · 종료 코드), `capture_frame_scale.rs`(박스 축소), `capture_args.rs` 의 `x11_capture_child_spec` · `software_encoder_frame_size`(D4 의 2560×1440 상자 — Windows 소프트웨어 후보도 쓸 수 있게 두 OS 공용), `desktop_backend.rs` 의 X11 → `ThisAgent`, 실제 프로세스 시험 `tests/x11_capture_process.rs`(하네스 없음 — 자기 자신을 `--capture` 로 띄운다). x11grab 후보(`x11_capture_child_args` · `X11_CAPTURE_ENCODER_NAME`)와 그것을 전제한 ffmpeg 실기 시험을 지웠다(D2). ffmpeg 공용 조각(`CAPTURE_TOOL_QUIET_ARGS` · `CAPTURE_FLV_TO_STDOUT_ARGS` · `x264_encoder_args` · `encoded_flv_output_args` · `max_rate`)은 N2 가 Windows 후보를 지우면서 같이 없어졌다.
+- 공유 메모리는 한 세그먼트에 두 칸(GetImage 의 offset)을 번갈아 받고 비교는 memcmp 한 번이다. 서버가 붙은 직후 `IPC_RMID` — 실행 중 perms 1600(지울 표시), 30초 돌린 뒤 SIGKILL 하자 그 pid 가 만든 세그먼트 0. 커서는 축소 전 모니터 해상도에서 섞고, 밑의 화소를 아껴 다음 비교 전에 되돌린다(비교는 커서 없는 그림끼리).
+- 실측(Ubuntu 22.04 GNOME Xorg 1920×1080, 디버그 빌드, **OpenH264 C 판 — 그 서버에 NASM 이 없다**): 긁기 + 비교 + 커서 질의 p50 5.8ms(2/3 출력 3.9ms), 커서 섞기(24×24) 0.18ms, 첫 프레임까지 64ms(2/3 109 · 1/2 93ms), 정지 화면 CPU 5.8%(28초에 1.62초). Xvfb 1920×1080: 정지 1초 동안 추가 프레임 0, 칠하면 다음 장이 온다, 움직이는 화면 27fps · CPU 86%. 27 은 캡쳐 루프(N1 공용)가 `next_frame` 이 돌아온 때부터 1/fps 를 세 긁기 시간만큼 늦는 것이다 — 그대로 뒀다.
+- 축소 한 장: 디버그 1920×1080 → 1280×720 21ms · 3840×2160 → 2560×1440 84ms, 릴리스 4.5 · 18.3ms. 디버그의 첫 판은 50 · 202ms 였다 — 최적화 0 에서는 `Vec` 의 인덱스가 함수 호출이라 슬라이스로 받고 두 탭을 한 루프에서 섞었다. 디버그의 4K 원본은 30fps 가 안 된다.
+- 못 잰 것: 다중 모니터의 오프셋(그 서버는 한 대 — Xvfb 에서 루트 창 밖 사각형이 `SOURCE_CHANGED` 로 끝나는 것만), HiDPI · 분수 배율, 깊이 30(거절은 단위 테스트만), 합성 관리자가 없는 실제 화면(실제 화면은 mutter 합성 중, 합성 없는 것은 Xvfb 만), 실제로 움직이는 실제 화면의 fps(입력을 만들지 않아 정지 화면만 쟀다).
+
+
+**N4 구현 기록(2026-12-02)** — 정리.
+- `--capture-tool` 계약을 걷어 냈다: GUI 의 `remote_capture_tool`(원격 쪽 `find_ffmpeg` 호출) · net 의 `--capture-tool` · `HostAgentCommandLine` · `HostNetOptions` 의 그 필드 · 도우미의 `--capture-tool` · `CaptureChildProgram(s)` · `DesktopBackend::capture_child_program`, 상태의 `captureToolFound`(core · 메인 · `ipc.ts`)와 설정의 "캡쳐 도구 없음" 줄. 캡쳐 자식은 언제나 도우미 자신(`current_exe()`, 세션 가드가 들고 있다)이다. 옛 플래그는 이제 "모르는 인자"로 끝난다(앱 · net · 도우미는 같은 버전끼리만 짝을 이룬다).
+- **와이어의 `captureToolMissing` 은 남겼다**(옛 호스트가 보낼 수 있다 — `bannerLost` 와 같은 이유). 뷰어 문구는 "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요"로 바꿨다. 도우미가 자기 자신을 띄우지 못하면(경로를 못 읽음 · spawn 실패) 그 알림 대신 로그에 사유를 남기고 감독 루프가 곧바로 포기한다 — 세션은 `captureFailed`.
+- **디버그 빌드의 OpenH264 가 C 판이던 원인**: 이 PC 의 NASM 3.02 는 `-g` 를 주면 어셈블리 23개 중 11개에서 segfault 한다(`nasm -f win64 -g … deblock.asm` → 139). nasm-rs 는 빌드 스크립트가 받는 `DEBUG` 로 `-g` 를 붙이므로 dev 프로필은 NASM 이 전부 실패하고, `openh264-sys2` 가 조용히 C 판으로 내려갔다(N2 의 5.7fps 는 이것). 릴리스는 `-g` 가 없어 멀쩡했다. `[profile.dev.package.openh264-sys2] debug = false` 로 그 패키지의 빌드 스크립트가 `DEBUG=false` 를 받는다 — 고친 뒤 dev 빌드 출력에 실패 문구 0, 오브젝트 105개(릴리스와 같다). 같은 사고를 잡는 수단 둘: 릴리스 CI 의 "Verify remote desktop executables" 단계가 x86 타깃(Windows · Ubuntu x86_64 · macOS 의 x86_64 쪽)의 `openh264-sys2-*/output` 에 그 문구가 있으면 실패하고, 로컬은 `#[ignore]` 시험 `openh264_is_the_assembly_build`(1080p 전체 스크롤 30장 p50 < 30ms — 어셈블리 판 12~18ms, NASM 을 뺀 C 판 67.8ms 로 빨개지는 것을 확인).
+- 캡쳐 루프 간격: 1/fps 를 `next_frame` 이 돌아온 뒤가 아니라 **한 장을 청하기 시작한 시각**부터 센다(늦으면 지금부터 다시 — 몰아 내지 않는다). 시험 무늬 30프레임 간격 989~994ms(이전 X11 은 27fps).
+- 소프트웨어 크기 상자를 방향과 무관하게: 긴 변 ≤ 2560 · 짧은 변 ≤ 1440. 세로 4K 는 808×1440 → **1214×2160** — 2560 이 아닌 것은 뷰어 net 의 상한(`fits_viewer_limit`, 3840×2160)이 돌려 대지 않아 높이가 2160 까지라서다(`capture_frame_size` 가 먼저 묶는다).
+- dev 프로필에서 도우미 크레이트를 `opt-level = 2` 로(BGRA 축소가 dev 앱 · e2e 에서 제 속도) — 디버그 단언은 그대로 켜져 있다.
+- 실측(이 개발기, 디버그 빌드 · NASM 판 OpenH264, 주 모니터 3840×2160 · 15ms 마다 바뀌는 640×360 창, 각 3초): openh264 단 0 2560×1440 **24.4fps**(C 판 5.7) · 단 1 2560×1440 25.9fps · 단 2 1920×1080 12.5fps(상한 15), h264_mf 56.7 · 29.6 · 15.2fps. PATH 에 ffmpeg 없는 실제 백엔드가 30장을 1.18초에.
+
 검증은 지금의 틀을 그대로 쓴다: 순수 함수는 같은 파일의 `#[cfg(test)]`, 실제 화면을 잡는 것은 `#[ignore]` 실기 시험(사용자 허락 뒤),
 두 PC 세션은 이번에 쓴 스크립트 방식. 릴리스 전 prod 모드 e2e.
 
@@ -228,6 +260,7 @@ gitpervisor-remote-agent --capture
 - 빌드 스크립트는 NASM 이 없으면 **조용히** C 판으로 내려간다(`openh264-sys2/build.rs` — "Failed to compile NASM files, not using any
   assembly") — CI 가 확인해야 한다는 §5 가 맞다. 확인 수단: 빌드 스크립트 출력에 그 문구가 없고 `out/` 에 어셈블리 오브젝트가 있다.
 - `.spike/` 아래의 자기 target 폴더에서는 빌드 스크립트가 `os error 5` 로 막혔다(원인 미확인) — `src-tauri/target/` 아래로 굽자 됐다.
+- **NASM 3.02 는 `-g`(디버그 정보)를 주면 OpenH264 어셈블리 일부에서 segfault 한다**(2026-12-02 — 23개 중 11개). 디버그 프로필이 조용히 C 판이 된 원인이다 — §7 N4.
 
 **뷰어 디코드(WebView2 158, `VideoDecoder.isConfigSupported` 2560×1440)**:
 

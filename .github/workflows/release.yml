@@ -247,6 +247,19 @@ jobs:
               dpkg-deb -c "$DEB" | grep -E "usr/bin/gitpervisor-remote-(net|agent)$"
               test "$(dpkg-deb -c "$DEB" | grep -cE "usr/bin/gitpervisor-remote-(net|agent)$")" = 2 ;;
           esac
+          # 도우미의 OpenH264 는 x86 에서 NASM 이 실패하면 경고 없이 C 판(약 5배 느림)으로 내려간다 — 그 빌드 스크립트의 출력으로 잡는다.
+          # aarch64(ubuntu-22.04-arm · macOS 의 arm64 쪽)는 원래 NASM 이 아니라 NEON 을 cc 로 넣으므로 보지 않는다.
+          case "${{ matrix.platform }}" in
+            windows-latest|ubuntu-22.04) OH264_BUILD="src-tauri/target/release/build" ;;
+            macos-latest) OH264_BUILD="src-tauri/target/x86_64-apple-darwin/release/build" ;;
+            *) OH264_BUILD="" ;;
+          esac
+          if [ -n "$OH264_BUILD" ]; then
+            ls -d "$OH264_BUILD"/openh264-sys2-*/out
+            if grep -lE "not using any assembly|Failed to compile NASM" "$OH264_BUILD"/openh264-sys2-*/output; then
+              echo "OpenH264 was built without assembly (NASM failed)"; exit 1
+            fi
+          fi
 
       # 릴리스는 위 단계에서 이미 공개됐다 — 여기서 빨개지는 것은 "서명이 빠진 채 나갔다"는 경보다.
       # 신원이 바뀌면 모든 사용자의 권한 허용이 한 번씩 풀리므로, 인증서 SHA-1까지 맞는지 본다.

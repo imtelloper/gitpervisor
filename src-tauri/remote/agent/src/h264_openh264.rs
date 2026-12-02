@@ -110,3 +110,45 @@ mod rate_control_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod build_speed_tests {
+    use super::*;
+
+    /// x86 에서 NASM 이 실패하면 OpenH264 가 경고 없이 C 판으로 굽힌다(DOCS/remote-native-capture-design.md §7 N4 · §8 — 1080p 전체
+    /// 스크롤이 C 판 약 70ms, 어셈블리 판 약 15ms). 이 target 폴더의 빌드가 어느 쪽인지 한 줄로 잰다:
+    /// `cargo test -p gpv-remote-agent openh264_is_the_assembly_build -- --ignored --nocapture`. 다른 일로 바쁜 PC 에서는 느리게 나올 수 있다.
+    #[test]
+    #[ignore = "measures this machine's build of OpenH264 — run by hand"]
+    fn openh264_is_the_assembly_build() {
+        let (width, height) = (1920usize, 1080usize);
+        let mut encoder = OpenH264ScreenEncoder::open(width as u32, height as u32, 30, 8_000).unwrap();
+        // 글자 줄 비슷한 무늬를 장마다 8줄씩 올린다 — 화면 전체가 바뀐다.
+        let texture_rows = height * 2;
+        let texture: Vec<u8> = (0..width * texture_rows)
+            .flat_map(|at| {
+                let (x, y) = (at % width, at / width);
+                let mut h = ((x / 6) as u32).wrapping_mul(0x9e37_79b9) ^ ((y / 14) as u32).wrapping_mul(0x85eb_ca6b);
+                h ^= h >> 13;
+                let ink = y % 14 < 10 && x % 6 < 4 && h % 3 != 0;
+                let v = if ink { 220 } else { 30 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let mut times = Vec::new();
+        for frame_index in 0..31usize {
+            let from = (frame_index * 8 % height) * width * 4;
+            let frame = &texture[from..from + width * height * 4];
+            let started = std::time::Instant::now();
+            encoder.encode_bgra(frame, frame_index as u32 * 33).unwrap();
+            // 첫 장은 초기화 · IDR 이라 빼고 30장을 센다
+            if frame_index > 0 {
+                times.push(started.elapsed());
+            }
+        }
+        times.sort();
+        let p50 = times[times.len() / 2];
+        println!("OpenH264 1920x1080 full-screen scroll: p50 {:.1}ms (assembly build ~15ms, C build ~70ms)", p50.as_secs_f64() * 1000.0);
+        assert!(p50 < std::time::Duration::from_millis(30), "p50 {p50:?} — OpenH264 looks like the C build (check openh264-sys2's build output for \"Failed to compile NASM\")");
+    }
+}

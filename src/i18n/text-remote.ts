@@ -432,7 +432,7 @@ function koHostNotice(notice: RemoteHostNotice): string {
         ? `원격 PC의 인코더가 바뀌었습니다: ${notice.detail}`
         : "원격 PC의 인코더가 바뀌었습니다.";
     case "captureToolMissing":
-      return "원격 PC에 화면 캡쳐 도구(ffmpeg · GStreamer)가 없습니다.";
+      return "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요.";
     case "pinFailuresSinceLastSession":
       return notice.detail
         ? `지난 접속 이후 PIN 입력이 ${notice.detail}회 실패했습니다.`
@@ -473,7 +473,7 @@ function enHostNotice(notice: RemoteHostNotice): string {
         ? `The remote PC switched encoders: ${notice.detail}`
         : "The remote PC switched encoders.";
     case "captureToolMissing":
-      return "The remote PC has no screen capture tool (ffmpeg or GStreamer).";
+      return "The app on the remote PC is out of date — update it.";
     case "pinFailuresSinceLastSession":
       return notice.detail
         ? `PIN entry failed ${notice.detail} times since the last connection.`
@@ -555,7 +555,6 @@ const ko = {
     relayState: koRelayState,
     publicAddressKnown: "공인 주소 확인됨",
     publicAddressUnknown: "공인 주소 확인 안 됨 — 직접 연결이 서지 않고 중계될 수 있습니다",
-    captureToolMissing: "화면 캡쳐 도구를 찾지 못했습니다 — 접속해도 화면이 나오지 않습니다",
     sessionLine: (name: string, permission: RemotePermission, path: RemoteConnectionPath | null) =>
       [`접속 중: ${name}`, koPermission(permission), ...(path ? [koPath(path)] : [])].join(" · "),
     sessionStop: "끊기",
@@ -761,7 +760,6 @@ export const remoteText = defineText(ko, {
       relayState: enRelayState,
       publicAddressKnown: "Public address confirmed",
       publicAddressUnknown: "Public address not confirmed — the connection may be relayed instead of direct",
-      captureToolMissing: "No screen capture tool found — a connection would show no screen",
       sessionLine: (name, permission, path) =>
         [`Connected: ${name}`, enPermission(permission), ...(path ? [enPath(path)] : [])].join(" · "),
       sessionStop: "Disconnect",

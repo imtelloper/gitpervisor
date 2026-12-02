@@ -49,6 +49,8 @@ pub const AVCC_MAX_BYTES: usize = 1024;
 // 내는 것은 그 프로파일이나 10비트 · 4:4:4 픽셀 형식을 따로 청했을 때뿐이고(ffmpeg 8.0 의 `-h encoder=` 옵션 목록), 호스트의 인자는
 // 8비트 4:2:0(nv12 · yuv420p)만 넣으므로 프로파일은 Baseline · Main · High 안이다. 참조 수는 M1b 가 그 후보를 넣을 때 avcC 를 아래
 // 테스트의 벡터에 더해 견준다(넘으면 그 후보의 인자에 `-refs` 를 준다).
+// 지금(N1~N4 — ffmpeg 를 걷어 냈다) 호스트의 인코더는 OpenH264(Constrained Baseline, 참조 1)와 Media Foundation 하드웨어 MFT(NVIDIA
+// 실측 High, 참조 1)다 — 둘 다 이 목록 안이다(DOCS/remote-native-capture-design.md §7 · §8).
 // 이 밖의 프로파일은 디코더마다 SPS 문법 분기가 달라 같은 비트열이 다른 해상도로 읽힌다. 4:4:4 · 고비트 · 참조 16장은 해상도 상한
 // 안에서도 디코더 버퍼를 수십 배로 만든다.
 const AVC_PROFILE_BASELINE: u32 = 66;

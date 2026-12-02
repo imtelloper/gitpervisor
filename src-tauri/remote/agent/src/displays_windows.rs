@@ -1,6 +1,6 @@
 //! Windows 의 디스플레이 열거(DXGI)와 프로세스 DPI 인식 선언(설계서 §6.8).
 //!
-//! ddagrab 의 `output_idx` 는 DXGI 어댑터 안의 출력 번호다. 해상도로도 설정 앱의 디스플레이 번호로도 맞출 수 없다 — 이 개발기는
+//! 캡쳐 원본(`--source dxgi:<어댑터>:<출력>`)은 DXGI 어댑터 · 그 안의 출력 번호다. 해상도로도 설정 앱의 디스플레이 번호로도 맞출 수 없다 — 이 개발기는
 //! 출력 5개 중 둘이 3840×2160 이고 순서가 설정 앱과 다르다(`commands/record.rs` 의 `dxgi_output_index` 가 남긴 교훈). 그래서
 //! DXGI 를 직접 센다. 그 함수는 어댑터 0 만 보지만 여기는 전부 본다: 캡쳐 인자가 어댑터를 고를 수 있다(`capture_args`).
 
@@ -12,9 +12,7 @@ use crate::display_layout::LayoutDisplayOutput;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DxgiDisplayOutput {
     pub(crate) adapter_index: u32,
-    /// 인코더 후보를 거르는 값(`capture_args::windows_capture_encoders_for_adapter`).
-    pub(crate) adapter_vendor_id: u32,
-    /// 그 어댑터 안에서의 번호 = ddagrab `output_idx`.
+    /// 그 어댑터 안에서의 번호(`--source dxgi:<어댑터>:<출력>`).
     pub(crate) output_index: u32,
     /// 가상 데스크톱 위의 자리 — 물리 픽셀(`declare_per_monitor_dpi_awareness` 뒤에 센 것이어야 한다). 입력 좌표 환산
     /// (`gpv_remote_core::pointer`)이 이 사각형을 받는다.
@@ -38,7 +36,7 @@ impl LayoutDisplayOutput for DxgiDisplayOutput {
         self.device_name == other.device_name
     }
 
-    /// ddagrab 인자를 정하는 값.
+    /// 캡쳐 인자(`--source` · `--size`)를 정하는 값.
     fn has_same_capture_source(&self, other: &Self) -> bool {
         (self.adapter_index, self.output_index, self.desktop_rect.width, self.desktop_rect.height) == (other.adapter_index, other.output_index, other.desktop_rect.width, other.desktop_rect.height)
     }
@@ -68,14 +66,6 @@ pub(crate) fn enumerate_dxgi_display_outputs() -> Vec<DxgiDisplayOutput> {
                 break;
             }
         };
-        let adapter_vendor_id = match unsafe { adapter.GetDesc1() } {
-            Ok(description) => description.VendorId,
-            Err(error) => {
-                // 모르는 제조사(0)의 후보는 x264 하나다 — 화면은 잡힌다.
-                agent_log!("display adapter {adapter_index} did not describe itself, so its GPU encoder is not tried: {error}");
-                0
-            }
-        };
         for output_index in 0u32.. {
             let output = match unsafe { adapter.EnumOutputs(output_index) } {
                 Ok(output) => output,
@@ -100,14 +90,14 @@ pub(crate) fn enumerate_dxgi_display_outputs() -> Vec<DxgiDisplayOutput> {
                 continue;
             }
             let desktop_rect = DesktopPixelRect { left: area.left, top: area.top, width: width as u32, height: height as u32 };
-            outputs.push(DxgiDisplayOutput { adapter_index, adapter_vendor_id, output_index, desktop_rect, device_name: description.DeviceName });
+            outputs.push(DxgiDisplayOutput { adapter_index, output_index, desktop_rect, device_name: description.DeviceName });
         }
     }
     outputs
 }
 
 /// 이 프로세스가 좌표를 물리 픽셀로 받게 한다. 선언하지 않으면 배율 150% 인 4K 모니터가 2560×1440 으로 보고돼 뷰어에 보낸
-/// 크기 · 캡쳐한 크기(ddagrab 은 언제나 물리 픽셀이다) · 입력 좌표가 서로 어긋난다. 창이나 좌표를 다루는 API 보다
+/// 크기 · 캡쳐한 크기(Desktop Duplication 은 언제나 물리 픽셀이다) · 입력 좌표가 서로 어긋난다. 창이나 좌표를 다루는 API 보다
 /// 먼저 불러야 한다 — 한 번 정해진 뒤에는 바꾸지 못한다.
 pub(crate) fn declare_per_monitor_dpi_awareness() {
     use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -129,7 +119,7 @@ mod tests {
     use gpv_remote_core::wire::RemoteDisplay;
 
     fn output_at(left: i32, top: i32, width: u32, height: u32) -> DxgiDisplayOutput {
-        DxgiDisplayOutput { adapter_index: 0, adapter_vendor_id: 0x10DE, output_index: 0, desktop_rect: DesktopPixelRect { left, top, width, height }, device_name: [0; 32] }
+        DxgiDisplayOutput { adapter_index: 0, output_index: 0, desktop_rect: DesktopPixelRect { left, top, width, height }, device_name: [0; 32] }
     }
 
     #[test]
@@ -189,7 +179,7 @@ mod tests {
         // 출력이 줄었다(내장 패널을 뽑았다): 주 모니터는 자리도 출력 번호도 그대로라 목록만 다시 보낸다
         let fewer = [before[0], display(2, 1, 3840, 11, 3840, 2160)];
         assert_eq!(plan(&before, &fewer, Some(0)), Some(Keep { display_id: 0 }));
-        // 오른쪽 4K 를 잡고 있었다면 그것이 1번 · ddagrab 출력 1 이 됐다 — 새 인자로 다시 띄운다
+        // 오른쪽 4K 를 잡고 있었다면 그것이 1번 · DXGI 출력 1 이 됐다 — 새 인자로 다시 띄운다
         assert_eq!(plan(&before, &fewer, Some(2)), Some(Restart { display_id: 1 }));
         // 잡던 내장 패널이 사라졌다 — 주 모니터로 옮긴다
         assert_eq!(plan(&before, &fewer, Some(1)), Some(Move { display_id: 0 }));
@@ -246,7 +236,7 @@ mod tests {
         println!("  enumerated again in {:?}", again.elapsed());
         assert_eq!(outputs_again, outputs, "the display layout changed while the test ran");
         for output in &outputs {
-            println!("    adapter {} (vendor {:#06x}) output {}: {:?}", output.adapter_index, output.adapter_vendor_id, output.output_index, output.desktop_rect);
+            println!("    adapter {} output {}: {:?}", output.adapter_index, output.output_index, output.desktop_rect);
         }
         if outputs.is_empty() {
             println!("SKIPPED the_real_desktop_has_exactly_one_primary_display: this machine has no display output attached to the desktop");

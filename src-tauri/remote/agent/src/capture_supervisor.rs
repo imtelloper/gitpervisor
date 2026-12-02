@@ -1,4 +1,4 @@
-//! 캡쳐 자식(ffmpeg 등)의 감독 루프(설계서 §6.1, §6.9, §11.4).
+//! 캡쳐 자식(도우미 자신의 `--capture` — `native_capture`)의 감독 루프(설계서 §6.1, §6.9, §11.4).
 //!
 //! 자식은 **수명이 프로세스와 같은 전용 스레드 하나**에서만 스폰한다. Linux 의 `PR_SET_PDEATHSIG` 는 부모 프로세스가
 //! 아니라 자식을 만든 **스레드**가 끝날 때 발화한다 — 잠깐 사는 스레드에서 띄우면 그 스레드가 사라지는 순간 캡쳐가
@@ -19,6 +19,7 @@ use gpv_remote_core::flv::{FlvError, FlvVideoItem, FlvVideoParser};
 use gpv_remote_core::local_frame::AgentToNetMessage;
 use gpv_remote_core::wire::{RemoteHostNotice, RemoteHostNoticeKind};
 
+use crate::native_capture::{CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED};
 use crate::NetFrameWriter;
 
 /// 캡쳐 자식 stdout 을 읽는 조각 크기(M0 스파이크와 같다).
@@ -41,41 +42,9 @@ pub(crate) struct CaptureChildSpec {
     pub(crate) args: Vec<String>,
 }
 
-/// 캡쳐 자식으로 띄우는 실행 파일. 백엔드가 고른다(`DesktopBackend::capture_child_program`) — 한 백엔드의 후보는 전부 같은 것을
-/// 띄우므로 후보마다 싣지 않는다(DOCS/remote-native-capture-design.md §6 D2: OS 마다 ffmpeg 후보를 네이티브와 섞지 않고 통째로 바꾼다).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CaptureChildProgram {
-    /// GUI 가 `--capture-tool` 로 넘긴 ffmpeg — Windows · X11 의 후보(N2 · N3 에서 없어진다).
-    CaptureTool,
-    /// 도우미 자신의 `--capture` 모드(`native_capture`). 지금은 가짜 모드만 — N2 부터 Windows 가 쓴다.
-    #[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
-    ThisAgent,
-}
-
-/// `CaptureChildProgram` 이 가리키는 경로들. None 인 것을 띄워야 하면 세션 가드가 `CaptureToolMissing` 을 알린다.
-pub(crate) struct CaptureChildPrograms {
-    pub(crate) capture_tool: Option<PathBuf>,
-    /// `current_exe()` — 시작할 때 한 번 읽는다.
-    pub(crate) this_agent: Option<PathBuf>,
-}
-
-impl CaptureChildPrograms {
-    /// 아무것도 띄우지 않는다 — 캡쳐 자식 없이 세션을 재는 테스트.
-    #[cfg(test)]
-    pub(crate) fn none() -> Self {
-        Self { capture_tool: None, this_agent: None }
-    }
-
-    pub(crate) fn path_of(&self, program: CaptureChildProgram) -> Option<PathBuf> {
-        match program {
-            CaptureChildProgram::CaptureTool => self.capture_tool.clone(),
-            CaptureChildProgram::ThisAgent => self.this_agent.clone(),
-        }
-    }
-}
-
 pub(crate) struct CaptureRequest {
-    pub(crate) tool: PathBuf,
+    /// 띄울 실행 파일 — 도우미 자신(`current_exe()`, 시작할 때 한 번 읽는다). None 이면 못 읽었다: 띄우지 못한 것과 같이 캡쳐를 포기한다.
+    pub(crate) program: Option<PathBuf>,
     /// 시도 순서대로(§6.2).
     pub(crate) candidates: Vec<CaptureChildSpec>,
 }
@@ -232,11 +201,15 @@ impl CaptureSupervision {
         let code = child.reap(exit_grace);
         self.net.send_message(&AgentToNetMessage::CaptureExited { code });
         let Some(wanted) = &mut self.wanted else { return };
-        // 화면 보호기 · UAC 동안 ddagrab 은 인코더와 상관없이 바로 끝난다. 이것을 실패로 세면 nvenc → x264 로 내려가고 끝내 세션을
-        // 끊는다(2026-11-30 실측) — 후보를 그대로 두고 데스크톱이 돌아오기를 기다린다.
-        if (self.desktop_is_elsewhere)() {
+        // 화면 보호기 · UAC 동안 캡쳐는 인코더와 상관없이 바로 끝난다. 이것을 실패로 세면 하드웨어 → 소프트웨어로 내려가고 끝내 세션을
+        // 끊는다(2026-11-30 ffmpeg 실측) — 후보를 그대로 두고 데스크톱이 돌아오기를 기다린다. `--capture` 자식은 원본 탓인 끝을 종료
+        // 코드로 직접 말한다(접근 거부 · 모드 변경) — 입력 데스크톱을 다시 재기 전에 끝나도 같은 취급이다.
+        let source_was_the_cause = matches!(code, Some(CAPTURE_EXIT_SOURCE_ACCESS_DENIED | CAPTURE_EXIT_SOURCE_CHANGED));
+        if source_was_the_cause || (self.desktop_is_elsewhere)() {
             if !wanted.waiting_for_desktop {
-                agent_log!("capture stopped while the input desktop is not the user's (screen saver, UAC or lock); retrying the same encoder until it returns");
+                agent_log!(
+                    "capture stopped (exit code {code:?}) because the screen is not available (screen saver, UAC, lock or a mode change); retrying the same encoder until it returns"
+                );
                 wanted.waiting_for_desktop = true;
             }
             self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(CAPTURE_DESKTOP_RETRY_MS) };
@@ -250,13 +223,13 @@ impl CaptureSupervision {
                 self.net.send_message(&AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail }));
                 self.launch_current_candidate();
             }
-            EncoderFallbackStep::EndSession => self.give_up(),
+            EncoderFallbackStep::EndSession => self.give_up("the last encoder candidate kept failing"),
         }
     }
 
-    fn give_up(&mut self) {
+    fn give_up(&mut self, why: &str) {
         if let Some(wanted) = self.wanted.take() {
-            agent_log!("capture gave up: the last encoder candidate kept failing");
+            agent_log!("capture gave up: {why}");
             (self.on_gave_up)(wanted.request_id);
         }
     }
@@ -264,22 +237,24 @@ impl CaptureSupervision {
     fn launch_current_candidate(&mut self) {
         let Some(wanted) = &self.wanted else { return };
         let Some(spec) = wanted.request.candidates.get(wanted.fallback.candidate()) else {
-            return self.give_up();
+            return self.give_up("no encoder candidate is left");
         };
         let run = self.next_run;
         self.next_run += 1;
-        match RunningCaptureChild::spawn(&wanted.request.tool, spec, run, self.net.clone(), self.events.clone()) {
+        let spawned = match &wanted.request.program {
+            Some(program) => RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display())),
+            None => Err("this agent's own path could not be read at startup, so it cannot start its capture child".to_string()),
+        };
+        match spawned {
             Ok(child) => {
                 let first_frame_deadline = Some(Instant::now() + Duration::from_millis(ENCODER_FIRST_FRAME_TIMEOUT_MS));
                 self.phase = CapturePhase::Running { child, first_frame_deadline };
             }
-            Err(error) => {
-                agent_log!("capture tool {} did not start: {error}", wanted.request.tool.display());
-                // 실행 파일이 없거나 못 띄우는 것은 다시 해도 같고 인코더 탓도 아니다 — 재시도·다음 후보 없이 알리고 멈춘다.
-                self.net.send_message(&AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: None }));
+            Err(problem) => {
+                // 도우미 자신을 못 띄우는 것은 다시 해도 같고 인코더 탓도 아니다 — 재시도 · 다음 후보 없이 포기한다(세션은 captureFailed).
                 self.net.send_message(&AgentToNetMessage::CaptureExited { code: None });
-                self.wanted = None;
                 self.phase = CapturePhase::Idle;
+                self.give_up(&problem);
             }
         }
     }
@@ -292,8 +267,8 @@ struct RunningCaptureChild {
 }
 
 impl RunningCaptureChild {
-    fn spawn(tool: &Path, spec: &CaptureChildSpec, run: u64, net: NetFrameWriter, events: mpsc::Sender<CaptureSupervisorEvent>) -> io::Result<Self> {
-        let child = capture_child_command(tool, &spec.args).spawn()?;
+    fn spawn(program: &Path, spec: &CaptureChildSpec, run: u64, net: NetFrameWriter, events: mpsc::Sender<CaptureSupervisorEvent>) -> io::Result<Self> {
+        let child = capture_child_command(program, &spec.args).spawn()?;
         agent_log!("capture child spawned pid={} encoder={}", child.id(), spec.encoder_name);
         #[cfg(test)]
         LAST_SPAWNED_CAPTURE_CHILD_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
@@ -347,8 +322,8 @@ impl Drop for RunningCaptureChild {
     }
 }
 
-fn capture_child_command(tool: &Path, args: &[String]) -> Command {
-    let mut command = Command::new(tool);
+fn capture_child_command(program: &Path, args: &[String]) -> Command {
+    let mut command = Command::new(program);
     // stderr 는 물려준다 — 인코더가 왜 안 열렸는지(드라이버 DLL 없음 등)가 도우미 로그에 남는다. 화면 내용은 stdout 으로만 간다.
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
     #[cfg(windows)]
@@ -492,15 +467,15 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_tool_that_keeps_exiting_falls_back_then_gives_up() {
+    fn a_capture_child_that_keeps_exiting_falls_back_then_gives_up() {
         let (net, written) = memory_net_writer();
         let (gave_up, wait_gave_up) = mpsc::channel();
         let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
-        // 이 테스트 바이너리 자신을 캡쳐 도구로 쓴다: 모르는 옵션이라 프레임을 한 장도 못 내고 곧바로 끝난다.
-        let dying_tool = std::env::current_exe().unwrap();
+        // 이 테스트 바이너리 자신을 캡쳐 자식으로 쓴다: 모르는 옵션이라 프레임을 한 장도 못 내고 곧바로 끝난다.
+        let dying_child = std::env::current_exe().unwrap();
         let dying_spec = |encoder_name| CaptureChildSpec { encoder_name, args: vec!["--gpv-not-a-libtest-option".to_string()] };
         let started = Instant::now();
-        let request_id = supervisor.start(CaptureRequest { tool: dying_tool, candidates: vec![dying_spec("first"), dying_spec("second")] });
+        let request_id = supervisor.start(CaptureRequest { program: Some(dying_child), candidates: vec![dying_spec("first"), dying_spec("second")] });
 
         assert_eq!(wait_gave_up.recv_timeout(Duration::from_secs(60)), Ok(request_id));
         // 둘째(마지막) 후보의 재시도 백오프 200 + 500 + 1000 + 2000ms 를 다 거쳤다
@@ -523,9 +498,9 @@ mod tests {
     fn a_capture_that_ends_while_the_desktop_is_elsewhere_keeps_its_encoder_and_waits() {
         let (net, written) = memory_net_writer();
         let mut supervisor = CaptureSupervisor::spawn_thread(net, || true, |_| panic!("a screen saver is not an encoder failure")).unwrap();
-        let dying_tool = std::env::current_exe().unwrap();
+        let dying_child = std::env::current_exe().unwrap();
         let dying_spec = |encoder_name| CaptureChildSpec { encoder_name, args: vec!["--gpv-not-a-libtest-option".to_string()] };
-        supervisor.start(CaptureRequest { tool: dying_tool, candidates: vec![dying_spec("first"), dying_spec("second")] });
+        supervisor.start(CaptureRequest { program: Some(dying_child), candidates: vec![dying_spec("first"), dying_spec("second")] });
         // 실패로 셌다면 이 사이에 후보를 넘기고(알림) 백오프 끝에 포기했다(3.7초)
         std::thread::sleep(Duration::from_millis(4_500));
         supervisor.stop_and_wait();
@@ -537,23 +512,61 @@ mod tests {
         assert!(messages.len() >= 3, "{messages:?}");
     }
 
+    /// 이 테스트 바이너리를 캡쳐 자식으로 띄우면(`stand_in_exiting_with`) 이 시험 하나만 돌고, 인자에 실린 `STAND_IN_EXIT_PREFIX<N>` 의
+    /// N 으로 끝난다 — libtest 는 이름 거르개를 여럿 받으므로 그 낱말은 아무 시험도 고르지 않는 둘째 거르개로 실린다. 보통 실행에서는
+    /// 그런 인자가 없어 아무것도 하지 않는다.
     #[test]
-    fn a_missing_capture_tool_is_reported_once_and_not_retried() {
-        let (net, written) = memory_net_writer();
-        let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, |_| panic!("a tool that never started is not an encoder failure")).unwrap();
-        let missing_tool = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-tool");
-        supervisor.start(CaptureRequest { tool: missing_tool, candidates: vec![CaptureChildSpec { encoder_name: "any", args: Vec::new() }] });
-        // 정지 확인이 돌아왔으면 감독 스레드는 앞선 Start 를 이미 처리했다
-        supervisor.stop_and_wait();
-        std::thread::sleep(Duration::from_millis(300));
-        supervisor.stop_and_wait();
-        assert_eq!(
-            written_net_frames(&written),
-            [
-                WrittenNetFrame::Message(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: None })),
-                WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None }),
-            ]
-        );
+    fn capture_child_stand_in_exits_with_the_code_it_was_given() {
+        if let Some(code) = std::env::args().find_map(|arg| arg.strip_prefix(STAND_IN_EXIT_PREFIX)?.parse::<i32>().ok()) {
+            std::process::exit(code);
+        }
+    }
+
+    const STAND_IN_EXIT_PREFIX: &str = "gpv-capture-stand-in-exit-";
+
+    fn stand_in_exiting_with(encoder_name: &'static str, code: i32) -> CaptureChildSpec {
+        let args = ["--exact", "capture_supervisor::tests::capture_child_stand_in_exits_with_the_code_it_was_given", &format!("{STAND_IN_EXIT_PREFIX}{code}")];
+        CaptureChildSpec { encoder_name, args: args.map(str::to_string).to_vec() }
+    }
+
+    #[test]
+    fn a_capture_that_ends_because_its_screen_is_unavailable_keeps_its_encoder_and_waits() {
+        for code in [CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED] {
+            let (net, written) = memory_net_writer();
+            // 입력 데스크톱은 사용자 것이다 — 원본이 거부된 것은 자식의 종료 코드로만 안다
+            let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, |_| panic!("an unavailable screen is not an encoder failure")).unwrap();
+            let program = Some(std::env::current_exe().unwrap());
+            supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("hardware", code), stand_in_exiting_with("software", code)] });
+            // 인코더 탓으로 셌다면 첫 실행 뒤 곧바로 둘째 후보로 넘어간다(알림) — 하드웨어에서 소프트웨어로 잘못 내려앉는다
+            std::thread::sleep(Duration::from_millis(2_500));
+            supervisor.stop_and_wait();
+
+            let written = written_net_frames(&written);
+            let messages = exited_frames(&written);
+            let by_itself = messages.iter().take_while(|message| matches!(message, AgentToNetMessage::CaptureExited { code: Some(exit) } if *exit == code)).count();
+            // 정지가 돌던 자식을 거뒀으면 마지막 하나는 code: None 이다 — 그 밖의 것(후보를 넘긴 알림)이 끼면 안 된다
+            let stop = &messages[by_itself..];
+            assert!(by_itself >= 2 && stop.len() <= 1 && stop.iter().all(|message| **message == AgentToNetMessage::CaptureExited { code: None }), "exit code {code}: {messages:?}");
+        }
+    }
+
+    #[test]
+    fn a_capture_child_that_cannot_start_gives_up_at_once_without_retrying_or_falling_back() {
+        // 없는 실행 파일 · 도우미 자신의 경로를 못 읽은 시작
+        let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
+        for program in [Some(missing_child), None] {
+            let (net, written) = memory_net_writer();
+            let (gave_up, wait_gave_up) = mpsc::channel();
+            let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
+            let candidates = vec![CaptureChildSpec { encoder_name: "first", args: Vec::new() }, CaptureChildSpec { encoder_name: "second", args: Vec::new() }];
+            let request_id = supervisor.start(CaptureRequest { program: program.clone(), candidates });
+            assert_eq!(wait_gave_up.recv_timeout(Duration::from_secs(5)), Ok(request_id), "{program:?}");
+            std::thread::sleep(Duration::from_millis(300));
+            supervisor.stop_and_wait();
+            // 뷰어에 알릴 것(옛 captureToolMissing · encoderFallback)은 없다 — 세션이 captureFailed 로 끝나며 그것이 사유다
+            assert_eq!(written_net_frames(&written), [WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None })], "{program:?}");
+            assert!(wait_gave_up.try_recv().is_err(), "{program:?}: given up twice");
+        }
     }
 
     /// 실제 캡쳐 한 번이 남기는 것 — 숫자뿐이다. 프레임은 이 프로세스의 메모리에 있다가 버려진다(디스크에 쓰지 않는다).
@@ -605,7 +618,7 @@ mod tests {
 
     /// 감독 루프로 실제 화면을 `capture_for` 동안 잡고, 뷰어 net 이 스트림에 거는 검사와 자식 정리를 단언한 뒤 통계를 돌려준다.
     #[cfg(windows)]
-    fn capture_the_real_screen(tool: &Path, candidates: Vec<CaptureChildSpec>, capture_for: Duration) -> RealCaptureStatistics {
+    fn capture_the_real_screen(program: &Path, candidates: Vec<CaptureChildSpec>, capture_for: Duration) -> RealCaptureStatistics {
         use gpv_remote_core::avc::{avc_codec_string, avc_stream_shape, check_avcc_frame_carries_no_parameter_sets};
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -617,7 +630,7 @@ mod tests {
         let (gave_up, wait_gave_up) = mpsc::channel();
         let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
         let started = Instant::now();
-        supervisor.start(CaptureRequest { tool: tool.to_path_buf(), candidates });
+        supervisor.start(CaptureRequest { program: Some(program.to_path_buf()), candidates });
         // 5ms 마다 본다 — 적히는 시간은 그만큼 늦을 수 있다.
         let first_frame_after = loop {
             let (runs, _) = written_capture_runs(&written);
@@ -679,43 +692,272 @@ mod tests {
         }
     }
 
-    /// 주 모니터를 품질 단마다, 후보 목록 그대로 한 번 · 마지막 후보(x264)만으로 한 번 잡는다(여섯 번 × 2.5초).
-    /// 화면이 실제로 이 프로세스의 메모리를 지나가므로 평소에는 돌지 않는다: `cargo test -p gpv-remote-agent -- --ignored --nocapture the_real_primary_display`
+    /// 실기 시험이 캡쳐 자식으로 띄울 도우미 실행 파일(`cargo build -p gpv-remote-bins` 의 산출물) — 이 테스트 바이너리는 `--capture` 를
+    /// 받지 못한다(libtest 가 인자를 먼저 읽는다). 소스보다 오래된 exe 를 재면 고치기 전의 코드를 재므로 멈춘다.
+    #[cfg(windows)]
+    fn real_capture_agent_exe() -> PathBuf {
+        let agent = std::env::var_os("GPV_REMOTE_TEST_AGENT").map_or_else(
+            // target/<프로필>/deps/<이 테스트>.exe → target/<프로필>/gitpervisor-remote-agent.exe
+            || std::env::current_exe().unwrap().parent().and_then(Path::parent).unwrap().join("gitpervisor-remote-agent.exe"),
+            PathBuf::from,
+        );
+        let built = std::fs::metadata(&agent)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or_else(|error| panic!("no agent at {} ({error}): run `cargo build -p gpv-remote-bins` first or set GPV_REMOTE_TEST_AGENT", agent.display()));
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for sources in ["agent/src", "core/src"] {
+            for entry in std::fs::read_dir(crates.join(sources)).unwrap() {
+                let path = entry.unwrap().path();
+                let modified = std::fs::metadata(&path).and_then(|metadata| metadata.modified()).unwrap();
+                assert!(modified <= built, "{} is newer than {}: run `cargo build -p gpv-remote-bins` again", path.display(), agent.display());
+            }
+        }
+        agent
+    }
+
+    /// 화면이 바뀌어야 프레임이 나온다(`--capture` 는 안 바뀐 화면을 내지 않는다) — 이 시험이 띄운 작은 창이 15ms 마다 칸 색을 바꾼다.
+    /// 입력은 만들지 않는다: 활성화하지 않는 맨 위 창이고, 놓으면 닫힌다.
+    #[cfg(windows)]
+    struct FlashingTestWindow {
+        window: isize,
+        message_loop: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(windows)]
+    static FLASHING_TEST_WINDOW_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    #[cfg(windows)]
+    unsafe extern "system" fn flashing_test_window_proc(window: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PostQuitMessage, WM_DESTROY, WM_PAINT, WM_TIMER};
+        match message {
+            WM_TIMER => {
+                FLASHING_TEST_WINDOW_TICKS.fetch_add(1, Ordering::Relaxed);
+                InvalidateRect(window, std::ptr::null(), 0);
+                0
+            }
+            WM_PAINT => {
+                let mut paint: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(window, &mut paint);
+                let tick = FLASHING_TEST_WINDOW_TICKS.load(Ordering::Relaxed);
+                // 16×9 칸, 칸마다 다른 색 — 한 색으로 칠하면 인코더에 일이 거의 없다
+                for row in 0..9u32 {
+                    for column in 0..16u32 {
+                        let mut color = tick.wrapping_mul(0x0B2F_53) ^ column.wrapping_mul(0x9E37_79B9) ^ row.wrapping_mul(0x85EB_CA6B);
+                        color ^= color >> 13;
+                        color = color.wrapping_mul(0xC2B2_AE35);
+                        let brush = CreateSolidBrush(color & 0xFF_FFFF);
+                        let cell = RECT { left: (column * 40) as i32, top: (row * 40) as i32, right: ((column + 1) * 40) as i32, bottom: ((row + 1) * 40) as i32 };
+                        FillRect(dc, &cell, brush);
+                        DeleteObject(brush);
+                    }
+                }
+                EndPaint(window, &paint);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(window, message, wparam, lparam),
+        }
+    }
+
+    #[cfg(windows)]
+    impl FlashingTestWindow {
+        /// 가상 데스크톱 좌표 (`left`, `top`)에 640×360.
+        fn show_at(left: i32, top: i32) -> Self {
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, SetTimer, ShowWindow, TranslateMessage, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            };
+            let (created, wait_created) = mpsc::channel();
+            let message_loop = std::thread::spawn(move || unsafe {
+                let instance = GetModuleHandleW(std::ptr::null());
+                let class_name: Vec<u16> = "gpvCaptureTestFlashingWindow\0".encode_utf16().collect();
+                let class = WNDCLASSW { lpfnWndProc: Some(flashing_test_window_proc), hInstance: instance, lpszClassName: class_name.as_ptr(), ..std::mem::zeroed() };
+                RegisterClassW(&class);
+                let window = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_POPUP,
+                    left,
+                    top,
+                    640,
+                    360,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    instance,
+                    std::ptr::null(),
+                );
+                assert!(!window.is_null(), "the flashing test window was not created: {}", io::Error::last_os_error());
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                SetTimer(window, 1, 15, None);
+                created.send(window as isize).expect("the test is waiting for the window");
+                let mut message = std::mem::zeroed();
+                while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            });
+            let window = wait_created.recv().expect("the flashing test window thread ended before making its window");
+            Self { window, message_loop: Some(message_loop) }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for FlashingTestWindow {
+        fn drop(&mut self) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+            unsafe { PostMessageW(self.window as _, WM_CLOSE, 0, 0) };
+            if let Some(message_loop) = self.message_loop.take() {
+                let _ = message_loop.join();
+            }
+        }
+    }
+
+    /// 주 모니터를 품질 단마다, 후보 목록 그대로 한 번 · 소프트웨어 후보(OpenH264)만으로 한 번 잡는다(여섯 번 × 3초) — 띄우는 것은
+    /// 도우미 자신의 `--capture` 다(ffmpeg 없음). 화면이 실제로 이 프로세스의 메모리를 지나가므로 평소에는 돌지 않는다:
+    /// `cargo build -p gpv-remote-bins` 뒤 `cargo test -p gpv-remote-agent -- --ignored --nocapture the_real_primary_display`
     #[cfg(windows)]
     #[test]
     #[ignore = "captures the real screen"]
     fn the_real_primary_display_is_captured_as_flv_the_viewer_accepts() {
+        use crate::capture_args::{capture_frame_size, software_encoder_frame_size};
         use crate::desktop_backend::DesktopBackend;
         use gpv_remote_core::wire::{VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
-        const CAPTURE_FOR: Duration = Duration::from_millis(2_500);
-        const HARDWARE_FPS_BY_RUNG: [usize; 3] = [60, 30, 15];
-        let ffmpeg = std::env::var_os("GPV_REMOTE_TEST_FFMPEG").map_or_else(|| PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"), PathBuf::from);
-        assert!(ffmpeg.is_file(), "no ffmpeg at {} (set GPV_REMOTE_TEST_FFMPEG to its path)", ffmpeg.display());
+        const CAPTURE_FOR: Duration = Duration::from_millis(3_000);
+        const MAX_KBPS_BY_RUNG: [u64; 3] = [8_000, 4_000, 1_500];
+        let agent = real_capture_agent_exe();
         // 세션을 열지 않는다(디스플레이 열거와 캡쳐 인자만 쓴다)
         let mut backend = DesktopBackend::for_this_os();
         let displays = backend.displays();
         let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary display among {displays:?}"));
-        println!("  capturing display {} of {}: {}x{}", primary.id, displays.len(), primary.width, primary.height);
+        println!("  capturing display {} of {}: {}x{} with {}", primary.id, displays.len(), primary.width, primary.height, agent.display());
+        // 주 모니터의 왼쪽 위는 가상 데스크톱의 원점이다
+        let _flashing = FlashingTestWindow::show_at(40, 40);
         let viewer_box = crate::desktop_backend::ViewerCaptureBox { max_width: VIEWER_MAX_WIDTH_DEFAULT, max_height: VIEWER_MAX_HEIGHT_DEFAULT };
         for rung in 0..=2u8 {
-            let software_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box).into_iter().filter(|spec| spec.encoder_name == "libx264").collect();
+            let software_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box).into_iter().filter(|spec| spec.encoder_name == "openh264").collect();
             for candidates in [backend.capture_child_specs(primary.id, rung, viewer_box), software_only] {
                 let candidate_names: Vec<&str> = candidates.iter().map(|spec| spec.encoder_name).collect();
-                let run = capture_the_real_screen(&ffmpeg, candidates, CAPTURE_FOR);
+                let run = capture_the_real_screen(&agent, candidates, CAPTURE_FOR);
+                let streamed_for = CAPTURE_FOR.saturating_sub(run.first_frame_after);
+                let kbps = run.flv_bytes as u64 * 8 / streamed_for.as_millis().max(1) as u64;
                 println!(
-                    "  rung {rung} {candidate_names:?} -> {}: first frame after {:?}, {} frames, {} bytes of FLV, {}x{} {}",
-                    run.adopted_encoder, run.first_frame_after, run.frames, run.flv_bytes, run.picture.0, run.picture.1, run.codec
+                    "  rung {rung} {candidate_names:?} -> {}: first frame after {:?}, {} frames ({:.1} fps), {kbps} kbps, {}x{} {}",
+                    run.adopted_encoder,
+                    run.first_frame_after,
+                    run.frames,
+                    run.frames as f64 / streamed_for.as_secs_f64(),
+                    run.picture.0,
+                    run.picture.1,
+                    run.codec
                 );
-                // 열거한 크기가 물리 픽셀이 아니면(DPI 인식 선언이 빠지면) 여기서 어긋난다 — ddagrab 은 언제나 물리 픽셀을 낸다
-                assert_eq!(run.picture, crate::capture_args::capture_frame_size(primary.width, primary.height, rung, viewer_box), "rung {rung} {}", run.adopted_encoder);
-                // 고정 fps 후보는 화면이 멈춰 있어도 프레임을 낸다 — 첫 프레임 뒤 남은 시간의 절반은 채워야 한다. x264 는 화면이 변할 때만 낸다.
-                let least_frames = if run.adopted_encoder == "libx264" {
-                    1
-                } else {
-                    HARDWARE_FPS_BY_RUNG[usize::from(rung)] * CAPTURE_FOR.saturating_sub(run.first_frame_after).as_millis() as usize / 1_000 / 2
-                };
-                assert!(run.frames >= least_frames.max(1), "rung {rung} {}: {} frames, expected at least {least_frames}", run.adopted_encoder, run.frames);
+                // 열거한 크기가 물리 픽셀이 아니면(DPI 인식 선언이 빠지면) 여기서 어긋난다 — Desktop Duplication 은 언제나 물리 픽셀을 낸다
+                let software = run.adopted_encoder == "openh264";
+                let expected_size = if software { software_encoder_frame_size } else { capture_frame_size }(primary.width, primary.height, rung, viewer_box);
+                assert_eq!(run.picture, expected_size, "rung {rung} {}", run.adopted_encoder);
+                // 감독 루프의 첫 프레임 기한(2초) — 넘기면 실제 세션에서는 다음 후보로 내려간다
+                assert!(run.first_frame_after < Duration::from_millis(ENCODER_FIRST_FRAME_TIMEOUT_MS), "rung {rung} {}: {:?}", run.adopted_encoder, run.first_frame_after);
+                // 창이 계속 바뀌므로 상한 fps 의 1/4 은 넘게 나온다. OpenH264 가 C 판으로 굽혔으면(NASM 실패 — 빌드 스크립트가 조용히 내려간다,
+                // §7 N4) 1440p 가 초당 6장 남짓이라 여기서 빨개진다.
+                let least_fps = f64::from(if software { [30, 30, 15] } else { [60, 30, 15] }[usize::from(rung)]) / 4.0;
+                assert!(run.frames as f64 >= least_fps * streamed_for.as_secs_f64(), "rung {rung} {}: {} frames", run.adopted_encoder, run.frames);
+                let max_kbps = MAX_KBPS_BY_RUNG[usize::from(rung)];
+                assert!(kbps <= max_kbps * 13 / 10, "rung {rung} {}: {kbps} kbps over the {max_kbps} kbps cap", run.adopted_encoder);
             }
         }
+    }
+
+    /// 출하 경로 그대로: `--fake` 없이 띄운 도우미가 PATH 에 ffmpeg 이 없어도 화면을 보낸다(N2 의 목표).
+    /// 보기 전용 · 유인 세션이다 — 입력을 넣지 않고 세션이 끝나도 PC 를 잠그지 않는다. `the_real_primary_display` 와 같이 돌린다.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "captures the real screen"]
+    fn the_real_backend_streams_the_screen_without_ffmpeg_on_its_path() {
+        use gpv_remote_core::local_frame::{
+            decode_local_json_body, encode_local_json_frame, encode_local_version_frame, parse_local_frame_prefix, LocalFrameKind, LocalHandshake, NetToAgentMessage,
+            LOCAL_FRAME_PREFIX_BYTES,
+        };
+        use gpv_remote_core::wire::{RemotePermission, RemoteSessionEndReason};
+        use std::io::Write;
+        let agent = real_capture_agent_exe();
+        let path_without_ffmpeg = std::env::join_paths(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|dir| !dir.join("ffmpeg.exe").is_file())).unwrap();
+        let mut process = Command::new(&agent)
+            .arg("--child")
+            .env("PATH", &path_without_ffmpeg)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap_or_else(|error| panic!("{} did not start: {error}", agent.display()));
+        // 실패로 풀려도 남기지 않는다
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut to_agent = process.stdin.take().unwrap();
+        let mut from_agent = process.stdout.take().unwrap();
+        let _process = KillOnDrop(process);
+        let mut read_frame = || -> (LocalFrameKind, Vec<u8>) {
+            let mut prefix = [0u8; LOCAL_FRAME_PREFIX_BYTES];
+            from_agent.read_exact(&mut prefix).expect("the agent closed its stdout");
+            let (kind, body_len) = parse_local_frame_prefix(prefix).unwrap();
+            let mut body = vec![0u8; body_len];
+            from_agent.read_exact(&mut body).unwrap();
+            (kind, body)
+        };
+        let (_, version) = read_frame();
+        let LocalHandshake::Version { app } = decode_local_json_body(&version).unwrap();
+        let mut send = |frame: Vec<u8>| to_agent.write_all(&frame).and_then(|()| to_agent.flush()).unwrap();
+        send(encode_local_version_frame(&app).unwrap());
+        send(encode_local_json_frame(&NetToAgentMessage::SessionStart { label: "N2 real backend test".into(), permission: RemotePermission::View, unattended: false }).unwrap());
+        let displays = loop {
+            let (kind, body) = read_frame();
+            if let (LocalFrameKind::Json, Ok(AgentToNetMessage::Displays { displays, .. })) = (kind, decode_local_json_body::<AgentToNetMessage>(&body)) {
+                break displays;
+            }
+        };
+        let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary display among {displays:?}"));
+        let _flashing = FlashingTestWindow::show_at(40, 40);
+        let started = Instant::now();
+        send(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160 }).unwrap());
+        let mut parser = FlvVideoParser::new();
+        let mut frames = 0;
+        while frames < 30 {
+            assert!(started.elapsed() < Duration::from_secs(15), "only {frames} frames within 15 s");
+            match read_frame() {
+                (LocalFrameKind::Video, flv) => {
+                    parser.feed(&flv);
+                    while let Some(item) = parser.next_item().unwrap() {
+                        frames += usize::from(matches!(item, FlvVideoItem::Frame { .. }));
+                    }
+                }
+                (LocalFrameKind::Json, body) => {
+                    let message: AgentToNetMessage = decode_local_json_body(&body).unwrap();
+                    // 보안 화면 · 입력 닿음 알림은 끼어도 된다 — 캡쳐 끝 · 세션 끝은 안 된다
+                    assert!(!matches!(message, AgentToNetMessage::CaptureExited { .. } | AgentToNetMessage::SessionEnded { .. }), "{message:?}");
+                }
+            }
+        }
+        println!("  real backend without ffmpeg on PATH: {frames} frames in {:?}", started.elapsed());
+        send(encode_local_json_frame(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }).unwrap());
+        let ended = loop {
+            let (kind, body) = read_frame();
+            if kind == LocalFrameKind::Json {
+                if let Ok(message @ AgentToNetMessage::SessionEnded { .. }) = decode_local_json_body::<AgentToNetMessage>(&body) {
+                    break message;
+                }
+            }
+        };
+        assert_eq!(ended, AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ViewerLeft });
     }
 }

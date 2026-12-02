@@ -8,7 +8,7 @@
 
 use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 
-use crate::capture_supervisor::{CaptureChildProgram, CaptureChildSpec};
+use crate::capture_supervisor::CaptureChildSpec;
 use crate::control_reach::DesktopControlReach;
 
 /// 뷰어가 선언한 상자(`CaptureStart.max_width`/`max_height`). 기본 상자보다 크게 선언해도 기본 상자까지만 쓴다(`capture_args`).
@@ -148,16 +148,6 @@ impl DesktopBackend {
             // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => vec![crate::capture_args::fake_capture_child_spec(viewer_box)],
-        }
-    }
-
-    /// `capture_child_specs` 의 후보를 띄울 실행 파일. Windows · X11 은 N2 · N3 까지 ffmpeg 이고, 가짜는 도우미 자신의 시험 무늬다 —
-    /// 가짜 모드가 화면을 내는 데 ffmpeg 이 필요 없다.
-    pub(crate) fn capture_child_program(&self) -> CaptureChildProgram {
-        match self {
-            #[cfg(feature = "fake-agent")]
-            Self::Fake(_) => CaptureChildProgram::ThisAgent,
-            _ => CaptureChildProgram::CaptureTool,
         }
     }
 
@@ -379,16 +369,13 @@ impl WindowsDesktop {
     }
 }
 
-/// 고른 출력의 어댑터가 정하는 후보 순서대로. 출력이 하나도 없으면 빈 목록이다 — 세션 가드가 `noDisplay` 를 알린다.
+/// 고른 출력의 후보를 시도 순서대로. 출력이 하나도 없으면 빈 목록이다 — 세션 가드가 `noDisplay` 를 알린다.
 #[cfg(windows)]
 fn windows_capture_child_specs(outputs: &[crate::displays_windows::DxgiDisplayOutput], display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
-    use crate::capture_args::{windows_capture_child_args, windows_capture_encoders_for_adapter, WindowsCaptureSource};
+    use crate::capture_args::{windows_capture_child_specs_for_source, WindowsCaptureSource};
     let Some(output) = crate::display_layout::display_output_for_id(outputs, display_id) else { return Vec::new() };
     let source = WindowsCaptureSource { adapter_index: output.adapter_index, output_index: output.output_index, width: output.desktop_rect.width, height: output.desktop_rect.height };
-    windows_capture_encoders_for_adapter(output.adapter_vendor_id)
-        .iter()
-        .map(|encoder| CaptureChildSpec { encoder_name: encoder.encoder_name(), args: windows_capture_child_args(*encoder, &source, rung, viewer_box) })
-        .collect()
+    windows_capture_child_specs_for_source(&source, rung, viewer_box)
 }
 
 /// 가짜 모드(e2e 용): 입력을 주입하지 않고 파일에 JSON Lines 로 적는다. 받은 입력 이벤트는 와이어 모양 그대로 한 줄씩,
@@ -431,32 +418,26 @@ mod windows_tests {
     const DEFAULT_BOX: ViewerCaptureBox = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
 
     #[test]
-    fn capture_candidates_follow_the_chosen_displays_adapter() {
-        let output = |adapter_index, adapter_vendor_id, output_index, left| DxgiDisplayOutput {
+    fn capture_candidates_capture_the_chosen_displays_output() {
+        let output = |adapter_index, output_index, left| DxgiDisplayOutput {
             adapter_index,
-            adapter_vendor_id,
             output_index,
             desktop_rect: DesktopPixelRect { left, top: 0, width: 1920, height: 1080 },
             device_name: [0; 32],
         };
         // 내장 패널은 Intel 이, 외장 모니터 둘은 NVIDIA 가 구동하는 노트북
-        let outputs = [output(0, 0x8086, 0, -1920), output(1, 0x10DE, 0, 0), output(1, 0x10DE, 1, 1920)];
-        let names_and_grab = |display_id| -> Vec<(&'static str, String)> {
+        let outputs = [output(0, 0, -1920), output(1, 0, 0), output(1, 1, 1920)];
+        let names_and_source = |display_id| -> Vec<(&'static str, String)> {
             windows_capture_child_specs(&outputs, display_id, 0, DEFAULT_BOX)
                 .into_iter()
-                .map(|spec| (spec.encoder_name, spec.args.iter().find(|arg| arg.contains("ddagrab=")).cloned().unwrap_or_default()))
+                .map(|spec| (spec.encoder_name, spec.args.windows(2).find(|pair| pair[0] == "--source").map(|pair| pair[1].clone()).unwrap_or_default()))
                 .collect()
         };
-        let on_intel = names_and_grab(0);
-        assert_eq!(on_intel.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["h264_qsv", "libx264"]);
-        assert!(on_intel.iter().all(|(_, grab)| grab.starts_with("ddagrab=output_idx=0:")), "{on_intel:?}");
-        let on_nvidia = names_and_grab(2);
-        assert_eq!(on_nvidia.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["h264_nvenc", "libx264"]);
-        assert!(on_nvidia.iter().all(|(_, grab)| grab.starts_with("ddagrab=output_idx=1:")), "{on_nvidia:?}");
-        // 그 어댑터의 장치를 고르는 인자가 같이 간다
-        assert!(windows_capture_child_specs(&outputs, 2, 0, DEFAULT_BOX).iter().all(|spec| spec.args.iter().any(|arg| arg == "d3d11va=dda:1")));
+        // 제조사와 상관없이 하드웨어 MFT → OpenH264 — MFT 는 자식이 캡쳐 어댑터의 LUID 로 고른다
+        assert_eq!(names_and_source(0), [("h264_mf", "dxgi:0:0".to_string()), ("openh264", "dxgi:0:0".to_string())]);
+        assert_eq!(names_and_source(2), [("h264_mf", "dxgi:1:1".to_string()), ("openh264", "dxgi:1:1".to_string())]);
         // 사라진 번호는 주 모니터(원점의 출력)로 돌아간다
-        assert_eq!(names_and_grab(9), names_and_grab(1));
+        assert_eq!(names_and_source(9), names_and_source(1));
         assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX).is_empty());
     }
 }

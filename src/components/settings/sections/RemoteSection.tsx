@@ -176,7 +176,6 @@ export function RemoteSection() {
                     {t.relayState(s.relay)}
                   </li>
                   <li>{s.publicAddressKnown ? t.publicAddressKnown : t.publicAddressUnknown}</li>
-                  {!s.captureToolFound && <li className="text-warn">{t.captureToolMissing}</li>}
                 </ul>
               )}
               {s.error && <div className="text-[11px] text-warn">{s.error}</div>}

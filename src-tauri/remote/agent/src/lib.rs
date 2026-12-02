@@ -27,12 +27,19 @@ macro_rules! agent_log {
     };
 }
 
-// 인자를 조립할 후보가 있는 빌드에만: 가짜(시험 무늬) · Windows(ddagrab) · Linux X11(x11grab).
+// 인자를 조립할 후보가 있는 빌드에만: 가짜(시험 무늬) · Windows(`--capture` 의 DXGI 원본) · Linux X11(`--capture` 의 X11 원본).
 #[cfg(any(windows, target_os = "linux", feature = "fake-agent"))]
 mod capture_args;
+#[cfg(windows)]
+mod capture_dxgi_windows;
+// 화면이 내보낼 크기보다 클 때의 CPU 축소 — 지금은 X11 원본만 쓴다.
+#[cfg(target_os = "linux")]
+mod capture_frame_scale;
 mod capture_supervisor;
 #[cfg(feature = "fake-agent")]
 mod capture_test_pattern;
+#[cfg(target_os = "linux")]
+mod capture_x11;
 mod control_reach;
 #[cfg(windows)]
 mod control_reach_windows;
@@ -45,9 +52,11 @@ mod display_layout;
 mod displays_windows;
 #[cfg(target_os = "linux")]
 mod displays_x11;
-// N1 에서는 가짜 모드의 시험 무늬만 이 인코더를 쓴다 — Windows 의 소프트웨어 후보(N2) · X11(N3)이 출하 경로에서 쓴다.
-#[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
+// Windows 의 소프트웨어 후보 · X11 · 가짜 모드의 시험 무늬가 쓴다 — macOS 에는 캡쳐 원본이 아직 없다.
+#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 mod h264_openh264;
+#[cfg(windows)]
+mod h264_mf_windows;
 #[cfg(windows)]
 mod inject_windows;
 #[cfg(target_os = "linux")]
@@ -57,7 +66,7 @@ pub mod native_capture;
 mod screen_saver_windows;
 mod session_guard;
 
-use capture_supervisor::{CaptureChildPrograms, CaptureSupervisor};
+use capture_supervisor::CaptureSupervisor;
 use desktop_backend::DesktopBackend;
 use session_guard::{SessionEndTrigger, SessionGuard};
 
@@ -90,7 +99,7 @@ fn write_agent_log(message: std::fmt::Arguments) {
 
 /// `args` 는 실행 파일 이름을 뺀 인자(argv[1..])다. 돌려주는 값이 프로세스 종료 코드다(`AGENT_EXIT_*`).
 ///
-/// `--child [--capture-tool <path>]`: stdin 으로 `NetToAgentMessage` 프레임을 받고 stdout 으로 `AgentToNetMessage`
+/// `--child`: stdin 으로 `NetToAgentMessage` 프레임을 받고 stdout 으로 `AgentToNetMessage`
 /// 프레임과 Video 프레임(캡쳐 자식 stdout 의 FLV 조각 그대로)을 낸다. stdin EOF 면 세션을 정리하고 끝난다.
 /// 피처 `fake-agent` 가 켜진 빌드만 `--fake --fake-input-log <file>` 을 안다.
 ///
@@ -119,6 +128,8 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
         agent_log!("the agent does not run in child mode: {refusal}. An elevated agent would let the remote side control elevated windows — start Gitpervisor without administrator (root) rights");
         return AGENT_EXIT_ELEVATED_TOKEN;
     }
+    // 출하 빌드의 자식 모드에는 고를 것이 없다 — 옵션은 가짜 모드의 기록 파일뿐이다.
+    #[cfg_attr(not(feature = "fake-agent"), allow(unused_variables))]
     let Some(options) = options else { return AGENT_EXIT_OK };
     let (events, incoming) = mpsc::channel();
     let backlog = Arc::new(NetInputBacklog::default());
@@ -143,16 +154,14 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     #[cfg(unix)]
     watch_termination_signals(events.clone());
     post_panics_to_agent_loop(events.clone());
-    let this_agent = std::env::current_exe()
+    let capture_program = std::env::current_exe()
         .inspect_err(|error| agent_log!("this agent's own path could not be read, so `--capture` children cannot start: {error}"))
         .ok();
-    let capture_programs = CaptureChildPrograms { capture_tool: options.capture_tool, this_agent };
-    serve_net_link(app_version, io::stdin(), NetFrameWriter::new(Box::new(io::stdout())), backend, capture_programs, events, incoming, backlog)
+    serve_net_link(app_version, io::stdin(), NetFrameWriter::new(Box::new(io::stdout())), backend, capture_program, events, incoming, backlog)
 }
 
 #[derive(Debug)]
 struct AgentChildOptions {
-    capture_tool: Option<PathBuf>,
     /// Some = 가짜 모드.
     #[cfg(feature = "fake-agent")]
     fake_input_log: Option<PathBuf>,
@@ -185,14 +194,12 @@ fn linux_child_mode_refusal(effective_uid: u32) -> Option<String> {
 /// 모르는 인자는 조용히 넘기지 않는다 — 피처가 꺼진 빌드가 `--fake` 를 받으면 여기서 끝난다.
 fn parse_agent_args(args: &[String]) -> Result<AgentChildOptions, String> {
     let mut child = false;
-    let mut capture_tool = None;
     #[cfg(feature = "fake-agent")]
     let (mut fake, mut fake_input_log) = (false, None);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--child" => child = true,
-            "--capture-tool" => capture_tool = Some(PathBuf::from(rest.next().ok_or("--capture-tool needs a path")?)),
             #[cfg(feature = "fake-agent")]
             "--fake" => fake = true,
             #[cfg(feature = "fake-agent")]
@@ -208,7 +215,6 @@ fn parse_agent_args(args: &[String]) -> Result<AgentChildOptions, String> {
         return Err("--fake and --fake-input-log go together".to_string());
     }
     Ok(AgentChildOptions {
-        capture_tool,
         #[cfg(feature = "fake-agent")]
         fake_input_log,
     })
@@ -294,7 +300,7 @@ fn serve_net_link(
     net_input: impl Read + Send + 'static,
     net: NetFrameWriter,
     backend: DesktopBackend,
-    capture_programs: CaptureChildPrograms,
+    capture_program: Option<PathBuf>,
     events: mpsc::Sender<AgentLoopEvent>,
     incoming: mpsc::Receiver<AgentLoopEvent>,
     backlog: Arc<NetInputBacklog>,
@@ -327,7 +333,7 @@ fn serve_net_link(
         return AGENT_EXIT_STARTUP_FAILED;
     }
 
-    let mut guard = SessionGuard::new(backend, capture, capture_programs, net);
+    let mut guard = SessionGuard::new(backend, capture, capture_program, net);
     match catch_unwind(AssertUnwindSafe(|| run_agent_event_loop(&mut guard, &incoming, &backlog))) {
         Ok(exit_code) => exit_code,
         Err(_) => {
@@ -595,7 +601,7 @@ mod tests {
     fn serve_net_bytes(our_version: &str, net_bytes: Vec<u8>, backend: DesktopBackend) -> (i32, Vec<WrittenNetFrame>) {
         let (net, written) = memory_net_writer();
         let (events, incoming) = mpsc::channel();
-        let exit_code = serve_net_link(our_version, io::Cursor::new(net_bytes), net, backend, CaptureChildPrograms::none(), events, incoming, Arc::new(NetInputBacklog::default()));
+        let exit_code = serve_net_link(our_version, io::Cursor::new(net_bytes), net, backend, None, events, incoming, Arc::new(NetInputBacklog::default()));
         (exit_code, written_net_frames(&written))
     }
 
@@ -604,7 +610,7 @@ mod tests {
     fn run_net_messages_in_order(messages: Vec<NetToAgentMessage>, backend: DesktopBackend) -> (i32, Vec<WrittenNetFrame>) {
         let (net, written) = memory_net_writer();
         let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
-        let mut guard = SessionGuard::new(backend, capture, CaptureChildPrograms::none(), net);
+        let mut guard = SessionGuard::new(backend, capture, None, net);
         let (events, incoming) = mpsc::channel();
         for message in messages {
             events.send(AgentLoopEvent::FromNet(message)).unwrap();
@@ -625,11 +631,11 @@ mod tests {
     #[test]
     fn arguments_are_parsed_strictly() {
         let parse = |args: &[&str]| parse_agent_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
-        assert_eq!(parse(&["--child"]).unwrap().capture_tool, None);
-        assert_eq!(parse(&["--child", "--capture-tool", "C:/ffmpeg/bin/ffmpeg.exe"]).unwrap().capture_tool, Some(PathBuf::from("C:/ffmpeg/bin/ffmpeg.exe")));
+        assert!(parse(&["--child"]).is_ok());
         assert_eq!(parse(&[]).unwrap_err(), "expected --child");
         assert_eq!(parse(&["--child", "--launcher"]).unwrap_err(), "unknown argument: --launcher");
-        assert_eq!(parse(&["--child", "--capture-tool"]).unwrap_err(), "--capture-tool needs a path");
+        // 옛 GUI 가 넘기던 ffmpeg 경로(N4 에서 없어졌다)도 모르는 인자다 — 앱과 도우미는 같은 버전으로만 짝을 이룬다
+        assert_eq!(parse(&["--child", "--capture-tool", "C:/ffmpeg/bin/ffmpeg.exe"]).unwrap_err(), "unknown argument: --capture-tool");
         // 토큰 검사는 그 인자 하나일 때만의 모드다 — 자식 모드의 인자와 섞이면 모르는 인자다
         assert_eq!(parse(&["--child", AGENT_ELEVATED_TOKEN_CHECK_ARG]).unwrap_err(), "unknown argument: --elevated-token-check");
         assert_eq!(run_remote_agent("0.0.0", vec![AGENT_ELEVATED_TOKEN_CHECK_ARG.to_string(), "--child".to_string()]), AGENT_EXIT_BAD_ARGS);
@@ -746,8 +752,7 @@ mod tests {
                     displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }],
                     capture_display_id: None,
                 }),
-                // 띄울 실행 파일(도우미 자신)을 주지 않았다
-                notice(RemoteHostNoticeKind::CaptureToolMissing),
+                // 띄울 실행 파일(도우미 자신)을 주지 않았다 — 캡쳐 감독이 포기한다(이 시험의 포기 통보는 버린다), 알림은 없다
                 WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None }),
                 WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ViewerLeft }),
             ]
@@ -781,7 +786,7 @@ mod tests {
             let input_log = TempFakeInputLog::new(&format!("loop-ending-{index}"));
             let (net, written) = memory_net_writer();
             let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
-            let mut guard = SessionGuard::new(fake_backend(&input_log), capture, CaptureChildPrograms::none(), net);
+            let mut guard = SessionGuard::new(fake_backend(&input_log), capture, None, net);
             let (events, incoming) = mpsc::channel();
             let session_start = NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: true };
             for event in [
@@ -813,7 +818,7 @@ mod tests {
         let input_log = TempFakeInputLog::new("end-overtakes-backlog");
         let (net, written) = memory_net_writer();
         let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
-        let mut guard = SessionGuard::new(fake_backend(&input_log), capture, CaptureChildPrograms::none(), net);
+        let mut guard = SessionGuard::new(fake_backend(&input_log), capture, None, net);
         let inject = |code: &str| NetToAgentMessage::Inject { events: Redacted::new(vec![key(code, true)]) };
         // 끝이 오기 전에 처리된 것: 세션이 열렸고 Ctrl 이 눌려 있다
         guard.on_net_message(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false });
@@ -857,7 +862,7 @@ mod tests {
         );
         let displays = || WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }], capture_display_id: None });
         let ended = |reason| WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason });
-        // CaptureStart 가 돌았으면 CaptureToolMissing · CaptureExited 가 끼어 있다
+        // CaptureStart 가 돌았으면 CaptureExited 가 끼어 있다
         assert_eq!(written_net_frames(&written), [displays(), ended(RemoteSessionEndReason::ViewerLeft), displays(), ended(RemoteSessionEndReason::ConnectionLost)]);
     }
 
@@ -873,7 +878,7 @@ mod tests {
             fake.control_reach = control_reach::DesktopControlReach::ElevatedWindowInFront;
             let (net, written) = memory_net_writer();
             let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
-            let mut guard = SessionGuard::new(DesktopBackend::Fake(fake), capture, CaptureChildPrograms::none(), net);
+            let mut guard = SessionGuard::new(DesktopBackend::Fake(fake), capture, None, net);
             let (events, incoming) = mpsc::channel();
             events.send(AgentLoopEvent::FromNet(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false })).unwrap();
             let feeder_written = Arc::clone(&written);

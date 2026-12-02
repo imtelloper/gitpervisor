@@ -1,6 +1,6 @@
 //! X11 의 디스플레이 연결과 모니터 열거(RandR 1.5 `GetMonitors` — 설계서 §6.8 의 Linux X11 판).
 //!
-//! 좌표는 루트 창의 픽셀이다. x11grab 의 `+x,y` 와 XTEST 의 절대 이동이 같은 좌표를 받는다 — Windows 의 DPI
+//! 좌표는 루트 창의 픽셀이다. 캡쳐(`--source x11:<x>,<y>,…`)와 XTEST 의 절대 이동이 같은 좌표를 받는다 — Windows 의 DPI
 //! 가상화 같은 갈림이 없다.
 
 use gpv_remote_core::pointer::DesktopPixelRect;
@@ -16,7 +16,7 @@ use crate::display_layout::LayoutDisplayOutput;
 pub(crate) struct X11DisplayConnection {
     pub(crate) conn: RustConnection,
     pub(crate) root: u32,
-    /// `$DISPLAY` 그대로(`:0`) — 로그와 x11grab 의 입력 이름에 쓴다.
+    /// `$DISPLAY` 그대로(`:0`) — 로그에 쓴다.
     pub(crate) display_name: String,
     /// RandR 1.5 의 `GetMonitors` 를 쓸 수 있는가. 없으면 루트 창 전체를 모니터 하나로 본다.
     randr_monitors: bool,
@@ -81,7 +81,7 @@ impl LayoutDisplayOutput for X11DisplayMonitor {
         self.name_atom == other.name_atom
     }
 
-    /// x11grab 인자를 정하는 것은 자리와 크기다.
+    /// 캡쳐 인자(`--source x11:`)를 정하는 것은 자리와 크기다.
     fn has_same_capture_source(&self, other: &Self) -> bool {
         self.root_rect == other.root_rect
     }
@@ -163,7 +163,7 @@ pub(crate) mod tests {
     fn a_layout_change_follows_the_monitor_by_its_name() {
         use DisplayChangeCapture::{Keep, Move, Restart};
         let before = x11_monitors_from_randr(&[randr_monitor(501, true, 0, 0, 1920, 1080), randr_monitor(502, false, 1920, 0, 2560, 1440)]);
-        // 왼쪽 모니터를 뽑아 오른쪽이 원점으로 왔다 — 같은 이름이지만 x11grab 의 자리가 바뀌었다
+        // 왼쪽 모니터를 뽑아 오른쪽이 원점으로 왔다 — 같은 이름이지만 캡쳐의 자리가 바뀌었다
         let unplugged = x11_monitors_from_randr(&[randr_monitor(502, true, 0, 0, 2560, 1440)]);
         assert_eq!(plan_display_change(&before, &unplugged, Some(&before[1])).map(|change| change.capture), Some(Restart { display_id: 0 }));
         assert_eq!(plan_display_change(&before, &unplugged, Some(&before[0])).map(|change| change.capture), Some(Move { display_id: 0 }));

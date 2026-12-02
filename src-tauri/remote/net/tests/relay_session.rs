@@ -162,7 +162,7 @@ impl HostGui {
     async fn start(state_dir: &Path, relay: HostRelayOverride, agent_launcher: HostAgentLauncher) -> Self {
         let (mut to_net, net_reader) = pipe();
         let (net_writer, mut from_net) = pipe();
-        let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: state_dir.to_path_buf(), capture_tool: None, agent_launcher, relay_override: Some(relay) };
+        let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: state_dir.to_path_buf(), agent_launcher, relay_override: Some(relay) };
         let net = tokio::spawn(run_host_net(options, net_reader, net_writer));
         within("the host GUI link version exchange", open_local_link(&mut from_net, &mut to_net, APP_VERSION)).await.unwrap();
         Self { to_net: Some(to_net), from_net, next_id: 0, events: VecDeque::new(), net }
@@ -776,10 +776,10 @@ async fn a_session_whose_agent_gives_up_or_dies_ends_as_capture_failed() {
     let mut paired = PairedHost::start("agent-fail", true).await;
     // 도우미가 스스로 세션을 끝냈다(마지막 인코더 후보까지 실패 — §6.9): 사유가 뷰어에 가고, net 은 다시 묻지 않고 링크만 닫는다
     let (mut viewer, mut agent, _session) = paired.session(RemotePermission::View, RemoteApprovalDecision::View).await;
-    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: None })).await;
+    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("openh264".into()) })).await;
     agent.send(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::CaptureFailed }).await;
     assert_eq!(agent.next().await, None);
-    assert!(matches!(viewer.next().await, ViewerOutput::Message(ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: None }))));
+    assert!(matches!(viewer.next().await, ViewerOutput::Message(ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some(ref detail) })) if detail == "openh264"));
     assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::CaptureFailed });
     paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
 
@@ -1131,7 +1131,7 @@ async fn local_links_with_another_app_version_are_not_served() {
     let (launcher, _agents) = fake_agent_launcher();
     let (mut to_net, net_reader) = pipe();
     let (net_writer, _from_net) = pipe();
-    let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: dir.0.join("remote-host"), capture_tool: None, agent_launcher: launcher, relay_override: Some(relay.host_override()) };
+    let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: dir.0.join("remote-host"), agent_launcher: launcher, relay_override: Some(relay.host_override()) };
     let host = tokio::spawn(run_host_net(options, net_reader, net_writer));
     write_frame_bytes(&mut to_net, &encode_local_version_frame("0.0.1-other").unwrap()).await.unwrap();
     assert_eq!(within("the host net to exit", host).await.unwrap(), REMOTE_NET_EXIT_VERSION_MISMATCH);

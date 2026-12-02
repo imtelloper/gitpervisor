@@ -26,11 +26,25 @@ openh264 = "0.9"
 # UI_Input_KeyboardAndMouse = SendInput(inject_windows.rs). UI_WindowsAndMessaging = 전경 창 · 마우스 버튼 바뀜 설정 조회.
 # System_StationsAndDesktops = OpenInputDesktop(control_reach_windows.rs — UAC · 잠금 화면 감지) · 화면 보호기 데스크톱(screen_saver_windows.rs). System_Power = 세션 중 화면 유지 요청. 토큰 무결성 수준은 Security · Threading 에 있다.
 # 실제 주입 시험(inject_windows.rs 의 #[ignore])의 창: Graphics_Gdi = WNDCLASSW 의 필드 타입 · System_LibraryLoader = 모듈 핸들.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# System_RemoteDesktop = 세션의 잠김 표시(capture_dxgi_windows.rs — 잠금 화면은 입력 데스크톱을 바꾸지 않는다).
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 # DXGI 는 COM 이라 windows-sys 로는 못 부른다(인터페이스가 맨 포인터다). 메인 패키지가 같은 일(commands/record.rs 의
-# dxgi_output_index)에 쓰는 0.61 을 그대로 쓴다 — Cargo.lock 에 새 크레이트가 생기지 않는다. 쓰는 곳은 displays_windows.rs 하나:
-# 디스플레이 열거(ddagrab 의 output_idx · 어댑터 VendorId · 가상 데스크톱 좌표). Graphics_Gdi 는 DXGI_OUTPUT_DESC 의 HMONITOR 타입.
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
+# dxgi_output_index)에 쓰는 0.61 을 그대로 쓴다 — Cargo.lock 에 새 크레이트가 생기지 않는다. 쓰는 곳: displays_windows.rs(디스플레이
+# 열거 — 어댑터 · 출력 번호 · 가상 데스크톱 좌표. Graphics_Gdi 는 DXGI_OUTPUT_DESC 의 HMONITOR 타입), `--capture` 의 Windows 원본
+# capture_dxgi_windows.rs(Desktop Duplication · Direct3D11 비디오 프로세서)와 하드웨어 인코더 h264_mf_windows.rs(Media Foundation MFT —
+# System_Com 은 COM 초기화, System_Variant · System_Ole 은 ICodecAPI 의 VARIANT 값).
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
 
 # 실제 주입 시험(inject_windows.rs 의 #[ignore])이 툴바 [한/영] 뒤 시험 창의 IME 변환 모드가 바뀌었는지 읽는다 — 시험에서만 쓴다.
 [target.'cfg(windows)'.dev-dependencies]
@@ -39,10 +53,11 @@ windows-sys = { version = "0.59", features = ["Win32_UI_Input_Ime"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# X11 호스트(설계서 §6 · §7 의 Linux X11 행): RandR 1.5 모니터 열거 · XTEST 입력 주입 · 화면 보호기 걷기. 순수 Rust 연결이라
-# libxcb 를 링크하지 않는다. 메인 패키지의 의존성(arboard · global-hotkey)이 이미 쓰는 0.13.2 라 Cargo.lock 에 새 크레이트가 생기지 않는다.
+# X11 호스트(설계서 §6 · §7 의 Linux X11 행): RandR 1.5 모니터 열거 · XTEST 입력 주입 · 화면 보호기 걷기, `--capture` 의 X11 원본
+# (capture_x11.rs — MIT-SHM 긁기 · XFixes 커서). 순수 Rust 연결이라 libxcb 를 링크하지 않는다. 메인 패키지의 의존성(arboard ·
+# global-hotkey)이 이미 쓰는 0.13.2 라 Cargo.lock 에 새 크레이트가 생기지 않는다(피처는 잠금 파일에 적히지 않는다).
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", features = ["randr", "xtest"] }
+x11rb = { version = "0.13", features = ["randr", "shm", "xfixes", "xtest"] }
 
 # 실제 프로세스 시험: 이 테스트 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄운다. libtest 가 stdout 에
 # 찍는 줄이 프레임 스트림을 깨므로 하네스를 끈다.
@@ -50,3 +65,9 @@ x11rb = { version = "0.13", features = ["randr", "xtest"] }
 name = "fake_agent_process"
 harness = false
 required-features = ["fake-agent"]
+
+# X11 캡쳐 자식(`--capture --source x11:`)의 실제 프로세스 시험 — 이 바이너리가 자기 자신을 캡쳐 자식으로 띄운다. `--capture` 를
+# libtest 가 모르는 옵션으로 거절하므로 하네스를 끈다. Linux 밖에서는 SKIPPED 만 찍는다.
+[[test]]
+name = "x11_capture_process"
+harness = false
