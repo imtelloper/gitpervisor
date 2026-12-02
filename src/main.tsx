@@ -60,6 +60,8 @@ import {
 import { BUILTIN_TOKENS, installCustomThemeStyles } from "./lib/theme-apply";
 import { initPreviewRemint } from "./stores/browser";
 import { useCustomThemes } from "./stores/customThemes";
+import { useDb } from "./stores/db";
+import { useErd } from "./stores/erd";
 import { usePromptHistory } from "./stores/promptHistory";
 import { useTerminals } from "./stores/terminals";
 import { selectBlockingOverlay, useUi } from "./stores/ui";
@@ -209,6 +211,11 @@ if (import.meta.env.DEV) {
       setCaptionTranslation,
     },
     captionDoc: useCaptionDoc,
+    // e2e 09·75 — 스토어를 페이지에서 `import("/src/stores/…")` 로 끌어오면 안 된다. 공유 vite 가 그 파일(또는 그 아래
+    // 의존)에 HMR 을 한 번이라도 내보낸 뒤면 앱은 `…/erd.ts?t=<시각>` 을 쓰고 맨 URL 은 **다른 모듈 사본**이라, 상태를
+    // 바꿔도 화면이 안 따라온다(2026-12-02 실측: 앱 host "tab" · 테스트 사본 host "none" → ERD 창이 따로 열림).
+    db: useDb,
+    erd: useErd,
     // 오디오 플레이리스트 다음 곡 계산(순수) — e2e 69가 반복·셔플·감아 돌기 표를 잰다(planSegments와 같은 이유).
     playlist: { stepIndex, endedIndex },
     promptHistory: usePromptHistory, // 호버 카드 e2e — 기록 생성·컬럼 열기·교체 시뮬레이션

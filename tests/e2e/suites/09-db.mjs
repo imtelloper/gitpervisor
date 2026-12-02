@@ -147,12 +147,12 @@ export async function run({ cdp, report: r, fix }) {
         const tb = await cdp.try("db_tables", { id: c.id, database: "main" }, { timeoutMs: 12000 });
         r.check("SQLite로 열기: 테이블 조회", tb.ok && (tb.r || []).includes("t"), J(tb.r ?? tb.code));
         const st = await cdp.eval(
-          `(async()=>{ const { useDb } = await import("/src/stores/db.ts"); const s = useDb.getState(); return { connected: s.connectedIds.includes(${J(c.id)}), expanded: s.expandedConns.includes(${J(c.id)}), db: s.expandedDbs.some((k) => k.startsWith(${J(c.id)}) && k.endsWith("main")) }; })()`,
+          `(async()=>{ const useDb = window.__gpv.db; const s = useDb.getState(); return { connected: s.connectedIds.includes(${J(c.id)}), expanded: s.expandedConns.includes(${J(c.id)}), db: s.expandedDbs.some((k) => k.startsWith(${J(c.id)}) && k.endsWith("main")) }; })()`,
         );
         r.check("SQLite로 열기: 사이드바에 접속·main 이 펼쳐진다", st?.connected && st?.expanded && st?.db, J(st));
         await cdp.try("db_disconnect", { id: c.id });
         await cdp.invoke("db_delete_connection", { id: c.id });
-        await cdp.eval(`(async()=>{ const { useDb } = await import("/src/stores/db.ts"); useDb.getState().onConnectionRemoved(${J(c.id)}); })()`).catch(() => {});
+        await cdp.eval(`(async()=>{ const useDb = window.__gpv.db; useDb.getState().onConnectionRemoved(${J(c.id)}); })()`).catch(() => {});
       }
       const o3 = await openFile(notDb);
       const left = await forFile(notDb);

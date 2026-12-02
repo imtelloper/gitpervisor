@@ -4,8 +4,9 @@
 // ④ 썸네일 "화면 캡처"(html-to-image) — 캔버스를 data URL 로 굽는다. PNG 내보내기와 같은 캡처 함수다.
 //
 // 두 모드로 돈다:
-//   dev 모드 — 화면 구동은 스토어(`/src/stores/erd.ts`)를 페이지 안에서 import 해 부른다(vite 가 같은 URL 의 모듈을 한 번만
-//     평가하므로 앱이 쓰는 그 스토어다). 모아보기 "+" 메뉴·DB 사이드바 우클릭은 그 스토어 함수를 부르는 한 줄짜리 배선이다.
+//   dev 모드 — 화면 구동은 앱이 쓰는 그 스토어(`window.__gpv.erd`)를 부른다. 모아보기 "+" 메뉴·DB 사이드바 우클릭은 그
+//     스토어 함수를 부르는 한 줄짜리 배선이다. `import("/src/stores/erd.ts")` 로 끌어오면 안 된다 — 공유 vite 가 HMR 을
+//     내보낸 뒤면 앱은 `erd.ts?t=…` 를 써서 맨 URL 은 다른 사본이 된다(host "none" → 편집기 대신 ERD 창이 열려 4개가 빨갰다).
 //   prod 모드(`node tests/e2e/shard.mjs prod`) — 훅도 vite 모듈도 없다. 단축키·클릭만으로 모아보기 → "+" → ERD → 새 ERD →
 //     편집기까지 간다. 재는 것은 "릴리스 번들 + CSP 아래에서 React Flow 가 그려지고 html-to-image 캡처가 되는가"다
 //     (dev 창은 CSP 가 없어 원리상 못 본다 — tests/e2e/shard.mjs 머리 주석).
@@ -139,11 +140,11 @@ export async function run({ cdp, report: r, fix }) {
       r.check("(prod) 새 ERD 폼 → 저장 → 편집기", editorShown && !!editorId, J({ editorShown, editorId }));
       if (!editorId) return;
     } else {
-      const hasStore = await cdp.eval(`(async()=>{ try { return typeof (await import("/src/stores/erd.ts")).useErd; } catch (e) { return "ERR " + (e?.message || e); } })()`);
-      if (!r.check("스토어 모듈을 페이지에서 불러올 수 있다", hasStore === "function", String(hasStore))) return;
+      const hasStore = await cdp.eval(`typeof window.__gpv.erd?.getState`);
+      if (!r.check("앱의 ERD 스토어가 dev 훅에 있다", hasStore === "function", String(hasStore))) return;
       const openFromDb = (mode) =>
         cdp.eval(
-          `(async()=>{ const { useErd } = await import("/src/stores/erd.ts"); try { await useErd.getState().openFromDb({ id: ${JSON.stringify(CONN_ID)}, name: "e2e-erd" }, "main", ${JSON.stringify(mode)}); return "ok"; } catch (e) { return "ERR " + (e?.message || e); } })()`,
+          `(async()=>{ try { await window.__gpv.erd.getState().openFromDb({ id: ${JSON.stringify(CONN_ID)}, name: "e2e-erd" }, "main", ${JSON.stringify(mode)}); return "ok"; } catch (e) { return "ERR " + (e?.message || e); } })()`,
           { timeoutMs: 60000 },
         );
       const fromDb = async () => (await cdp.invoke("erd_projects_list", {})).filter((p) => p.source?.connectionId === CONN_ID);
@@ -223,7 +224,7 @@ export async function run({ cdp, report: r, fix }) {
       if (await has(PLUS)) await toggleAggregate();
     } else {
       await cdp
-        .eval(`(async()=>{ try { const { useErd } = await import("/src/stores/erd.ts"); useErd.getState().closeTab(); } catch {} try { window.__gpv.ui.getState().setAggregateOpen(false); } catch {} })()`)
+        .eval(`(async()=>{ try { window.__gpv.erd.getState().closeTab(); } catch {} try { window.__gpv.ui.getState().setAggregateOpen(false); } catch {} })()`)
         .catch(() => {});
     }
     await drop();
