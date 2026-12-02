@@ -225,6 +225,20 @@ gitpervisor-remote-agent --capture
 검증은 지금의 틀을 그대로 쓴다: 순수 함수는 같은 파일의 `#[cfg(test)]`, 실제 화면을 잡는 것은 `#[ignore]` 실기 시험(사용자 허락 뒤),
 두 PC 세션은 이번에 쓴 스크립트 방식. 릴리스 전 prod 모드 e2e.
 
+**두 PC 실기(2026-12-02, 커밋 0057dc3 — 이 개발기를 뷰어로)**: ffmpeg 가 없는 두 호스트에 실제로 접속했다.
+
+| | nts-ai(Windows · NVIDIA · 2560×1080 · `where ffmpeg` 없음 · 같은 LAN) | Ubuntu 22.04 GNOME Xorg(1920×1080 · 다른 망 · OpenH264 C 판) |
+|---|---|---|
+| 인코더 | `h264_mf`('NVIDIA H.264 Encoder MFT' 60fps · 상한 8000k — openh264 로 내려가지 않았다) | `openh264`(MIT-SHM · 커서 그림) |
+| 허용 → 첫 화면 | 588ms(화면 보호기 위에서 415ms) | 약 280ms |
+| 경로 | 직접 연결 0ms | 직접 연결 24~25ms(기본 릴레이 use1) |
+| 포인터 이동 → 화면 | 6/6 반영, 약 32~33fps(입력을 30Hz 로 보냈다) | 6/6 반영, 약 28fps(상한 30) |
+| 세션 중 프로세스 | net → 도우미 → `--capture --source dxgi:0:0 --encoder mf-hw …`, ffmpeg 없음 | net → 도우미 → `--capture --source x11:… --encoder openh264 …`, ffmpeg 없음 |
+| 끊은 뒤 | 캡쳐 자식 0 | 캡쳐 자식 0, SysV 세그먼트 19 → 20 → 19 |
+| 그 밖 | 화면 보호기가 떠 있는 호스트: 닫고 같은 인코더로 화면이 나왔다. 뷰어 화면에 진짜 커서(크기 조절 ↔)가 그려졌다 | — |
+
+못 본 것: Intel · AMD · 하이브리드 GPU, 60fps 상한, 종단 지연, 모니터 전환 · 해상도 변경 · UAC · 잠금 뒤 복귀, NASM 판의 Linux 속도.
+
 ## 8. N0 실측(2026-12-01)
 
 이 개발기(Windows 11 · NVIDIA · WebView2 158). 스파이크 코드는 `.spike/native-capture/`(커밋하지 않는다).
