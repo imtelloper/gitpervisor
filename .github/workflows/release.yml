@@ -255,9 +255,16 @@ jobs:
             *) OH264_BUILD="" ;;
           esac
           if [ -n "$OH264_BUILD" ]; then
-            ls -d "$OH264_BUILD"/openh264-sys2-*/out
-            if grep -lE "not using any assembly|Failed to compile NASM" "$OH264_BUILD"/openh264-sys2-*/output; then
-              echo "OpenH264 was built without assembly (NASM failed)"; exit 1
+            # 빌드 스크립트의 출력 파일을 **찾아서** 본다 — 폴더 모양을 글롭으로 박아 두면 cargo 가 배치를 바꿀 때 검사가 스스로 깨진다
+            # (v0.19.0: 이 PC 의 1.95 는 build/openh264-sys2-<해시>/output 인데 CI 의 1.100 은 달라 "No such file" 로 빨갰다 —
+            # 게시된 exe 는 어셈블리 판이었다: 1440p 25fps 실측).
+            OH264_OUTPUTS="$(find "$OH264_BUILD" -type f -name output -path '*openh264-sys2*' | head -20)"
+            echo "$OH264_OUTPUTS"
+            if [ -z "$OH264_OUTPUTS" ]; then
+              echo "::error title=OpenH264 assembly check::no build script output found under $OH264_BUILD — the check cannot tell"; exit 1
+            fi
+            if echo "$OH264_OUTPUTS" | xargs grep -lE "not using any assembly|Failed to compile NASM"; then
+              echo "::error title=OpenH264 assembly check::OpenH264 was built without assembly (NASM failed)"; exit 1
             fi
           fi
 
