@@ -424,3 +424,40 @@ pub fn remote_approval_notification_body(device_name: &str) -> String {
         Lang::En => format!("The device \"{device_name}\" asks to connect to this PC — allow or reject it in the Gitpervisor window"),
     }
 }
+
+// ── macOS: 뷰어 창이 앞에 있는 동안의 단축키 없는 앱 메뉴(remote_viewer_menu.rs) ─────────────
+
+pub fn remote_viewer_menu_hide() -> &'static str {
+    match lang() {
+        Lang::Ko => "Gitpervisor 가리기",
+        Lang::En => "Hide Gitpervisor",
+    }
+}
+
+pub fn remote_viewer_menu_quit() -> &'static str {
+    match lang() {
+        Lang::Ko => "Gitpervisor 종료",
+        Lang::En => "Quit Gitpervisor",
+    }
+}
+
+pub fn remote_viewer_menu_window() -> &'static str {
+    match lang() {
+        Lang::Ko => "윈도우",
+        Lang::En => "Window",
+    }
+}
+
+pub fn remote_viewer_menu_minimize() -> &'static str {
+    match lang() {
+        Lang::Ko => "최소화",
+        Lang::En => "Minimize",
+    }
+}
+
+pub fn remote_viewer_menu_close_window() -> &'static str {
+    match lang() {
+        Lang::Ko => "창 닫기",
+        Lang::En => "Close Window",
+    }
+}

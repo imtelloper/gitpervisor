@@ -30,6 +30,9 @@ mod remote_host_link;
 mod remote_viewer_clipboard;
 // 뷰어 net 링크와, 뷰어 창이 부를 수 있는 커맨드를 좁히는 가드(§9.3).
 mod remote_viewer_link;
+// macOS: 뷰어 창이 앞에 있는 동안 단축키 없는 앱 메뉴 — ⌘Q 가 이 앱을 끄지 않고 원격 PC 로 가게(§7.2).
+#[cfg(target_os = "macos")]
+mod remote_viewer_menu;
 mod report;
 mod state;
 mod stt;
@@ -1778,9 +1781,15 @@ pub fn run() {
             commands::remote_viewer_close_window,
             commands::remote_viewer_clipboard_sync,
         ]))
+        .on_menu_event(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            remote_viewer_menu::on_menu_event(_app, &_event);
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(focused) = event {
                 webview_guard::on_window_focus(window, *focused);
+                #[cfg(target_os = "macos")]
+                remote_viewer_menu::on_window_focused(window, *focused);
                 if *focused {
                     // 다음 [접속]의 새 탭이 마지막으로 본 뷰어 창에 붙는다
                     remote_viewer_link::note_viewer_window_focused(window.label());
