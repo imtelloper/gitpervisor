@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpv_remote_core::avc::{avc_stream_shape, check_avcc_frame_carries_no_parameter_sets};
 use gpv_remote_core::host_address::decode_host_address;
-use gpv_remote_core::key_fixups::{swap_alt_meta_key_code, MacMetaKeyupFixup};
+use gpv_remote_core::key_fixups::{swap_alt_meta_key_code, MacCapsLockAction, MacCapsLockHangulToggle, MacMetaKeyupFixup};
 use gpv_remote_core::local_frame::{encode_local_video_frame, GuiToViewerNetMessage, LocalFrameKind, RemoteViewerDisconnectReason, RemoteViewerLinkState, ViewerNetToGuiMessage};
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::redacted::Redacted;
@@ -56,20 +56,32 @@ pub struct ViewerKeyFixups {
     viewer_os: RemoteOs,
     host_os: RemoteOs,
     mac_meta_keyups: MacMetaKeyupFixup,
+    mac_caps_lock: MacCapsLockHangulToggle,
 }
 
 impl ViewerKeyFixups {
     pub fn new(viewer_os: RemoteOs, host_os: RemoteOs) -> Self {
-        Self { viewer_os, host_os, mac_meta_keyups: MacMetaKeyupFixup::new() }
+        Self { viewer_os, host_os, mac_meta_keyups: MacMetaKeyupFixup::new(), mac_caps_lock: MacCapsLockHangulToggle::new() }
     }
 
     pub fn apply(&mut self, events: Vec<RemoteInputEvent>) -> Vec<RemoteInputEvent> {
+        let caps_lock_is_hangul = self.viewer_os == RemoteOs::Macos && self.host_os != RemoteOs::Macos;
         let mut fixed = Vec::with_capacity(events.len());
         for event in events {
             let RemoteInputEvent::Key { code, down, repeat } = event else {
                 fixed.push(event);
                 continue;
             };
+            if caps_lock_is_hangul {
+                match self.mac_caps_lock.observe_key(&code, down) {
+                    MacCapsLockAction::PassThrough => {}
+                    MacCapsLockAction::HangulToggle => {
+                        fixed.push(RemoteInputEvent::HangulToggle);
+                        continue;
+                    }
+                    MacCapsLockAction::Swallow => continue,
+                }
+            }
             // ⌘ 를 누른 동안 macOS 뷰어는 일반 키의 keyup 을 받지 못한다 — ⌘ 가 떨어질 때 대신 만들어 보낸다
             let synthesized_ups = if self.viewer_os == RemoteOs::Macos { self.mac_meta_keyups.observe_key(&code, down) } else { Vec::new() };
             fixed.push(RemoteInputEvent::Key { code: swap_alt_meta_key_code(&code, self.viewer_os, self.host_os).to_string(), down, repeat });
@@ -81,6 +93,7 @@ impl ViewerKeyFixups {
     /// `ReleaseAll` 뒤 — 창 밖에서 떨어진 ⌘ 의 keyup 은 오지 않는다.
     pub fn forget_held_keys(&mut self) {
         self.mac_meta_keyups.reset();
+        self.mac_caps_lock.reset();
     }
 }
 
@@ -679,6 +692,13 @@ mod tests {
         let mut windows_to_linux = ViewerKeyFixups::new(RemoteOs::Windows, RemoteOs::Linux);
         let unchanged = vec![key("MetaLeft", true), key("KeyR", true), key("MetaLeft", false), RemoteInputEvent::Wheel { dx: 0, dy: 120 }];
         assert!(windows_to_linux.apply(unchanged.clone()) == unchanged);
+
+        // macOS 뷰어의 Caps Lock 은 macOS 가 아닌 호스트에서 한/영 한 번이 된다 — 호스트의 진짜 Caps Lock 은 켜지지 않는다
+        let mut mac_to_linux = ViewerKeyFixups::new(RemoteOs::Macos, RemoteOs::Linux);
+        assert!(mac_to_linux.apply(vec![key("CapsLock", true), key("CapsLock", false), key("KeyA", true)]) == vec![RemoteInputEvent::HangulToggle, key("KeyA", true)]);
+        let mut mac_to_mac = ViewerKeyFixups::new(RemoteOs::Macos, RemoteOs::Macos);
+        assert!(mac_to_mac.apply(vec![key("CapsLock", true), key("CapsLock", false)]) == vec![key("CapsLock", true), key("CapsLock", false)]);
+        assert!(windows_to_linux.apply(vec![key("CapsLock", true)]) == vec![key("CapsLock", true)]);
     }
 
     #[test]

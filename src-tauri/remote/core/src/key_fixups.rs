@@ -1,4 +1,4 @@
-//! 뷰어 쪽에서 키 `code` 를 손보는 두 규칙(설계서 §7.2). 둘 다 **뷰어 net** 이 건다(`gpv-remote-net` 의
+//! 뷰어 쪽에서 키 `code` 를 손보는 규칙 셋(설계서 §7.2) — 자리 바꿈 · ⌘ keyup 보정 · macOS Caps Lock → 한/영. 모두 **뷰어 net** 이 건다(`gpv-remote-net` 의
 //! `ViewerKeyFixups`) — 호스트 OS(`HelloAck`)와 이 PC 의 OS 를 둘 다 아는 곳이 거기다. GUI 는 받은 `code` 를
 //! 그대로 넘긴다: 두 군데서 걸면 자리 바꿈이 두 번 일어나 원래대로 돌아간다.
 //!
@@ -72,9 +72,72 @@ impl MacMetaKeyupFixup {
     }
 }
 
+/// macOS 뷰어의 Caps Lock 한 번 = 호스트의 한/영 한 번(2026-12-02 사용자 결정). Mac 키보드에는 한/영 키가 없고 한국어 사용자는
+/// Caps Lock 으로 입력 소스를 바꾸는데, 물리 키 그대로 보내면 호스트의 진짜 Caps Lock 이 켜져 영문이 대문자가 됐다(Ubuntu 실기).
+/// 호스트도 macOS 면 쓰지 않는다 — Caps Lock 을 그대로 보내야 호스트 Mac 이 제 입력 소스를 바꾼다.
+///
+/// WebKit 은 Caps Lock 을 flagsChanged 로 만들어, 입력 소스 전환으로 쓰이는 Mac 에서는 한 번에 down · up 을 둘 다 주고 진짜 잠금으로
+/// 쓰이는 Mac 에서는 켤 때 down 만 · 끌 때 up 만 준다. 어느 쪽이든 한 번 누름 = 전환 한 번이 되게, down 에서 전환하고 짝 down 이
+/// 없는 up 에서만 전환한다.
+#[derive(Debug, Default)]
+pub struct MacCapsLockHangulToggle {
+    down_seen: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MacCapsLockAction {
+    /// Caps Lock 이 아니다 — 그대로 보낸다.
+    PassThrough,
+    /// 호스트의 한/영을 한 번 바꾼다(툴바 [한/영]과 같은 `HangulToggle`).
+    HangulToggle,
+    /// Caps Lock 이지만 보낼 것이 없다(짝 down 이 이미 전환했다 · 자동 반복).
+    Swallow,
+}
+
+impl MacCapsLockHangulToggle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe_key(&mut self, code: &str, down: bool) -> MacCapsLockAction {
+        if code != "CapsLock" {
+            return MacCapsLockAction::PassThrough;
+        }
+        if down {
+            if std::mem::replace(&mut self.down_seen, true) {
+                return MacCapsLockAction::Swallow;
+            }
+            return MacCapsLockAction::HangulToggle;
+        }
+        if std::mem::take(&mut self.down_seen) {
+            return MacCapsLockAction::Swallow;
+        }
+        MacCapsLockAction::HangulToggle
+    }
+
+    /// 창 blur 로 `ReleaseAll` 을 보낸 뒤 — 창 밖에서 떨어진 키의 up 은 오지 않는다.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mac_caps_lock_press_toggles_hangul_exactly_once_in_both_webkit_shapes() {
+        use MacCapsLockAction::*;
+        let mut caps = MacCapsLockHangulToggle::new();
+        // 입력 소스 전환 Mac: 한 번 누름에 down · up 이 둘 다 온다
+        assert_eq!([caps.observe_key("CapsLock", true), caps.observe_key("CapsLock", false)], [HangulToggle, Swallow]);
+        // 진짜 잠금 Mac: 켤 때 down 만, 끌 때 up 만 온다 — 둘 다 전환 한 번씩
+        assert_eq!(caps.observe_key("CapsLock", true), HangulToggle);
+        assert_eq!(caps.observe_key("CapsLock", true), Swallow);
+        caps.reset();
+        assert_eq!(caps.observe_key("CapsLock", false), HangulToggle);
+        assert_eq!([caps.observe_key("KeyA", true), caps.observe_key("ShiftLeft", false)], [PassThrough, PassThrough]);
+    }
 
     const ALL_OS: [RemoteOs; 3] = [RemoteOs::Windows, RemoteOs::Macos, RemoteOs::Linux];
 

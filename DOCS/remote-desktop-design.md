@@ -1408,6 +1408,11 @@ net이 정리 보고를 기다리는 3초보다 짧아야 남은 정리 단계�
   키를 가로채기만 하고 토글하지 않았다 — 시험을 짤 때의 함정이다(실제 앱은 모두 부른다). 옛 호스트는 `Unknown` 으로 읽어 버린다(와이어 minor 는 올리지 않았다 —
   협상할 것이 없다). macOS(입력 소스 전환) · Linux(ibus/fcitx) 호스트의 처리는 M1c · M1d 몫이다. 물리 한/영 키(`Lang1`)는 그대로 키
   위치로 간다(원칙 유지).
+  **macOS 뷰어의 Caps Lock = 한/영(2026-12-02 사용자 결정)**: Mac 키보드에는 한/영 키가 없고 Caps Lock 으로 입력 소스를 바꾸는데, 물리 키
+  그대로 가서 Ubuntu 호스트의 진짜 Caps Lock 이 켜졌다(실기 — 영문이 대문자). 뷰어 net 의 `ViewerKeyFixups` 가 **뷰어 macOS · 호스트 macOS
+  아님**일 때 Caps Lock 을 `HangulToggle` 로 바꾼다(`key_fixups::MacCapsLockHangulToggle` — WebKit 이 한 번에 down · up 을 주든 켤 때 down ·
+  끌 때 up 만 주든 한 번 누름 = 전환 한 번). 대가: 그 조합에서는 호스트의 Caps Lock 을 켤 수 없다(Shift 로 대신한다). Shift+Space 는 키 그대로
+  가고, ibus-hangul 기본 전환 키라 Ubuntu 호스트에서 그대로 한/영이 된다(실기 2026-12-02).
 - **수식키 고착**: `SendInput`은 키 상태를 리셋하지 않는다`[입력 S1]`. **도우미**가 세션의 **눌린 키 장부**를 갖고(초안은 net이었다 —
   net이 죽으면 떼어 줄 주체가 사라진다), `ReleaseAll`(뷰어 창 blur·일시 정지) · 세션 종료 · net 링크 끊김 · 자기 종료에서 전부
   뗀다(§11.1). 장부는 **해제용일 뿐 주입 여부를 가리지 않는다** — "이미 눌린 키의 down"을 버리면 위의 반복이 죽고, 아래의 keyup
