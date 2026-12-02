@@ -80,11 +80,10 @@ pub(crate) async fn stage_core(repo: &Path, paths: &[String]) -> Result<(), IpcE
 
 pub(crate) async fn unstage_core(repo: &Path, paths: &[String]) -> Result<(), IpcError> {
     match run_action(repo, &["restore", "--staged"], paths).await {
-        // unborn branch(첫 커밋 전)에는 HEAD가 없어 restore가 불가 — 인덱스에서 직접 제거
+        // unborn branch(첫 커밋 전)에는 HEAD가 없어 restore가 불가 — 인덱스에서 직접 제거.
+        // git 2.54(Apple Git-157)부터 문구가 `could not resolve 'HEAD'`(따옴표)로 바뀌어 옛 판정이 빗나갔다 — 둘 다 받는다.
         Err(e)
-            if e.stderr
-                .as_deref()
-                .is_some_and(|s| s.contains("could not resolve HEAD")) =>
+            if e.stderr.as_deref().is_some_and(|s| s.contains("could not resolve HEAD") || s.contains("could not resolve 'HEAD'")) =>
         {
             run_action(repo, &["rm", "--cached", "-q", "-r"], paths).await
         }
