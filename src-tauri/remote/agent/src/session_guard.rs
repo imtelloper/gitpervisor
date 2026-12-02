@@ -167,6 +167,10 @@ impl SessionGuard {
         if no_display {
             self.send_notice(RemoteHostNoticeKind::NoDisplay);
         }
+        // macOS: 화면 기록이 없으면 창이 빠진 바탕화면만 보이고, 손쉬운 사용이 없으면 입력이 조용히 버려진다 — 세션은 그대로 열고 알린다.
+        if self.backend.missing_permission(permission) {
+            self.send_notice(RemoteHostNoticeKind::PermissionNeeded);
+        }
     }
 
     fn start_capture(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) {

@@ -27,14 +27,16 @@ macro_rules! agent_log {
     };
 }
 
-// 인자를 조립할 후보가 있는 빌드에만: 가짜(시험 무늬) · Windows(`--capture` 의 DXGI 원본) · Linux X11(`--capture` 의 X11 원본).
-#[cfg(any(windows, target_os = "linux", feature = "fake-agent"))]
+// 인자를 조립할 후보가 있는 빌드에만: 가짜(시험 무늬) · Windows(`--capture` 의 DXGI 원본) · Linux X11 · macOS(`--capture` 의 그 OS 원본).
+#[cfg(any(windows, target_os = "linux", target_os = "macos", feature = "fake-agent"))]
 mod capture_args;
 #[cfg(windows)]
 mod capture_dxgi_windows;
-// 화면이 내보낼 크기보다 클 때의 CPU 축소 — 지금은 X11 원본만 쓴다.
-#[cfg(target_os = "linux")]
+// 화면이 내보낼 크기보다 클 때의 CPU 축소 — X11 · macOS 원본이 쓴다.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod capture_frame_scale;
+#[cfg(target_os = "macos")]
+mod capture_macos;
 mod capture_supervisor;
 #[cfg(feature = "fake-agent")]
 mod capture_test_pattern;
@@ -44,24 +46,31 @@ mod control_reach;
 #[cfg(windows)]
 mod control_reach_windows;
 mod desktop_backend;
+#[cfg(target_os = "macos")]
+mod desktop_macos;
 #[cfg(target_os = "linux")]
 mod desktop_x11;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod display_layout;
+#[cfg(target_os = "macos")]
+mod displays_macos;
 #[cfg(windows)]
 mod displays_windows;
 #[cfg(target_os = "linux")]
 mod displays_x11;
-// Windows 의 소프트웨어 후보 · X11 · 가짜 모드의 시험 무늬가 쓴다 — macOS 에는 캡쳐 원본이 아직 없다.
-#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
+// Windows 의 소프트웨어 후보 · X11 · macOS · 가짜 모드의 시험 무늬가 쓴다.
 mod h264_openh264;
 #[cfg(windows)]
 mod h264_mf_windows;
 mod host_clipboard;
 #[cfg(windows)]
 mod inject_windows;
+#[cfg(target_os = "macos")]
+mod inject_macos;
 #[cfg(target_os = "linux")]
 mod inject_x11;
+#[cfg(target_os = "macos")]
+mod macos_sys;
 pub mod native_capture;
 #[cfg(windows)]
 mod screen_saver_windows;
@@ -179,20 +188,20 @@ fn agent_child_mode_refusal() -> Option<String> {
     {
         control_reach_windows::child_mode_token_refusal(&control_reach_windows::this_process_integrity_rid())
     }
-    #[cfg(target_os = "linux")]
+    // macOS 도 같은 규칙이다 — root 로 뜬 도우미가 CGEventPost 로 넣는 입력은 root 프로세스의 것이다.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         linux_child_mode_refusal(unsafe { libc::geteuid() })
     }
-    // macOS 에는 실제 백엔드가 아직 없다 — 넣을 입력이 없으니 가릴 권한도 없다.
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         None
     }
 }
 
-/// Linux 판의 승격 검사: root 로 뜬 도우미는 X 서버의 모든 창에 입력을 넣고 화면을 잡는 일을 root 로 한다 — GUI 를 sudo 로 띄운
+/// Linux(· macOS) 판의 승격 검사: root 로 뜬 도우미는 X 서버의 모든 창에 입력을 넣고 화면을 잡는 일을 root 로 한다 — GUI 를 sudo 로 띄운
 /// 김에 원격 조작자가 root 프로세스를 얻는 길을 닫는다. 보는 것은 실효 UID 다(setuid 로 뜬 경우도 막는다).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn linux_child_mode_refusal(effective_uid: u32) -> Option<String> {
     (effective_uid == 0).then(|| "this process runs as root (effective uid 0)".to_string())
 }

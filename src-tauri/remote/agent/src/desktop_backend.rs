@@ -1,9 +1,9 @@
 //! 도우미가 OS 에 하는 일(디스플레이 열거 · 입력 주입 · 화면 유지 · 잠금)의 호출 지점.
 //!
 //! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나이고 한 빌드에 사는 것은 많아야 둘(실제 + 가짜)이다. 실제 백엔드는
-//! Windows 와 Linux X11 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 화면 유지. 잠금은 무인 접속(M2)의 몫이라 그 분기는 하지 않은
+//! Windows · Linux X11 · macOS 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 화면 유지. 잠금은 무인 접속(M2)의 몫이라 그 분기는 하지 않은
 //! 일을 로그에 말하기만 한다(M1 의 세션은 전부 유인이고 유인 세션의 정리는 잠그지 않는다 — 설계서 §9.1 의 `session_lock.rs`).
-//! 그 밖(macOS · Wayland 세션 · X 서버에 붙지 못한 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이
+//! 그 밖(Wayland 세션 · X 서버에 붙지 못한 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이
 //! 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
 
 use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
@@ -13,22 +13,21 @@ use crate::control_reach::DesktopControlReach;
 
 /// 뷰어가 선언한 상자(`CaptureStart.max_width`/`max_height`). 기본 상자보다 크게 선언해도 기본 상자까지만 쓴다(`capture_args`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 pub(crate) struct ViewerCaptureBox {
     pub(crate) max_width: u32,
     pub(crate) max_height: u32,
 }
 
 /// 세션 도중 바뀐 모니터 구성(§11.3)과 그에 따라 캡쳐에 할 일. 판정은 `display_layout::plan_display_change`.
-// 구성 변화를 재는 백엔드는 Windows 와 X11 이다(가짜는 테스트만 만든다).
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+// 구성 변화를 재는 백엔드는 Windows · X11 · macOS 다(가짜는 테스트만 만든다).
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DisplayChange {
     pub(crate) displays: Vec<RemoteDisplay>,
     pub(crate) capture: DisplayChangeCapture,
 }
 
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DisplayChangeCapture {
     /// 잡을 디스플레이가 없다(아직 잡지 않았거나 남은 출력이 없다) — 목록만 알린다.
@@ -69,13 +68,15 @@ impl DisplayChangeCapture {
 
 pub(crate) enum DesktopBackend {
     /// 이 OS·빌드에 실제 백엔드가 아직 없다 — 화면은 잡히지 않고 입력은 버려진다.
-    // Windows 빌드는 이 변형을 만들지 않는다(테스트만 쓴다).
-    #[cfg_attr(windows, allow(dead_code))]
+    // Windows · macOS 빌드는 이 변형을 만들지 않는다(테스트만 쓴다).
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     Unavailable,
     #[cfg(windows)]
     Windows(WindowsDesktop),
     #[cfg(target_os = "linux")]
     X11(crate::desktop_x11::X11Desktop),
+    #[cfg(target_os = "macos")]
+    MacOs(crate::desktop_macos::MacDesktop),
     #[cfg(feature = "fake-agent")]
     Fake(FakeDesktop),
 }
@@ -102,9 +103,23 @@ impl DesktopBackend {
                 }
             }
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs(crate::desktop_macos::MacDesktop::new())
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             Self::Unavailable
+        }
+    }
+
+    /// 세션에 OS 권한이 빠졌는가(macOS 의 화면 기록 · 손쉬운 사용) — 세션 가드가 `HostNotice { permissionNeeded }` 를 보낸다. 빠졌으면
+    /// OS 의 허용 창도 띄운다. 권한을 따로 받지 않는 OS 는 언제나 false.
+    pub(crate) fn missing_permission(&mut self, permission: RemotePermission) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.missing_permission(permission),
+            _ => false,
         }
     }
 
@@ -120,6 +135,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.displays(),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.displays(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => {
                 vec![RemoteDisplay { id: 0, width: crate::capture_args::FAKE_CAPTURE_WIDTH, height: crate::capture_args::FAKE_CAPTURE_HEIGHT, primary: true }]
@@ -145,6 +162,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
             // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => vec![crate::capture_args::fake_capture_child_spec(viewer_box)],
@@ -170,6 +189,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.display_change(),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.display_change(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.display_change.take(),
         }
@@ -184,6 +205,8 @@ impl DesktopBackend {
             Self::Windows(_) => {}
             #[cfg(target_os = "linux")]
             Self::X11(_) => {}
+            #[cfg(target_os = "macos")]
+            Self::MacOs(_) => {}
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 fake.lock_requested = false;
@@ -199,6 +222,8 @@ impl DesktopBackend {
             Self::Windows(desktop) => desktop.input.inject(events),
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.inject(events),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.inject(events),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 for event in events {
@@ -224,6 +249,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.release_inputs(up_events),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.release_inputs(up_events),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.append_line(serde_json::json!({ "marker": "releaseAll", "released": up_events }).to_string()),
         }
@@ -251,6 +278,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.keep_screen_awake(),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.keep_screen_awake(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => {}
         }
@@ -265,6 +294,8 @@ impl DesktopBackend {
             Self::Windows(desktop) => desktop.wakes_the_screen.then_some(crate::host_clipboard::HostClipboardAccess::Os),
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.wakes_the_screen.then_some(crate::host_clipboard::HostClipboardAccess::Os),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.wakes_the_screen.then_some(crate::host_clipboard::HostClipboardAccess::Os),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => match crate::host_clipboard::FakeHostClipboard::open(&fake.input_log_path, fake.host_clipboard_copy.clone()) {
                 Ok(clipboard) => Some(crate::host_clipboard::HostClipboardAccess::Fake(clipboard)),
@@ -295,6 +326,10 @@ impl DesktopBackend {
             // 키보드 · 포인터를 잡은(grab) 창일 뿐이라 입력이 그 창으로 가는데, 그것을 "닿지 않음"으로 가를 표준 질의가 없다.
             #[cfg(target_os = "linux")]
             Self::X11(_) => DesktopControlReach::Reachable,
+            // 손쉬운 사용 권한이 없는 것은 세션 시작에 한 번 알린다(`missing_permission`). 잠금 화면 · 보안 입력(암호 칸)을 가를
+            // 질의는 아직 재지 않았다.
+            #[cfg(target_os = "macos")]
+            Self::MacOs(_) => DesktopControlReach::Reachable,
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.control_reach,
         }
@@ -310,6 +345,9 @@ impl DesktopBackend {
             // X 서버의 화면 보호기는 1초마다 유휴 시간을 되돌릴 뿐이라 놓을 것이 없다.
             #[cfg(target_os = "linux")]
             Self::X11(_) => {}
+            // 화면 유지 요청은 세션과 수명이 같다.
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.finish_desktop_session(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.append_line(serde_json::json!({ "marker": "sessionEnd", "reason": reason }).to_string()),
         }
@@ -323,6 +361,8 @@ impl DesktopBackend {
             Self::Windows(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
             #[cfg(target_os = "linux")]
             Self::X11(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 fake.lock_requested = true;
@@ -340,6 +380,8 @@ impl DesktopBackend {
             Self::Windows(_) => false,
             #[cfg(target_os = "linux")]
             Self::X11(_) => false,
+            #[cfg(target_os = "macos")]
+            Self::MacOs(_) => false,
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.lock_requested,
         }

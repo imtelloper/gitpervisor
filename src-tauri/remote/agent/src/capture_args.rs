@@ -1,8 +1,8 @@
 //! 캡쳐 자식의 인자 조립(설계서 §6.1·§6.2·§6.7). 순수 함수만 둔다 — 스폰은 `capture_supervisor` 가, 디스플레이 열거는
-//! `displays_windows` · `displays_x11` 이 한다.
+//! `displays_windows` · `displays_x11` · `displays_macos` 가 한다.
 //!
 //! 후보는 가짜 모드의 시험 무늬(도우미 자신의 `--capture` — `native_capture`), Windows 의 `--capture` 둘(하드웨어 MFT ·
-//! OpenH264), Linux X11 의 `--capture` OpenH264 하나다. 다른 후보는 그 OS · 장치에서 잰 뒤에 더한다 — 추측으로 미리 써 두지 않는다.
+//! OpenH264), Linux X11 · macOS 의 `--capture` OpenH264 하나씩이다. 다른 후보는 그 OS · 장치에서 잰 뒤에 더한다 — 추측으로 미리 써 두지 않는다.
 
 use crate::desktop_backend::ViewerCaptureBox;
 
@@ -45,7 +45,7 @@ pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::ca
 }
 
 /// 품질 사다리의 단 하나가 캡쳐 인자에 싣는 것(§6.7 의 표 — 값은 아직 [가정]이다).
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct QualityRungCapture {
     /// 원본 크기에 곱하는 분수(분자, 분모).
     scale: (u32, u32),
@@ -58,7 +58,7 @@ struct QualityRungCapture {
     max_kbps: u32,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn quality_rung_capture(rung: u8) -> QualityRungCapture {
     match rung {
         0 => QualityRungCapture { scale: (1, 1), hardware_fps: 60, software_fps: 30, max_kbps: 8_000 },
@@ -69,7 +69,7 @@ fn quality_rung_capture(rung: u8) -> QualityRungCapture {
 }
 
 /// 그 단에서 내보낼 그림 크기: 단의 분수를 곱한 뒤 뷰어 상자 안으로(`fit_inside_viewer_box`).
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) fn capture_frame_size(display_width: u32, display_height: u32, rung: u8, viewer_box: ViewerCaptureBox) -> (u32, u32) {
     let (numerator, denominator) = quality_rung_capture(rung).scale;
     let scaled = |side: u32| u64::from(side) * u64::from(numerator) / u64::from(denominator);
@@ -78,12 +78,12 @@ pub(crate) fn capture_frame_size(display_width: u32, display_height: u32, rung: 
 
 /// 소프트웨어 인코더(OpenH264)가 30fps 를 지키는 크기의 상자(긴 변 × 짧은 변) — 어셈블리 판으로도 4K 전체 스크롤은 한 장 46ms,
 /// 2560×1440 은 21ms 다(DOCS/remote-native-capture-design.md §8 D4). 인코딩 시간은 화소 수를 따르므로 세로 그림에는 돌려서 댄다.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const SOFTWARE_ENCODER_BOX: ViewerCaptureBox = ViewerCaptureBox { max_width: 2560, max_height: 1440 };
 
 /// 소프트웨어 인코더 후보가 그 단에서 내보낼 크기: `capture_frame_size` 를 종횡비대로 `SOFTWARE_ENCODER_BOX` 안으로 한 번 더(짝수) —
 /// 긴 변 ≤ 2560 · 짧은 변 ≤ 1440. 가로 상자를 그대로 대면 세로로 세운 4K 가 808×1440 까지 줄었다.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) fn software_encoder_frame_size(display_width: u32, display_height: u32, rung: u8, viewer_box: ViewerCaptureBox) -> (u32, u32) {
     let (width, height) = capture_frame_size(display_width, display_height, rung, viewer_box);
     let ViewerCaptureBox { max_width: long, max_height: short } = SOFTWARE_ENCODER_BOX;
@@ -138,6 +138,31 @@ pub(crate) fn x11_capture_child_spec(monitor: gpv_remote_core::pointer::DesktopP
     let encoder = NativeCaptureEncoder::OpenH264;
     let args = NativeCaptureArgs { source, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps };
     crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args() }
+}
+
+/// macOS 디스플레이 하나를 도우미 자신의 `--capture` 로 잡아 OpenH264 로 낸다(capture_macos.rs). 크기는 픽셀이다(Retina 는 포인트의
+/// 두 배) — 소프트웨어 상자(2560×1440) 안으로 줄인다. VideoToolbox(하드웨어) 후보는 재서 더한다.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_capture_child_spec(display_id: u32, pixel_width: u32, pixel_height: u32, rung: u8, viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
+    use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder, NativeCaptureSource};
+    let rung_capture = quality_rung_capture(rung);
+    let (width, height) = software_encoder_frame_size(pixel_width, pixel_height, rung, viewer_box);
+    let encoder = NativeCaptureEncoder::OpenH264;
+    let args = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps };
+    crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args() }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn a_retina_display_is_captured_inside_the_software_box_at_the_rungs_fps() {
+        let viewer_box = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
+        // 14인치 MacBook Pro 3024×1964 → 짧은 변 1440 이 먼저 닿는다
+        assert_eq!(macos_capture_child_spec(1, 3024, 1964, 0, viewer_box).args.join(" "), "--capture --source macos:1 --encoder openh264 --size 2218x1440 --fps 30 --max-kbps 8000");
+        assert_eq!(macos_capture_child_spec(1, 3024, 1964, 2, viewer_box).args.join(" "), "--capture --source macos:1 --encoder openh264 --size 1512x982 --fps 15 --max-kbps 1500");
+    }
 }
 
 #[cfg(all(test, feature = "fake-agent"))]

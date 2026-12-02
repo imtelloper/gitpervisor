@@ -2,8 +2,8 @@
 //! 감독 루프(`capture_supervisor`)가 도우미 자신을 이 모드로 띄운다 — stdout 계약은 ffmpeg 를 띄우던 때(N1 이전)와 같다(머리 9B →
 //! avcC 태그 → 영상 태그 …). stderr 에는 사유 한 줄만 쓴다. 화면 내용 · 픽셀은 어디에도 찍지 않는다(본 설계서 §11.6).
 //!
-//! 도는 조합: Windows 의 `dxgi:` + `mf-hw` · `openh264`, Linux 의 `x11:` + `openh264`, `fake-agent` 빌드의 `test-pattern` + `openh264`.
-//! 그 밖(macOS 전부, 다른 OS 의 원본)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
+//! 도는 조합: Windows 의 `dxgi:` + `mf-hw` · `openh264`, Linux 의 `x11:` + `openh264`, macOS 의 `macos:` + `openh264`,
+//! `fake-agent` 빌드의 `test-pattern` + `openh264`. 그 밖(다른 OS 의 원본)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
 
 /// 부모(도우미)가 stdout 을 닫았다 — 거둬 가는 정상 끝이다.
 pub const CAPTURE_EXIT_OK: i32 = 0;
@@ -29,6 +29,8 @@ pub(crate) enum NativeCaptureSource {
     Dxgi { adapter_index: u32, output_index: u32 },
     /// X11 루트 창 좌표의 모니터 사각형.
     X11 { left: u32, top: u32, width: u32, height: u32 },
+    /// macOS 디스플레이 번호(`CGDirectDisplayID`).
+    MacDisplay { display_id: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,13 +65,13 @@ pub(crate) struct NativeCaptureArgs {
 
 impl NativeCaptureArgs {
     /// 캡쳐 자식의 명령줄(`NATIVE_CAPTURE_ARG` 부터). `parse_native_capture_args` 의 짝이다 — 후보 조립(`capture_args`)이 쓴다.
-    // macOS 에는 캡쳐 원본이 아직 없다(후보 조립도 없다).
-    #[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", feature = "fake-agent")), allow(dead_code))]
     pub(crate) fn to_child_args(&self) -> Vec<String> {
         let source = match self.source {
             NativeCaptureSource::TestPattern => "test-pattern".to_string(),
             NativeCaptureSource::Dxgi { adapter_index, output_index } => format!("dxgi:{adapter_index}:{output_index}"),
             NativeCaptureSource::X11 { left, top, width, height } => format!("x11:{left},{top},{width}x{height}"),
+            NativeCaptureSource::MacDisplay { display_id } => format!("macos:{display_id}"),
         };
         [
             NATIVE_CAPTURE_ARG.to_string(),
@@ -100,6 +102,9 @@ fn parse_native_capture_source(text: &str) -> Option<NativeCaptureSource> {
     if let Some(indexes) = text.strip_prefix("dxgi:") {
         let (adapter, output) = indexes.split_once(':')?;
         return Some(NativeCaptureSource::Dxgi { adapter_index: adapter.parse().ok()?, output_index: output.parse().ok()? });
+    }
+    if let Some(display_id) = text.strip_prefix("macos:") {
+        return Some(NativeCaptureSource::MacDisplay { display_id: display_id.parse().ok()? });
     }
     let rect = text.strip_prefix("x11:")?;
     let (left, rest) = rect.split_once(',')?;
@@ -182,6 +187,11 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
                 Err(code) => code,
             }
         }
+        #[cfg(target_os = "macos")]
+        (NativeCaptureSource::MacDisplay { display_id }, NativeCaptureEncoder::OpenH264) => match crate::capture_macos::MacCaptureSource::open(display_id, &request) {
+            Ok(mut source) => run_bgra_capture_with_openh264(&mut source, &request, std::io::stdout().lock()),
+            Err(code) => code,
+        },
         #[cfg(windows)]
         (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::MfHardware) => {
             crate::capture_dxgi_windows::run_dxgi_capture_with_hardware_h264(adapter_index, output_index, &request)
@@ -201,8 +211,6 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
 }
 
 /// BGRA 프레임을 내는 캡쳐 원본 — 시험 무늬 · X11 · Windows 의 CPU 경로가 구현한다.
-// macOS 에는 캡쳐 원본이 아직 없다.
-#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 pub(crate) trait CaptureBgraSource {
     /// `wait_until` 까지 새 그림을 기다린다.
     /// Ok(Some(bgra)) = 내보낼 크기(`--size`)의 BGRA 한 장(행 간격 = 폭 × 4), Ok(None) = 그때까지 화면이 바뀌지 않았다(아무것도 내지 않는다),
@@ -211,14 +219,11 @@ pub(crate) trait CaptureBgraSource {
 }
 
 /// 인코더가 낸 액세스 유닛(Annex B)을 FLV 로 쓴다 — 첫 SPS/PPS 로 파일 머리 + avcC 태그를 한 번, 그 뒤로는 프레임 태그만.
-// macOS 에는 캡쳐 원본이 아직 없다.
-#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 pub(crate) struct FlvStreamWriter<W: std::io::Write> {
     output: W,
     wrote_config: bool,
 }
 
-#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 impl<W: std::io::Write> FlvStreamWriter<W> {
     pub(crate) fn new(output: W) -> Self {
         Self { output, wrote_config: false }
@@ -268,8 +273,6 @@ impl<W: std::io::Write> FlvStreamWriter<W> {
 }
 
 /// BGRA 원본을 OpenH264 로 인코딩해 FLV 로 낸다. 한 장을 청한 뒤 1/fps 가 지나기 전에는 다음 장을 청하지 않는다.
-// macOS 에는 캡쳐 원본이 아직 없다.
-#[cfg_attr(not(any(windows, target_os = "linux", feature = "fake-agent")), allow(dead_code))]
 pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource, request: &NativeCaptureArgs, output: impl std::io::Write) -> i32 {
     use std::time::{Duration, Instant};
 
@@ -348,6 +351,7 @@ mod tests {
                 fps: 15,
                 max_kbps: 1500,
             },
+            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::OpenH264, width: 2560, height: 1662, fps: 30, max_kbps: 8000 },
         ];
         for request in requests {
             let line = request.to_child_args();
@@ -359,6 +363,7 @@ mod tests {
             "--capture --source dxgi:1:2 --encoder mf-hw --size 2560x1080 --fps 60 --max-kbps 8000"
         );
         assert_eq!(requests[2].to_child_args()[2], "x11:1920,0,2560x1440");
+        assert_eq!(requests[3].to_child_args()[2], "macos:69734662");
         // 순서는 상관없다
         assert_eq!(parse_native_capture_args(&args("--fps 30 --max-kbps 4000 --size 1280x720 --encoder openh264 --source test-pattern")), Ok(requests[0]));
     }
@@ -384,6 +389,7 @@ mod tests {
             ("--source", "dxgi:1"),
             ("--source", "x11:0,0,0x720"),
             ("--source", "screen"),
+            ("--source", "macos:main"),
         ] {
             assert_eq!(refused(&line_with(flag, value)), format!("{flag} {value:?} is not valid"));
         }
@@ -402,6 +408,11 @@ mod tests {
         // Linux 에서는 화면을 잡는다(그 시험은 tests/x11_capture_process.rs) — 여기서 부르면 테스트의 stdout 에 FLV 를 쏟는다.
         #[cfg(not(target_os = "linux"))]
         assert_eq!(run_native_capture(&line("x11:0,0,640x360", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
+        // macOS 에서는 없는 디스플레이 번호로 여는 데서 끝난다(화면을 잡는 시험은 capture_macos.rs)
+        #[cfg(target_os = "macos")]
+        assert_eq!(run_native_capture(&line("macos:4294967290", "openh264")), CAPTURE_EXIT_SOURCE_OPEN_FAILED);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(run_native_capture(&line("macos:1", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         assert_eq!(run_native_capture(&line("test-pattern", "mf-hw")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         #[cfg(not(feature = "fake-agent"))]
         assert_eq!(run_native_capture(&line("test-pattern", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
