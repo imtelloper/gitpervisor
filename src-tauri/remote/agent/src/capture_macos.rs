@@ -12,6 +12,9 @@ use crate::capture_frame_scale::BgraBoxScaler;
 use crate::macos_sys::*;
 use crate::native_capture::{CaptureBgraSource, NativeCaptureArgs, CAPTURE_EXIT_SOURCE_CHANGED, CAPTURE_EXIT_SOURCE_OPEN_FAILED};
 
+/// 화면이 그대로여도 이 간격마다 한 장 낸다(`next_frame` 의 주석).
+const MACOS_UNCHANGED_RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn display_is_active(display_id: CGDirectDisplayID) -> bool {
     crate::displays_macos::enumerate_macos_displays().iter().any(|display| display.id == display_id)
 }
@@ -105,8 +108,8 @@ pub(crate) struct MacCaptureSource {
     source_height: usize,
     /// 마지막으로 긁은 그림(원본 크기, BGRA).
     frame: Vec<u32>,
-    /// 첫 장은 바뀌지 않았어도 낸다.
-    sent_any: bool,
+    /// 마지막으로 낸 때. None = 아직 내지 않았다(첫 장은 바뀌지 않았어도 낸다).
+    last_sent: Option<Instant>,
     scaler: Option<(BgraBoxScaler, Vec<u32>)>,
 }
 
@@ -136,7 +139,7 @@ impl MacCaptureSource {
         let (width, height) = (request.width as usize, request.height as usize);
         let scaler = ((source_width, source_height) != (width, height)).then(|| (BgraBoxScaler::new(source_width as u32, source_height as u32, request.width, request.height), vec![0u32; width * height]));
         agent_log!("capture: macOS display {display_id} {source_width}x{source_height} via CGDisplayCreateImage, sent as {width}x{height}, no cursor");
-        Ok(Self { display_id, source_width, source_height, frame: vec![0; source_width * source_height], sent_any: false, scaler })
+        Ok(Self { display_id, source_width, source_height, frame: vec![0; source_width * source_height], last_sent: None, scaler })
     }
 
     fn frame_bytes_mut(&mut self) -> &mut [u8] {
@@ -170,10 +173,14 @@ impl CaptureBgraSource for MacCaptureSource {
         let (width, height) = (self.source_width, self.source_height);
         let changed = copy_changed_rows(self.frame_bytes_mut(), width, height, |y| grabbed.row(y) as *const [u8]);
         drop(grabbed);
-        if !changed && self.sent_any {
+        // 안 바뀐 화면도 `MACOS_UNCHANGED_RESEND_INTERVAL` 마다 한 장 낸다 — 첫 장 하나만 보내고 멈추면 뷰어에 아무것도 그려지지 않았다
+        // (2026-12-02 실기: 권한이 없어 바탕화면만 잡히는 정지 화면 → 맥 뷰어가 빈 화면. 디코더가 다음 장이 와야 앞 장을 내놓는다).
+        let now = Instant::now();
+        let resend_due = self.last_sent.is_none_or(|sent| now.saturating_duration_since(sent) >= MACOS_UNCHANGED_RESEND_INTERVAL);
+        if !changed && !resend_due {
             return Ok(None);
         }
-        self.sent_any = true;
+        self.last_sent = Some(now);
         Ok(Some(match &mut self.scaler {
             Some((scaler, scaled)) => {
                 scaler.scale(&self.frame, scaled);

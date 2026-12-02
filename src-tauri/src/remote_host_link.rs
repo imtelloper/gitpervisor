@@ -642,6 +642,11 @@ fn host_reply_before_first_enable(request: &HostControlRequest) -> Option<HostCo
 /// 응답 변형이 요청과 맞는지는 부르는 쪽(commands/remote.rs)이 본다 — 타입으로 묶여 있지 않다.
 pub(crate) fn host_net_request(app: &AppHandle, request: HostControlRequest) -> Result<HostNetReply, IpcError> {
     let turns_reception_off = request_only_turns_reception_off(&request);
+    // macOS: 받기를 켜는 순간 앱이 직접 화면 기록 · 손쉬운 사용 허용 창을 띄운다(도우미가 청하면 뜨지 않는다)
+    #[cfg(target_os = "macos")]
+    if matches!(&request, HostControlRequest::ConfigSet { patch } if patch.enabled == Some(true)) {
+        crate::remote_host_permissions_macos::ask_for_missing_remote_host_permissions();
+    }
     match host_net_request_over_link(app, request) {
         Err(link_failure) if turns_reception_off => turn_reception_off_without_host_net(app, link_failure),
         answered => answered,
@@ -750,6 +755,11 @@ pub(crate) fn start_if_enabled(app: &AppHandle) {
     // 바이너리 해시·핸드셰이크가 setup(이벤트 루프 시작 전)을 붙잡지 않게 따로 돈다
     let app = app.clone();
     std::thread::spawn(move || {
+        // macOS: 받기가 켜진 채 앱이 떴으면 빠진 권한을 앱이 청한다(이미 있으면 아무것도 띄우지 않는다)
+        #[cfg(target_os = "macos")]
+        if host_net_state_dir(&app).ok().and_then(|dir| std::fs::read_to_string(dir.join(HOST_CONFIG_FILE_NAME)).ok()).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).and_then(|config| config.get("enabled").and_then(serde_json::Value::as_bool)) == Some(true) {
+            crate::remote_host_permissions_macos::ask_for_missing_remote_host_permissions();
+        }
         let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = ensure_host_net_child(&mut link, &app) {
             log::warn!("[remote] host net not started: {e}");

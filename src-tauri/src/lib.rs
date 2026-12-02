@@ -26,6 +26,9 @@ mod proc_icons;
 mod process_priority;
 // 원격 데스크톱 — 호스트 net 을 자식으로 띄우고 stdio 프레임으로 말한다(DOCS/remote-desktop-design.md §3.2).
 mod remote_host_link;
+// macOS: 받기를 켤 때 앱이 직접 화면 기록 · 손쉬운 사용 허용 창을 띄운다(도우미가 청하면 OS 가 띄우지 않는다).
+#[cfg(target_os = "macos")]
+mod remote_host_permissions_macos;
 // 뷰어 쪽 클립보드 텍스트 자동 동기화(§7.7) — 로컬 클립보드는 뷰어 창이 아니라 이 프로세스가 다룬다.
 mod remote_viewer_clipboard;
 // 뷰어 net 링크와, 뷰어 창이 부를 수 있는 커맨드를 좁히는 가드(§9.3).
