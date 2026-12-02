@@ -52,7 +52,29 @@ fn main() {
     closing_the_link_stops_capture_then_ends_the_session();
     a_killed_net_still_gets_keys_released_and_the_desktop_locked();
     the_capture_child_dies_with_a_killed_agent(CaptureChild::TestPattern, "test-pattern", 5);
-    println!("fake_agent_process: 8 scenarios passed");
+    clipboard_text_crosses_a_fake_control_session();
+    println!("fake_agent_process: 9 scenarios passed");
+}
+
+/// 제어 세션의 클립보드 스레드가 실제 프로세스에서 양쪽으로 돈다(§7.7). 가짜 클립보드라 이 PC 의 클립보드는 건드리지 않는다 —
+/// 호스트의 "복사"는 환경 변수로 주고, 넣은 것은 가짜 입력 기록에 한 줄로 남는다.
+fn clipboard_text_crosses_a_fake_control_session() {
+    let input_log = HarnessInputLog::new("clipboard");
+    let mut fake_agent = Command::new(std::env::current_exe().unwrap());
+    fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(&input_log.0).env(gpv_remote_agent::FAKE_AGENT_HOST_CLIPBOARD_ENV, "copied on the host 한글");
+    let mut agent = AgentUnderTest::spawn(&mut fake_agent);
+    agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: false });
+    assert!(matches!(agent.next_message(), AgentToNetMessage::Displays { .. }));
+    assert_eq!(agent.next_message(), AgentToNetMessage::ClipboardText { text: Redacted::new("copied on the host 한글".into()) });
+
+    agent.send(&NetToAgentMessage::ClipboardText { text: Redacted::new("from the viewer\r\n".into()) });
+    wait_for_input_log_lines(&input_log.0, 2);
+    assert_eq!(input_log.lines()[1], json!({ "marker": "clipboardText", "text": "from the viewer\r\n" }));
+
+    agent.to_agent = None;
+    // 넣은 것을 되돌려 보내지 않았다 — 링크를 닫은 뒤의 메시지는 세션 종료뿐이다
+    assert_eq!(agent.next_message(), AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ConnectionLost });
+    assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
 }
 
 /// 호스트 net 이 시작할 때 묻는 모드(`--elevated-token-check`). 이 시험은 관리자 권한 없이 돈다 — 답은 "띄워도 된다"(0)이고,

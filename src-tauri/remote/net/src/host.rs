@@ -12,9 +12,10 @@ use gpv_remote_core::host_control_messages::{
     RemoteHostSession,
 };
 use gpv_remote_core::peer_text::sanitize_peer_text;
+use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    retain_injectable_input_events, RemoteConnectionPath, RemoteDeniedReason, RemoteInputEvent, RemotePermission, RemoteSessionEndReason, ViewerToHostMessage,
-    APPROVAL_TIMEOUT_MS, INPUT_EVENTS_PER_SECOND_MAX,
+    clipboard_text_is_sendable, retain_injectable_input_events, RemoteConnectionPath, RemoteDeniedReason, RemoteInputEvent, RemotePermission, RemoteSessionEndReason,
+    ViewerToHostMessage, APPROVAL_TIMEOUT_MS, INPUT_EVENTS_PER_SECOND_MAX,
 };
 
 use crate::host_peers::{HostConfigFile, HostPeerRecord};
@@ -429,6 +430,10 @@ pub enum HostViewerMessageAction {
     Resume,
     ReplyPong { nonce: u32 },
     ViewerLeft,
+    /// 도우미가 호스트 클립보드에 넣을 뷰어의 텍스트(§7.7) — 제어 세션 · 상한 안인 것.
+    ApplyClipboard { text: Redacted<String> },
+    /// 받지 않은 클립보드 텍스트 — 내용 대신 길이만 센다(§11.6).
+    ClipboardDiscarded { bytes: usize },
 }
 
 /// 초당 이벤트 상한(§7.6). 넘는 것은 버리고 센다 — 폭주 중에도 [끊기]와 `ReleaseAll` 은 먹어야 한다.
@@ -504,8 +509,26 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
         ViewerToHostMessage::Resume if in_session => HostViewerMessageAction::Resume,
         ViewerToHostMessage::Ping { nonce } => HostViewerMessageAction::ReplyPong { nonce },
         ViewerToHostMessage::Bye { .. } => HostViewerMessageAction::ViewerLeft,
+        // 보기 전용 세션 · 승인 전에는 어느 방향도 동기화하지 않는다. 상한은 받는 쪽에서 다시 본다 — 보내는 쪽(뷰어)은 믿지 않는다
+        ViewerToHostMessage::ClipboardText { text } => {
+            if may_control && clipboard_text_is_sendable(text.expose()) {
+                HostViewerMessageAction::ApplyClipboard { text }
+            } else {
+                HostViewerMessageAction::ClipboardDiscarded { bytes: text.expose().len() }
+            }
+        }
         // 두 번째 Hello · Pin(M2) · SelectDisplay(M2) · Pong · 모르는 type
         _ => HostViewerMessageAction::Ignore,
+    }
+}
+
+/// 도우미가 보낸 호스트 클립보드 텍스트를 뷰어에 넘길 것인가(§7.7) — 제어 세션이고 상한 안일 때만. 도우미도 같은 것을 보지만
+/// 뷰어로 나가는 마지막 관문은 여기다.
+pub fn host_clipboard_text_for_viewer(permission: RemotePermission, text: Redacted<String>) -> Result<Redacted<String>, usize> {
+    if permission == RemotePermission::Control && clipboard_text_is_sendable(text.expose()) {
+        Ok(text)
+    } else {
+        Err(text.expose().len())
     }
 }
 
@@ -1033,6 +1056,32 @@ mod tests {
                 assert_eq!(route_viewer_message(stage, ignored, &mut rate, T0), HostViewerMessageAction::Ignore);
             }
         }
+    }
+
+    #[test]
+    fn clipboard_text_crosses_only_a_control_session_and_only_within_the_limit() {
+        use gpv_remote_core::wire::CLIPBOARD_TEXT_MAX_BYTES;
+        let mut rate = HostInputRateWindow::default();
+        let control = HostConnectionStage::InSession { permission: RemotePermission::Control };
+        let view = HostConnectionStage::InSession { permission: RemotePermission::View };
+        let clipboard = |text: &str| ViewerToHostMessage::ClipboardText { text: Redacted::new(text.to_string()) };
+
+        assert_eq!(route_viewer_message(control, clipboard("copied"), &mut rate, T0), HostViewerMessageAction::ApplyClipboard { text: Redacted::new("copied".into()) });
+        // 보기 전용 세션 · 승인 창이 떠 있는 동안에는 버린다
+        for stage in [view, HostConnectionStage::AwaitingApproval] {
+            assert_eq!(route_viewer_message(stage, clipboard("copied"), &mut rate, T0), HostViewerMessageAction::ClipboardDiscarded { bytes: 6 });
+        }
+        // 상한을 넘거나 빈 것은 제어 세션이어도 버린다
+        let over = "a".repeat(CLIPBOARD_TEXT_MAX_BYTES + 1);
+        assert_eq!(route_viewer_message(control, clipboard(&over), &mut rate, T0), HostViewerMessageAction::ClipboardDiscarded { bytes: CLIPBOARD_TEXT_MAX_BYTES + 1 });
+        assert_eq!(route_viewer_message(control, clipboard(""), &mut rate, T0), HostViewerMessageAction::ClipboardDiscarded { bytes: 0 });
+        // 버린 텍스트가 Debug 로 새지 않는다
+        assert!(!format!("{:?}", route_viewer_message(control, clipboard("hunter2"), &mut rate, T0)).contains("hunter2"));
+
+        // 호스트 → 뷰어도 같은 관문이다
+        assert_eq!(host_clipboard_text_for_viewer(RemotePermission::Control, Redacted::new("host".into())), Ok(Redacted::new("host".into())));
+        assert_eq!(host_clipboard_text_for_viewer(RemotePermission::View, Redacted::new("host".into())), Err(4));
+        assert_eq!(host_clipboard_text_for_viewer(RemotePermission::Control, Redacted::new(over)), Err(CLIPBOARD_TEXT_MAX_BYTES + 1));
     }
 
     #[test]

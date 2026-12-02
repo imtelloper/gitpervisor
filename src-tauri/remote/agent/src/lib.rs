@@ -57,6 +57,7 @@ mod displays_x11;
 mod h264_openh264;
 #[cfg(windows)]
 mod h264_mf_windows;
+mod host_clipboard;
 #[cfg(windows)]
 mod inject_windows;
 #[cfg(target_os = "linux")]
@@ -84,6 +85,11 @@ pub const AGENT_EXIT_STARTUP_FAILED: i32 = 6;
 // 7 = `gpv_remote_core::local_frame::AGENT_EXIT_ELEVATED_TOKEN`(승격된 토큰이라 시작을 거부했다) — net 도 읽는 값이라 core 에 있다.
 /// 어느 스레드든 패닉했다 — 세션을 정리하고 끝났다(Rust 의 패닉 종료 코드와 같은 값).
 pub const AGENT_EXIT_PANICKED: i32 = 101;
+
+/// 가짜 도우미에 이 환경 변수를 주면 제어 세션이 시작된 뒤 호스트에서 그 값을 복사한 것처럼 보인다(호스트 → 뷰어 클립보드 시험 —
+/// `host_clipboard::FakeHostClipboard`). 환경 변수라 net 을 거쳐 띄운 도우미에도 닿는다.
+#[cfg(feature = "fake-agent")]
+pub const FAKE_AGENT_HOST_CLIPBOARD_ENV: &str = "GPV_FAKE_AGENT_HOST_CLIPBOARD";
 
 /// 주 루프가 아직 꺼내지 않은 net 메시지의 상한. 읽기 스레드는 세션의 끝을 바로 보려고 주 루프를 기다리지 않고 읽으므로,
 /// 상한이 없으면 뷰어가 일으킨 캡쳐 재시작이 처리 속도(자식 kill + spawn)보다 빨리 와서 끝없이 쌓인다. 넘기면 링크가
@@ -289,7 +295,12 @@ struct NetInputBacklog {
 /// 눌린 키와 돌던 캡쳐는 종료 정리가 거둔다. `SessionStart` 는 넘기지 않는다 — 끝 뒤에 올 다음 세션의 것이다.
 fn net_message_yields_to_session_end(message: &NetToAgentMessage) -> bool {
     match message {
-        NetToAgentMessage::CaptureStart { .. } | NetToAgentMessage::CaptureStop | NetToAgentMessage::Inject { .. } | NetToAgentMessage::ReleaseAll | NetToAgentMessage::Unlock => true,
+        NetToAgentMessage::CaptureStart { .. }
+        | NetToAgentMessage::CaptureStop
+        | NetToAgentMessage::Inject { .. }
+        | NetToAgentMessage::ReleaseAll
+        | NetToAgentMessage::Unlock
+        | NetToAgentMessage::ClipboardText { .. } => true,
         NetToAgentMessage::SessionStart { .. } | NetToAgentMessage::SessionEnd { .. } => false,
     }
 }

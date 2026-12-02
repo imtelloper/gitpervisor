@@ -37,6 +37,8 @@ export function RemoteViewerSession({
   selected,
   focusCount,
   controlsSlot,
+  clipboardTooLargeBytes,
+  onDismissClipboardTooLarge,
   onSummary,
   onCloseTab,
 }: {
@@ -47,6 +49,9 @@ export function RemoteViewerSession({
   focusCount: number;
   /** 보이는 탭이 자기 조작 버튼을 그릴 탭 줄의 자리. */
   controlsSlot: HTMLElement | null;
+  /** 복사한 텍스트가 너무 커서 이 탭의 호스트로 보내지 않았다(Rust 의 알림) — 그 크기. 없으면 null. */
+  clipboardTooLargeBytes: number | null;
+  onDismissClipboardTooLarge: (sessionId: number) => void;
   onSummary: (sessionId: number, summary: RemoteViewerTabSummary) => void;
   onCloseTab: (sessionId: number) => void;
 }) {
@@ -62,12 +67,16 @@ export function RemoteViewerSession({
   const [attempt, setAttempt] = useState(0);
   const [view, setView] = useState<RemoteViewerSessionView>(REMOTE_VIEWER_SESSION_START);
   const [userPaused, setUserPaused] = useState(false);
+  // 클립보드 공유(§7.7) — 기본 켜짐, 이 탭이 사는 동안만(저장하지 않는다). 다시 접속해도 그대로다.
+  const [clipboardSync, setClipboardSync] = useState(true);
   const [windowHidden, setWindowHidden] = useState(() => document.visibilityState === "hidden");
 
   const link = view.link;
   const connected = link.phase === "connected";
   const paused = remoteViewerTabPaused({ userPaused, windowHidden, selected });
   const controlActive = link.phase === "connected" && link.permission === "control" && !paused;
+  const controlConnected = link.phase === "connected" && link.permission === "control";
+  const clipboardVisible = selected && !windowHidden;
 
   const linkPhaseRef = useRef(link.phase);
   useEffect(() => {
@@ -222,6 +231,14 @@ export function RemoteViewerSession({
     });
   }, [controlActive, attempt, sessionId]);
 
+  // 클립보드 공유의 대상 판정은 Rust 가 한다(창 포커스 · 제어 접속은 Rust 가 안다) — 이 탭은 보이는가 · 토글만 알린다. 일시정지는
+  // 조건이 아니다(화면을 멈춰도 복사 · 붙여넣기는 된다).
+  useEffect(() => {
+    void enqueueRemoteViewerCommand("clipboard_sync", () =>
+      ipc.remoteViewerClipboardSync(sessionId, clipboardVisible, clipboardSync),
+    );
+  }, [sessionId, clipboardVisible, clipboardSync]);
+
   const dismissNotice = (kind: RemoteHostNoticeKind) => setView((v) => dismissRemoteHostNotice(v, kind));
 
   return (
@@ -245,6 +262,9 @@ export function RemoteViewerSession({
                       .remoteViewerInput(sessionId, [{ t: "hangulToggle" }])
                       .catch((e: unknown) => warnRemoteViewerHotPathFailure("input", e))
                 : undefined
+            }
+            clipboardSync={
+              controlConnected ? { enabled: clipboardSync, onToggle: () => setClipboardSync((on) => !on) } : undefined
             }
             onSelectDisplay={(displayId) =>
               void enqueueRemoteViewerCommand("select_display", () => ipc.remoteViewerSelectDisplay(sessionId, displayId))
@@ -272,6 +292,22 @@ export function RemoteViewerSession({
             </button>
           </div>
         ))}
+      {controlConnected && clipboardTooLargeBytes !== null && (
+        <div
+          data-gpv="remote-viewer-clipboard-too-large"
+          className="flex shrink-0 items-center gap-2 border-b border-warn/40 bg-warn/10 px-3 py-1 text-[11px] text-warn"
+        >
+          <span className="min-w-0 flex-1 break-words">{t.clipboardTooLarge(clipboardTooLargeBytes)}</span>
+          <button
+            title={t.noticeDismiss}
+            aria-label={t.noticeDismiss}
+            onClick={() => onDismissClipboardTooLarge(sessionId)}
+            className="shrink-0 rounded p-0.5 hover:bg-warn/20"
+          >
+            <X size={12} aria-hidden />
+          </button>
+        </div>
+      )}
       <div className={`relative min-h-0 flex-1 ${connected ? "bg-black" : "bg-base"}`}>
         {/* 접속마다 같은 canvas 를 쓴다 — 디코더와 입력 수집이 이 요소를 쥔다. 접속 중이 아닐 때는 가리기만 한다. */}
         <canvas

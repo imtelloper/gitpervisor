@@ -22,7 +22,7 @@ use gpv_remote_core::local_frame::{
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
     decode_video_frame_meta, HostToViewerMessage, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemoteOs, RemotePermission,
-    RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, REMOTE_ALPN, REMOTE_WIRE_MINOR,
+    RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, CLIPBOARD_TEXT_MAX_BYTES, REMOTE_ALPN, REMOTE_WIRE_MINOR,
 };
 use gpv_remote_net::host::HOST_CONNECTIONS_PER_DEVICE_MAX;
 use gpv_remote_net::host_agent_link::{HostAgentLauncher, HostAgentLink};
@@ -571,6 +571,86 @@ async fn a_view_only_session_forwards_no_input_to_the_agent() {
     paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
     let other_viewer = viewer_id_of_key_file(&paired.dir.0.join("other-viewer.key"));
     assert!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.is_ok());
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 다음 제어 메시지(경로 갱신은 건너뛴다).
+async fn next_viewer_message(viewer: &mut ViewerGui) -> ViewerNetToGuiMessage {
+    loop {
+        match viewer.next().await {
+            ViewerOutput::Message(ViewerNetToGuiMessage::Path { .. }) => {}
+            ViewerOutput::Message(message) => return message,
+            ViewerOutput::Video { .. } => panic!("제어 메시지를 기다리는데 영상 프레임이 왔다"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clipboard_text_crosses_a_control_session_both_ways() {
+    let mut paired = PairedHost::start("clipboard", true).await;
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+
+    // 뷰어 → 호스트 net → 도우미
+    viewer.send(GuiToViewerNetMessage::ClipboardText { text: Redacted::new("복사한 줄 1\r\n2".into()) }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::ClipboardText { text: Redacted::new("복사한 줄 1\r\n2".into()) }));
+    // 상한을 넘는 것은 뷰어 net 이 보내지 않는다 — 세션은 그대로이고 뒤따른 메시지가 먼저 닿는다
+    viewer.send(GuiToViewerNetMessage::ClipboardText { text: Redacted::new("a".repeat(CLIPBOARD_TEXT_MAX_BYTES + 1)) }).await;
+    viewer.send(GuiToViewerNetMessage::ReleaseAll).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::ReleaseAll));
+
+    // 도우미 → 호스트 net → 뷰어
+    agent.send(AgentToNetMessage::ClipboardText { text: Redacted::new("copied on the host".into()) }).await;
+    assert_eq!(next_viewer_message(&mut viewer).await, ViewerNetToGuiMessage::ClipboardText { text: Redacted::new("copied on the host".into()) });
+
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Stopped);
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_only_session_carries_no_clipboard_either_way() {
+    let mut paired = PairedHost::start("clipboard-view", true).await;
+    let (mut viewer, mut agent, session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::View).await;
+    assert_eq!(session.permission, RemotePermission::View);
+
+    // 뷰어 net 이 보내지 않는다 — 뒤따른 Pause 가 도우미에 먼저 닿는다
+    viewer.send(GuiToViewerNetMessage::ClipboardText { text: Redacted::new("local secret".into()) }).await;
+    viewer.send(GuiToViewerNetMessage::Pause).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    // 도우미가 (잘못) 보내도 호스트 net 이 뷰어로 넘기지 않는다 — 뒤따른 알림이 먼저 닿는다
+    agent.send(AgentToNetMessage::ClipboardText { text: Redacted::new("host secret".into()) }).await;
+    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None })).await;
+    assert_eq!(next_viewer_message(&mut viewer).await, ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None }));
+
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 보기 전용 세션의 뷰어가 (뷰어 net 을 거치지 않고) 클립보드를 보내도 호스트 net 이 도우미로 넘기지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_drops_clipboard_text_a_view_only_viewer_sends_on_the_wire() {
+    let mut paired = PairedHost::start("clipboard-raw", true).await;
+    let endpoint = bare_viewer_endpoint(&paired.viewer_key_file, &paired.relay).await;
+    let conn = within("the raw viewer to connect", endpoint.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
+    let (mut control_tx, _control_rx) = conn.open_bi().await.unwrap();
+    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 3840, max_height: 2160 }).await.unwrap();
+    let approval = paired.approval_request().await;
+    paired.host.request(HostControlRequest::SessionDecide { request_id: approval.request_id, decision: RemoteApprovalDecision::View, remember: false }).await.unwrap();
+    let mut agent = FakeAgent::launched(&mut paired.agents).await;
+    assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { permission: RemotePermission::View, .. })));
+    agent.send(AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 320, height: 240, primary: true }], capture_display_id: None }).await;
+    // CaptureStart 는 HelloAck 뒤에 온다 — 여기부터 호스트는 세션 루프에서 뷰어 메시지를 읽는다
+    assert!(matches!(agent.next().await, Some(NetToAgentMessage::CaptureStart { .. })));
+
+    write_control_message(&mut control_tx, &ViewerToHostMessage::ClipboardText { text: Redacted::new("smuggled".into()) }).await.unwrap();
+    write_control_message(&mut control_tx, &ViewerToHostMessage::Pause).await.unwrap();
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
+
+    write_control_message(&mut control_tx, &ViewerToHostMessage::Bye { reason: RemoteSessionEndReason::ViewerLeft }).await.unwrap();
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    endpoint.close().await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 

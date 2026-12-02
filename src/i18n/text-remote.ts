@@ -679,6 +679,12 @@ const ko = {
     resumeTitle: "화면을 다시 받습니다",
     hangulToggle: "한/영",
     hangulToggleTitle: "원격 PC의 한/영 입력을 바꿉니다 — 내 키보드의 한/영 키가 원격 PC에서 안 먹을 때 씁니다",
+    clipboardSync: "클립보드",
+    clipboardSyncOnTitle:
+      "클립보드 공유 켜짐 — 이 창을 보고 있는 동안 복사한 텍스트가 원격 PC와 서로 오갑니다. 누르면 이 탭의 공유를 끕니다",
+    clipboardSyncOffTitle: "클립보드 공유 꺼짐 — 누르면 이 탭에서 복사한 텍스트를 원격 PC와 주고받습니다",
+    clipboardTooLarge: (bytes: number) =>
+      `복사한 텍스트가 너무 커서(${fmtInt(Math.ceil(bytes / 1024))}KB) 원격 PC로 보내지 않았습니다 — 최대 128KB까지 보냅니다.`,
     pausedOverlay: "일시정지됨",
     disconnect: "끊기",
     hostNotice: koHostNotice,
@@ -885,6 +891,12 @@ export const remoteText = defineText(ko, {
       resumeTitle: "Receive the screen again",
       hangulToggle: "Han/Eng",
       hangulToggleTitle: "Switch Korean/English input on the remote PC — use this when your keyboard's Han/Eng key does not work there",
+      clipboardSync: "Clipboard",
+      clipboardSyncOnTitle:
+        "Clipboard sharing on — text you copy while this window is in front goes both ways with the remote PC. Click to turn it off for this tab",
+      clipboardSyncOffTitle: "Clipboard sharing off — click to exchange copied text with the remote PC in this tab",
+      clipboardTooLarge: (bytes) =>
+        `The copied text is too large (${fmtInt(Math.ceil(bytes / 1024))} KB) and was not sent to the remote PC — up to 128 KB is sent.`,
       pausedOverlay: "Paused",
       disconnect: "Disconnect",
       hostNotice: enHostNotice,

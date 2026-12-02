@@ -19,6 +19,9 @@ serde_json = "1"
 # 정적 링크한다 — 빌드 때도 실행 때도 아무것도 받지 않는다. x86 · x86_64 는 NASM 이 PATH 에 없으면 조용히 C 로만 빌드돼 약 5배
 # 느려진다(§8) — `remote/bins/build.rs` 가 release 에서 막는다.
 openh264 = "0.9"
+# 제어 세션의 클립보드 텍스트 동기화(host_clipboard.rs, 설계서 §7.7) — Windows · X11 · macOS 가 같은 코드다. 메인 패키지가 이미 쓰는
+# 3.6 이라 Cargo.lock 에 새 크레이트가 생기지 않는다. 기본 피처(이미지 · Wayland 데이터 제어)는 끈다 — 텍스트만 다룬다.
+arboard = { version = "3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # 메인 패키지와 같은 0.59. JobObjects(+Security: CreateJobObjectW 의 인자 타입) = 캡쳐 자식을 도우미 수명에 묶는다.
@@ -26,8 +29,9 @@ openh264 = "0.9"
 # UI_Input_KeyboardAndMouse = SendInput(inject_windows.rs). UI_WindowsAndMessaging = 전경 창 · 마우스 버튼 바뀜 설정 조회.
 # System_StationsAndDesktops = OpenInputDesktop(control_reach_windows.rs — UAC · 잠금 화면 감지) · 화면 보호기 데스크톱(screen_saver_windows.rs). System_Power = 세션 중 화면 유지 요청. 토큰 무결성 수준은 Security · Threading 에 있다.
 # 실제 주입 시험(inject_windows.rs 의 #[ignore])의 창: Graphics_Gdi = WNDCLASSW 의 필드 타입 · System_LibraryLoader = 모듈 핸들.
+# System_DataExchange = GetClipboardSequenceNumber(host_clipboard.rs — 클립보드가 바뀌지 않았으면 텍스트를 읽지 않는다).
 # System_RemoteDesktop = 세션의 잠김 표시(capture_dxgi_windows.rs — 잠금 화면은 입력 데스크톱을 바꾸지 않는다).
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_DataExchange", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 # DXGI 는 COM 이라 windows-sys 로는 못 부른다(인터페이스가 맨 포인터다). 메인 패키지가 같은 일(commands/record.rs 의
 # dxgi_output_index)에 쓰는 0.61 을 그대로 쓴다 — Cargo.lock 에 새 크레이트가 생기지 않는다. 쓰는 곳: displays_windows.rs(디스플레이
 # 열거 — 어댑터 · 출력 번호 · 가상 데스크톱 좌표. Graphics_Gdi 는 DXGI_OUTPUT_DESC 의 HMONITOR 타입), `--capture` 의 Windows 원본

@@ -2831,6 +2831,7 @@ dependencies = [
 name = "gpv-remote-agent"
 version = "0.0.0"
 dependencies = [
+ "arboard",
  "gpv-remote-core",
  "libc",
  "openh264",

@@ -15,8 +15,12 @@ pub const REMOTE_ALPN: &[u8] = b"gpv-rd/1";
 /// `Hello.minor`/`HelloAck.minor` — 양쪽은 작은 쪽에 맞춘다. 하한 거부는 하지 않는다(§8.4).
 pub const REMOTE_WIRE_MINOR: u16 = 0;
 
-/// 제어 메시지 하나의 JSON 상한. 클립보드 텍스트 128KiB(M4)를 담는 크기다 — 넘으면 연결을 끊는다.
+/// 제어 메시지 하나의 JSON 상한. 클립보드 텍스트 128KiB(§7.7)를 담는 크기다 — 넘으면 연결을 끊는다.
 pub const CONTROL_MESSAGE_MAX_BYTES: usize = 256 * 1024;
+/// 클립보드 텍스트(UTF-8 바이트)의 상한(§7.7). 넘는 것은 보내지 않는다 — 받는 쪽도 넘는 것은 버린다.
+pub const CLIPBOARD_TEXT_MAX_BYTES: usize = 128 * 1024;
+/// `{"type":"ClipboardText","text":…}` 의 텍스트 밖 몫(34바이트)에 여유를 둔 값.
+const CLIPBOARD_MESSAGE_OVERHEAD_BYTES: usize = 64;
 /// 영상 프레임 하나의 AVCC 바이트 상한 — 넘으면 뷰어 net 이 연결을 끊는다(§6.5).
 pub const VIDEO_FRAME_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const VIEWER_MAX_WIDTH_DEFAULT: u32 = 3840;
@@ -202,6 +206,16 @@ pub fn retain_injectable_input_events(events: Vec<RemoteInputEvent>) -> (Vec<Rem
     (kept, dropped)
 }
 
+/// 보내도 되는 클립보드 텍스트인가(§7.7) — 비어 있지 않고 상한 안이며, JSON 으로 이스케이프한 뒤에도 제어 메시지 상한 안이어야
+/// 한다. 제어 문자 하나가 `\u0001` 여섯 바이트가 되어 128KiB 텍스트가 256KiB 프레임을 넘을 수 있고, 넘는 프레임은 보내는 쪽에서
+/// 쓰기 오류 = 세션 끊김이 된다. 보내는 쪽과 받는 쪽(net · 도우미 · GUI)이 같은 함수로 본다.
+pub fn clipboard_text_is_sendable(text: &str) -> bool {
+    if text.is_empty() || text.len() > CLIPBOARD_TEXT_MAX_BYTES {
+        return false;
+    }
+    serde_json::to_string(text).is_ok_and(|escaped| escaped.len() + CLIPBOARD_MESSAGE_OVERHEAD_BYTES <= CONTROL_MESSAGE_MAX_BYTES)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum ViewerToHostMessage {
@@ -237,6 +251,11 @@ pub enum ViewerToHostMessage {
     },
     Bye {
         reason: RemoteSessionEndReason,
+    },
+    /// 뷰어의 클립보드 텍스트(§7.7) — 제어 세션에서만 받는다. 이 메시지 전의 호스트는 `Unknown` 으로 읽어 버린다(동기화만 안 될 뿐
+    /// 세션은 그대로라 minor 를 올리지 않았다).
+    ClipboardText {
+        text: Redacted<String>,
     },
     #[serde(other)]
     Unknown,
@@ -280,6 +299,10 @@ pub enum HostToViewerMessage {
     },
     Bye {
         reason: RemoteSessionEndReason,
+    },
+    /// 호스트의 클립보드가 바뀌었다(§7.7) — 제어 세션에서만 보낸다. 이 메시지 전의 뷰어는 `Unknown` 으로 읽어 버린다.
+    ClipboardText {
+        text: Redacted<String>,
     },
     #[serde(other)]
     Unknown,
@@ -470,6 +493,47 @@ mod tests {
         // 뷰어 창(TS)이 이 글자로 가른다 — 옛 뷰어는 모르는 종류로 읽는다
         let moved = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayMoved, detail: None });
         assert_eq!(&encode_control_frame(&moved).unwrap()[4..], br#"{"type":"HostNotice","kind":"displayMoved"}"#);
+    }
+
+    #[test]
+    fn clipboard_text_round_trips_redacted_and_old_peers_ignore_it() {
+        let to_host = ViewerToHostMessage::ClipboardText { text: Redacted::new("secret 한글".into()) };
+        let frame = encode_control_frame(&to_host).unwrap();
+        assert_eq!(&frame[4..], r#"{"type":"ClipboardText","text":"secret 한글"}"#.as_bytes());
+        assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), to_host);
+        assert!(!format!("{to_host:?}").contains("secret"));
+        let to_viewer = HostToViewerMessage::ClipboardText { text: Redacted::new("copied on host".into()) };
+        let frame = encode_control_frame(&to_viewer).unwrap();
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), to_viewer);
+        assert!(!format!("{to_viewer:?}").contains("copied"));
+
+        // 이 메시지 전의 상대: 같은 모양(tag = "type" + Unknown)의 enum 이 ClipboardText 를 모르는 값으로 읽고, 다음 메시지는 그대로 읽는다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type")]
+        enum PeerBeforeClipboard {
+            Ping {
+                nonce: u32,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(decode_control_frame_body::<PeerBeforeClipboard>(&frame[4..]).unwrap(), PeerBeforeClipboard::Unknown);
+        assert_eq!(decode_control_frame_body::<PeerBeforeClipboard>(br#"{"type":"Ping","nonce":3}"#).unwrap(), PeerBeforeClipboard::Ping { nonce: 3 });
+    }
+
+    #[test]
+    fn clipboard_text_must_be_non_empty_within_the_limit_and_fit_a_control_frame_once_escaped() {
+        assert!(clipboard_text_is_sendable("a"));
+        assert!(!clipboard_text_is_sendable(""));
+        let at_limit = "가".repeat(CLIPBOARD_TEXT_MAX_BYTES / 3);
+        assert!(clipboard_text_is_sendable(&at_limit));
+        assert!(encode_control_frame(&ViewerToHostMessage::ClipboardText { text: Redacted::new(at_limit) }).is_ok());
+        assert!(clipboard_text_is_sendable(&"a".repeat(CLIPBOARD_TEXT_MAX_BYTES)));
+        assert!(!clipboard_text_is_sendable(&"a".repeat(CLIPBOARD_TEXT_MAX_BYTES + 1)));
+        // 상한 안의 바이트 수여도 이스케이프하면 제어 프레임을 넘는다(\u0001 = 6바이트) — 보내면 쓰기 오류로 세션이 끊긴다
+        let control_chars = "\u{1}".repeat(CLIPBOARD_TEXT_MAX_BYTES / 2);
+        assert!(!clipboard_text_is_sendable(&control_chars));
+        assert!(encode_control_frame(&ViewerToHostMessage::ClipboardText { text: Redacted::new(control_chars) }).is_err());
     }
 
     #[test]

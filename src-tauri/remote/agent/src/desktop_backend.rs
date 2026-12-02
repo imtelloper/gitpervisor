@@ -256,6 +256,26 @@ impl DesktopBackend {
         }
     }
 
+    /// 제어 세션의 클립보드 동기화가 쓸 클립보드(§7.7). None = 이 백엔드에서는 하지 않는다: `Unavailable`(macOS · Wayland — 화면도
+    /// 입력도 없는 세션이다)과 테스트 백엔드(`wakes_the_screen` 이 false — 지금 쓰고 있는 PC 의 클립보드를 건드리지 않는다).
+    pub(crate) fn host_clipboard_access(&self) -> Option<crate::host_clipboard::HostClipboardAccess> {
+        match self {
+            Self::Unavailable => None,
+            #[cfg(windows)]
+            Self::Windows(desktop) => desktop.wakes_the_screen.then_some(crate::host_clipboard::HostClipboardAccess::Os),
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.wakes_the_screen.then_some(crate::host_clipboard::HostClipboardAccess::Os),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => match crate::host_clipboard::FakeHostClipboard::open(&fake.input_log_path, fake.host_clipboard_copy.clone()) {
+                Ok(clipboard) => Some(crate::host_clipboard::HostClipboardAccess::Fake(clipboard)),
+                Err(error) => {
+                    agent_log!("fake input log {} could not be opened for the fake clipboard: {error}", fake.input_log_path.display());
+                    None
+                }
+            },
+        }
+    }
+
     /// 캡쳐 감독 루프가 "인코더 탓이 아닌 끝남"을 가르는 데 쓰는 질의(§13-Q46). 입력 데스크톱이 따로 없는 백엔드는 언제나 false.
     pub(crate) fn capture_desktop_probe(&self) -> fn() -> bool {
         match self {
@@ -389,6 +409,9 @@ pub(crate) struct FakeDesktop {
     pub(crate) control_reach: DesktopControlReach,
     /// `display_change` 의 답(한 번 꺼내면 비워진다). 가짜의 디스플레이는 하나라 바뀔 일이 없다 — 세션 가드의 배선을 재는 테스트만 넣는다.
     pub(crate) display_change: Option<DisplayChange>,
+    /// 제어 세션이 시작된 뒤 호스트에서 이것을 복사한 것처럼 보인다(호스트 → 뷰어 클립보드 시험). 프로세스 시험 · e2e 는
+    /// `crate::FAKE_AGENT_HOST_CLIPBOARD_ENV` 로 준다.
+    pub(crate) host_clipboard_copy: Option<String>,
 }
 
 #[cfg(feature = "fake-agent")]
@@ -396,7 +419,14 @@ impl FakeDesktop {
     pub(crate) fn open(input_log_path: &std::path::Path) -> std::io::Result<Self> {
         // 이어 쓴다 — 도우미는 세션마다 새로 뜨고 e2e 는 한 파일에서 여러 세션을 읽는다.
         let input_log = std::fs::OpenOptions::new().create(true).append(true).open(input_log_path)?;
-        Ok(Self { input_log_path: input_log_path.to_path_buf(), input_log, lock_requested: false, control_reach: DesktopControlReach::Reachable, display_change: None })
+        Ok(Self {
+            input_log_path: input_log_path.to_path_buf(),
+            input_log,
+            lock_requested: false,
+            control_reach: DesktopControlReach::Reachable,
+            display_change: None,
+            host_clipboard_copy: std::env::var(crate::FAKE_AGENT_HOST_CLIPBOARD_ENV).ok(),
+        })
     }
 
     /// 한 줄 = write 한 번. `File` 에는 사용자 공간 버퍼가 없어 이것이 곧 flush 다 — e2e 가 줄이 적히는 즉시 읽는다.

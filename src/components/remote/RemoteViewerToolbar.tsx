@@ -2,7 +2,7 @@
 // 경로 · 모니터 선택 · 한/영 · 일시정지 · 끊기, 그리고 창 제목줄 몫(끌기 · 창 버튼). OS 제목줄은 끈다 — 흰 OS 제목줄이 어두운 앱과
 // 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
 // 최대화뿐이다(capabilities/remote-viewer.json).
-import { ChevronDown, Eye, Languages, Monitor, MousePointer2, Pause, Play, Unplug, X } from "lucide-react";
+import { ChevronDown, ClipboardCheck, ClipboardX, Eye, Languages, Monitor, MousePointer2, Pause, Play, Unplug, X } from "lucide-react";
 import type { Ref } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -146,6 +146,7 @@ export function RemoteViewerSessionControls({
   userPaused,
   onTogglePause,
   onToggleHangul,
+  clipboardSync,
   onSelectDisplay,
   onDisconnect,
 }: {
@@ -154,6 +155,8 @@ export function RemoteViewerSessionControls({
   onTogglePause: () => void;
   /** 입력이 나갈 때(제어 · 접속 중 · 일시정지 아님)만 준다 — 없으면 버튼을 그리지 않는다. */
   onToggleHangul?: () => void;
+  /** 클립보드 공유 토글 — 제어 권한으로 접속해 있을 때만 준다(보기 전용은 어느 방향도 공유하지 않는다). */
+  clipboardSync?: { enabled: boolean; onToggle: () => void };
   onSelectDisplay: (displayId: number) => void;
   onDisconnect: () => void;
 }) {
@@ -211,6 +214,20 @@ export function RemoteViewerSessionControls({
               </select>
               {link.displays.length > 1 && <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />}
             </label>
+          )}
+          {clipboardSync && (
+            <button
+              data-gpv="remote-viewer-clipboard"
+              aria-pressed={clipboardSync.enabled}
+              title={clipboardSync.enabled ? t.clipboardSyncOnTitle : t.clipboardSyncOffTitle}
+              // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={clipboardSync.onToggle}
+              className={clipboardSync.enabled ? remoteViewerToolBtnCls : `${remoteViewerToolBtnBaseCls} text-fg-dim line-through hover:bg-raised hover:text-fg`}
+            >
+              {clipboardSync.enabled ? <ClipboardCheck size={12} aria-hidden /> : <ClipboardX size={12} aria-hidden />}
+              {t.clipboardSync}
+            </button>
           )}
           {onToggleHangul && (
             <button

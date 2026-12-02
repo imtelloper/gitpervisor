@@ -130,7 +130,7 @@ fn capture_box_height_default() -> u32 {
     VIEWER_MAX_HEIGHT_DEFAULT
 }
 
-/// 호스트 net → 도우미. **이 일곱뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1).
+/// 호스트 net → 도우미. **이 여덟뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum NetToAgentMessage {
@@ -152,6 +152,8 @@ pub enum NetToAgentMessage {
     ReleaseAll,
     Unlock,
     SessionEnd { reason: RemoteSessionEndReason },
+    /// 뷰어의 클립보드 텍스트(§7.7) — net 이 제어 세션 · 상한을 본 것. 도우미는 제어 세션 동안만 호스트 클립보드에 넣는다.
+    ClipboardText { text: Redacted<String> },
 }
 
 /// 도우미 → 호스트 net. 영상은 여기에 없다 — `LocalFrameKind::Video` 프레임으로 간다.
@@ -172,6 +174,8 @@ pub enum AgentToNetMessage {
     /// 청하지 않았는데 온 것이면 도우미가 스스로 끝낸 이유(캡쳐 포기 = `captureFailed` · 종료 신호 = `hostShutdown` ·
     /// 패닉 = `unknown`)라 net 이 추정하지 않는다.
     SessionEnded { locked: bool, reason: RemoteSessionEndReason },
+    /// 제어 세션 동안 호스트의 클립보드 텍스트가 바뀌었다(§7.7). 도우미가 넣은 것이 되돌아온 것은 보내지 않는다.
+    ClipboardText { text: Redacted<String> },
 }
 
 /// GUI → 뷰어 net.
@@ -195,6 +199,8 @@ pub enum GuiToViewerNetMessage {
     Resume,
     SelectDisplay { display_id: u32 },
     Stop,
+    /// 뷰어 창이 포커스를 가진 동안의 로컬 클립보드 텍스트(§7.7) — 보내는 탭 · 때는 GUI 가 정한다.
+    ClipboardText { text: Redacted<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +244,9 @@ pub enum ViewerNetToGuiMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capture_display_id: Option<u32>,
     },
+    /// 호스트의 클립보드 텍스트(`HostToViewerMessage::ClipboardText` 그대로, §7.7). GUI 의 Rust 가 받아 로컬 클립보드에 넣는다 —
+    /// 뷰어 창으로는 넘기지 않는다.
+    ClipboardText { text: Redacted<String> },
 }
 
 #[cfg(test)]
@@ -299,6 +308,18 @@ mod tests {
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(moved));
         // 세션 시작의 목록(과 이 필드 전의 도우미)은 번호 없이 온다
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(br#"{"type":"Displays","displays":[]}"#), Ok(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }));
+        let to_agent = NetToAgentMessage::ClipboardText { text: Redacted::new("pasted".into()) };
+        let frame = encode_local_json_frame(&to_agent).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"ClipboardText","text":"pasted"}"#);
+        assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(to_agent.clone()));
+        assert!(!format!("{to_agent:?}").contains("pasted"));
+        let from_agent = AgentToNetMessage::ClipboardText { text: Redacted::new("copied".into()) };
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(&encode_local_json_frame(&from_agent).unwrap()[5..]), Ok(from_agent));
+        let from_gui = GuiToViewerNetMessage::ClipboardText { text: Redacted::new("local".into()) };
+        assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&encode_local_json_frame(&from_gui).unwrap()[5..]), Ok(from_gui));
+        let to_gui = ViewerNetToGuiMessage::ClipboardText { text: Redacted::new("remote".into()) };
+        assert!(!format!("{to_gui:?}").contains("remote"));
+        assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&encode_local_json_frame(&to_gui).unwrap()[5..]), Ok(to_gui));
         let exited = AgentToNetMessage::CaptureExited { code: None };
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&encode_local_json_frame(&exited).unwrap()[5..]), Ok(exited));
         let ended = AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::CaptureFailed };

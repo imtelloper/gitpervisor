@@ -26,6 +26,8 @@ mod proc_icons;
 mod process_priority;
 // 원격 데스크톱 — 호스트 net 을 자식으로 띄우고 stdio 프레임으로 말한다(DOCS/remote-desktop-design.md §3.2).
 mod remote_host_link;
+// 뷰어 쪽 클립보드 텍스트 자동 동기화(§7.7) — 로컬 클립보드는 뷰어 창이 아니라 이 프로세스가 다룬다.
+mod remote_viewer_clipboard;
 // 뷰어 net 링크와, 뷰어 창이 부를 수 있는 커맨드를 좁히는 가드(§9.3).
 mod remote_viewer_link;
 mod report;
@@ -1758,7 +1760,7 @@ pub fn run() {
             commands::remote_host_session_decide,
             commands::remote_host_session_stop,
             commands::remote_host_audit_tail,
-            // 뷰어 창(탭)을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 13개가 곧
+            // 뷰어 창(탭)을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 14개가 곧
             // remote_viewer_link::REMOTE_VIEWER_WINDOW_COMMANDS 다(구조 테스트가 둘을 맞춰 본다).
             commands::open_remote_viewer_window,
             commands::remote_viewer_bootstrap,
@@ -1774,6 +1776,7 @@ pub fn run() {
             commands::remote_viewer_close_tab,
             commands::remote_viewer_move_tab_to_new_window,
             commands::remote_viewer_close_window,
+            commands::remote_viewer_clipboard_sync,
         ]))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(focused) = event {
@@ -1781,6 +1784,10 @@ pub fn run() {
                 if *focused {
                     // 다음 [접속]의 새 탭이 마지막으로 본 뷰어 창에 붙는다
                     remote_viewer_link::note_viewer_window_focused(window.label());
+                }
+                // 클립보드 동기화는 포커스를 가진 뷰어 창의 보이는 탭에만 보낸다(§7.7)
+                if remote_viewer_link::is_remote_viewer_window_label(window.label()) {
+                    remote_viewer_clipboard::note_viewer_window_focus(window.label(), *focused);
                 }
                 return;
             }

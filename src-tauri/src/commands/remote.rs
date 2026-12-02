@@ -1,10 +1,10 @@
 //! 원격 데스크톱 커맨드(DOCS/remote-desktop-design.md §9.2) — M1a 의 호스트 쪽 11개, 뷰어 쪽 저장소 5개,
-//! 뷰어 창(탭)을 여는 것 1개와 그 창이 부르는 13개.
+//! 뷰어 창(탭)을 여는 것 1개와 그 창이 부르는 14개.
 //!
 //! 호스트 쪽은 호스트 net 에 그대로 넘긴다(remote_host_link.rs) — 반환 타입은 net 이 준 것(`gpv_remote_core` 의 타입)이고
 //! JSON 모양이 `src/lib/ipc.ts` 의 `RemoteHost*` 와 같다. 뷰어 쪽 저장소는 GUI 데이터 폴더의 `remote-hosts.json` 이며
-//! 네트워크를 타지 않는다. 뷰어 창의 13개는 부른 창의 탭(세션)에만 작용한다(remote_viewer_link.rs) — 뷰어 창이 부를 수 있는
-//! 앱 커맨드는 그 13개뿐이라(`REMOTE_VIEWER_WINDOW_COMMANDS`), 여기에 뷰어 창용 커맨드를 더하면 그 목록도 같이 정한다.
+//! 네트워크를 타지 않는다. 뷰어 창의 14개는 부른 창의 탭(세션)에만 작용한다(remote_viewer_link.rs) — 뷰어 창이 부를 수 있는
+//! 앱 커맨드는 그 14개뿐이라(`REMOTE_VIEWER_WINDOW_COMMANDS`), 여기에 뷰어 창용 커맨드를 더하면 그 목록도 같이 정한다.
 //!
 //! **원격에서 받은 입력을 이 PC 에 넣는 커맨드는 두지 않는다**(§2.3 원칙 3) — 그 길은 net → 도우미뿐이고,
 //! lib.rs 의 구조 테스트가 이 파일의 커맨드 이름을 본다(`remote_viewer_input` 은 내 입력을 상대 PC 로 보내는 쪽이다).
@@ -39,7 +39,7 @@ use crate::remote_host_link::{
 };
 use crate::remote_viewer_link::{
     is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, restore_viewer_tab_owner, viewer_net_connect, viewer_net_disconnect, viewer_net_send,
-    viewer_tab_close, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
+    viewer_clipboard_view, viewer_tab_close, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
 };
 use crate::state::AppState;
 use crate::WebviewEnv;
@@ -48,6 +48,8 @@ const REMOTE_VIEWER_HOSTS_FILE: &str = "remote-hosts.json";
 const REMOTE_VIEWER_HOSTS_KEY: &str = "hosts";
 /// 뷰어 키(Windows·Linux — macOS 키체인은 M1c). `state::data_root` 아래라 dev·설치본·샤드가 각자 키를 갖는다(§9.7).
 const REMOTE_VIEWER_KEY_FILE: &str = "remote-viewer.key";
+/// Linux 뷰어 창의 웹 저장소 폴더(`state::data_root` 아래) — `isolate_remote_viewer_web_storage` 의 주석.
+const REMOTE_VIEWER_LINUX_WEB_STORAGE_DIR: &str = "remote-viewer-webview";
 /// `--viewer-id` 는 키 파일을 읽거나 만들고 한 줄을 찍을 뿐이다 — 이보다 오래 걸리면 걸린 것이다.
 const REMOTE_VIEWER_ID_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -244,10 +246,11 @@ pub fn remote_viewer_forget_host(app: AppHandle, host_id: String) -> Result<(), 
 /// 만드는 방법은 다른 보조 창과 같다(async 커맨드 + `run_on_main_thread` + 앱의 origin + `gpv_webview_env`).
 fn build_remote_viewer_window(app: &AppHandle, label: String, url: tauri::Url, title: String) -> Result<(), IpcError> {
     let window_failed = |e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_failed(e));
+    let linux_web_storage = remote_viewer_linux_web_storage_dir(app)?;
     let (built_tx, built_rx) = mpsc::channel::<Result<(), String>>();
     let builder_app = app.clone();
     app.run_on_main_thread(move || {
-        let built = WebviewWindowBuilder::new(&builder_app, &label, WebviewUrl::External(url))
+        let builder = WebviewWindowBuilder::new(&builder_app, &label, WebviewUrl::External(url))
             .title(title)
             .inner_size(1280.0, 800.0)
             .min_inner_size(640.0, 400.0)
@@ -256,13 +259,8 @@ fn build_remote_viewer_window(app: &AppHandle, label: String, url: tauri::Url, t
             // 창 권한은 자기 창 끌기 · 최소화 · 최대화뿐이고(capabilities/remote-viewer.json) 닫기는 접속을 정리하는 앱 커맨드로 한다
             .decorations(false)
             .background_color(tauri::window::Color(30, 31, 34, 255))
-            .gpv_webview_env()
-            // 메인 창과 origin 이 같아도 웹 저장소(localStorage · IndexedDB · 쿠키)는 따로 쓴다 — 같이 쓰면 이 창의 스크립트가 커맨드
-            // 가드를 지나지 않고 메인 창의 터미널 초기 입력 예약(`gp:term-initial-input`)에 명령을 적어 실행시킨다. 유저데이터 폴더를
-            // 따로 주지 않고 이쪽인 이유: macOS 는 data_directory 가 듣지 않고, WebView2 는 폴더가 다르면 브라우저 프로세스도 달라져
-            // 디버그의 CDP 포트 하나에 이 창이 나오지 않고(e2e 가 못 붙는다), 창이 닫힌 뒤 디스크에 남는 것이 없다
-            .incognito(true)
-            .build();
+            .gpv_webview_env();
+        let built = isolate_remote_viewer_web_storage(builder, linux_web_storage).build();
         if let Err(e) = &built {
             log::error!("[remote-viewer] could not create the viewer window {label}: {e}");
         }
@@ -272,6 +270,40 @@ fn build_remote_viewer_window(app: &AppHandle, label: String, url: tauri::Url, t
     .map_err(|e| window_failed(&e))?;
     // 이 클로저가 돌지 못하고 버려지면(앱이 끝나는 중) 보내는 쪽이 사라져 recv 가 바로 깬다
     built_rx.recv().map_err(|e| window_failed(&e))?.map_err(|e| window_failed(&e))
+}
+
+/// Linux 에서만 Some — 뷰어 창이 메인 창과 따로 쓸 웹 저장소 폴더. 다른 OS 는 None(incognito 로 가른다).
+fn remote_viewer_linux_web_storage_dir(app: &AppHandle) -> Result<Option<PathBuf>, IpcError> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    crate::state::data_root(app)
+        .map(|root| Some(root.join(REMOTE_VIEWER_LINUX_WEB_STORAGE_DIR)))
+        .ok_or_else(|| IpcError::new(ErrorCode::Io, text_git_net::data_folder_not_found()))
+}
+
+/// 메인 창과 origin 이 같아도 뷰어 창의 웹 저장소(localStorage · IndexedDB · 쿠키)는 따로 쓴다 — 같이 쓰면 이 창의 스크립트가 커맨드
+/// 가드를 지나지 않고 메인 창의 터미널 초기 입력 예약(`gp:term-initial-input`)에 명령을 적어 실행시킨다.
+///
+/// Windows · macOS 는 incognito 다. 유저데이터 폴더를 따로 주지 않는 이유: macOS 는 data_directory 가 듣지 않고, WebView2 는 폴더가
+/// 다르면 브라우저 프로세스도 달라져 디버그의 CDP 포트 하나에 이 창이 나오지 않고(e2e 가 못 붙는다), 창이 닫힌 뒤 디스크에 남는 것이 없다.
+///
+/// **Linux 는 incognito 를 쓰면 안 된다**(2026-12-02 사고 — v0.18.0 · v0.19.0 의 Linux 뷰어 창이 전부 빈 화면 "The URL can't be shown"
+/// 이었고 접속도 시작되지 않았다). WebKitGTK 에서 커스텀 스킴(`tauri://` · `ipc://`)은 웹뷰가 아니라 WebContext 에 등록되는데,
+/// tauri-runtime-wry 2.11.2(`lib.rs` 5188 근처)는 data_directory 로 고른 공유 WebContext 에 이미 등록된 스킴을 다시 넘기지 않는다.
+/// 그런데 incognito 면 wry 0.55.1(`webkitgtk/mod.rs` 255)이 그 공유 컨텍스트 대신 새 ephemeral 컨텍스트를 만든다 — 메인 창이 먼저
+/// 등록해 버린 스킴은 넘어오지 않아 새 컨텍스트에는 `tauri://` 처리기가 없다. 그래서 Linux 는 이 창만의 data_directory 로 가른다:
+/// 키가 다른 WebContext 가 새로 생겨 스킴이 그 컨텍스트에 등록되고, WebsiteDataManager 의 폴더가 달라 저장소도 갈린다. 대가로 이 창들의
+/// 웹 저장소는 그 폴더에 남는다(뷰어 창의 코드는 웹 저장소를 쓰지 않는다 — 남는 것은 상대가 디코더 결함으로 적은 것뿐이고, 그것을 읽는
+/// 것도 다음 뷰어 창뿐이다).
+fn isolate_remote_viewer_web_storage<'a, R: tauri::Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+    linux_web_storage: Option<PathBuf>,
+) -> WebviewWindowBuilder<'a, R, M> {
+    match linux_web_storage {
+        Some(dir) => builder.data_directory(dir),
+        None => builder.incognito(true),
+    }
 }
 
 /// 원격 제어 화면을 탭으로 연다(§9.3 · D-U5) — 메인 창이 부른다. 열린 뷰어 창(여럿이면 마지막으로 포커스된 것)에 새 탭으로
@@ -291,6 +323,13 @@ pub fn open_remote_viewer_window(app: AppHandle, origin: String, host_id: String
         if let Some(window) = app.get_webview_window(&placement.window) {
             window.set_title(&title).map_err(|e| window_failed(&e))?;
             crate::focus_window(&window);
+            // 창만 올리면 웹뷰는 포커스를 받지 않는다(Windows 실기 2026-12-02) — 원격 화면에 바로 타자가 들어가지 않고, tauri-runtime-wry 는
+            // 웹뷰가 하나인 창의 Focused 를 웹뷰 포커스로만 만든다. focus_window 와 같은 e2e 샤드 예외를 따른다(포커스를 훔치지 않는다)
+            if !crate::is_e2e_shard_instance() {
+                if let Err(e) = AsRef::<tauri::Webview>::as_ref(&window).set_focus() {
+                    log::warn!("[remote-viewer] could not focus the web view of {}: {e}", placement.window);
+                }
+            }
         }
         return Ok(());
     }
@@ -400,6 +439,16 @@ pub fn remote_viewer_select_display(webview: tauri::Webview, session_id: u64, di
 #[tauri::command(async)]
 pub fn remote_viewer_disconnect(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
     viewer_net_disconnect(webview.label(), session_id)
+}
+
+/// 클립보드 텍스트 자동 동기화(§7.7)의 조건 — 이 탭이 지금 보이는가(창에서 고른 탭이고 창이 숨지 않았다) · 탭의 토글이 켜졌는가.
+/// 보낼지는 Rust 가 창의 포커스 · 제어 접속과 함께 정한다(remote_viewer_clipboard.rs). 그 탭의 주인 창만 부를 수 있다.
+#[tauri::command(async)]
+pub fn remote_viewer_clipboard_sync(app: AppHandle, webview: tauri::Webview, session_id: u64, visible: bool, enabled: bool) -> Result<(), IpcError> {
+    viewer_clipboard_view(webview.label(), session_id, visible, enabled)?;
+    // 폴링이 창 수준 포커스를 읽을 앱 손잡이 — 대상이 되려면 그 탭의 창이 먼저 여기를 불러야 하므로 그 전에는 쓸 일이 없다
+    crate::remote_viewer_clipboard::remember_viewer_clipboard_app(&app);
+    Ok(())
 }
 
 /// 탭 닫기 = 그 접속 끊기. 이미 닫힌 탭이면 성공이다.
@@ -633,6 +682,30 @@ fn show_remote_approval_notification(app: &AppHandle, device_name: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// Linux 뷰어 창은 incognito 가 아니라 따로 둔 data_directory 로 저장소를 가른다(`isolate_remote_viewer_web_storage` 주석의
+    /// 2026-12-02 사고). Linux 에서 도는 e2e 가 없어 Windows 의 테스트는 이 조합을 잡지 못한다 — 소스를 읽어 단언한다.
+    #[test]
+    fn the_linux_viewer_window_isolates_storage_with_its_own_data_directory_not_incognito() {
+        let source = include_str!("remote.rs");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let body_of = |name: &str| -> &str {
+            let start = production.find(&format!("fn {name}")).unwrap_or_else(|| panic!("{name} is gone"));
+            let end = start + production[start..].find("\n}\n").expect("end of the fn");
+            &production[start..end]
+        };
+        let incognito = format!(".incog{}(", "nito");
+        // incognito 는 격리 함수의 "Linux 가 아닐 때" 갈래 한 곳뿐이다 — 창 만들기에 직접 붙이면 Linux 가 다시 빈 화면이 된다
+        assert_eq!(production.matches(&incognito).count(), 1, "incognito is set somewhere other than isolate_remote_viewer_web_storage");
+        let isolate = body_of("isolate_remote_viewer_web_storage");
+        assert!(isolate.contains(&format!("None => builder{incognito}true)")), "{isolate}");
+        assert!(isolate.contains("Some(dir) => builder.data_directory(dir)"), "{isolate}");
+        let build = body_of("build_remote_viewer_window");
+        assert!(build.contains("isolate_remote_viewer_web_storage(builder, linux_web_storage)"), "{build}");
+        assert!(build.contains("remote_viewer_linux_web_storage_dir(app)?"), "{build}");
+        let dir = body_of("remote_viewer_linux_web_storage_dir");
+        assert!(dir.contains("cfg!(target_os = \"linux\")") && dir.contains("REMOTE_VIEWER_LINUX_WEB_STORAGE_DIR"), "{dir}");
+    }
+
     use super::*;
     use gpv_remote_core::host_address::{encode_host_address, encode_viewer_id, ENDPOINT_ID_BYTES};
 
@@ -704,6 +777,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&RemoteViewerWindowEvent::FocusTab { tab }).unwrap(),
             r#"{"type":"focusTab","tab":{"sessionId":7,"hostName":"office","want":"control"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RemoteViewerWindowEvent::ClipboardTooLarge { session_id: 7, bytes: 200_000 }).unwrap(),
+            r#"{"type":"clipboardTooLarge","sessionId":7,"bytes":200000}"#
         );
         let drawn: Option<RemoteViewerLastDrawnFrame> = serde_json::from_str(r#"{"runId":3,"tsMs":41250}"#).unwrap();
         assert_eq!(drawn.map(|frame| (frame.run_id, frame.ts_ms)), Some((3, 41_250)));

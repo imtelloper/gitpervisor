@@ -19,7 +19,9 @@ use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::host::{route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow, HostViewerMessageAction, ViewerKey};
+use crate::host::{
+    host_clipboard_text_for_viewer, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow, HostViewerMessageAction, ViewerKey,
+};
 use crate::host_agent_link::{
     end_agent_session, send_to_agent, session_end_reason_reported_by_agent, spawn_agent_frame_reader, AgentLinkWriter, CaptureRunItem, CaptureRunSplitter, HostAgentEvent,
     HostAgentLauncher, HostAgentLink,
@@ -511,7 +513,8 @@ async fn run_host_session(
                 agent_alive = false;
                 break;
             }
-            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::CaptureExited { .. }) | HostAgentEvent::Video(_))) => {}
+            // 클립보드는 HelloAck 전에 넘기지 않는다 — 뷰어가 아직 세션을 받지 않았다
+            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::CaptureExited { .. } | AgentToNetMessage::ClipboardText { .. }) | HostAgentEvent::Video(_))) => {}
             Err(_) => {
                 eprintln!("remote-net: agent sent no display list within {AGENT_READY_TIMEOUT_MS}ms, continuing without one");
                 break;
@@ -579,6 +582,11 @@ async fn run_host_session(
                         HostViewerMessageAction::Resume => (video.restart_capture(&mut agent).await, Ok(())),
                         HostViewerMessageAction::ReplyPong { nonce } => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Pong { nonce }).await),
                         HostViewerMessageAction::ViewerLeft => break 'session RemoteSessionEndReason::ViewerLeft,
+                        HostViewerMessageAction::ApplyClipboard { text } => (send_to_agent(&mut agent, &NetToAgentMessage::ClipboardText { text }).await, Ok(())),
+                        HostViewerMessageAction::ClipboardDiscarded { bytes } => {
+                            eprintln!("remote-net: dropped a {bytes}-byte clipboard text from the viewer (view-only session, empty or over the limit)");
+                            (Ok(()), Ok(()))
+                        }
                         HostViewerMessageAction::InputDiscarded { .. } | HostViewerMessageAction::Ignore => (Ok(()), Ok(())),
                     }
                 },
@@ -593,6 +601,13 @@ async fn run_host_session(
                         }
                     }
                     Some(HostAgentEvent::Message(AgentToNetMessage::Notice(notice))) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::HostNotice(notice)).await),
+                    Some(HostAgentEvent::Message(AgentToNetMessage::ClipboardText { text })) => match host_clipboard_text_for_viewer(session.permission, text) {
+                        Ok(text) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::ClipboardText { text }).await),
+                        Err(bytes) => {
+                            eprintln!("remote-net: dropped a {bytes}-byte host clipboard text (view-only session, empty or over the limit)");
+                            (Ok(()), Ok(()))
+                        }
+                    },
                     // 캡쳐 자식이 죽었다 — 다시 띄우는 것은 도우미의 감독 루프다(§6.9). 새 실행의 머리가 올 때까지 버린다
                     Some(HostAgentEvent::Message(AgentToNetMessage::CaptureExited { .. })) => {
                         video.abandon_run();

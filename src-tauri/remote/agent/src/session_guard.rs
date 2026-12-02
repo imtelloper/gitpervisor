@@ -12,11 +12,14 @@ use std::time::{Duration, Instant};
 use gpv_remote_core::local_frame::{AgentToNetMessage, NetToAgentMessage};
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::pressed_keys::PressedKeyLedger;
-use gpv_remote_core::wire::{retain_injectable_input_events, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+use gpv_remote_core::wire::{
+    clipboard_text_is_sendable, retain_injectable_input_events, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason,
+};
 
 use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
 use crate::control_reach::{ControlReachNotices, DesktopControlReach, CONTROL_REACH_PROBE_INTERVAL_MS};
 use crate::desktop_backend::{DesktopBackend, DisplayChange, ViewerCaptureBox};
+use crate::host_clipboard::HostClipboardSync;
 use crate::NetFrameWriter;
 
 /// 세션을 끝내는 계기. 무엇이든 같은 정리(`session_teardown_steps`)가 돈다.
@@ -79,6 +82,8 @@ struct ActiveSession {
     control_reach: ControlReachNotices,
     /// 다음에 데스크톱을 잴 때: 화면 유지 · 모니터 구성(§11.3) · 입력 도달 여부(§7.5)가 같은 1초 틱을 쓴다.
     next_desktop_probe: Instant,
+    /// 제어 세션에만 있다(§7.7) — 보기 전용 세션은 호스트 클립보드를 읽지도 쓰지도 않는다.
+    clipboard: Option<HostClipboardSync>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +122,23 @@ impl SessionGuard {
             // 잠금 해제는 무인 접속(M2)의 일이다.
             NetToAgentMessage::Unlock => agent_log!("Unlock was ignored: this build cannot unlock the desktop"),
             NetToAgentMessage::SessionEnd { reason } => self.end_session(SessionEndTrigger::NetRequested(reason)),
+            NetToAgentMessage::ClipboardText { text } => self.apply_clipboard_text(text.into_inner()),
+        }
+    }
+
+    /// net 이 이미 걸렀지만 한 번 더 본다(입력과 같은 이유) — 세션 밖 · 보기 전용 세션에서는 클립보드에 손대지 않는다.
+    fn apply_clipboard_text(&mut self, text: String) {
+        let Some(session) = &self.active else {
+            agent_log!("a {}-byte clipboard text without a session was dropped", text.len());
+            return;
+        };
+        if session.permission != RemotePermission::Control || !clipboard_text_is_sendable(&text) {
+            agent_log!("a {}-byte clipboard text was dropped (view-only session, empty or over the limit)", text.len());
+            return;
+        }
+        match &session.clipboard {
+            Some(clipboard) => clipboard.apply(text),
+            None => agent_log!("a {}-byte clipboard text was dropped: this host has no clipboard sync", text.len()),
         }
     }
 
@@ -124,6 +146,10 @@ impl SessionGuard {
         // 옛 세션을 덮어쓰지 않고 정리한다 — 덮어쓰면 옛 세션의 눌린 키와 "무인이면 잠금"이 같이 사라진다.
         self.end_session(SessionEndTrigger::ReplacedByNewSession);
         self.backend.start_desktop_session(&sanitize_peer_text(label, PEER_TEXT_MAX_CHARS), permission, unattended);
+        let clipboard = match permission {
+            RemotePermission::Control => self.backend.host_clipboard_access().and_then(|access| HostClipboardSync::start(access, self.net.clone())),
+            RemotePermission::View => None,
+        };
         self.active = Some(ActiveSession {
             permission,
             unattended,
@@ -131,6 +157,7 @@ impl SessionGuard {
             capture: None,
             control_reach: ControlReachNotices::new(),
             next_desktop_probe: Instant::now() + Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS),
+            clipboard,
         });
         // 캡쳐가 뜨기 전에 — 화면 보호기 위에서는 첫 실행이 바로 끝난다.
         self.backend.keep_screen_awake();
@@ -261,6 +288,8 @@ impl SessionGuard {
     pub(crate) fn end_session(&mut self, trigger: SessionEndTrigger) {
         // 꺼내는 것이 "한 번만"을 만든다 — 계기가 겹쳐도(SessionEnd 직후의 stdin EOF 등) 둘째부터는 할 일이 없다.
         let Some(mut session) = self.active.take() else { return };
+        // 먼저 세운다 — 기다리지 않는다(읽기 도중인 스레드는 그 읽기가 끝난 뒤 스스로 끝나고, 그 뒤로는 보내지 않는다)
+        drop(session.clipboard.take());
         let reason = trigger.session_end_reason();
         let mut locked = false;
         for step in session_teardown_steps(session.unattended).iter().copied() {
@@ -383,6 +412,82 @@ mod tests {
         // 입력 이벤트 줄(marker 가 없는 줄)이 하나도 없다
         assert_eq!(markers(&input_log).len(), input_log.lines().len());
         assert_eq!(markers(&input_log), ["sessionStart", "releaseAll", "releaseAll", "sessionEnd"]);
+    }
+
+    /// `predicate` 가 참이 될 때까지(클립보드는 따로 도는 스레드의 일이라 곧바로 보이지 않는다). 폴링은 400ms 지만 느린 회차(병렬
+    /// 테스트 · 빌드와 겹침)를 위해 넉넉히 기다린다 — 통과하는 회차는 기다리지 않는다.
+    fn eventually(what: &str, mut predicate: impl FnMut() -> bool) {
+        let give_up_at = Instant::now() + Duration::from_secs(10);
+        while !predicate() {
+            assert!(Instant::now() < give_up_at, "{what} did not happen within 10 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn clipboard_text(text: &str) -> NetToAgentMessage {
+        NetToAgentMessage::ClipboardText { text: Redacted::new(text.to_string()) }
+    }
+
+    fn clipboard_lines(input_log: &TempFakeInputLog) -> Vec<serde_json::Value> {
+        input_log.lines().into_iter().filter(|line| line.get("marker") == Some(&json!("clipboardText"))).collect()
+    }
+
+    fn clipboard_frames(written: &Mutex<Vec<u8>>) -> Vec<String> {
+        written_net_frames(written)
+            .into_iter()
+            .filter_map(|frame| match frame {
+                WrittenNetFrame::Message(AgentToNetMessage::ClipboardText { text }) => Some(text.into_inner()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_clipboard_is_left_alone_outside_a_control_session() {
+        let input_log = TempFakeInputLog::new("clipboard-view-only");
+        let (net, written) = memory_net_writer();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
+        let mut fake = FakeDesktop::open(&input_log.0).unwrap();
+        fake.host_clipboard_copy = Some("copied on the host".into());
+        let mut guard = SessionGuard::new(DesktopBackend::Fake(fake), capture, None, net);
+
+        guard.on_net_message(clipboard_text("before any session"));
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(clipboard_text("in a view-only session"));
+        // 폴링이 여러 번 돌 시간 — 제어 세션이라면 호스트의 복사가 이 안에 나갔다
+        std::thread::sleep(Duration::from_millis(1_000));
+        guard.on_net_message(NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
+        guard.on_net_message(clipboard_text("after the session"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(clipboard_lines(&input_log), Vec::<serde_json::Value>::new());
+        assert_eq!(clipboard_frames(&written), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_control_session_syncs_both_ways_without_echoing_back() {
+        let input_log = TempFakeInputLog::new("clipboard-control");
+        let (net, written) = memory_net_writer();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
+        let mut fake = FakeDesktop::open(&input_log.0).unwrap();
+        fake.host_clipboard_copy = Some("copied on the host".into());
+        let mut guard = SessionGuard::new(DesktopBackend::Fake(fake), capture, None, net);
+        guard.on_net_message(session_start(RemotePermission::Control, false));
+
+        // 호스트 → 뷰어: 세션이 시작된 뒤의 복사가 한 번 나간다
+        eventually("the host copy to reach net", || clipboard_frames(&written) == ["copied on the host"]);
+        // 뷰어 → 호스트: 넣는다. 상한을 넘는 것은 넣지 않는다
+        guard.on_net_message(clipboard_text(&"a".repeat(gpv_remote_core::wire::CLIPBOARD_TEXT_MAX_BYTES + 1)));
+        guard.on_net_message(clipboard_text("from the viewer"));
+        eventually("the viewer text to be applied", || clipboard_lines(&input_log) == [json!({ "marker": "clipboardText", "text": "from the viewer" })]);
+        // 넣은 것이 다음 폴링에서 "바뀐 것"으로 보여도 되돌려 보내지 않는다
+        std::thread::sleep(Duration::from_millis(1_000));
+        assert_eq!(clipboard_frames(&written), ["copied on the host"]);
+
+        // 세션이 끝난 뒤에 온 것은 넣지 않는다
+        guard.on_net_message(NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
+        guard.on_net_message(clipboard_text("too late"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(clipboard_lines(&input_log).len(), 1);
     }
 
     #[test]

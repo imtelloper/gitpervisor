@@ -103,14 +103,19 @@ function RemoteViewerTabs({ bootstrap, initialTabs }: { bootstrap: RemoteViewerB
   const [summaries, setSummaries] = useState<Record<number, RemoteViewerTabSummary>>({});
   const [controlsSlot, setControlsSlot] = useState<HTMLDivElement | null>(null);
   const [menu, setMenu] = useState<RemoteViewerTabMenu | null>(null);
+  // 탭마다 "복사한 텍스트가 너무 커서 보내지 않았다"의 크기 — 닫거나 다음 알림이 올 때까지 둔다.
+  const [clipboardTooLarge, setClipboardTooLarge] = useState<Record<number, number>>({});
 
   useEffect(() => listenRemoteViewerWindowEvents((event) => {
     switch (event.type) {
       case "focusTab":
         setState((s) => focusRemoteViewerTab(s, event.tab));
         return;
+      case "clipboardTooLarge":
+        setClipboardTooLarge((all) => ({ ...all, [event.sessionId]: event.bytes }));
+        return;
       default:
-        void (event.type satisfies never);
+        void (event satisfies never);
     }
   }), []);
 
@@ -126,10 +131,15 @@ function RemoteViewerTabs({ bootstrap, initialTabs }: { bootstrap: RemoteViewerB
     );
   }, []);
 
+  const dismissClipboardTooLarge = useCallback((sessionId: number) => {
+    setClipboardTooLarge(({ [sessionId]: _dismissed, ...rest }) => rest);
+  }, []);
+
   const dropTab = useCallback((sessionId: number) => {
     setState((s) => removeRemoteViewerTab(s, sessionId));
     setSummaries(({ [sessionId]: _dropped, ...rest }) => rest);
-  }, []);
+    dismissClipboardTooLarge(sessionId);
+  }, [dismissClipboardTooLarge]);
 
   const closeTab = useCallback((sessionId: number) => {
     dropTab(sessionId);
@@ -190,6 +200,8 @@ function RemoteViewerTabs({ bootstrap, initialTabs }: { bootstrap: RemoteViewerB
           selected={tab.sessionId === state.selected}
           focusCount={state.focusCounts[tab.sessionId] ?? 0}
           controlsSlot={controlsSlot}
+          clipboardTooLargeBytes={clipboardTooLarge[tab.sessionId] ?? null}
+          onDismissClipboardTooLarge={dismissClipboardTooLarge}
           onSummary={onSummary}
           onCloseTab={closeTab}
         />

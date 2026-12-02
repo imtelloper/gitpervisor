@@ -49,7 +49,7 @@ pub(crate) struct X11Desktop {
     input: X11InputInjector,
     /// 세션 동안 X 서버의 화면 보호기를 걷는가(`keep_screen_awake`). 출하 경로(`connect`)는 언제나 true, 테스트의 `recording_inputs`
     /// 만 false 다 — 테스트가 지금 쓰고 있는 화면의 화면 보호기를 건드리지 않게 한다.
-    wakes_the_screen: bool,
+    pub(crate) wakes_the_screen: bool,
     /// 뷰어(net)에 마지막으로 알린 목록 — net 이 쓰는 디스플레이 번호는 이 목록의 자리다(§11.3).
     offered: Vec<X11DisplayMonitor>,
     /// 지금 캡쳐 · 포인터가 가리키는 모니터. None = 이 세션에서 아직 잡지 않았다.

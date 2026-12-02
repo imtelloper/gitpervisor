@@ -53,7 +53,7 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 13] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 14] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
@@ -67,6 +67,7 @@ pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 13] = [
     "remote_viewer_close_tab",
     "remote_viewer_move_tab_to_new_window",
     "remote_viewer_close_window",
+    "remote_viewer_clipboard_sync",
 ];
 
 /// 두 원격 실행 파일(remote/bins)은 빌드할 때 이 패키지의 버전을 읽어 같은 값을 쓴다(remote/bins/build.rs) —
@@ -321,10 +322,12 @@ pub(crate) struct RemoteViewerTab {
 /// 뷰어 창이 `remote_viewer_window_attach` 로 받는 알림 — `src/lib/ipc.ts` 의 `RemoteViewerWindowEvent`. 이 창은 이벤트 권한이
 /// 없어 Channel 로 받는다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum RemoteViewerWindowEvent {
     /// 이 탭이 이 창의 것이다 — 없으면 붙이고, 있으면 고른다(끝난 탭이면 거기서 다시 접속한다).
     FocusTab { tab: RemoteViewerTab },
+    /// 복사한 텍스트가 상한(128KiB)을 넘어 그 탭의 호스트로 보내지 않았다(§7.7). 내용은 싣지 않는다.
+    ClipboardTooLarge { session_id: u64, bytes: u64 },
 }
 
 /// 세션의 메시지가 가는 곳 — 탭을 새 창으로 옮기면 통째로 바뀐다. 함수로 들고 있는 것은 테스트가 창 없이 세션을 만들려는 것이다.
@@ -577,6 +580,7 @@ pub(crate) fn move_viewer_tab_to_new_window(caller_window: &str, session_id: u64
         net.window().moving = true;
     }
     log::info!("[remote-viewer] session #{session_id} moving from {caller_window} to {window}");
+    crate::remote_viewer_clipboard::note_viewer_tab_moved(session_id);
     Ok((window, tab.tab.clone()))
 }
 
@@ -728,6 +732,7 @@ fn start_viewer_net_session(
 /// 뷰어 net 의 종료를 기다리므로 **`VIEWER_LINK` 를 쥔 채, 또는 메인 스레드에서 부르지 않는다.**
 fn end_viewer_net_session(session: ViewerNetSession) {
     let ViewerNetSession { session_id, connect_seq, mut process, to_net, video, window } = session;
+    crate::remote_viewer_clipboard::note_viewer_connection_ended(session_id, connect_seq);
     // 읽기 스레드는 이 뒤로 출력을 버리기만 한다 — 계속 읽어 줘야 뷰어 net 이 Stop 을 처리하고 호스트에 Bye 를 보낸다
     video.start_ending();
     match encode_local_json_frame(&GuiToViewerNetMessage::Stop) {
@@ -914,16 +919,26 @@ fn forward_viewer_net_output(
         }
         let delivered = match kind {
             LocalFrameKind::Json => match decode_local_json_body::<ViewerNetToGuiMessage>(&body) {
+                // 창으로 넘기지 않는다 — 로컬 클립보드는 이 프로세스가 넣는다(§7.7)
+                Ok(ViewerNetToGuiMessage::ClipboardText { text }) => {
+                    crate::remote_viewer_clipboard::note_viewer_host_clipboard_text(session_id, connect_seq, text.into_inner());
+                    true
+                }
                 Ok(message) => {
                     let message = viewer_net_message_for_window(message);
                     match &message {
                         ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, .. } } => {
                             log::info!("[remote-viewer] connected (connect #{connect_seq}, session #{session_id}, permission {permission:?})");
                             on_connected();
+                            // 클립보드 동기화의 권한 판정은 창이 아니라 이 메시지로 한다 — 창은 제어 권한을 꾸며 말할 수 있다
+                            if *permission == RemotePermission::Control {
+                                crate::remote_viewer_clipboard::note_viewer_control_connected(session_id, connect_seq);
+                            }
                         }
                         ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason } } => {
                             log::info!("[remote-viewer] disconnected (connect #{connect_seq}, session #{session_id}): {reason:?}");
                             window_heard_the_end = true;
+                            crate::remote_viewer_clipboard::note_viewer_connection_ended(session_id, connect_seq);
                         }
                         _ => {}
                     }
@@ -1121,6 +1136,34 @@ pub(crate) fn viewer_net_send(window: &str, session_id: u64, message: &GuiToView
     })
 }
 
+/// 클립보드 동기화(remote_viewer_clipboard.rs)가 그 탭의 뷰어 net 에 보낸다 — 창이 부르는 길이 아니라서 주인 창을 보지 않는다.
+pub(crate) fn viewer_net_send_to_session(session_id: u64, message: &GuiToViewerNetMessage) -> Result<(), IpcError> {
+    let frame = encode_local_json_frame(message).map_err(|e| IpcError::new(ErrorCode::Io, e.to_string()))?;
+    let not_connected = || IpcError::new(ErrorCode::NotFound, text_remote::remote_viewer_not_connected());
+    let link = viewer_link();
+    let session = link.tabs.iter().find(|tab| tab.tab.session_id == session_id).and_then(|tab| tab.net.as_ref()).ok_or_else(not_connected)?;
+    session.to_net.try_send(frame).map_err(|e| match e {
+        mpsc::TrySendError::Full(_) => IpcError::new(ErrorCode::Busy, text_remote::remote_viewer_net_not_reading()),
+        mpsc::TrySendError::Disconnected(_) => not_connected(),
+    })
+}
+
+/// 그 탭의 주인 창에 알린다(닫힌 탭이면 할 일이 없다).
+pub(crate) fn notify_viewer_tab_window(session_id: u64, event: RemoteViewerWindowEvent) {
+    let link = viewer_link();
+    if let Some(tab) = link.tabs.iter().find(|tab| tab.tab.session_id == session_id) {
+        link.send_window_event(&tab.owner_window, event);
+    }
+}
+
+/// 창이 알리는 그 탭의 클립보드 동기화 조건(보이는가 · 토글) — 그 탭의 주인 창만 말할 수 있다.
+pub(crate) fn viewer_clipboard_view(window: &str, session_id: u64, visible: bool, enabled: bool) -> Result<(), IpcError> {
+    let mut link = viewer_link();
+    link.tab_owned_by(session_id, window)?;
+    crate::remote_viewer_clipboard::note_viewer_tab_view(session_id, window, visible, enabled);
+    Ok(())
+}
+
 /// 창이 다 처리한 메시지의 바이트 — 영상은 디코드·표시를 끝냈거나 버린 것, JSON 은 받은 것. 닫힌 탭 · 끝난 접속의 늦은 보고는
 /// 쓸 곳이 없다. 다른 창의 탭에는 쳐 주지 않는다(그 창의 역압을 풀어 주는 길이 된다).
 pub(crate) fn viewer_video_frames_done(window: &str, session_id: u64, bytes: u64, last_drawn: Option<(u32, u32)>, decode_queue: u32) -> Result<(), IpcError> {
@@ -1147,6 +1190,7 @@ pub(crate) fn viewer_tab_close(window: &str, session_id: u64) -> Result<(), IpcE
         return Ok(());
     };
     log::info!("[remote-viewer] session #{session_id} closed by {window}");
+    crate::remote_viewer_clipboard::forget_viewer_clipboard_tabs(&[session_id]);
     if let Some(session) = closed.net {
         end_viewer_net_session(session);
     }
@@ -1177,6 +1221,7 @@ pub(crate) fn viewer_window_destroyed(window: &str) {
         if !gone.is_empty() {
             log::info!("[remote-viewer] {window} closed with {} tab(s)", gone.len());
         }
+        crate::remote_viewer_clipboard::forget_viewer_clipboard_tabs(&gone.iter().map(|tab| tab.tab.session_id).collect::<Vec<_>>());
         gone.into_iter().filter_map(|tab| tab.net).collect()
     };
     if !ended.is_empty() {
@@ -1207,10 +1252,11 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_thirteen_viewer_tab_commands() {
+    fn viewer_window_reaches_only_the_fourteen_viewer_tab_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
+            "remote_viewer_clipboard_sync",
             "remote_viewer_close_tab",
             "remote_viewer_close_window",
             "remote_viewer_connect",
@@ -1930,11 +1976,12 @@ mod tests {
         let builder_start = "WebviewWindowBuilder::new(&builder_app, &label";
         assert_eq!(commands.matches(builder_start).count(), 1, "뷰어 창을 만드는 곳은 한 군데여야 한다");
         let builder = commands.split(builder_start).nth(1).and_then(|rest| rest.split(".build()").next()).expect("the viewer window builder chain");
-        // wry 0.55.1: Windows 는 InPrivate 프로필(webview2 `SetIsInPrivateModeEnabled`), Linux 는 일회용 WebContext
-        // (webkitgtk `WebContext::new_ephemeral`), macOS 는 `nonPersistentDataStore` — 셋 다 다른 창의 저장소와 갈린다
-        assert!(builder.contains(".incognito(true)"), "뷰어 창이 다른 창과 같은 웹 저장소를 쓴다:{builder}");
-        // 유저데이터 폴더와 브라우저 인자는 다른 창과 같아야 한다(다르면 WebView2 가 그 창의 초기화를 거절한다)
-        assert!(builder.contains(".gpv_webview_env()"), "{builder}");
+        // 저장소를 가르는 것은 `isolate_remote_viewer_web_storage` 다 — Windows 는 InPrivate 프로필(webview2 `SetIsInPrivateModeEnabled`),
+        // macOS 는 `nonPersistentDataStore`(incognito), Linux 는 이 창만의 data_directory(incognito 는 Linux 에서 tauri:// 를 잃는다 —
+        // 그 함수의 주석 · commands/remote.rs 의 구조 테스트)
+        assert!(builder.contains("isolate_remote_viewer_web_storage(builder, linux_web_storage)"), "뷰어 창이 다른 창과 같은 웹 저장소를 쓴다:{builder}");
+        // 브라우저 인자는 다른 창과 같아야 한다(다르면 WebView2 가 그 창의 초기화를 거절한다) — 격리는 그 뒤에 얹는다(Linux 의 폴더가 이긴다)
+        assert!(builder.contains(".gpv_webview_env();"), "{builder}");
     }
 
     /// net 의 stderr 에는 상대가 고른 문구가 실릴 수 있다(QUIC 닫기 프레임의 사유가 오류 문구에 그대로 나온다).

@@ -15,7 +15,7 @@ use gpv_remote_core::local_frame::{encode_local_video_frame, GuiToViewerNetMessa
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    decode_video_frame_meta, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission,
+    clipboard_text_is_sendable, decode_video_frame_meta, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission,
     RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, REMOTE_ALPN, REMOTE_WIRE_MINOR, VIDEO_ACK_INTERVAL_MS, VIDEO_FRAME_META_BYTES, WIRE_LEN_PREFIX_BYTES,
 };
 use iroh::endpoint::{ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, TransportErrorCode};
@@ -145,12 +145,15 @@ enum ViewerHostMessageAction {
     ShowNotice(RemoteHostNotice),
     ShowDisplays { displays: Vec<RemoteDisplay>, capture_display_id: Option<u32> },
     ReplyPong { nonce: u32 },
+    /// 호스트의 클립보드 텍스트를 GUI 에 넘긴다(§7.7) — 제어 세션 · 상한 안인 것.
+    ApplyClipboard(Redacted<String>),
     Ignore,
 }
 
-/// 호스트는 믿지 않는다 — 승인 전이든 세션 중이든 호스트의 제어 메시지는 이 함수를 지난다. `connected` = `HelloAck` 를 받았다.
-fn route_host_message(connected: bool, message: HostToViewerMessage, to_gui: &mut HostTimedGuiMessageWindow, now_ms: u64) -> ViewerHostMessageAction {
+/// 호스트는 믿지 않는다 — 승인 전이든 세션 중이든 호스트의 제어 메시지는 이 함수를 지난다. `granted` = `HelloAck` 가 알린 권한(받기 전이면 None).
+fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMessage, to_gui: &mut HostTimedGuiMessageWindow, now_ms: u64) -> ViewerHostMessageAction {
     use ViewerHostMessageAction as Action;
+    let connected = granted.is_some();
     let mut within_limit = |shown: Action| if to_gui.admit(now_ms) { shown } else { Action::End(RemoteViewerDisconnectReason::ProtocolViolation) };
     match message {
         HostToViewerMessage::PinRequired { attempts_left } => within_limit(Action::AskPin { attempts_left }),
@@ -164,7 +167,11 @@ fn route_host_message(connected: bool, message: HostToViewerMessage, to_gui: &mu
         // 모니터 구성 변경(§11.3)도 호스트가 고른 때에 오는 것이라 알림과 같은 건수에 친다
         HostToViewerMessage::Displays { displays, capture_display_id } if connected => within_limit(Action::ShowDisplays { displays, capture_display_id }),
         HostToViewerMessage::Ping { nonce } => Action::ReplyPong { nonce },
-        // Granted 뒤에는 HelloAck 가 온다 · 두 번째 HelloAck · 연결 전의 HostNotice · Pong · 모르는 type
+        // 호스트가 고른 때에 오는 것이라 알림과 같은 건수에 친다. 보기 전용 세션 · 상한 밖은 버린다(호스트가 보내지 말았어야 한다)
+        HostToViewerMessage::ClipboardText { text } if granted == Some(RemotePermission::Control) && clipboard_text_is_sendable(text.expose()) => {
+            within_limit(Action::ApplyClipboard(text))
+        }
+        // Granted 뒤에는 HelloAck 가 온다 · 두 번째 HelloAck · 연결 전의 HostNotice · Pong · 보기 전용 세션의 클립보드 · 모르는 type
         _ => Action::Ignore,
     }
 }
@@ -464,6 +471,7 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
     let (video_end_tx, mut video_end) = mpsc::channel::<ViewerVideoEnd>(1);
     let mut video_task = None;
     let mut key_fixups: Option<ViewerKeyFixups> = None;
+    let mut granted: Option<RemotePermission> = None;
     let mut heard_from_host = false;
     let mut said_bye = false;
     let mut last_path: Option<(RemoteConnectionPath, u32)> = None;
@@ -478,7 +486,7 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
             message = host_messages.recv() => {
                 let Some(message) = message else { break lost_reason(heard_from_host) };
                 heard_from_host = true;
-                match route_host_message(key_fixups.is_some(), message, &mut host_timed_gui_messages, session_started.elapsed().as_millis() as u64) {
+                match route_host_message(granted, message, &mut host_timed_gui_messages, session_started.elapsed().as_millis() as u64) {
                     ViewerHostMessageAction::AskPin { attempts_left } => (Ok(()), sink.state(RemoteViewerLinkState::PinRequired { attempts_left }).await),
                     ViewerHostMessageAction::End(reason) => {
                         if reason == Reason::ProtocolViolation {
@@ -488,6 +496,7 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
                     }
                     ViewerHostMessageAction::Connect { minor, permission, host_os, displays, notices } => {
                         key_fixups = Some(ViewerKeyFixups::new(RemoteOs::current(), host_os));
+                        granted = Some(permission);
                         let connected = sink.state(RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices }).await;
                         let (conn, sink, progress, video_end_tx) = (conn.clone(), sink.clone(), progress.clone(), video_end_tx.clone());
                         let (max_width, max_height) = (start.max_width, start.max_height);
@@ -501,6 +510,7 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
                     ViewerHostMessageAction::ShowNotice(notice) => (Ok(()), sink.message(&ViewerNetToGuiMessage::Notice(notice)).await),
                     ViewerHostMessageAction::ShowDisplays { displays, capture_display_id } => (Ok(()), sink.message(&ViewerNetToGuiMessage::Displays { displays, capture_display_id }).await),
                     ViewerHostMessageAction::ReplyPong { nonce } => (write_control_message(&mut control_tx, &ViewerToHostMessage::Pong { nonce }).await, Ok(())),
+                    ViewerHostMessageAction::ApplyClipboard(text) => (Ok(()), sink.message(&ViewerNetToGuiMessage::ClipboardText { text }).await),
                     ViewerHostMessageAction::Ignore => (Ok(()), Ok(())),
                 }
             },
@@ -526,8 +536,23 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
                     Some(GuiToViewerNetMessage::Pause) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::Pause).await,
                     Some(GuiToViewerNetMessage::Resume) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::Resume).await,
                     Some(GuiToViewerNetMessage::SelectDisplay { display_id }) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::SelectDisplay { display_id }).await,
-                    // 세션은 하나만 한다 — 두 번째 Start 는 새 프로세스의 몫이다
-                    Some(GuiToViewerNetMessage::Start { .. } | GuiToViewerNetMessage::Pause | GuiToViewerNetMessage::Resume | GuiToViewerNetMessage::SelectDisplay { .. }) => Ok(()),
+                    // 상한을 넘는 것을 쓰면 프레임 오류 = 세션 끊김이다 — 보내지 않고 길이만 남긴다
+                    Some(GuiToViewerNetMessage::ClipboardText { text }) if granted == Some(RemotePermission::Control) => {
+                        if clipboard_text_is_sendable(text.expose()) {
+                            write_control_message(&mut control_tx, &ViewerToHostMessage::ClipboardText { text }).await
+                        } else {
+                            eprintln!("remote-net: dropped a {}-byte clipboard text (empty or over the limit)", text.expose().len());
+                            Ok(())
+                        }
+                    }
+                    // 세션은 하나만 한다 — 두 번째 Start 는 새 프로세스의 몫이다. 보기 전용 세션 · 연결 전의 클립보드는 보낼 곳이 없다
+                    Some(
+                        GuiToViewerNetMessage::Start { .. }
+                        | GuiToViewerNetMessage::Pause
+                        | GuiToViewerNetMessage::Resume
+                        | GuiToViewerNetMessage::SelectDisplay { .. }
+                        | GuiToViewerNetMessage::ClipboardText { .. },
+                    ) => Ok(()),
                 };
                 (to_host, Ok(()))
             },
@@ -677,28 +702,28 @@ mod tests {
         // HelloAck 전의 알림은 버린다 — 아무리 많이 와도 GUI 로 가지 않고 건수에도 치지 않는다
         let mut to_gui = HostTimedGuiMessageWindow::new(MAX);
         for _ in 0..10 * MAX {
-            assert_eq!(route_host_message(false, notice(), &mut to_gui, 0), Action::Ignore);
+            assert_eq!(route_host_message(None, notice(), &mut to_gui, 0), Action::Ignore);
         }
         // 연결 뒤에는 문구를 정리해 넘기되, 창 하나에 상한까지만 — 넘기면 끊는다
         for _ in 0..MAX {
-            assert_eq!(route_host_message(true, notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS - 1), shown);
+            assert_eq!(route_host_message(Some(RemotePermission::Control), notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS - 1), shown);
         }
-        assert_eq!(route_host_message(true, notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS - 1), violation);
+        assert_eq!(route_host_message(Some(RemotePermission::Control), notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS - 1), violation);
         // 창이 넘어가면 다시 받는다
-        assert_eq!(route_host_message(true, notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS), shown);
+        assert_eq!(route_host_message(Some(RemotePermission::Control), notice(), &mut to_gui, VIEWER_HOST_TIMED_WINDOW_MS), shown);
 
         // PIN 요청도 호스트가 고른 때에 GUI 로 간다 — 같은 건수에 친다
         let mut to_gui = HostTimedGuiMessageWindow::new(MAX);
         for _ in 0..MAX {
-            assert_eq!(route_host_message(false, HostToViewerMessage::PinRequired { attempts_left: 3 }, &mut to_gui, 0), Action::AskPin { attempts_left: 3 });
+            assert_eq!(route_host_message(None, HostToViewerMessage::PinRequired { attempts_left: 3 }, &mut to_gui, 0), Action::AskPin { attempts_left: 3 });
         }
-        assert_eq!(route_host_message(false, HostToViewerMessage::PinRequired { attempts_left: 3 }, &mut to_gui, 0), violation);
+        assert_eq!(route_host_message(None, HostToViewerMessage::PinRequired { attempts_left: 3 }, &mut to_gui, 0), violation);
 
         // 나머지는 건수와 무관하다
         let mut to_gui = HostTimedGuiMessageWindow::new(0);
-        assert_eq!(route_host_message(false, HostToViewerMessage::Denied { reason: RemoteDeniedReason::Busy }, &mut to_gui, 0), Action::End(RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::Busy }));
-        assert_eq!(route_host_message(true, HostToViewerMessage::Bye { reason: RemoteSessionEndReason::HostStopped }, &mut to_gui, 0), Action::End(RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostStopped }));
-        assert_eq!(route_host_message(true, HostToViewerMessage::Ping { nonce: 7 }, &mut to_gui, 0), Action::ReplyPong { nonce: 7 });
+        assert_eq!(route_host_message(None, HostToViewerMessage::Denied { reason: RemoteDeniedReason::Busy }, &mut to_gui, 0), Action::End(RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::Busy }));
+        assert_eq!(route_host_message(Some(RemotePermission::Control), HostToViewerMessage::Bye { reason: RemoteSessionEndReason::HostStopped }, &mut to_gui, 0), Action::End(RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostStopped }));
+        assert_eq!(route_host_message(Some(RemotePermission::Control), HostToViewerMessage::Ping { nonce: 7 }, &mut to_gui, 0), Action::ReplyPong { nonce: 7 });
         let hello_ack = || HostToViewerMessage::HelloAck {
             minor: 0,
             permission: RemotePermission::View,
@@ -713,20 +738,37 @@ mod tests {
             displays: Vec::new(),
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }],
         };
-        assert_eq!(route_host_message(false, hello_ack(), &mut to_gui, 0), connect);
+        assert_eq!(route_host_message(None, hello_ack(), &mut to_gui, 0), connect);
         // 세션 도중의 디스플레이 목록은 연결 뒤에만, 알림과 같은 건수 안에서 넘긴다
         let displays = || HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) };
         let mut limited = HostTimedGuiMessageWindow::new(1);
-        assert_eq!(route_host_message(false, displays(), &mut limited, 0), Action::Ignore);
+        assert_eq!(route_host_message(None, displays(), &mut limited, 0), Action::Ignore);
         assert_eq!(
-            route_host_message(true, displays(), &mut limited, 0),
+            route_host_message(Some(RemotePermission::Control), displays(), &mut limited, 0),
             Action::ShowDisplays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) }
         );
-        assert_eq!(route_host_message(true, displays(), &mut limited, 0), violation);
+        assert_eq!(route_host_message(Some(RemotePermission::Control), displays(), &mut limited, 0), violation);
         // 두 번째 HelloAck · Granted · Pong · 모르는 type
         for ignored in [hello_ack(), HostToViewerMessage::Granted { permission: RemotePermission::Control }, HostToViewerMessage::Pong { nonce: 1 }, HostToViewerMessage::Unknown] {
-            assert_eq!(route_host_message(true, ignored, &mut to_gui, 0), Action::Ignore);
+            assert_eq!(route_host_message(Some(RemotePermission::Control), ignored, &mut to_gui, 0), Action::Ignore);
         }
+    }
+
+    #[test]
+    fn host_clipboard_reaches_the_gui_only_in_a_control_session_within_the_limit_and_the_flood_limit() {
+        use gpv_remote_core::wire::CLIPBOARD_TEXT_MAX_BYTES;
+        use ViewerHostMessageAction as Action;
+        let clipboard = |text: &str| HostToViewerMessage::ClipboardText { text: Redacted::new(text.to_string()) };
+        let mut to_gui = HostTimedGuiMessageWindow::new(2);
+        // 연결 전 · 보기 전용 세션 · 상한 밖 · 빈 것은 버린다 — 건수에도 치지 않는다
+        assert_eq!(route_host_message(None, clipboard("x"), &mut to_gui, 0), Action::Ignore);
+        assert_eq!(route_host_message(Some(RemotePermission::View), clipboard("x"), &mut to_gui, 0), Action::Ignore);
+        assert_eq!(route_host_message(Some(RemotePermission::Control), clipboard(&"a".repeat(CLIPBOARD_TEXT_MAX_BYTES + 1)), &mut to_gui, 0), Action::Ignore);
+        assert_eq!(route_host_message(Some(RemotePermission::Control), clipboard(""), &mut to_gui, 0), Action::Ignore);
+        // 제어 세션: 넘기되 알림과 같은 건수 안에서 — 넘기면 끊는다
+        assert_eq!(route_host_message(Some(RemotePermission::Control), clipboard("x"), &mut to_gui, 0), Action::ApplyClipboard(Redacted::new("x".into())));
+        assert_eq!(route_host_message(Some(RemotePermission::Control), clipboard("y"), &mut to_gui, 0), Action::ApplyClipboard(Redacted::new("y".into())));
+        assert_eq!(route_host_message(Some(RemotePermission::Control), clipboard("z"), &mut to_gui, 0), Action::End(RemoteViewerDisconnectReason::ProtocolViolation));
     }
 
     /// 영상 스트림 하나의 바이트: 머리 + 프레임들(첫 프레임이 키프레임, 33ms 간격).

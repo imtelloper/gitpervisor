@@ -2920,6 +2920,10 @@ export const ipc = {
     callMutating<void>("remote_viewer_move_tab_to_new_window", { sessionId }),
   // 창 플러그인의 close 를 쓰지 않는다 — 그 권한은 라벨 인자로 다른 창(메인)도 닫을 수 있다. 부른 창만 닫힌다.
   remoteViewerCloseWindow: () => callMutating<void>("remote_viewer_close_window", {}),
+  // 클립보드 텍스트 자동 동기화(§7.7)의 조건 — 이 탭이 보이는가 · 토글이 켜졌는가. 보낼지는 Rust 가 창 포커스 · 제어 접속과 함께 정한다
+  // (클립보드 내용은 이 창을 지나지 않는다).
+  remoteViewerClipboardSync: (sessionId: number, visible: boolean, enabled: boolean) =>
+    callMutating<void>("remote_viewer_clipboard_sync", { sessionId, visible, enabled }),
   // 호스트 쪽(이 PC 를 받게 하기). 상태 줄이 2초마다 다시 묻는다 — 재시도는 다음 주기가 한다.
   remoteHostStatus: () => call<RemoteHostStatus>("remote_host_status", {}, { attempts: 1 }),
   remoteHostConfigGet: () => call<RemoteHostConfig>("remote_host_config_get"),
@@ -3441,7 +3445,10 @@ export type RemoteViewerLinkState =
     }
   | { phase: "disconnected"; reason: RemoteViewerDisconnectReason };
 
-/** `remote_viewer_connect` 의 Channel 에 종류 1(JSON)로 오는 메시지 — Rust `ViewerNetToGuiMessage`. */
+/**
+ * `remote_viewer_connect` 의 Channel 에 종류 1(JSON)로 오는 메시지 — Rust `ViewerNetToGuiMessage`. 그 enum 의 `ClipboardText` 는
+ * 오지 않는다(Rust 가 받아 로컬 클립보드에 넣는다 — 이 창은 클립보드 내용을 보지 않는다).
+ */
 export type ViewerNetToGuiMessage =
   | { type: "State"; state: RemoteViewerLinkState }
   | { type: "Path"; path: RemoteConnectionPath; rttMs: number }
@@ -3474,7 +3481,9 @@ export interface RemoteViewerTab {
 /** `remote_viewer_window_attach` 의 Channel 로 오는 알림(Rust `RemoteViewerWindowEvent`). */
 export type RemoteViewerWindowEvent =
   /** 이 탭이 이 창의 것이다 — 없으면 붙이고, 있으면 고른다(끝난 탭이면 다시 접속한다). */
-  { type: "focusTab"; tab: RemoteViewerTab };
+  | { type: "focusTab"; tab: RemoteViewerTab }
+  /** 복사한 텍스트가 상한(128KiB)을 넘어 그 탭의 호스트로 보내지 않았다. 내용은 오지 않는다. */
+  | { type: "clipboardTooLarge"; sessionId: number; bytes: number };
 
 /** `remote_viewer_frames_done` 에 싣는, 마지막으로 그린 프레임 — 호스트의 품질 판단(VideoAck)에 쓰인다. */
 export interface RemoteViewerLastDrawnFrame {
