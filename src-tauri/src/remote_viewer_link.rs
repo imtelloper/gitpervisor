@@ -53,12 +53,13 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 14] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 15] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
     "remote_viewer_input",
     "remote_viewer_frames_done",
+    "remote_viewer_video_stats",
     "remote_viewer_release_all",
     "remote_viewer_pause",
     "remote_viewer_resume",
@@ -1268,6 +1269,7 @@ mod tests {
             "remote_viewer_release_all",
             "remote_viewer_resume",
             "remote_viewer_select_display",
+            "remote_viewer_video_stats",
             "remote_viewer_window_attach",
         ];
         let mut allowed = REMOTE_VIEWER_WINDOW_COMMANDS;

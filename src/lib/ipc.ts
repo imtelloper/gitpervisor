@@ -2905,6 +2905,11 @@ export const ipc = {
     lastDrawn: RemoteViewerLastDrawnFrame | null,
     decodeQueue: number,
   ) => invoke<void>("remote_viewer_frames_done", { sessionId, bytes, lastDrawn, decodeQueue }),
+  // 로그에 한 줄만 남긴다 — 다시 불려도 해가 없지만 실패해도 다시 부를 것이 아니라 invoke 그대로.
+  remoteViewerVideoStats: (
+    sessionId: number,
+    stats: { fps: number; kbps: number; width: number; height: number; decodeMs: number | null; lagMs: number | null },
+  ) => invoke<void>("remote_viewer_video_stats", { sessionId, ...stats }),
   remoteViewerReleaseAll: (sessionId: number) => callMutating<void>("remote_viewer_release_all", { sessionId }),
   remoteViewerPause: (sessionId: number) => callMutating<void>("remote_viewer_pause", { sessionId }),
   // 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 디코더 오류 복구 · 숨었던 탭의 복귀도 pause → resume 이다.

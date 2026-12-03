@@ -1774,6 +1774,7 @@ pub fn run() {
             commands::remote_viewer_connect,
             commands::remote_viewer_input,
             commands::remote_viewer_frames_done,
+            commands::remote_viewer_video_stats,
             commands::remote_viewer_release_all,
             commands::remote_viewer_pause,
             commands::remote_viewer_resume,
