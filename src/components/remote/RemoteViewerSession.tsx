@@ -161,6 +161,7 @@ export function RemoteViewerSession({
                 decodeMs: stats.decodeMs,
                 lagMs: stats.lagMs === null ? null : Math.round(stats.lagMs),
                 lagAvgMs: stats.lagAvgMs === null ? null : Math.round(stats.lagAvgMs),
+                webgl: stats.painter === "webgl",
               })
               .catch((e: unknown) => warnRemoteViewerHotPathFailure("video_stats", e));
           }

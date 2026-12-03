@@ -1,5 +1,6 @@
 // 원격 뷰어 창의 영상 경로(DOCS/remote-desktop-design.md §6.5) — Channel 메시지 → VideoHeader 로 디코더 설정 →
-// 프레임 디코드 → 2D canvas. 그리기는 일부러 2D `drawImage` 다(e2e 가 getImageData 로 픽셀을 읽는다).
+// 프레임 디코드 → canvas. 그리기는 2D `drawImage` 가 기본이고 맥만 WebGL 이다(createRemoteVideoWebGlPainter 의 실측) — e2e 는
+// 이 canvas 를 작은 canvas 로 복사해 픽셀을 읽는다.
 //
 // M0 실측(WebView2 158 · CSP 가 걸린 prod 창 — 결과는 설계서 §12.1 V4·V5)이 이 파일의 모양을 정했다:
 //  · error 콜백이 온 디코더는 이미 closed 다(reset() 은 InvalidStateError). 되살리지 않고 **새 캡쳐 run 을 청한다** —
@@ -12,6 +13,7 @@ import type {
   RemoteViewerLastDrawnFrame,
   ViewerNetToGuiMessage,
 } from "./ipc";
+import { isMac } from "./platform";
 
 /** Channel 메시지 첫 바이트 — Rust `LocalFrameKind`. */
 export const REMOTE_LINK_MESSAGE_JSON = 1;
@@ -187,6 +189,8 @@ export interface RemoteVideoStats {
   lagMs: number | null;
   /** 같은 밀림의 묶음 평균 — 최댓값만 크면 가끔 걸리는 것이고, 평균도 크면 내내 밀리는 것이다. */
   lagAvgMs: number | null;
+  /** 그리는 경로 — 맥은 WebGL 이어야 한다(2D 로 내려가 있으면 4K 에서 느리다). */
+  painter: "webgl" | "2d" | null;
 }
 
 /** `RemoteVideoStats` 를 모으는 순수 장부 — 시각은 부르는 쪽이 넣는다(시험할 수 있게). */
@@ -226,7 +230,7 @@ export class RemoteVideoStatsWindow {
     this.lagTotalMs += lag;
   }
 
-  take(nowMs: number, size: { width: number; height: number } | null): RemoteVideoStats {
+  take(nowMs: number, size: { width: number; height: number } | null, painter: "webgl" | "2d" | null): RemoteVideoStats {
     const seconds = Math.max(nowMs - this.windowStartMs, 1) / 1000;
     const stats: RemoteVideoStats = {
       fps: this.drawn / seconds,
@@ -235,6 +239,7 @@ export class RemoteVideoStatsWindow {
       decodeMs: this.decodeSamples > 0 ? this.decodeTotalMs / this.decodeSamples : null,
       lagMs: this.lagMaxMs,
       lagAvgMs: this.drawn > 0 ? this.lagTotalMs / this.drawn : null,
+      painter,
     };
     this.windowStartMs = nowMs;
     this.drawn = 0;
@@ -301,10 +306,105 @@ export interface RemoteVideoCanvasDecoderHooks {
   onStats(stats: RemoteVideoStats): void;
 }
 
+/** 디코드된 프레임 한 장을 canvas 에 그리는 쪽 — canvas 크기는 부르는 쪽이 맞춰 둔다. */
+interface RemoteVideoFramePainter {
+  readonly kind: "webgl" | "2d";
+  paint(frame: VideoFrame, width: number, height: number): void;
+}
+
+const REMOTE_VIDEO_GL_VERTEX_SHADER = `#version 300 es
+out vec2 uv;
+void main() {
+  // 화면을 덮는 삼각형 하나. 텍스처의 첫 행이 그림의 맨 위라 세로를 뒤집는다.
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  uv = vec2(p.x, 1.0 - p.y);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+const REMOTE_VIDEO_GL_FRAGMENT_SHADER = `#version 300 es
+precision mediump float;
+uniform sampler2D frame;
+in vec2 uv;
+out vec4 color;
+void main() {
+  color = vec4(texture(frame, uv).rgb, 1.0);
+}`;
+
+/**
+ * WebGL 로 그린다 — 맥(WKWebView) 전용. WebKit 의 2D canvas `drawImage(VideoFrame)` 는 GPU 프로세스가 장마다 CPU 로 색 변환 · 복사한다:
+ * 4K 60fps(ROG Strix 호스트)에서 GPU 프로세스가 CPU 112% · 3.2GB 를 쓰며 그리기가 평균 34~94ms 밀리고 55fps 로 떨어졌다(2026-12-03
+ * 실측, 앱에 닿을 때의 밀림은 13~24ms 였다). 텍스처로 올리면 색 변환이 GPU 몫이다. 컨텍스트를 못 만들면 null — 2D 로 그린다.
+ * preserveDrawingBuffer: 화면이 멈춰 새 장이 없는 동안에도 마지막 그림이 남아야 하고, e2e 가 이 canvas 를 다른 canvas 로 복사해 읽는다.
+ */
+function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFramePainter | null {
+  const gl = canvas.getContext("webgl2", {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    preserveDrawingBuffer: true,
+    powerPreference: "high-performance",
+  });
+  if (!gl) return null;
+  // 컨텍스트를 잃으면(GPU 프로세스 재시작 · 절전 복귀) 프로그램 · 텍스처가 사라진다 — 되돌아오면 다시 만든다.
+  let ready = false;
+  const setUp = (): boolean => {
+    const compile = (type: number, source: string) => {
+      const shader = gl.createShader(type);
+      if (!shader) return null;
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      return shader;
+    };
+    const program = gl.createProgram();
+    const vertex = compile(gl.VERTEX_SHADER, REMOTE_VIDEO_GL_VERTEX_SHADER);
+    const fragment = compile(gl.FRAGMENT_SHADER, REMOTE_VIDEO_GL_FRAGMENT_SHADER);
+    const texture = gl.createTexture();
+    if (!program || !vertex || !fragment || !texture) return false;
+    gl.attachShader(program, vertex);
+    gl.attachShader(program, fragment);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      console.warn(`[remote-viewer] WebGL program did not link: ${gl.getProgramInfoLog(program) ?? ""}`);
+      return false;
+    }
+    gl.useProgram(program);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return true;
+  };
+  ready = setUp();
+  if (!ready) return null;
+  canvas.addEventListener("webglcontextlost", (e) => {
+    // preventDefault 가 있어야 webglcontextrestored 가 온다.
+    e.preventDefault();
+    ready = false;
+  });
+  canvas.addEventListener("webglcontextrestored", () => {
+    ready = setUp();
+  });
+  return {
+    kind: "webgl",
+    paint(frame, width, height) {
+      if (!ready) return;
+      gl.viewport(0, 0, width, height);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+  };
+}
+
+function createRemoteVideo2dPainter(canvas: HTMLCanvasElement): RemoteVideoFramePainter | null {
+  const context = canvas.getContext("2d", { alpha: false });
+  return context ? { kind: "2d", paint: (frame) => context.drawImage(frame, 0, 0) } : null;
+}
+
 /** 접속 한 번에 하나 만든다. `stop()` 뒤에는 훅을 부르지 않는다. */
 export class RemoteVideoCanvasDecoder {
   private readonly canvas: HTMLCanvasElement;
-  private readonly context: CanvasRenderingContext2D | null;
+  private readonly painter: RemoteVideoFramePainter | null;
   private readonly maxWidth: number;
   private readonly maxHeight: number;
   private readonly hooks: RemoteVideoCanvasDecoderHooks;
@@ -337,7 +437,8 @@ export class RemoteVideoCanvasDecoder {
     // 앞 접속의 마지막 화면이 새 접속의 첫 프레임 전까지 살아 있는 화면처럼 남지 않게 비운다.
     canvas.width = 0;
     canvas.height = 0;
-    this.context = canvas.getContext("2d", { alpha: false });
+    // 같은 canvas 를 접속마다 다시 쓴다 — 한 번 고른 컨텍스트 종류는 그 canvas 에서 바뀌지 않으므로 고르는 규칙이 늘 같아야 한다.
+    this.painter = (isMac ? createRemoteVideoWebGlPainter(canvas) : null) ?? createRemoteVideo2dPainter(canvas);
     this.interval = window.setInterval(() => this.onInterval(), REMOTE_FRAMES_DONE_INTERVAL_MS);
   }
 
@@ -361,8 +462,8 @@ export class RemoteVideoCanvasDecoder {
       this.hooks.onFatal("protocolViolation", `run ${header.runId}: the avcC is not a version 1 AVC configuration`);
       return;
     }
-    if (!this.context) {
-      this.hooks.onFatal("decoderUnsupported", "2D canvas context is unavailable");
+    if (!this.painter) {
+      this.hooks.onFatal("decoderUnsupported", "canvas context is unavailable");
       return;
     }
     const decoder: VideoDecoder = new VideoDecoder({
@@ -426,9 +527,9 @@ export class RemoteVideoCanvasDecoder {
 
   private onDecoderOutput(decoder: VideoDecoder, frame: VideoFrame): void {
     try {
-      const context = this.context;
+      const painter = this.painter;
       // 닫은 디코더의 늦은 출력은 그리지 않는다.
-      if (this.decoder !== decoder || !context) return;
+      if (this.decoder !== decoder || !painter) return;
       const width = frame.displayWidth;
       const height = frame.displayHeight;
       if (remoteVideoFrameExceedsLimit(frame, this.maxWidth, this.maxHeight)) {
@@ -444,7 +545,7 @@ export class RemoteVideoCanvasDecoder {
         this.canvas.width = width;
         this.canvas.height = height;
       }
-      context.drawImage(frame, 0, 0);
+      painter.paint(frame, width, height);
       this.hasDrawn = true;
       const tsMs = Math.round(frame.timestamp / 1000);
       this.runLastDrawnTsMs = tsMs;
@@ -487,7 +588,7 @@ export class RemoteVideoCanvasDecoder {
     const nowMs = performance.now();
     if (nowMs >= this.statsDueAtMs) {
       this.statsDueAtMs = nowMs + REMOTE_VIDEO_STATS_INTERVAL_MS;
-      this.hooks.onStats(this.stats.take(nowMs, this.drawnVideoSize()));
+      this.hooks.onStats(this.stats.take(nowMs, this.drawnVideoSize(), this.painter?.kind ?? null));
     }
     if (this.doneBytes > 0) {
       const bytes = this.doneBytes;
