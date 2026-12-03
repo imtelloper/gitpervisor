@@ -39,7 +39,7 @@ use crate::remote_host_link::{
 };
 use crate::remote_viewer_link::{
     is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, remember_viewer_files_app, restore_viewer_tab_owner, viewer_files_host_name,
-    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_clipboard_view, viewer_tab_close, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
+    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
 };
 use crate::state::AppState;
 use crate::WebviewEnv;
@@ -420,12 +420,14 @@ pub fn remote_viewer_release_all(webview: tauri::Webview, session_id: u64) -> Re
 
 #[tauri::command(async)]
 pub fn remote_viewer_pause(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_tab_paused(webview.label(), session_id, true)?;
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::Pause)
 }
 
 /// 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 창의 디코더 오류 복구 · 숨었던 탭이 다시 보일 때도 pause → resume 이다.
 #[tauri::command(async)]
 pub fn remote_viewer_resume(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_tab_paused(webview.label(), session_id, false)?;
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::Resume)
 }
 

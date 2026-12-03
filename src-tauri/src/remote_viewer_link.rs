@@ -1377,6 +1377,15 @@ pub(crate) fn viewer_clipboard_view(window: &str, session_id: u64, visible: bool
     Ok(())
 }
 
+/// 창이 그 탭의 호스트에 일시정지를 건다 · 푼다 — Win 키 가로채기의 조건이다(remote_viewer_system_keys.rs). 보내기 전에 적는다:
+/// 보내기가 실패해도 창은 그 상태로 치고 입력 수집을 그에 맞춘다.
+pub(crate) fn viewer_tab_paused(window: &str, session_id: u64, paused: bool) -> Result<(), IpcError> {
+    let mut link = viewer_link();
+    link.tab_owned_by(session_id, window)?;
+    crate::remote_viewer_clipboard::note_viewer_tab_paused(session_id, paused);
+    Ok(())
+}
+
 /// 창이 다 처리한 메시지의 바이트 — 영상은 디코드·표시를 끝냈거나 버린 것, JSON 은 받은 것. 닫힌 탭 · 끝난 접속의 늦은 보고는
 /// 쓸 곳이 없다. 다른 창의 탭에는 쳐 주지 않는다(그 창의 역압을 풀어 주는 길이 된다).
 pub(crate) fn viewer_video_frames_done(window: &str, session_id: u64, bytes: u64, last_drawn: Option<(u32, u32)>, decode_queue: u32) -> Result<(), IpcError> {
@@ -1437,6 +1446,7 @@ pub(crate) fn viewer_window_destroyed(window: &str) {
         }
         let gone_tabs: Vec<u64> = gone.iter().map(|tab| tab.tab.session_id).collect();
         crate::remote_viewer_clipboard::forget_viewer_clipboard_tabs(&gone_tabs);
+        crate::remote_viewer_system_keys::remote_viewer_system_keys_forget_window(window);
         (gone.into_iter().filter_map(|tab| tab.net).collect(), gone_tabs)
     };
     if !ended.is_empty() || !gone_tabs.is_empty() {

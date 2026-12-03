@@ -70,11 +70,13 @@ struct ViewerClipboardTab {
     /// 이 접속과 마지막으로 주고받은(또는 보내지 않기로 한) 내용의 지문.
     known: Option<u64>,
     pending: Option<PendingHostClipboardText>,
+    /// 창이 호스트에 일시정지를 걸어 두었다 — 클립보드는 상관없고 Win 키 가로채기(`remote_viewer_system_keys.rs`)의 조건이다.
+    paused: bool,
 }
 
 impl ViewerClipboardTab {
     fn new(session_id: u64) -> Self {
-        Self { session_id, window: String::new(), visible: false, enabled: true, control_connect: None, known: None, pending: None }
+        Self { session_id, window: String::new(), visible: false, enabled: true, control_connect: None, known: None, pending: None, paused: false }
     }
 }
 
@@ -174,6 +176,8 @@ impl ViewerClipboardSync {
         tab.control_connect = Some(connect_seq);
         tab.known = None;
         tab.pending = None;
+        // 새 접속은 일시정지 없이 시작한다 — 숨은 탭이면 창이 접속 뒤에 다시 건다
+        tab.paused = false;
     }
 
     /// 그 접속이 끝났다. 같은 탭의 다음 접속이 먼저 섰으면 건드리지 않는다.
@@ -182,6 +186,22 @@ impl ViewerClipboardSync {
             tab.control_connect = None;
             tab.pending = None;
         }
+    }
+
+    pub(crate) fn tab_paused(&mut self, session_id: u64, paused: bool) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.session_id == session_id) {
+            tab.paused = paused;
+        }
+    }
+
+    /// Win 키를 가로챌 탭(창 라벨 · 세션) — 포커스를 가진 뷰어 창에서 보이는 제어 접속 탭이고 일시정지가 아니다. 클립보드 토글과는
+    /// 상관없다. 창 수준 판정일 뿐이고, 그 창이 실제 전경인지는 훅이 키마다 다시 본다.
+    pub(crate) fn system_keys_target(&self) -> Option<(&str, u64)> {
+        let focused = self.focused_viewer_window()?;
+        self.tabs
+            .iter()
+            .find(|tab| tab.control_connect.is_some() && !tab.paused && tab.visible && tab.window == focused)
+            .map(|tab| (tab.window.as_str(), tab.session_id))
     }
 
     pub(crate) fn has_control_connection(&self) -> bool {
@@ -339,6 +359,12 @@ fn viewer_clipboard() -> MutexGuard<'static, ViewerClipboardSync> {
     VIEWER_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 탭 상태가 바뀔 때마다 Win 키 가로채기의 대상을 다시 정한다. 이 락 아래에서 부른다 — 늦게 계산한 옛 대상이 새것을 덮지 않게
+/// (저쪽은 기다리지 않는다).
+fn update_viewer_system_keys(sync: &ViewerClipboardSync) {
+    crate::remote_viewer_system_keys::remote_viewer_system_keys_set_capturing(sync.system_keys_target());
+}
+
 /// 창 수준 포커스를 가진 뷰어 창을 읽는 함수를 넣는다. 그 함수는 메인 스레드에 묻는 호출이라 폴링 스레드에서만 부른다(메인 스레드에서
 /// 부르면 스스로를 기다린다).
 pub(crate) fn remember_viewer_clipboard_app(app: &tauri::AppHandle) {
@@ -362,15 +388,27 @@ fn polled_focused_viewer_window() -> Option<String> {
 }
 
 pub(crate) fn note_viewer_window_focus(window: &str, focused: bool) {
-    viewer_clipboard().window_focus(window, focused);
+    let mut sync = viewer_clipboard();
+    sync.window_focus(window, focused);
+    update_viewer_system_keys(&sync);
 }
 
 pub(crate) fn note_viewer_tab_view(session_id: u64, window: &str, visible: bool, enabled: bool) {
-    viewer_clipboard().tab_view(session_id, window, visible, enabled);
+    let mut sync = viewer_clipboard();
+    sync.tab_view(session_id, window, visible, enabled);
+    update_viewer_system_keys(&sync);
+}
+
+pub(crate) fn note_viewer_tab_paused(session_id: u64, paused: bool) {
+    let mut sync = viewer_clipboard();
+    sync.tab_paused(session_id, paused);
+    update_viewer_system_keys(&sync);
 }
 
 pub(crate) fn note_viewer_tab_moved(session_id: u64) {
-    viewer_clipboard().tab_moved(session_id);
+    let mut sync = viewer_clipboard();
+    sync.tab_moved(session_id);
+    update_viewer_system_keys(&sync);
 }
 
 pub(crate) fn forget_viewer_clipboard_tabs(session_ids: &[u64]) {
@@ -378,11 +416,13 @@ pub(crate) fn forget_viewer_clipboard_tabs(session_ids: &[u64]) {
     for session_id in session_ids {
         sync.forget_tab(*session_id);
     }
+    update_viewer_system_keys(&sync);
 }
 
 pub(crate) fn note_viewer_control_connected(session_id: u64, connect_seq: u64) {
     let mut sync = viewer_clipboard();
     sync.control_connected(session_id, connect_seq);
+    update_viewer_system_keys(&sync);
     if !VIEWER_CLIPBOARD_POLLING.swap(true, Ordering::SeqCst) {
         let spawned = std::thread::Builder::new().name("gpv-viewer-clipboard".into()).spawn(poll_viewer_clipboard);
         if let Err(e) = spawned {
@@ -393,7 +433,9 @@ pub(crate) fn note_viewer_control_connected(session_id: u64, connect_seq: u64) {
 }
 
 pub(crate) fn note_viewer_connection_ended(session_id: u64, connect_seq: u64) {
-    viewer_clipboard().connection_ended(session_id, connect_seq);
+    let mut sync = viewer_clipboard();
+    sync.connection_ended(session_id, connect_seq);
+    update_viewer_system_keys(&sync);
 }
 
 /// 뷰어 net 이 넘긴 호스트의 클립보드 텍스트. 내용은 로그에 남기지 않는다(§11.6).
@@ -458,6 +500,7 @@ fn poll_viewer_clipboard() {
                 return;
             }
             sync.window_focus_polled(polled_focus);
+            update_viewer_system_keys(&sync);
             sync.wants_local_clipboard()
         };
         if !wanted {
@@ -687,6 +730,32 @@ mod tests {
         assert_eq!(sync.plan(10), ViewerClipboardPoll::Idle);
         assert_eq!(poll_reading(&mut sync, 11, Some(&big)), None);
         assert_eq!(poll_reading(&mut sync, 12, Some("small")), to_host(7, "small"));
+    }
+
+    #[test]
+    fn the_windows_key_target_is_the_focused_windows_visible_unpaused_control_tab_whatever_the_toggle() {
+        let mut sync = focused_control_tab(7);
+        assert_eq!(sync.system_keys_target(), Some((WINDOW, 7)));
+        // 클립보드 토글은 상관없다
+        sync.tab_view(7, WINDOW, true, false);
+        assert_eq!(sync.system_keys_target(), Some((WINDOW, 7)));
+        sync.tab_paused(7, true);
+        assert_eq!(sync.system_keys_target(), None);
+        sync.tab_paused(7, false);
+        sync.window_focus(WINDOW, false);
+        assert_eq!(sync.system_keys_target(), None);
+        sync.window_focus(WINDOW, true);
+        // 다른 탭이 보이면 그 탭이다 — 보기 전용이면 아무것도 아니다
+        sync.tab_view(8, WINDOW, true, true);
+        assert_eq!(sync.system_keys_target(), None);
+        sync.control_connected(8, 2);
+        assert_eq!(sync.system_keys_target(), Some((WINDOW, 8)));
+        // 새 접속은 일시정지가 풀린 채 시작한다
+        sync.tab_paused(8, true);
+        sync.control_connected(8, 3);
+        assert_eq!(sync.system_keys_target(), Some((WINDOW, 8)));
+        sync.connection_ended(8, 3);
+        assert_eq!(sync.system_keys_target(), None);
     }
 
     #[test]

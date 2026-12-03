@@ -37,6 +37,8 @@ mod remote_viewer_link;
 // macOS: 뷰어 창이 앞에 있는 동안 단축키 없는 앱 메뉴 — ⌘Q 가 이 앱을 끄지 않고 원격 PC 로 가게(§7.2).
 #[cfg(target_os = "macos")]
 mod remote_viewer_menu;
+// 뷰어 창이 앞에 있는 동안 물리 Win 키를 이 PC 의 셸이 아니라 원격 PC 로(§7.2 — Windows 만 구현).
+mod remote_viewer_system_keys;
 mod report;
 mod state;
 mod stt;
@@ -1179,6 +1181,7 @@ pub(crate) fn shutdown_children(app: &tauri::AppHandle) {
     // 원격 호스트 net — stdin 을 닫아 정상 종료를 청하고 2초까지 기다린 뒤 남으면 kill 한다. "보낸다"에서 끝내면
     // 업데이터가 이어서 덮어쓸 exe 가 아직 잠겨 있다(DOCS/remote-desktop-design.md §11.4). 창 닫기보다 앞이다.
     // 뷰어 net 이 먼저다 — 같은 exe 라 같은 이유로 기다리고, 이 PC 가 자기 자신에게 붙어 있을 때 호스트가 Bye 를 받고 끝난다.
+    shutdown_step("remote-viewer-system-keys", remote_viewer_system_keys::remote_viewer_system_keys_shutdown);
     shutdown_step("remote-viewer", remote_viewer_link::viewer_net_shutdown);
     shutdown_step("remote", remote_host_link::host_net_shutdown);
 
@@ -1854,6 +1857,10 @@ pub fn run() {
                 }
                 // 클립보드 동기화는 포커스를 가진 뷰어 창의 보이는 탭에만 보낸다(§7.7)
                 if remote_viewer_link::is_remote_viewer_window_label(window.label()) {
+                    // 손잡이가 먼저다 — 아래의 포커스 기록이 Win 키 가로채기의 대상을 다시 정할 때 그 창을 찾는다
+                    if *focused {
+                        remote_viewer_system_keys::remote_viewer_system_keys_remember_window(window);
+                    }
                     remote_viewer_clipboard::note_viewer_window_focus(window.label(), *focused);
                 }
                 return;

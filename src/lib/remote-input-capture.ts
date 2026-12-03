@@ -227,6 +227,8 @@ export function attachRemoteInputCapture(
 
   const onKey = (e: KeyboardEvent) => {
     // WebView 가 먹는 기본 동작(F5 · Ctrl+R · Ctrl+P · F12 · Ctrl+F · Tab 의 포커스 이동)을 막는다 — 그 키는 원격 PC 의 것이다.
+    // Windows 의 Win 키는 이것으로 못 막는다(셸이 먼저 먹는다) — Rust 의 저수준 훅이 가로채 원격으로 보내므로 여기로 오지 않고,
+    // Win 을 누른 동안의 R · E 같은 키만 평소처럼 여기로 와서 원격에서 Win+R 이 된다(remote_viewer_system_keys.rs).
     e.preventDefault();
     if (!remoteKeyCodeIsSendable(e.code)) return;
     const down = e.type === "keydown";
