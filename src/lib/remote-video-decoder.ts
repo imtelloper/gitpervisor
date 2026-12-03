@@ -185,6 +185,8 @@ export interface RemoteVideoStats {
    * 망 · 디코드가 다 들어간다. 두 PC 시계를 맞추지 않으므로 절대 지연이 아니라 "가장 좋았을 때보다 얼마나 더"다.
    */
   lagMs: number | null;
+  /** 같은 밀림의 묶음 평균 — 최댓값만 크면 가끔 걸리는 것이고, 평균도 크면 내내 밀리는 것이다. */
+  lagAvgMs: number | null;
 }
 
 /** `RemoteVideoStats` 를 모으는 순수 장부 — 시각은 부르는 쪽이 넣는다(시험할 수 있게). */
@@ -195,6 +197,7 @@ export class RemoteVideoStatsWindow {
   private decodeTotalMs = 0;
   private decodeSamples = 0;
   private lagMaxMs: number | null = null;
+  private lagTotalMs = 0;
   private runMinOffsetMs: number | null = null;
 
   constructor(nowMs: number) {
@@ -220,6 +223,7 @@ export class RemoteVideoStatsWindow {
     this.runMinOffsetMs = this.runMinOffsetMs === null ? offset : Math.min(this.runMinOffsetMs, offset);
     const lag = offset - this.runMinOffsetMs;
     this.lagMaxMs = this.lagMaxMs === null ? lag : Math.max(this.lagMaxMs, lag);
+    this.lagTotalMs += lag;
   }
 
   take(nowMs: number, size: { width: number; height: number } | null): RemoteVideoStats {
@@ -230,6 +234,7 @@ export class RemoteVideoStatsWindow {
       size,
       decodeMs: this.decodeSamples > 0 ? this.decodeTotalMs / this.decodeSamples : null,
       lagMs: this.lagMaxMs,
+      lagAvgMs: this.drawn > 0 ? this.lagTotalMs / this.drawn : null,
     };
     this.windowStartMs = nowMs;
     this.drawn = 0;
@@ -237,6 +242,7 @@ export class RemoteVideoStatsWindow {
     this.decodeTotalMs = 0;
     this.decodeSamples = 0;
     this.lagMaxMs = null;
+    this.lagTotalMs = 0;
     return stats;
   }
 }

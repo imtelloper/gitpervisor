@@ -425,12 +425,14 @@ pub fn remote_viewer_video_stats(
     height: u32,
     decode_ms: Option<f32>,
     lag_ms: Option<u32>,
+    lag_avg_ms: Option<u32>,
 ) -> Result<(), IpcError> {
     let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
     log::info!(
-        "[remote-viewer] video stats ({}, session #{session_id}): {fps:.1} fps, {kbps} kbps, {width}x{height}, decode {} ms, lag +{} ms",
+        "[remote-viewer] video stats ({}, session #{session_id}): {fps:.1} fps, {kbps} kbps, {width}x{height}, decode {} ms, drawn lag avg +{} ms max +{} ms",
         webview.label(),
         or_dash(decode_ms.map(|ms| format!("{ms:.1}"))),
+        or_dash(lag_avg_ms.map(|ms| ms.to_string())),
         or_dash(lag_ms.map(|ms| ms.to_string())),
     );
     Ok(())
