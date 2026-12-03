@@ -3,7 +3,7 @@ import { ensureMonacoTheme, monaco } from "../diff/monaco-setup";
 import { Editor } from "@monaco-editor/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Pencil, Play, Plus, Trash2, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, isSqlEngine } from "../../lib/ipc";
@@ -63,7 +63,7 @@ function QueryEditor() {
           >
             {LIMIT_OPTIONS.map((n) => (
               <option key={n} value={n}>
-                {n}
+                {n === 0 ? msg.db.queryEditor.rowLimitAll : n}
               </option>
             ))}
           </select>
@@ -346,19 +346,33 @@ function ResultGrid() {
     ? errorMessage(targetQ.error)
     : (targetQ.data?.refusal ?? g.editCheckPending);
 
-  // 콘텐츠 맞춤 자동 너비 — 결과가 바뀔 때만 재계산
+  // 콘텐츠 맞춤 자동 너비 — 결과가 바뀔 때만 재계산.
+  // ponytail: 앞 1000행만 잰다(10만 행 × 열 수만큼 measureText 하면 초 단위로 멈춘다) — 뒤쪽 긴 값은 잘려 보이고 드래그로 넓힌다.
   const autoWidths = useMemo(() => {
     const w: Record<string, number> = {};
     if (result) {
+      const sample = result.rows.slice(0, 1000);
       result.columns.forEach((c, j) => {
         w[c.name] = measureColWidth(
           c.name,
-          result.rows.map((r) => r[j]),
+          sample.map((r) => r[j]),
         );
       });
     }
     return w;
   }, [result]);
+
+  // 보이는 행만 그린다 — 10만 행을 통째로 DOM 에 올리면 창이 멈춘다. 셀은 한 줄(truncate)이라 행 높이가 같고,
+  // 그 높이는 짐작하지 않고 그려진 첫 행에서 잰다(글꼴·배율이 바뀌어도 위아래 여백이 어긋나지 않게).
+  const [scrollTop, setScrollTop] = useState(0);
+  const [rowH, setRowH] = useState(26);
+  const firstRowRef = useRef<HTMLTableRowElement>(null);
+  // 실행 중엔 표가 내려갔다 새로 뜨며 scrollTop 0 에서 시작한다 — 옛 위치가 남으면 빈 여백만 보인다.
+  useEffect(() => setScrollTop(0), [result]);
+  useLayoutEffect(() => {
+    const h = firstRowRef.current?.getBoundingClientRect().height;
+    if (h && Math.abs(h - rowH) > 0.5) setRowH(h);
+  });
 
   // 드래그로 덮어쓴 너비 — 결과가 바뀌면 초기화
   const [overrides, setOverrides] = useState<Record<string, number>>({});
@@ -389,6 +403,10 @@ function ResultGrid() {
   const editable = !!editTable && !!keyCols;
   const idxColW = editable ? 64 : 44;
   const total = idxColW + result.columns.reduce((s, c) => s + widthOf(c.name), 0);
+  const OVERSCAN = 20;
+  const first = Math.max(0, Math.floor(scrollTop / rowH) - OVERSCAN);
+  // 보이는 높이는 창 높이로 넉넉히 잡는다 — 결과 칸은 창보다 작으니 몇 줄 더 그릴 뿐이다.
+  const last = Math.min(result.rows.length, Math.ceil((scrollTop + window.innerHeight) / rowH) + OVERSCAN);
 
   const confirmDelete = (row: number) => {
     const rt = rowTarget(row);
@@ -451,7 +469,10 @@ function ResultGrid() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div
+        className="min-h-0 flex-1 overflow-auto"
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      >
         <table
           className="table-fixed border-collapse text-[12px]"
           style={{ width: total }}
@@ -486,11 +507,14 @@ function ResultGrid() {
             </tr>
           </thead>
           <tbody>
-            {result.rows.map((row, i) => {
+            {first > 0 && <tr style={{ height: first * rowH }}><td colSpan={result.columns.length + 1} /></tr>}
+            {result.rows.slice(first, last).map((row, k) => {
+              const i = first + k;
               const rowOk = editable && !("refusal" in rowTarget(i));
               return (
                 <tr
                   key={i}
+                  ref={k === 0 ? firstRowRef : undefined}
                   onContextMenu={
                     sqlResult
                       ? (e) => {
@@ -560,12 +584,17 @@ function ResultGrid() {
                 </tr>
               );
             })}
+            {last < result.rows.length && (
+              <tr style={{ height: (result.rows.length - last) * rowH }}>
+                <td colSpan={result.columns.length + 1} />
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
       <div className="shrink-0 border-t border-edge bg-panel px-3 py-1 text-[11px] text-fg-dim">
         {result.rowCount} docs · {result.columns.length} fields
-        {result.rowCount >= limit && (
+        {limit > 0 && result.rowCount >= limit && (
           <span className="ml-2 text-mod">
             {g.limitReached(limit)}
           </span>

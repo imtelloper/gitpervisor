@@ -91,6 +91,14 @@ export async function run({ cdp, report: r, fix }) {
       JSON.stringify(sel.r?.rows),
     );
 
+    // limit 0 = 전체 — 예전 1000행 상한이 되살아나면 1000 에서 잘린다.
+    const many = await cdp.try(
+      "db_query",
+      { ...Q("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) SELECT i FROM n"), limit: 0 },
+      { timeoutMs: 12000 },
+    );
+    r.check("sqlite: limit 0(전체) — 5000행 그대로", many.ok && many.r?.rowCount === 5000, String(many.r?.rowCount ?? many.code));
+
     const upd = await cdp.try("db_update_row", { id: SQLITE_ID, database: "main", table: "t", pk: [{ col: "id", value: 1 }], values: [{ col: "name", value: "bob" }] }, { timeoutMs: 12000 });
     const after = upd.ok ? await cdp.try("db_query", Q("SELECT name FROM t WHERE id=1"), { timeoutMs: 12000 }) : null;
     r.check(

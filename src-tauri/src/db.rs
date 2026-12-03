@@ -39,7 +39,9 @@ enum DbClient {
 const CONN_FILE: &str = "connections.json";
 const CONN_KEY: &str = "connections";
 const KEYRING_SERVICE: &str = "gitpervisor-db";
-const ROW_LIMIT: i64 = 1000;
+/// 행 수 제한 없음 — 쿼리가 돌려주는 만큼 다 받는다(사용자 요청 2026-12-03: 1000행 상한 폐지). 화면은 보이는 행만
+/// 그린다(DbWorkspace 의 ResultGrid). ponytail: 결과는 통째로 메모리·IPC 를 지난다 — 수백만 행이 문제 되면 페이지로 나눠 받아라.
+const NO_ROW_LIMIT: i64 = i64::MAX;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -361,7 +363,8 @@ pub async fn db_query(
         .find(|c| c.id == id)
         .map(|c| c.read_only)
         .unwrap_or(false);
-    let limit = limit.unwrap_or(ROW_LIMIT).clamp(1, ROW_LIMIT);
+    // 0·없음 = 전체(프런트의 "전체" 선택).
+    let limit = limit.filter(|n| *n > 0).unwrap_or(NO_ROW_LIMIT);
     match client_of(&state, &id)? {
         DbClient::Mongo(c) => mongo_query(&c, &database, &query, limit, read_only).await,
         DbClient::Mssql(c) => mssql_query(&c, &database, &query, limit, read_only).await,
@@ -2428,16 +2431,19 @@ async fn mongo_query(
     let coll = db.collection::<Document>(&parsed.collection);
 
     let docs: Vec<Document> = match parsed.op {
-        MongoOp::Find(filter) => coll
-            .find(filter)
-            .limit(limit)
-            .await
-            .map_err(|e| err(crate::i18n::text_db::db_query_failed(e)))?
-            .try_collect()
-            .await
-            .map_err(|e| err(crate::i18n::text_db::db_collect_results_failed(e)))?,
+        MongoOp::Find(filter) => {
+            let find = coll.find(filter);
+            let find = if limit < NO_ROW_LIMIT { find.limit(limit) } else { find };
+            find.await
+                .map_err(|e| err(crate::i18n::text_db::db_query_failed(e)))?
+                .try_collect()
+                .await
+                .map_err(|e| err(crate::i18n::text_db::db_collect_results_failed(e)))?
+        }
         MongoOp::Aggregate(mut pipeline) => {
-            pipeline.push(doc! { "$limit": limit });
+            if limit < NO_ROW_LIMIT {
+                pipeline.push(doc! { "$limit": limit });
+            }
             coll.aggregate(pipeline)
                 .await
                 .map_err(|e| err(crate::i18n::text_db::db_query_failed(e)))?
