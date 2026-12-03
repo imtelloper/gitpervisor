@@ -1286,7 +1286,9 @@ nvenc `-maxrate`와 x264 `-maxrate`/`-bufsize`에 실린다 — **qsv(ICQ)와 am
 - **커서는 영상에 굽는다**(`draw_mouse=1`·`capture_cursor 1`·포털 `cursor_mode=2`). 커서 모양 채널 0줄. 뷰어의 로컬 커서는 숨기지
   않는다 — 영상 속 커서는 지연만큼 늦으므로 로컬 커서가 조준 기준이다. 체감이 나쁘면 모양·핫스팟만 따로 보내는 것으로 올린다.
 - **모니터는 한 번에 하나.** 도우미가 디스플레이 목록(id·크기·주 모니터)을 주고, 뷰어 툴바가 고르면 그 출력으로 캡쳐 자식을 다시
-  띄운다. M1은 주 모니터만, 전환은 M2. `ddagrab`의 출력 번호를 해상도로 맞추면 안 된다는 기존 교훈(`record.rs:327`)이 그대로 적용된다.
+  띄운다. M1은 주 모니터만이었고, **전환은 2026-12-03 구현** — 호스트 net이 세션 중의 `SelectDisplay`를 받아(보기 전용 포함,
+  도우미가 알린 번호만) 새 실행으로 다시 띄운다. 재시작은 다른 뷰어발 재시작과 같은 1초 관문을 지나고, 멈춰 있으면 번호만 바꿔
+  다음 `Resume`이 그 출력을 잡는다(`host_session.rs`의 `select_display`). 입력 좌표 기준은 도우미가 `CaptureStart`마다 옮긴다. `ddagrab`의 출력 번호를 해상도로 맞추면 안 된다는 기존 교훈(`record.rs:327`)이 그대로 적용된다.
 - **`output_idx`는 DXGI 쪽 번호이고, 어댑터가 갈리면 인자 모양이 달라진다**`[실측 ①]`. 하이브리드 노트북에서는 DXGI 열거와
   GDI(`EnumDisplayDevices`)가 다르게 보고한다 — 이 PC의 DisplayLink 모니터는 GDI에서는 "DisplayLink USB Device"지만 DXGI에서는
   NVIDIA 어댑터의 출력 4이고, `ddagrab` + nvenc 직결로 잡혔다(첫 프레임 290~390ms). 이 PC는 출력 5개가 전부 DXGI 어댑터 0 밑이라

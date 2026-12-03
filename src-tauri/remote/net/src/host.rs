@@ -428,6 +428,8 @@ pub enum HostViewerMessageAction {
     VideoAck { run_id: u32, last_ts_ms: u32, decode_queue: u32 },
     Pause,
     Resume,
+    /// 뷰어 툴바가 고른 모니터(§6.8). 목록에 있는 번호인지는 세션 루프가 본다 — 여기는 목록을 모른다.
+    SelectDisplay { display_id: u32 },
     ReplyPong { nonce: u32 },
     ViewerLeft,
     /// 도우미가 호스트 클립보드에 넣을 뷰어의 텍스트(§7.7) — 제어 세션 · 상한 안인 것.
@@ -507,6 +509,8 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
         ViewerToHostMessage::VideoAck { run_id, last_ts_ms, decode_queue } if in_session => HostViewerMessageAction::VideoAck { run_id, last_ts_ms, decode_queue },
         ViewerToHostMessage::Pause if in_session => HostViewerMessageAction::Pause,
         ViewerToHostMessage::Resume if in_session => HostViewerMessageAction::Resume,
+        // 보기 전용 세션도 모니터는 고른다 — 입력이 아니라 무엇을 볼지다
+        ViewerToHostMessage::SelectDisplay { display_id } if in_session => HostViewerMessageAction::SelectDisplay { display_id },
         ViewerToHostMessage::Ping { nonce } => HostViewerMessageAction::ReplyPong { nonce },
         ViewerToHostMessage::Bye { .. } => HostViewerMessageAction::ViewerLeft,
         // 보기 전용 세션 · 승인 전에는 어느 방향도 동기화하지 않는다. 상한은 받는 쪽에서 다시 본다 — 보내는 쪽(뷰어)은 믿지 않는다
@@ -517,7 +521,7 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
                 HostViewerMessageAction::ClipboardDiscarded { bytes: text.expose().len() }
             }
         }
-        // 두 번째 Hello · Pin(M2) · SelectDisplay(M2) · Pong · 모르는 type
+        // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 모르는 type
         _ => HostViewerMessageAction::Ignore,
     }
 }
@@ -1052,10 +1056,16 @@ mod tests {
         for stage in [HostConnectionStage::AwaitingApproval, view, control] {
             assert_eq!(route_viewer_message(stage, ViewerToHostMessage::Bye { reason: RemoteSessionEndReason::ViewerLeft }, &mut rate, T0), HostViewerMessageAction::ViewerLeft);
             assert_eq!(route_viewer_message(stage, ViewerToHostMessage::Ping { nonce: 5 }, &mut rate, T0), HostViewerMessageAction::ReplyPong { nonce: 5 });
-            for ignored in [ViewerToHostMessage::Unknown, ViewerToHostMessage::Pin { pin: Redacted::new("1234567".into()) }, ViewerToHostMessage::SelectDisplay { display_id: 1 }] {
+            for ignored in [ViewerToHostMessage::Unknown, ViewerToHostMessage::Pin { pin: Redacted::new("1234567".into()) }] {
                 assert_eq!(route_viewer_message(stage, ignored, &mut rate, T0), HostViewerMessageAction::Ignore);
             }
         }
+
+        // 모니터 고르기: 세션 중이면 보기 전용이어도, 승인 전에는 버린다
+        for stage in [view, control] {
+            assert_eq!(route_viewer_message(stage, ViewerToHostMessage::SelectDisplay { display_id: 1 }, &mut rate, T0), HostViewerMessageAction::SelectDisplay { display_id: 1 });
+        }
+        assert_eq!(route_viewer_message(HostConnectionStage::AwaitingApproval, ViewerToHostMessage::SelectDisplay { display_id: 1 }, &mut rate, T0), HostViewerMessageAction::Ignore);
     }
 
     #[test]
