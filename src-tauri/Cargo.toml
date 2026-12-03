@@ -133,6 +133,13 @@ gpv-remote-core = { path = "remote/core" }
 # Security.framework를 써 openssl이 불필요하므로 여기(Linux)에만 둔다(그쪽에 두면 perl/nasm 소스
 # 빌드를 강제해 로컬 빌드가 깨진다).
 openssl-sys = { version = "0.9", features = ["vendored"] }
+# DB·SSH 비밀(db.rs · ssh/ssh_secrets.rs)의 Linux 저장소 = Secret Service(gnome-keyring · KWallet). 위 공용 keyring 선언에 피처만 더한다.
+# 이게 없으면 keyring 이 메모리 mock 으로 떨어져 저장한 비밀이 남지 않았다(2026-12-03 확인). `sync-secret-service` 가 아니라
+# async 쪽을 고른 이유: 그쪽은 libdbus(C · pkg-config)를 빌드에 요구하고, 이쪽은 zbus(순수 Rust)라 빌드 호스트에 깔 것이 없다
+# (openssl-sys 를 vendored 로 고정한 것과 같은 사정). tokio 가 아니라 async-io: keyring 의 호출은 블로킹인데, tokio 판 zbus 는
+# 런타임 작업자 스레드에서 블로킹하면 패닉한다 — SSH 접속 태스크가 그 스레드에서 키체인을 읽는다.
+# 데스크톱 세션의 키링 데몬이 없거나 잠겨 있으면 저장·읽기가 오류로 돌아온다(읽기 = "저장된 것 없음"으로 진행, 쓰기 = 사용자에게 오류).
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
 # 폴더 창의 OS 파일 유형 아이콘(commands/os_file_type_linux.rs — GIO 콘텐츠 유형 → GTK 아이콘 테마).
 # tauri(wry·tao)가 이미 같은 0.18 을 트리에 두어 추가 컴파일은 없다.
 gtk = "0.18"
@@ -171,8 +178,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # NSProcessInfo로 버전을 본다(그 아래에선 클래스 조회 패닉/ObjC 예외 abort — objc2에 catch-all이 없다).
 objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNRequest", "VNRequestHandler", "VNRecognizeTextRequest", "VNObservation", "VNTypes", "objc2-core-foundation"] }
 # DB·SSH 비밀(db.rs · ssh/ssh_secrets.rs)의 macOS 키체인 저장소 — 위 공용 keyring 선언에 피처만 더한다(Cargo 가 합친다).
-# 이게 없으면 keyring 이 메모리 mock 으로 떨어져 재시작하면 비밀이 사라진다. Linux(Secret Service)는 libdbus 빌드
-# 의존성이 생겨 CI 를 깰 수 있어 아직 켜지 않았다(사용자 결정 대기).
+# 이게 없으면 keyring 이 메모리 mock 으로 떨어져 재시작하면 비밀이 사라진다. Linux 쪽은 위 linux 타깃 절에 있다.
 keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
