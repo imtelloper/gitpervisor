@@ -10,6 +10,7 @@ mod db;
 mod disk_scan;
 mod error;
 mod fetch_scheduler;
+mod file_manager;
 mod git;
 mod health;
 // UI 언어 — 설정 해석·OS 표시 언어 판정·사용자 노출 문구의 언어(DOCS/i18n-design.md).
@@ -406,6 +407,18 @@ fn pool_label_for_doc(
         .iter()
         .find(|(_, c)| matches!(c, PoolClaim::Doc { doc_id: d } if d == doc_id))
         .map(|(label, _)| label.clone())
+}
+
+/// 풀 창이 문서 창으로 배정됐으면 그 docId — 파일 매니저 커맨드의 창 가드가 쓴다(풀 창은 라벨이 `float-pool-N` 이라
+/// 라벨만으로는 무슨 창인지 모른다, file_manager/mod.rs `fm_window_label_allowed`).
+pub(crate) fn pool_window_doc_id(label: &str) -> Option<String> {
+    if !label.starts_with(FLOAT_POOL_PREFIX) {
+        return None;
+    }
+    match FLOAT_POOL.lock().unwrap_or_else(|e| e.into_inner()).claims.get(label) {
+        Some(PoolClaim::Doc { doc_id }) => Some(doc_id.clone()),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -1789,6 +1802,23 @@ pub fn run() {
             commands::remote_viewer_move_tab_to_new_window,
             commands::remote_viewer_close_window,
             commands::remote_viewer_clipboard_sync,
+            commands::fm_local_home,
+            commands::fm_local_roots,
+            commands::fm_local_list,
+            commands::fm_local_mkdir,
+            commands::fm_local_rename,
+            commands::fm_local_trash,
+            commands::fm_remote_open,
+            commands::fm_prompt_answer,
+            commands::fm_remote_close,
+            commands::fm_remote_roots,
+            commands::fm_remote_list,
+            commands::fm_remote_mkdir,
+            commands::fm_remote_rename,
+            commands::fm_remote_delete,
+            commands::fm_transfer_run,
+            commands::fm_transfer_answer,
+            commands::fm_transfer_cancel,
         ]))
         .on_menu_event(|_app, _event| {
             #[cfg(target_os = "macos")]
@@ -1843,6 +1873,8 @@ pub fn run() {
                 let label = window.label();
                 if label != "main" {
                     commands::browser_window_destroyed(window.app_handle(), label);
+                    // 파일 매니저 창이었으면 그 창의 원격 연결 · 전송 · 질문을 접는다(file_manager/mod.rs). 아니면 할 일이 없다.
+                    shutdown_step("file-manager-close", || file_manager::fm_window_destroyed(label));
                 }
                 if label == "main" {
                     // 메인 창이 닫히면 자식 자원을 전부 정리한다(좀비 셸 방지, 설계 §16.8).
@@ -2338,6 +2370,20 @@ mod tests {
             ("commands/ssh.rs", "ssh_host_save"),
             ("commands/ssh.rs", "ssh_host_delete"),
             ("commands/ssh.rs", "ssh_config_import_candidates"),
+            // 파일 매니저 — 임의 폴더 나열(수만 항목)·휴지통 셸 작업·SFTP 왕복·전송(수 GB).
+            ("commands/file_manager.rs", "fm_local_roots"),
+            ("commands/file_manager.rs", "fm_local_list"),
+            ("commands/file_manager.rs", "fm_local_mkdir"),
+            ("commands/file_manager.rs", "fm_local_rename"),
+            ("commands/file_manager.rs", "fm_local_trash"),
+            ("commands/file_manager.rs", "fm_remote_open"),
+            ("commands/file_manager.rs", "fm_remote_close"),
+            ("commands/file_manager.rs", "fm_remote_roots"),
+            ("commands/file_manager.rs", "fm_remote_list"),
+            ("commands/file_manager.rs", "fm_remote_mkdir"),
+            ("commands/file_manager.rs", "fm_remote_rename"),
+            ("commands/file_manager.rs", "fm_remote_delete"),
+            ("commands/file_manager.rs", "fm_transfer_run"),
             ("proc_icons.rs", "get_process_icons"),
             ("notifications.rs", "notify_os"),
             ("commands/ocr.rs", "ocr_image"),

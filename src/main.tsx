@@ -281,7 +281,7 @@ function docWindowTree(id: string) {
     // 같은 limit·skip 이어야 캐시가 그대로 쓰인다. 브랜치는 프리페치하지 않는다: 이 창은
     // `BranchesPane`을 그리지 않아(LogWindow.tsx — Git 모달의 LogPanel 전용) 쓰이지 않는다.
     void docQc.prefetchInfiniteQuery(logQueryOptions(logProjectId));
-  } else if (t && !t.folder && !t.report && !opensInOwnViewer(t.path)) {
+  } else if (t && !t.folder && !t.report && !t.fileManager && !opensInOwnViewer(t.path)) {
     // 폴더 창(태스크 66)·리포트 창(67)은 프로젝트 상대경로 diff 를 읽지 않는다 — projectId 가
     // 빈 문자열이라 여기서 걸러 두지 않으면 뜰 때마다 실패할 게 뻔한 IPC 를 한 번씩 태운다.
     // 자기 뷰어로 여는 파일(PDF·이미지 등)은 diff를 쓰지 않는다 — git spawn 0회.

@@ -36,6 +36,7 @@ import { pccareProgramsText } from "./text-pccare-programs";
 import { pccareToolsText } from "./text-pccare-tools";
 import { sessionsText } from "./text-sessions";
 import { remoteText } from "./text-remote";
+import { fileManagerText } from "./text-file-manager";
 import { sshText } from "./text-ssh";
 
 export function messagesFor(locale: Locale) {
@@ -73,6 +74,7 @@ export function messagesFor(locale: Locale) {
     sessions: sessionsText[locale],
     remote: remoteText[locale],
     ssh: sshText[locale],
+    fileManager: fileManagerText[locale],
   };
 }
 

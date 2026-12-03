@@ -4,6 +4,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { currentMessages } from "../i18n/ui-language";
 import type { BrowserItem } from "../stores/browser";
 import type { ErdRoute } from "./erd-types";
+import type { FileManagerRemote } from "./ipc";
 import { isPdf } from "./language-map";
 
 /**
@@ -90,6 +91,11 @@ export interface DocTarget {
    * 위 필드들과 같은 이유로 **옵셔널이어야 한다**.
    */
   browser?: BrowserItem;
+  /**
+   * 있으면 이 창은 **양쪽 창 파일 매니저**다. 이 값은 localStorage 가 아니라 **docId 에서** 만든다
+   * (`docTarget` 의 `fm-` 접두어 분기) — 원격 뷰어 창은 웹 저장소가 분리돼 있어 그 길로 대상을 못 넘긴다.
+   */
+  fileManager?: FileManagerRemote;
 }
 
 /**
@@ -178,7 +184,24 @@ export function openDocWindow(
 
 /** 이 창이 띄울 대상 — main.tsx가 라벨(`doc-<id>`)에서 뽑은 id로 부른다. */
 export function docTarget(id: string): DocTarget | null {
-  return readDocs()[id] ?? null;
+  return fileManagerTarget(id) ?? readDocs()[id] ?? null;
+}
+
+/** 파일 매니저 창의 docId 는 대상을 담는다 — `fm-ssh-<hostId>` · `fm-rd-<sessionId>`. 라벨 문자 집합(영숫자·`-`, 64자)에 맞는다. */
+function fileManagerDocId(remote: FileManagerRemote): string {
+  return remote.kind === "ssh" ? `fm-ssh-${remote.hostId}` : `fm-rd-${remote.sessionId}`;
+}
+
+function fileManagerTarget(id: string): DocTarget | null {
+  if (id.startsWith("fm-ssh-")) {
+    const hostId = id.slice("fm-ssh-".length);
+    return hostId ? { projectId: "", path: "", fileManager: { kind: "ssh", hostId } } : null;
+  }
+  if (id.startsWith("fm-rd-")) {
+    const sessionId = Number(id.slice("fm-rd-".length));
+    return Number.isSafeInteger(sessionId) ? { projectId: "", path: "", fileManager: { kind: "remoteDesktop", sessionId } } : null;
+  }
+  return null;
 }
 
 /** 문자열 → 16자 hex. **결정적이어야 한다** — 폴더 창은 이 값이 곧 창 id 라, 같은 폴더를 다시
@@ -326,5 +349,18 @@ export function openBrowserWindow(item: BrowserItem): void {
     size: [1200, 860],
   }).catch((e) => {
     console.error("브라우저 창 생성 실패:", e);
+  });
+}
+
+/** 양쪽 창 파일 매니저(이 PC ↔ 원격)를 **별도 OS 창**으로 연다(DOCS/file-manager-design.md F1·F2).
+ *  docId 가 대상을 담아 결정적이라 같은 원격을 다시 누르면 Rust 싱글턴 분기가 기존 창에 포커스만 준다. */
+export function openFileManagerWindow(remote: FileManagerRemote, title: string): void {
+  void invoke("open_doc_window", {
+    docId: fileManagerDocId(remote),
+    title,
+    origin: window.location.origin,
+    size: [1240, 780],
+  }).catch((e) => {
+    console.error("파일 매니저 창 생성 실패:", e);
   });
 }

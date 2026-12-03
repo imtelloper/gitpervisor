@@ -54,7 +54,8 @@ tauri-plugin-clipboard-manager = "2"
 log = "0.4"
 dunce = "1.0.5"
 # sync: 동영상 내보내기 취소 신호(oneshot — commands/video.rs)
-tokio = { version = "1.52.3", features = ["process", "time", "macros", "net", "sync"] }
+# fs·io-util: 파일 매니저 전송(file_manager/transfer_run.rs)이 로컬 파일을 비동기로 읽고 쓴다 — 트리에 이미 켜져 있던 피처다.
+tokio = { version = "1.52.3", features = ["process", "time", "macros", "net", "sync", "fs", "io-util"] }
 uuid = { version = "1.23.3", features = ["v4"] }
 chrono = "0.4.45"
 # 세션 기록(claude_sessions.rs)이 1GB 넘는 전사에서 줄 종류를 바이트로 찾는다 — 이미 트리에 있는 크레이트다.
@@ -68,6 +69,10 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa",
 # SSH 세션이 portable-pty 의 `MasterPty` 를 구현하려면 그 오류 타입(anyhow::Error)을 이름으로 써야 한다(ssh/ssh_terminal.rs).
 # portable-pty 가 이미 같은 1.x 를 트리에 둔다.
 anyhow = "1"
+# 파일 매니저의 SFTP(DOCS/ssh-manager-design.md §7 S2) — russh 채널 스트림 위에 올리는 순수 Rust 클라이언트. russh 에 의존하지
+# 않는다(AsyncRead/Write 만 받는다). 서버 모듈은 테스트 안 SFTP 서버가 쓴다(ssh/ssh_sftp.rs).
+# raw-string: 원격 이름을 바이트 그대로 둔다 — 기본값(String)은 UTF-8 이 아닌 이름을 U+FFFD 로 바꿔 다시 열 수 없게 만든다.
+russh-sftp = { version = "4", features = ["raw-string"] }
 # MCP `read_terminal` — 출력 꼬리를 읽을 때만 화면으로 다시 그린다(DOCS/mcp-server-design.md §5.1).
 vt100 = "0.16"
 sysinfo = "0.33"

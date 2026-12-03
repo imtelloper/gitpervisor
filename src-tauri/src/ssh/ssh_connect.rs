@@ -30,6 +30,11 @@ pub trait SshPrompter: Send {
     fn ssh_say(&mut self, text: &str) -> impl Future<Output = ()> + Send;
     /// 한 줄 답을 받는다. `echo=false` 면 입력을 보이지 않는다(비밀번호). None = 취소(Ctrl+C · 칸이 닫힘).
     fn ssh_ask(&mut self, prompt: &str, echo: bool) -> impl Future<Output = Option<String>> + Send;
+    /// 모르는 호스트 키를 믿을지 묻는다 — 답은 "yes" | "no". 터미널은 한 줄 질문 그대로, 파일 창 대화상자는 예/아니오
+    /// 단추로 묻는다(ssh_sftp.rs) — 그래서 보통 질문과 갈라 둔다.
+    fn ssh_confirm_host_key(&mut self, prompt: &str) -> impl Future<Output = Option<String>> + Send {
+        self.ssh_ask(prompt, true)
+    }
 }
 
 pub struct SshTarget {
@@ -214,7 +219,7 @@ async fn ssh_ask_host_key<P: SshPrompter>(
     );
     // OpenSSH 처럼 낱말 전체를 요구한다 — 실수로 친 y 한 글자로 신뢰가 생기지 않게.
     let yes = loop {
-        let answer = prompter.ssh_ask(&prompt, true).await.ok_or(SshConnectError::Cancelled)?;
+        let answer = prompter.ssh_confirm_host_key(&prompt).await.ok_or(SshConnectError::Cancelled)?;
         match answer.trim().to_ascii_lowercase().as_str() {
             "yes" => break true,
             "no" => break false,
@@ -603,6 +608,8 @@ impl SshPrompter for SshScriptedPrompter {
 /// `exit\r` 를 받으면 종료 코드 7 로 닫는다. 외부 sshd · 네트워크가 필요 없다.
 #[cfg(test)]
 pub(crate) mod ssh_test_server {
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -617,6 +624,10 @@ pub(crate) mod ssh_test_server {
         pub pty: Mutex<Option<(String, u32, u32)>>,
         pub window: Mutex<Option<(u32, u32)>>,
         pub typed: Mutex<Vec<u8>>,
+        /// 있으면 `sftp` 서브시스템을 받아 이 폴더를 `/` 로 보인다(ssh_sftp.rs 의 테스트 파일시스템).
+        pub sftp_root: Mutex<Option<PathBuf>>,
+        /// SFTP 나열에 덧붙일 가짜 항목 `(폴더, 이름)` — 만들 수 없는 이름을 주는 서버를 꾸민다.
+        pub sftp_fakes: Mutex<Vec<(String, String)>>,
     }
 
     pub struct SshTestServer {
@@ -625,19 +636,25 @@ pub(crate) mod ssh_test_server {
         pub state: Arc<SshTestState>,
     }
 
-    #[derive(Clone)]
-    struct SshTestHandler(Arc<SshTestState>);
+    /// 접속 하나마다 새로 만든다 — 채널 번호는 접속마다 0 부터라 채널 장부를 접속끼리 나누면 안 된다.
+    struct SshTestHandler {
+        state: Arc<SshTestState>,
+        /// 서브시스템 요청이 오면 그 채널을 SFTP 서버에 넘긴다 — 셸 채널은 쥐고만 있다.
+        channels: HashMap<ChannelId, Channel<Msg>>,
+        /// SFTP 로 넘긴 채널 — russh 는 채널 객체와 `data` 콜백 둘 다에 데이터를 준다. 셸 에코가 SFTP 패킷을 되돌려 보내지 않게.
+        sftp_channels: HashSet<ChannelId>,
+    }
 
     impl server::Handler for SshTestHandler {
         type Error = russh::Error;
 
         async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
-            self.0.auth_attempts.fetch_add(1, Ordering::SeqCst);
+            self.state.auth_attempts.fetch_add(1, Ordering::SeqCst);
             Ok(Auth::reject())
         }
 
         async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-            self.0.auth_attempts.fetch_add(1, Ordering::SeqCst);
+            self.state.auth_attempts.fetch_add(1, Ordering::SeqCst);
             // 거절할 때 비밀번호를 남은 방법으로 다시 알린다 — russh 서버 기본값은 한 번 틀리면 password 를 지워
             // 재시도를 막는데, OpenSSH sshd 는 MaxAuthTries 까지 받는다.
             Ok(if user == "tester" && password == "secret" {
@@ -652,10 +669,11 @@ pub(crate) mod ssh_test_server {
 
         async fn channel_open_session(
             &mut self,
-            _channel: Channel<Msg>,
+            channel: Channel<Msg>,
             reply: server::ChannelOpenHandle,
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
+            self.channels.insert(channel.id(), channel);
             reply.accept().await;
             Ok(())
         }
@@ -671,7 +689,7 @@ pub(crate) mod ssh_test_server {
             _modes: &[(russh::Pty, u32)],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            *self.0.pty.lock().unwrap_or_else(|e| e.into_inner()) = Some((term.to_string(), col_width, row_height));
+            *self.state.pty.lock().unwrap_or_else(|e| e.into_inner()) = Some((term.to_string(), col_width, row_height));
             session.channel_success(channel)
         }
 
@@ -681,8 +699,11 @@ pub(crate) mod ssh_test_server {
         }
 
         async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+            if self.sftp_channels.contains(&channel) {
+                return Ok(());
+            }
             let done = {
-                let mut typed = self.0.typed.lock().unwrap_or_else(|e| e.into_inner());
+                let mut typed = self.state.typed.lock().unwrap_or_else(|e| e.into_inner());
                 typed.extend_from_slice(data);
                 typed.windows(5).any(|w| w == b"exit\r")
             };
@@ -694,6 +715,20 @@ pub(crate) mod ssh_test_server {
             session.data(channel, data.to_vec())
         }
 
+        async fn subsystem_request(&mut self, channel: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
+            let root = self.state.sftp_root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match (name, root, self.channels.remove(&channel)) {
+                ("sftp", Some(root), Some(ch)) => {
+                    session.channel_success(channel)?;
+                    self.sftp_channels.insert(channel);
+                    let fakes = self.state.sftp_fakes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    crate::ssh::ssh_sftp::ssh_sftp_test_fs::ssh_sftp_test_serve(ch, root, fakes).await;
+                    Ok(())
+                }
+                _ => session.channel_failure(channel),
+            }
+        }
+
         async fn window_change_request(
             &mut self,
             _channel: ChannelId,
@@ -703,7 +738,7 @@ pub(crate) mod ssh_test_server {
             _pix_height: u32,
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
-            *self.0.window.lock().unwrap_or_else(|e| e.into_inner()) = Some((col_width, row_height));
+            *self.state.window.lock().unwrap_or_else(|e| e.into_inner()) = Some((col_width, row_height));
             Ok(())
         }
     }
@@ -725,10 +760,15 @@ pub(crate) mod ssh_test_server {
         let listener = tauri::async_runtime::block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let state = Arc::new(SshTestState::default());
-        let handler = SshTestHandler(Arc::clone(&state));
+        let shared = Arc::clone(&state);
         tauri::async_runtime::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
-                let (config, handler) = (Arc::clone(&config), handler.clone());
+                let config = Arc::clone(&config);
+                let handler = SshTestHandler {
+                    state: Arc::clone(&shared),
+                    channels: HashMap::new(),
+                    sftp_channels: HashSet::new(),
+                };
                 tokio::spawn(async move {
                     if let Ok(running) = server::run_stream(config, sock, handler).await {
                         // 테스트 서버 — 세션 오류는 클라이언트 쪽 단언이 잡는다.

@@ -403,6 +403,55 @@ export interface SshConfigCandidate {
   unsupported: string | null;
 }
 
+// ---- 양쪽 창 파일 매니저(DOCS/file-manager-design.md §4) — 왼쪽은 이 PC, 오른쪽은 원격 ----
+/** 원격 종류 — Rust `FileManagerRemote`. remoteDesktop 은 원격 데스크톱 뷰어 세션(DOCS/remote-file-transfer-design.md). */
+export type FileManagerRemote = { kind: "ssh"; hostId: string } | { kind: "remoteDesktop"; sessionId: number };
+export type FmEntryKind = "dir" | "file" | "symlink" | "other";
+export interface FmEntry {
+  name: string;
+  kind: FmEntryKind;
+  /** 폴더는 0 */
+  size: number;
+  mtimeMs: number | null;
+}
+export interface FmRemoteInfo {
+  label: string;
+  /** 경로 구분자와 루트 모양 — 원격의 OS 를 따른다 */
+  pathStyle: "windows" | "unix";
+  home: string;
+  /** 원격 삭제가 되돌릴 수 없는가(SFTP = true) — 확인 창 문구가 이것을 말한다 */
+  deleteIsPermanent: boolean;
+}
+/** 원격에 붙는 동안 사용자에게 묻는 것(SSH 호스트 키 확인·비밀번호·패스프레이즈·2단계 코드). `fmPromptAnswer` 로 답한다.
+ *  hostKey 의 답은 "yes" | "no", secret 은 가려서 입력받는다. */
+export interface FmPromptRequest {
+  promptId: string;
+  kind: "hostKey" | "secret" | "text";
+  message: string;
+}
+export type FmTransferDirection = "upload" | "download";
+/** 보낼/받을 항목 — 원본 쪽의 절대 경로 */
+export interface FmTransferItem {
+  path: string;
+  isDir: boolean;
+}
+export type FmTransferEvent =
+  /** 폴더를 다 걸은 뒤 한 번 */
+  | { type: "planned"; files: number; bytes: number }
+  | { type: "fileStarted"; index: number; path: string; bytes: number }
+  /** 전송 전체 누적 — 초당 10번 이하 */
+  | { type: "progress"; bytesDone: number; bytesPerSec: number }
+  /** 받는 쪽에 같은 이름이 있다 — `fmTransferAnswer` 를 기다린다 */
+  | { type: "conflict"; path: string }
+  | { type: "fileEnded"; index: number; outcome: "done" | "skipped" | "failed"; message: string | null };
+export type FmConflictAnswer = "overwrite" | "skip" | "keepBoth";
+export interface FmTransferSummary {
+  done: number;
+  skipped: number;
+  failed: number;
+  cancelled: boolean;
+}
+
 export interface FavoriteFolder {
   path: string;
   name: string;
@@ -1896,6 +1945,55 @@ export const ipc = {
   sshHostDelete: (id: string) => callMutating<void>("ssh_host_delete", { id }),
   /** `~/.ssh/config` 가 없으면 빈 목록. */
   sshConfigImportCandidates: () => call<SshConfigCandidate[]>("ssh_config_import_candidates"),
+  // ---- 파일 매니저(commands/file_manager.rs) — 라벨이 `doc-fm-` 로 시작하는 창만 부를 수 있다 ----
+  fmLocalHome: () => call<string>("fm_local_home"),
+  /** Windows 드라이브 목록 · 그 밖은 ["/"] */
+  fmLocalRoots: () => call<string[]>("fm_local_roots"),
+  fmLocalList: (path: string) => call<FmEntry[]>("fm_local_list", { path }, { timeoutMs: 30_000, attempts: 1 }),
+  fmLocalMkdir: (path: string) => callMutating<void>("fm_local_mkdir", { path }),
+  /** 새 절대 경로를 돌려준다 */
+  fmLocalRename: (path: string, newName: string) => callMutating<string>("fm_local_rename", { path, newName }),
+  /** 휴지통으로 */
+  fmLocalTrash: (paths: string[]) => callMutating<void>("fm_local_trash", { paths }),
+  /** 원격에 붙는다 — 묻는 것이 있으면 `onPrompt` 로 온다(답할 때까지 기다리므로 시한이 길다). 창이 닫히면 Rust 가 스스로 끊는다. */
+  fmRemoteOpen: (remote: FileManagerRemote, onPrompt: (p: FmPromptRequest) => void) => {
+    const onPromptChannel = new Channel<FmPromptRequest>();
+    onPromptChannel.onmessage = onPrompt;
+    return callMutating<FmRemoteInfo>("fm_remote_open", { remote, onPrompt: onPromptChannel }, 10 * 60_000);
+  },
+  /** answer null = 취소(접속을 그만둔다) */
+  fmPromptAnswer: (promptId: string, answer: string | null) =>
+    callMutating<void>("fm_prompt_answer", { promptId, answer }),
+  fmRemoteClose: (remote: FileManagerRemote) => callMutating<void>("fm_remote_close", { remote }),
+  fmRemoteRoots: (remote: FileManagerRemote) => call<string[]>("fm_remote_roots", { remote }),
+  fmRemoteList: (remote: FileManagerRemote, path: string) =>
+    call<FmEntry[]>("fm_remote_list", { remote, path }, { timeoutMs: 30_000, attempts: 1 }),
+  fmRemoteMkdir: (remote: FileManagerRemote, path: string) => callMutating<void>("fm_remote_mkdir", { remote, path }),
+  fmRemoteRename: (remote: FileManagerRemote, path: string, newName: string) =>
+    callMutating<string>("fm_remote_rename", { remote, path, newName }),
+  fmRemoteDelete: (remote: FileManagerRemote, paths: string[]) =>
+    callMutating<void>("fm_remote_delete", { remote, paths }),
+  /** 전송 하나를 끝까지 돈다(끝나야 resolve). `transferId` 는 호출부가 만든 uuid — 취소·충돌 답이 이것으로 가리킨다.
+   *  진행은 `onEvent`. 같은 Channel 을 재사용하지 않게 호출마다 새로 만든다. */
+  fmTransferRun: (
+    transferId: string,
+    remote: FileManagerRemote,
+    direction: FmTransferDirection,
+    items: FmTransferItem[],
+    destDir: string,
+    onEvent: (e: FmTransferEvent) => void,
+  ) => {
+    const onEventChannel = new Channel<FmTransferEvent>();
+    onEventChannel.onmessage = onEvent;
+    return callMutating<FmTransferSummary>(
+      "fm_transfer_run",
+      { transferId, remote, direction, items, destDir, onEvent: onEventChannel },
+      24 * 60 * 60_000,
+    );
+  },
+  fmTransferAnswer: (transferId: string, answer: FmConflictAnswer, applyToRest: boolean) =>
+    callMutating<void>("fm_transfer_answer", { transferId, answer, applyToRest }),
+  fmTransferCancel: (transferId: string) => callMutating<void>("fm_transfer_cancel", { transferId }),
   favPresets: () => call<FavoriteFolder[]>("fav_presets"),
   favList: (path: string) => call<FavEntry[]>("fav_list", { path }),
   /** 썸네일 스킴(`gpvthumb`) URL 에 붙일 토큰 — 프로세스마다 하나. URL 은 `lib/fav-thumb.ts` 가 만든다

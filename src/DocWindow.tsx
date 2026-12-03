@@ -58,6 +58,9 @@ const ErdWorkspace = lazy(() =>
   import("./components/erd/ErdWorkspace").then((m) => ({ default: m.ErdWorkspace })),
 );
 
+/** 양쪽 창 파일 매니저. 같은 이유로 lazy. */
+const FileManagerWindow = lazy(() => import("./components/filemanager/FileManagerWindow"));
+
 /**
  * `doc-<id>` 창의 갈림길 — 대상에 `report` 가 있으면 **작업 리포트 창**, `folder` 가 있으면
  * **폴더 목록 창**, 둘 다 없으면 파일 뷰어 창이다.
@@ -97,6 +100,13 @@ export function DocWindow({ docId }: { docId: string }) {
   }
   if (target?.browser) {
     return <BrowserWindow item={target.browser} />;
+  }
+  if (target?.fileManager) {
+    return (
+      <Suspense fallback={<Loading />}>
+        <FileManagerWindow remote={target.fileManager} />
+      </Suspense>
+    );
   }
   return <FileDocWindow docId={docId} />;
 }

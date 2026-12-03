@@ -1,10 +1,11 @@
 // 타이틀바 "SSH" 버튼의 팝오버(DOCS/ssh-manager-design.md §4) — 저장한 호스트 목록에서 터미널로 접속한다.
 // 접속 자체는 터미널이 뜰 때 Rust 가 한다(term_open) — 여기서는 탭만 연다.
 import { useQueryClient } from "@tanstack/react-query";
-import { Copy, FolderInput, Pencil, Plus, Search, Server, TerminalSquare, Trash2, ChevronDown, ChevronRight } from "lucide-react";
+import { Copy, FolderInput, FolderOpen, Pencil, Plus, Search, Server, TerminalSquare, Trash2, ChevronDown, ChevronRight } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
+import { openFileManagerWindow } from "../../lib/floating";
 import { errorMessage, ipc, type SshHost } from "../../lib/ipc";
 import { SSH_HOSTS_KEY, useProjects, useSshHosts } from "../../queries";
 import { useOccludesWebview } from "../../stores/occlusion";
@@ -85,6 +86,12 @@ export function SshPanel({
     // 모아보기가 열려 있으면 새 칸이 거기 자동 편입되고, 닫혀 있으면 그 프로젝트의 활성 탭이 되도록 프로젝트를 고른다.
     if (useUi.getState().selectedProjectId !== projectId) useUi.getState().selectProject(projectId);
     useTerminals.getState().openTerminal(projectId, { ssh: { hostId: h.id, label: h.label } });
+    onClose();
+  };
+
+  // 파일 창은 프로젝트와 무관하다 — 프로젝트 0개 제약은 터미널 접속에만 걸린다.
+  const openFiles = (h: SshHost) => {
+    openFileManagerWindow({ kind: "ssh", hostId: h.id }, h.label);
     onClose();
   };
 
@@ -241,6 +248,17 @@ export function SshPanel({
                         <TerminalSquare size={13} />
                       </button>
                       <button
+                        title={t.filesTitle(h.label)}
+                        aria-label={t.files}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openFiles(h);
+                        }}
+                        className={sshRowBtnCls}
+                      >
+                        <FolderOpen size={13} />
+                      </button>
+                      <button
                         title={t.edit}
                         aria-label={t.edit}
                         onClick={(e) => {
@@ -290,7 +308,7 @@ export function SshPanel({
             data-gpv="ssh-host-menu"
             style={{
               left: Math.min(menu.x, window.innerWidth - 200),
-              top: Math.min(menu.y, window.innerHeight - 140),
+              top: Math.min(menu.y, window.innerHeight - 170),
             }}
             className="fixed z-[54] min-w-[180px] cursor-auto rounded border border-edge bg-panel py-1 text-[12px] font-normal shadow-lg"
           >
@@ -304,6 +322,14 @@ export function SshPanel({
                 }}
               />
             )}
+            <MenuItem
+              icon={<FolderOpen size={13} />}
+              label={t.files}
+              onClick={() => {
+                setMenu(null);
+                openFiles(menu.host);
+              }}
+            />
             <MenuItem
               icon={<Pencil size={13} />}
               label={t.edit}
