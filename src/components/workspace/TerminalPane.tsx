@@ -142,7 +142,9 @@ export function TerminalPane({
       )}
 
       {status === "exited" && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-base/70 text-sm text-fg-muted">
+        // z-10: xterm 의 링크 캔버스(z-index 가 있다)가 이 덮개 위에 그려져 [재시작] 클릭을 가로챘다
+        // (2026-12-03 화면 확인 — elementFromPoint 가 버튼 자리에서 canvas.xterm-link-layer 를 돌려줬다).
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-base/70 text-sm text-fg-muted">
           <span>{msg.git.terminalPane.processExited}</span>
           <button
             onClick={async () => {

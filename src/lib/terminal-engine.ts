@@ -525,6 +525,14 @@ function isHomePane(paneId: string): boolean {
     .terminals.some((t) => t.home === true && collectPanes(t.layout).includes(paneId));
 }
 
+// SSH 탭(TermTab.ssh)의 패널이면 그 호스트 id — 분할로 생긴 패널도 같은 호스트에 새 접속을 연다(홈 탭과 같은 규칙).
+function sshHostIdOfPane(paneId: string): string | null {
+  return (
+    useTerminals.getState().terminals.find((t) => t.ssh && collectPanes(t.layout).includes(paneId))
+      ?.ssh?.hostId ?? null
+  );
+}
+
 // 셸이 시작하는 폴더 = term_open 이 쓰는 프로젝트 경로. 모르면 "" — formatAgentResume 이 그때는 늘 이동한다(맞되 한 줄 더).
 async function projectRootOf(projectId: string): Promise<string> {
   try {
@@ -1019,6 +1027,7 @@ export function createTerminalImpl(opts: {
         rows: term.rows || 24,
         label: opts.label ?? null,
         home: isHomePane(opts.id),
+        sshHostId: sshHostIdOfPane(opts.id),
         onData: channel,
       });
   void startCmd.catch((e: unknown) => {

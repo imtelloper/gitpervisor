@@ -299,6 +299,34 @@ export function useSetMemoCategory() {
   });
 }
 
+/** 메모 하나의 즐겨찾기 — 낙관적. 꺼진 메모는 키를 두지 않는다(백엔드와 같다). `updatedAt` 은 그대로. */
+export function useSetMemoFavorite() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      projectId,
+      memoId,
+      favorite,
+    }: {
+      projectId: string;
+      memoId: string;
+      favorite: boolean;
+    }) => ipc.setMemoFavorite(projectId, memoId, favorite),
+    onMutate: async ({ projectId, memoId, favorite }) => {
+      await cancelNotesRefetch(qc);
+      patchNotes(qc, (old) => ({
+        ...old,
+        [projectId]: (old[projectId] ?? []).map((m) => {
+          if (m.id !== memoId) return m;
+          const { favorite: _dropped, ...rest } = m;
+          return favorite ? { ...rest, favorite } : rest;
+        }),
+      }));
+    },
+    onError: (e) => rollbackNotes(qc, e),
+  });
+}
+
 /** 카테고리 이름 바꾸기·해제(to = null) — 그 이름의 메모를 한꺼번에 낙관적으로 갱신한다. */
 export function useRenameMemoCategory() {
   const qc = useQueryClient();
@@ -1502,6 +1530,13 @@ export function useTermSshSessions() {
     refetchInterval: 8_000,
     staleTime: 5_000,
   });
+}
+
+export const SSH_HOSTS_KEY = ["ssh-hosts"] as const;
+
+/** 저장한 SSH 호스트 목록 — 저장·삭제하는 쪽이 `SSH_HOSTS_KEY` 를 무효화한다. */
+export function useSshHosts() {
+  return useQuery({ queryKey: SSH_HOSTS_KEY, queryFn: ipc.sshHostsList });
 }
 
 /** 파일/폴더 복제 — 성공 시 새 레포-상대 경로. */

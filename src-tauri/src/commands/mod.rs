@@ -38,6 +38,7 @@ mod record;
 mod search;
 mod settings;
 mod status;
+mod ssh;
 mod still_image;
 #[cfg(windows)]
 mod still_image_wic;
@@ -85,6 +86,7 @@ pub use todos::*;
 pub use quarantine::*;
 pub use search::*;
 pub use settings::*;
+pub use ssh::*;
 pub use status::*;
 pub use sync::*;
 pub use terminal::*;

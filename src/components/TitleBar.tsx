@@ -7,6 +7,7 @@ import {
   LayoutGrid,
   Plus,
   ScreenShare,
+  Server,
   ShieldAlert,
   StickyNote,
   X,
@@ -28,6 +29,7 @@ import { FolderPeek } from "./folder/FolderPeek";
 import { GlobalMemoPopover } from "./memo/GlobalMemoPopover";
 import { useRemoteHostStatus } from "./remote/remote-panel-parts";
 import { RemotePanel } from "./remote/RemotePanel";
+import { SshPanel } from "./ssh/SshPanel";
 import { SysMonitor } from "./SysMonitor";
 import { WindowControls } from "./WindowControls";
 import { PromptHistoryButton } from "./workspace/TermSessionControls";
@@ -81,6 +83,7 @@ export function TitleBar() {
         <PromptHistoryButton />
         <GlobalMemoButton />
         {isRemoteFeatureVisible() && <RemoteButton />}
+        <SshButton />
       </div>
 
       {/* 우: 시스템 모니터 + macOS 격리 도구 배지(차단 항목 있을 때만) + 창 컨트롤 */}
@@ -534,6 +537,39 @@ export function RemoteButton({ className }: { className?: string }) {
         )}
       </button>
       {anchor && <RemotePanel anchor={anchor} onClose={() => setAnchor(null)} />}
+    </>
+  );
+}
+
+/** SSH 호스트 진입점(DOCS/ssh-manager-design.md §4) — 원격 버튼 오른쪽. 원격 기능 표시 여부와 무관하게 항상 보인다. */
+export function SshButton() {
+  const msg = useMessages();
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const [anchor, setAnchor] = useState<{ right: number; top: number } | null>(null);
+
+  const onClick = () => {
+    if (anchor) {
+      setAnchor(null);
+      return;
+    }
+    const r = btnRef.current?.getBoundingClientRect();
+    if (r) setAnchor({ right: window.innerWidth - r.right, top: r.bottom + 6 });
+  };
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        onClick={onClick}
+        data-gpv="ssh-button"
+        title={msg.ssh.buttonTitle}
+        className={`mr-2.5 flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${
+          anchor ? "bg-raised text-accent" : "text-fg-muted hover:bg-raised hover:text-fg"
+        }`}
+      >
+        <Server size={11} /> {msg.ssh.button}
+      </button>
+      {anchor && <SshPanel anchor={anchor} onClose={() => setAnchor(null)} />}
     </>
   );
 }

@@ -378,6 +378,31 @@ export interface McpStatus {
 }
 
 /** 즐겨찾기 폴더 한 칸 — `path`는 절대경로, `name`은 드롭다운 표시용(기본 = 폴더명). */
+/** SSH 호스트 한 건(`ssh-hosts.json`) — 비밀은 없다. 설계 `DOCS/ssh-manager-design.md` §5.
+ *  `id` 가 빈 문자열이면 `sshHostSave` 가 새로 만든다. */
+export interface SshHost {
+  id: string;
+  label: string;
+  group: string | null;
+  host: string;
+  /** null = 22 */
+  port: number | null;
+  /** null = 접속할 때 터미널 안에서 묻는다 */
+  user: string | null;
+  identityFile: string | null;
+  lastConnectedAtMs: number | null;
+}
+
+/** `~/.ssh/config` 에서 읽은 가져오기 후보. `unsupported` 가 있으면 옮길 수 없는 설정(ProxyJump 등)의 이름이다. */
+export interface SshConfigCandidate {
+  alias: string;
+  host: string;
+  port: number | null;
+  user: string | null;
+  identityFile: string | null;
+  unsupported: string | null;
+}
+
 export interface FavoriteFolder {
   path: string;
   name: string;
@@ -772,6 +797,8 @@ export interface Memo {
   updatedAt: string;
   /** 카테고리 이름 그 자체. 없으면(미분류) 키가 아예 오지 않는다 — Rust `skip_serializing_if`. */
   category?: string;
+  /** 즐겨찾기. 꺼져 있으면 키가 아예 오지 않는다 — Rust `skip_serializing_if`. */
+  favorite?: boolean;
 }
 export type NotesMap = Record<string, Memo[]>;
 /** 카테고리 이름 길이 상한 — Rust `MEMO_CATEGORY_MAX_CHARS`(commands/notes.rs)와 같은 값. */
@@ -1862,6 +1889,13 @@ export const ipc = {
   // 전부 **절대경로**를 받는다. 백엔드가 첫 줄에서 `Settings.favoriteFolders` 루트 안인지
   // canonicalize 로 검사하고 아니면 거부한다 — 프론트를 믿지 않는다.
   /** OS별 스크린샷·다운로드·바탕화면 후보 중 **실제로 존재하는 것만**. */
+  // ---- SSH 호스트(commands/ssh.rs) — 접속 자체는 term_open 의 sshHostId 가 한다(lib/terminal-engine.ts) ----
+  sshHostsList: () => call<SshHost[]>("ssh_hosts_list"),
+  /** 저장된 값(새로 만든 id 포함)을 돌려준다. 검사에 걸리면 저장하지 않고 사유를 던진다. */
+  sshHostSave: (host: SshHost) => callMutating<SshHost>("ssh_host_save", { host }),
+  sshHostDelete: (id: string) => callMutating<void>("ssh_host_delete", { id }),
+  /** `~/.ssh/config` 가 없으면 빈 목록. */
+  sshConfigImportCandidates: () => call<SshConfigCandidate[]>("ssh_config_import_candidates"),
   favPresets: () => call<FavoriteFolder[]>("fav_presets"),
   favList: (path: string) => call<FavEntry[]>("fav_list", { path }),
   /** 썸네일 스킴(`gpvthumb`) URL 에 붙일 토큰 — 프로세스마다 하나. URL 은 `lib/fav-thumb.ts` 가 만든다
@@ -2358,6 +2392,8 @@ export const ipc = {
   /** 메모 하나의 카테고리 지정. null = 미분류. */
   setMemoCategory: (projectId: string, memoId: string, category: string | null) =>
     callMutating<Memo | null>("set_memo_category", { projectId, memoId, category }),
+  setMemoFavorite: (projectId: string, memoId: string, favorite: boolean) =>
+    callMutating<Memo | null>("set_memo_favorite", { projectId, memoId, favorite }),
   /** 카테고리 이름 바꾸기(그 이름의 메모 일괄 갱신). to 가 null 이면 해제 — 메모는 남는다. */
   renameMemoCategory: (projectId: string, from: string, to: string | null) =>
     callMutating<void>("rename_memo_category", { projectId, from, to }),

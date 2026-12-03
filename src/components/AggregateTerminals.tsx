@@ -3,6 +3,7 @@ import {
   Bot,
   Code2,
   Columns3,
+  Copy,
   Database,
   ExternalLink,
   Eye,
@@ -17,11 +18,14 @@ import {
   Maximize2,
   Minimize2,
   Plus,
+  RotateCw,
+  Server,
   Sparkles,
   Terminal as TerminalIcon,
   Workflow,
   X,
 } from "lucide-react";
+import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
@@ -39,6 +43,7 @@ import {
   attachTerminal,
   createTerminal,
   detachTerminalKeepPty,
+  disposeTerminal,
   fitTerminal,
   type InitialInput,
   queueInitialInput,
@@ -48,6 +53,7 @@ import {
 import { AGGREGATE_ZOOM_KEY } from "../lib/aggregate-window";
 import { agentOf, runWithAgent, type TerminalAgent } from "../lib/agent-launch";
 import { openDbWindow, openErdWindow } from "../lib/floating";
+import { copyWithToast } from "../lib/clipboard";
 import { translateRequest } from "../lib/translate";
 import { readZoomWidth, type ZoomWidth, zoomWidthFrac } from "../lib/zoom-width";
 import { useProjects, useSettings } from "../queries";
@@ -59,6 +65,7 @@ import {
   IS_AGGREGATE_WINDOW,
   type PaneKind,
   terminalLabel,
+  type TermTabSsh,
   useTerminals,
 } from "../stores/terminals";
 import { useTermTitles } from "../stores/termTitles";
@@ -101,6 +108,12 @@ type CellSource =
       tabId: string;
       projectId: string;
       projName: string;
+      /** 이 셀의 셸이 뜬 폴더 — 홈 탭이면 사용자 홈, 아니면 프로젝트 경로. 모르면 "". */
+      projPath: string;
+      /** 홈 탭(TermTab.home) — 헤더가 프로젝트 대신 홈 경로를 보인다. */
+      home: boolean;
+      /** SSH 탭(TermTab.ssh) — 헤더가 프로젝트 대신 서버 아이콘과 호스트 이름을 보인다. */
+      ssh: TermTabSsh | null;
       title: string;
       status: "working" | "done" | undefined;
     }
@@ -110,6 +123,7 @@ type CellSource =
       tabId: string | null; // 소속 터미널 탭 — 독립 브라우저 탭이면 null
       projectId: string;
       projName: string;
+      projPath: string;
       title: string;
       status?: undefined;
     };
@@ -130,6 +144,25 @@ const MIN_W = 240;
 const MIN_H = 160;
 // 그리드 간격/패딩(px) — Tailwind gap-1.5 / p-1.5 = 6px와 맞춘다(트랙 px 환산용).
 const GAP = 6;
+
+// 홈 탭 헤더·경로 복사용. 한 번만 묻는다(세션 중 홈은 안 바뀐다).
+let homePathPromise: Promise<string> | null = null;
+function useHomePath(): string {
+  const [path, setPath] = useState("");
+  useEffect(() => {
+    homePathPromise ??= homeDir().catch((e: unknown) => {
+      // 못 얻으면 헤더는 "홈 (~)" 탭 제목으로, 경로 복사는 항목 없이 남는다 — 터미널 자체는 영향 없다.
+      console.warn("[aggregate] homeDir failed", e);
+      return "";
+    });
+    let live = true;
+    void homePathPromise.then((p) => live && setPath(p));
+    return () => {
+      live = false;
+    };
+  }, []);
+  return path;
+}
 
 // 호버 강조 없음 — 참조가 고정이라 매 leave마다 새 Set으로 리렌더를 만들지 않는다.
 const NO_HOVER: ReadonlySet<string> = new Set();
@@ -292,6 +325,7 @@ export function AggregateTerminals() {
   const openTranslate = useUi((s) => s.openTranslate);
   const byTerminal = useAgentActivity((s) => s.byTerminal);
   const sessionTitles = useTermTitles((s) => s.byTerminal);
+  const homePath = useHomePath();
   const browserItems = useBrowsers((s) => s.items);
   const browserTabIds = useBrowsers((s) => s.tabIds);
   const openBrowserTab = useBrowsers((s) => s.openBrowser);
@@ -346,6 +380,7 @@ export function AggregateTerminals() {
   const all = useMemo<CellMeta[]>(() => {
     const projName = (id: string) =>
       projects?.find((p) => p.id === id)?.name ?? msg.app.aggregate.fallbackProjectName;
+    const projPath = (id: string) => projects?.find((p) => p.id === id)?.path ?? "";
     const out: CellSource[] = [];
     for (const tab of terminals) {
       for (const paneId of collectByContent(tab.layout, "terminal")) {
@@ -355,6 +390,9 @@ export function AggregateTerminals() {
           tabId: tab.id,
           projectId: tab.projectId,
           projName: projName(tab.projectId),
+          projPath: tab.home ? homePath : projPath(tab.projectId),
+          home: tab.home === true,
+          ssh: tab.ssh ?? null,
           // 세션 제목이 있으면 그것 — "터미널 n"으로는 어느 세션인지 구분이 안 됐다(2026-11-25 지적).
           title: sessionTitles[paneId] ?? tab.title,
           status: byTerminal[paneId],
@@ -367,6 +405,7 @@ export function AggregateTerminals() {
           tabId: tab.id,
           projectId: tab.projectId,
           projName: projName(tab.projectId),
+          projPath: projPath(tab.projectId),
           title: browserItems[paneId]?.title ?? msg.app.aggregate.fallbackBrowserTitle,
         });
       }
@@ -380,6 +419,7 @@ export function AggregateTerminals() {
         tabId: null,
         projectId: item.projectId,
         projName: projName(item.projectId),
+        projPath: projPath(item.projectId),
         title: item.title,
       });
     }
@@ -395,7 +435,7 @@ export function AggregateTerminals() {
       const slot = spread.get(c.projName);
       return { ...c, color: slot === undefined ? NO_COLOR : pal[slot] };
     });
-  }, [terminals, projects, byTerminal, sessionTitles, browserItems, browserTabIds, pal, slots, msg]);
+  }, [terminals, projects, homePath, byTerminal, sessionTitles, browserItems, browserTabIds, pal, slots, msg]);
 
   // 선택 집합 — 지난번에 숨긴 칸만 빼고 연다(initialSelection). 칸이 아직 없으면 생길 때 정한다(아래 효과).
   const [restored] = useState(readRestoredCells);
@@ -1526,14 +1566,14 @@ function ChipMenu({
       style={{
         left: Math.min(x, window.innerWidth - 220),
         // 하단 클램프 = 메뉴 실높이. 헤더 24.5 + 항목 7 × 31.5 + 구분선 2 × 8.67 + 패딩·테두리 9.3
-        // ≈ 271 → 8 단위 올림(PaneMenu와 같은 규칙). OpenCode 세션 항목이 붙어 6 → 7항목, Codex 세션으로 8항목(+32). max(0, …)은 창이 메뉴보다 낮을 때 top이
+        // ≈ 271 → 8 단위 올림(PaneMenu와 같은 규칙). OpenCode 세션 항목이 붙어 6 → 7항목, Codex 세션으로 8항목(+32), 경로 복사로 9항목(+32). max(0, …)은 창이 메뉴보다 낮을 때 top이
         // 음수가 되어 위쪽 항목이 잘리는 것을 막는다(별도 창은 창 크기 제한이 낮다).
         // ponytail: 항목이 또 늘면 ref 실측으로. 번역 항목(선택이 있을 때만)은 32px을 더 잡는다.
         top: Math.max(
           0,
           Math.min(
             y,
-            window.innerHeight - (onTranslate ? 344 : 312) - clipboardHeight,
+            window.innerHeight - (onTranslate ? 376 : 344) - clipboardHeight,
           ),
         ),
       }}
@@ -1551,6 +1591,13 @@ function ChipMenu({
           <TermClipboardItems termId={cell.id} selection={selection} run={run} />
           <div className="my-1 border-t border-edge" />
         </>
+      )}
+      {cell.projPath && !(cell.kind === "terminal" && cell.ssh) && (
+        <MenuItem
+          icon={<Copy size={14} />}
+          label={cell.kind === "terminal" && cell.home ? msg.app.aggregate.copyHomePath : msg.app.aggregate.copyProjectPath}
+          onClick={run(() => copyWithToast(cell.projPath, msg.folder.copyPathDone))}
+        />
       )}
       <MenuItem
         icon={shown ? <EyeOff size={14} /> : <Eye size={14} />}
@@ -2018,6 +2065,7 @@ function AggregateCell({
   const ref = useRef<HTMLDivElement>(null);
   const status = useAgentActivity((s) => s.byTerminal[meta.id]);
   const promptPanelOpen = usePromptHistory((s) => !!s.openPanels[meta.id]);
+  const exited = useTerminals((s) => s.paneStatus[meta.id] === "exited");
 
   useEffect(() => {
     let cancelled = false;
@@ -2066,8 +2114,27 @@ function AggregateCell({
         {/* 대기 중 회색 점·"· 터미널 n"은 뺐다 — 정보가 없었다(사용자 지적 2026-11-17). 그 자리에 모델·effort. */}
         {status && <StatusIcon status={status} />}
         {/* h-6 헤더라 14px — 16px은 빡빡하다(태스크 54). */}
-        <ProjectLogo projectId={meta.projectId} size={14} />
-        <span className="min-w-0 shrink truncate font-medium text-fg">{meta.projName}</span>
+        {/* 홈 탭은 프로젝트 폴더가 아니라 홈에서 뜬다 — 프로젝트 이름(칩 묶음용일 뿐)을 보이면 어디서 도는지 오해한다. */}
+        {meta.ssh ? (
+          <>
+            <Server size={12} className="shrink-0 text-accent" />
+            <span className="min-w-0 shrink truncate font-medium text-fg" title={msg.ssh.cell.headerTitle(meta.ssh.label)}>
+              {meta.ssh.label}
+            </span>
+          </>
+        ) : meta.home ? (
+          <>
+            <House size={12} className="shrink-0 text-accent" />
+            <span className="min-w-0 shrink truncate font-medium text-fg" title={meta.projPath}>
+              {meta.projPath || meta.title}
+            </span>
+          </>
+        ) : (
+          <>
+            <ProjectLogo projectId={meta.projectId} size={14} />
+            <span className="min-w-0 shrink truncate font-medium text-fg">{meta.projName}</span>
+          </>
+        )}
         <AgentModelChip termId={meta.id} />
         <SshChip termId={meta.id} />
         {/* 가운데 — 세션 제목(제목 버튼만 클릭 편집, 나머지 칸은 드래그 손잡이). */}
@@ -2101,9 +2168,29 @@ function AggregateCell({
       </div>
       {/* 본문: xterm + (켜져 있으면) 우측 프롬프트 컬럼. 패널이 여닫히면 host 크기가 변해
           위 ResizeObserver가 refit한다 — xterm 배선 추가 없이 크기가 따라온다. */}
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1">
         <div ref={ref} className="min-h-0 min-w-0 flex-1" />
         {promptPanelOpen && <PromptSidePanel termId={meta.id} />}
+        {/* 끝난 칸의 다시 시작 — 프로젝트 탭(TerminalPane)에만 있어서 모아보기에서는 끊긴 SSH 칸을 다시 붙일 길이 없었다
+            (2026-12-03 화면 확인에서 발견). 화면은 가리지 않는다: 왜 끝났는지(접속 거절·종료 코드)가 그 위에 적혀 있다. z-10: xterm 의 링크 캔버스(z-index 가 있다)가
+            버튼을 덮어 클릭이 먹지 않았다. */}
+        {exited && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-2 z-10 flex justify-center">
+            <button
+              data-agg-cell-restart
+              onClick={async () => {
+                // 옛 세션이 backend 에서 완전히 닫힌 뒤 새로 연다(TerminalPane 의 재시작과 같은 순서).
+                await disposeTerminal(meta.id);
+                await createTerminal({ id: meta.id, projectId: meta.projectId, fontSize, label: terminalLabel(meta.id) });
+                if (ref.current) attachTerminal(meta.id, ref.current);
+                useTerminals.getState().setPaneStatus(meta.id, "live");
+              }}
+              className="pointer-events-auto flex items-center gap-1.5 rounded border border-edge bg-panel px-3 py-1.5 text-[12px] text-fg-muted shadow-lg hover:bg-raised hover:text-fg"
+            >
+              <RotateCw size={13} /> {msg.git.terminalPane.processExited} · {msg.git.terminalPane.restart}
+            </button>
+          </div>
+        )}
       </div>
       <CellHandles
         canRight={canRight}

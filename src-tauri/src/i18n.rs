@@ -23,6 +23,7 @@ pub mod text_pccare_services;
 pub mod text_pccare_programs;
 pub mod text_pccare_tools;
 pub mod text_remote;
+pub mod text_ssh;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {

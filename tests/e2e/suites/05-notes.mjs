@@ -323,6 +323,21 @@ async function sortCategoryBlock({ cdp, r, fix }) {
     const backManual = await poll(domTitles, (v) => v === "ccc,aaa,bbb");
     r.check("수동으로 되돌리면 원래 순서", backManual === "ccc,aaa,bbb", backManual);
 
+    // ── 즐겨찾기는 어떤 정렬에서도 맨 위(사용자 요청 2026-12-03) — 표시만 바뀌고 정본 배열은 그대로다 ──
+    await cdp.invoke("set_memo_favorite", { projectId: fix.projectId, memoId: SORT_IDS.x, favorite: true });
+    await refreshNotes();
+    const pinnedManual = await poll(domTitles, (v) => v === "bbb,ccc,aaa");
+    r.check("즐겨찾기 — 수동 순서에서 맨 위로", pinnedManual === "bbb,ccc,aaa", pinnedManual);
+    await setSelect("data-memo-sort", "title");
+    const pinnedTitle = await poll(domTitles, (v) => v === "bbb,aaa,ccc");
+    r.check("즐겨찾기 — 제목순에서도 맨 위, 나머지는 가나다순", pinnedTitle === "bbb,aaa,ccc", pinnedTitle);
+    r.check("즐겨찾기 고정은 정본 배열을 건드리지 않음", (await storedTexts()) === "bbb,aaa,ccc");
+    await setSelect("data-memo-sort", "manual");
+    await cdp.invoke("set_memo_favorite", { projectId: fix.projectId, memoId: SORT_IDS.x, favorite: false });
+    await refreshNotes();
+    const unpinned = await poll(domTitles, (v) => v === "ccc,aaa,bbb");
+    r.check("즐겨찾기 해제 — 원래 자리로", unpinned === "ccc,aaa,bbb", unpinned);
+
     // ── 메모를 바꾼 직후의 편집기 ──
     // 편집기(CodeMirror)는 본문을 마운트 때 한 번만 읽는다. 앞 메모의 본문을 싣고 뜨면 한 글자만 쳐도
     // 그 본문이 이 메모를 덮는다 — 조용히 남의 메모를 지우는 결함이라 저장된 값으로 확인한다.

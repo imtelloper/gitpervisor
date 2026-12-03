@@ -202,6 +202,7 @@ pub fn add_memo(
         created_at: now.clone(),
         updated_at: now,
         category: normalize_memo_category(category),
+        favorite: false,
     };
     state
         .notes
@@ -265,6 +266,30 @@ pub fn set_memo_category(
     if let Some(m) = &result {
         refresh_memo_link(&app, &state, &project_id, m);
     }
+    Ok(result)
+}
+
+/// 메모 하나의 즐겨찾기 켜기·끄기. 없으면 null. `updated_at` 은 그대로 둔다.
+/// 링크 파일(메타 + 본문)에는 즐겨찾기가 들어가지 않아 refresh_memo_link 를 부르지 않는다.
+#[tauri::command]
+pub fn set_memo_favorite(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    project_id: String,
+    memo_id: String,
+    favorite: bool,
+) -> Result<Option<Memo>, IpcError> {
+    let result = {
+        let mut notes = state.notes.write().unwrap_or_else(|e| e.into_inner());
+        notes.get_mut(&project_id).and_then(|list| {
+            list.iter_mut().find(|m| m.id == memo_id).map(|m| {
+                m.favorite = favorite;
+                m.clone()
+            })
+        })
+    };
+    persist(&app, &state, &window)?;
     Ok(result)
 }
 
@@ -356,7 +381,22 @@ mod tests {
             created_at: "2026-11-24T00:00:00+00:00".into(),
             updated_at: "2026-11-24T00:00:00+00:00".into(),
             category: category.map(str::to_string),
+            favorite: false,
         }
+    }
+
+    #[test]
+    fn memo_favorite_key_is_omitted_when_off_and_defaults_false() {
+        let json = serde_json::to_value(memo("a", None)).unwrap();
+        assert!(json.get("favorite").is_none());
+        let mut on = memo("a", None);
+        on.favorite = true;
+        assert_eq!(serde_json::to_value(&on).unwrap()["favorite"], true);
+        let old: Memo = serde_json::from_str(
+            r#"{"id":"a","text":"","createdAt":"x","updatedAt":"x"}"#,
+        )
+        .unwrap();
+        assert!(!old.favorite);
     }
 
     #[test]

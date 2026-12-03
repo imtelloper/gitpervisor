@@ -1,4 +1,4 @@
-import { ImagePlus, Link, Plus, StickyNote, Tag, Trash2, X } from "lucide-react";
+import { ImagePlus, Link, Plus, Search, Star, StickyNote, Tag, Trash2, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { Components } from "react-markdown";
 
@@ -28,6 +28,7 @@ import {
   useRenameMemoCategory,
   useReorderMemos,
   useSetMemoCategory,
+  useSetMemoFavorite,
   useUpdateMemo,
 } from "../../queries";
 import { useUi } from "../../stores/ui";
@@ -96,6 +97,7 @@ export function MemoPanel({
   const updateMemo = useUpdateMemo();
   const deleteMemo = useDeleteMemo();
   const setMemoCategory = useSetMemoCategory();
+  const setMemoFavorite = useSetMemoFavorite();
   const renameMemoCategory = useRenameMemoCategory();
 
   // 배열 순서가 정본(notes.json Vec). add_memo가 push하므로 역순 = 새 메모가 위 — 이것이 "수동 순서"다.
@@ -105,6 +107,7 @@ export function MemoPanel({
     [notes, scopeId],
   );
   const categories = useMemo(() => memoCategories(scopeMemos), [scopeMemos]);
+  const favoriteCount = scopeMemos.filter((m) => m.favorite).length;
 
   const [sort, setSort] = useState<MemoSort>(() =>
     parseMemoSort(localStorage.getItem(MEMO_SORT_KEY)),
@@ -126,9 +129,11 @@ export function MemoPanel({
   }
   // 기억해 둔 카테고리가 사라졌으면(마지막 메모가 지워짐·다른 분류로 옮김) 전체로 본다. 저장값은 두어서
   // 그 카테고리가 다시 생기면 돌아온다.
+  // 즐겨찾기 필터도 같다 — 마지막 즐겨찾기를 해제하면 전체로 본다.
   const filter: MemoCategoryFilter =
-    storedFilter.kind === "category" &&
-    !categories.some((c) => c.name === storedFilter.name)
+    (storedFilter.kind === "category" &&
+      !categories.some((c) => c.name === storedFilter.name)) ||
+    (storedFilter.kind === "favorite" && favoriteCount === 0)
       ? { kind: "all" }
       : storedFilter;
 
@@ -148,10 +153,12 @@ export function MemoPanel({
     (pendingAdd?.id === activeId ? pendingAdd : null) ??
     visibleMemos(scopeMemos, { sort, filter })[0] ??
     null;
-  const memos = visibleMemos(scopeMemos, { sort, filter, keepId: active?.id });
+  // 검색어는 기억하지 않는다 — 다시 열었을 때 걸러진 목록을 "메모가 사라졌다"로 읽기 쉽다.
+  const [query, setQuery] = useState("");
+  const memos = visibleMemos(scopeMemos, { sort, filter, query, keepId: active?.id });
   // 순서 바꾸기는 수동 순서 + 전체일 때만. 정렬된 표시 순서를 reorder_memos 로 보내면 그게 정본이 되고,
   // 필터로 빠진 메모는 "목록에 없는 id" 취급을 받아 꼬리로 밀린다(notes.rs).
-  const canDragReorder = sort === "manual" && filter.kind === "all";
+  const canDragReorder = sort === "manual" && filter.kind === "all" && !query.trim();
 
   const palette = useAppliedProjectPalette();
   const categorySlots = useMemo(
@@ -517,8 +524,36 @@ export function MemoPanel({
         </div>
 
         <div className="flex items-center gap-1 border-b border-edge px-2 py-1.5">
-          {/* 카테고리가 하나도 없으면 고를 것이 없다 — 정렬만 보인다. */}
-          {categories.length > 0 && (
+          <Search size={12} className="shrink-0 text-fg-dim" />
+          <input
+            data-memo-search
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              // 패널의 Esc(닫기)보다 먼저 — 검색어가 있으면 그것만 지운다.
+              if (e.key === "Escape" && query) {
+                e.stopPropagation();
+                setQuery("");
+              }
+            }}
+            placeholder={t.searchPlaceholder}
+            className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-fg-dim"
+          />
+          {query && (
+            <button
+              onClick={() => setQuery("")}
+              title={t.searchClear}
+              aria-label={t.searchClear}
+              className="shrink-0 rounded p-0.5 text-fg-dim hover:text-fg"
+            >
+              <X size={11} />
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 border-b border-edge px-2 py-1.5">
+          {/* 카테고리도 즐겨찾기도 없으면 고를 것이 없다 — 정렬만 보인다. */}
+          {(categories.length > 0 || favoriteCount > 0) && (
             <select
               data-memo-filter
               value={memoFilterValue(filter)}
@@ -527,6 +562,11 @@ export function MemoPanel({
               className={`min-w-0 flex-1 ${selectClass}`}
             >
               <option value="all">{t.filterAll(scopeMemos.length)}</option>
+              {favoriteCount > 0 && (
+                <option value={memoFilterValue({ kind: "favorite" })}>
+                  {t.filterFavorite(favoriteCount)}
+                </option>
+              )}
               <option value="none">
                 {t.filterUncategorized(scopeMemos.filter((m) => !m.category).length)}
               </option>
@@ -573,8 +613,11 @@ export function MemoPanel({
                   className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-accent"
                 />
               )}
-              <div className="truncate text-[13px] text-fg">
-                {memoTitle(m.text, t.untitledMemo)}
+              <div className="flex items-center gap-1 text-[13px] text-fg">
+                <span className="min-w-0 flex-1 truncate">{memoTitle(m.text, t.untitledMemo)}</span>
+                {m.favorite && (
+                  <Star aria-hidden size={11} fill="currentColor" className="shrink-0 text-accent" />
+                )}
               </div>
               <div className="mt-0.5 flex items-center gap-1 text-[11px] text-fg-dim">
                 {m.category && (
@@ -605,7 +648,7 @@ export function MemoPanel({
               className="fixed z-[60] w-56"
               style={{
                 left: Math.max(0, Math.min(rowMenu.x, window.innerWidth - 232)),
-                top: Math.max(0, Math.min(rowMenu.y, window.innerHeight - (rowMenu.mode === "category" ? 270 : 110))),
+                top: Math.max(0, Math.min(rowMenu.y, window.innerHeight - (rowMenu.mode === "category" ? 270 : 140))),
               }}
               onContextMenu={(e) => e.preventDefault()}
             >
@@ -615,6 +658,18 @@ export function MemoPanel({
                     icon={<Tag size={14} />}
                     label={t.rowMenuSetCategory}
                     onClick={() => setRowMenu({ ...rowMenu, mode: "category" })}
+                  />
+                  <MenuItem
+                    icon={<Star size={14} />}
+                    label={rowMenuMemo.favorite ? t.rowMenuRemoveFavorite : t.rowMenuAddFavorite}
+                    onClick={() => {
+                      setMemoFavorite.mutate({
+                        projectId: scopeId,
+                        memoId: rowMenu.id,
+                        favorite: !rowMenuMemo.favorite,
+                      });
+                      setRowMenu(null);
+                    }}
                   />
                   <MenuItem
                     icon={<Link size={14} />}
@@ -657,6 +712,8 @@ export function MemoPanel({
                   <br />
                   {t.emptyListLine2}
                 </>
+              ) : query.trim() ? (
+                t.emptySearchResult
               ) : (
                 t.emptyFilteredList
               )}
@@ -713,6 +770,27 @@ export function MemoPanel({
                 />
               )}
             </span>
+          )}
+          {active && (
+            <button
+              data-memo-favorite
+              // 포커스를 뺏지 않는다 — MD 모드에서는 blur 가 편집기를 렌더 뷰로 되돌린다.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() =>
+                setMemoFavorite.mutate({
+                  projectId: scopeId,
+                  memoId: active.id,
+                  favorite: !active.favorite,
+                })
+              }
+              aria-pressed={!!active.favorite}
+              title={active.favorite ? t.favoriteRemoveTitle : t.favoriteAddTitle}
+              className={`rounded p-1 hover:bg-raised ${
+                active.favorite ? "text-accent" : "text-fg-dim hover:text-fg"
+              }`}
+            >
+              <Star size={14} fill={active.favorite ? "currentColor" : "none"} />
+            </button>
           )}
           {active && (
             <button

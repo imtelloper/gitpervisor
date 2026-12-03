@@ -39,6 +39,7 @@ mod remote_viewer_menu;
 mod report;
 mod state;
 mod stt;
+mod ssh;
 mod sysinfo_static;
 mod text;
 mod tools;
@@ -1542,6 +1543,7 @@ pub fn run() {
             commands::delete_memo,
             commands::reorder_memos,
             commands::set_memo_category,
+            commands::set_memo_favorite,
             commands::rename_memo_category,
             commands::write_memo_link,
             commands::note_image_put,
@@ -1666,6 +1668,10 @@ pub fn run() {
             claude_resume::agent_resume_forget,
             claude_term_model::agent_term_models,
             term_ssh::term_ssh_sessions,
+            commands::ssh_hosts_list,
+            commands::ssh_host_save,
+            commands::ssh_host_delete,
+            commands::ssh_config_import_candidates,
             db::db_list_connections,
             db::db_save_connection,
             db::db_delete_connection,
@@ -2327,6 +2333,11 @@ mod tests {
             ("claude_resume.rs", "agent_resume_forget"),
             ("claude_term_model.rs", "agent_term_models"),
             ("commands/terminal.rs", "term_paste"),
+            // SSH 호스트 목록 — 디스크 읽기·원자적 쓰기, ~/.ssh/config 읽기.
+            ("commands/ssh.rs", "ssh_hosts_list"),
+            ("commands/ssh.rs", "ssh_host_save"),
+            ("commands/ssh.rs", "ssh_host_delete"),
+            ("commands/ssh.rs", "ssh_config_import_candidates"),
             ("proc_icons.rs", "get_process_icons"),
             ("notifications.rs", "notify_os"),
             ("commands/ocr.rs", "ocr_image"),

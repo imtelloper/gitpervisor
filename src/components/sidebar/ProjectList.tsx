@@ -11,6 +11,8 @@ import {
   FolderSync,
   HardDrive,
   History,
+  ChevronDown,
+  ChevronRight,
   ImageOff,
   Palette,
   Plus,
@@ -62,6 +64,17 @@ interface ProjectTagGroup {
 }
 
 /** 첫 태그로 묶는다 — 묶음은 태그 이름순, 태그 없음은 맨 아래, 묶음 안은 들어온 순서 그대로. */
+const COLLAPSED_PROJECT_TAGS_KEY = "gp:project-tag-collapsed";
+function loadCollapsedProjectTags(): ReadonlySet<string> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(COLLAPSED_PROJECT_TAGS_KEY) ?? "[]");
+    return new Set(Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : []);
+  } catch {
+    // 손상된 저장값은 "전부 펼침"으로 — 접힘 상태는 잃어도 되는 화면 취향이다.
+    return new Set();
+  }
+}
+
 function groupProjectsByFirstTag(list: Project[]): ProjectTagGroup[] {
   const byTag = new Map<string, Project[]>();
   const untagged: Project[] = [];
@@ -183,10 +196,23 @@ export function ProjectList() {
     () => (groupByTag ? groupProjectsByFirstTag(orderedProjects) : null),
     [groupByTag, orderedProjects],
   );
-  // 화면에 보이는 순서 그대로 — Ctrl+Shift+↑/↓ 이동이 묶음 순서를 따라가야 한다.
+  // 접어 둔 태그 묶음 — 이름으로 기억한다(태그 없음 묶음은 ""). 사라진 태그 이름이 남아도 해가 없어 정리하지 않는다.
+  const [collapsedTags, setCollapsedTags] = useState<ReadonlySet<string>>(loadCollapsedProjectTags);
+  const toggleTagCollapsed = (key: string) =>
+    setCollapsedTags((cur) => {
+      const next = new Set(cur);
+      if (!next.delete(key)) next.add(key);
+      localStorage.setItem(COLLAPSED_PROJECT_TAGS_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  // 화면에 보이는 순서 그대로 — Ctrl+Shift+↑/↓ 이동이 묶음 순서를 따라가야 한다. 접힌 묶음은 건너뛴다
+  // (보이지 않는 프로젝트로 선택이 넘어가면 어디로 갔는지 알 수 없다).
   const displayedProjects = useMemo(
-    () => (tagGroups ? tagGroups.flatMap((g) => g.projects) : orderedProjects),
-    [tagGroups, orderedProjects],
+    () =>
+      tagGroups
+        ? tagGroups.filter((g) => !collapsedTags.has(g.tag ?? "")).flatMap((g) => g.projects)
+        : orderedProjects,
+    [tagGroups, orderedProjects, collapsedTags],
   );
 
   // ── 드래그 순서 정렬 (포인터 기반) ──
@@ -507,17 +533,36 @@ export function ProjectList() {
       </div>
 
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto">
-        {(tagGroups ?? [{ tag: null, projects: orderedProjects }]).map((g) => (
+        {(tagGroups ?? [{ tag: null, projects: orderedProjects }]).map((g) => {
+          const collapsed = tagGroups !== null && collapsedTags.has(g.tag ?? "");
+          // 접힌 묶음 안에 지금 프로젝트가 있으면 머리글이 그것을 알린다 — 선택이 화면에서 사라진 것처럼 보이지 않게.
+          const hidesSelected = collapsed && g.projects.some((p) => p.id === selectedProjectId);
+          return (
           <div key={g.tag ?? ""}>
             {tagGroups && (
-              <div className="flex items-center gap-1 px-3 pb-0.5 pt-2 text-[11px] font-semibold text-fg-dim">
+              <button
+                type="button"
+                data-project-tag-group={g.tag ?? ""}
+                aria-expanded={!collapsed}
+                onClick={() => toggleTagCollapsed(g.tag ?? "")}
+                className={`mt-1 flex w-full items-center gap-1 px-2 py-1 text-start text-[11px] font-semibold hover:bg-raised hover:text-fg ${
+                  hidesSelected ? "text-accent" : "text-fg-dim"
+                }`}
+              >
+                {collapsed ? (
+                  <ChevronRight size={12} className="shrink-0" />
+                ) : (
+                  <ChevronDown size={12} className="shrink-0" />
+                )}
                 <Tag size={11} className="shrink-0" />
-                <span className="truncate">
+                <span className="min-w-0 truncate">
                   {g.tag ?? msg.shell.projectList.untaggedGroup}
                 </span>
-              </div>
+                {/* 접혔을 때 무엇이 숨었는지의 단서 — 펼친 상태에서도 같은 자리에 둬 머리글이 흔들리지 않는다. */}
+                <span className="ms-auto shrink-0 ps-2 font-normal tabular-nums">{g.projects.length}</span>
+              </button>
             )}
-            {g.projects.map((p) => (
+            {!collapsed && g.projects.map((p) => (
               <ProjectItem
                 key={p.id}
                 project={p}
@@ -537,7 +582,8 @@ export function ProjectList() {
               />
             ))}
           </div>
-        ))}
+          );
+        })}
         {/* 맨 끝에 삽입할 때의 표시선 */}
         {dragId && overId === null && (
           <div className="mx-2 h-0.5 bg-accent" />

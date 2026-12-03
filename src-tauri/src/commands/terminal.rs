@@ -354,44 +354,61 @@ pub fn term_open(
     // 모아보기 "+ → 홈": 프로젝트 대신 사용자 홈에서 셸을 띄운다. 경로를 받지 않고 여기서 정한다
     // — 프런트가 임의 폴더를 넘길 수 있는 IPC 를 만들지 않으려고.
     home: Option<bool>,
+    // SSH 탭(DOCS/ssh-manager-design.md S-K2): 셸 대신 내장 SSH 세션을 띄운다. 저장된 호스트 id 만 받는다 — 주소·키 경로는
+    // Rust 가 저장 파일에서 읽는다(S-K7, 임의 주소로 접속시키는 IPC 를 만들지 않는다).
+    ssh_host_id: Option<String>,
     on_data: Channel<Response>,
 ) -> Result<TermOpened, IpcError> {
-    let path = if home == Some(true) {
-        crate::claude_usage::home_dir().ok_or_else(|| {
-            IpcError::new(ErrorCode::NotFound, crate::i18n::text_db::report_home_dir_not_found())
-        })?
-    } else {
-        project_path(&state, &project_id)?
+    let size = PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
     };
-    if !path.is_dir() {
-        return Err(IpcError::new(
-            ErrorCode::NotFound,
-            text_git_net::project_path_not_found(),
-        ));
-    }
-
-    // 셸 선택·실행은 shell.rs — 후보를 사전 검사·시간 제한으로 시도하고 막히면 다음 후보로 내려간다
-    // (TERM/COLORTERM 명시 설정도 거기서 한다).
-    let configured = state
-        .settings
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .terminal_shell
-        .clone();
-    let shell::Opened {
-        master,
-        child,
-        program: shell,
-    } = shell::open(
-        configured.as_deref(),
-        &path,
-        PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
+    // 갈리는 곳은 여기 하나다 — SshPty 가 MasterPty·Child 를 구현하므로 아래 세션·리더·펌프는 그대로 쓴다.
+    // pid: SSH 세션은 프로세스가 없어 세션마다 다른 음수를 받는다(ssh_terminal.rs SSH_PTY_NEXT_PID).
+    let (
+        shell::Opened {
+            master,
+            child,
+            program: shell,
         },
-    )?;
+        ssh_pid,
+    ) = if let Some(host_id) = ssh_host_id.as_deref() {
+        let o = crate::ssh::ssh_terminal::ssh_pty_open_saved(&app, host_id, size)?;
+        (
+            shell::Opened {
+                master: o.master,
+                child: o.child,
+                program: o.program,
+            },
+            Some(o.pid),
+        )
+    } else {
+        let path = if home == Some(true) {
+            crate::claude_usage::home_dir().ok_or_else(|| {
+                IpcError::new(ErrorCode::NotFound, crate::i18n::text_db::report_home_dir_not_found())
+            })?
+        } else {
+            project_path(&state, &project_id)?
+        };
+        if !path.is_dir() {
+            return Err(IpcError::new(
+                ErrorCode::NotFound,
+                text_git_net::project_path_not_found(),
+            ));
+        }
+
+        // 셸 선택·실행은 shell.rs — 후보를 사전 검사·시간 제한으로 시도하고 막히면 다음 후보로 내려간다
+        // (TERM/COLORTERM 명시 설정도 거기서 한다).
+        let configured = state
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal_shell
+            .clone();
+        (shell::open(configured.as_deref(), &path, size)?, None)
+    };
 
     let mut reader = master
         .try_clone_reader()
@@ -400,7 +417,7 @@ pub fn term_open(
         .take_writer()
         .map_err(|e| IpcError::new(ErrorCode::Io, text_git_net::pty_writer_create_failed(e)))?;
 
-    let pid = i32::try_from(child.process_id().unwrap_or(0)).unwrap_or(0);
+    let pid = ssh_pid.unwrap_or_else(|| i32::try_from(child.process_id().unwrap_or(0)).unwrap_or(0));
     // 새 셸·ConPTY 호스트를 30초 주기 스윕까지 Normal로 두지 않는다(process_priority 머리 주석).
     #[cfg(windows)]
     crate::process_priority::sweep_now();

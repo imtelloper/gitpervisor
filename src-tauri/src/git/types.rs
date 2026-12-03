@@ -427,6 +427,9 @@ pub struct Memo {
     /// 고유값에서 도출한다 — 그래서 빈 카테고리는 존재할 수 없다(DOCS/memo-todo-category-image-design.md §2.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// 즐겨찾기. 꺼진 메모는 키를 쓰지 않아 기존 notes.json 과 똑같이 남는다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 /// 할 일 한 줄(전역 목록 하나, todos.json). **날짜 필드가 없다** — "오늘 목록"은 프런트가

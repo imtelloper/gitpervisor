@@ -9,6 +9,7 @@ export const MEMO_SORTS: readonly MemoSort[] = ["manual", "updated", "created", 
 
 export type MemoCategoryFilter =
   | { kind: "all" }
+  | { kind: "favorite" }
   | { kind: "uncategorized" }
   | { kind: "category"; name: string };
 
@@ -29,10 +30,12 @@ export function parseMemoSort(raw: string | null): MemoSort {
  */
 export function memoFilterValue(f: MemoCategoryFilter): string {
   if (f.kind === "all") return "all";
+  if (f.kind === "favorite") return "fav";
   if (f.kind === "uncategorized") return "none";
   return `c:${f.name}`;
 }
 export function parseMemoFilter(raw: string | null): MemoCategoryFilter {
+  if (raw === "fav") return { kind: "favorite" };
   if (raw === "none") return { kind: "uncategorized" };
   if (raw?.startsWith("c:") && raw.length > 2) return { kind: "category", name: raw.slice(2) };
   return { kind: "all" };
@@ -51,6 +54,7 @@ export function memoCategories(memos: Memo[]): { name: string; count: number }[]
 
 function matchesMemoFilter(m: Memo, f: MemoCategoryFilter): boolean {
   if (f.kind === "all") return true;
+  if (f.kind === "favorite") return !!m.favorite;
   if (f.kind === "uncategorized") return !m.category;
   return m.category === f.name;
 }
@@ -61,16 +65,27 @@ const timeOf = (iso: string) => Date.parse(iso) || 0;
 /**
  * 화면에 보일 메모 목록.
  * - `memos` 는 **수동 순서**(정본 배열의 역순 — 새 메모가 위)로 받는다. "manual" 은 그 순서 그대로다.
+ * - `query` 는 본문 전체에서 대소문자 무시로 찾는다(제목도 본문의 첫 줄이라 함께 걸린다).
  * - `keepId` 는 필터에 안 맞아도 남길 메모(활성 메모)다. 치던 메모가 필터나 카테고리 변경으로 목록에서
  *   사라지면 다른 메모로 넘어가면서 마지막 입력이 저장 없이 버려진다.
  * - 정렬은 안정이라 같은 값끼리는 수동 순서를 따른다.
+ * - **즐겨찾기는 어떤 정렬에서도 맨 위에 모인다**(그 안의 순서와 나머지의 순서는 고른 정렬 그대로).
  */
 export function visibleMemos(
   memos: Memo[],
-  opts: { sort: MemoSort; filter: MemoCategoryFilter; keepId?: string | null },
+  opts: { sort: MemoSort; filter: MemoCategoryFilter; query?: string; keepId?: string | null },
 ): Memo[] {
-  const shown = memos.filter((m) => m.id === opts.keepId || matchesMemoFilter(m, opts.filter));
-  switch (opts.sort) {
+  const q = opts.query?.trim().toLowerCase() ?? "";
+  const shown = memos.filter(
+    (m) =>
+      m.id === opts.keepId ||
+      (matchesMemoFilter(m, opts.filter) && (!q || m.text.toLowerCase().includes(q))),
+  );
+  return pinFavoriteMemos(sortMemos(shown, opts.sort));
+}
+
+function sortMemos(shown: Memo[], sort: MemoSort): Memo[] {
+  switch (sort) {
     case "manual":
       return shown;
     case "updated":
@@ -82,8 +97,12 @@ export function visibleMemos(
         memoTitle(a.text, "").localeCompare(memoTitle(b.text, ""), "ko"),
       );
     default: {
-      const unreachable: never = opts.sort;
+      const unreachable: never = sort;
       return unreachable;
     }
   }
+}
+
+function pinFavoriteMemos(list: Memo[]): Memo[] {
+  return [...list.filter((m) => m.favorite), ...list.filter((m) => !m.favorite)];
 }

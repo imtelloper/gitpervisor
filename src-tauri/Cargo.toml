@@ -62,6 +62,12 @@ memchr = "2"
 futures = "0.3.32"
 notify-debouncer-full = "0.7.0"
 portable-pty = "0.8.1"
+# 내장 SSH 클라이언트(DOCS/ssh-manager-design.md S-K1). 암호 백엔드는 ring — 기본 피처의 aws-lc-rs 를 끈다(S-K9).
+# rsa: RSA 사용자 키 · 호스트 키. flate2: zlib 압축(이미 트리에 있다). 서버 모듈은 피처 없이 늘 컴파일된다(테스트 안 서버가 쓴다).
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+# SSH 세션이 portable-pty 의 `MasterPty` 를 구현하려면 그 오류 타입(anyhow::Error)을 이름으로 써야 한다(ssh/ssh_terminal.rs).
+# portable-pty 가 이미 같은 1.x 를 트리에 둔다.
+anyhow = "1"
 # MCP `read_terminal` — 출력 꼬리를 읽을 때만 화면으로 다시 그린다(DOCS/mcp-server-design.md §5.1).
 vt100 = "0.16"
 sysinfo = "0.33"
@@ -225,6 +231,11 @@ strip = true
 
 # 원격 도우미의 OpenH264(C 소스 · BGRA → YUV 변환의 SIMD 크레이트)는 디버그 최적화 0 이면 1280x720 한 장에 약 110ms 다(실측) —
 # dev 앱 · e2e 74 의 가짜 모드(디버그 빌드)가 초당 9장밖에 못 낸다. 이 넷만 최적화하면 약 17ms 다.
+[profile.dev.package."*"]
+# 외부 의존성(워크스페이스 밖 전부)은 디버그 정보 없이 빌드한다 — target 이 6개월에 209GB 까지 불었다(2026-12-03). 앱 본체와
+# 원격 크레이트는 그대로라 우리 코드의 디버깅·패닉 줄 번호는 남고, 의존성 프레임의 줄 번호만 빠진다. 실측: 비운 target 에서 `cargo test --lib` 한 번 뒤 7.4GB → 5.3GB.
+debug = false
+
 [profile.dev.package.openh264-sys2]
 opt-level = 3
 # 이 PC 의 NASM 3.02 는 `-g` 를 주면 OpenH264 어셈블리 23개 중 11개에서 segfault 한다(2026-12-02 실측). nasm-rs 는 빌드 스크립트의
