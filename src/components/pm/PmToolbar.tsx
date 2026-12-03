@@ -63,7 +63,11 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
   const setQuickAddFirst = usePm((s) => s.setQuickAddFirst);
   const [menu, setMenu] = useState<{ kind: PmToolbarMenu; at: PmMenuAt } | null>(null);
   const config = view.config;
-  const update = (patch: Partial<PmViewConfig>) =>
+  // 캘린더는 그룹 · 하위 작업 · 정렬을 안 쓴다(날짜가 자리를 정하고, 하위 작업도 독립 항목이다).
+  const calendar = view.kind === "calendar";
+  // 간트는 늘 트리라 그룹 · 하위 작업이 뜻이 없다. 정렬은 형제 순서로 쓴다.
+  const gantt = view.kind === "gantt";
+  const update =(patch: Partial<PmViewConfig>) =>
     void actions.saveView(project.id, { ...view, config: { ...config, ...patch } });
   const open = (kind: PmToolbarMenu) => (e: React.MouseEvent<HTMLElement>) =>
     setMenu({ kind, at: menuAtElement(e.currentTarget) });
@@ -83,17 +87,23 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
 
   return (
     <div data-gpv="pm-toolbar" className="flex h-9 shrink-0 items-center gap-1 border-b border-edge px-3">
-      <PmToolbarButton onClick={open("group")} changed={groupBy !== "status"}>
-        <Layers size={13} /> {groupBy !== "status" ? t.groupValue(groupName) : t.group}
-      </PmToolbarButton>
-      <PmToolbarButton onClick={open("subtasks")} changed={config.subtasks !== "nested"}>
-        <ListTree size={13} />
-        {config.subtasks !== "nested" ? t.subtasksValue(t.subtaskModes[config.subtasks]) : t.subtasks}
-      </PmToolbarButton>
-      <PmToolbarButton onClick={open("sort")} changed={sortKey !== undefined} title={t.sortHint}>
-        <ArrowDownUp size={13} />
-        {sortKey ? t.sortValue(pmSortFieldName(msg, sortKey.field), sortKey.dir === "desc") : t.sort}
-      </PmToolbarButton>
+      {!calendar && !gantt && (
+        <>
+          <PmToolbarButton onClick={open("group")} changed={groupBy !== "status"}>
+            <Layers size={13} /> {groupBy !== "status" ? t.groupValue(groupName) : t.group}
+          </PmToolbarButton>
+          <PmToolbarButton onClick={open("subtasks")} changed={config.subtasks !== "nested"}>
+            <ListTree size={13} />
+            {config.subtasks !== "nested" ? t.subtasksValue(t.subtaskModes[config.subtasks]) : t.subtasks}
+          </PmToolbarButton>
+        </>
+      )}
+      {!calendar && (
+        <PmToolbarButton onClick={open("sort")} changed={sortKey !== undefined} title={t.sortHint}>
+          <ArrowDownUp size={13} />
+          {sortKey ? t.sortValue(pmSortFieldName(msg, sortKey.field), sortKey.dir === "desc") : t.sort}
+        </PmToolbarButton>
+      )}
       <PmToolbarButton data-gpv="pm-filter-button" onClick={open("filter")} changed={rules.length > 0}>
         <Filter size={13} /> {rules.length > 0 ? t.filterCount(rules.length) : t.filter}
       </PmToolbarButton>
@@ -135,7 +145,7 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
       <button
         onClick={() => setQuickAddFirst(true)}
         disabled={addDisabled}
-        title={t.addTaskTitle}
+        title={calendar ? msg.pm.calendar.addTaskTitle : t.addTaskTitle}
         className="flex items-center gap-1 rounded bg-accent px-2 py-1 text-[12px] font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
       >
         <Plus size={13} /> {t.addTask}

@@ -1,17 +1,19 @@
-import { FolderKanban, Kanban, List, Pencil, Plus, SearchX, Trash2 } from "lucide-react";
+import { CalendarDays, ChartGantt, FolderKanban, Kanban, List, Pencil, Plus, SearchX, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage } from "../../lib/ipc";
 import { pmTodayLocal } from "../../lib/pm-dates";
 import type { PmProject, PmView, PmViewKind } from "../../lib/pm-types";
-import { pmDefaultViewConfig, pmFilterTasks, pmNextViewName } from "../../lib/pm-view-engine";
+import { pmDefaultViewConfig, pmFilterTasks, pmNextViewName, pmSortTasks } from "../../lib/pm-view-engine";
 import { usePmActions, usePmProject, usePmProjects } from "../../queries";
 import { usePm } from "../../stores/pm";
 import { useUi } from "../../stores/ui";
 import { EmptyState } from "../common/EmptyState";
 import { PmMenu, PmMenuItem, type PmMenuAt } from "./pm-fields";
 import { PmBoardView } from "./PmBoardView";
+import { PmCalendarView } from "./PmCalendarView";
+import { PmGanttView } from "./PmGanttView";
 import { PmRowsView } from "./PmRowsView";
 import { PmSidebar } from "./PmSidebar";
 import { PmTaskDetail } from "./PmTaskDetail";
@@ -137,6 +139,24 @@ function PmProjectBody({ project }: { project: PmProject }) {
       />
     );
   else if (board) body = <PmBoardView project={project} view={view} />;
+  else if (view.kind === "calendar")
+    // 캘린더에는 계층이 없다 — 하위 작업도 독립 항목으로 넘긴다.
+    body = (
+      <PmCalendarView
+        project={project}
+        tasks={pmFilterTasks(project, { ...view.config, subtasks: "flat" }, search, pmTodayLocal())}
+        view={view}
+      />
+    );
+  else if (view.kind === "gantt")
+    // 간트는 늘 트리로 그린다(하위 작업 버튼을 숨긴다) — 하위 작업을 포함해 넘기고, 형제 순서는 정렬 설정을 따른다.
+    body = (
+      <PmGanttView
+        project={project}
+        tasks={pmSortTasks(project, pmFilterTasks(project, { ...view.config, subtasks: "nested" }, search, pmTodayLocal()), view.config.sort)}
+        view={view}
+      />
+    );
   else body = <PmRowsView project={project} view={view} />;
 
   return (
@@ -167,7 +187,7 @@ function PmProjectBody({ project }: { project: PmProject }) {
 }
 
 /** 툴바 [＋] 메뉴에 넣는 종류 — 캘린더 · 간트 · 표는 렌더러가 생기는 단계(3~5)에 더한다. */
-const PM_ADDABLE_VIEW_KINDS = ["list", "board"] as const;
+const PM_ADDABLE_VIEW_KINDS = ["list", "board", "calendar", "gantt"] as const;
 
 /** 뷰 탭 — 클릭 = 고르기, 더블클릭 = 이름 바꾸기, 우클릭 = 메뉴(이름 · 종류 · 삭제), 끝의 [＋] = 새 뷰. 탭 순서 드래그는 없다. */
 function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: string | null }) {
@@ -230,7 +250,15 @@ function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: s
               v.id === selectedId ? "bg-selection font-semibold text-accent" : "text-fg-dim hover:bg-raised hover:text-fg"
             }`}
           >
-            {v.kind === "board" ? <Kanban size={12} /> : <List size={12} />}
+            {v.kind === "board" ? (
+              <Kanban size={12} />
+            ) : v.kind === "calendar" ? (
+              <CalendarDays size={12} />
+            ) : v.kind === "gantt" ? (
+              <ChartGantt size={12} />
+            ) : (
+              <List size={12} />
+            )}
             {v.name}
           </button>
         ),
@@ -258,7 +286,16 @@ function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: s
                 addView(k);
               }}
             >
-              {k === "board" ? <Kanban size={13} /> : <List size={13} />} {msg.pm.views.kindNames[k]}
+              {k === "board" ? (
+                <Kanban size={13} />
+              ) : k === "calendar" ? (
+                <CalendarDays size={13} />
+              ) : k === "gantt" ? (
+                <ChartGantt size={13} />
+              ) : (
+                <List size={13} />
+              )}{" "}
+              {msg.pm.views.kindNames[k]}
             </PmMenuItem>
           ))}
         </PmMenu>

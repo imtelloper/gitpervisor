@@ -374,6 +374,9 @@ export function pmSwallowNextClick(): void {
 /** 드래그 중에는 글자 선택이 따라 늘어나지 않게 — useDragSize 와 같은 처리. */
 export function pmSetDragSelecting(dragging: boolean): void {
   document.body.style.userSelect = dragging ? "none" : "";
+  // 누른 순간(임계 거리 전)에 이미 잡힌 선택 시작점을 버린다 — 안 버리면 놓은 뒤 카드가 옮겨 그려지면서
+  // 시작점~놓은 자리 사이의 글자가 통째로 선택된 채 남는다(보드에서 열을 건너 끌 때 실제로 그랬다).
+  if (dragging) window.getSelection()?.removeAllRanges();
 }
 
 /** 드래그로 보지 않는 손떨림 — 이보다 덜 움직이면 클릭이다. */

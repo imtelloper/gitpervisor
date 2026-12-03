@@ -24,6 +24,38 @@ export function pmResolveDateToken(token: string, today: string): string | null 
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
 }
 
+/** "YYYY-MM-DD" 의 UTC 자정 — Intl 로 표시할 때는 timeZone "UTC" 와 짝지어 쓴다. */
+export function pmYmdToUtcMs(ymd: string): number {
+  return Date.UTC(Number(ymd.slice(0, 4)), Number(ymd.slice(5, 7)) - 1, Number(ymd.slice(8, 10)));
+}
+
+function pmUtcMsToYmd(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+/** "YYYY-MM-DD" 에서 n 일 뒤(음수면 앞). */
+export function pmAddDays(ymd: string, n: number): string {
+  return pmUtcMsToYmd(pmYmdToUtcMs(ymd) + n * 86_400_000);
+}
+
+/** a → b 일수(b 가 뒤면 양수). */
+export function pmDiffDays(a: string, b: string): number {
+  return Math.round((pmYmdToUtcMs(b) - pmYmdToUtcMs(a)) / 86_400_000);
+}
+
+/** 요일 0(일)~6(토). */
+export function pmWeekday(ymd: string): number {
+  return new Date(pmYmdToUtcMs(ymd)).getUTCDay();
+}
+
+/** ymd 가 든 달의 1일에서 n 달 뒤의 1일(캘린더 ◀ ▶). */
+export function pmMonthShift(ymd: string, n: number): string {
+  const total = Number(ymd.slice(0, 4)) * 12 + Number(ymd.slice(5, 7)) - 1 + n;
+  const y = Math.floor(total / 12);
+  return `${y}-${pad2(total - y * 12 + 1)}-01`;
+}
+
 /** 마감일이 오늘보다 앞서면 기한 지남. 오늘 마감은 아직 지나지 않았다. */
 export function pmIsOverdue(due: string | null, today: string): boolean {
   return due !== null && due < today;

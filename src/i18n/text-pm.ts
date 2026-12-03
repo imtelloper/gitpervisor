@@ -215,6 +215,23 @@ const ko = {
     addStatus: "상태 추가",
     addStatusPlaceholder: "상태 이름 — Enter",
   },
+  calendar: {
+    today: "오늘",
+    prev: "이전",
+    next: "다음",
+    modes: { month: "월", week: "주" },
+    sideToggle: "일정 없음 · 기한 지남 패널 접기 · 펼치기",
+    unscheduled: "일정 없음",
+    overdue: "기한 지남",
+    sideEmpty: "없음",
+    sideItemHint: "클릭: 상세 · 날짜 칸으로 끌기: 그 날을 마감일로",
+    more: (n: number) => `+${n}`,
+    moreTitle: (n: number) => `${n}개 더 — 이 날의 작업 모두 보기`,
+    dayHint: "클릭: 이 날 마감인 작업 추가",
+    addPlaceholder: "작업 제목 — Enter",
+    addTaskTitle: "오늘 마감인 작업 추가",
+  },
+  overdueBadgeTitle: (n: number) => `기한 지난 작업 ${n}개`,
   statuses: {
     rename: "이름 바꾸기",
     renameTitle: "상태 이름 바꾸기",
@@ -234,6 +251,24 @@ const ko = {
         ? `"${name}" 상태를 삭제할까요? 작업 ${count}개는 '${target}' 상태로 옮겨집니다.`
         : `"${name}" 상태를 삭제할까요?`,
     deleteConfirm: "삭제",
+  },
+  gantt: {
+    today: "오늘",
+    todayTitle: "오늘 선이 보이게 스크롤",
+    scaleTitle: "눈금",
+    scales: { day: "일", week: "주", month: "월" },
+    taskColumn: "작업",
+    barTitle: (start: string, end: string, days: number) =>
+      `${start} → ${end} · ${days}일 — 가운데를 끌면 이동, 양끝을 끌면 길이 조절`,
+    summaryTitle: (start: string, end: string, days: number) =>
+      `하위 작업 포함 ${start} → ${end} · ${days}일 — 이 작업의 날짜는 상세에서 고칩니다`,
+    setDateHint: "클릭: 이 날짜로 시작일 · 마감일 넣기",
+    dependsOn: "선행 작업",
+    dependsOnAdd: "선행 작업 추가",
+    dependsOnRemove: (name: string) => `선행 작업에서 ${name} 빼기`,
+    dependsOnSearch: "작업 검색 — 제목 · 번호",
+    dependsOnEmpty: "고를 수 있는 작업이 없습니다",
+    noDependencies: "없음",
   },
 };
 
@@ -451,6 +486,23 @@ export const pmText = defineText(ko, {
       addStatus: "Add status",
       addStatusPlaceholder: "Status name — Enter",
     },
+    calendar: {
+      today: "Today",
+      prev: "Previous",
+      next: "Next",
+      modes: { month: "Month", week: "Week" },
+      sideToggle: "Collapse or expand the Unscheduled · Overdue panel",
+      unscheduled: "Unscheduled",
+      overdue: "Overdue",
+      sideEmpty: "None",
+      sideItemHint: "Click: details · Drag onto a day: make it the due date",
+      more: (n) => `+${n}`,
+      moreTitle: (n) => `${n} more — show all tasks on this day`,
+      dayHint: "Click: add a task due this day",
+      addPlaceholder: "Task title — Enter",
+      addTaskTitle: "Add a task due today",
+    },
+    overdueBadgeTitle: (n) => `${n} overdue ${n === 1 ? "task" : "tasks"}`,
     statuses: {
       rename: "Rename",
       renameTitle: "Rename status",
@@ -470,6 +522,24 @@ export const pmText = defineText(ko, {
           ? `Delete status "${name}"? ${count} ${count === 1 ? "task moves" : "tasks move"} to "${target}".`
           : `Delete status "${name}"?`,
       deleteConfirm: "Delete",
+    },
+    gantt: {
+      today: "Today",
+      todayTitle: "Scroll so today's line is visible",
+      scaleTitle: "Scale",
+      scales: { day: "Day", week: "Week", month: "Month" },
+      taskColumn: "Task",
+      barTitle: (start, end, days) =>
+        `${start} → ${end} · ${days} ${days === 1 ? "day" : "days"} — drag the middle to move, an end to resize`,
+      summaryTitle: (start, end, days) =>
+        `With subtasks ${start} → ${end} · ${days} ${days === 1 ? "day" : "days"} — edit this task's own dates in its details`,
+      setDateHint: "Click: set the start and due date to this day",
+      dependsOn: "Dependencies",
+      dependsOnAdd: "Add dependency",
+      dependsOnRemove: (name) => `Remove dependency ${name}`,
+      dependsOnSearch: "Search tasks by title or number",
+      dependsOnEmpty: "No tasks to choose from",
+      noDependencies: "None",
     },
   },
 });

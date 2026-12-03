@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { pmTodayLocal } from "../../lib/pm-dates";
+import { pmDependencyCandidates } from "../../lib/pm-gantt-layout";
 import type { PmProject, PmTask, PmTaskChange } from "../../lib/pm-types";
 import { usePmActions } from "../../queries";
 import { usePm } from "../../stores/pm";
@@ -10,6 +11,8 @@ import MemoEditor, { type MemoEditorHandle } from "../memo/MemoEditor";
 import {
   menuAtElement,
   PmDateField,
+  PmMenu,
+  PmMenuItem,
   PmPriorityPicker,
   PmStatusBadge,
   PmStatusDot,
@@ -157,6 +160,8 @@ function PmTaskDetailMain({ project, task }: { project: PmProject; task: PmTask 
         <PmLabelRow kind="members" project={project} task={task} onChange={(ids) => change({ field: "assignees", value: ids })} />
         <span className="text-fg-dim">{msg.pm.labels.tags}</span>
         <PmLabelRow kind="tags" project={project} task={task} onChange={(ids) => change({ field: "tags", value: ids })} />
+        <span className="text-fg-dim">{msg.pm.gantt.dependsOn}</span>
+        <PmDependencyRow project={project} task={task} onChange={(ids) => change({ field: "dependsOn", value: ids })} />
         <span className="text-fg-dim">{msg.pm.fields.estimate}</span>
         <div className="flex items-center gap-1">
           <input
@@ -254,6 +259,93 @@ function PmLabelRow({
         {has ? <Chips project={project} ids={ids} /> : <span className="text-fg-dim/60">{msg.pm.labels.none}</span>}
       </button>
       {at && <PmLabelPicker kind={kind} project={project} value={ids} onChange={onChange} at={at} onClose={() => setAt(null)} />}
+    </div>
+  );
+}
+
+/**
+ * 선행 작업 줄 — 칩(× 로 빼기) + [＋] 고르기 메뉴(검색 · Enter = 첫 후보). 고를 수 없는 작업(자기 · 자손 · 이미 고른 것 ·
+ * 휴지통 · 고르면 순환이 되는 것)은 메뉴에 안 나온다 — Rust 도 자기 자신 · 순환을 거절하지만 고른 뒤 실패 토스트보다 낫다.
+ * 휴지통에 간 선행 작업은 칩에서만 숨기고 값에는 남긴다(복원하면 관계도 돌아온다).
+ */
+function PmDependencyRow({ project, task, onChange }: { project: PmProject; task: PmTask; onChange: (ids: string[]) => void }) {
+  const msg = useMessages();
+  const g = msg.pm.gantt;
+  const [at, setAt] = useState<PmMenuAt | null>(null);
+  const [query, setQuery] = useState("");
+  const deps = task.dependsOn.flatMap((id) => project.tasks.find((t) => t.id === id && t.deletedAt === null) ?? []);
+  const q = query.trim().toLowerCase();
+  const candidates = at
+    ? pmDependencyCandidates(project.tasks, task.id).filter(
+        (t) => !q || t.title.toLowerCase().includes(q) || `${project.key}-${t.seq}`.toLowerCase().includes(q),
+      )
+    : [];
+  const add = (id: string) => onChange([...task.dependsOn, id]);
+  return (
+    <div className="flex min-h-6 flex-wrap items-center gap-1">
+      {deps.length === 0 && <span className="px-1 text-fg-dim/60">{g.noDependencies}</span>}
+      {deps.map((d) => {
+        const name = `${project.key}-${d.seq} ${d.title}`;
+        return (
+          <span key={d.id} className="flex max-w-full items-center gap-1 rounded bg-raised py-0.5 pr-0.5 pl-1.5">
+            <span className="shrink-0 font-mono text-[11px] text-fg-dim">
+              {project.key}-{d.seq}
+            </span>
+            <span className="min-w-0 truncate text-fg">{d.title}</span>
+            <button
+              onClick={() => onChange(task.dependsOn.filter((id) => id !== d.id))}
+              title={g.dependsOnRemove(name)}
+              aria-label={g.dependsOnRemove(name)}
+              className="shrink-0 rounded p-0.5 text-fg-dim hover:bg-panel hover:text-danger"
+            >
+              <X size={11} />
+            </button>
+          </span>
+        );
+      })}
+      <button
+        onClick={(e) => {
+          setQuery("");
+          setAt(menuAtElement(e.currentTarget));
+        }}
+        title={g.dependsOnAdd}
+        aria-label={g.dependsOnAdd}
+        className="rounded p-1 text-fg-dim hover:bg-raised hover:text-fg"
+      >
+        <Plus size={12} />
+      </button>
+      {at && (
+        <PmMenu at={at} onClose={() => setAt(null)}>
+          <div className="w-64 px-2 pb-1">
+            <input
+              autoFocus
+              value={query}
+              placeholder={g.dependsOnSearch}
+              aria-label={g.dependsOnSearch}
+              onChange={(e) => setQuery(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && candidates[0]) {
+                  e.preventDefault();
+                  add(candidates[0].id);
+                }
+              }}
+              className="h-7 w-full rounded border border-edge bg-raised px-1.5 text-[12px] text-fg outline-none focus:border-accent"
+            />
+          </div>
+          <div className="max-h-60 overflow-y-auto">
+            {candidates.map((c) => (
+              <PmMenuItem key={c.id} onClick={() => add(c.id)}>
+                <PmStatusDot status={project.statuses.find((s) => s.id === c.statusId)} size={12} />
+                <span className="w-14 shrink-0 font-mono text-[11px] text-fg-dim">
+                  {project.key}-{c.seq}
+                </span>
+                <span className="truncate">{c.title}</span>
+              </PmMenuItem>
+            ))}
+            {candidates.length === 0 && <div className="px-3 py-1.5 text-fg-dim">{g.dependsOnEmpty}</div>}
+          </div>
+        </PmMenu>
+      )}
     </div>
   );
 }

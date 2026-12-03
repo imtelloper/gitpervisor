@@ -28,6 +28,8 @@ interface PmUiState {
   openTaskId: string | null;
   trashOpen: boolean;
   sidebarCollapsed: boolean;
+  /** 캘린더 옆 패널(일정 없음 · 기한 지남) 접힘 */
+  calendarSideCollapsed: boolean;
   /** 사이드바의 새 프로젝트 입력줄이 열려 있다 — 빈 상태 화면의 [프로젝트 만들기]도 이걸 연다. */
   creatingProject: boolean;
   /** 프로젝트별 고른 뷰 id. 없거나 지워진 id 면 화면이 첫 뷰를 그린다. */
@@ -46,6 +48,7 @@ interface PmUiState {
   openTask: (id: string | null) => void;
   setTrashOpen: (open: boolean) => void;
   toggleSidebar: () => void;
+  toggleCalendarSide: () => void;
   setCreatingProject: (on: boolean) => void;
   selectView: (projectId: string, viewId: string) => void;
   setSearch: (search: string) => void;
@@ -68,6 +71,7 @@ export const usePm = create<PmUiState>((set) => ({
   openTaskId: null,
   trashOpen: false,
   sidebarCollapsed: false,
+  calendarSideCollapsed: false,
   creatingProject: false,
   viewByProject: loadViewByProject(),
   search: "",
@@ -82,6 +86,7 @@ export const usePm = create<PmUiState>((set) => ({
   openTask: (id) => set({ openTaskId: id }),
   setTrashOpen: (open) => set({ trashOpen: open, openTaskId: null }),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  toggleCalendarSide: () => set((s) => ({ calendarSideCollapsed: !s.calendarSideCollapsed })),
   setCreatingProject: (on) => set(on ? { creatingProject: true, sidebarCollapsed: false } : { creatingProject: false }),
   selectView: (projectId, viewId) =>
     set((s) => {

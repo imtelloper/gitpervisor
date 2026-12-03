@@ -1934,7 +1934,14 @@ export const pmKeys = {
 };
 
 export function usePmProjects() {
-  return useQuery({ queryKey: pmKeys.projects, queryFn: ipc.pmListProjects, staleTime: Infinity });
+  return useQuery({
+    queryKey: pmKeys.projects,
+    queryFn: ipc.pmListProjects,
+    staleTime: Infinity,
+    // 기한 지남 수는 날짜가 바뀌면 파일 변경 없이도 달라진다(타이틀바 배지) — 창에 포커스가 돌아올 때 다시 센다.
+    // staleTime 이 Infinity 라 true 로는 다시 읽지 않는다.
+    refetchOnWindowFocus: "always",
+  });
 }
 
 export function usePmProject(projectId: string | null) {

@@ -84,6 +84,9 @@
 | 숨김 · 중첩 · 독립 행 | Hidden · Nested · Separate rows | 하위 작업 표시 방식. "독립 행"은 하위 작업을 맨 위 작업처럼 따로 한 줄(보드면 한 카드)로 |
 | 상태 · 상태 종류 | Status · Kind | 종류는 할 일 · 진행 중 · 완료(To do · In progress · Done). "완료 표시"는 완료 종류를 숨기거나 보인다 |
 | 수동 순서 | Manual order | 정렬을 끈 상태 — 끌어 놓은 순서 그대로 |
+| 일정 없음 · 기한 지남 | Unscheduled · Overdue | 캘린더 옆 패널의 두 목록. "일정 없음"은 시작일 · 마감일이 둘 다 없는 작업, "기한 지남"은 마감일이 오늘 전인 미완료 작업 |
+| 간트 · 눈금 · 요약 막대 | Gantt · Scale · Summary bar | 요약 막대는 하위 작업 기간을 합친 부모의 막대(끌 수 없다) |
+| 선행 작업 | Dependency (목록은 Dependencies) | 이 작업보다 먼저 끝나야 하는 작업. 간트의 화살표 |
 
 ## 2. Git — Git 공식 영어를 따른다
 
