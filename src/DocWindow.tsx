@@ -58,6 +58,11 @@ const ErdWorkspace = lazy(() =>
   import("./components/erd/ErdWorkspace").then((m) => ({ default: m.ErdWorkspace })),
 );
 
+/** 프로젝트(작업 관리) 창. 같은 이유로 lazy(목록 · 상세 · 설명 편집기를 끌고 온다). 모달과 같은 컴포넌트다. */
+const PmWorkspace = lazy(() =>
+  import("./components/pm/PmWorkspace").then((m) => ({ default: m.PmWorkspace })),
+);
+
 /** 양쪽 창 파일 매니저. 같은 이유로 lazy. */
 const FileManagerWindow = lazy(() => import("./components/filemanager/FileManagerWindow"));
 
@@ -100,6 +105,9 @@ export function DocWindow({ docId }: { docId: string }) {
   }
   if (target?.browser) {
     return <BrowserWindow item={target.browser} />;
+  }
+  if (target?.pm) {
+    return <PmWindow />;
   }
   if (target?.fileManager) {
     return (
@@ -215,6 +223,29 @@ function DbWindow() {
       <ConnectionDialog />
       <ConfirmHost />
       {/* DB 우클릭 → ERD 추가가 이름을 묻는다 */}
+      <PromptHost />
+      <Toasts />
+    </div>
+  );
+}
+
+/** 프로젝트(작업 관리) 창 — 리포트 · DB 창과 같은 모양. 사이드바 우클릭의 이름 바꾸기 · 삭제 확인 · 저장 실패 토스트가
+ *  이 창의 스토어를 보므로 그 호스트들을 함께 둔다. Esc 는 작업 상세만 닫는다(창은 닫지 않는다 — onEscapeEmpty 없음). */
+function PmWindow() {
+  const msg = useMessages();
+  const { data: settings } = useSettings();
+  useEffect(() => {
+    if (settings?.theme) document.documentElement.dataset.theme = settings.theme;
+  }, [settings?.theme]);
+  return (
+    <div className="flex h-screen flex-col bg-base">
+      <FloatTitleBar title={msg.pm.windowTitle} />
+      <div className="min-h-0 flex-1">
+        <Suspense fallback={<Loading />}>
+          <PmWorkspace />
+        </Suspense>
+      </div>
+      <ConfirmHost />
       <PromptHost />
       <Toasts />
     </div>

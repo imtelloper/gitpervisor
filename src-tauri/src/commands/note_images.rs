@@ -218,6 +218,28 @@ fn sweep_note_images_at(root: &Path, now: SystemTime) {
     };
     let mut referenced = uuids_in(&notes);
     referenced.extend(uuids_in(&corrupt));
+    // 작업 설명(프로젝트 화면)도 같은 편집기로 이미지를 붙인다 — 여기를 안 보면 설명에만 쓰인 이미지가 고아로 옮겨져 30일 뒤 지워진다.
+    // 휴지통으로 옮긴 프로젝트도 본다(손으로 되돌릴 수 있는 파일이다). 하나라도 못 읽으면 참조를 모르는 것이므로 정리를 건너뛴다.
+    for pm_sub in ["projects", "trash"] {
+        let pm_dir = root.join("pm").join(pm_sub);
+        let pm_names = match file_names_in(&pm_dir) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                log::warn!("[note-images] sweep skipped: cannot list {}: {e}", pm_dir.display());
+                return;
+            }
+        };
+        for name in pm_names.iter().filter(|n| n.ends_with(".json")) {
+            match fs::read(pm_dir.join(name)) {
+                Ok(b) => referenced.extend(uuids_in(&b)),
+                Err(e) => {
+                    log::warn!("[note-images] sweep skipped: cannot read {}: {e}", pm_dir.join(name).display());
+                    return;
+                }
+            }
+        }
+    }
 
     let dir = root.join(NOTE_IMAGES_DIR);
     let names = match file_names_in(&dir) {
@@ -431,5 +453,26 @@ mod tests {
         assert!(!orphan_expired(fs::metadata(&moved).unwrap().modified().unwrap(), now));
         assert!(!orphan.join(format!("{D}.avif")).exists(), "expired orphan deleted");
         assert!(orphan.join("keep.txt").exists(), "foreign files in orphan are kept");
+    }
+
+    #[test]
+    fn note_image_sweep_keeps_images_referenced_by_pm_task_descriptions() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let dir = root.join(NOTE_IMAGES_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        for id in [A, B, C] {
+            fs::write(dir.join(format!("{id}.avif")), avif()).unwrap();
+        }
+        fs::write(root.join(state::NOTES_FILE), "{}").unwrap();
+        fs::create_dir_all(root.join("pm/projects")).unwrap();
+        fs::create_dir_all(root.join("pm/trash")).unwrap();
+        fs::write(root.join("pm/projects/p1.json"), format!(r#"{{"tasks":[{{"description":"![](memo-img/{A}.avif)"}}]}}"#)).unwrap();
+        fs::write(root.join("pm/trash/p2-20261203.json"), format!("memo-img/{B}.avif")).unwrap();
+
+        sweep_note_images_at(root, SystemTime::now());
+        assert!(dir.join(format!("{A}.avif")).exists(), "referenced by a task description");
+        assert!(dir.join(format!("{B}.avif")).exists(), "referenced by a trashed project");
+        assert!(!dir.join(format!("{C}.avif")).exists(), "unreferenced image still moves to orphan");
     }
 }

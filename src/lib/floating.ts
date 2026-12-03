@@ -96,6 +96,8 @@ export interface DocTarget {
    * (`docTarget` 의 `fm-` 접두어 분기) — 원격 뷰어 창은 웹 저장소가 분리돼 있어 그 길로 대상을 못 넘긴다.
    */
   fileManager?: FileManagerRemote;
+  /** 있으면 이 창은 **프로젝트(작업 관리)** 화면이다(DOCS/project-tasks-design.md §4.1). 위 필드들과 같은 이유로 옵셔널. */
+  pm?: true;
 }
 
 /**
@@ -293,6 +295,21 @@ export function openDbWindow(): void {
     size: [1240, 820],
   }).catch((e) => {
     console.error("DB 창 생성 실패:", e);
+  });
+}
+
+/** 프로젝트(작업 관리)를 **별도 OS 창**으로 연다(타이틀바 [프로젝트] 우클릭 · 모달의 [새 창으로]). 리포트 창과 같은
+ *  고정 id 라 다시 누르면 Rust 싱글턴 분기가 기존 창에 포커스만 준다. 모달과 동시에 떠 있어도 된다 — 변경은 `pm://changed` 로 오간다. */
+export function openPmWindow(): void {
+  const title = currentMessages().pm.windowTitle;
+  putDocTarget("pm", { projectId: "", path: title, pm: true });
+  void invoke("open_doc_window", {
+    docId: "pm",
+    title,
+    origin: window.location.origin,
+    size: [1280, 820],
+  }).catch((e) => {
+    console.error("프로젝트 창 생성 실패:", e);
   });
 }
 

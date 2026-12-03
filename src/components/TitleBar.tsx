@@ -27,6 +27,7 @@ import { useTerminals } from "../stores/terminals";
 import { useUi } from "../stores/ui";
 import { FolderPeek } from "./folder/FolderPeek";
 import { GlobalMemoPopover } from "./memo/GlobalMemoPopover";
+import { PmButton } from "./pm/PmButton";
 import { useRemoteHostStatus } from "./remote/remote-panel-parts";
 import { RemotePanel } from "./remote/RemotePanel";
 import { SshPanel } from "./ssh/SshPanel";
@@ -84,6 +85,7 @@ export function TitleBar() {
         <GlobalMemoButton />
         {isRemoteFeatureVisible() && <RemoteButton />}
         <SshButton />
+        <PmButton />
       </div>
 
       {/* 우: 시스템 모니터 + macOS 격리 도구 배지(차단 항목 있을 때만) + 창 컨트롤 */}

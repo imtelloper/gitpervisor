@@ -196,6 +196,8 @@ export interface UiState {
   symbolSearchOpen: boolean;
   /** 메모 팝오버 열림 여부 (현재 선택 프로젝트) */
   memoOpen: boolean;
+  /** 타이틀바 [프로젝트](작업 관리) 모달 — 버튼 로컬 state 가 아닌 이유: 단축키·배지가 같은 상태를 본다(DOCS/project-tasks-design.md §4.1). */
+  pmOpen: boolean;
   /** diff 뷰어: 변경 없는 영역 접기 (기본 접기, 끄면 전체 펼침) */
   diffCollapseUnchanged: boolean;
   /** 코드·텍스트 뷰어 자동 줄 바꿈 (localStorage 영속 — 모든 뷰어 공통 한 값) */
@@ -274,6 +276,7 @@ export interface UiState {
   setQuickOpenOpen: (open: boolean) => void;
   setSymbolSearchOpen: (open: boolean) => void;
   setMemoOpen: (open: boolean) => void;
+  setPmOpen: (open: boolean) => void;
   toggleDiffCollapse: () => void;
   toggleViewerWordWrap: () => void;
   toggleFileTree: () => void;
@@ -613,6 +616,7 @@ export const useUi = create<UiState>((set) => ({
   quickOpenOpen: false,
   symbolSearchOpen: false,
   memoOpen: false,
+  pmOpen: false,
   diffCollapseUnchanged: true,
   viewerWordWrap: localStorage.getItem("gp:viewer-word-wrap") === "1",
   // 파일 트리는 기본 열림 — 사용자가 명시적으로 닫은 경우("0")만 닫힌 채 복원
@@ -943,6 +947,7 @@ export const useUi = create<UiState>((set) => ({
   setQuickOpenOpen: (open) => set({ quickOpenOpen: open }),
   setSymbolSearchOpen: (open) => set({ symbolSearchOpen: open }),
   setMemoOpen: (open) => set({ memoOpen: open }),
+  setPmOpen: (open) => set({ pmOpen: open }),
   toggleDiffCollapse: () =>
     set((s) => ({ diffCollapseUnchanged: !s.diffCollapseUnchanged })),
   toggleViewerWordWrap: () =>

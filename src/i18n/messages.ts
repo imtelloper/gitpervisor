@@ -38,6 +38,7 @@ import { sessionsText } from "./text-sessions";
 import { remoteText } from "./text-remote";
 import { fileManagerText } from "./text-file-manager";
 import { sshText } from "./text-ssh";
+import { pmText } from "./text-pm";
 
 export function messagesFor(locale: Locale) {
   return {
@@ -75,6 +76,7 @@ export function messagesFor(locale: Locale) {
     remote: remoteText[locale],
     ssh: sshText[locale],
     fileManager: fileManagerText[locale],
+    pm: pmText[locale],
   };
 }
 

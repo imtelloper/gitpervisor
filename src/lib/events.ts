@@ -11,6 +11,7 @@ import { setVideoJobPct, trackVideoJob, untrackVideoJob } from "../stores/videoJ
 import { setSplitQueryClient, useVideoSplit } from "../stores/videoSplit";
 import type { SyncOp } from "../stores/ops";
 import type { RepoStatus, SttFinishedEvent, VideoExportFinished, VideoExportProgress } from "./ipc";
+import type { PmChangedEvent } from "./pm-types";
 import { ipc } from "./ipc";
 
 interface RepoChanged {
@@ -147,6 +148,20 @@ export function attachMemoTodoEvents(qc: QueryClient) {
 }
 
 /**
+ * 프로젝트(작업 관리) 변경 구독 — 모달이 뜨는 메인 창과 별도 창(doc-pm)이 부른다. 두 캐시 모두 staleTime Infinity 라
+ * 듣지 않으면 다른 창의 변경을 영영 모른다. 자기 창이 낸 것은 무시한다(변경 응답으로 캐시를 이미 갈아 끼웠다).
+ * 신호일 뿐 진실은 다시 읽은 파일이다(설계 §7.3). 작업 이력 쿼리는 `["pm","project",id,…]` 아래라 함께 무효화된다.
+ */
+export function attachPmEvents(qc: QueryClient) {
+  const self = getCurrentWebviewWindow().label;
+  void listen<PmChangedEvent>("pm://changed", (e) => {
+    if (e.payload.origin === self) return;
+    void qc.invalidateQueries({ queryKey: ["pm", "projects"] });
+    if (e.payload.projectId !== null) void qc.invalidateQueries({ queryKey: ["pm", "project", e.payload.projectId] });
+  }).catch((e: unknown) => console.error("[pm] 변경 구독 실패 — 다른 창에서 고친 작업을 이 창이 모른다", e));
+}
+
+/**
  * 프로젝트 목록 변경 구독 — 백엔드 `save_projects` 가 저장할 때마다 보낸다. `projects` 는 staleTime
  * Infinity 라, 듣지 않는 창은 연 시점의 목록에 얼어붙는다(모아보기 별도 창의 셀 헤더가 새 프로젝트를
  * 이름 대신 "프로젝트"로 찍던 원인). 프로젝트 목록을 읽는 모든 창이 부른다(main.tsx).
@@ -259,6 +274,7 @@ export function attachRepoEvents(qc: QueryClient) {
   attachLogoEvents(qc);
   attachProjectsEvents(qc);
   attachMemoTodoEvents(qc);
+  attachPmEvents(qc);
 
   // v5 기본은 visibilitychange만 본다 — 데스크톱 창은 항상 visible이라
   // 실제 포커스 복귀 갱신(설계 §9)을 위해 window focus 이벤트에 연결한다.

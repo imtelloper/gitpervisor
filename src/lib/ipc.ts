@@ -35,6 +35,14 @@ import type {
   ErdTableCreate,
   ErdTablePatch,
 } from "./erd-types";
+import type {
+  PmActivity,
+  PmProject,
+  PmProjectChange,
+  PmProjectSummary,
+  PmTaskChange,
+  PmTaskDraft,
+} from "./pm-types";
 
 export interface FontCandidate {
   path: string;
@@ -3096,6 +3104,39 @@ export const ipc = {
     callMutating<void>("remote_host_session_stop", { sessionId }),
   remoteHostAuditTail: (limit: number) =>
     call<RemoteAuditEntry[]>("remote_host_audit_tail", { limit }),
+
+  // ---- 프로젝트(작업 관리, commands/pm.rs — DOCS/project-tasks-design.md §7) ----
+  // 저장은 <data_root>/pm/projects/<id>.json. 변경 커맨드는 고친 뒤의 프로젝트 전체를 돌려준다 — 캐시를 그걸로 갈아 끼운다.
+  pmListProjects: () => call<PmProjectSummary[]>("pm_list_projects"),
+  pmGetProject: (projectId: string) => call<PmProject>("pm_get_project", { projectId }),
+  pmGetTaskActivity: (projectId: string, taskId: string) =>
+    call<PmActivity[]>("pm_get_task_activity", { projectId, taskId }),
+  // copyFrom: 그 프로젝트의 상태·태그·담당자를 복사해 시작한다. null 이면 기본 상태 세트.
+  pmCreateProject: (projectId: string, name: string, copyFrom: string | null) =>
+    callMutating<PmProject>("pm_create_project", { projectId, name, copyFrom }),
+  pmUpdateProject: (projectId: string, changes: PmProjectChange[]) =>
+    callMutating<PmProject>("pm_update_project", { projectId, changes }),
+  // 파일을 지우지 않고 <data_root>/pm/trash/ 로 옮긴다.
+  pmDeleteProject: (projectId: string) => callMutating<void>("pm_delete_project", { projectId }),
+  pmReorderProjects: (projectIds: string[]) => callMutating<void>("pm_reorder_projects", { projectIds }),
+  pmCreateTask: (projectId: string, draft: PmTaskDraft) =>
+    callMutating<PmProject>("pm_create_task", { projectId, draft }),
+  pmChangeTasks: (projectId: string, taskIds: string[], changes: PmTaskChange[]) =>
+    callMutating<PmProject>("pm_change_tasks", { projectId, taskIds, changes }),
+  // beforeId 앞으로 옮긴다(null = 맨 끝). changes 는 같은 저장 안에서 함께 적용된다(보드: 상태, 캘린더: 날짜).
+  pmMoveTasks: (projectId: string, taskIds: string[], beforeId: string | null, changes: PmTaskChange[]) =>
+    callMutating<PmProject>("pm_move_tasks", { projectId, taskIds, beforeId, changes }),
+  // 휴지통으로(deletedAt). 하위 작업도 함께 들어가고 함께 복원된다.
+  pmDeleteTasks: (projectId: string, taskIds: string[]) =>
+    callMutating<PmProject>("pm_delete_tasks", { projectId, taskIds }),
+  pmRestoreTasks: (projectId: string, taskIds: string[]) =>
+    callMutating<PmProject>("pm_restore_tasks", { projectId, taskIds }),
+  pmAddComment: (projectId: string, taskId: string, commentId: string, body: string) =>
+    callMutating<PmProject>("pm_add_comment", { projectId, taskId, commentId, body }),
+  pmEditComment: (projectId: string, taskId: string, commentId: string, body: string) =>
+    callMutating<PmProject>("pm_edit_comment", { projectId, taskId, commentId, body }),
+  pmDeleteComment: (projectId: string, taskId: string, commentId: string) =>
+    callMutating<PmProject>("pm_delete_comment", { projectId, taskId, commentId }),
 };
 
 // ---- 로컬 LLM 타입 (llm/acquire.rs · chat.rs, 태스크 59) ----

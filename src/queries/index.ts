@@ -38,6 +38,17 @@ import { useOps } from "../stores/ops";
 import { useTerminals } from "../stores/terminals";
 import { useTreeState } from "../stores/treeState";
 import { useUi } from "../stores/ui";
+import type { PmProject, PmProjectChange, PmProjectSummary, PmTaskChange, PmTaskDraft } from "../lib/pm-types";
+import {
+  pmApplyAddComment,
+  pmApplyCreateTask,
+  pmApplyDeleteComment,
+  pmApplyDeleteTasks,
+  pmApplyEditComment,
+  pmApplyMoveTasks,
+  pmApplyRestoreTasks,
+  pmApplyTaskChanges,
+} from "../lib/pm-optimistic";
 
 /** 커밋 로그 한 페이지 크기. 프리페치도 `logQueryOptions` 하나로 같은 값을 쓴다. */
 const LOG_PAGE_SIZE = 200;
@@ -1907,4 +1918,174 @@ export function useDeleteReport() {
       }),
     onError: (e) => useUi.getState().pushToast("error", errorMessage(e)),
   });
+}
+
+// ---- 프로젝트(작업 관리) — DOCS/project-tasks-design.md §7 ----
+// 변경 커맨드는 고친 뒤의 프로젝트 전체를 돌려준다 — 그걸로 캐시를 갈아 끼운다(다시 묻는 왕복 없음).
+// 작업 변경은 낙관적으로 먼저 그리고(lib/pm-optimistic.ts), 실패하면 이전 사본으로 되돌린 뒤 다시 읽는다.
+
+export const pmKeys = {
+  projects: ["pm", "projects"] as const,
+  project: (projectId: string) => ["pm", "project", projectId] as const,
+  // 프로젝트 키 아래에 둔다 — `pm://changed` 의 프로젝트 무효화가 이력까지 함께 지운다(lib/events.ts attachPmEvents).
+  activity: (projectId: string, taskId: string) => ["pm", "project", projectId, "activity", taskId] as const,
+};
+
+export function usePmProjects() {
+  return useQuery({ queryKey: pmKeys.projects, queryFn: ipc.pmListProjects, staleTime: Infinity });
+}
+
+export function usePmProject(projectId: string | null) {
+  return useQuery({
+    queryKey: pmKeys.project(projectId ?? ""),
+    queryFn: () => ipc.pmGetProject(projectId ?? ""),
+    enabled: projectId !== null,
+    staleTime: Infinity,
+  });
+}
+
+export function usePmTaskActivity(projectId: string, taskId: string) {
+  return useQuery({
+    queryKey: pmKeys.activity(projectId, taskId),
+    queryFn: () => ipc.pmGetTaskActivity(projectId, taskId),
+    staleTime: Infinity,
+  });
+}
+
+/** 응답을 캐시에 — 캐시가 더 새것(rev 가 더 큼)이면 버린다: 다른 창의 변경을 먼저 다시 읽었을 수 있다. */
+function pmPutProject(qc: QueryClient, p: PmProject) {
+  qc.setQueryData<PmProject>(pmKeys.project(p.id), (old) => (old && old.rev > p.rev ? old : p));
+}
+
+function pmToastFailure(e: unknown) {
+  useUi.getState().pushToast("error", currentMessages().pm.saveFailed(errorMessage(e)));
+}
+
+/** 프로젝트 하나를 바꾸는 커맨드 한 번 — optimistic 이 있으면 먼저 그린다. 성공 여부를 돌려준다(입력 유지 판단용). */
+async function pmMutateProject(
+  qc: QueryClient,
+  projectId: string,
+  optimistic: ((p: PmProject, now: string) => PmProject) | null,
+  run: () => Promise<PmProject>,
+): Promise<boolean> {
+  const key = pmKeys.project(projectId);
+  // 진행 중인 재조회가 낙관적 사본을 덮지 않게 끊는다(patchTodos 와 같은 이유). 이력 쿼리는 그대로 둔다.
+  await qc.cancelQueries({ queryKey: key, exact: true });
+  const prev = qc.getQueryData<PmProject>(key);
+  if (prev && optimistic) qc.setQueryData(key, optimistic(prev, new Date().toISOString()));
+  try {
+    pmPutProject(qc, await run());
+    void qc.invalidateQueries({ queryKey: pmKeys.projects });
+    void qc.invalidateQueries({ queryKey: [...key, "activity"] });
+    return true;
+  } catch (e) {
+    if (prev && optimistic) qc.setQueryData(key, prev);
+    // 되돌린 사본에는 그 사이 성공한 다른 변경이 빠져 있을 수 있다 — 파일을 다시 읽어 맞춘다.
+    void qc.invalidateQueries({ queryKey: key, exact: true });
+    pmToastFailure(e);
+    return false;
+  }
+}
+
+function pmActionsFor(qc: QueryClient) {
+  return {
+    createProject: async (name: string): Promise<PmProject | null> => {
+      try {
+        const p = await ipc.pmCreateProject(crypto.randomUUID(), name, null);
+        pmPutProject(qc, p);
+        // 목록에 먼저 붙인다 — 재조회가 오기 전엔 화면이 "목록에 없는 프로젝트"로 보고 첫 프로젝트를 잠깐 그린다.
+        qc.setQueryData<PmProjectSummary[]>(pmKeys.projects, (old) =>
+          old && !old.some((s) => s.id === p.id)
+            ? [...old, { id: p.id, name: p.name, key: p.key, color: p.color, openCount: 0, overdueCount: 0 }]
+            : old,
+        );
+        void qc.invalidateQueries({ queryKey: pmKeys.projects });
+        return p;
+      } catch (e) {
+        pmToastFailure(e);
+        return null;
+      }
+    },
+    updateProject: (projectId: string, changes: PmProjectChange[]) =>
+      pmMutateProject(qc, projectId, null, () => ipc.pmUpdateProject(projectId, changes)),
+    deleteProject: async (projectId: string): Promise<boolean> => {
+      try {
+        await ipc.pmDeleteProject(projectId);
+        qc.removeQueries({ queryKey: pmKeys.project(projectId) });
+        void qc.invalidateQueries({ queryKey: pmKeys.projects });
+        return true;
+      } catch (e) {
+        pmToastFailure(e);
+        return false;
+      }
+    },
+    reorderProjects: async (projectIds: string[]): Promise<void> => {
+      await qc.cancelQueries({ queryKey: pmKeys.projects });
+      const prev = qc.getQueryData<PmProjectSummary[]>(pmKeys.projects);
+      if (prev) {
+        const rank = new Map(projectIds.map((id, i) => [id, i]));
+        qc.setQueryData<PmProjectSummary[]>(
+          pmKeys.projects,
+          [...prev].sort((a, b) => (rank.get(a.id) ?? prev.length) - (rank.get(b.id) ?? prev.length)),
+        );
+      }
+      try {
+        await ipc.pmReorderProjects(projectIds);
+      } catch (e) {
+        if (prev) qc.setQueryData(pmKeys.projects, prev);
+        void qc.invalidateQueries({ queryKey: pmKeys.projects });
+        pmToastFailure(e);
+      }
+    },
+    createTask: (projectId: string, draft: PmTaskDraft) =>
+      pmMutateProject(qc, projectId, (p, now) => pmApplyCreateTask(p, draft, now), () =>
+        ipc.pmCreateTask(projectId, draft),
+      ),
+    changeTasks: (projectId: string, taskIds: string[], changes: PmTaskChange[]) =>
+      pmMutateProject(qc, projectId, (p, now) => pmApplyTaskChanges(p, taskIds, changes, now), () =>
+        ipc.pmChangeTasks(projectId, taskIds, changes),
+      ),
+    moveTasks: (projectId: string, taskIds: string[], beforeId: string | null, changes: PmTaskChange[]) =>
+      pmMutateProject(qc, projectId, (p, now) => pmApplyMoveTasks(p, taskIds, beforeId, changes, now), () =>
+        ipc.pmMoveTasks(projectId, taskIds, beforeId, changes),
+      ),
+    deleteTasks: (projectId: string, taskIds: string[]) =>
+      pmMutateProject(qc, projectId, (p, now) => pmApplyDeleteTasks(p, taskIds, now), () =>
+        ipc.pmDeleteTasks(projectId, taskIds),
+      ),
+    restoreTasks: (projectId: string, taskIds: string[]) =>
+      pmMutateProject(qc, projectId, (p) => pmApplyRestoreTasks(p, taskIds), () =>
+        ipc.pmRestoreTasks(projectId, taskIds),
+      ),
+    addComment: (projectId: string, taskId: string, body: string) => {
+      const commentId = crypto.randomUUID();
+      return pmMutateProject(qc, projectId, (p, now) => pmApplyAddComment(p, taskId, commentId, body, now), () =>
+        ipc.pmAddComment(projectId, taskId, commentId, body),
+      );
+    },
+    editComment: (projectId: string, taskId: string, commentId: string, body: string) =>
+      pmMutateProject(qc, projectId, (p, now) => pmApplyEditComment(p, taskId, commentId, body, now), () =>
+        ipc.pmEditComment(projectId, taskId, commentId, body),
+      ),
+    deleteComment: (projectId: string, taskId: string, commentId: string) =>
+      pmMutateProject(qc, projectId, (p) => pmApplyDeleteComment(p, taskId, commentId), () =>
+        ipc.pmDeleteComment(projectId, taskId, commentId),
+      ),
+  };
+}
+
+export type PmActions = ReturnType<typeof pmActionsFor>;
+
+// useMutation 대신 평범한 함수다 — 설명 저장은 상세가 **언마운트되는 순간**(모달 닫기 · 다른 작업 열기) flush 되는데,
+// 그때는 훅 옵저버가 이미 떨어져 있다. QueryClient 하나에 한 벌만 만들어 참조가 렌더마다 바뀌지 않게 한다.
+const pmActionsCache = new WeakMap<QueryClient, PmActions>();
+
+export function usePmActions(): PmActions {
+  const qc = useQueryClient();
+  let actions = pmActionsCache.get(qc);
+  if (!actions) {
+    actions = pmActionsFor(qc);
+    pmActionsCache.set(qc, actions);
+  }
+  return actions;
 }

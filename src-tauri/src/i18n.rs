@@ -25,6 +25,7 @@ pub mod text_pccare_tools;
 pub mod text_remote;
 pub mod text_ssh;
 pub mod text_file_manager;
+pub mod text_pm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {

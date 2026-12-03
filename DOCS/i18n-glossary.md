@@ -66,6 +66,18 @@
 | 접속 표시 · 원격 접속 중 | Session indicator · Remote session active | 접속받는 PC 화면 위쪽에 세션 내내 떠 있는 띠 — "원격 접속 중 — 이름 · 보기/제어 [끊기]". 코드와 설계서는 "세션 배너"라 부른다. 도우미가 그리므로 띠의 문구는 `src-tauri/remote/agent/src/banner_text.rs`에 있고(언어는 OS 표시 언어), 화면 문구에서는 "접속 표시"로 가리킨다 |
 | 무인 접속 · 무인 PIN | Unattended access · Unattended PIN | M2 — 지금은 뷰어의 "PIN 미지원" 문구에만 나온다 |
 
+## 1-3. 프로젝트 — 작업 관리 (DOCS/project-tasks-design.md)
+
+| 한국어 | 영어 | 뜻·주의 |
+|---|---|---|
+| 프로젝트 (타이틀바 버튼 · 기능 전체) | Projects | 작업 관리 화면. 사이드바의 프로젝트(등록 저장소)와 이름만 같고 서로 모른다 |
+| 프로젝트 (작업 묶음 하나) | Project | ClickUp 의 List 에 해당 |
+| 작업 | Task | 상태바의 백그라운드 작업(TaskCenter)과 다른 것 |
+| 하위 작업 | Subtask | |
+| 작업 번호 접두어 | Task key | `NQ-12` 의 `NQ` |
+| 휴지통 | Trash | 지운 작업이 30일 머무는 곳. 지운 프로젝트는 파일째 데이터 폴더의 `pm/trash` 로 옮겨진다 |
+| 에이전트 | Agent | MCP 도구로 작업을 고친 쪽. 이력 · 댓글에 표시 |
+
 ## 2. Git — Git 공식 영어를 따른다
 
 | 한국어 | 영어 |

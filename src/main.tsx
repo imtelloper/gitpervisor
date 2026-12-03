@@ -18,6 +18,7 @@ import { installMacCopyInterceptor } from "./lib/clipboard";
 import {
   attachLogoEvents,
   attachMemoTodoEvents,
+  attachPmEvents,
   attachProjectsEvents,
   attachRepoEvents,
 } from "./lib/events";
@@ -265,6 +266,7 @@ function docWindowTree(id: string) {
   // 뷰어가 settings·diff 쿼리를 쓰므로 자체 QueryClient로 감싼다.
   const docQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   attachProjectsEvents(docQc);
+  attachPmEvents(docQc);
   // e2e 61 — 문서 창 diff 0 단언용. 이름을 queryClient로 두면 34가 메인 창으로 오판한다.
   if (import.meta.env.DEV) {
     const g = (window as unknown as { __gpv?: Record<string, unknown> }).__gpv;

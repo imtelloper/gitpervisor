@@ -25,6 +25,7 @@
     "build:mac": "npm run tauri build && bash scripts/build-mac-dmg.sh",
     "test:e2e": "node tests/e2e/shard.mjs",
     "test:e2e:prod": "node tests/e2e/shard.mjs prod",
+    "test:unit": "node --test tests/unit/*.test.ts",
     "fetch-tools": "node scripts/fetch-tools.mjs",
     "fetch-lsp": "node scripts/fetch-lsp.mjs"
   },
