@@ -102,6 +102,9 @@ Claude Code / Cursor ── POST http://127.0.0.1:<mcpPort>/mcp (Bearer 토큰)
 
 쓰기 도구는 `agent-worktree-orchestration-design.md` §4 로 구현됨(`mcp_terminal_tools.rs` — 터미널 열기·입력·닫기·워크트리 만들기, 읽기 도구 `wait_terminals`).
 
+작업 관리(프로젝트 창) 도구 6개는 `project-tasks-design.md` §8.1 로 구현됨(`mcp_pm_tools.rs`) — 읽기 `pm_list_projects`·`pm_list_tasks`·`pm_get_task`,
+쓰기 `pm_create_task`·`pm_update_task`·`pm_add_comment`(화면과 같은 `pm_store` 검증, 이력·댓글에 `actor: agent`). 등록 저장소의 `list_projects` 와 헷갈리지 않게 `pm_` 로 가른다.
+
 ## 7. 클라이언트 등록
 
 - Claude Code: `claude mcp add --transport http gitpervisor http://127.0.0.1:<포트>/mcp --header "Authorization: Bearer <토큰>"`

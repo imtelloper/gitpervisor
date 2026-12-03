@@ -265,12 +265,15 @@ PmProject.tasks ─▶ pmFilterTasks ─▶ pmSortTasks ─▶ pmGroupTasks ─�
 
 | 도구 | 하는 일 | 구분 |
 |---|---|---|
-| `pm_list_projects` | 프로젝트 목록(이름 · 키 · 상태 세트 · 열린 작업 수) | 읽기 |
-| `pm_list_tasks` | 프로젝트 · 상태 · 기한 · 검색어로 거른 작업 목록 | 읽기 |
-| `pm_get_task` | `NQ-12` 로 조회 — 설명 · 체크리스트 · 하위 작업 · 댓글 | 읽기 |
-| `pm_create_task` | 작업 · 하위 작업 추가 | **쓰기** |
-| `pm_update_task` | 제목 · 설명 · 상태 · 우선순위 · 기간 · 체크리스트 변경 | **쓰기** |
+| `pm_list_projects` | 프로젝트 목록(id · 이름 · 키 · 상태 세트(이름 · 종류) · 열린 작업 수 · 기한 지난 수) | 읽기 |
+| `pm_list_tasks` | `project?` · `status?`(이름 · id · 종류) · `due_before?`(그날 포함) · `overdue?` · `query?`(제목 · 키) · `include_done?` · `limit?`(100, 최대 500)로 거른 작업 목록. 휴지통 제외, 잘리면 `truncated` · `total` | 읽기 |
+| `pm_get_task` | `NQ-12`(또는 작업 id) 로 조회 — 목록 필드 + 설명 · 견적 · 체크리스트 · 하위 작업 · 댓글 · 의존 | 읽기 |
+| `pm_create_task` | 작업 · 하위 작업(`parent`) 추가 — 상태 · 설명 · 우선순위 · 기간을 같은 저장에서 | **쓰기** |
+| `pm_update_task` | 제목 · 설명 · 상태 · 우선순위 · 기간 · 견적 · 체크리스트(전체 교체) 변경. 우선순위 · 날짜 · 견적은 `null` 로 지운다 | **쓰기** |
 | `pm_add_comment` | 댓글 추가 | **쓰기** |
+
+`project` 인자는 id · 키 · 이름(대소문자 무시) 아무 것이나. 휴지통 작업은 모든 도구가 거절한다(목록에도 없다) —
+`pm_add_comment` 는 `pm_store` 가 휴지통을 막지 않으므로 도구 쪽 작업 해석에서 막는다. 구현은 `mcp_pm_tools.rs`, 잠금 · 이벤트는 `commands::pm::pm_write_locked`.
 
 - **쓰기 도구는 별도 토글 뒤에 둔다** — 설정 `mcpAllowWrites`(기본 꺼짐). MCP 설계서 §6 이 쓰기 도구의 조건으로 미리 정해 둔 것이고, 이번에 처음 만든다. 꺼져 있으면 쓰기 도구는 `tools/list` 에 나오지 않고 불러도 거절된다. 읽기 도구는 MCP 서버가 켜져 있으면 바로 쓴다. 토큰 · `Origin` · `Host` 문지기는 그대로다.
 - **삭제 도구는 없다.** 프로젝트 · 작업 삭제와 휴지통 비우기는 화면에서만 한다.

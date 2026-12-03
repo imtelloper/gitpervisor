@@ -353,7 +353,7 @@ const ko = {
     enabled: "MCP 서버 켜기",
     allowWrites: "쓰기 도구 허용",
     allowWritesHint:
-      "에이전트가 이 PC 에서 터미널을 열고 명령을 입력할 수 있습니다. 입력·닫기는 MCP 로 연 터미널에만 됩니다.",
+      "에이전트가 이 PC 에서 터미널을 열고 명령을 입력할 수 있고, 프로젝트(작업 관리)의 작업을 만들고 고치고 댓글을 달 수 있습니다. 입력·닫기는 MCP 로 연 터미널에만 됩니다.",
     portLabel: "포트",
     portHint: "dev 앱과 둘 다 켜려면 서로 다른 포트를 쓰세요",
     tokenLabel: "토큰",
@@ -824,7 +824,7 @@ export const settingsText = defineText(ko, {
       enabled: "Enable MCP server",
       allowWrites: "Allow write tools",
       allowWritesHint:
-        "Agents can open terminals on this PC and type commands into them. Typing and closing only work on terminals opened through MCP.",
+        "Agents can open terminals on this PC and type commands into them, and create, edit and comment on tasks in Projects (task management). Typing and closing only work on terminals opened through MCP.",
       portLabel: "Port",
       portHint: "Use different ports if the dev app runs it too",
       tokenLabel: "Token",

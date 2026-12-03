@@ -30,7 +30,7 @@ mod open;
 mod os_file_type;
 mod opencode;
 pub mod pm;
-mod pm_store;
+pub(crate) mod pm_store;
 mod preview;
 mod projects;
 mod raw_file;

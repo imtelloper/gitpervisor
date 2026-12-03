@@ -47,6 +47,22 @@ pub(crate) fn pm_mutate(
     Ok(p)
 }
 
+/// MCP 쓰기 도구(mcp_pm_tools.rs) 몫 — 프로젝트 · 작업 키 해석과 변경을 한 잠금 안에서 한다(해석과 저장 사이에 다른 창이
+/// 키를 바꿔 엉뚱한 작업을 고치지 않게). f 는 pm 폴더에서 `pm_mutate_project_at` 을 부르고 (저장 뒤 프로젝트, 저장했는가, 결과)를 돌려준다.
+pub(crate) fn pm_write_locked<T>(
+    app: &AppHandle,
+    origin: &str,
+    f: impl FnOnce(&Path) -> Result<(PmProject, bool, T), String>,
+) -> Result<T, String> {
+    let _guard = PM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = pm_dir(app).map_err(|e| e.to_string())?;
+    let (p, changed, out) = f(&dir)?;
+    if changed {
+        pm_emit_changed(app, Some(&p.id), p.rev, origin);
+    }
+    Ok(out)
+}
+
 // ───────────────────────── 조회 ─────────────────────────
 
 #[tauri::command(async)]

@@ -49,7 +49,7 @@ pub enum PmPriority {
 }
 
 impl PmPriority {
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             PmPriority::Urgent => "urgent",
             PmPriority::High => "high",
@@ -406,7 +406,7 @@ fn pm_validate_key(key: &str) -> Result<(), IpcError> {
     }
 }
 
-fn pm_validate_date(value: &str) -> Result<(), IpcError> {
+pub(crate) fn pm_validate_date(value: &str) -> Result<(), IpcError> {
     // 길이를 먼저 본다 — chrono 는 "2026-1-5" 처럼 0 없는 값도 받아 준다.
     if value.len() == 10 && NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok() {
         Ok(())

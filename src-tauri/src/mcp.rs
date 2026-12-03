@@ -399,6 +399,7 @@ Returns `project:path:line: text`, at most 200 lines.",
         tool("read_memos", "The user's memos for one project, or all projects.", json!({ "project": project }), &[]),
     ];
     defs.extend(crate::mcp_terminal_tools::mcp_terminal_tool_defs());
+    defs.extend(crate::mcp_pm_tools::mcp_pm_tool_defs());
     defs
 }
 
@@ -556,6 +557,7 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Result<String, 
             }
             Ok(if out.is_empty() { "no memos".into() } else { out.join("\n") })
         }
+        n if n.starts_with("pm_") => crate::mcp_pm_tools::call_mcp_pm_tool(app, n, args),
         _ => crate::mcp_terminal_tools::call_mcp_terminal_tool(app, &state, name, args).await,
     }
 }
@@ -709,7 +711,10 @@ mod tests {
                 "list_terminals",
                 "read_terminal",
                 "read_memos",
-                "wait_terminals"
+                "wait_terminals",
+                "pm_list_projects",
+                "pm_list_tasks",
+                "pm_get_task"
             ]
         );
 

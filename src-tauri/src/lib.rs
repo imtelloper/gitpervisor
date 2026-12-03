@@ -19,6 +19,7 @@ mod llm;
 mod lsp;
 mod mcp;
 mod mcp_terminal_tools;
+mod mcp_pm_tools;
 mod monitor;
 mod notifications;
 mod pc_care;
