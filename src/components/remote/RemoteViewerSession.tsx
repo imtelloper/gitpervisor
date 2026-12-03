@@ -22,6 +22,7 @@ import {
   endRemoteViewerSession,
   REMOTE_VIEWER_SESSION_START,
   remoteViewerEndReasonCode,
+  remoteViewerFilesAvailability,
   type RemoteViewerEndReason,
   type RemoteViewerSessionView,
 } from "../../lib/remote-viewer-session";
@@ -77,6 +78,7 @@ export function RemoteViewerSession({
   const controlActive = link.phase === "connected" && link.permission === "control" && !paused;
   const controlConnected = link.phase === "connected" && link.permission === "control";
   const clipboardVisible = selected && !windowHidden;
+  const filesAvailability = remoteViewerFilesAvailability(link);
 
   const linkPhaseRef = useRef(link.phase);
   useEffect(() => {
@@ -265,6 +267,14 @@ export function RemoteViewerSession({
             }
             clipboardSync={
               controlConnected ? { enabled: clipboardSync, onToggle: () => setClipboardSync((on) => !on) } : undefined
+            }
+            files={
+              filesAvailability
+                ? {
+                    availability: filesAvailability,
+                    onOpen: () => void enqueueRemoteViewerCommand("open_files", () => ipc.remoteViewerOpenFiles(sessionId)),
+                  }
+                : undefined
             }
             onSelectDisplay={(displayId) =>
               void enqueueRemoteViewerCommand("select_display", () => ipc.remoteViewerSelectDisplay(sessionId, displayId))

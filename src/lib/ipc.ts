@@ -3058,6 +3058,8 @@ export const ipc = {
   // (클립보드 내용은 이 창을 지나지 않는다).
   remoteViewerClipboardSync: (sessionId: number, visible: boolean, enabled: boolean) =>
     callMutating<void>("remote_viewer_clipboard_sync", { sessionId, visible, enabled }),
+  // 그 탭의 원격 PC 파일 창(별도 문서 창 `doc-fm-rd-<sessionId>`)을 연다 — 이미 떠 있으면 그 창을 올린다. 파일 커맨드는 이 창에 열지 않는다.
+  remoteViewerOpenFiles: (sessionId: number) => callMutating<void>("remote_viewer_open_files", { sessionId }),
   // 호스트 쪽(이 PC 를 받게 하기). 상태 줄이 2초마다 다시 묻는다 — 재시도는 다음 주기가 한다.
   remoteHostStatus: () => call<RemoteHostStatus>("remote_host_status", {}, { attempts: 1 }),
   remoteHostConfigGet: () => call<RemoteHostConfig>("remote_host_config_get"),
@@ -3576,6 +3578,8 @@ export type RemoteViewerLinkState =
       hostOs: RemoteOs;
       displays: RemoteDisplay[];
       notices: RemoteHostNotice[];
+      /** 이 세션에서 파일 창을 쓸 수 있다(호스트의 `HelloAck.files` — 제어 세션만). 이 필드 전의 뷰어 net 은 false 로 온다. */
+      files: boolean;
     }
   | { phase: "disconnected"; reason: RemoteViewerDisconnectReason };
 

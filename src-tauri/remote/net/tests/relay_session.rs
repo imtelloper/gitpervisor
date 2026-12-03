@@ -6,17 +6,20 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
+use gpv_remote_core::file_wire::{
+    FileRpcOk, FileRpcOp, FileRpcReply, FileStreamOpen, FileUploadReply, FileWireEntryKind, FileWireError, FileWireErrorCode, FILE_LIST_PAGE_MAX_ENTRIES, FILE_STREAM_HEAD_MAX_BYTES,
+};
 use gpv_remote_core::host_address::encode_viewer_id;
 use gpv_remote_core::host_control_messages::{
     GuiToHostNetMessage, HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteApprovalDecision, RemoteAuditEvent,
     RemoteHostApprovalRequest, RemoteHostConfigPatch, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
 };
 use gpv_remote_core::local_frame::{
-    encode_local_version_frame, encode_local_video_frame, AgentToNetMessage, GuiToViewerNetMessage, LocalFrameKind, NetToAgentMessage, RemoteViewerDisconnectReason,
+    encode_local_version_frame, encode_local_video_frame, AgentToNetMessage, FileTransferResult, GuiToViewerNetMessage, LocalFrameKind, NetToAgentMessage, RemoteViewerDisconnectReason,
     RemoteViewerLinkState, ViewerNetToGuiMessage,
 };
 use gpv_remote_core::redacted::Redacted;
@@ -27,10 +30,15 @@ use gpv_remote_core::wire::{
 use gpv_remote_net::host::HOST_CONNECTIONS_PER_DEVICE_MAX;
 use gpv_remote_net::host_agent_link::{HostAgentLauncher, HostAgentLink};
 use gpv_remote_net::host_audit::AUDIT_KIND_CONNECTION_LIMIT_REFUSED;
+use gpv_remote_net::host_file_audit::HOST_FILE_AUDIT_FILE_NAME;
+use gpv_remote_net::host_files::HostFileTrash;
 use gpv_remote_net::host_peers::{HOST_CONFIG_FILE_NAME, HOST_KEY_FILE_NAME, HOST_PID_FILE_NAME};
 use gpv_remote_net::host_runtime::{run_host_net, HostNetOptions, HostRelayOverride, HOST_CONCURRENT_CONNECTIONS_MAX};
 use gpv_remote_net::net_endpoint::{bind_remote_endpoint, load_or_create_secret_key_file, RelayCertificateTrust, VIEWER_ACCEPTS_VIDEO_STREAMS_MAX};
-use gpv_remote_net::remote_frame_io::{decode_local_json_message, local_json_frame, open_local_link, read_control_message, read_local_frame, write_control_message, write_frame_bytes};
+use gpv_remote_net::remote_frame_io::{
+    decode_local_json_message, local_json_frame, open_local_link, read_control_message, read_local_frame, read_wire_message_within, write_control_message, write_frame_bytes,
+    write_wire_message_within,
+};
 use gpv_remote_net::viewer::{run_viewer_net, ViewerNetOptions, VIEWER_HOST_NOTICES_PER_WINDOW_MAX};
 use gpv_remote_net::{REMOTE_NET_EXIT_OK, REMOTE_NET_EXIT_VERSION_MISMATCH};
 use iroh::{RelayMap, RelayUrl};
@@ -156,16 +164,24 @@ struct HostGui {
     next_id: u32,
     events: VecDeque<HostNetToGuiMessage>,
     net: JoinHandle<i32>,
+    /// 호스트가 휴지통으로 보낸 경로 — 가짜 휴지통이 적는다(이 PC 의 휴지통은 건드리지 않는다).
+    trashed: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl HostGui {
     async fn start(state_dir: &Path, relay: HostRelayOverride, agent_launcher: HostAgentLauncher) -> Self {
         let (mut to_net, net_reader) = pipe();
         let (net_writer, mut from_net) = pipe();
-        let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: state_dir.to_path_buf(), agent_launcher, relay_override: Some(relay) };
+        let trashed = Arc::new(Mutex::new(Vec::new()));
+        let recorder = trashed.clone();
+        let fake_trash: HostFileTrash = Arc::new(move |paths: &[PathBuf]| {
+            recorder.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(paths);
+            Ok(())
+        });
+        let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: state_dir.to_path_buf(), agent_launcher, relay_override: Some(relay), file_trash_override: Some(fake_trash) };
         let net = tokio::spawn(run_host_net(options, net_reader, net_writer));
         within("the host GUI link version exchange", open_local_link(&mut from_net, &mut to_net, APP_VERSION)).await.unwrap();
-        Self { to_net: Some(to_net), from_net, next_id: 0, events: VecDeque::new(), net }
+        Self { to_net: Some(to_net), from_net, next_id: 0, events: VecDeque::new(), net, trashed }
     }
 
     async fn read(&mut self) -> HostNetToGuiMessage {
@@ -415,7 +431,9 @@ impl PairedHost {
         agent.send(AgentToNetMessage::Displays { displays: displays.clone(), capture_display_id: None }).await;
         let connected = viewer.next_state().await;
         let expected_notices = vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }];
-        assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices });
+        // 제품의 뷰어 net 은 늘 파일을 청한다 — 되는지는 권한이 정한다
+        let files = session.permission == RemotePermission::Control;
+        assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices, files });
         assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160 }));
         (viewer, agent, session)
     }
@@ -518,7 +536,7 @@ async fn an_approved_control_session_carries_video_out_and_input_in() {
     assert_eq!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Busy);
     let audit = paired.host.audit().await;
     assert!(matches!(&audit[0], RemoteAuditEvent::SessionEnded { name, permission: RemotePermission::Control, reason: RemoteSessionEndReason::ViewerLeft, path: Some(_), .. } if name == "desk"), "{:?}", audit[0]);
-    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: false }));
+    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: false, files: true }));
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
@@ -545,8 +563,8 @@ async fn a_remembered_control_approval_lets_the_next_connection_in_without_askin
     paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
     let audit = paired.host.audit().await;
     assert!(audit.contains(&RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: paired.viewer_id.clone(), allow_control: true, auto_approve: true }), "{audit:?}");
-    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: false }));
-    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: true }));
+    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: false, files: true }));
+    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: paired.viewer_id.clone(), permission: RemotePermission::Control, auto_approved: true, files: true }));
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
@@ -635,7 +653,7 @@ async fn the_host_drops_clipboard_text_a_view_only_viewer_sends_on_the_wire() {
     let endpoint = bare_viewer_endpoint(&paired.viewer_key_file, &paired.relay).await;
     let conn = within("the raw viewer to connect", endpoint.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
     let (mut control_tx, _control_rx) = conn.open_bi().await.unwrap();
-    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 3840, max_height: 2160 }).await.unwrap();
+    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 3840, max_height: 2160, want_files: false }).await.unwrap();
     let approval = paired.approval_request().await;
     paired.host.request(HostControlRequest::SessionDecide { request_id: approval.request_id, decision: RemoteApprovalDecision::View, remember: false }).await.unwrap();
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
@@ -1132,7 +1150,7 @@ async fn a_viewer_that_grants_no_video_stream_does_not_jam_the_video_queue() {
     let conn = within("the stingy viewer to connect", stingy.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
     let (mut control_tx, mut control_rx) = conn.open_bi().await.unwrap();
     // 뷰어가 선언한 상자는 절대 상한(7680×4320)으로 잘려 도우미까지 간다
-    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 1280, max_height: u32::MAX }).await.unwrap();
+    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 1280, max_height: u32::MAX, want_files: false }).await.unwrap();
     let request = paired.approval_request().await;
     assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View, remember: false }).await, Ok(HostControlReply::Done));
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
@@ -1211,7 +1229,7 @@ async fn local_links_with_another_app_version_are_not_served() {
     let (launcher, _agents) = fake_agent_launcher();
     let (mut to_net, net_reader) = pipe();
     let (net_writer, _from_net) = pipe();
-    let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: dir.0.join("remote-host"), agent_launcher: launcher, relay_override: Some(relay.host_override()) };
+    let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: dir.0.join("remote-host"), agent_launcher: launcher, relay_override: Some(relay.host_override()), file_trash_override: None };
     let host = tokio::spawn(run_host_net(options, net_reader, net_writer));
     write_frame_bytes(&mut to_net, &encode_local_version_frame("0.0.1-other").unwrap()).await.unwrap();
     assert_eq!(within("the host net to exit", host).await.unwrap(), REMOTE_NET_EXIT_VERSION_MISMATCH);
@@ -1225,4 +1243,415 @@ async fn local_links_with_another_app_version_are_not_served() {
     write_frame_bytes(&mut to_net, &encode_local_version_frame("0.0.1-other").unwrap()).await.unwrap();
     assert_eq!(within("the viewer net to exit", viewer).await.unwrap(), REMOTE_NET_EXIT_VERSION_MISMATCH);
     assert!(!dir.0.join("remote-viewer.key").exists());
+}
+
+// ── 파일 전송(DOCS/remote-file-transfer-design.md §10 의 net 통합 시험) ─────────────────────────────────────────────────────────
+
+/// 같은 바이트인지 재기 쉬운 결정적 내용 — 압축되지 않고, 어긋난 자리가 있으면 비교가 잡는다.
+fn file_test_bytes(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// 폴더 안의 `.gpv-part` 이름들.
+fn part_files_in(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).filter(|name| name.ends_with(".gpv-part")).collect()
+}
+
+async fn until_no_part_file_in(dir: &Path, what: &str) {
+    within(what, async {
+        while !part_files_in(dir).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+/// 파일 RPC 하나를 보내고 그 답을 받는다(그 사이의 경로 갱신 · 진행 통지는 건너뛴다).
+async fn file_rpc(viewer: &mut ViewerGui, id: u32, request: FileRpcOp) -> FileRpcReply {
+    viewer.send(GuiToViewerNetMessage::FileRpc { id, request }).await;
+    loop {
+        match next_viewer_message(viewer).await {
+            ViewerNetToGuiMessage::FileRpcReply { id: answered, reply } if answered == id => return reply,
+            ViewerNetToGuiMessage::FileTransferProgress { .. } => {}
+            other => panic!("파일 RPC {id} 의 답을 기다리는데 {other:?}"),
+        }
+    }
+}
+
+fn rpc_error_code(reply: FileRpcReply) -> FileWireErrorCode {
+    match reply {
+        FileRpcReply::Err(FileWireError { code, .. }) => code,
+        FileRpcReply::Ok(ok) => panic!("거절돼야 하는데 통과했다: {ok:?}"),
+    }
+}
+
+/// 전송의 끝과 그 사이에 받은 진행 통지 수.
+async fn file_transfer_end(viewer: &mut ViewerGui, transfer_id: u32) -> (FileTransferResult, usize) {
+    let mut progress = 0;
+    loop {
+        match next_viewer_message(viewer).await {
+            ViewerNetToGuiMessage::FileTransferProgress { transfer_id: id, .. } if id == transfer_id => progress += 1,
+            ViewerNetToGuiMessage::FileTransferEnded { transfer_id: id, result } if id == transfer_id => return (result, progress),
+            other => panic!("전송 {transfer_id} 의 끝을 기다리는데 {other:?}"),
+        }
+    }
+}
+
+/// 전송의 첫 진행 통지 — 바이트가 흐르기 시작했다.
+async fn file_transfer_first_progress(viewer: &mut ViewerGui, transfer_id: u32) {
+    loop {
+        match next_viewer_message(viewer).await {
+            ViewerNetToGuiMessage::FileTransferProgress { transfer_id: id, .. } if id == transfer_id => return,
+            other => panic!("전송 {transfer_id} 의 진행을 기다리는데 {other:?}"),
+        }
+    }
+}
+
+async fn end_product_session(paired: &mut PairedHost, mut viewer: ViewerGui, mut agent: FakeAgent) {
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Stopped);
+    assert_eq!(viewer.exit_code().await, REMOTE_NET_EXIT_OK);
+    paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
+}
+
+/// 파일 감사 기록의 (op, path, bytes, ok).
+fn file_audit_lines(paired: &PairedHost) -> Vec<(String, String, Option<u64>, bool)> {
+    let text = std::fs::read_to_string(paired.dir.0.join("remote-host").join(HOST_FILE_AUDIT_FILE_NAME)).unwrap_or_default();
+    text.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|line| {
+            assert_eq!(line["viewerId"].as_str(), Some(paired.viewer_id.as_str()));
+            (line["op"].as_str().unwrap().to_string(), line["path"].as_str().unwrap().to_string(), line["bytes"].as_u64(), line["ok"].as_bool().unwrap())
+        })
+        .collect()
+}
+
+/// 제품의 뷰어 net 을 거치지 않고 붙은 세션(규약대로 굴지 않는 뷰어의 자리). `HelloAck` 까지 받고, 그 `files` 를 돌려준다.
+struct RawSession {
+    endpoint: iroh::Endpoint,
+    conn: iroh::endpoint::Connection,
+    control_tx: iroh::endpoint::SendStream,
+    agent: FakeAgent,
+    files: bool,
+}
+
+impl RawSession {
+    async fn start(paired: &mut PairedHost, want: RemotePermission, decision: RemoteApprovalDecision, want_files: bool) -> Self {
+        let endpoint = bare_viewer_endpoint(&paired.viewer_key_file, &paired.relay).await;
+        let conn = within("the raw viewer to connect", endpoint.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
+        let (mut control_tx, mut control_rx) = conn.open_bi().await.unwrap();
+        write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want, max_width: 3840, max_height: 2160, want_files }).await.unwrap();
+        let approval = paired.approval_request().await;
+        paired.host.request(HostControlRequest::SessionDecide { request_id: approval.request_id, decision, remember: false }).await.unwrap();
+        let mut agent = FakeAgent::launched(&mut paired.agents).await;
+        assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { .. })));
+        agent.send(AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 320, height: 240, primary: true }], capture_display_id: None }).await;
+        let files = within("the HelloAck", async {
+            loop {
+                match read_control_message::<_, HostToViewerMessage>(&mut control_rx).await.unwrap().expect("the host closed the control stream") {
+                    HostToViewerMessage::HelloAck { files, .. } => break files,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(matches!(agent.next().await, Some(NetToAgentMessage::CaptureStart { .. })));
+        // 읽는 쪽은 놓는다 — 호스트의 쓰기가 막히지 않게 끝까지 비우는 태스크로 넘긴다
+        tokio::spawn(async move { while let Ok(Some(_)) = read_control_message::<_, HostToViewerMessage>(&mut control_rx).await {} });
+        Self { endpoint, conn, control_tx, agent, files }
+    }
+
+    async fn end(mut self) {
+        write_control_message(&mut self.control_tx, &ViewerToHostMessage::Bye { reason: RemoteSessionEndReason::ViewerLeft }).await.unwrap();
+        self.agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+        self.endpoint.close().await;
+    }
+
+    /// upload 스트림을 열고 머리를 보내 시작 응답까지 받는다.
+    async fn begin_upload(&self, dir: &Path, name: &str, size: u64) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
+        let (mut send, mut recv) = within("an upload stream to open", self.conn.open_bi()).await.unwrap();
+        let head = FileStreamOpen::Upload { dir: path_text(dir), name: name.into(), size, mtime_ms: None, mode: None, overwrite: false };
+        write_wire_message_within(&mut send, &head, FILE_STREAM_HEAD_MAX_BYTES).await.unwrap();
+        let start = within("the upload start reply", read_wire_message_within::<_, FileUploadReply>(&mut recv, FILE_STREAM_HEAD_MAX_BYTES)).await.unwrap();
+        assert_eq!(start, Some(FileUploadReply::Ok {}));
+        (send, recv)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_session_lists_pages_makes_renames_stats_and_trashes_host_files() {
+    let mut paired = PairedHost::start("files-rpc", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    let total = FILE_LIST_PAGE_MAX_ENTRIES + 7;
+    for index in 0..total {
+        std::fs::write(host_dir.join(format!("f{index:05}")), b"").unwrap();
+    }
+    std::fs::create_dir(host_dir.join("sub")).unwrap();
+    let (mut viewer, agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+
+    let info = file_rpc(&mut viewer, 1, FileRpcOp::Info).await;
+    assert!(matches!(&info, FileRpcReply::Ok(FileRpcOk::Info { home, .. }) if !home.is_empty()), "{info:?}");
+    assert!(matches!(file_rpc(&mut viewer, 2, FileRpcOp::Roots).await, FileRpcReply::Ok(FileRpcOk::Roots { roots }) if !roots.is_empty()));
+
+    // 페이지를 넘겨 가며 전부 — 빠지거나 겹치는 이름 없이
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let reply = file_rpc(&mut viewer, 10 + pages, FileRpcOp::List { path: path_text(&host_dir), cursor: cursor.take() }).await;
+        let FileRpcReply::Ok(FileRpcOk::List { entries, next }) = reply else { panic!("목록이 실패했다: {reply:?}") };
+        assert!(entries.len() <= FILE_LIST_PAGE_MAX_ENTRIES);
+        if pages == 0 {
+            assert_eq!(entries.len(), FILE_LIST_PAGE_MAX_ENTRIES);
+        }
+        seen.extend(entries.into_iter().map(|entry| (entry.name, entry.kind)));
+        pages += 1;
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 2);
+    let mut expected: Vec<(String, FileWireEntryKind)> = (0..total).map(|index| (format!("f{index:05}"), FileWireEntryKind::File)).collect();
+    expected.push(("sub".into(), FileWireEntryKind::Dir));
+    assert_eq!(seen, expected);
+
+    let made = host_dir.join("made");
+    assert_eq!(file_rpc(&mut viewer, 20, FileRpcOp::Mkdir { path: path_text(&made) }).await, FileRpcReply::Ok(FileRpcOk::Done {}));
+    assert!(made.is_dir());
+    assert_eq!(rpc_error_code(file_rpc(&mut viewer, 21, FileRpcOp::Mkdir { path: path_text(&made) }).await), FileWireErrorCode::Exists);
+    assert_eq!(file_rpc(&mut viewer, 22, FileRpcOp::Rename { path: path_text(&made), new_name: "renamed".into() }).await, FileRpcReply::Ok(FileRpcOk::Done {}));
+    assert!(host_dir.join("renamed").is_dir() && !made.exists());
+    assert!(matches!(file_rpc(&mut viewer, 23, FileRpcOp::Stat { path: path_text(&host_dir.join("renamed")) }).await, FileRpcReply::Ok(FileRpcOk::Stat { kind: FileWireEntryKind::Dir, .. })));
+    assert_eq!(rpc_error_code(file_rpc(&mut viewer, 24, FileRpcOp::Stat { path: path_text(&host_dir.join("missing")) }).await), FileWireErrorCode::NotFound);
+    assert_eq!(rpc_error_code(file_rpc(&mut viewer, 25, FileRpcOp::Rename { path: path_text(&host_dir.join("renamed")), new_name: "..".into() }).await), FileWireErrorCode::InvalidPath);
+
+    // 휴지통 — 이 테스트의 호스트는 가짜 휴지통을 쓴다(실제 휴지통을 건드리지 않는다)
+    let doomed = host_dir.join("f00003");
+    assert_eq!(file_rpc(&mut viewer, 26, FileRpcOp::Trash { paths: vec![path_text(&doomed)] }).await, FileRpcReply::Ok(FileRpcOk::Done {}));
+    assert_eq!(*paired.host.trashed.lock().unwrap_or_else(|e| e.into_inner()), vec![doomed.clone()]);
+
+    // FT4 · 정규화하지 않는 `..` 거절(⑧)
+    let parent_hop = format!("{}{}sub{}..{}f00001", path_text(&host_dir), std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
+    assert_eq!(rpc_error_code(file_rpc(&mut viewer, 30, FileRpcOp::Stat { path: parent_hop.clone() }).await), FileWireErrorCode::InvalidPath);
+    assert_eq!(rpc_error_code(file_rpc(&mut viewer, 31, FileRpcOp::List { path: "relative".into(), cursor: None }).await), FileWireErrorCode::InvalidPath);
+    if cfg!(windows) {
+        // 실제로 있는 파일을 `\\?\` 로 가리켜도 열지 않는다 — 앞의 검사를 건너뛰는 표기다. UNC 는 열려고 시도조차 하지 않는다
+        let verbatim = format!(r"\\?\{}", path_text(&host_dir.join("f00001")));
+        assert_eq!(rpc_error_code(file_rpc(&mut viewer, 32, FileRpcOp::Stat { path: verbatim }).await), FileWireErrorCode::UnsupportedPath);
+        assert_eq!(rpc_error_code(file_rpc(&mut viewer, 33, FileRpcOp::Stat { path: r"\\.\C:".into() }).await), FileWireErrorCode::UnsupportedPath);
+        assert_eq!(rpc_error_code(file_rpc(&mut viewer, 34, FileRpcOp::List { path: r"\\gpv-test-server.invalid\share".into(), cursor: None }).await), FileWireErrorCode::UnsupportedPath);
+    }
+
+    end_product_session(&mut paired, viewer, agent).await;
+    // 바꾼 것만 적는다 — 목록 · stat · info · roots 는 적지 않는다
+    let lines = file_audit_lines(&paired);
+    let ops: Vec<(&str, bool)> = lines.iter().map(|(op, _, _, ok)| (op.as_str(), *ok)).collect();
+    assert_eq!(ops, [("mkdir", true), ("mkdir", false), ("rename", true), ("rename", false), ("trash", true)]);
+    assert_eq!(lines[0].1, path_text(&made));
+    assert_eq!(lines[4].1, path_text(&doomed));
+    assert!(paired.host.audit().await.iter().any(|event| matches!(event, RemoteAuditEvent::SessionStarted { files: true, .. })));
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_and_download_carry_the_same_bytes_and_leave_an_audit_line() {
+    let mut paired = PairedHost::start("files-transfer", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    let local_dir = paired.dir.0.join("local-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    std::fs::create_dir(&local_dir).unwrap();
+    let (mut viewer, agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+
+    // ② 보내기: 이 PC → 호스트. 수정 시각이 따라간다
+    let sent = file_test_bytes(3 * 1024 * 1024 + 17, 1);
+    let local_source = local_dir.join("up.bin");
+    std::fs::write(&local_source, &sent).unwrap();
+    let mtime = std::time::UNIX_EPOCH + Duration::from_millis(1_650_000_000_123);
+    std::fs::File::options().write(true).open(&local_source).unwrap().set_modified(mtime).unwrap();
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 1, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "up.bin".into(), overwrite: false }).await;
+    let (result, progress) = file_transfer_end(&mut viewer, 1).await;
+    assert_eq!(result, FileTransferResult::Ok);
+    assert!(progress >= 1, "진행 통지가 하나도 없었다");
+    assert!(std::fs::read(host_dir.join("up.bin")).unwrap() == sent, "호스트에 도착한 바이트가 다르다");
+    assert_eq!(std::fs::metadata(host_dir.join("up.bin")).unwrap().modified().unwrap(), mtime);
+    assert!(part_files_in(&host_dir).is_empty());
+    // 같은 이름은 덮어쓰기를 청하지 않으면 시작 응답에서 거절된다
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "up.bin".into(), overwrite: false }).await;
+    assert!(matches!(file_transfer_end(&mut viewer, 2).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::Exists, .. })));
+    // 호스트에 만들 수 없는 이름
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 3, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "../escape.bin".into(), overwrite: false }).await;
+    assert!(matches!(file_transfer_end(&mut viewer, 3).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::InvalidPath, .. })));
+    assert!(!paired.dir.0.join("escape.bin").exists());
+
+    // ③ 받기: 호스트 → 이 PC
+    let hosted = file_test_bytes(2 * 1024 * 1024 + 5, 2);
+    std::fs::write(host_dir.join("down.bin"), &hosted).unwrap();
+    let local_target = local_dir.join("down.bin");
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 4, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local_target), overwrite: false }).await;
+    assert_eq!(file_transfer_end(&mut viewer, 4).await.0, FileTransferResult::Ok);
+    assert!(std::fs::read(&local_target).unwrap() == hosted, "이 PC 에 도착한 바이트가 다르다");
+    assert!(part_files_in(&local_dir).is_empty());
+    // 이미 있는 이름 — 호스트에 묻기 전에 거절된다
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 5, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local_target), overwrite: false }).await;
+    assert!(matches!(file_transfer_end(&mut viewer, 5).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::Exists, .. })));
+    // 덮어쓰기를 청하면 바뀐다 · 폴더는 받지 않는다 · 없는 파일
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 6, remote_path: path_text(&host_dir.join("up.bin")), local_path: path_text(&local_target), overwrite: true }).await;
+    assert_eq!(file_transfer_end(&mut viewer, 6).await.0, FileTransferResult::Ok);
+    assert!(std::fs::read(&local_target).unwrap() == sent);
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 7, remote_path: path_text(&host_dir.join("missing")), local_path: path_text(&local_dir.join("missing")), overwrite: false }).await;
+    assert!(matches!(file_transfer_end(&mut viewer, 7).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::NotFound, .. })));
+    assert!(!local_dir.join("missing").exists() && part_files_in(&local_dir).is_empty());
+
+    end_product_session(&mut paired, viewer, agent).await;
+    let lines = file_audit_lines(&paired);
+    let upload_target = path_text(&host_dir.join("up.bin"));
+    assert!(lines.contains(&("upload".into(), upload_target.clone(), Some(sent.len() as u64), true)), "{lines:?}");
+    assert!(lines.contains(&("upload".into(), upload_target, None, false)), "{lines:?}");
+    assert!(lines.contains(&("download".into(), path_text(&host_dir.join("down.bin")), Some(hosted.len() as u64), true)), "{lines:?}");
+    assert!(lines.iter().any(|(op, path, _, ok)| op == "download" && path == &path_text(&host_dir.join("missing")) && !ok), "{lines:?}");
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_only_session_gets_no_files_and_cannot_open_a_second_stream() {
+    let mut paired = PairedHost::start("files-view", true).await;
+    // 제품의 뷰어: Connected.files = false(session_comes_up 이 단언한다), 파일 요청은 뷰어 net 이 거절한다
+    let (mut viewer, agent, session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::View).await;
+    assert_eq!(session.permission, RemotePermission::View);
+    assert_eq!(rpc_error_code(file_rpc(&mut viewer, 1, FileRpcOp::Roots).await), FileWireErrorCode::FilesNotAllowed);
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: "/x".into(), local_path: path_text(&paired.dir.0.join("x")), overwrite: false }).await;
+    assert!(matches!(file_transfer_end(&mut viewer, 1).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::FilesNotAllowed, .. })));
+    end_product_session(&mut paired, viewer, agent).await;
+
+    // 규약 밖의 뷰어가 파일을 청해도: HelloAck 는 files = false 이고, 둘째 양방향 스트림은 열리지 않는다(QUIC 한도 1)
+    let raw = RawSession::start(&mut paired, RemotePermission::View, RemoteApprovalDecision::View, true).await;
+    assert!(!raw.files, "보기 전용 세션에 파일이 허용됐다");
+    assert!(stays_blocked(raw.conn.open_bi()).await, "보기 전용 세션이 둘째 양방향 스트림을 열었다");
+    raw.end().await;
+    assert!(paired.host.audit().await.iter().any(|event| matches!(event, RemoteAuditEvent::SessionStarted { permission: RemotePermission::View, files: false, .. })));
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_session_gets_files_only_when_the_viewer_asks_for_them() {
+    let mut paired = PairedHost::start("files-want", true).await;
+    // 청한 제어 세션: 둘째 스트림이 열리고 RPC 가 답한다 — 아래 단언이 늘 참인 단언이 아니라는 대조군
+    let raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    assert!(raw.files);
+    let (mut send, mut recv) = within("a file stream to open", raw.conn.open_bi()).await.unwrap();
+    write_wire_message_within(&mut send, &FileStreamOpen::Rpc, FILE_STREAM_HEAD_MAX_BYTES).await.unwrap();
+    write_wire_message_within(&mut send, &gpv_remote_core::file_wire::FileRpcRequest { id: 9, op: FileRpcOp::Roots }, FILE_STREAM_HEAD_MAX_BYTES).await.unwrap();
+    let answer = within("the RPC answer", read_wire_message_within::<_, gpv_remote_core::file_wire::FileRpcResponse>(&mut recv, 256 * 1024)).await.unwrap().unwrap();
+    assert!(matches!(answer.reply, FileRpcReply::Ok(FileRpcOk::Roots { .. })) && answer.id == 9);
+    // 같은 종류의 둘째 스트림(RPC)은 reset 된다
+    let (mut second_send, mut second_recv) = within("a second RPC stream to open", raw.conn.open_bi()).await.unwrap();
+    write_wire_message_within(&mut second_send, &FileStreamOpen::Rpc, FILE_STREAM_HEAD_MAX_BYTES).await.unwrap();
+    assert!(within("the second RPC stream to be reset", read_wire_message_within::<_, gpv_remote_core::file_wire::FileRpcResponse>(&mut second_recv, 1024)).await.is_err());
+    drop((send, recv));
+    raw.end().await;
+
+    // 파일을 청하지 않은 제어 세션(옛 뷰어): files = false, 둘째 스트림은 열리지 않는다
+    let raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, false).await;
+    assert!(!raw.files, "wantFiles 없이 붙은 제어 세션에 파일이 허용됐다");
+    assert!(stays_blocked(raw.conn.open_bi()).await, "wantFiles 없이 붙은 제어 세션이 둘째 양방향 스트림을 열었다");
+    raw.end().await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_shorter_or_longer_than_announced_leave_no_part_file() {
+    let mut paired = PairedHost::start("files-length", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    let raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    assert!(raw.files);
+    for (name, sent_len) in [("short.bin", 50usize), ("long.bin", 150), ("exact.bin", 100)] {
+        let (mut send, mut recv) = raw.begin_upload(&host_dir, name, 100).await;
+        // 길게 보내는 쪽은 호스트가 size 뒤를 읽다 끊을 수 있다 — 쓰기 실패는 그 결과다
+        let _written_or_stopped = send.write_all(&file_test_bytes(sent_len, 3)).await;
+        let _finished_or_stopped = send.finish();
+        let end = within("the upload end reply", read_wire_message_within::<_, FileUploadReply>(&mut recv, FILE_STREAM_HEAD_MAX_BYTES)).await;
+        if sent_len == 100 {
+            assert_eq!(end.unwrap(), Some(FileUploadReply::Ok {}));
+            assert_eq!(std::fs::read(host_dir.join(name)).unwrap(), file_test_bytes(100, 3));
+        } else {
+            assert!(matches!(end, Ok(Some(FileUploadReply::Err(_)))), "{name}: {end:?}");
+            assert!(!host_dir.join(name).exists(), "{name} 이 완성본으로 남았다");
+        }
+        assert!(part_files_in(&host_dir).is_empty(), "{name}: .gpv-part 가 남았다");
+    }
+    raw.end().await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_the_session_mid_upload_removes_the_part_file() {
+    let mut paired = PairedHost::start("files-session-end", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    let raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    let (mut send, _recv) = raw.begin_upload(&host_dir, "half.bin", 1024 * 1024).await;
+    send.write_all(&file_test_bytes(4096, 4)).await.unwrap();
+    within("the part file to appear", async {
+        while part_files_in(&host_dir).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    // 업로드 스트림은 열어 둔 채 세션을 끝낸다
+    raw.end().await;
+    until_no_part_file_in(&host_dir, "the host to remove the part file of the ended session").await;
+    assert!(!host_dir.join("half.bin").exists());
+    drop(send);
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_transfer_from_the_viewer_leaves_no_part_file_on_either_side() {
+    let mut paired = PairedHost::start("files-cancel", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    let local_dir = paired.dir.0.join("local-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    std::fs::create_dir(&local_dir).unwrap();
+    // 첫 진행 통지 뒤에 취소해도 아직 한참 남는 크기
+    let big = file_test_bytes(64 * 1024 * 1024, 5);
+    std::fs::write(host_dir.join("big-down.bin"), &big).unwrap();
+    std::fs::write(local_dir.join("big-up.bin"), &big).unwrap();
+    drop(big);
+    let (mut viewer, agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+
+    let local_target = local_dir.join("big-down.bin.received");
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: path_text(&host_dir.join("big-down.bin")), local_path: path_text(&local_target), overwrite: false }).await;
+    file_transfer_first_progress(&mut viewer, 1).await;
+    viewer.send(GuiToViewerNetMessage::FileTransferCancel { transfer_id: 1 }).await;
+    assert_eq!(file_transfer_end(&mut viewer, 1).await.0, FileTransferResult::Cancelled);
+    // 뷰어 쪽은 끝을 알리기 전에 지운다
+    assert!(part_files_in(&local_dir).is_empty() && !local_target.exists());
+
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: path_text(&local_dir.join("big-up.bin")), remote_dir: path_text(&host_dir), name: "big-up.bin".into(), overwrite: false }).await;
+    file_transfer_first_progress(&mut viewer, 2).await;
+    viewer.send(GuiToViewerNetMessage::FileTransferCancel { transfer_id: 2 }).await;
+    assert_eq!(file_transfer_end(&mut viewer, 2).await.0, FileTransferResult::Cancelled);
+    until_no_part_file_in(&host_dir, "the host to remove the part file of the cancelled upload").await;
+    assert!(!host_dir.join("big-up.bin").exists());
+
+    // 취소 뒤에도 세션의 파일 기능은 그대로다
+    assert!(matches!(file_rpc(&mut viewer, 3, FileRpcOp::Stat { path: path_text(&host_dir.join("big-down.bin")) }).await, FileRpcReply::Ok(FileRpcOk::Stat { kind: FileWireEntryKind::File, .. })));
+    end_product_session(&mut paired, viewer, agent).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }

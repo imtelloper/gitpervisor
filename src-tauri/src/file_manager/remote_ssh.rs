@@ -70,7 +70,7 @@ pub(crate) async fn fm_ssh_open(
         log::warn!("ssh last-connected not saved {host_id}: {}", e.message);
     }
     let info = conn.info.clone();
-    if let Err(conn) = super::fm_open_finish(owner, seq, remote.clone(), conn) {
+    if let Err(conn) = super::fm_open_finish(owner, seq, remote.clone(), super::FmRemoteConn::Ssh(conn)) {
         // 그사이 창이 닫혔거나 같은 창이 다시 열기를 눌렀다 — 볼 곳이 없는 연결을 남기지 않는다.
         super::fm_close_in_background(conn);
         return Err(IpcError::new(ErrorCode::Cancelled, text_file_manager::fm_connect_cancelled()));

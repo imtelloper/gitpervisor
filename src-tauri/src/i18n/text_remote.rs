@@ -409,6 +409,22 @@ pub fn remote_viewer_net_not_reading() -> &'static str {
     }
 }
 
+// ── 파일 창(원격 데스크톱 파일 전송 — DOCS/remote-file-transfer-design.md) ──
+
+pub fn remote_viewer_files_session_ended() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 세션이 끝났습니다",
+        Lang::En => "The remote session has ended",
+    }
+}
+
+pub fn remote_viewer_files_not_allowed() -> &'static str {
+    match lang() {
+        Lang::Ko => "이 원격 세션에서는 파일을 주고받을 수 없습니다 — 제어 권한으로 접속한 세션에서만 됩니다",
+        Lang::En => "Files can't be exchanged in this remote session — only in a session connected with control",
+    }
+}
+
 // ── 승인 요청 OS 알림(§5.4 — 앱이 뒤에 있을 때) ──────────────────────────────
 
 pub fn remote_approval_notification_title() -> &'static str {

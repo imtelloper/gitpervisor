@@ -29,7 +29,7 @@ export type RemoteViewerEndReason =
 export type RemoteViewerLinkView =
   | { phase: "connecting" }
   | { phase: "awaitingApproval" }
-  | { phase: "connected"; permission: RemotePermission; hostOs: RemoteOs; displays: RemoteDisplay[] }
+  | { phase: "connected"; permission: RemotePermission; hostOs: RemoteOs; displays: RemoteDisplay[]; files: boolean }
   | { phase: "disconnected"; reason: RemoteViewerEndReason };
 
 export interface RemoteViewerSessionView {
@@ -58,6 +58,18 @@ function upsertRemoteHostNotice(notices: RemoteHostNotice[], notice: RemoteHostN
     return notice.kind === "controlRestored" ? others : [...others, notice];
   }
   return [...notices.filter((n) => n.kind !== notice.kind), notice];
+}
+
+/**
+ * 툴바 [파일] 버튼의 상태(DOCS/remote-file-transfer-design.md §4-3) — 연결 전 · 끊긴 뒤에는 버튼이 없다(null). 보기 전용 세션에는 파일이
+ * 없고, 제어 세션인데 호스트가 파일을 싣지 않았으면 원격 PC 의 앱이 지원하지 않는 것이다.
+ */
+export type RemoteViewerFilesAvailability = "ready" | "viewOnly" | "unsupported";
+
+export function remoteViewerFilesAvailability(link: RemoteViewerLinkView): RemoteViewerFilesAvailability | null {
+  if (link.phase !== "connected") return null;
+  if (link.permission !== "control") return "viewOnly";
+  return link.files ? "ready" : "unsupported";
 }
 
 export function endRemoteViewerSession(
@@ -100,6 +112,8 @@ export function applyRemoteViewerLinkMessage(
               permission: state.permission,
               hostOs: state.hostOs,
               displays: state.displays,
+              // 이 필드 전의 뷰어 net(옛 앱) 은 싣지 않는다 — 없으면 파일이 안 되는 세션이다
+              files: state.files === true,
             },
             notices: state.notices.reduce(upsertRemoteHostNotice, view.notices),
           };

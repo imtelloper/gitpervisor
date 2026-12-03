@@ -2,12 +2,12 @@
 // 경로 · 모니터 선택 · 한/영 · 일시정지 · 끊기, 그리고 창 제목줄 몫(끌기 · 창 버튼). OS 제목줄은 끈다 — 흰 OS 제목줄이 어두운 앱과
 // 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
 // 최대화뿐이다(capabilities/remote-viewer.json).
-import { ChevronDown, ClipboardCheck, ClipboardX, Eye, Languages, Monitor, MousePointer2, Pause, Play, Unplug, X } from "lucide-react";
+import { ChevronDown, ClipboardCheck, ClipboardX, Eye, FolderOpen, Languages, Monitor, MousePointer2, Pause, Play, Unplug, X } from "lucide-react";
 import type { Ref } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import type { RemoteConnectionPath, RemoteViewerTab } from "../../lib/ipc";
-import type { RemoteViewerLinkView, RemoteViewerSessionView } from "../../lib/remote-viewer-session";
+import type { RemoteViewerFilesAvailability, RemoteViewerLinkView, RemoteViewerSessionView } from "../../lib/remote-viewer-session";
 import { WindowControls } from "../WindowControls";
 
 const remoteViewerFocusCls = "outline-none focus-visible:ring-1 focus-visible:ring-accent";
@@ -147,6 +147,7 @@ export function RemoteViewerSessionControls({
   onTogglePause,
   onToggleHangul,
   clipboardSync,
+  files,
   onSelectDisplay,
   onDisconnect,
 }: {
@@ -157,6 +158,8 @@ export function RemoteViewerSessionControls({
   onToggleHangul?: () => void;
   /** 클립보드 공유 토글 — 제어 권한으로 접속해 있을 때만 준다(보기 전용은 어느 방향도 공유하지 않는다). */
   clipboardSync?: { enabled: boolean; onToggle: () => void };
+  /** 파일 창 열기 — 접속해 있을 때만 준다. `ready` 가 아니면 이유를 툴팁에 단 비활성 버튼이다. */
+  files?: { availability: RemoteViewerFilesAvailability; onOpen: () => void };
   onSelectDisplay: (displayId: number) => void;
   onDisconnect: () => void;
 }) {
@@ -227,6 +230,21 @@ export function RemoteViewerSessionControls({
             >
               {clipboardSync.enabled ? <ClipboardCheck size={12} aria-hidden /> : <ClipboardX size={12} aria-hidden />}
               {t.clipboardSync}
+            </button>
+          )}
+          {files && (
+            <button
+              data-gpv="remote-viewer-files"
+              data-availability={files.availability}
+              disabled={files.availability !== "ready"}
+              title={t.filesTitle(files.availability)}
+              // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={files.onOpen}
+              className={`${remoteViewerToolBtnCls} disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-fg-muted`}
+            >
+              <FolderOpen size={12} aria-hidden />
+              {t.files}
             </button>
           )}
           {onToggleHangul && (

@@ -14,17 +14,20 @@
 //! 정해 둔 것으로만 정해지며(커맨드 인자로 받지 않는다), 세션 id 를 받는 커맨드는 **부른 창이 그 세션의 주인일 때만** 듣는다
 //! (창 A 의 스크립트가 창 B 의 접속에 입력을 넣지 못하게).
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use gpv_remote_core::file_wire::{FileRpcOp, FileRpcReply};
 use gpv_remote_core::local_frame::{
-    check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, GuiToViewerNetMessage, LocalFrameError, LocalFrameKind,
-    RemoteViewerDisconnectReason, RemoteViewerLinkState, ViewerNetToGuiMessage,
+    check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, FileTransferResult, GuiToViewerNetMessage, LocalFrameError,
+    LocalFrameKind, RemoteViewerDisconnectReason, RemoteViewerLinkState, ViewerNetToGuiMessage,
 };
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::wire::{RemoteHostNotice, RemotePermission, VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
@@ -53,7 +56,7 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 14] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 15] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
@@ -68,6 +71,8 @@ pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 14] = [
     "remote_viewer_move_tab_to_new_window",
     "remote_viewer_close_window",
     "remote_viewer_clipboard_sync",
+    // 파일 창(별도 문서 창)을 여는 것뿐이다 — 파일 커맨드(`fm_*`)는 이 창에 열지 않는다(파일 전송 설계서 R-K9)
+    "remote_viewer_open_files",
 ];
 
 /// 두 원격 실행 파일(remote/bins)은 빌드할 때 이 패키지의 버전을 읽어 같은 값을 쓴다(remote/bins/build.rs) —
@@ -401,6 +406,9 @@ struct ViewerNetSession {
     to_net: mpsc::SyncSender<Vec<u8>>,
     video: Arc<ViewerVideoBackpressure>,
     window: Arc<Mutex<ViewerWindowLink>>,
+    /// 호스트가 이 접속에 파일을 허락했다(`Connected.files` — 제어 세션 ∧ 호스트가 지원). 읽기 스레드가 그 메시지로 켜고 끊김에 끈다 —
+    /// 창이 하는 말로 정하지 않는다(창은 제어 권한을 꾸며 말할 수 있다).
+    files: Arc<AtomicBool>,
 }
 
 impl ViewerNetSession {
@@ -527,12 +535,12 @@ pub(crate) struct RemoteViewerTabPlacement {
 /// 마지막으로 포커스된 뷰어 창에 — 그것도 없으면 새 창에 둔다. 다른 탭의 접속은 건드리지 않는다.
 /// `open_windows` 는 지금 떠 있는 뷰어 창의 라벨이다.
 pub(crate) fn place_remote_viewer_tab(target: RemoteViewerTarget, host_name: &str, open_windows: &[String]) -> Result<RemoteViewerTabPlacement, IpcError> {
-    let (placement, stale) = {
+    let (placement, (stale, stale_tab)) = {
         let mut link = viewer_link();
         if link.shut_down {
             return Err(IpcError::new(ErrorCode::Cancelled, text_remote::remote_viewer_connect_cancelled()));
         }
-        let mut stale = None;
+        let (mut stale, mut stale_tab) = (None, None);
         if let Some(at) = link.tabs.iter().position(|tab| tab.host_id == target.host_id) {
             if open_windows.contains(&link.tabs[at].owner_window) {
                 let known = &mut link.tabs[at];
@@ -544,7 +552,9 @@ pub(crate) fn place_remote_viewer_tab(target: RemoteViewerTarget, host_name: &st
             }
             // 그 탭의 창이 막 닫혔다(Destroyed 훅이 아직 치우지 않았다) — 사라질 창으로 보내지 않고 새로 연다
             log::info!("[remote-viewer] session #{} belonged to {}, which is gone — opening a new tab", link.tabs[at].tab.session_id, link.tabs[at].owner_window);
-            stale = link.tabs.remove(at).net;
+            let removed = link.tabs.remove(at);
+            stale_tab = Some(removed.tab.session_id);
+            stale = removed.net;
         }
         let existing = choose_viewer_window_for_new_tab(link.last_focused_window.as_deref(), open_windows);
         let new_window = existing.is_none();
@@ -556,8 +566,9 @@ pub(crate) fn place_remote_viewer_tab(target: RemoteViewerTarget, host_name: &st
             link.send_window_event(&window, RemoteViewerWindowEvent::FocusTab { tab: tab.clone() });
         }
         log::info!("[remote-viewer] session #{} opened in {window}", tab.session_id);
-        (RemoteViewerTabPlacement { window, tab, new_window }, stale)
+        (RemoteViewerTabPlacement { window, tab, new_window }, (stale, stale_tab))
     };
+    close_viewer_file_windows(stale_tab.as_slice());
     if let Some(stale) = stale {
         end_viewer_net_session(stale);
     }
@@ -693,15 +704,17 @@ fn start_viewer_net_session(
 
     let video = Arc::new(ViewerVideoBackpressure::default());
     let window = Arc::new(Mutex::new(ViewerWindowLink::new(viewer_window_sink(webview, to_window))));
+    let files = Arc::new(AtomicBool::new(false));
     let (version_tx, version_rx) = mpsc::channel();
     let (to_net, from_window) = mpsc::sync_channel::<Vec<u8>>(VIEWER_NET_COMMAND_QUEUE);
-    let (reader_app, reader_video, reader_window, host_id) = (app.clone(), video.clone(), window.clone(), target.host_id.clone());
+    let (reader_app, reader_video, reader_window, reader_files, host_id) = (app.clone(), video.clone(), window.clone(), files.clone(), target.host_id.clone());
     std::thread::spawn(move || {
         forward_viewer_net_output(
             stdout,
             |bytes, kind| lock_viewer_window(&reader_window).send(bytes, kind),
             || (lock_viewer_window(&reader_window).sink.queued_bytes)(),
             &reader_video,
+            &reader_files,
             (session_id, connect_seq),
             || crate::commands::mark_remote_viewer_host_connected(&reader_app, &host_id),
             version_tx,
@@ -713,7 +726,7 @@ fn start_viewer_net_session(
     let refused = match version_rx.recv_timeout(VIEWER_NET_HANDSHAKE_TIMEOUT) {
         Ok(Ok(())) => {
             log::info!("[remote-viewer] viewer net started (pid {}, connect #{connect_seq}, session #{session_id})", process.id());
-            return Ok(ViewerNetSession { session_id, connect_seq, process, to_net, video, window });
+            return Ok(ViewerNetSession { session_id, connect_seq, process, to_net, video, window, files });
         }
         Ok(Err(LocalFrameError::VersionMismatch { theirs, ours })) => {
             IpcError::new(ErrorCode::Unsupported, text_remote::remote_viewer_net_version_mismatch(&theirs, &ours))
@@ -731,8 +744,11 @@ fn start_viewer_net_session(
 /// 세션 하나를 끝낸다: 창으로 가는 것을 멈추고 → `Stop` → stdin 닫기 → 기한까지 기다린 뒤 남으면 kill.
 /// 뷰어 net 의 종료를 기다리므로 **`VIEWER_LINK` 를 쥔 채, 또는 메인 스레드에서 부르지 않는다.**
 fn end_viewer_net_session(session: ViewerNetSession) {
-    let ViewerNetSession { session_id, connect_seq, mut process, to_net, video, window } = session;
+    let ViewerNetSession { session_id, connect_seq, mut process, to_net, video, window, files } = session;
     crate::remote_viewer_clipboard::note_viewer_connection_ended(session_id, connect_seq);
+    // 파일 창이 기다리던 답 · 전송을 먼저 깨운다 — 뷰어 net 의 종료(최대 2초)까지 기다리게 하지 않는다
+    files.store(false, Ordering::SeqCst);
+    forget_viewer_file_waiters(connect_seq);
     // 읽기 스레드는 이 뒤로 출력을 버리기만 한다 — 계속 읽어 줘야 뷰어 net 이 Stop 을 처리하고 호스트에 Bye 를 보낸다
     video.start_ending();
     match encode_local_json_frame(&GuiToViewerNetMessage::Stop) {
@@ -787,10 +803,20 @@ fn viewer_net_message_for_window(message: ViewerNetToGuiMessage) -> ViewerNetToG
     let cleaned = |notice: RemoteHostNotice| RemoteHostNotice { kind: notice.kind, detail: notice.detail.map(|detail| sanitize_peer_text(&detail, PEER_TEXT_MAX_CHARS)) };
     match message {
         ViewerNetToGuiMessage::Notice(notice) => ViewerNetToGuiMessage::Notice(cleaned(notice)),
-        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices } } => ViewerNetToGuiMessage::State {
-            state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices: notices.into_iter().map(cleaned).collect() },
+        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files } } => ViewerNetToGuiMessage::State {
+            state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices: notices.into_iter().map(cleaned).collect(), files },
         },
         other => other,
+    }
+}
+
+/// 로그에 남길 파일 메시지의 종류 — 경로 · 이름이 든 본문은 적지 않는다.
+fn remote_viewer_file_message_kind(message: &ViewerNetToGuiMessage) -> &'static str {
+    match message {
+        ViewerNetToGuiMessage::FileRpcReply { .. } => "FileRpcReply",
+        ViewerNetToGuiMessage::FileTransferProgress { .. } => "FileTransferProgress",
+        ViewerNetToGuiMessage::FileTransferEnded { .. } => "FileTransferEnded",
+        _ => "other",
     }
 }
 
@@ -848,6 +874,7 @@ fn forward_viewer_net_output(
     mut send_to_window: impl FnMut(Vec<u8>, ViewerWindowMessageKind) -> bool,
     window_queue_bytes: impl Fn() -> u64,
     video: &ViewerVideoBackpressure,
+    files_allowed: &AtomicBool,
     (session_id, connect_seq): (u64, u64),
     on_connected: impl Fn(),
     version_tx: mpsc::Sender<Result<(), LocalFrameError>>,
@@ -924,11 +951,19 @@ fn forward_viewer_net_output(
                     crate::remote_viewer_clipboard::note_viewer_host_clipboard_text(session_id, connect_seq, text.into_inner());
                     true
                 }
+                // 파일 RPC 의 답 · 전송 진행 · 끝은 파일 창(doc-fm-rd-*)의 몫이다 — 뷰어 창으로는 넘기지 않고 GUI 안의 대기자에게 준다
+                // (파일 전송 설계서 R-K9). 위의 JSON 건수 상한에는 같이 세어진다 — 그 계산은 `ViewerFileWaiters` 주석
+                Ok(message @ (ViewerNetToGuiMessage::FileRpcReply { .. } | ViewerNetToGuiMessage::FileTransferProgress { .. } | ViewerNetToGuiMessage::FileTransferEnded { .. })) => {
+                    deliver_viewer_file_message((session_id, connect_seq), message);
+                    true
+                }
                 Ok(message) => {
                     let message = viewer_net_message_for_window(message);
                     match &message {
-                        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, .. } } => {
-                            log::info!("[remote-viewer] connected (connect #{connect_seq}, session #{session_id}, permission {permission:?})");
+                        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, files, .. } } => {
+                            log::info!("[remote-viewer] connected (connect #{connect_seq}, session #{session_id}, permission {permission:?}, files {files})");
+                            // 뷰어 net 이 이미 보기 전용에는 끈 값이다 — 여기서도 제어일 때만 믿는다
+                            files_allowed.store(*files && *permission == RemotePermission::Control, Ordering::SeqCst);
                             on_connected();
                             // 클립보드 동기화의 권한 판정은 창이 아니라 이 메시지로 한다 — 창은 제어 권한을 꾸며 말할 수 있다
                             if *permission == RemotePermission::Control {
@@ -938,6 +973,7 @@ fn forward_viewer_net_output(
                         ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason } } => {
                             log::info!("[remote-viewer] disconnected (connect #{connect_seq}, session #{session_id}): {reason:?}");
                             window_heard_the_end = true;
+                            files_allowed.store(false, Ordering::SeqCst);
                             crate::remote_viewer_clipboard::note_viewer_connection_ended(session_id, connect_seq);
                         }
                         _ => {}
@@ -1125,27 +1161,204 @@ pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_wi
 
 /// 그 탭의 뷰어 net 에 메시지 하나를 넘긴다. 기다리지 않는다 — 대기열이 차 있으면 실패한다.
 pub(crate) fn viewer_net_send(window: &str, session_id: u64, message: &GuiToViewerNetMessage) -> Result<(), IpcError> {
-    let frame = encode_local_json_frame(message).map_err(|e| IpcError::new(ErrorCode::Io, e.to_string()))?;
-    let not_connected = || IpcError::new(ErrorCode::NotFound, text_remote::remote_viewer_not_connected());
+    let frame = encode_viewer_net_message(message)?;
     let mut link = viewer_link();
-    let session = link.tab_owned_by(session_id, window)?.net.as_ref().ok_or_else(not_connected)?;
+    let session = link.tab_owned_by(session_id, window)?.net.as_ref().ok_or_else(viewer_net_not_connected)?;
+    viewer_net_try_send(session, frame)
+}
+
+/// 클립보드 동기화(remote_viewer_clipboard.rs) · 파일 창(file_manager/remote_desktop.rs)이 그 탭의 뷰어 net 에 보낸다 — 창이 부르는 길이
+/// 아니라서 주인 창을 보지 않는다(파일 창은 탭의 주인이 아니다).
+pub(crate) fn viewer_net_send_to_session(session_id: u64, message: &GuiToViewerNetMessage) -> Result<(), IpcError> {
+    let frame = encode_viewer_net_message(message)?;
+    let link = viewer_link();
+    let session = link.tabs.iter().find(|tab| tab.tab.session_id == session_id).and_then(|tab| tab.net.as_ref()).ok_or_else(viewer_net_not_connected)?;
+    viewer_net_try_send(session, frame)
+}
+
+fn encode_viewer_net_message(message: &GuiToViewerNetMessage) -> Result<Vec<u8>, IpcError> {
+    encode_local_json_frame(message).map_err(|e| IpcError::new(ErrorCode::Io, e.to_string()))
+}
+
+fn viewer_net_not_connected() -> IpcError {
+    IpcError::new(ErrorCode::NotFound, text_remote::remote_viewer_not_connected())
+}
+
+/// 기다리지 않는다 — 대기열이 차 있으면 실패한다.
+fn viewer_net_try_send(session: &ViewerNetSession, frame: Vec<u8>) -> Result<(), IpcError> {
     session.to_net.try_send(frame).map_err(|e| match e {
         mpsc::TrySendError::Full(_) => IpcError::new(ErrorCode::Busy, text_remote::remote_viewer_net_not_reading()),
         // 뷰어 net 이 끝나 쓰기 스레드가 떠났다 — 세션은 읽기 스레드가 곧 치운다
-        mpsc::TrySendError::Disconnected(_) => not_connected(),
+        mpsc::TrySendError::Disconnected(_) => viewer_net_not_connected(),
     })
 }
 
-/// 클립보드 동기화(remote_viewer_clipboard.rs)가 그 탭의 뷰어 net 에 보낸다 — 창이 부르는 길이 아니라서 주인 창을 보지 않는다.
-pub(crate) fn viewer_net_send_to_session(session_id: u64, message: &GuiToViewerNetMessage) -> Result<(), IpcError> {
-    let frame = encode_local_json_frame(message).map_err(|e| IpcError::new(ErrorCode::Io, e.to_string()))?;
-    let not_connected = || IpcError::new(ErrorCode::NotFound, text_remote::remote_viewer_not_connected());
+// ── 파일 창의 응답 대기(DOCS/remote-file-transfer-design.md §7) ─────────────────
+
+/// 파일 전송 하나의 소식(뷰어 net 의 `FileTransferProgress` · `FileTransferEnded`).
+#[derive(Debug)]
+pub(crate) enum ViewerFileTransferNews {
+    /// 이 전송에서 지금까지 오간 바이트.
+    Progress(u64),
+    Ended(FileTransferResult),
+}
+
+/// 파일 창(file_manager/remote_desktop.rs)이 기다리는 뷰어 net 의 답. 키는 `(접속 번호, id)` — id 는 여기서 매긴다(뷰어 net 은 받은 id 를
+/// 그대로 돌려줄 뿐이다). 접속이 끝나면 그 접속의 것을 통째로 버린다: 보내는 쪽이 사라지면 받는 쪽은 "세션이 끝났다"를 안다.
+/// 락 순서는 `VIEWER_LINK` → 이것이다(요청은 접속을 찾은 그 락 아래에서 대기자를 넣고 보내야, 그 사이에 끝난 접속의 정리를 비껴가지 않는다).
+///
+/// 뷰어 net 이 올리는 JSON 은 초당 `VIEWER_LINK_MESSAGES_PER_SECOND_MAX`(256)건을 넘으면 세션이 끊기고, 파일 메시지도 거기 같이 센다.
+/// 폴더 걷기는 정상적으로 수천 건의 `list` · `stat` 을 낸다 — 그래도 닿지 않는다: 파일 창의 요청은 답을 받고 다음 것을 보내고(엔진 ·
+/// 화면 모두 await), 호스트는 RPC 를 초당 `FILE_RPC_PER_SECOND_MAX`(50)건으로 늦춘다. 답은 요청 수를 넘지 못하므로 초당 50건 + 진행 통지
+/// (전송 하나 · 초당 10건) + 평소 몫(경로 · 상태 초당 한두 건) ≈ 62건이다. 호스트가 늦추기를 어기고 즉시 답하면 왕복 시간이 4ms 아래일 때
+/// 넘을 수 있는데, 그것은 규약을 어긴 호스트라 끊는 것이 맞다.
+#[derive(Default)]
+struct ViewerFileWaiters {
+    last_id: u32,
+    rpcs: HashMap<(u64, u32), tokio::sync::oneshot::Sender<FileRpcReply>>,
+    transfers: HashMap<(u64, u32), tokio::sync::mpsc::UnboundedSender<ViewerFileTransferNews>>,
+}
+
+impl ViewerFileWaiters {
+    /// 이 접속에서 아직 쓰이지 않은 id.
+    fn next_id(&mut self, connect_seq: u64) -> u32 {
+        loop {
+            self.last_id = self.last_id.wrapping_add(1);
+            let key = (connect_seq, self.last_id);
+            if !self.rpcs.contains_key(&key) && !self.transfers.contains_key(&key) {
+                return self.last_id;
+            }
+        }
+    }
+
+    fn add_rpc(&mut self, connect_seq: u64) -> (u32, tokio::sync::oneshot::Receiver<FileRpcReply>) {
+        let id = self.next_id(connect_seq);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rpcs.insert((connect_seq, id), tx);
+        (id, rx)
+    }
+
+    fn add_transfer(&mut self, connect_seq: u64) -> (u32, tokio::sync::mpsc::UnboundedReceiver<ViewerFileTransferNews>) {
+        let id = self.next_id(connect_seq);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.transfers.insert((connect_seq, id), tx);
+        (id, rx)
+    }
+
+    /// 접속이 끝났다 — 그 접속의 대기자를 버려 받는 쪽을 깨운다.
+    fn forget_connection(&mut self, connect_seq: u64) {
+        self.rpcs.retain(|(seq, _), _| *seq != connect_seq);
+        self.transfers.retain(|(seq, _), _| *seq != connect_seq);
+    }
+
+    /// 대기자에게 넘겼는가. 받는 쪽이 이미 떠났으면(그 커맨드가 끝났다 · 창이 닫혔다) 넘길 곳이 없을 뿐이다.
+    fn deliver(&mut self, connect_seq: u64, message: ViewerNetToGuiMessage) -> bool {
+        match message {
+            ViewerNetToGuiMessage::FileRpcReply { id, reply } => self.rpcs.remove(&(connect_seq, id)).map(|tx| drop(tx.send(reply))).is_some(),
+            ViewerNetToGuiMessage::FileTransferProgress { transfer_id, bytes_done } => {
+                self.transfers.get(&(connect_seq, transfer_id)).map(|tx| drop(tx.send(ViewerFileTransferNews::Progress(bytes_done)))).is_some()
+            }
+            ViewerNetToGuiMessage::FileTransferEnded { transfer_id, result } => {
+                self.transfers.remove(&(connect_seq, transfer_id)).map(|tx| drop(tx.send(ViewerFileTransferNews::Ended(result)))).is_some()
+            }
+            _ => false,
+        }
+    }
+}
+
+static VIEWER_FILE_WAITERS: LazyLock<Mutex<ViewerFileWaiters>> = LazyLock::new(Mutex::default);
+
+fn viewer_file_waiters() -> MutexGuard<'static, ViewerFileWaiters> {
+    VIEWER_FILE_WAITERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn forget_viewer_file_waiters(connect_seq: u64) {
+    viewer_file_waiters().forget_connection(connect_seq);
+}
+
+fn deliver_viewer_file_message((session_id, connect_seq): (u64, u64), message: ViewerNetToGuiMessage) {
+    let kind = remote_viewer_file_message_kind(&message);
+    if !viewer_file_waiters().deliver(connect_seq, message) {
+        // 기다리는 쪽이 없다 — 접속이 끝나 버린 뒤의 늦은 답이거나, 뷰어 net 이 주지 않은 id 로 답했다
+        log::debug!("[remote-viewer] a file message had nobody waiting for it (connect #{connect_seq}, session #{session_id}): {kind}");
+    }
+}
+
+/// 파일 창이 쓸 수 있는 그 탭과 접속 — 접속이 살아 있고(끝내는 중이 아니다) 호스트가 이 접속에 파일을 허락했다.
+fn viewer_file_session(link: &ViewerLink, session_id: u64) -> Result<(&ViewerTab, &ViewerNetSession), IpcError> {
+    let ended = || IpcError::new(ErrorCode::NotFound, text_remote::remote_viewer_files_session_ended());
+    let tab = link.tabs.iter().find(|tab| tab.tab.session_id == session_id).ok_or_else(ended)?;
+    let session = tab.net.as_ref().filter(|net| !net.video.is_ending()).ok_or_else(ended)?;
+    if !session.files.load(Ordering::SeqCst) {
+        return Err(IpcError::new(ErrorCode::PermissionDenied, text_remote::remote_viewer_files_not_allowed()));
+    }
+    Ok((tab, session))
+}
+
+/// 그 탭의 호스트 이름(내가 붙인 것 — 파일 창 제목)을 주되, 파일을 쓸 수 있는 접속일 때만. `owner_window` 를 주면 그 창이 탭의 주인이어야
+/// 한다(뷰어 창의 [파일] — 창 A 의 스크립트가 창 B 의 탭으로 파일 창을 열지 못하게). 파일 창 자신은 주인이 아니라 주지 않는다.
+pub(crate) fn viewer_files_host_name(owner_window: Option<&str>, session_id: u64) -> Result<String, IpcError> {
+    let mut link = viewer_link();
+    if let Some(window) = owner_window {
+        link.tab_owned_by(session_id, window)?;
+    }
+    let (tab, _) = viewer_file_session(&link, session_id)?;
+    Ok(tab.tab.host_name.clone())
+}
+
+/// 호스트에 파일 RPC 하나를 보낸다 — 답은 돌려준 수신기로 온다(접속이 끝나면 답 없이 닫힌다).
+pub(crate) fn viewer_file_rpc_begin(session_id: u64, request: FileRpcOp) -> Result<tokio::sync::oneshot::Receiver<FileRpcReply>, IpcError> {
     let link = viewer_link();
-    let session = link.tabs.iter().find(|tab| tab.tab.session_id == session_id).and_then(|tab| tab.net.as_ref()).ok_or_else(not_connected)?;
-    session.to_net.try_send(frame).map_err(|e| match e {
-        mpsc::TrySendError::Full(_) => IpcError::new(ErrorCode::Busy, text_remote::remote_viewer_net_not_reading()),
-        mpsc::TrySendError::Disconnected(_) => not_connected(),
-    })
+    let (_, session) = viewer_file_session(&link, session_id)?;
+    let mut waiters = viewer_file_waiters();
+    let (id, reply) = waiters.add_rpc(session.connect_seq);
+    if let Err(e) = encode_viewer_net_message(&GuiToViewerNetMessage::FileRpc { id, request }).and_then(|frame| viewer_net_try_send(session, frame)) {
+        waiters.rpcs.remove(&(session.connect_seq, id));
+        return Err(e);
+    }
+    Ok(reply)
+}
+
+/// 받기 · 보내기 하나를 뷰어 net 에 맡긴다 — `start` 가 이 전송의 id 로 보낼 메시지(`FileDownload` · `FileUpload`)를 만든다. 진행과 끝은
+/// 돌려준 수신기로 온다(접속이 끝나면 끝 없이 닫힌다).
+pub(crate) fn viewer_file_transfer_begin(
+    session_id: u64,
+    start: impl FnOnce(u32) -> GuiToViewerNetMessage,
+) -> Result<(u32, tokio::sync::mpsc::UnboundedReceiver<ViewerFileTransferNews>), IpcError> {
+    let link = viewer_link();
+    let (_, session) = viewer_file_session(&link, session_id)?;
+    let mut waiters = viewer_file_waiters();
+    let (transfer_id, news) = waiters.add_transfer(session.connect_seq);
+    if let Err(e) = encode_viewer_net_message(&start(transfer_id)).and_then(|frame| viewer_net_try_send(session, frame)) {
+        waiters.transfers.remove(&(session.connect_seq, transfer_id));
+        return Err(e);
+    }
+    Ok((transfer_id, news))
+}
+
+/// 탭이 닫힐 때 그 탭의 파일 창을 닫을 앱 손잡이 — 파일 창은 뷰어 창의 [파일](`remote_viewer_open_files`)로만 열리므로 그 전에는 쓸 일이 없다.
+static VIEWER_FILES_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+pub(crate) fn remember_viewer_files_app(app: &tauri::AppHandle) {
+    // 이미 있으면 같은 앱의 손잡이다
+    let _ = VIEWER_FILES_APP.set(app.clone());
+}
+
+/// 탭이 사라졌다 — 그 탭의 파일 창(`doc-fm-rd-<id>` 또는 그 docId 를 받은 풀 창)을 닫는다(파일 전송 설계서 §4-4). 진행 중 전송은 그 창의
+/// Destroyed 훅이 취소한다. 닫기 확인(전송 중이면 묻는다)을 거치지 않게 부순다 — 묻는 창이 이미 사라진 세션을 붙들고 남지 않게.
+fn close_viewer_file_windows(session_ids: &[u64]) {
+    let Some(app) = VIEWER_FILES_APP.get() else { return };
+    for session_id in session_ids {
+        let doc_id = format!("fm-rd-{session_id}");
+        for label in std::iter::once(format!("{}{doc_id}", crate::DOC_LABEL_PREFIX)).chain(crate::pool_window_label_for_doc(&doc_id)) {
+            if let Some(window) = app.get_webview_window(&label) {
+                log::info!("[remote-viewer] session #{session_id} is gone, closing its file window {label}");
+                if let Err(e) = window.destroy() {
+                    log::warn!("[remote-viewer] could not close the file window {label} of session #{session_id}: {e}");
+                }
+            }
+        }
+    }
 }
 
 /// 그 탭의 주인 창에 알린다(닫힌 탭이면 할 일이 없다).
@@ -1191,6 +1404,7 @@ pub(crate) fn viewer_tab_close(window: &str, session_id: u64) -> Result<(), IpcE
     };
     log::info!("[remote-viewer] session #{session_id} closed by {window}");
     crate::remote_viewer_clipboard::forget_viewer_clipboard_tabs(&[session_id]);
+    close_viewer_file_windows(&[session_id]);
     if let Some(session) = closed.net {
         end_viewer_net_session(session);
     }
@@ -1210,7 +1424,7 @@ fn end_viewer_net_sessions(sessions: Vec<ViewerNetSession>) {
 /// 뷰어 창의 Destroyed 훅 — 그 창의 탭(세션)을 전부 닫는다. 다른 창의 탭은 그대로다. **메인 이벤트 루프 위에서 돈다** — 세션은
 /// 여기서 떼어 내기만 하고, 뷰어 net 의 종료를 기다리는 일은 따로 돌린다(기다리면 그동안 모든 창이 멎는다).
 pub(crate) fn viewer_window_destroyed(window: &str) {
-    let ended: Vec<ViewerNetSession> = {
+    let (ended, gone_tabs): (Vec<ViewerNetSession>, Vec<u64>) = {
         let mut link = viewer_link();
         link.window_events.retain(|(label, _)| label != window);
         if link.last_focused_window.as_deref() == Some(window) {
@@ -1221,11 +1435,16 @@ pub(crate) fn viewer_window_destroyed(window: &str) {
         if !gone.is_empty() {
             log::info!("[remote-viewer] {window} closed with {} tab(s)", gone.len());
         }
-        crate::remote_viewer_clipboard::forget_viewer_clipboard_tabs(&gone.iter().map(|tab| tab.tab.session_id).collect::<Vec<_>>());
-        gone.into_iter().filter_map(|tab| tab.net).collect()
+        let gone_tabs: Vec<u64> = gone.iter().map(|tab| tab.tab.session_id).collect();
+        crate::remote_viewer_clipboard::forget_viewer_clipboard_tabs(&gone_tabs);
+        (gone.into_iter().filter_map(|tab| tab.net).collect(), gone_tabs)
     };
-    if !ended.is_empty() {
-        std::thread::spawn(move || end_viewer_net_sessions(ended));
+    if !ended.is_empty() || !gone_tabs.is_empty() {
+        // 그 탭들의 파일 창도 여기서 닫지 않는다 — 다른 창의 Destroyed 처리 중에 메인 스레드에서 창을 부수지 않게 같이 뒤로 보낸다
+        std::thread::spawn(move || {
+            close_viewer_file_windows(&gone_tabs);
+            end_viewer_net_sessions(ended);
+        });
     }
 }
 
@@ -1252,7 +1471,7 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_fourteen_viewer_tab_commands() {
+    fn viewer_window_reaches_only_the_fifteen_viewer_tab_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
@@ -1264,6 +1483,7 @@ mod tests {
             "remote_viewer_frames_done",
             "remote_viewer_input",
             "remote_viewer_move_tab_to_new_window",
+            "remote_viewer_open_files",
             "remote_viewer_pause",
             "remote_viewer_release_all",
             "remote_viewer_resume",
@@ -1504,12 +1724,13 @@ mod tests {
                 host_os: RemoteOs::Windows,
                 displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true }],
                 notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: dirty() }, RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None }],
+                files: true,
             },
         };
-        let ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, displays, notices, .. } } = viewer_net_message_for_window(connected) else {
+        let ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, displays, notices, files, .. } } = viewer_net_message_for_window(connected) else {
             panic!("a connected State must stay one");
         };
-        assert_eq!((permission, displays.len(), notices.len()), (RemotePermission::Control, 1, 2));
+        assert_eq!((permission, displays.len(), notices.len(), files), (RemotePermission::Control, 1, 2, true));
         assert_eq!(notices[0].detail.as_ref().map(|detail| detail.chars().count()), Some(PEER_TEXT_MAX_CHARS));
         assert_eq!(notices[1].detail, None);
         // 그 밖의 메시지는 그대로 지나간다
@@ -1549,6 +1770,7 @@ mod tests {
             },
             window_queue_bytes,
             &video,
+            &AtomicBool::new(false),
             (u64::MAX - 8, u64::MAX - 7),
             || connected.set(connected.get() + 1),
             version_tx,
@@ -1561,7 +1783,7 @@ mod tests {
     fn viewer_net_output_reaches_the_window_in_order_and_an_unexplained_end_becomes_connection_lost() {
         let json = |message: &ViewerNetToGuiMessage| encode_local_json_frame(message).unwrap();
         let state = |state| ViewerNetToGuiMessage::State { state };
-        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![] });
+        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: false });
         let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, avcc: "AQ==".into() });
         let denied = state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: gpv_remote_core::wire::RemoteDeniedReason::Rejected } });
         let lost = viewer_window_json_message(&state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::ConnectionLost })).unwrap();
@@ -1788,7 +2010,15 @@ mod tests {
             .spawn()
             .expect("spawn the test exe");
         let (to_net, from_gui) = mpsc::sync_channel(8);
-        let session = ViewerNetSession { session_id, connect_seq: session_id, process, to_net, video: Arc::default(), window: Arc::new(Mutex::new(ViewerWindowLink::new(sink))) };
+        let session = ViewerNetSession {
+            session_id,
+            connect_seq: session_id,
+            process,
+            to_net,
+            video: Arc::default(),
+            window: Arc::new(Mutex::new(ViewerWindowLink::new(sink))),
+            files: Arc::default(),
+        };
         (session, from_gui)
     }
 
@@ -1848,7 +2078,7 @@ mod tests {
         let (old_sent, new_sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (session, from_gui) = test_session(u64::MAX - 41, recording_sink("remote-viewer-test-old", true, old_sent.clone(), Arc::default()));
         let state = |phase: RemoteViewerLinkState| viewer_window_json_message(&ViewerNetToGuiMessage::State { state: phase }).unwrap();
-        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![] });
+        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true });
         let displays = |n: u32| {
             let displays = (0..n).map(|id| RemoteDisplay { id, width: 1920, height: 1080, primary: id == 0 }).collect();
             viewer_window_json_message(&ViewerNetToGuiMessage::Displays { displays, capture_display_id: None }).unwrap()
@@ -2031,6 +2261,70 @@ mod tests {
         assert!(!link.connect_is_cancelled(2));
         link.shut_down = true;
         assert!(link.connect_is_cancelled(2));
+    }
+
+    /// 파일 메시지는 뷰어 창으로 가지 않고 GUI 안의 대기자에게 간다 — 답은 그 id 의 대기자에게, 진행 · 끝은 그 전송의 대기자에게.
+    #[test]
+    fn file_messages_reach_their_waiters_instead_of_the_viewer_window() {
+        use gpv_remote_core::file_wire::FileRpcOk;
+        // forward_to_window 가 쓰는 접속 번호 — 다른 테스트는 이 번호로 대기자를 넣지 않는다
+        let connect_seq = u64::MAX - 7;
+        let (rpc_id, mut reply) = viewer_file_waiters().add_rpc(connect_seq);
+        let (transfer_id, mut news) = viewer_file_waiters().add_transfer(connect_seq);
+        let json = |message: &ViewerNetToGuiMessage| encode_local_json_frame(message).unwrap();
+        let mut output = encode_local_version_frame(REMOTE_APP_VERSION).unwrap();
+        output.extend(json(&ViewerNetToGuiMessage::FileTransferProgress { transfer_id, bytes_done: 4096 }));
+        output.extend(json(&ViewerNetToGuiMessage::FileRpcReply { id: rpc_id, reply: FileRpcReply::Ok(FileRpcOk::Done {}) }));
+        // 아무도 기다리지 않는 id(뷰어 net 이 지어낸 답) — 버리고 계속 읽는다
+        output.extend(json(&ViewerNetToGuiMessage::FileRpcReply { id: rpc_id.wrapping_add(1_000), reply: FileRpcReply::Ok(FileRpcOk::Done {}) }));
+        output.extend(json(&ViewerNetToGuiMessage::FileTransferEnded { transfer_id, result: FileTransferResult::Ok }));
+        let forwarded = forward_to_window(output, NO_QUEUE, |_, _| true);
+        let lost = viewer_window_json_message(&ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::ConnectionLost } }).unwrap();
+        assert_eq!(forwarded.received, [lost], "파일 메시지가 뷰어 창으로 갔다");
+        assert_eq!(reply.try_recv(), Ok(FileRpcReply::Ok(FileRpcOk::Done {})));
+        assert!(matches!(news.try_recv(), Ok(ViewerFileTransferNews::Progress(4096))));
+        assert!(matches!(news.try_recv(), Ok(ViewerFileTransferNews::Ended(FileTransferResult::Ok))));
+        // 끝난 전송은 표에서 빠진다(보내는 쪽이 사라졌다)
+        assert!(matches!(news.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    }
+
+    /// 파일 요청은 살아 있고 호스트가 파일을 허락한 접속에만 간다. 접속이 끝나면 기다리던 답 · 전송이 전부 깨어난다(답 없이 닫힌다).
+    #[test]
+    fn file_requests_need_a_live_connection_with_files_and_its_end_wakes_every_waiter() {
+        let (session_id, window) = (u64::MAX - 71, "remote-viewer-test-files");
+        let (session, from_gui) = test_session(session_id, recording_sink(window, true, Arc::default(), Arc::default()));
+        let mut tab = test_tab(session_id, window);
+        tab.net = Some(session);
+        viewer_link().tabs.push(tab);
+        let code = |r: Result<(), IpcError>| r.map_err(|e| e.code);
+
+        // 호스트가 파일을 허락하지 않은 접속(보기 전용 · 옛 호스트)
+        assert_eq!(code(viewer_file_rpc_begin(session_id, FileRpcOp::Info).map(drop)), Err(ErrorCode::PermissionDenied));
+        assert_eq!(code(viewer_files_host_name(None, session_id).map(drop)), Err(ErrorCode::PermissionDenied));
+        assert_eq!(from_gui.try_iter().count(), 0, "허락 없는 접속에 파일 요청이 나갔다");
+        if let Some(net) = viewer_link().tabs.iter().find(|tab| tab.tab.session_id == session_id).and_then(|tab| tab.net.as_ref()) {
+            net.files.store(true, Ordering::SeqCst);
+        }
+        // 그 탭의 주인이 아닌 창은 파일 창을 열지 못한다 — 파일 창 자신(주인 없음)은 이름을 받는다
+        assert_eq!(code(viewer_files_host_name(Some("remote-viewer-other"), session_id).map(drop)), Err(ErrorCode::PermissionDenied));
+        assert_eq!(viewer_files_host_name(Some(window), session_id).map_err(|e| e.code), Ok(format!("host {session_id}")));
+        assert_eq!(viewer_files_host_name(None, session_id).map_err(|e| e.code), Ok(format!("host {session_id}")));
+
+        let mut reply = viewer_file_rpc_begin(session_id, FileRpcOp::Roots).expect("rpc");
+        let (transfer_id, mut news) = viewer_file_transfer_begin(session_id, |transfer_id| GuiToViewerNetMessage::FileTransferCancel { transfer_id }).expect("transfer");
+        let sent: Vec<GuiToViewerNetMessage> = from_gui.try_iter().map(|frame| decode_local_json_body(&frame[gpv_remote_core::local_frame::LOCAL_FRAME_PREFIX_BYTES..]).unwrap()).collect();
+        assert!(
+            matches!(&sent[..], [GuiToViewerNetMessage::FileRpc { request: FileRpcOp::Roots, .. }, GuiToViewerNetMessage::FileTransferCancel { transfer_id: sent_id }] if *sent_id == transfer_id),
+            "{sent:?}"
+        );
+
+        let session = viewer_link().tabs.iter_mut().find(|tab| tab.tab.session_id == session_id).and_then(|tab| tab.net.take()).expect("the session is linked");
+        end_viewer_net_session(session);
+        assert_eq!(reply.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed), "끝난 접속의 답을 기다리는 쪽이 깨어나지 않았다");
+        assert!(matches!(news.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)), "끝난 접속의 전송을 기다리는 쪽이 깨어나지 않았다");
+        // 끝난 접속에는 보내지 않는다
+        assert_eq!(code(viewer_file_rpc_begin(session_id, FileRpcOp::Info).map(drop)), Err(ErrorCode::NotFound));
+        viewer_link().tabs.retain(|tab| tab.tab.session_id != session_id);
     }
 
     #[test]

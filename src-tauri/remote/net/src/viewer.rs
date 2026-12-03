@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::host_session::close_after_last_message;
 use crate::net_endpoint::{bind_remote_endpoint, close_remote_endpoint, load_or_create_secret_key_file, relay_map_from_urls, secret_key_from_text, selected_connection_path, RelayCertificateTrust};
+use crate::viewer_files::ViewerFileSession;
 use crate::remote_frame_io::{decode_local_json_message, local_json_frame, open_local_link, read_control_message, read_frame_prefix, read_local_frame, write_control_message, write_frame_bytes, LocalLinkOpenError};
 use crate::{REMOTE_NET_EXIT_FAILURE, REMOTE_NET_EXIT_OK, REMOTE_NET_EXIT_VERSION_MISMATCH};
 
@@ -154,7 +155,7 @@ impl HostTimedGuiMessageWindow {
 enum ViewerHostMessageAction {
     AskPin { attempts_left: u8 },
     End(RemoteViewerDisconnectReason),
-    Connect { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice> },
+    Connect { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice>, files: bool },
     ShowNotice(RemoteHostNotice),
     ShowDisplays { displays: Vec<RemoteDisplay>, capture_display_id: Option<u32> },
     ReplyPong { nonce: u32 },
@@ -172,9 +173,15 @@ fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMe
         HostToViewerMessage::PinRequired { attempts_left } => within_limit(Action::AskPin { attempts_left }),
         HostToViewerMessage::Denied { reason } => Action::End(RemoteViewerDisconnectReason::Denied { reason }),
         HostToViewerMessage::Bye { reason } => Action::End(RemoteViewerDisconnectReason::Bye { reason }),
-        HostToViewerMessage::HelloAck { minor, permission, host_os, displays, notices } if !connected => {
-            Action::Connect { minor, permission, host_os, displays, notices: notices.into_iter().map(sanitized_host_notice).collect() }
-        }
+        // 보기 전용 세션에 files 를 실어 온 호스트는 규약을 어긴 것이다 — 그 값을 믿지 않는다(GUI 의 파일 버튼이 켜지지 않게)
+        HostToViewerMessage::HelloAck { minor, permission, host_os, displays, notices, files } if !connected => Action::Connect {
+            minor,
+            permission,
+            host_os,
+            displays,
+            notices: notices.into_iter().map(sanitized_host_notice).collect(),
+            files: files && permission == RemotePermission::Control,
+        },
         // 연결 전의 알림은 버린다 — 아직 승인하지도 받지도 않은 세션의 상태를 화면에 올릴 이유가 없다
         HostToViewerMessage::HostNotice(notice) if connected => within_limit(Action::ShowNotice(sanitized_host_notice(notice))),
         // 모니터 구성 변경(§11.3)도 호스트가 고른 때에 오는 것이라 알림과 같은 건수에 친다
@@ -191,10 +198,10 @@ fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMe
 
 /// GUI 로 가는 것은 전부 이 대기열 하나를 지난다 — 상태와 영상의 순서가 섞이지 않고, GUI 가 읽기를 멈추면 여기서부터 막힌다.
 #[derive(Clone)]
-struct ViewerGuiSink(mpsc::Sender<Vec<u8>>);
+pub(crate) struct ViewerGuiSink(mpsc::Sender<Vec<u8>>);
 
 /// GUI 가 떠났다(stdout 이 닫혔다).
-struct ViewerGuiGone;
+pub(crate) struct ViewerGuiGone;
 
 impl ViewerGuiSink {
     async fn send_frame(&self, frame: std::io::Result<Vec<u8>>) -> Result<(), ViewerGuiGone> {
@@ -208,13 +215,13 @@ impl ViewerGuiSink {
         }
     }
 
-    async fn message(&self, message: &ViewerNetToGuiMessage) -> Result<(), ViewerGuiGone> {
+    pub(crate) async fn message(&self, message: &ViewerNetToGuiMessage) -> Result<(), ViewerGuiGone> {
         self.send_frame(local_json_frame(message)).await
     }
 
     /// 대기열이 차 있으면 기다리지 않고 버린다(Ok(false)). 세션 루프가 여기서 GUI 를 기다리면 그동안 GUI 가 보낸 입력을 읽지
     /// 못하고, 입력 대기열이 넘쳐 키를 떼는 입력이 버려진다 — 버려도 다음에 다시 보낼 수 있는 것(경로 표시)만 이것으로 보낸다.
-    fn offer_message(&self, message: &ViewerNetToGuiMessage) -> Result<bool, ViewerGuiGone> {
+    pub(crate) fn offer_message(&self, message: &ViewerNetToGuiMessage) -> Result<bool, ViewerGuiGone> {
         match local_json_frame(message) {
             Ok(frame) => match self.0.try_send(frame) {
                 Ok(()) => Ok(true),
@@ -471,7 +478,8 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
     if let Err(e) = control_tx.set_priority(1) {
         eprintln!("remote-net: control stream priority could not be set: {e}");
     }
-    let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: start.want, max_width: start.max_width, max_height: start.max_height };
+    // 파일 기능은 늘 청한다 — 되는지는 호스트가 권한으로 정한다(HelloAck.files)
+    let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true };
     if write_control_message(&mut control_tx, &hello).await.is_err() {
         return lost_reason(false);
     }
@@ -492,6 +500,7 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
     let mut path_poll = tokio::time::interval(Duration::from_millis(VIEWER_PATH_POLL_MS));
     let session_started = tokio::time::Instant::now();
     let mut host_timed_gui_messages = HostTimedGuiMessageWindow::new(VIEWER_HOST_NOTICES_PER_WINDOW_MAX);
+    let mut files = ViewerFileSession::new(conn.clone(), sink.clone());
 
     let reason = loop {
         // 호스트로 쓰다 실패 = 연결이 끝났다, GUI 로 쓰다 실패 = GUI 가 떠났다
@@ -507,10 +516,11 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
                         }
                         break reason;
                     }
-                    ViewerHostMessageAction::Connect { minor, permission, host_os, displays, notices } => {
+                    ViewerHostMessageAction::Connect { minor, permission, host_os, displays, notices, files: files_allowed } => {
                         key_fixups = Some(ViewerKeyFixups::new(RemoteOs::current(), host_os));
                         granted = Some(permission);
-                        let connected = sink.state(RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices }).await;
+                        files.set_allowed(files_allowed);
+                        let connected = sink.state(RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files: files_allowed }).await;
                         let (conn, sink, progress, video_end_tx) = (conn.clone(), sink.clone(), progress.clone(), video_end_tx.clone());
                         let (max_width, max_height) = (start.max_width, start.max_height);
                         video_task = Some(tokio::spawn(async move {
@@ -557,6 +567,23 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
                             eprintln!("remote-net: dropped a {}-byte clipboard text (empty or over the limit)", text.expose().len());
                             Ok(())
                         }
+                    }
+                    // 파일 요청 — 이 세션에서 파일이 안 되면 `filesNotAllowed` 로 답한다. 답 · 진행 · 끝은 파일 쪽이 GUI 로 직접 보낸다
+                    Some(GuiToViewerNetMessage::FileRpc { id, request }) => {
+                        files.rpc(id, request).await;
+                        Ok(())
+                    }
+                    Some(GuiToViewerNetMessage::FileDownload { transfer_id, remote_path, local_path, overwrite }) => {
+                        files.download(transfer_id, remote_path, local_path, overwrite).await;
+                        Ok(())
+                    }
+                    Some(GuiToViewerNetMessage::FileUpload { transfer_id, local_path, remote_dir, name, overwrite }) => {
+                        files.upload(transfer_id, local_path, remote_dir, name, overwrite).await;
+                        Ok(())
+                    }
+                    Some(GuiToViewerNetMessage::FileTransferCancel { transfer_id }) => {
+                        files.cancel(transfer_id);
+                        Ok(())
                     }
                     // 세션은 하나만 한다 — 두 번째 Start 는 새 프로세스의 몫이다. 보기 전용 세션 · 연결 전의 클립보드는 보낼 곳이 없다
                     Some(
@@ -608,6 +635,8 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
     if let Some(video_task) = video_task {
         video_task.abort();
     }
+    // 파일 태스크도 같다. 진행 중이던 받기의 `.gpv-part` 는 여기서 지워진다
+    files.shutdown().await;
     if said_bye {
         // 세션 종료의 정본은 close 가 아니라 Bye 다 — 닿은 뒤에 닫는다
         close_after_last_message(conn, control_tx).await;
@@ -750,6 +779,7 @@ mod tests {
             host_os: RemoteOs::Linux,
             displays: Vec::new(),
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264\u{0}".into()) }],
+            files: true,
         };
         let connect = Action::Connect {
             minor: 0,
@@ -757,6 +787,8 @@ mod tests {
             host_os: RemoteOs::Linux,
             displays: Vec::new(),
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }],
+            // 보기 전용 세션에 실려 온 files 는 믿지 않는다
+            files: false,
         };
         assert_eq!(route_host_message(None, hello_ack(), &mut to_gui, 0), connect);
         // 세션 도중의 디스플레이 목록은 연결 뒤에만, 알림과 같은 건수 안에서 넘긴다

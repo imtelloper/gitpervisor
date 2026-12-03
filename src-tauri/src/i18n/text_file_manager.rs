@@ -14,10 +14,24 @@ pub fn fm_window_not_allowed(label: &str) -> String {
     }
 }
 
-pub fn fm_remote_desktop_unsupported() -> &'static str {
+pub fn fm_rd_info_failed(err: &dyn Display) -> String {
     match lang() {
-        Lang::Ko => "원격 데스크톱 파일 전송은 아직 지원하지 않습니다",
-        Lang::En => "File transfer over remote desktop is not supported yet",
+        Lang::Ko => format!("원격 PC 의 파일 정보를 받지 못했습니다: {err}"),
+        Lang::En => format!("Could not get file information from the remote PC: {err}"),
+    }
+}
+
+pub fn fm_rd_reply_unexpected() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 PC 가 파일 요청에 맞지 않는 답을 보냈습니다",
+        Lang::En => "The remote PC answered a file request with an unexpected reply",
+    }
+}
+
+pub fn fm_remote_roots_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격의 드라이브 목록을 읽지 못했습니다: {err}"),
+        Lang::En => format!("Could not read the drive list of the remote: {err}"),
     }
 }
 
@@ -170,5 +184,13 @@ pub fn fm_check_failed(path: &str, err: &dyn Display) -> String {
     match lang() {
         Lang::Ko => format!("받는 쪽을 확인하지 못했습니다({path}): {err}"),
         Lang::En => format!("Could not check the destination ({path}): {err}"),
+    }
+}
+
+/// 원격 데스크톱 받기 · 보내기를 뷰어 net 이 실패로 끝냈다 — `err` 는 뷰어 net(또는 호스트)이 준 사유 문구.
+pub fn fm_rd_transfer_failed(path: &str, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("전송하지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not transfer ({path}): {err}"),
     }
 }

@@ -3,6 +3,7 @@
 //! 판단은 여기서 하지 않는다. 누구를 받을지는 코어(`host_runtime`)가 `HostPolicy` 에 묻고, 뷰어가 보낸 메시지를 어떻게
 //! 다룰지는 `host::route_viewer_message` 가 정한다 — 이 파일은 그 결과를 스트림과 도우미 링크로 옮긴다.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,14 +21,17 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::host::{
-    host_clipboard_text_for_viewer, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow, HostViewerMessageAction, ViewerKey,
+    host_clipboard_text_for_viewer, host_session_allows_files, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow, HostViewerMessageAction, ViewerKey,
 };
 use crate::host_agent_link::{
     end_agent_session, send_to_agent, session_end_reason_reported_by_agent, spawn_agent_frame_reader, AgentLinkWriter, CaptureRunItem, CaptureRunSplitter, HostAgentEvent,
     HostAgentLauncher, HostAgentLink,
 };
+use crate::host_file_audit::HostFileAuditLog;
+use crate::host_file_streams::{serve_host_file_streams, HostFileStreamsContext};
+use crate::host_files::HostFileTrash;
 use crate::host_instance_pid::HostInstancePid;
-use crate::net_endpoint::selected_connection_path;
+use crate::net_endpoint::{selected_connection_path, HOST_ACCEPTS_STREAMS_WITH_FILES_MAX};
 use crate::remote_frame_io::{open_local_link, read_control_message, write_control_message, write_frame_bytes};
 
 /// 도우미가 뜨고(버전 교환) 디스플레이 목록을 보내기까지. 목록이 안 오면 빈 목록으로 진행한다.
@@ -43,7 +47,7 @@ pub(crate) enum HostEvent {
     /// 핸드셰이크 뒤의 정본 검사: TLS 가 인증한 키가 페어 목록에 있는가.
     Authenticated { viewer: ViewerKey, paired: oneshot::Sender<bool> },
     /// 뷰어의 `Hello`. 답(거절 · 승인 · 종료)은 `commands` 로 간다.
-    Hello { conn_serial: u64, viewer: ViewerKey, want: RemotePermission, commands: mpsc::UnboundedSender<HostConnCommand> },
+    Hello { conn_serial: u64, viewer: ViewerKey, want: RemotePermission, want_files: bool, commands: mpsc::UnboundedSender<HostConnCommand> },
     PathChanged { conn_serial: u64, path: RemoteConnectionPath },
     /// `Hello` 를 보낸 연결은 끝날 때 반드시 이것을 보낸다.
     ConnectionFinished { conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath> },
@@ -55,6 +59,7 @@ pub(crate) enum HostEvent {
 struct HostViewerHello {
     minor: u16,
     capture_box: (u32, u32),
+    want_files: bool,
 }
 
 pub(crate) enum HostConnCommand {
@@ -71,6 +76,9 @@ pub(crate) struct HostConnectionContext {
     pub agent_launcher: HostAgentLauncher,
     pub app_version: String,
     pub instance_pid: Arc<Mutex<Option<HostInstancePid>>>,
+    /// 파일 감사 기록(`file-audit.log`)과 휴지통 — 파일이 허용된 세션만 쓴다.
+    pub file_audit_path: PathBuf,
+    pub file_trash: HostFileTrash,
 }
 
 fn close_connection_now(conn: &Connection) {
@@ -117,7 +125,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     };
     let hello = tokio::time::timeout(hello_wait, read_control_message::<_, ViewerToHostMessage>(&mut control_rx)).await;
-    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, want, max_width, max_height }))) = hello else {
+    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, want, max_width, max_height, want_files }))) = hello else {
         close_connection_now(&conn);
         return;
     };
@@ -127,12 +135,12 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
     }
 
     let (commands_tx, commands) = mpsc::unbounded_channel();
-    if ctx.events.send(HostEvent::Hello { conn_serial: ctx.conn_serial, viewer, want, commands: commands_tx }).is_err() {
+    if ctx.events.send(HostEvent::Hello { conn_serial: ctx.conn_serial, viewer, want, want_files, commands: commands_tx }).is_err() {
         close_connection_now(&conn);
         return;
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
-    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)) };
+    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files };
     let (reason, path) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
     // 코어가 이미 끝났으면 받을 곳이 없다 — 프로세스가 내려가는 중이다
     let _core_gone = ctx.events.send(HostEvent::ConnectionFinished { conn_serial: ctx.conn_serial, reason, path });
@@ -541,6 +549,8 @@ async fn run_host_session(
     };
 
     let mut last_path = None;
+    // 파일 스트림 루프와 그 멈춤 신호 — 파일이 허용된 세션만
+    let mut file_streams: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> = None;
     let reason = 'session: {
         if let Some(reason) = agent_own_end_reason {
             break 'session reason;
@@ -548,7 +558,15 @@ async fn run_host_session(
         if !agent_alive {
             break 'session RemoteSessionEndReason::CaptureFailed;
         }
-        let hello_ack = HostToViewerMessage::HelloAck { minor: viewer.minor.min(REMOTE_WIRE_MINOR), permission: session.permission, host_os: RemoteOs::current(), displays, notices };
+        let files = host_session_allows_files(session.permission, viewer.want_files);
+        if files {
+            // 이 연결에 한해 양방향 한도를 올린다 — 엔드포인트 한도(1)는 그대로라 다른 연결 · 허용 전에는 둘째 스트림이 열리지 않는다
+            conn.set_max_concurrent_bi_streams(VarInt::from_u32(HOST_ACCEPTS_STREAMS_WITH_FILES_MAX));
+            let file_ctx = HostFileStreamsContext { audit: Arc::new(HostFileAuditLog::new(ctx.file_audit_path.clone(), session.viewer_id.clone())), trash: ctx.file_trash.clone() };
+            let (stop_tx, stop_rx) = oneshot::channel();
+            file_streams = Some((stop_tx, tokio::spawn(serve_host_file_streams(conn.clone(), file_ctx, stop_rx))));
+        }
+        let hello_ack = HostToViewerMessage::HelloAck { minor: viewer.minor.min(REMOTE_WIRE_MINOR), permission: session.permission, host_os: RemoteOs::current(), displays, notices, files };
         if write_control_message(&mut control_tx, &hello_ack).await.is_err() {
             break 'session RemoteSessionEndReason::ConnectionLost;
         }
@@ -646,6 +664,14 @@ async fn run_host_session(
         }
     };
 
+    // 열린 파일 스트림을 reset 하고 쓰던 `.gpv-part` 를 지운다(FT9) — Bye 보다 먼저: 끊긴 뒤에 남은 반쪽 파일이 없게
+    if let Some((stop, streams)) = file_streams.take() {
+        // 루프가 먼저 끝났으면(연결이 끊김) 받을 쪽이 없다 — 그 루프는 이미 정리하고 끝나는 중이다
+        let _already_stopping = stop.send(());
+        if let Err(e) = streams.await {
+            eprintln!("remote-net: file streams of session {} ended abnormally: {e}", session.session_id);
+        }
+    }
     // 뷰어에는 Bye, 도우미에는 SessionEnd — 서로 기다리지 않게 같이 한다
     video.abandon_run();
     let farewell = async {

@@ -184,6 +184,9 @@ pub enum RemoteAuditEvent {
         /// 승인 창 없이 기기의 `auto_approve` 로 섰다.
         #[serde(default)]
         auto_approved: bool,
+        /// 이 세션에서 파일이 됐다(제어 권한 ∧ 뷰어가 청함 — 파일 전송 설계서 §6). 이 필드 전의 줄은 false 로 읽는다.
+        #[serde(default)]
+        files: bool,
     },
     SessionEnded {
         name: String,
@@ -395,8 +398,8 @@ mod tests {
             (RemoteAuditEvent::PeerRemoved { name: "desk".into(), viewer_id: "gpv-rv1:AA".into() }, r#"{"atMs":5,"kind":"peerRemoved","name":"desk","viewerId":"gpv-rv1:AA"}"#),
             (RemoteAuditEvent::UnknownKeyRefused { count: 12 }, r#"{"atMs":5,"kind":"unknownKeyRefused","count":12}"#),
             (
-                RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::Control, auto_approved: true },
-                r#"{"atMs":5,"kind":"sessionStarted","name":"desk","viewerId":"gpv-rv1:AA","permission":"control","autoApproved":true}"#,
+                RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::Control, auto_approved: true, files: true },
+                r#"{"atMs":5,"kind":"sessionStarted","name":"desk","viewerId":"gpv-rv1:AA","permission":"control","autoApproved":true,"files":true}"#,
             ),
             (
                 RemoteAuditEvent::SessionEnded {
@@ -420,7 +423,7 @@ mod tests {
         }
         // 이 필드들이 생기기 전에 적힌 audit.log 줄도 읽힌다 — 자동 승인 · 바로 접속은 꺼짐으로
         let old_started: RemoteAuditEntry = serde_json::from_str(r#"{"atMs":5,"kind":"sessionStarted","name":"desk","viewerId":"gpv-rv1:AA","permission":"view"}"#).unwrap();
-        assert_eq!(old_started.event, RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::View, auto_approved: false });
+        assert_eq!(old_started.event, RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::View, auto_approved: false, files: false });
         let old_updated: RemoteAuditEntry = serde_json::from_str(r#"{"atMs":5,"kind":"peerUpdated","name":"desk","viewerId":"gpv-rv1:AA","allowControl":true}"#).unwrap();
         assert_eq!(old_updated.event, RemoteAuditEvent::PeerUpdated { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), allow_control: true, auto_approve: false });
     }

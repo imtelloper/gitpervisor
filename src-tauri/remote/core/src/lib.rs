@@ -9,6 +9,7 @@
 pub mod avc;
 pub mod encoder_fallback;
 pub mod file_paths;
+pub mod file_wire;
 pub mod flv;
 pub mod host_address;
 pub mod host_control_messages;

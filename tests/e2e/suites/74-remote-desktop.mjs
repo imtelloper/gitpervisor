@@ -15,15 +15,21 @@
 //   prod 모드 — 훅이 없어 화면 동선 대신 커맨드로 붙이고, **CSP 가 걸린 실제
 //               창**에서만 잴 수 있는 것을 잰다: WebCodecs 디코드 → canvas 픽셀, 뷰어 창의 커맨드 허용 목록, 저장소 격리.
 //
+// 파일(DOCS/remote-file-transfer-design.md): 보기 전용 세션에서는 툴바 [파일]이 꺼져 있고 커맨드로 불러도 거절된다. 제어 세션에서
+// [파일] → 별도 문서 창 → 그 창에서 호스트 임시 폴더를 나열하고 보내기 · 받기를 디스크의 바이트로 잰다. 자기 접속이라 호스트와 뷰어가
+// 같은 PC 다 — 호스트 쪽 폴더와 이 PC 쪽 폴더를 따로 만들어(mkdtemp) 둘이 섞이지 않게 한다. prod 모드도 보내기 한 건을 잰다(실제
+// 번들의 뷰어 net 이 나르는가).
+//
 // 시나리오 순서에는 이유가 있다 — 호스트 net 의 정책이 메모리에 남는다:
 //   · 승인 거절 뒤 그 기기는 30초(연속 3회면 10분) 동안 요청하지 못한다 → 거절은 맨 뒤쪽에 한 번만.
 //   · 제어 세션이 끝난 뒤 10분은 권한을 올리는 변경(기기 추가 · 켜기)이 Busy 다 → 기기 추가는 맨 앞, 삭제(내리는 변경)는 뒤.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { connectLabel } from "../lib/cdp.mjs";
+import { connectDocWindowProd, connectLabel, docWindowsBefore, newDocWindow } from "../lib/cdp.mjs";
 
 export const name = "원격 데스크톱 — 같은 앱이 호스트이자 뷰어(릴레이 경유 · 가짜 도우미 · 뷰어 창 경계)";
 
@@ -150,6 +156,39 @@ const callIn = (c, cmd, args = {}, options = null) =>
   c.eval(`window.__TAURI_INTERNALS__.invoke(${J(cmd)}, ${J(args)}, ${J(options)}).then(
     (r) => ({ ok: true, r: r instanceof ArrayBuffer ? { arrayBuffer: r.byteLength } : r }),
     (e) => ({ ok: false, code: (e && e.code) || null, message: typeof e === "string" ? e : (e && e.message) || JSON.stringify(e) }))`);
+
+/** 파일 창에서 `fm_*` 를 부른다. dev 는 앱이 쓰는 래퍼(`ipc.fm*`)로, prod 는 vite 모듈이 없어 같은 커맨드를 직접 부른다(Channel 인자는
+ *  `__CHANNEL__:<콜백>` — 래퍼가 넘기는 모양 그대로). 돌려주는 값은 callIn 과 같은 `{ ok, r }` · `{ ok: false, code, message }`. */
+function fmIn(c, prod, remote, op, args) {
+  const wrapper = {
+    list: `ipc.fmRemoteList(remote, ${J(args.path)})`,
+    transfer: `ipc.fmTransferRun(${J(args.transferId)}, remote, ${J(args.direction)}, ${J(args.items)}, ${J(args.destDir)}, () => {})`,
+  }[op];
+  const raw = {
+    list: ["fm_remote_list", `{ remote, path: ${J(args.path)} }`],
+    transfer: [
+      "fm_transfer_run",
+      `{ transferId: ${J(args.transferId)}, remote, direction: ${J(args.direction)}, items: ${J(args.items)}, destDir: ${J(args.destDir)}, onEvent: "__CHANNEL__:" + T.transformCallback(() => {}) }`,
+    ],
+  }[op];
+  const call = prod
+    ? `const T = window.__TAURI_INTERNALS__; return await T.invoke(${J(raw[0])}, ${raw[1]});`
+    : `const { ipc } = await import("/src/lib/ipc.ts"); return await ${wrapper};`;
+  return c
+    .eval(`(async () => { const remote = ${J(remote)};
+      try { return { ok: true, r: await (async () => { ${call} })() }; }
+      catch (e) { return { ok: false, code: (e && e.code) || null, message: typeof e === "string" ? e : (e && e.message) || JSON.stringify(e) }; } })()`)
+    .catch((e) => ({ ok: false, code: null, message: e.message }));
+}
+
+/** 그 폴더에 남은 `.gpv-part`(반쯤 쓴 파일) — 끝난 전송은 하나도 남기지 않아야 한다. */
+const partFilesIn = (dir) => {
+  try {
+    return readdirSync(dir).filter((n) => n.endsWith(".gpv-part"));
+  } catch {
+    return ["(폴더를 읽지 못함)"];
+  }
+};
 
 export async function run({ cdp: main, report: r, fix, port }) {
   const dataDir = process.env.GPV_E2E_DATA_DIR;
@@ -349,6 +388,56 @@ export async function run({ cdp: main, report: r, fix, port }) {
     } else probe.queuedJob = job;
   };
   const scratch = join(tmpdir(), `gpv74-${process.pid}`);
+  // 파일 전송의 양쪽 — 호스트 쪽(원격 PC 로 보이는 폴더)과 이 PC 쪽. 지우는 것은 여기서 만든 이 둘뿐이다.
+  const fileDirs = { host: null, local: null };
+  const makeFileDirs = () => {
+    fileDirs.host ??= mkdtempSync(join(tmpdir(), "gpv74-files-host-"));
+    fileDirs.local ??= mkdtempSync(join(tmpdir(), "gpv74-files-local-"));
+    return fileDirs;
+  };
+  let fileWindow = null;
+  /** 파일 창 하나에서 호스트 폴더 나열 → 보내기(→ 받기)를 재고 디스크로 판정한다. `withDownload` 가 false 면 보내기 한 건만(prod). */
+  async function checkFileRoundTrip(tag, sessionId, { withDownload }) {
+    const { host, local } = makeFileDirs();
+    const fromHost = randomBytes(300_000 + Math.floor(Math.random() * 1000));
+    const toHost = randomBytes(200_000 + Math.floor(Math.random() * 1000));
+    writeFileSync(join(host, "from-host.bin"), fromHost);
+    writeFileSync(join(local, "to-host.bin"), toHost);
+    const remote = { kind: "remoteDesktop", sessionId };
+    // 파일 창은 뜨면서 스스로 fm_remote_open 을 부른다 — 그것이 끝나야 이 창의 연결이 선다(그 전에는 '연결되어 있지 않음')
+    const listed = await poll(() => fmIn(fileWindow, prod, remote, "list", { path: host }), (v) => v.ok, 60, 250);
+    const seen = listed.ok ? listed.r.find((e) => e.name === "from-host.bin") : null;
+    r.check(
+      `${tag}파일 창에서 호스트 임시 폴더를 나열한다 — 러너가 둔 파일이 이름 · 종류 · 크기 그대로 보인다`,
+      seen?.kind === "file" && seen.size === fromHost.length,
+      listed.ok ? J(listed.r).slice(0, 200) : `${listed.code} ${listed.message}`,
+    );
+    const up = await fmIn(fileWindow, prod, remote, "transfer", {
+      transferId: `gpv74-up-${Date.now()}`,
+      direction: "upload",
+      items: [{ path: join(local, "to-host.bin"), isDir: false }],
+      destDir: host,
+    });
+    const landed = existsSync(join(host, "to-host.bin")) ? readFileSync(join(host, "to-host.bin")) : null;
+    r.check(
+      `${tag}보내기: 이 PC 의 파일이 호스트 폴더에 원본과 같은 바이트로 생기고 .gpv-part 가 남지 않는다`,
+      up.ok && up.r.done === 1 && up.r.failed === 0 && !!landed && landed.equals(toHost) && partFilesIn(host).length === 0,
+      `${up.ok ? J(up.r) : `${up.code} ${up.message}`} · 받은 쪽 ${landed ? `${landed.length}B` : "없음"} · 남은 part ${J(partFilesIn(host))}`,
+    );
+    if (!withDownload) return;
+    const down = await fmIn(fileWindow, prod, remote, "transfer", {
+      transferId: `gpv74-down-${Date.now()}`,
+      direction: "download",
+      items: [{ path: join(host, "from-host.bin"), isDir: false }],
+      destDir: local,
+    });
+    const got = existsSync(join(local, "from-host.bin")) ? readFileSync(join(local, "from-host.bin")) : null;
+    r.check(
+      `${tag}받기: 호스트 폴더의 파일이 이 PC 폴더에 원본과 같은 바이트로 생기고 .gpv-part 가 남지 않는다`,
+      down.ok && down.r.done === 1 && down.r.failed === 0 && !!got && got.equals(fromHost) && partFilesIn(local).length === 0,
+      `${down.ok ? J(down.r) : `${down.code} ${down.message}`} · 받은 쪽 ${got ? `${got.length}B` : "없음"} · 남은 part ${J(partFilesIn(local))}`,
+    );
+  }
 
   // ── 뷰어 창의 경계(보안 검토의 핵심) — 전부 그 창의 CDP 타깃에서 직접 부른다. 메인 창의 같은 호출이 대조다. ──
   async function checkViewerWindowBoundary(tag) {
@@ -357,12 +446,14 @@ export async function run({ cdp: main, report: r, fix, port }) {
       ["get_settings", {}],
       ["remote_host_config_set", { patch: { enabled: false } }],
       ["remote_viewer_add_host", { address: "gpv-rh1:AAAA", name: "x" }],
+      // 파일 창의 커맨드도 이 창에는 열리지 않는다 — [파일]은 별도 문서 창을 여는 것뿐이다(파일 전송 설계서 R-K9)
+      ["fm_local_home", {}],
     ];
     const refused = [];
     for (const [cmd, args] of outside) refused.push([cmd, await callIn(viewer, cmd, args)]);
     const control = await callIn(main, "get_settings");
     r.check(
-      `${tag}(a) 뷰어 창에서 허용 목록 밖 커맨드(get_settings · remote_host_config_set · remote_viewer_add_host)가 거절된다 — 대조: 메인 창의 get_settings 는 된다`,
+      `${tag}(a) 뷰어 창에서 허용 목록 밖 커맨드(get_settings · remote_host_config_set · remote_viewer_add_host · fm_local_home)가 거절된다 — 대조: 메인 창의 get_settings 는 된다`,
       refused.every(([, res]) => res.ok === false && res.code === "PERMISSION_DENIED") && control.ok === true,
       J(refused.map(([cmd, res]) => `${cmd}:${res.ok ? "통과!" : res.code}`)) + ` · 메인 ${control.ok ? "ok" : control.code}`,
     );
@@ -553,6 +644,19 @@ export async function run({ cdp: main, report: r, fix, port }) {
     const permission1 = await dom(viewer, '[data-gpv="remote-viewer-permission"]');
     if (!r.check("뷰어 창이 connected 가 되고 권한은 '보기'다(제어를 요청했지만 호스트가 보기만 줬다)",
       connected1 === "connected" && permission1?.data.permission === "view", `${connected1} · ${J(permission1?.data)} · 끝 사유=${await endReason()}`)) return;
+    // 보기 전용 세션에는 파일이 없다 — 버튼은 이유를 단 채 꺼져 있고, 버튼을 건너뛰어 커맨드를 직접 불러도 Rust 가 거절한다
+    const filesViewOnly = await poll(() => dom(viewer, '[data-gpv="remote-viewer-files"]'), (v) => !!v, 20, 250);
+    r.check(
+      `${prod ? "(prod) " : ""}보기 전용 세션: 툴바 [파일] 버튼이 꺼져 있고 이유는 '보기 전용'이다`,
+      filesViewOnly?.disabled === true && filesViewOnly.data.availability === "viewOnly",
+      J(filesViewOnly && { disabled: filesViewOnly.disabled, ...filesViewOnly.data }),
+    );
+    const openFilesInView = await callIn(viewer, "remote_viewer_open_files", { sessionId: await viewerSessionId() });
+    r.check(
+      `${prod ? "(prod) " : ""}보기 전용 세션: 뷰어 창이 remote_viewer_open_files 를 직접 불러도 거절된다(PERMISSION_DENIED — 버튼만 끈 것이 아니다)`,
+      openFilesInView.ok === false && openFilesInView.code === "PERMISSION_DENIED",
+      openFilesInView.ok ? "통과!" : `${openFilesInView.code} ${openFilesInView.message}`,
+    );
     const pic1 = await waitForPicture();
     r.check(
       `${prod ? "(prod · CSP 아래) " : ""}뷰어 canvas 에 시험 무늬가 그려진다 — 1280×720 이고 색이 여러 가지다(빈 canvas 는 0×0)`,
@@ -592,6 +696,24 @@ export async function run({ cdp: main, report: r, fix, port }) {
       // 끊고 닫는다 — prod 블록은 여기까지다
       await click(viewer, '[data-gpv="remote-viewer-disconnect"]');
       r.check("(prod) [끊기] → 뷰어 창이 끊김 화면(stopped)", (await poll(endReason, (v) => v === "stopped", 40, 250)) === "stopped", String(await endReason()));
+      // 파일 보내기 한 건 — 실제 번들의 뷰어 net · 호스트 net 이 파일 스트림을 나르는가(제어 세션이 있어야 한다)
+      await click(viewer, '[data-gpv="remote-viewer-reconnect"]');
+      const pendingP = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && !!s.r.pendingApproval, 80, 250);
+      const requestP = pendingP.ok ? pendingP.r.pendingApproval : null;
+      const decidedP = requestP ? await callIn(main, "remote_host_session_decide", { requestId: requestP.requestId, decision: "control", remember: false }) : null;
+      const controlP = await poll(() => dom(viewer, '[data-gpv="remote-viewer-permission"]'), (v) => v?.data.permission === "control", 80, 250);
+      if (!r.check("(prod) 다시 접속 → 제어 허용(remote_host_session_decide) → 권한 '제어'", decidedP?.ok === true && controlP?.data.permission === "control",
+        `${decidedP?.ok ? "" : decidedP?.message ?? "승인 요청 없음"} · ${await viewerState()} · 끝 사유=${await endReason()}`)) return;
+      const filesP = await poll(() => dom(viewer, '[data-gpv="remote-viewer-files"]'), (v) => !!v && !v.disabled, 20, 250);
+      r.check("(prod) 제어 세션: 툴바 [파일] 버튼이 켜져 있다", filesP?.disabled === false && filesP.data.availability === "ready", J(filesP?.data));
+      const sessionP = await viewerSessionId();
+      const openedP = await callIn(viewer, "remote_viewer_open_files", { sessionId: sessionP });
+      const docP = openedP.ok ? await connectDocWindowProd({ port }) : null;
+      fileWindow = docP?.cdp ?? null;
+      if (r.check("(prod) remote_viewer_open_files → 파일 창(문서 창)이 뜨고 CDP 로 붙는다", !!fileWindow, openedP.ok ? J(docP?.label) : `${openedP.code} ${openedP.message}`)) {
+        await checkFileRoundTrip("(prod) ", sessionP, { withDownload: false });
+      }
+      await click(viewer, '[data-gpv="remote-viewer-disconnect"]');
       return;
     }
 
@@ -790,6 +912,23 @@ export async function run({ cdp: main, report: r, fix, port }) {
       `버튼=${hangulClicked} · mousedown 기본 동작 막음=${hangulMouseDownKeepsFocus} · 마지막 ${J(toggled.slice(EXPECTED_INPUT.length))}`,
     );
 
+    // ════ 파일 — 제어 세션의 툴바 [파일] → 별도 문서 창 → 나열 · 보내기 · 받기(디스크로) ════
+    let fileWindowLabel = null;
+    {
+      const filesBtn = await poll(() => dom(viewer, '[data-gpv="remote-viewer-files"]'), (v) => !!v && !v.disabled, 20, 250);
+      r.check("제어 세션: 툴바 [파일] 버튼이 켜져 있다(availability=ready)", filesBtn?.disabled === false && filesBtn.data.availability === "ready", J(filesBtn?.data));
+      const sessionId = await viewerSessionId();
+      const before = await docWindowsBefore(main);
+      const clicked = await click(viewer, '[data-gpv="remote-viewer-files"]');
+      const opened = clicked ? await newDocWindow(main, before) : null;
+      fileWindowLabel = opened?.label ?? null;
+      fileWindow = opened ? await connectLabel(opened.label, { port }).catch(() => null) : null;
+      if (r.check("[파일]을 누르면 파일 창(문서 창)이 뜨고 CDP 로 붙는다", !!fileWindow, `눌림=${clicked} · ${J(opened)}`)) {
+        await shot(fileWindow, "05-file-window.png");
+        await checkFileRoundTrip("", sessionId, { withDownload: true });
+      }
+    }
+
     // 세션 중 호스트에서 기기 추가 — 권한을 올리는 변경이라 거부된다
     const addWhileSession = await callIn(main, "remote_host_peer_add", { viewerId: myViewerId, name: "gpv74-during-session", allowControl: true });
     const peersAfter = await callIn(main, "remote_host_peers");
@@ -808,6 +947,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     viewer.close();
     viewer = null;
     r.check("뷰어 창이 닫힌다", (await poll(viewerWindowGone, (v) => v === true, 40, 100)) === true);
+    if (fileWindowLabel) {
+      fileWindow?.close();
+      fileWindow = null;
+      const fileWindowGone = await poll(async () => !(await docWindowsBefore(main)).visible.includes(fileWindowLabel), (v) => v === true, 40, 250);
+      r.check("뷰어 창을 닫으면(그 탭이 끝나면) 그 탭의 파일 창도 닫힌다", fileWindowGone === true, `파일 창 ${fileWindowLabel}`);
+    }
     await watchApproval();
     const reopened = await callIn(main, "open_remote_viewer_window", { origin: await main.eval("location.origin"), hostId, want: "control" });
     const reopenMs = Date.now() - closedAt;
@@ -912,6 +1057,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     // 무엇이 남았든 거둔다 — 이 앱의 다음 스위트가 원격 창 · 수신 · 프로브를 물려받지 않게.
     giveProbeJob({ done: true });
     viewer?.close();
+    fileWindow?.close();
     await main.eval(RELEASE_CHANNEL_FETCH).catch(() => {});
     await main.eval(`window.__gpv74Approval?.observer.disconnect()`).catch(() => {});
     await main.eval(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`).catch(() => {});
@@ -931,6 +1077,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     server.close();
     server.closeAllConnections?.();
     rmSync(scratch, { recursive: true, force: true });
+    for (const dir of [fileDirs.host, fileDirs.local]) if (dir) rmSync(dir, { recursive: true, force: true });
     if (existsSync(hostPidFile)) {
       // 호스트 net 프로세스는 앱이 끝날 때까지 남는다(상태 조회에 답한다) — 내려가야 하는 것은 수신과 세션이다.
       const off = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && !s.r.enabled && !s.r.listening && s.r.session === null, 40, 250);

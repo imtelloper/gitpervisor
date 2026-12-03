@@ -7,10 +7,14 @@
 // unsafe 는 OS API 호출부(도우미)에만 둔다(설계서 §2.3 원칙 6).
 #![forbid(unsafe_code)]
 
+mod file_transfer_io;
 pub mod host;
 pub mod host_agent_link;
 pub mod host_audit;
 pub mod host_control;
+pub mod host_file_audit;
+mod host_file_streams;
+pub mod host_files;
 pub mod host_instance_pid;
 pub mod host_peers;
 pub mod host_runtime;
@@ -18,6 +22,7 @@ mod host_session;
 pub mod net_endpoint;
 pub mod remote_frame_io;
 pub mod viewer;
+mod viewer_files;
 
 use std::path::PathBuf;
 
@@ -222,6 +227,8 @@ async fn run_remote_net_command(app_version: String, command: RemoteNetCommand) 
                 agent_launcher,
                 #[cfg(feature = "local-test-relay")]
                 relay_override,
+                #[cfg(feature = "local-test-relay")]
+                file_trash_override: None,
             };
             let exit_code = run_host_net(options, tokio::io::stdin(), tokio::io::stdout()).await;
             #[cfg(feature = "local-test-relay")]

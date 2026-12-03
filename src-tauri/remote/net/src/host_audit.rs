@@ -131,22 +131,28 @@ impl HostAuditLog {
     }
 
     fn append_line(&self, line: &impl Serialize) -> io::Result<()> {
-        let mut line = serde_json::to_vec(line).map_err(io::Error::other)?;
-        line.push(b'\n');
-        let current_len = match std::fs::metadata(&self.path) {
-            Ok(meta) => meta.len(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e),
-        };
-        if current_len > 0 && current_len + line.len() as u64 > AUDIT_LOG_MAX_BYTES {
-            std::fs::rename(&self.path, rotated_audit_path(&self.path))?;
-        }
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
-        file.write_all(&line)
+        append_audit_json_line(&self.path, line, AUDIT_LOG_MAX_BYTES)
     }
 }
 
-fn rotated_audit_path(path: &Path) -> PathBuf {
+/// JSON 한 줄을 붙인다. 붙이면 `max_bytes` 를 넘는 파일은 먼저 `.1` 로 돌린다(한 세대 — 앞 세대는 덮인다).
+/// 접속 기록과 파일 감사(`host_file_audit`)가 같이 쓴다.
+pub(crate) fn append_audit_json_line(path: &Path, line: &impl Serialize, max_bytes: u64) -> io::Result<()> {
+    let mut line = serde_json::to_vec(line).map_err(io::Error::other)?;
+    line.push(b'\n');
+    let current_len = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    if current_len > 0 && current_len + line.len() as u64 > max_bytes {
+        std::fs::rename(path, rotated_audit_path(path))?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(&line)
+}
+
+pub(crate) fn rotated_audit_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".1");
     path.with_file_name(name)

@@ -132,6 +132,11 @@ function RemoteHostApprovalCard({ request }: { request: RemoteHostApprovalReques
           <div className="text-[11px] text-fg-dim">{t.controlNotAllowed}</div>
         )}
         {controlOffered && (
+          <div data-gpv="remote-approval-control-includes" className="text-[12px] text-fg-muted">
+            {t.controlIncludes}
+          </div>
+        )}
+        {controlOffered && (
           <label title={t.rememberControlHint} className="flex items-center gap-1.5 text-[12px]">
             <input
               type="checkbox"

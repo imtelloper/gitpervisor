@@ -8,6 +8,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::file_wire::{FileRpcOp, FileRpcReply, FileWireError};
 use crate::redacted::Redacted;
 use crate::wire::{
     RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
@@ -201,6 +202,14 @@ pub enum GuiToViewerNetMessage {
     Stop,
     /// 뷰어 창이 포커스를 가진 동안의 로컬 클립보드 텍스트(§7.7) — 보내는 탭 · 때는 GUI 가 정한다.
     ClipboardText { text: Redacted<String> },
+    /// 호스트 파일 RPC 하나(DOCS/remote-file-transfer-design.md §7). 답은 `ViewerNetToGuiMessage::FileRpcReply` 로 같은 `id` 에 온다.
+    FileRpc { id: u32, request: FileRpcOp },
+    /// 원격 `remote_path` → 이 PC `local_path`. `local_path` 는 GUI 가 완성한 경로다 — 뷰어 net 은 호스트가 준 글자로 로컬 경로를
+    /// 만들지 않는다(FT3). `local_path + ".gpv-part"` 에 받아 크기가 맞을 때만 rename 한다.
+    FileDownload { transfer_id: u32, remote_path: String, local_path: String, overwrite: bool },
+    /// 이 PC `local_path` → 원격 `remote_dir` 안의 `name`.
+    FileUpload { transfer_id: u32, local_path: String, remote_dir: String, name: String, overwrite: bool },
+    FileTransferCancel { transfer_id: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,8 +218,16 @@ pub enum RemoteViewerLinkState {
     Connecting,
     PinRequired { attempts_left: u8 },
     AwaitingApproval,
-    /// `HelloAck` 의 내용 그대로.
-    Connected { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice> },
+    /// `HelloAck` 의 내용 그대로. `files` = 이 세션에서 파일 창을 쓸 수 있다(`HelloAck.files`) — 이 필드 전의 뷰어 net 은 싣지 않는다.
+    Connected {
+        minor: u16,
+        permission: RemotePermission,
+        host_os: RemoteOs,
+        displays: Vec<RemoteDisplay>,
+        notices: Vec<RemoteHostNotice>,
+        #[serde(default)]
+        files: bool,
+    },
     Disconnected { reason: RemoteViewerDisconnectReason },
 }
 
@@ -247,6 +264,20 @@ pub enum ViewerNetToGuiMessage {
     /// 호스트의 클립보드 텍스트(`HostToViewerMessage::ClipboardText` 그대로, §7.7). GUI 의 Rust 가 받아 로컬 클립보드에 넣는다 —
     /// 뷰어 창으로는 넘기지 않는다.
     ClipboardText { text: Redacted<String> },
+    /// `GuiToViewerNetMessage::FileRpc` 의 답. 호스트가 준 문구(`err.message`)와 이름은 뷰어 net 이 상한으로 거른 뒤다.
+    FileRpcReply { id: u32, reply: FileRpcReply },
+    /// 전송 하나당 초당 10건 이하.
+    FileTransferProgress { transfer_id: u32, bytes_done: u64 },
+    /// 전송 하나의 끝 — 시작한 전송에는 이것이 꼭 한 번 온다(세션이 먼저 끊기면 `State { disconnected }` 가 대신한다).
+    FileTransferEnded { transfer_id: u32, result: FileTransferResult },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FileTransferResult {
+    Ok,
+    Err(FileWireError),
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -322,9 +353,54 @@ mod tests {
         assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&encode_local_json_frame(&to_gui).unwrap()[5..]), Ok(to_gui));
         let exited = AgentToNetMessage::CaptureExited { code: None };
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&encode_local_json_frame(&exited).unwrap()[5..]), Ok(exited));
+        let connected = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: true } };
+        let json = String::from_utf8(encode_local_json_frame(&connected).unwrap()[5..].to_vec()).unwrap();
+        assert_eq!(json, r#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[],"files":true}}"#);
+        // 파일 필드 전의 뷰어 net
+        assert!(matches!(
+            decode_local_json_body::<ViewerNetToGuiMessage>(br#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[]}}"#),
+            Ok(ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { files: false, .. } })
+        ));
         let ended = AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::CaptureFailed };
         let frame = encode_local_json_frame(&ended).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"SessionEnded","locked":true,"reason":"captureFailed"}"#);
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(ended));
+    }
+
+    #[test]
+    fn file_link_messages_keep_their_json_shape() {
+        use crate::file_wire::{FileRpcOk, FileWireErrorCode};
+        let shapes: [(GuiToViewerNetMessage, &str); 4] = [
+            (GuiToViewerNetMessage::FileRpc { id: 3, request: FileRpcOp::Stat { path: "/a".into() } }, r#"{"type":"FileRpc","id":3,"request":{"op":"stat","path":"/a"}}"#),
+            (
+                GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: "/r".into(), local_path: r"C:\l".into(), overwrite: false },
+                r#"{"type":"FileDownload","transferId":1,"remotePath":"/r","localPath":"C:\\l","overwrite":false}"#,
+            ),
+            (
+                GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: "/l".into(), remote_dir: r"C:\d".into(), name: "n".into(), overwrite: true },
+                r#"{"type":"FileUpload","transferId":2,"localPath":"/l","remoteDir":"C:\\d","name":"n","overwrite":true}"#,
+            ),
+            (GuiToViewerNetMessage::FileTransferCancel { transfer_id: 2 }, r#"{"type":"FileTransferCancel","transferId":2}"#),
+        ];
+        for (message, expected) in shapes {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(message));
+        }
+        let shapes: [(ViewerNetToGuiMessage, &str); 5] = [
+            (ViewerNetToGuiMessage::FileRpcReply { id: 3, reply: FileRpcReply::Ok(FileRpcOk::Done {}) }, r#"{"type":"FileRpcReply","id":3,"reply":{"ok":{}}}"#),
+            (ViewerNetToGuiMessage::FileTransferProgress { transfer_id: 1, bytes_done: 4096 }, r#"{"type":"FileTransferProgress","transferId":1,"bytesDone":4096}"#),
+            (ViewerNetToGuiMessage::FileTransferEnded { transfer_id: 1, result: FileTransferResult::Ok }, r#"{"type":"FileTransferEnded","transferId":1,"result":{"kind":"ok"}}"#),
+            (ViewerNetToGuiMessage::FileTransferEnded { transfer_id: 1, result: FileTransferResult::Cancelled }, r#"{"type":"FileTransferEnded","transferId":1,"result":{"kind":"cancelled"}}"#),
+            (
+                ViewerNetToGuiMessage::FileTransferEnded { transfer_id: 1, result: FileTransferResult::Err(FileWireError::new(FileWireErrorCode::Exists, "m")) },
+                r#"{"type":"FileTransferEnded","transferId":1,"result":{"kind":"err","code":"exists","message":"m"}}"#,
+            ),
+        ];
+        for (message, expected) in shapes {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&frame[5..]), Ok(message));
+        }
     }
 }

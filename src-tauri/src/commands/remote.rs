@@ -1,10 +1,10 @@
 //! 원격 데스크톱 커맨드(DOCS/remote-desktop-design.md §9.2) — M1a 의 호스트 쪽 11개, 뷰어 쪽 저장소 5개,
-//! 뷰어 창(탭)을 여는 것 1개와 그 창이 부르는 14개.
+//! 뷰어 창(탭)을 여는 것 1개와 그 창이 부르는 15개.
 //!
 //! 호스트 쪽은 호스트 net 에 그대로 넘긴다(remote_host_link.rs) — 반환 타입은 net 이 준 것(`gpv_remote_core` 의 타입)이고
 //! JSON 모양이 `src/lib/ipc.ts` 의 `RemoteHost*` 와 같다. 뷰어 쪽 저장소는 GUI 데이터 폴더의 `remote-hosts.json` 이며
-//! 네트워크를 타지 않는다. 뷰어 창의 14개는 부른 창의 탭(세션)에만 작용한다(remote_viewer_link.rs) — 뷰어 창이 부를 수 있는
-//! 앱 커맨드는 그 14개뿐이라(`REMOTE_VIEWER_WINDOW_COMMANDS`), 여기에 뷰어 창용 커맨드를 더하면 그 목록도 같이 정한다.
+//! 네트워크를 타지 않는다. 뷰어 창의 15개는 부른 창의 탭(세션)에만 작용한다(remote_viewer_link.rs) — 뷰어 창이 부를 수 있는
+//! 앱 커맨드는 그 15개뿐이라(`REMOTE_VIEWER_WINDOW_COMMANDS`), 여기에 뷰어 창용 커맨드를 더하면 그 목록도 같이 정한다.
 //!
 //! **원격에서 받은 입력을 이 PC 에 넣는 커맨드는 두지 않는다**(§2.3 원칙 3) — 그 길은 net → 도우미뿐이고,
 //! lib.rs 의 구조 테스트가 이 파일의 커맨드 이름을 본다(`remote_viewer_input` 은 내 입력을 상대 PC 로 보내는 쪽이다).
@@ -38,8 +38,8 @@ use crate::remote_host_link::{
     REMOTE_HOST_APPROVAL_EVENT,
 };
 use crate::remote_viewer_link::{
-    is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, restore_viewer_tab_owner, viewer_net_connect, viewer_net_disconnect, viewer_net_send,
-    viewer_clipboard_view, viewer_tab_close, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
+    is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, remember_viewer_files_app, restore_viewer_tab_owner, viewer_files_host_name,
+    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_clipboard_view, viewer_tab_close, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
 };
 use crate::state::AppState;
 use crate::WebviewEnv;
@@ -462,16 +462,35 @@ pub fn remote_viewer_close_tab(webview: tauri::Webview, session_id: u64) -> Resu
 /// origin 이다 — 부른 창의 스크립트가 자기 주소를 바꿔 두었을 수 있다.
 #[tauri::command(async)]
 pub fn remote_viewer_move_tab_to_new_window(app: AppHandle, webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    let url = main_window_app_url(&app)?;
+    let caller = webview.label().to_string();
+    let (window, tab) = move_viewer_tab_to_new_window(&caller, session_id)?;
+    let title = text_remote::remote_viewer_window_title(&tab.host_name);
+    build_remote_viewer_window(&app, window.clone(), url, title).inspect_err(|_| restore_viewer_tab_owner(session_id, &window, &caller))
+}
+
+/// 뷰어 창이 여는 새 창의 주소 — 부른 창의 것이 아니라 메인 창의 origin 이다(부른 창의 스크립트가 자기 주소를 바꿔 두었을 수 있다).
+fn main_window_app_url(app: &AppHandle) -> Result<tauri::Url, IpcError> {
     let window_failed = |e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_failed(e));
     let main = app.get_webview_window("main").ok_or_else(|| window_failed(&"the main window is gone"))?;
     let mut url = main.url().map_err(|e| window_failed(&e))?;
     url.set_path("/");
     url.set_query(None);
     url.set_fragment(None);
-    let caller = webview.label().to_string();
-    let (window, tab) = move_viewer_tab_to_new_window(&caller, session_id)?;
-    let title = text_remote::remote_viewer_window_title(&tab.host_name);
-    build_remote_viewer_window(&app, window.clone(), url, title).inspect_err(|_| restore_viewer_tab_owner(session_id, &window, &caller))
+    Ok(url)
+}
+
+/// 그 탭의 원격 PC 파일 창을 연다(DOCS/remote-file-transfer-design.md §7 R-K9) — 뷰어 창이 아니라 별도 문서 창(`doc-fm-rd-<sessionId>`)이다:
+/// 뷰어 창은 악성 호스트의 영상을 푸는 곳이라 거기에 로컬 파일 커맨드를 열지 않는다. 그 탭의 주인 창만, 호스트가 파일을 허락한
+/// 접속(제어 세션 · `HelloAck.files`)에서만 연다. 같은 세션의 창이 이미 있으면 그 창을 올린다(문서 창의 싱글턴). 크기는 메인 창의
+/// `openFileManagerWindow`(src/lib/floating.ts)와 같다.
+#[tauri::command(async)]
+pub fn remote_viewer_open_files(app: AppHandle, webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    let host_name = viewer_files_host_name(Some(webview.label()), session_id)?;
+    remember_viewer_files_app(&app);
+    let url = main_window_app_url(&app)?;
+    crate::open_doc_window_now(&app, format!("fm-rd-{session_id}"), host_name, url.to_string(), Some((1240.0, 780.0)))
+        .map_err(|e| IpcError::new(ErrorCode::Io, text_remote::remote_viewer_window_failed(&e)))
 }
 
 /// 뷰어 창을 닫는다. 창 플러그인의 close 를 그 창에 주지 않으려고 둔 커맨드다(그 권한은 라벨 인자로 메인 창도 닫는다).

@@ -409,6 +409,11 @@ fn pool_label_for_doc(
         .map(|(label, _)| label.clone())
 }
 
+/// 그 문서를 띄운 풀 창의 라벨(직접 만든 창은 `doc-<id>` 라벨로 찾는다) — 원격 뷰어 탭이 닫힐 때 그 탭의 파일 창을 닫는 데 쓴다.
+pub(crate) fn pool_window_label_for_doc(doc_id: &str) -> Option<String> {
+    pool_label_for_doc(&FLOAT_POOL.lock().unwrap_or_else(|e| e.into_inner()).claims, doc_id)
+}
+
 /// 풀 창이 문서 창으로 배정됐으면 그 docId — 파일 매니저 커맨드의 창 가드가 쓴다(풀 창은 라벨이 `float-pool-N` 이라
 /// 라벨만으로는 무슨 창인지 모른다, file_manager/mod.rs `fm_window_label_allowed`).
 pub(crate) fn pool_window_doc_id(label: &str) -> Option<String> {
@@ -772,6 +777,17 @@ async fn open_doc_window(
     origin: String,
     size: Option<(f64, f64)>,
 ) -> Result<(), String> {
+    open_doc_window_now(&app, doc_id, title, origin, size)
+}
+
+/// `open_doc_window` 의 몸통 — 원격 뷰어 창의 [파일](commands/remote.rs `remote_viewer_open_files`)도 같은 길로 연다.
+pub(crate) fn open_doc_window_now(
+    app: &tauri::AppHandle,
+    doc_id: String,
+    title: String,
+    origin: String,
+    size: Option<(f64, f64)>,
+) -> Result<(), String> {
     // 프론트가 만든 값이 그대로 창 라벨이 된다 — 문자 집합을 강제해 라벨 주입을 막는다.
     if doc_id.is_empty()
         || doc_id.len() > 64
@@ -850,7 +866,7 @@ async fn open_doc_window(
             let _ = win.show();
             focus_window(&win);
             // 다음 창에 대비해 풀을 보충한다(백그라운드 — 이번 열기 속도와 무관).
-            spawn_float_pool_window(&app, url);
+            spawn_float_pool_window(app, url);
             return Ok(());
         }
         // 창이 사라져 있었다(웹뷰 크래시 등) — claim을 되돌리고 직접 생성으로 진행.
@@ -1785,7 +1801,7 @@ pub fn run() {
             commands::remote_host_session_decide,
             commands::remote_host_session_stop,
             commands::remote_host_audit_tail,
-            // 뷰어 창(탭)을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 14개가 곧
+            // 뷰어 창(탭)을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 15개가 곧
             // remote_viewer_link::REMOTE_VIEWER_WINDOW_COMMANDS 다(구조 테스트가 둘을 맞춰 본다).
             commands::open_remote_viewer_window,
             commands::remote_viewer_bootstrap,
@@ -1802,6 +1818,7 @@ pub fn run() {
             commands::remote_viewer_move_tab_to_new_window,
             commands::remote_viewer_close_window,
             commands::remote_viewer_clipboard_sync,
+            commands::remote_viewer_open_files,
             commands::fm_local_home,
             commands::fm_local_roots,
             commands::fm_local_list,

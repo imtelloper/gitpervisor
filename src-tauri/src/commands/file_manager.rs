@@ -11,7 +11,7 @@ use crate::error::{ErrorCode, IpcError};
 use crate::file_manager::transfer_run::{
     fm_transfer_execute, FmConflictAnswer, FmConflictReply, FmTransferDirection, FmTransferEvent, FmTransferItem, FmTransferSummary,
 };
-use crate::file_manager::{self as fm, local_files, remote_ssh, FileManagerRemote, FmEntry, FmRemoteInfo};
+use crate::file_manager::{self as fm, local_files, remote_desktop, remote_ssh, FileManagerRemote, FmEntry, FmRemoteInfo};
 use crate::i18n::text_file_manager;
 use crate::ssh::ssh_sftp::{ssh_fm_prompt_answer, FmPromptRequest};
 
@@ -64,7 +64,8 @@ pub async fn fm_local_trash(window: Window, paths: Vec<String>) -> Result<(), Ip
     local_files::fm_local_trash(&paths)
 }
 
-/// 원격에 붙는다 — 묻는 것은 `on_prompt` 로 보내고 `fm_prompt_answer` 를 기다린다. 같은 창이 다시 부르면 옛 연결을 닫는다.
+/// 원격에 붙는다 — 묻는 것은 `on_prompt` 로 보내고 `fm_prompt_answer` 를 기다린다(원격 데스크톱은 묻지 않는다 — 승인은 화면 세션이
+/// 받았다). 같은 창이 다시 부르면 옛 연결을 닫는다.
 #[tauri::command(async)]
 pub async fn fm_remote_open(
     app: AppHandle,
@@ -75,7 +76,7 @@ pub async fn fm_remote_open(
     let label = file_manager_window_guard(&window)?;
     match &remote {
         FileManagerRemote::Ssh { host_id } => remote_ssh::fm_ssh_open(&app, &label, &remote, host_id, on_prompt).await,
-        FileManagerRemote::RemoteDesktop { .. } => Err(fm::fm_remote_desktop_unsupported()),
+        FileManagerRemote::RemoteDesktop { session_id } => remote_desktop::fm_rd_open(&label, &remote, *session_id).await,
     }
 }
 
@@ -96,19 +97,19 @@ pub async fn fm_remote_close(window: Window, remote: FileManagerRemote) -> Resul
 #[tauri::command(async)]
 pub async fn fm_remote_roots(window: Window, remote: FileManagerRemote) -> Result<Vec<String>, IpcError> {
     let label = file_manager_window_guard(&window)?;
-    Ok(fm::fm_remote_connection(&label, &remote)?.fm_ssh_roots().await)
+    fm::fm_remote_connection(&label, &remote)?.fm_roots().await
 }
 
 #[tauri::command(async)]
 pub async fn fm_remote_list(window: Window, remote: FileManagerRemote, path: String) -> Result<Vec<FmEntry>, IpcError> {
     let label = file_manager_window_guard(&window)?;
-    fm::fm_remote_connection(&label, &remote)?.fm_ssh_list(&path).await
+    fm::fm_remote_connection(&label, &remote)?.fm_list(&path).await
 }
 
 #[tauri::command(async)]
 pub async fn fm_remote_mkdir(window: Window, remote: FileManagerRemote, path: String) -> Result<(), IpcError> {
     let label = file_manager_window_guard(&window)?;
-    fm::fm_remote_connection(&label, &remote)?.fm_ssh_mkdir(&path).await
+    fm::fm_remote_connection(&label, &remote)?.fm_mkdir(&path).await
 }
 
 /// 새 경로(원격 표기)를 돌려준다.
@@ -120,14 +121,14 @@ pub async fn fm_remote_rename(
     new_name: String,
 ) -> Result<String, IpcError> {
     let label = file_manager_window_guard(&window)?;
-    fm::fm_remote_connection(&label, &remote)?.fm_ssh_rename(&path, &new_name).await
+    fm::fm_remote_connection(&label, &remote)?.fm_rename(&path, &new_name).await
 }
 
-/// 영구 삭제(SFTP 에는 휴지통이 없다 — `FmRemoteInfo.deleteIsPermanent`).
+/// SSH 는 영구 삭제(SFTP 에는 휴지통이 없다), 원격 데스크톱은 호스트의 휴지통 — `FmRemoteInfo.deleteIsPermanent`.
 #[tauri::command(async)]
 pub async fn fm_remote_delete(window: Window, remote: FileManagerRemote, paths: Vec<String>) -> Result<(), IpcError> {
     let label = file_manager_window_guard(&window)?;
-    fm::fm_remote_connection(&label, &remote)?.fm_ssh_delete(&paths).await
+    fm::fm_remote_connection(&label, &remote)?.fm_delete(&paths).await
 }
 
 /// 전송 하나를 끝까지 돌고 요약을 돌려준다. `transfer_id` 는 호출부가 만든 id — 취소 · 충돌 답이 이것으로 가리킨다.

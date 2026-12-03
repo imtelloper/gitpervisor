@@ -3,9 +3,10 @@
 //! 원격 연결 · 진행 중 전송의 주인은 **창**이다(설계 F10) — 창 라벨로 묶어 여기 두고, 창이 사라지면 Rust 가 스스로
 //! 정리한다(`fm_window_destroyed`, lib.rs 의 Destroyed 훅). 페이지는 닫히는 중에 끊기를 부르지 못할 수 있다.
 //!
-//! 원격은 `FileManagerRemote` 하나로 갈린다(설계 F3). 이번 단계는 SSH(SFTP)만 — 원격 데스크톱은 "아직 지원하지 않음"이다.
+//! 원격은 `FileManagerRemote` 하나로 갈린다(설계 F3) — SSH(SFTP)는 remote_ssh.rs, 원격 데스크톱은 remote_desktop.rs.
 
 pub mod local_files;
+pub mod remote_desktop;
 pub mod remote_ssh;
 pub mod transfer_plan;
 pub mod transfer_run;
@@ -20,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_file_manager;
+use remote_desktop::FmRdRemote;
 use remote_ssh::FmSshRemote;
 use transfer_run::FmConflictReply;
 
@@ -81,10 +83,64 @@ pub(crate) fn fm_window_label_allowed(label: &str, pool_doc_id: Option<&str>) ->
 
 // ── 창마다의 연결 · 전송 ──────────────────────────────────────────────────────
 
+/// 창이 쥔 원격 연결 — 종류마다 입출력이 갈린다(설계 F3). 원격 데스크톱은 접속을 뷰어 창의 탭이 쥐므로 여기에는 그 탭의 번호와
+/// 경로 모양만 있다.
+#[derive(Clone)]
+pub(crate) enum FmRemoteConn {
+    Ssh(Arc<FmSshRemote>),
+    RemoteDesktop(Arc<FmRdRemote>),
+}
+
+impl FmRemoteConn {
+    pub(crate) fn style(&self) -> FmPathStyle {
+        match self {
+            Self::Ssh(ssh) => ssh.style,
+            Self::RemoteDesktop(rd) => rd.style,
+        }
+    }
+
+    pub(crate) async fn fm_roots(&self) -> Result<Vec<String>, IpcError> {
+        match self {
+            Self::Ssh(ssh) => Ok(ssh.fm_ssh_roots().await),
+            Self::RemoteDesktop(rd) => rd.fm_rd_roots().await,
+        }
+    }
+
+    pub(crate) async fn fm_list(&self, path: &str) -> Result<Vec<FmEntry>, IpcError> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_list(path).await,
+            Self::RemoteDesktop(rd) => rd.fm_rd_list(path).await,
+        }
+    }
+
+    pub(crate) async fn fm_mkdir(&self, path: &str) -> Result<(), IpcError> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_mkdir(path).await,
+            Self::RemoteDesktop(rd) => rd.fm_rd_mkdir(path).await,
+        }
+    }
+
+    /// 새 경로(원격 표기)를 돌려준다.
+    pub(crate) async fn fm_rename(&self, path: &str, new_name: &str) -> Result<String, IpcError> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_rename(path, new_name).await,
+            Self::RemoteDesktop(rd) => rd.fm_rd_rename(path, new_name).await,
+        }
+    }
+
+    /// SSH 는 영구 삭제, 원격 데스크톱은 호스트의 휴지통(`FmRemoteInfo.deleteIsPermanent`).
+    pub(crate) async fn fm_delete(&self, paths: &[String]) -> Result<(), IpcError> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_delete(paths).await,
+            Self::RemoteDesktop(rd) => rd.fm_rd_trash(paths).await,
+        }
+    }
+}
+
 struct FmWindow {
     /// 이 창의 가장 최근 `fm_remote_open` 번호 — 늦게 끝난 옛 접속이 새 연결 자리를 덮지 않게.
     open_seq: u64,
-    remote: Option<(FileManagerRemote, Arc<FmSshRemote>)>,
+    remote: Option<(FileManagerRemote, FmRemoteConn)>,
     transfer: Option<FmTransferSlot>,
 }
 
@@ -110,9 +166,15 @@ fn fm_window_entry<'a>(map: &'a mut HashMap<String, FmWindow>, label: &str) -> &
     })
 }
 
-/// 연결을 닫는다 — 이 훅·커맨드를 막지 않게 뒤에서. 진행 중이던 요청은 끊긴 연결로 실패한다.
-pub(crate) fn fm_close_in_background(conn: Arc<FmSshRemote>) {
-    tauri::async_runtime::spawn(async move { conn.fm_ssh_close().await });
+/// 연결을 닫는다 — 이 훅·커맨드를 막지 않게 뒤에서. 진행 중이던 요청은 끊긴 연결로 실패한다. 원격 데스크톱은 닫을 것이 없다 —
+/// 접속은 뷰어 창의 탭 것이고, 파일 창이 닫혀도 화면 세션은 이어진다.
+pub(crate) fn fm_close_in_background(conn: FmRemoteConn) {
+    match conn {
+        FmRemoteConn::Ssh(ssh) => {
+            tauri::async_runtime::spawn(async move { ssh.fm_ssh_close().await });
+        }
+        FmRemoteConn::RemoteDesktop(_) => {}
+    }
 }
 
 /// 새 접속을 시작한다 — 옛 연결 · 전송 · 질문을 접고 이번 접속의 번호를 돌려준다.
@@ -139,8 +201,8 @@ pub(crate) fn fm_open_finish(
     label: &str,
     seq: u64,
     remote: FileManagerRemote,
-    conn: Arc<FmSshRemote>,
-) -> Result<(), Arc<FmSshRemote>> {
+    conn: FmRemoteConn,
+) -> Result<(), FmRemoteConn> {
     let mut map = fm_windows();
     match map.get_mut(label) {
         Some(w) if w.open_seq == seq => {
@@ -151,22 +213,13 @@ pub(crate) fn fm_open_finish(
     }
 }
 
-/// 이 창이 지금 쥔 원격 연결. 원격 데스크톱은 이번 단계에 없다.
-pub(crate) fn fm_remote_connection(label: &str, remote: &FileManagerRemote) -> Result<Arc<FmSshRemote>, IpcError> {
-    match remote {
-        FileManagerRemote::Ssh { .. } => {
-            let map = fm_windows();
-            match map.get(label).and_then(|w| w.remote.as_ref()) {
-                Some((key, conn)) if key == remote => Ok(Arc::clone(conn)),
-                _ => Err(IpcError::new(ErrorCode::NotFound, text_file_manager::fm_remote_not_connected())),
-            }
-        }
-        FileManagerRemote::RemoteDesktop { .. } => Err(fm_remote_desktop_unsupported()),
+/// 이 창이 지금 쥔 원격 연결(`fm_remote_open` 이 들여놓은 것).
+pub(crate) fn fm_remote_connection(label: &str, remote: &FileManagerRemote) -> Result<FmRemoteConn, IpcError> {
+    let map = fm_windows();
+    match map.get(label).and_then(|w| w.remote.as_ref()) {
+        Some((key, conn)) if key == remote => Ok(conn.clone()),
+        _ => Err(IpcError::new(ErrorCode::NotFound, text_file_manager::fm_remote_not_connected())),
     }
-}
-
-pub(crate) fn fm_remote_desktop_unsupported() -> IpcError {
-    IpcError::new(ErrorCode::Unsupported, text_file_manager::fm_remote_desktop_unsupported())
 }
 
 /// `fm_remote_close` — 그 원격이 이 창의 연결이 아니면(이미 닫혔다) 할 일이 없다.

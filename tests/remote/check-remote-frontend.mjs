@@ -329,6 +329,25 @@ console.log("뷰어 창 — 입력이 닿지 않는 상태의 알림");
   check("접속할 때 실려 온 알림에도 같은 규칙이 걸린다", kinds(fromHelloAck) === "noDisplay", kinds(fromHelloAck));
 }
 
+// ── 툴바 [파일] 버튼(DOCS/remote-file-transfer-design.md §4-3) ────────────────
+console.log("뷰어 창 — 파일 버튼의 상태");
+{
+  const session = await load("remote-viewer-session.ts");
+  const connectedAs = (permission, files) => {
+    const state = { phase: "connected", minor: 0, permission, hostOs: "windows", displays: [], notices: [] };
+    if (files !== undefined) state.files = files;
+    return session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, { type: "State", state });
+  };
+  const availability = (view) => session.remoteViewerFilesAvailability(view.link);
+  check("연결 전에는 버튼이 없다", availability(session.REMOTE_VIEWER_SESSION_START) === null);
+  check("제어 세션이고 호스트가 파일을 실었으면 켜진다", availability(connectedAs("control", true)) === "ready");
+  check("보기 전용 세션은 꺼진다(호스트가 파일을 실어 보내도)", availability(connectedAs("view", true)) === "viewOnly");
+  check("제어 세션인데 파일이 없으면 '원격 PC 의 앱이 지원하지 않음'", availability(connectedAs("control", false)) === "unsupported");
+  check("파일 필드 전의 뷰어 net(필드 없음)은 지원하지 않음으로 읽는다", availability(connectedAs("control", undefined)) === "unsupported");
+  const ended = session.endRemoteViewerSession(connectedAs("control", true), { kind: "stopped" });
+  check("끊긴 뒤에는 버튼이 없다", availability(ended) === null);
+}
+
 // ── 뷰어 창의 디스플레이 목록 갱신(설계서 §11.3) ─────────────────────────────
 console.log("뷰어 창 — 호스트의 모니터 구성 변경");
 {

@@ -522,6 +522,13 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
     }
 }
 
+/// 이 세션에서 파일 스트림을 받는가(DOCS/remote-file-transfer-design.md R-K1 · FT1 · FT2) — 제어 세션이고 뷰어가 청했을 때만.
+/// 사용자 결정(2026-12-03, RustDesk 방식): 기기별 토글 · 승인 창 체크가 없다. 제어 권한이 마우스 · 키보드로 이미 할 수 있는 일이라
+/// 새 권한이 아니고, 보기 전용 세션이 파일로 권한을 넓히지 못하게 하는 것이 이 판정의 몫이다.
+pub fn host_session_allows_files(permission: RemotePermission, viewer_wants_files: bool) -> bool {
+    permission == RemotePermission::Control && viewer_wants_files
+}
+
 /// 도우미가 보낸 호스트 클립보드 텍스트를 뷰어에 넘길 것인가(§7.7) — 제어 세션이고 상한 안일 때만. 도우미도 같은 것을 보지만
 /// 뷰어로 나가는 마지막 관문은 여기다.
 pub fn host_clipboard_text_for_viewer(permission: RemotePermission, text: Redacted<String>) -> Result<Redacted<String>, usize> {
@@ -579,6 +586,14 @@ mod tests {
 
     fn last_connected(policy: &HostPolicy, key: &ViewerKey) -> Option<u64> {
         policy.config().peers[policy.config().peer_index_of_key(key).unwrap()].peer.last_connected_at_ms
+    }
+
+    #[test]
+    fn files_are_allowed_only_in_a_control_session_whose_viewer_asked_for_them() {
+        assert!(host_session_allows_files(RemotePermission::Control, true));
+        assert!(!host_session_allows_files(RemotePermission::Control, false), "옛 뷰어 · 파일을 청하지 않은 뷰어");
+        assert!(!host_session_allows_files(RemotePermission::View, true), "보기 전용 세션은 파일로 권한을 넓히지 못한다");
+        assert!(!host_session_allows_files(RemotePermission::View, false));
     }
 
     #[test]

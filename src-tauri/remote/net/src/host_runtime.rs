@@ -21,10 +21,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
 
-use crate::host::{HostApprovalOutcome, HostConnectionEnd, HostEndpointChange, HostHelloOutcome, HostIncomingOrigin, HostLiveConnection, HostPolicy, HostPreHandshakeVerdict, ViewerKey};
+use crate::host::{
+    host_session_allows_files, HostApprovalOutcome, HostConnectionEnd, HostEndpointChange, HostHelloOutcome, HostIncomingOrigin, HostLiveConnection, HostPolicy, HostPreHandshakeVerdict, ViewerKey,
+};
 use crate::host_agent_link::{HostAgentLauncher, AGENT_EXIT_AFTER_LINK_CLOSE_TIMEOUT_MS, AGENT_SESSION_END_TIMEOUT_MS};
 use crate::host_audit::HostAuditLog;
 use crate::host_control::{open_host_gui_link, HostGuiSender};
+use crate::host_file_audit::HOST_FILE_AUDIT_FILE_NAME;
+use crate::host_files::{host_file_system_trash, HostFileTrash};
 use crate::host_instance_pid::HostInstancePid;
 use crate::host_peers::{HostConfigFile, HostStateDir, HOST_AUDIT_FILE_NAME, HOST_CONFIG_FILE_NAME, HOST_KEY_FILE_NAME, HOST_PID_FILE_NAME};
 use crate::host_session::{serve_host_connection, HostConnCommand, HostConnectionContext, HostEvent, LAST_MESSAGE_FLUSH_TIMEOUT_MS};
@@ -56,6 +60,9 @@ pub struct HostNetOptions {
     pub agent_launcher: HostAgentLauncher,
     #[cfg(feature = "local-test-relay")]
     pub relay_override: Option<HostRelayOverride>,
+    /// 실제 휴지통 대신 쓰는 것(통합 테스트) — 테스트가 이 PC 의 휴지통에 파일을 넣지 않게.
+    #[cfg(feature = "local-test-relay")]
+    pub file_trash_override: Option<HostFileTrash>,
 }
 
 fn epoch_ms_now() -> u64 {
@@ -108,6 +115,8 @@ struct HostRuntime {
     open_connections: HashMap<tokio::task::Id, (ViewerKey, u64)>,
     /// 승인 대기 중이거나 세션 중인 연결에 명령을 보내는 길.
     live_commands: HashMap<u64, mpsc::UnboundedSender<HostConnCommand>>,
+    /// 그 연결의 `Hello.wantFiles` — 세션이 서면 접속 기록(`SessionStarted.files`)에 파일 허용 여부를 적는다.
+    viewer_wants_files: HashMap<u64, bool>,
     events_tx: mpsc::UnboundedSender<HostEvent>,
     events_rx: mpsc::UnboundedReceiver<HostEvent>,
     next_conn_serial: u64,
@@ -153,6 +162,7 @@ impl HostRuntime {
             connections: JoinSet::new(),
             open_connections: HashMap::new(),
             live_commands: HashMap::new(),
+            viewer_wants_files: HashMap::new(),
             events_tx,
             events_rx,
             next_conn_serial: 0,
@@ -165,6 +175,14 @@ impl HostRuntime {
         if let Err(e) = self.audit.record(now_ms, event) {
             eprintln!("remote-net: {} could not be written: {e}", self.store.file(HOST_AUDIT_FILE_NAME).display());
         }
+    }
+
+    fn file_trash(&self) -> HostFileTrash {
+        #[cfg(feature = "local-test-relay")]
+        if let Some(trash) = &self.options.file_trash_override {
+            return trash.clone();
+        }
+        host_file_system_trash()
     }
 
     fn effective_relay_urls(&self) -> Vec<String> {
@@ -247,6 +265,7 @@ impl HostRuntime {
             self.finish_connection(conn_serial, reason, None, now_ms);
         }
         self.live_commands.clear();
+        self.viewer_wants_files.clear();
         if let Some(endpoint) = self.endpoint.take() {
             close_remote_endpoint(endpoint).await;
         }
@@ -262,6 +281,7 @@ impl HostRuntime {
     fn deny_pending_connection(&mut self, conn_serial: u64, reason: RemoteDeniedReason) {
         self.command_connection(conn_serial, HostConnCommand::Deny(reason));
         self.live_commands.remove(&conn_serial);
+        self.viewer_wants_files.remove(&conn_serial);
         if self.policy.on_connection_gone(conn_serial, epoch_ms_now()) == HostConnectionEnd::ApprovalWithdrawn {
             self.gui.send(HostNetToGuiMessage::ApprovalChanged { request: None });
         }
@@ -269,6 +289,7 @@ impl HostRuntime {
 
     fn finish_connection(&mut self, conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath>, now_ms: u64) {
         self.live_commands.remove(&conn_serial);
+        self.viewer_wants_files.remove(&conn_serial);
         match self.policy.on_connection_gone(conn_serial, now_ms) {
             HostConnectionEnd::Untracked => {}
             HostConnectionEnd::ApprovalWithdrawn => self.gui.send(HostNetToGuiMessage::ApprovalChanged { request: None }),
@@ -308,6 +329,8 @@ impl HostRuntime {
                     agent_launcher: self.options.agent_launcher.clone(),
                     app_version: self.options.app_version.clone(),
                     instance_pid: self.instance_pid.clone(),
+                    file_audit_path: self.store.file(HOST_FILE_AUDIT_FILE_NAME),
+                    file_trash: self.file_trash(),
                 };
                 let task = self.connections.spawn(serve_host_connection(ctx, incoming));
                 self.open_connections.insert(task.id(), (device, self.next_conn_serial));
@@ -358,7 +381,7 @@ impl HostRuntime {
             // 엔드포인트를 닫으며 중단시킨 연결 태스크가 그 직전에 넣어 둔 Hello. 답을 받을 쪽이 없는 연결에 승인 요청을 만들면
             // ConnectionFinished 가 영영 오지 않아, 그 요청(허용을 누르면 세션)이 남는다
             HostEvent::Hello { commands, .. } if commands.is_closed() => {}
-            HostEvent::Hello { conn_serial, viewer, want, commands } => match self.policy.on_hello(conn_serial, &viewer, want, now_ms) {
+            HostEvent::Hello { conn_serial, viewer, want, want_files, commands } => match self.policy.on_hello(conn_serial, &viewer, want, now_ms) {
                 HostHelloOutcome::NotPaired => {
                     self.audit.count_unknown_key_refusal(now_ms);
                     let _connection_gone = commands.send(HostConnCommand::CloseSilently);
@@ -368,6 +391,7 @@ impl HostRuntime {
                 }
                 HostHelloOutcome::AskGui(request) => {
                     self.live_commands.insert(conn_serial, commands);
+                    self.viewer_wants_files.insert(conn_serial, want_files);
                     let (events, request_id) = (self.events_tx.clone(), request.request_id.clone());
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(APPROVAL_TIMEOUT_MS)).await;
@@ -379,6 +403,7 @@ impl HostRuntime {
                 // 승인 창도 알림도 없다 — GUI 에는 세션이 섰다는 것만 간다
                 HostHelloOutcome::AutoGranted(session) => {
                     self.live_commands.insert(conn_serial, commands);
+                    self.viewer_wants_files.insert(conn_serial, want_files);
                     self.start_granted_session(conn_serial, session, true, now_ms);
                 }
             },
@@ -505,7 +530,9 @@ impl HostRuntime {
         if let Err(e) = self.store.save_config(self.policy.config()) {
             eprintln!("remote-net: {} could not be written: {e}", self.store.file(HOST_CONFIG_FILE_NAME).display());
         }
-        let event = RemoteAuditEvent::SessionStarted { name: session.name.clone(), viewer_id: session.viewer_id.clone(), permission: session.permission, auto_approved };
+        // 연결 태스크(`host_session`)도 같은 함수 · 같은 값으로 `HelloAck.files` 를 정한다
+        let files = host_session_allows_files(session.permission, self.viewer_wants_files.get(&conn_serial).copied().unwrap_or(false));
+        let event = RemoteAuditEvent::SessionStarted { name: session.name.clone(), viewer_id: session.viewer_id.clone(), permission: session.permission, auto_approved, files };
         self.record_audit(now_ms, event);
         self.command_connection(conn_serial, HostConnCommand::Grant(session.clone()));
         self.gui.send(HostNetToGuiMessage::SessionChanged { session: Some(session) });
@@ -643,6 +670,8 @@ mod tests {
             agent_launcher: Arc::new(|| Err(std::io::Error::other("no agent in this test"))),
             #[cfg(feature = "local-test-relay")]
             relay_override: None,
+            #[cfg(feature = "local-test-relay")]
+            file_trash_override: None,
         };
         (HostRuntime::start(options, gui_link.unwrap().sender), dir, (gui_to_net, net_to_gui))
     }
@@ -653,13 +682,13 @@ mod tests {
         // 엔드포인트를 닫으며 중단시킨 연결 태스크가 그 직전에 큐에 넣은 Hello — 답을 받을 쪽이 이미 없다
         let (commands, receiver) = mpsc::unbounded_channel();
         drop(receiver);
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 1, viewer: DESK, want: RemotePermission::View, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 1, viewer: DESK, want: RemotePermission::View, want_files: false, commands });
         assert!(runtime.policy.pending_approval().is_none(), "사라진 연결이 승인 요청을 남겼다");
         assert!(runtime.live_commands.is_empty());
 
         // 살아 있는 연결의 Hello 는 그대로 승인 요청이 된다
         let (commands, _alive) = mpsc::unbounded_channel();
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 2, viewer: DESK, want: RemotePermission::View, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 2, viewer: DESK, want: RemotePermission::View, want_files: false, commands });
         assert!(runtime.policy.pending_approval().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -670,14 +699,14 @@ mod tests {
         let turn_on = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true };
         runtime.apply_config_request(&turn_on, epoch_ms_now()).await.unwrap();
         let (commands, mut receiver) = mpsc::unbounded_channel();
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 3, viewer: DESK, want: RemotePermission::Control, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 3, viewer: DESK, want: RemotePermission::Control, want_files: true, commands });
         assert!(runtime.policy.pending_approval().is_none());
         match receiver.try_recv() {
             Ok(HostConnCommand::Grant(session)) => assert_eq!(session.permission, RemotePermission::Control),
             _ => panic!("바로 접속 기기의 연결은 곧바로 Grant 를 받아야 한다"),
         }
         let audit = runtime.audit.tail(10, epoch_ms_now()).unwrap();
-        assert!(audit.iter().any(|entry| matches!(&entry.event, RemoteAuditEvent::SessionStarted { auto_approved: true, permission: RemotePermission::Control, .. })), "{audit:?}");
+        assert!(audit.iter().any(|entry| matches!(&entry.event, RemoteAuditEvent::SessionStarted { auto_approved: true, permission: RemotePermission::Control, files: true, .. })), "{audit:?}");
         // 마지막 접속 시각이 디스크에도 남는다
         assert!(HostStateDir::new(dir.clone()).load_config().unwrap().peers[0].peer.last_connected_at_ms.is_some());
         runtime.finish_connection(3, RemoteSessionEndReason::ViewerLeft, None, epoch_ms_now());
@@ -691,7 +720,7 @@ mod tests {
         let task = runtime.connections.spawn(std::future::pending());
         runtime.open_connections.insert(task.id(), (DESK, 7));
         let (commands, _alive) = mpsc::unbounded_channel();
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 7, viewer: DESK, want: RemotePermission::View, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 7, viewer: DESK, want: RemotePermission::View, want_files: false, commands });
         assert!(runtime.policy.pending_approval().is_some());
         task.abort();
         let joined = runtime.connections.join_next_with_id().await.expect("the aborted task is still in the set");

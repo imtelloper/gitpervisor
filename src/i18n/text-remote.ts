@@ -15,7 +15,7 @@ import type {
   RemoteRelayState,
   RemoteSessionEndReason,
 } from "../lib/ipc";
-import type { RemoteViewerEndReason } from "../lib/remote-viewer-session";
+import type { RemoteViewerEndReason, RemoteViewerFilesAvailability } from "../lib/remote-viewer-session";
 import { defineText } from "./define-text";
 import { fmtInt, plural } from "./format-locale";
 
@@ -632,6 +632,7 @@ const ko = {
     allowControl: "제어 허용",
     allowControlWait: (seconds: number) => `제어 허용 (${seconds})`,
     controlNotAllowed: "이 기기는 설정에서 제어 허용이 꺼져 있습니다",
+    controlIncludes: "[제어 허용]은 마우스·키보드 조작과 파일 보내기·받기를 허락합니다.",
     rememberControl: "다음부터 이 기기는 묻지 않고 바로 허용",
     rememberControlHint: "[제어 허용]을 누를 때만 적용됩니다. 설정 › 원격의 기기 목록에서 끌 수 있습니다.",
   },
@@ -683,6 +684,21 @@ const ko = {
     clipboardSyncOnTitle:
       "클립보드 공유 켜짐 — 이 창을 보고 있는 동안 복사한 텍스트가 원격 PC와 서로 오갑니다. 누르면 이 탭의 공유를 끕니다",
     clipboardSyncOffTitle: "클립보드 공유 꺼짐 — 누르면 이 탭에서 복사한 텍스트를 원격 PC와 주고받습니다",
+    files: "파일",
+    filesTitle: (availability: RemoteViewerFilesAvailability) => {
+      switch (availability) {
+        case "ready":
+          return "원격 PC의 폴더를 탐색하고 파일을 보내고 받는 창을 엽니다";
+        case "viewOnly":
+          return "보기 전용 세션에서는 파일을 주고받을 수 없습니다 — 제어 권한으로 접속해야 합니다";
+        case "unsupported":
+          return "원격 PC의 앱이 파일 전송을 지원하지 않습니다 — 그쪽 앱을 업데이트하세요";
+        default: {
+          const never: never = availability;
+          return String(never);
+        }
+      }
+    },
     clipboardTooLarge: (bytes: number) =>
       `복사한 텍스트가 너무 커서(${fmtInt(Math.ceil(bytes / 1024))}KB) 원격 PC로 보내지 않았습니다 — 최대 128KB까지 보냅니다.`,
     pausedOverlay: "일시정지됨",
@@ -844,6 +860,7 @@ export const remoteText = defineText(ko, {
       allowControl: "Allow control",
       allowControlWait: (seconds) => `Allow control (${seconds})`,
       controlNotAllowed: "Control is turned off for this device in Settings",
+      controlIncludes: "[Allow control] allows mouse and keyboard control and sending and receiving files.",
       rememberControl: "From now on, allow this device right away without asking",
       rememberControlHint: "Applies only when you press [Allow control]. You can turn it off in the device list under Settings › Remote.",
     },
@@ -895,6 +912,21 @@ export const remoteText = defineText(ko, {
       clipboardSyncOnTitle:
         "Clipboard sharing on — text you copy while this window is in front goes both ways with the remote PC. Click to turn it off for this tab",
       clipboardSyncOffTitle: "Clipboard sharing off — click to exchange copied text with the remote PC in this tab",
+      files: "Files",
+      filesTitle: (availability) => {
+        switch (availability) {
+          case "ready":
+            return "Open a window to browse the remote PC's folders and send and receive files";
+          case "viewOnly":
+            return "Files can't be exchanged in a view-only session — connect with control";
+          case "unsupported":
+            return "The app on the remote PC does not support file transfer — update the app there";
+          default: {
+            const never: never = availability;
+            return String(never);
+          }
+        }
+      },
       clipboardTooLarge: (bytes) =>
         `The copied text is too large (${fmtInt(Math.ceil(bytes / 1024))} KB) and was not sent to the remote PC — up to 128 KB is sent.`,
       pausedOverlay: "Paused",

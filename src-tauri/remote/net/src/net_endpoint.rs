@@ -24,6 +24,9 @@ pub const ENDPOINT_CLOSE_TIMEOUT_MS: u64 = 1_000;
 /// 뷰어가 호스트에 여는 스트림은 양방향 제어 스트림 하나뿐이다(단방향은 0). QUIC 기본값(양방향 100 · 단방향 100)을 두면,
 /// 받는 코드가 없는 스트림도 상대가 열어 흐름 제어 창(1.25MB)만큼씩 채울 수 있다 — 연결당 약 250MB.
 pub const HOST_ACCEPTS_CONTROL_STREAMS_MAX: u32 = 1;
+/// 파일이 허용된 연결 하나에 한해(`HelloAck { files: true }` 직전) 올리는 양방향 한도 — 제어 1 + 파일 RPC 1 + 파일 전송 1
+/// (DOCS/remote-file-transfer-design.md §5). 엔드포인트 한도는 1 그대로라 허용 전 · 허용되지 않은 연결은 둘째 스트림을 열지 못한다.
+pub const HOST_ACCEPTS_STREAMS_WITH_FILES_MAX: u32 = 3;
 /// 호스트가 뷰어에 여는 스트림은 영상 실행마다 단방향 하나다(§8.1, 양방향은 0). 새 실행은 앞 실행의 스트림을 reset 한 직후에
 /// 열리고, 뷰어가 그 reset 을 읽기 전까지는 앞 스트림도 열린 것으로 센다 — 그래서 둘. 모자라면 호스트의 `open_uni` 가 기다린다.
 pub const VIEWER_ACCEPTS_VIDEO_STREAMS_MAX: u32 = 2;

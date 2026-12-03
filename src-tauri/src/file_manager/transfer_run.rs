@@ -7,7 +7,12 @@
 //!
 //! **받기의 로컬 경로는 언제나 `dest_dir.join(검사한 이름)…` 으로만 만든다**(transfer_plan.rs 의 `FmPlan` 이 원격이 준 이름을
 //! `local_child_name_is_safe` 로 걸렀다). 원격이 준 경로 문자열을 로컬 경로로 쓰는 곳은 없다.
+//!
+//! 걷기 · 충돌 질문 · 이름 검사 · 대기 · 취소 · 요약은 원격 종류와 무관하다. **파일 하나를 실제로 나르는 것만** 갈린다(설계 §5-4):
+//! SSH 는 이 프로세스가 SFTP 핸들과 로컬 `.gpv-part` 사이를 복사하고, 원격 데스크톱은 그 탭의 뷰어 net 에 "이 경로를 저 경로로"를
+//! 맡긴다 — `.gpv-part` · rename · 수정 시각 복원은 뷰어 net(받기) · 호스트(보내기)가 하므로 여기서 또 하지 않는다.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,9 +21,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use gpv_remote_core::local_frame::GuiToViewerNetMessage;
+
+use super::remote_desktop::{FmRdRemote, FmRdTransferEnd};
 use super::remote_ssh::{fm_sftp_code, FmSshRemote};
 use super::transfer_plan::{fm_keep_both_name, fm_remote_join, fm_remote_name, fm_remote_parent, FmPlan, FmPlanFile, FmWalkKind, FM_PART_SUFFIX, FM_WALK_MAX_ENTRIES};
-use super::FmPathStyle;
+use super::{FmPathStyle, FmRemoteConn};
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_file_manager;
 
@@ -132,7 +140,7 @@ enum FmConflictDecision {
 }
 
 struct FmTransferJob<'a, E> {
-    remote: &'a FmSshRemote,
+    remote: &'a FmRemoteConn,
     emit: E,
     cancel: &'a CancellationToken,
     answers: &'a mut mpsc::UnboundedReceiver<FmConflictReply>,
@@ -144,7 +152,7 @@ struct FmTransferJob<'a, E> {
 
 /// 전송 하나를 끝까지 돈다. `Err` = 시작하지 못했다(대상 폴더가 잘못됐다 · 항목이 상한을 넘었다).
 pub(crate) async fn fm_transfer_execute<E: FnMut(FmTransferEvent) + Send>(
-    remote: &FmSshRemote,
+    remote: &FmRemoteConn,
     direction: FmTransferDirection,
     items: &[FmTransferItem],
     dest_dir: &str,
@@ -227,6 +235,46 @@ pub(crate) async fn fm_transfer_execute<E: FnMut(FmTransferEvent) + Send>(
     Ok(summary)
 }
 
+// ── 원격 종류별 갈림(걷기 · 충돌 확인이 쓰는 것) ─────────────────────────────
+// 오류는 문구에 넣을 사유만 쓰인다 — 종류마다 오류 타입이 달라 글자로 맞춘다.
+
+impl FmRemoteConn {
+    async fn fm_walk_kind(&self, path: &str) -> Result<FmWalkKind, String> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_walk_kind(path).await.map_err(|e| e.to_string()),
+            Self::RemoteDesktop(rd) => rd.fm_rd_walk_kind(path).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn fm_walk_dir(&self, dir: &str) -> Result<Vec<(String, String, bool, FmWalkKind)>, String> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_walk_dir(dir).await.map_err(|e| e.to_string()),
+            Self::RemoteDesktop(rd) => rd.fm_rd_walk_dir(dir).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn fm_exists(&self, path: &str) -> Result<bool, String> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_exists(path).await.map_err(|e| e.to_string()),
+            Self::RemoteDesktop(rd) => rd.fm_rd_exists(path).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn fm_names_in(&self, dir: &str) -> Result<HashSet<String>, String> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_names_in(dir).await.map_err(|e| e.to_string()),
+            Self::RemoteDesktop(rd) => rd.fm_rd_names_in(dir).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn fm_mkdir_merge(&self, path: &str) -> Result<(), String> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_mkdir_merge(path).await.map_err(|e| e.to_string()),
+            Self::RemoteDesktop(rd) => rd.fm_rd_mkdir_merge(path).await.map_err(|e| e.to_string()),
+        }
+    }
+}
+
 fn fm_walk_too_many() -> IpcError {
     IpcError::new(ErrorCode::Io, text_file_manager::fm_walk_too_many(FM_WALK_MAX_ENTRIES))
 }
@@ -286,15 +334,15 @@ async fn fm_local_remove_part(part: &Path) {
 }
 
 impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
-    fn fm_add_bytes(&mut self, n: usize) {
-        self.bytes_done += n as u64;
+    fn fm_add_bytes(&mut self, n: u64) {
+        self.bytes_done += n;
         if let Some((bytes_done, bytes_per_sec)) = self.meter.fm_progress_tick(Instant::now(), self.bytes_done) {
             (self.emit)(FmTransferEvent::Progress { bytes_done, bytes_per_sec });
         }
     }
 
     async fn fm_walk_local(&mut self, items: &[FmTransferItem]) -> Result<FmPlan, IpcError> {
-        let mut plan = FmPlan::new(self.remote.style == FmPathStyle::Windows, text_file_manager::fm_name_not_creatable_remote());
+        let mut plan = FmPlan::new(self.remote.style() == FmPathStyle::Windows, text_file_manager::fm_name_not_creatable_remote());
         for item in items {
             let p = Path::new(&item.path);
             if !p.is_absolute() {
@@ -346,11 +394,11 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
     }
 
     async fn fm_walk_remote(&mut self, items: &[FmTransferItem]) -> Result<FmPlan, IpcError> {
-        let style = self.remote.style;
+        let style = self.remote.style();
         let mut plan = FmPlan::new(cfg!(windows), text_file_manager::fm_name_not_creatable_here());
         for item in items {
             let name = fm_remote_name(&item.path, style).unwrap_or("").to_string();
-            match self.remote.fm_ssh_walk_kind(&item.path).await {
+            match self.remote.fm_walk_kind(&item.path).await {
                 Ok(kind) => plan.fm_plan_push(item.path.clone(), &[], &name, true, kind),
                 Err(e) => plan.fm_plan_fail(item.path.clone(), &[], &name, text_file_manager::fm_read_failed(&item.path, &e)),
             }
@@ -360,7 +408,7 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             if self.cancel.is_cancelled() {
                 break;
             }
-            match self.remote.fm_ssh_walk_dir(&dir).await {
+            match self.remote.fm_walk_dir(&dir).await {
                 Ok(children) => {
                     for (path, name, decoded, kind) in children {
                         plan.fm_plan_push(path, &rel, &name, decoded, kind).map_err(|_| fm_walk_too_many())?;
@@ -391,8 +439,8 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
                     }
                 }
                 FmTransferDirection::Upload => {
-                    let path = fm_remote_dest(dest_dir, rel, self.remote.style);
-                    if let Err(e) = self.remote.fm_ssh_mkdir_merge(&path).await {
+                    let path = fm_remote_dest(dest_dir, rel, self.remote.style());
+                    if let Err(e) = self.remote.fm_mkdir_merge(&path).await {
                         log::warn!("[file-manager] remote folder not created: {e}");
                     }
                 }
@@ -441,6 +489,7 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             Err(e) => return FmFileResult::Failed(text_file_manager::fm_check_failed(&display, &e)),
         };
         let name = file.rel.last().map(String::as_str).unwrap_or_default();
+        let mut overwrite = false;
         match self.fm_conflict_decide(exists, &display).await {
             FmConflictDecision::Cancelled => return FmFileResult::Cancelled,
             FmConflictDecision::Skip => return FmFileResult::Skipped,
@@ -448,17 +497,34 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
                 Some(n) => dest = parent.join(n),
                 None => return FmFileResult::Failed(text_file_manager::fm_name_exists(&display)),
             },
-            FmConflictDecision::NoConflict | FmConflictDecision::Overwrite => {}
+            FmConflictDecision::Overwrite => overwrite = true,
+            FmConflictDecision::NoConflict => {}
         }
+        let remote = self.remote;
+        match remote {
+            FmRemoteConn::Ssh(ssh) => self.fm_ssh_download_file(ssh, file, &parent, &dest, &display).await,
+            FmRemoteConn::RemoteDesktop(rd) => {
+                let start = |transfer_id| GuiToViewerNetMessage::FileDownload {
+                    transfer_id,
+                    remote_path: file.src.clone(),
+                    local_path: dest.to_string_lossy().into_owned(),
+                    overwrite,
+                };
+                self.fm_rd_transfer_file(rd, file, &display, start).await
+            }
+        }
+    }
+
+    /// SFTP 에서 읽어 로컬 `.gpv-part` 에 쓰고 rename · 수정 시각(· 권한) 복원.
+    async fn fm_ssh_download_file(&mut self, ssh: &FmSshRemote, file: &FmPlanFile, parent: &Path, dest: &Path, display: &str) -> FmFileResult {
         let final_name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let part = parent.join(format!("{final_name}{FM_PART_SUFFIX}"));
         let part_display = part.to_string_lossy().into_owned();
 
         let copied = async {
-            let mut src = self
-                .remote
+            let mut src = ssh
                 .sftp
-                .open(self.remote.wire(&file.src))
+                .open(ssh.wire(&file.src))
                 .await
                 .map_err(|e| FmFileResult::Failed(text_file_manager::fm_read_failed(&file.src, &e)))?;
             let mut out = tokio::fs::File::create(&part)
@@ -477,7 +543,7 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
                     _ = self.cancel.cancelled() => return Err(FmFileResult::Cancelled),
                     r = out.write_all(&buf[..n]) => r.map_err(|e| FmFileResult::Failed(text_file_manager::fm_write_failed(&part_display, &e)))?,
                 }
-                self.fm_add_bytes(n);
+                self.fm_add_bytes(n as u64);
             }
             out.flush()
                 .await
@@ -489,16 +555,16 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             fm_local_remove_part(&part).await;
             return r;
         }
-        if let Err(e) = tokio::fs::rename(&part, &dest).await {
+        if let Err(e) = tokio::fs::rename(&part, dest).await {
             fm_local_remove_part(&part).await;
-            return FmFileResult::Failed(text_file_manager::fm_finish_failed(&display, &e));
+            return FmFileResult::Failed(text_file_manager::fm_finish_failed(display, &e));
         }
-        fm_local_restore_times(&dest, file.mtime_secs);
+        fm_local_restore_times(dest, file.mtime_secs);
         #[cfg(unix)]
-        if self.remote.style == FmPathStyle::Unix {
+        if ssh.style == FmPathStyle::Unix {
             if let Some(mode) = file.mode {
                 use std::os::unix::fs::PermissionsExt;
-                if let Err(e) = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o777)) {
+                if let Err(e) = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode & 0o777)) {
                     log::info!("[file-manager] local mode not restored: {e}");
                 }
             }
@@ -507,13 +573,13 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
     }
 
     async fn fm_upload_file(&mut self, file: &FmPlanFile, dest_dir: &str) -> FmFileResult {
-        let style = self.remote.style;
+        let style = self.remote.style();
         let mut dest = fm_remote_dest(dest_dir, &file.rel, style);
         let Some(parent) = fm_remote_parent(&dest, style) else {
             return FmFileResult::Failed(text_file_manager::fm_name_not_creatable_remote().to_string());
         };
         let display = dest.clone();
-        let exists = match self.remote.fm_ssh_exists(&dest).await {
+        let exists = match self.remote.fm_exists(&dest).await {
             Ok(x) => x,
             Err(e) => return FmFileResult::Failed(text_file_manager::fm_check_failed(&display, &e)),
         };
@@ -524,7 +590,7 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             FmConflictDecision::Skip => return FmFileResult::Skipped,
             FmConflictDecision::Overwrite => overwrite = true,
             FmConflictDecision::KeepBoth => {
-                let taken = match self.remote.fm_ssh_names_in(&parent).await {
+                let taken = match self.remote.fm_names_in(&parent).await {
                     Ok(t) => t,
                     Err(e) => return FmFileResult::Failed(text_file_manager::fm_check_failed(&parent, &e)),
                 };
@@ -536,16 +602,29 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             FmConflictDecision::NoConflict => {}
         }
         let final_name = fm_remote_name(&dest, style).unwrap_or_default().to_string();
-        let part = fm_remote_join(&parent, &format!("{final_name}{FM_PART_SUFFIX}"), style);
+        let remote = self.remote;
+        match remote {
+            FmRemoteConn::Ssh(ssh) => self.fm_ssh_upload_file(ssh, file, &parent, &final_name, &dest, &display, overwrite).await,
+            FmRemoteConn::RemoteDesktop(rd) => {
+                let start = |transfer_id| GuiToViewerNetMessage::FileUpload { transfer_id, local_path: file.src.clone(), remote_dir: parent.clone(), name: final_name.clone(), overwrite };
+                self.fm_rd_transfer_file(rd, file, &display, start).await
+            }
+        }
+    }
+
+    /// 로컬 파일을 SFTP `.gpv-part` 에 쓰고 제 이름으로 바꾼 뒤 수정 시각(· 권한) 복원.
+    #[allow(clippy::too_many_arguments)]
+    async fn fm_ssh_upload_file(&mut self, ssh: &FmSshRemote, file: &FmPlanFile, parent: &str, final_name: &str, dest: &str, display: &str, overwrite: bool) -> FmFileResult {
+        let style = ssh.style;
+        let part = fm_remote_join(parent, &format!("{final_name}{FM_PART_SUFFIX}"), style);
 
         let copied = async {
             let mut src = tokio::fs::File::open(&file.src)
                 .await
                 .map_err(|e| FmFileResult::Failed(text_file_manager::fm_read_failed(&file.src, &e)))?;
-            let mut out = self
-                .remote
+            let mut out = ssh
                 .sftp
-                .create(self.remote.wire(&part))
+                .create(ssh.wire(&part))
                 .await
                 .map_err(|e| FmFileResult::Failed(text_file_manager::fm_write_failed(&part, &e)))?;
             let mut buf = vec![0u8; FM_COPY_CHUNK];
@@ -561,7 +640,7 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
                     _ = self.cancel.cancelled() => return Err(FmFileResult::Cancelled),
                     r = out.write_all(&buf[..n]) => r.map_err(|e| FmFileResult::Failed(text_file_manager::fm_write_failed(&part, &e)))?,
                 }
-                self.fm_add_bytes(n);
+                self.fm_add_bytes(n as u64);
             }
             // 닫기가 밀린 쓰기 응답을 전부 기다린다 — 서버가 거절한 쓰기가 여기서 드러난다.
             out.shutdown()
@@ -571,29 +650,50 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
         }
         .await;
         if let Err(r) = copied {
-            self.fm_remote_remove_part(&part).await;
+            fm_ssh_remove_part(ssh, &part).await;
             return r;
         }
-        if let Err(e) = self.remote.fm_ssh_replace(&part, &dest, overwrite).await {
-            self.fm_remote_remove_part(&part).await;
-            return FmFileResult::Failed(text_file_manager::fm_finish_failed(&display, &e));
+        if let Err(e) = ssh.fm_ssh_replace(&part, dest, overwrite).await {
+            fm_ssh_remove_part(ssh, &part).await;
+            return FmFileResult::Failed(text_file_manager::fm_finish_failed(display, &e));
         }
         let mode = if cfg!(unix) && style == FmPathStyle::Unix { file.mode } else { None };
-        if let Err(e) = self.remote.fm_ssh_set_times(&dest, file.mtime_secs, mode).await {
+        if let Err(e) = ssh.fm_ssh_set_times(dest, file.mtime_secs, mode).await {
             // 내용은 다 옮겨졌다 — 시각 · 권한을 못 맞춘 것으로 파일을 실패시키지 않는다.
             log::info!("[file-manager] remote times not restored ({:?}): {e}", fm_sftp_code(&e));
         }
         FmFileResult::Done
     }
 
-    /// 실패한 파일의 원격 `.gpv-part` 를 지운다. 못 지워도(연결이 끊겼다) 그 파일은 이미 실패다 — 로그만.
-    async fn fm_remote_remove_part(&self, part: &str) {
-        match self.remote.fm_ssh_exists(part).await {
-            Ok(false) => {}
-            _ => {
-                if let Err(e) = self.remote.sftp.remove_file(self.remote.wire(part)).await {
-                    log::warn!("[file-manager] remote partial file not removed: {e}");
-                }
+    /// 뷰어 net 에 파일 하나를 맡기고 끝을 기다린다. 진행은 이 파일에서 오간 누적 바이트로 오므로 엔진의 전체 누적으로 옮긴다.
+    async fn fm_rd_transfer_file(&mut self, rd: &FmRdRemote, file: &FmPlanFile, display: &str, start: impl FnOnce(u32) -> GuiToViewerNetMessage) -> FmFileResult {
+        let cancel = self.cancel;
+        let mut counted = 0u64;
+        let end = rd
+            .fm_rd_transfer(start, cancel, |bytes_done| {
+                self.fm_add_bytes(bytes_done.saturating_sub(counted));
+                counted = counted.max(bytes_done);
+            })
+            .await;
+        match end {
+            FmRdTransferEnd::Done => {
+                // 마지막 진행 통지는 초당 10건 상한에 걸려 빠졌을 수 있다 — 화면의 누적이 파일 크기에 닿게
+                self.fm_add_bytes(file.bytes.saturating_sub(counted));
+                FmFileResult::Done
+            }
+            FmRdTransferEnd::Failed(reason) => FmFileResult::Failed(text_file_manager::fm_rd_transfer_failed(display, &reason)),
+            FmRdTransferEnd::Cancelled => FmFileResult::Cancelled,
+        }
+    }
+}
+
+/// 실패한 파일의 원격 `.gpv-part` 를 지운다. 못 지워도(연결이 끊겼다) 그 파일은 이미 실패다 — 로그만.
+async fn fm_ssh_remove_part(ssh: &FmSshRemote, part: &str) {
+    match ssh.fm_ssh_exists(part).await {
+        Ok(false) => {}
+        _ => {
+            if let Err(e) = ssh.sftp.remove_file(ssh.wire(part)).await {
+                log::warn!("[file-manager] remote partial file not removed: {e}");
             }
         }
     }
@@ -667,7 +767,7 @@ mod tests {
         remote_root: tempfile::TempDir,
         /// 이 PC 쪽 작업 폴더.
         local: tempfile::TempDir,
-        remote: FmSshRemote,
+        remote: std::sync::Arc<FmSshRemote>,
     }
 
     fn fm_test_rig(fakes: &[(&str, &str)]) -> FmTestRig {
@@ -703,7 +803,7 @@ mod tests {
             _known: known,
             remote_root,
             local: tempfile::tempdir().expect("tempdir"),
-            remote,
+            remote: std::sync::Arc::new(remote),
         }
     }
 
@@ -731,8 +831,9 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let items: Vec<FmTransferItem> = items.iter().map(|(p, d)| FmTransferItem { path: p.to_string(), is_dir: *d }).collect();
         let mut events = Vec::new();
+        let conn = FmRemoteConn::Ssh(rig.remote.clone());
         let summary = tauri::async_runtime::block_on(fm_transfer_execute(
-            &rig.remote,
+            &conn,
             direction,
             &items,
             dest,

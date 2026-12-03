@@ -10,7 +10,7 @@ use gpv_remote_core::local_frame::{
     check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, parse_local_frame_prefix, LocalFrameError, LocalFrameKind,
     LOCAL_FRAME_PREFIX_BYTES,
 };
-use gpv_remote_core::wire::{control_frame_body_len, decode_control_frame_body, encode_control_frame, WIRE_LEN_PREFIX_BYTES};
+use gpv_remote_core::wire::{decode_control_frame_body, encode_wire_frame_within, wire_frame_body_len_within, CONTROL_MESSAGE_MAX_BYTES, WIRE_LEN_PREFIX_BYTES};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -97,15 +97,24 @@ pub async fn open_local_link<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(reader
 
 /// QUIC 제어 스트림의 `[u32 LE 길이][JSON]` 하나. 스트림이 프레임 경계에서 끝나면 `Ok(None)`.
 pub async fn read_control_message<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -> io::Result<Option<T>> {
+    read_wire_message_within(reader, CONTROL_MESSAGE_MAX_BYTES).await
+}
+
+pub async fn write_control_message<W: AsyncWrite + Unpin, T: Serialize>(writer: &mut W, message: &T) -> io::Result<()> {
+    write_wire_message_within(writer, message, CONTROL_MESSAGE_MAX_BYTES).await
+}
+
+/// 제어 메시지와 같은 모양에 상한만 다른 것 — 파일 스트림의 머리(64KiB) · RPC(256KiB).
+pub async fn read_wire_message_within<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R, max_bytes: usize) -> io::Result<Option<T>> {
     let Some(prefix) = read_frame_prefix::<_, WIRE_LEN_PREFIX_BYTES>(reader).await? else { return Ok(None) };
-    let body_len = control_frame_body_len(prefix).map_err(invalid_frame_data)?;
+    let body_len = wire_frame_body_len_within(prefix, max_bytes).map_err(invalid_frame_data)?;
     let mut body = vec![0u8; body_len];
     reader.read_exact(&mut body).await?;
     decode_control_frame_body(&body).map(Some).map_err(invalid_frame_data)
 }
 
-pub async fn write_control_message<W: AsyncWrite + Unpin, T: Serialize>(writer: &mut W, message: &T) -> io::Result<()> {
-    let frame = encode_control_frame(message).map_err(invalid_frame_data)?;
+pub async fn write_wire_message_within<W: AsyncWrite + Unpin, T: Serialize>(writer: &mut W, message: &T, max_bytes: usize) -> io::Result<()> {
+    let frame = encode_wire_frame_within(message, max_bytes).map_err(invalid_frame_data)?;
     write_message_frame(writer, &frame).await
 }
 

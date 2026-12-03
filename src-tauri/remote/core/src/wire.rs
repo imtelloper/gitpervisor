@@ -225,6 +225,9 @@ pub enum ViewerToHostMessage {
         want: RemotePermission,
         max_width: u32,
         max_height: u32,
+        /// 뷰어가 파일 기능을 쓸 줄 안다(DOCS/remote-file-transfer-design.md §5). 이 필드 전의 뷰어는 싣지 않는다 — false.
+        #[serde(default)]
+        want_files: bool,
     },
     Pin {
         pin: Redacted<String>,
@@ -280,6 +283,10 @@ pub enum HostToViewerMessage {
         host_os: RemoteOs,
         displays: Vec<RemoteDisplay>,
         notices: Vec<RemoteHostNotice>,
+        /// 이 세션에서 파일 스트림을 받는다 = 권한이 `Control` 이고 뷰어가 `want_files` 를 보냈다(파일 전송 설계서 FT1).
+        /// 이 필드 전의 호스트는 싣지 않는다 — false.
+        #[serde(default)]
+        files: bool,
     },
     HostNotice(RemoteHostNotice),
     /// 세션 도중 호스트의 모니터 구성이 바뀌었다(§11.3) — `HelloAck.displays` 를 갈아 끼운다. 이 메시지 전의 뷰어는 `Unknown` 으로
@@ -368,9 +375,14 @@ pub const WIRE_LEN_PREFIX_BYTES: usize = 4;
 
 /// `[u32 LE 길이][JSON]` — 제어 메시지와 영상 스트림 머리가 같은 모양이다(§8.2).
 pub fn encode_control_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, RemoteWireError> {
+    encode_wire_frame_within(message, CONTROL_MESSAGE_MAX_BYTES)
+}
+
+/// `encode_control_frame` 과 같은 모양에 상한만 다르다 — 파일 스트림의 머리(64KiB)가 쓴다.
+pub fn encode_wire_frame_within<T: Serialize>(message: &T, max_bytes: usize) -> Result<Vec<u8>, RemoteWireError> {
     let body = serde_json::to_vec(message).map_err(|e| RemoteWireError::InvalidJson { line: e.line(), column: e.column() })?;
-    if body.len() > CONTROL_MESSAGE_MAX_BYTES {
-        return Err(RemoteWireError::FrameTooLarge { len: body.len(), max: CONTROL_MESSAGE_MAX_BYTES });
+    if body.len() > max_bytes {
+        return Err(RemoteWireError::FrameTooLarge { len: body.len(), max: max_bytes });
     }
     let mut frame = Vec::with_capacity(WIRE_LEN_PREFIX_BYTES + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -380,9 +392,13 @@ pub fn encode_control_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, Remote
 
 /// 본문을 읽기 **전에** 길이를 검사한다 — 상대가 적은 길이만큼 버퍼를 잡아 주지 않는다.
 pub fn control_frame_body_len(len_prefix: [u8; WIRE_LEN_PREFIX_BYTES]) -> Result<usize, RemoteWireError> {
+    wire_frame_body_len_within(len_prefix, CONTROL_MESSAGE_MAX_BYTES)
+}
+
+pub fn wire_frame_body_len_within(len_prefix: [u8; WIRE_LEN_PREFIX_BYTES], max_bytes: usize) -> Result<usize, RemoteWireError> {
     let len = u32::from_le_bytes(len_prefix) as usize;
-    if len > CONTROL_MESSAGE_MAX_BYTES {
-        return Err(RemoteWireError::FrameTooLarge { len, max: CONTROL_MESSAGE_MAX_BYTES });
+    if len > max_bytes {
+        return Err(RemoteWireError::FrameTooLarge { len, max: max_bytes });
     }
     Ok(len)
 }
@@ -473,11 +489,12 @@ mod tests {
             host_os: RemoteOs::Macos,
             displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true }],
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: Some("3".into()) }],
+            files: true,
         };
         let json = String::from_utf8(encode_control_frame(&ack).unwrap()[4..].to_vec()).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"macos","displays":[{"id":1,"width":2560,"height":1440,"primary":true}],"notices":[{"kind":"pinFailuresSinceLastSession","detail":"3"}]}"#
+            r#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"macos","displays":[{"id":1,"width":2560,"height":1440,"primary":true}],"notices":[{"kind":"pinFailuresSinceLastSession","detail":"3"}],"files":true}"#
         );
         let notice: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HostNotice","kind":"noDisplay"}"#).unwrap();
         assert_eq!(notice, HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None }));
@@ -534,6 +551,23 @@ mod tests {
         let control_chars = "\u{1}".repeat(CLIPBOARD_TEXT_MAX_BYTES / 2);
         assert!(!clipboard_text_is_sendable(&control_chars));
         assert!(encode_control_frame(&ViewerToHostMessage::ClipboardText { text: Redacted::new(control_chars) }).is_err());
+    }
+
+    #[test]
+    fn file_negotiation_fields_default_to_off_for_peers_that_predate_them() {
+        // 파일 필드 전의 뷰어 · 호스트가 보낸 모양 그대로 — 둘 다 "파일 없음"으로 읽힌다
+        let old_hello: ViewerToHostMessage = decode_control_frame_body(br#"{"type":"Hello","minor":0,"want":"control","maxWidth":3840,"maxHeight":2160}"#).unwrap();
+        assert_eq!(old_hello, ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: false });
+        let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[]}"#).unwrap();
+        assert!(matches!(old_ack, HostToViewerMessage::HelloAck { files: false, .. }));
+        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: true };
+        let frame = encode_control_frame(&hello).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":true}"#);
+        assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
+        // 상한만 다른 같은 모양의 프레임
+        assert!(encode_wire_frame_within(&"x".repeat(100), 64).is_err());
+        assert_eq!(wire_frame_body_len_within(65u32.to_le_bytes(), 64), Err(RemoteWireError::FrameTooLarge { len: 65, max: 64 }));
+        assert_eq!(wire_frame_body_len_within(64u32.to_le_bytes(), 64), Ok(64));
     }
 
     #[test]
