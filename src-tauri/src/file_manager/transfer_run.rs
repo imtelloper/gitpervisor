@@ -788,6 +788,7 @@ mod tests {
             known_hosts: known.path().join("known_hosts"),
             default_identities: Vec::new(),
             use_agent: false,
+            secrets: None,
         };
         let mut p = SshScriptedPrompter {
             answers: ["yes", "secret"].iter().map(|s| s.to_string()).collect(),

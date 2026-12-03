@@ -13,8 +13,10 @@ use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{MethodKind, MethodSet};
+use gpv_remote_core::redacted::Redacted;
 use tokio::sync::{mpsc, oneshot};
 
+use super::ssh_secrets::{SshHostSecrets, SshSecretKind};
 use crate::i18n::text_ssh;
 
 /// TCP 연결 · 핸드셰이크 한 단계가 이 안에 끝나야 한다(사용자가 답을 고르는 시간은 세지 않는다).
@@ -61,15 +63,18 @@ pub struct SshClientEnv {
     /// 호스트에 키 파일이 지정되지 않았을 때 시도할 키(있는 것만).
     pub default_identities: Vec<PathBuf>,
     pub use_agent: bool,
+    /// 저장된 호스트의 키체인 비밀(S3). None = 저장된 비밀을 쓰지 않는다.
+    pub secrets: Option<SshHostSecrets>,
 }
 
 impl SshClientEnv {
-    pub fn ssh_user_default(home: &Path) -> Self {
+    pub fn ssh_user_default(home: &Path, host_id: &str) -> Self {
         let dot = home.join(".ssh");
         Self {
             known_hosts: dot.join("known_hosts"),
             default_identities: ["id_ed25519", "id_ecdsa", "id_rsa"].iter().map(|n| dot.join(n)).collect(),
             use_agent: true,
+            secrets: Some(SshHostSecrets::ssh_keyring(host_id)),
         }
     }
 }
@@ -365,7 +370,7 @@ fn ssh_methods_text(methods: &MethodSet) -> String {
 }
 
 impl SshAuth<'_> {
-    /// 설계 S-K5 순서: none(서버가 받는 방법 알아내기) → 에이전트 → 키 파일 → keyboard-interactive → 비밀번호.
+    /// 설계 S-K5 순서: none(서버가 받는 방법 알아내기) → 에이전트 → 키 파일 → (저장된 비밀번호) → keyboard-interactive → 비밀번호.
     /// 서버가 받지 않는 방법은 건너뛴다. 모두 실패하면 사유를 담은 `Failed`.
     async fn ssh_authenticate<P: SshPrompter>(
         &mut self,
@@ -407,17 +412,20 @@ impl SshAuth<'_> {
             }
         }
 
+        let secrets = env.secrets.as_ref();
         if methods.contains(&MethodKind::PublicKey) {
             let keys: Vec<PathBuf> = match &target.identity_file {
                 Some(p) => vec![p.clone()],
                 None => env.default_identities.iter().filter(|p| p.is_file()).cloned().collect(),
             };
+            // 저장된 패스프레이즈는 접속 하나에 한 번만 — 잠긴 키를 처음 만났을 때 써 본다.
+            let mut stored_passphrase = secrets.and_then(|s| s.ssh_secret_read(SshSecretKind::Passphrase));
             for path in keys {
                 if !methods.contains(&MethodKind::PublicKey) {
                     break;
                 }
                 self.ssh_flush_banners(prompter).await;
-                let Some(key) = ssh_load_key(prompter, &path).await? else { continue };
+                let Some(key) = ssh_load_key(prompter, &path, &mut stored_passphrase, secrets).await? else { continue };
                 let hash = self.ssh_hash_for(key.algorithm().is_rsa()).await;
                 let r = self
                     .handle
@@ -427,6 +435,25 @@ impl SshAuth<'_> {
                 if ssh_auth_step(r, &mut methods) {
                     return Ok(());
                 }
+            }
+        }
+
+        // 저장된 비밀번호가 있으면 password 를 keyboard-interactive 보다 앞세운다. 흔한 서버(OpenSSH + PAM)는 둘 다 받는데,
+        // keyboard-interactive 의 물음은 2단계 코드일 수 있어 자동으로 답하지 않는다 — 원래 순서대로면 저장된 비밀번호를
+        // 써 보기도 전에 사용자에게 먼저 묻는다. 저장된 값은 한 번만 보낸다(틀린 값을 되풀이해 계정이 잠기지 않게).
+        if methods.contains(&MethodKind::Password) {
+            if let Some(stored) = secrets.and_then(|s| s.ssh_secret_read(SshSecretKind::Password)) {
+                self.ssh_flush_banners(prompter).await;
+                let r = self
+                    .handle
+                    .authenticate_password(self.user, stored.into_inner())
+                    .await
+                    .map_err(|e| lost(&e))?;
+                if ssh_auth_step(r, &mut methods) {
+                    prompter.ssh_say(text_ssh::ssh_term_password_stored_used()).await;
+                    return Ok(());
+                }
+                ssh_stored_secret_rejected(prompter, secrets, SshSecretKind::Password).await;
             }
         }
 
@@ -532,11 +559,44 @@ impl SshAuth<'_> {
     }
 }
 
-/// 키 파일을 읽는다. 패스프레이즈가 걸려 있으면 묻는다(빈 답 = 이 키 건너뛰기). 못 쓰는 키는 알리고 None.
-async fn ssh_load_key<P: SshPrompter>(prompter: &mut P, path: &Path) -> Result<Option<PrivateKey>, SshConnectError> {
+/// 저장된 비밀이 맞지 않았다 — 지우고 알린다(다음 접속에서 또 틀린 값을 보내지 않게). 지우지 못하면 그것을 알린다.
+async fn ssh_stored_secret_rejected<P: SshPrompter>(prompter: &mut P, secrets: Option<&SshHostSecrets>, kind: SshSecretKind) {
+    let Some(secrets) = secrets else { return };
+    match secrets.ssh_secret_delete(kind) {
+        Ok(()) => {
+            let text = match kind {
+                SshSecretKind::Password => text_ssh::ssh_term_password_stored_wrong(),
+                SshSecretKind::Passphrase => text_ssh::ssh_term_passphrase_stored_wrong(),
+            };
+            prompter.ssh_say(text).await;
+        }
+        Err(e) => {
+            log::warn!("ssh keychain delete failed {} {kind:?}: {e}", secrets.host_id);
+            prompter.ssh_say(&text_ssh::ssh_term_stored_secret_forget_failed(&e)).await;
+        }
+    }
+}
+
+/// 키 파일을 읽는다. 패스프레이즈가 걸려 있으면 저장된 것(`stored`, 한 번만)을 먼저 써 보고, 아니면 묻는다
+/// (빈 답 = 이 키 건너뛰기). 못 쓰는 키는 알리고 None.
+async fn ssh_load_key<P: SshPrompter>(
+    prompter: &mut P,
+    path: &Path,
+    stored: &mut Option<Redacted<String>>,
+    secrets: Option<&SshHostSecrets>,
+) -> Result<Option<PrivateKey>, SshConnectError> {
     match russh::keys::load_secret_key(path, None) {
         Ok(k) => Ok(Some(k)),
         Err(russh::keys::Error::KeyIsEncrypted) => {
+            if let Some(pass) = stored.take() {
+                match russh::keys::load_secret_key(path, Some(pass.expose())) {
+                    Ok(k) => {
+                        prompter.ssh_say(text_ssh::ssh_term_passphrase_stored_used()).await;
+                        return Ok(Some(k));
+                    }
+                    Err(_) => ssh_stored_secret_rejected(prompter, secrets, SshSecretKind::Passphrase).await,
+                }
+            }
             for _ in 0..SSH_PROMPT_TRIES {
                 let pass = prompter
                     .ssh_ask(&text_ssh::ssh_term_passphrase_prompt(&path.display()), false)
@@ -621,6 +681,9 @@ pub(crate) mod ssh_test_server {
     #[derive(Default)]
     pub struct SshTestState {
         pub auth_attempts: AtomicUsize,
+        pub kbd_attempts: AtomicUsize,
+        /// 있으면 이 공개 키의 publickey 인증을 받는다(서버가 PublicKey 방법을 알릴 때).
+        pub authorized_key: Mutex<Option<PublicKey>>,
         pub pty: Mutex<Option<(String, u32, u32)>>,
         pub window: Mutex<Option<(u32, u32)>>,
         pub typed: Mutex<Vec<u8>>,
@@ -665,6 +728,25 @@ pub(crate) mod ssh_test_server {
                     partial_success: false,
                 }
             })
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            _response: Option<server::Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            self.state.kbd_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_publickey(&mut self, _user: &str, key: server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+            self.state.auth_attempts.fetch_add(1, Ordering::SeqCst);
+            let ok = self.state.authorized_key.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(key.public_key);
+            Ok(if ok { Auth::Accept } else { Auth::reject() })
         }
 
         async fn channel_open_session(
@@ -748,11 +830,16 @@ pub(crate) mod ssh_test_server {
     }
 
     pub fn ssh_test_server_start() -> SshTestServer {
+        ssh_test_server_start_with(&[MethodKind::Password])
+    }
+
+    /// `methods`: 서버가 알리는 인증 방법. keyboard-interactive 는 늘 거절하고(시도 수만 센다) password 로 넘긴다.
+    pub fn ssh_test_server_start_with(methods: &[MethodKind]) -> SshTestServer {
         let key = ssh_test_key();
         let host_key = key.public_key().clone();
         let config = Arc::new(server::Config {
             keys: vec![key],
-            methods: MethodSet::from(&[MethodKind::Password][..]),
+            methods: MethodSet::from(methods),
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..Default::default()
@@ -783,8 +870,9 @@ pub(crate) mod ssh_test_server {
 
 #[cfg(test)]
 mod tests {
-    use super::ssh_test_server::{ssh_test_key, ssh_test_server_start};
+    use super::ssh_test_server::{ssh_test_key, ssh_test_server_start, ssh_test_server_start_with, SshTestServer};
     use super::*;
+    use crate::ssh::ssh_secrets::{SshMemorySecretStore, SshSecretStore};
     use std::sync::atomic::Ordering;
 
     fn ssh_test_target(port: u16, user: Option<&str>) -> SshTarget {
@@ -802,7 +890,32 @@ mod tests {
             known_hosts: known_hosts.to_path_buf(),
             default_identities: Vec::new(),
             use_agent: false,
+            secrets: None,
         }
+    }
+
+    /// 호스트 `h1` 의 비밀을 메모리 저장소에 미리 넣는다 — 실제 키체인은 건드리지 않는다.
+    fn ssh_test_env_with_secrets(known_hosts: &Path, stored: &[(SshSecretKind, &str)]) -> (SshClientEnv, Arc<SshMemorySecretStore>) {
+        let store = Arc::new(SshMemorySecretStore::default());
+        for (kind, v) in stored {
+            store.ssh_secret_write("h1", *kind, &Redacted::new(v.to_string())).expect("write");
+        }
+        let env = SshClientEnv {
+            secrets: Some(SshHostSecrets {
+                host_id: "h1".into(),
+                store: Arc::clone(&store) as Arc<dyn SshSecretStore>,
+            }),
+            ..ssh_test_env(known_hosts)
+        };
+        (env, store)
+    }
+
+    /// 호스트 키를 미리 적어 둔 known_hosts — 접속 중 질문이 비밀번호 · 패스프레이즈뿐이게.
+    fn ssh_known_hosts_for(srv: &SshTestServer, dir: &Path) -> PathBuf {
+        let kh = dir.join("known_hosts");
+        let ours = srv.host_key.to_openssh().expect("openssh");
+        std::fs::write(&kh, format!("[127.0.0.1]:{} {ours}\n", srv.port)).expect("write");
+        kh
     }
 
     fn ssh_prompter(answers: &[&str]) -> SshScriptedPrompter {
@@ -870,6 +983,95 @@ mod tests {
         let pw = text_ssh::ssh_term_password_prompt("tester", "127.0.0.1");
         assert_eq!(p.asked, [pw.clone(), pw]);
         assert_eq!(p.said.matches(text_ssh::ssh_term_password_denied()).count(), 1);
+    }
+
+    #[test]
+    fn ssh_stored_password_connects_without_asking() {
+        let srv = ssh_test_server_start();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kh = ssh_known_hosts_for(&srv, dir.path());
+        let (env, store) = ssh_test_env_with_secrets(&kh, &[(SshSecretKind::Password, "secret")]);
+        let mut p = ssh_prompter(&[]);
+        let r = tauri::async_runtime::block_on(ssh_connect(&ssh_test_target(srv.port, Some("tester")), &env, &mut p));
+        r.expect("connected with the stored password");
+        assert!(p.asked.is_empty(), "never asked: {:?}", p.asked);
+        assert!(p.said.contains(text_ssh::ssh_term_password_stored_used()), "said: {}", p.said);
+        assert!(store.ssh_has("h1", SshSecretKind::Password), "a working password stays stored");
+    }
+
+    #[test]
+    fn ssh_wrong_stored_password_is_forgotten_then_asked_once_sent() {
+        let srv = ssh_test_server_start();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kh = ssh_known_hosts_for(&srv, dir.path());
+        let (env, store) = ssh_test_env_with_secrets(&kh, &[(SshSecretKind::Password, "stale")]);
+        let mut p = ssh_prompter(&["secret"]);
+        let r = tauri::async_runtime::block_on(ssh_connect(&ssh_test_target(srv.port, Some("tester")), &env, &mut p));
+        r.expect("connected with the typed password");
+        assert_eq!(p.asked, [text_ssh::ssh_term_password_prompt("tester", "127.0.0.1")]);
+        assert!(p.said.contains(text_ssh::ssh_term_password_stored_wrong()), "said: {}", p.said);
+        assert!(!store.ssh_has("h1", SshSecretKind::Password), "the wrong password is deleted");
+        // none + 저장값 한 번 + 입력값 한 번 — 틀린 저장값을 되풀이하지 않는다.
+        assert_eq!(srv.state.auth_attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn ssh_stored_password_goes_before_keyboard_interactive() {
+        let methods = [MethodKind::KeyboardInteractive, MethodKind::Password];
+        let srv = ssh_test_server_start_with(&methods);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kh = ssh_known_hosts_for(&srv, dir.path());
+        let (env, _store) = ssh_test_env_with_secrets(&kh, &[(SshSecretKind::Password, "secret")]);
+        let mut p = ssh_prompter(&[]);
+        let r = tauri::async_runtime::block_on(ssh_connect(&ssh_test_target(srv.port, Some("tester")), &env, &mut p));
+        r.expect("connected with the stored password");
+        assert!(p.asked.is_empty(), "never asked: {:?}", p.asked);
+        assert_eq!(srv.state.kbd_attempts.load(Ordering::SeqCst), 0, "keyboard-interactive not tried first");
+
+        // 저장값이 없으면 원래 순서(keyboard-interactive → password) 그대로다.
+        let srv = ssh_test_server_start_with(&methods);
+        let kh = ssh_known_hosts_for(&srv, dir.path());
+        let mut p = ssh_prompter(&["secret"]);
+        let r = tauri::async_runtime::block_on(ssh_connect(&ssh_test_target(srv.port, Some("tester")), &ssh_test_env(&kh), &mut p));
+        r.expect("connected with the typed password");
+        assert_eq!(srv.state.kbd_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(p.asked, [text_ssh::ssh_term_password_prompt("tester", "127.0.0.1")]);
+    }
+
+    /// 패스프레이즈 `pp` 로 잠긴 키 파일 — 서버는 그 공개 키만 받는다.
+    fn ssh_locked_key_server(dir: &Path) -> (SshTestServer, PathBuf) {
+        let srv = ssh_test_server_start_with(&[MethodKind::PublicKey]);
+        let key = ssh_test_key();
+        *srv.state.authorized_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.public_key().clone());
+        let locked = key.encrypt(&mut russh::keys::key::safe_rng(), "pp").expect("encrypt");
+        let path = dir.join("id_locked");
+        let text = locked.to_openssh(russh::keys::ssh_key::LineEnding::LF).expect("openssh");
+        std::fs::write(&path, text.as_bytes()).expect("write key");
+        (srv, path)
+    }
+
+    #[test]
+    fn ssh_stored_passphrase_unlocks_key_or_is_forgotten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (srv, key_path) = ssh_locked_key_server(dir.path());
+        let kh = ssh_known_hosts_for(&srv, dir.path());
+        let mut target = ssh_test_target(srv.port, Some("tester"));
+        target.identity_file = Some(key_path);
+
+        let (env, store) = ssh_test_env_with_secrets(&kh, &[(SshSecretKind::Passphrase, "pp")]);
+        let mut p = ssh_prompter(&[]);
+        tauri::async_runtime::block_on(ssh_connect(&target, &env, &mut p)).expect("unlocked with the stored passphrase");
+        assert!(p.asked.is_empty(), "never asked: {:?}", p.asked);
+        assert!(p.said.contains(text_ssh::ssh_term_passphrase_stored_used()), "said: {}", p.said);
+        assert!(store.ssh_has("h1", SshSecretKind::Passphrase));
+
+        let (env, store) = ssh_test_env_with_secrets(&kh, &[(SshSecretKind::Passphrase, "stale")]);
+        let mut p = ssh_prompter(&["pp"]);
+        tauri::async_runtime::block_on(ssh_connect(&target, &env, &mut p)).expect("unlocked with the typed passphrase");
+        let path = target.identity_file.as_ref().expect("path");
+        assert_eq!(p.asked, [text_ssh::ssh_term_passphrase_prompt(&path.display())]);
+        assert!(p.said.contains(text_ssh::ssh_term_passphrase_stored_wrong()), "said: {}", p.said);
+        assert!(!store.ssh_has("h1", SshSecretKind::Passphrase), "the wrong passphrase is deleted");
     }
 
     #[test]

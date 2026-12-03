@@ -1700,6 +1700,8 @@ pub fn run() {
             commands::ssh_hosts_list,
             commands::ssh_host_save,
             commands::ssh_host_delete,
+            commands::ssh_host_secret_state,
+            commands::ssh_host_secret_set,
             commands::ssh_config_import_candidates,
             db::db_list_connections,
             db::db_save_connection,
@@ -2386,6 +2388,9 @@ mod tests {
             ("commands/ssh.rs", "ssh_hosts_list"),
             ("commands/ssh.rs", "ssh_host_save"),
             ("commands/ssh.rs", "ssh_host_delete"),
+            // 키체인 — macOS 는 잠금 해제 창 뒤에서 막힐 수 있다.
+            ("commands/ssh.rs", "ssh_host_secret_state"),
+            ("commands/ssh.rs", "ssh_host_secret_set"),
             ("commands/ssh.rs", "ssh_config_import_candidates"),
             // 파일 매니저 — 임의 폴더 나열(수만 항목)·휴지통 셸 작업·SFTP 왕복·전송(수 GB).
             ("commands/file_manager.rs", "fm_local_roots"),

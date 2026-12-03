@@ -249,6 +249,64 @@ pub fn ssh_term_password_denied() -> &'static str {
     }
 }
 
+// ── 키체인에 저장된 비밀(S3, ssh_secrets.rs) ───────────────────────────────────
+
+pub fn ssh_term_password_stored_used() -> &'static str {
+    match lang() {
+        Lang::Ko => "저장된 비밀번호로 인증했습니다\n",
+        Lang::En => "Signed in with the saved password\n",
+    }
+}
+
+pub fn ssh_term_password_stored_wrong() -> &'static str {
+    match lang() {
+        Lang::Ko => "저장된 비밀번호가 맞지 않아 지웠습니다\n",
+        Lang::En => "The saved password was rejected and has been removed\n",
+    }
+}
+
+pub fn ssh_term_passphrase_stored_used() -> &'static str {
+    match lang() {
+        Lang::Ko => "저장된 패스프레이즈로 키를 풀었습니다\n",
+        Lang::En => "Unlocked the key with the saved passphrase\n",
+    }
+}
+
+pub fn ssh_term_passphrase_stored_wrong() -> &'static str {
+    match lang() {
+        Lang::Ko => "저장된 패스프레이즈가 맞지 않아 지웠습니다\n",
+        Lang::En => "The saved passphrase was wrong and has been removed\n",
+    }
+}
+
+pub fn ssh_term_stored_secret_forget_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("저장된 값이 맞지 않는데 키체인에서 지우지 못했습니다: {err}\n"),
+        Lang::En => format!("The saved value was wrong but couldn't be removed from the keychain: {err}\n"),
+    }
+}
+
+pub fn ssh_secret_empty() -> &'static str {
+    match lang() {
+        Lang::Ko => "빈 값은 저장할 수 없습니다",
+        Lang::En => "An empty value can't be saved",
+    }
+}
+
+pub fn ssh_secret_save_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("키체인에 저장하지 못했습니다: {err}"),
+        Lang::En => format!("Couldn't save to the keychain: {err}"),
+    }
+}
+
+pub fn ssh_secret_delete_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("키체인에서 지우지 못했습니다: {err}"),
+        Lang::En => format!("Couldn't remove from the keychain: {err}"),
+    }
+}
+
 pub fn ssh_term_auth_failed(methods: &str) -> String {
     match lang() {
         Lang::Ko => format!("인증에 실패했습니다 — 서버가 받는 방식: {methods}\n"),

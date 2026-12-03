@@ -1539,6 +1539,17 @@ export function useSshHosts() {
   return useQuery({ queryKey: SSH_HOSTS_KEY, queryFn: ipc.sshHostsList });
 }
 
+export const sshHostSecretStateKey = (id: string) => ["ssh-host-secret-state", id] as const;
+
+/** 호스트 편집 창의 "저장됨" 표시 — id 가 없으면(새 호스트) 묻지 않는다. 비밀을 바꾸는 쪽이 무효화한다. */
+export function useSshHostSecretState(id: string | null) {
+  return useQuery({
+    queryKey: sshHostSecretStateKey(id ?? ""),
+    queryFn: () => ipc.sshHostSecretState(id ?? ""),
+    enabled: id !== null,
+  });
+}
+
 /** 파일/폴더 복제 — 성공 시 새 레포-상대 경로. */
 export function useDuplicatePath(projectId: string) {
   const qc = useQueryClient();

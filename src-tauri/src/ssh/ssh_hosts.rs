@@ -263,4 +263,23 @@ mod tests {
         ghost.id = "gone".into();
         assert!(ssh_host_upsert(&mut hosts, ghost, || unreachable!()).is_err());
     }
+
+    /// 복제(SshPanel)는 빈 id 로 저장한다 — 새 id 에는 원본의 비밀이 따라오지 않는다.
+    #[test]
+    fn ssh_host_duplicate_gets_no_secrets() {
+        use crate::ssh::ssh_secrets::{SshMemorySecretStore, SshSecretKind, SshSecretStore};
+        use gpv_remote_core::redacted::Redacted;
+
+        let store = SshMemorySecretStore::default();
+        let mut hosts = Vec::new();
+        let a = ssh_host_upsert(&mut hosts, ssh_sample(), || "id-a".into()).expect("new");
+        for kind in [SshSecretKind::Password, SshSecretKind::Passphrase] {
+            store.ssh_secret_write(&a.id, kind, &Redacted::new("s".into())).expect("write");
+        }
+        let copy = ssh_host_upsert(&mut hosts, SshHost { id: String::new(), ..a.clone() }, || "id-b".into()).expect("copy");
+        assert_ne!(copy.id, a.id);
+        assert!(store.ssh_secret_read(&copy.id, SshSecretKind::Password).is_none());
+        assert!(store.ssh_secret_read(&copy.id, SshSecretKind::Passphrase).is_none());
+        assert!(store.ssh_has(&a.id, SshSecretKind::Password));
+    }
 }

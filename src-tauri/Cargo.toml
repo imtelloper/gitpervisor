@@ -170,6 +170,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # 자산·CSP 비용이 0이다. 한국어는 Vision Revision3(macOS 13+)부터라 **심볼을 건드리기 전에**
 # NSProcessInfo로 버전을 본다(그 아래에선 클래스 조회 패닉/ObjC 예외 abort — objc2에 catch-all이 없다).
 objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNRequest", "VNRequestHandler", "VNRecognizeTextRequest", "VNObservation", "VNTypes", "objc2-core-foundation"] }
+# DB·SSH 비밀(db.rs · ssh/ssh_secrets.rs)의 macOS 키체인 저장소 — 위 공용 keyring 선언에 피처만 더한다(Cargo 가 합친다).
+# 이게 없으면 keyring 이 메모리 mock 으로 떨어져 재시작하면 비밀이 사라진다. Linux(Secret Service)는 libdbus 빌드
+# 의존성이 생겨 CI 를 깰 수 있어 아직 켜지 않았다(사용자 결정 대기).
+keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
 # Win32_UI_Shell: 파일트리 실행 파일 더블클릭을 ShellExecuteW로 띄운다(cmd 셸 파싱 우회 — 인젝션 차단).

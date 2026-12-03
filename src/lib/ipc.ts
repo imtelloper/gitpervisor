@@ -393,6 +393,15 @@ export interface SshHost {
   lastConnectedAtMs: number | null;
 }
 
+/** 호스트별 비밀의 종류 — OS 키체인(서비스 `gitpervisor-ssh`, 계정 `<id>:password` · `<id>:passphrase`)에 둔다. */
+export type SshSecretKind = "password" | "passphrase";
+
+/** 저장돼 있는지만 — 값은 프런트로 오지 않는다. */
+export interface SshHostSecretState {
+  password: boolean;
+  passphrase: boolean;
+}
+
 /** `~/.ssh/config` 에서 읽은 가져오기 후보. `unsupported` 가 있으면 옮길 수 없는 설정(ProxyJump 등)의 이름이다. */
 export interface SshConfigCandidate {
   alias: string;
@@ -1942,7 +1951,12 @@ export const ipc = {
   sshHostsList: () => call<SshHost[]>("ssh_hosts_list"),
   /** 저장된 값(새로 만든 id 포함)을 돌려준다. 검사에 걸리면 저장하지 않고 사유를 던진다. */
   sshHostSave: (host: SshHost) => callMutating<SshHost>("ssh_host_save", { host }),
+  /** 그 호스트의 키체인 비밀도 지운다. */
   sshHostDelete: (id: string) => callMutating<void>("ssh_host_delete", { id }),
+  sshHostSecretState: (id: string) => call<SshHostSecretState>("ssh_host_secret_state", { id }),
+  /** `value` null = 지우기. 빈 문자열은 거절된다. */
+  sshHostSecretSet: (id: string, kind: SshSecretKind, value: string | null) =>
+    callMutating<void>("ssh_host_secret_set", { id, kind, value }),
   /** `~/.ssh/config` 가 없으면 빈 목록. */
   sshConfigImportCandidates: () => call<SshConfigCandidate[]>("ssh_config_import_candidates"),
   // ---- 파일 매니저(commands/file_manager.rs) — 라벨이 `doc-fm-` 로 시작하는 창만 부를 수 있다 ----

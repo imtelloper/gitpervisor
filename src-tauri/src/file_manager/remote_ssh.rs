@@ -52,7 +52,7 @@ pub(crate) async fn fm_ssh_open(
     let seq = super::fm_open_begin(owner);
     // 창이 받지 못하면(닫히는 중) 질문은 취소로 끝난다.
     let mut prompter = SshDialogPrompter::new(owner, move |req| on_prompt.send(req).is_ok());
-    let connected = match ssh_sftp_open(&target, &SshClientEnv::ssh_user_default(&home), &mut prompter).await {
+    let connected = match ssh_sftp_open(&target, &SshClientEnv::ssh_user_default(&home, host_id), &mut prompter).await {
         Ok(c) => c,
         Err(SshConnectError::Cancelled) => {
             return Err(IpcError::new(ErrorCode::Cancelled, text_file_manager::fm_connect_cancelled()))

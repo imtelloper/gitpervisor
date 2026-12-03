@@ -97,7 +97,7 @@ pub(crate) fn ssh_pty_open_saved(app: &AppHandle, host_id: &str, size: PtySize) 
             log::warn!("ssh last-connected not saved {id}: {}", e.message);
         }
     });
-    Ok(ssh_pty_spawn(target, SshClientEnv::ssh_user_default(&home), size, on_connected))
+    Ok(ssh_pty_spawn(target, SshClientEnv::ssh_user_default(&home, host_id), size, on_connected))
 }
 
 /// 접속 태스크를 띄우고 곧바로 돌아온다 — 접속 중 · 묻는 것 · 실패 사유는 전부 터미널 출력으로 나온다.
@@ -669,6 +669,7 @@ mod tests {
             known_hosts: kh.to_path_buf(),
             default_identities: Vec::new(),
             use_agent: false,
+            secrets: None,
         };
         let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
         ssh_pty_spawn(target, env, size, Box::new(move || connected.store(true, Ordering::SeqCst)))

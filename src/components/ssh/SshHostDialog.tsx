@@ -1,12 +1,13 @@
 // SSH 호스트 추가·편집 모달(DOCS/ssh-manager-design.md §4). 형식 검사는 Rust 가 한다(§5) — 여기서는 포트만
 // 미리 거르고, 나머지는 저장이 돌려준 오류 문구를 창 안에 그대로 보인다.
+// 비밀번호 · 패스프레이즈(§7 S3)는 OS 키체인에 따로 둔다 — 저장된 값은 다시 보여 주지 않고 "저장됨"만 표시한다.
 import { useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
-import { ipc, type SshHost } from "../../lib/ipc";
-import { SSH_HOSTS_KEY } from "../../queries";
+import { errorMessage, ipc, type SshHost, type SshSecretKind } from "../../lib/ipc";
+import { SSH_HOSTS_KEY, sshHostSecretStateKey, useSshHostSecretState } from "../../queries";
 import { RemoteErrorLine, useRemoteAction } from "../remote/remote-panel-parts";
 
 const sshHostInputCls = "w-full rounded border border-edge bg-base px-2 py-1 outline-none focus:border-accent";
@@ -41,15 +42,23 @@ export function SshHostDialog({
   const [user, setUser] = useState(host?.user ?? "");
   const [identityFile, setIdentityFile] = useState(host?.identityFile ?? "");
   const [group, setGroup] = useState(host?.group ?? "");
+  // 새 호스트는 첫 저장에서 id 가 생긴다 — 비밀 저장만 실패해 다시 누를 때 호스트를 또 만들지 않게 기억한다.
+  const [savedId, setSavedId] = useState(host?.id ?? "");
+  const [password, setPassword] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [secretError, setSecretError] = useState<string | null>(null);
+  const secretState = useSshHostSecretState(savedId === "" ? null : savedId);
+  const clearSecret = useRemoteAction();
 
   const parsedPort = sshParsePort(port);
   const canSave = label.trim() !== "" && address.trim() !== "" && parsedPort !== "invalid" && !save.busy;
 
   const submit = () => {
     if (!canSave) return;
+    setSecretError(null);
     void save.run(async () => {
-      await ipc.sshHostSave({
-        id: host?.id ?? "",
+      const saved = await ipc.sshHostSave({
+        id: savedId,
         label: label.trim(),
         group: sshBlankToNull(group),
         host: address.trim(),
@@ -58,9 +67,74 @@ export function SshHostDialog({
         identityFile: sshBlankToNull(identityFile),
         lastConnectedAtMs: host?.lastConnectedAtMs ?? null,
       });
+      setSavedId(saved.id);
       await qc.invalidateQueries({ queryKey: SSH_HOSTS_KEY });
+      // 입력한 칸만 보낸다 — 빈 칸은 "그대로 둔다"이지 지우기가 아니다(지우기는 [지우기] 단추).
+      const failures: string[] = [];
+      const pending: [SshSecretKind, string, (v: string) => void][] = [
+        ["password", password, setPassword],
+        ["passphrase", passphrase, setPassphrase],
+      ];
+      for (const [kind, value, setValue] of pending) {
+        if (value === "") continue;
+        try {
+          await ipc.sshHostSecretSet(saved.id, kind, value);
+          setValue("");
+        } catch (e) {
+          failures.push(errorMessage(e));
+        }
+      }
+      await qc.invalidateQueries({ queryKey: sshHostSecretStateKey(saved.id) });
+      if (failures.length > 0) {
+        setSecretError(failures.join(" · "));
+        return;
+      }
       onClose();
     });
+  };
+  const clear = (kind: SshSecretKind) => {
+    if (savedId === "") return;
+    void clearSecret.run(async () => {
+      await ipc.sshHostSecretSet(savedId, kind, null);
+      await qc.invalidateQueries({ queryKey: sshHostSecretStateKey(savedId) });
+    });
+  };
+  const secretField = (kind: SshSecretKind, value: string, setValue: (v: string) => void) => {
+    const stored = kind === "password" ? secretState.data?.password : secretState.data?.passphrase;
+    const inputId = `ssh-host-${kind}`;
+    return (
+      <div>
+        <label htmlFor={inputId} className="mb-1 block font-medium">
+          {kind === "password" ? t.password : t.passphrase}
+        </label>
+        <div className="flex gap-2">
+          <input
+            id={inputId}
+            data-gpv={inputId}
+            type="password"
+            autoComplete="new-password"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            onKeyDown={submitOnEnter}
+            placeholder={
+              stored ? t.secretStoredPlaceholder : kind === "password" ? t.passwordPlaceholder : t.passphrasePlaceholder
+            }
+            className={`${sshHostInputCls} min-w-0 flex-1`}
+          />
+          {stored && (
+            <button
+              type="button"
+              data-gpv={`${inputId}-clear`}
+              disabled={clearSecret.busy}
+              onClick={() => clear(kind)}
+              className="shrink-0 rounded border border-edge px-3 text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-50"
+            >
+              {t.secretClear}
+            </button>
+          )}
+        </div>
+      </div>
+    );
   };
   const submitOnEnter = (e: React.KeyboardEvent) => {
     // 한글 조합을 확정하는 Enter(WebKit 은 key 가 "Enter"로 온다)로 제출되지 않게.
@@ -181,7 +255,14 @@ export function SshHostDialog({
           </datalist>
         </label>
 
+        {secretField("password", password, setPassword)}
+        {secretField("passphrase", passphrase, setPassphrase)}
+        <div className="text-[11px] text-fg-dim">{t.secretHint}</div>
+        {secretState.error && <RemoteErrorLine text={t.secretStateFailed(errorMessage(secretState.error))} />}
+        {clearSecret.error && <RemoteErrorLine text={t.secretClearFailed(clearSecret.error)} />}
+
         {save.error && <RemoteErrorLine text={t.saveFailed(save.error)} />}
+        {secretError && <RemoteErrorLine text={t.secretSaveFailed(secretError)} />}
 
         <div className="flex justify-end gap-2">
           <button onClick={onClose} className="rounded px-3 py-1.5 text-fg-muted hover:bg-raised">
