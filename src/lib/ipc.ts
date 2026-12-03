@@ -42,6 +42,7 @@ import type {
   PmProjectSummary,
   PmTaskChange,
   PmTaskDraft,
+  PmView,
 } from "./pm-types";
 
 export interface FontCandidate {
@@ -3137,6 +3138,12 @@ export const ipc = {
     callMutating<PmProject>("pm_edit_comment", { projectId, taskId, commentId, body }),
   pmDeleteComment: (projectId: string, taskId: string, commentId: string) =>
     callMutating<PmProject>("pm_delete_comment", { projectId, taskId, commentId }),
+  // 뷰 탭(§6.1). 같은 id 가 있으면 그 자리에서 바꾸고, 없으면 맨 끝에 더한다. 이력은 남기지 않는다(작업이 아니라 보는 방식이다).
+  pmSaveView: (projectId: string, view: PmView) =>
+    callMutating<PmProject>("pm_save_view", { projectId, view }),
+  // 마지막 남은 뷰는 지울 수 없다(거절).
+  pmDeleteView: (projectId: string, viewId: string) =>
+    callMutating<PmProject>("pm_delete_view", { projectId, viewId }),
 };
 
 // ---- 로컬 LLM 타입 (llm/acquire.rs · chat.rs, 태스크 59) ----

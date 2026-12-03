@@ -38,15 +38,17 @@ import { useOps } from "../stores/ops";
 import { useTerminals } from "../stores/terminals";
 import { useTreeState } from "../stores/treeState";
 import { useUi } from "../stores/ui";
-import type { PmProject, PmProjectChange, PmProjectSummary, PmTaskChange, PmTaskDraft } from "../lib/pm-types";
+import type { PmProject, PmProjectChange, PmProjectSummary, PmTaskChange, PmTaskDraft, PmView } from "../lib/pm-types";
 import {
   pmApplyAddComment,
   pmApplyCreateTask,
   pmApplyDeleteComment,
   pmApplyDeleteTasks,
+  pmApplyDeleteView,
   pmApplyEditComment,
   pmApplyMoveTasks,
   pmApplyRestoreTasks,
+  pmApplySaveView,
   pmApplyTaskChanges,
 } from "../lib/pm-optimistic";
 
@@ -2071,6 +2073,10 @@ function pmActionsFor(qc: QueryClient) {
       pmMutateProject(qc, projectId, (p) => pmApplyDeleteComment(p, taskId, commentId), () =>
         ipc.pmDeleteComment(projectId, taskId, commentId),
       ),
+    saveView: (projectId: string, view: PmView) =>
+      pmMutateProject(qc, projectId, (p) => pmApplySaveView(p, view), () => ipc.pmSaveView(projectId, view)),
+    deleteView: (projectId: string, viewId: string) =>
+      pmMutateProject(qc, projectId, (p) => pmApplyDeleteView(p, viewId), () => ipc.pmDeleteView(projectId, viewId)),
   };
 }
 

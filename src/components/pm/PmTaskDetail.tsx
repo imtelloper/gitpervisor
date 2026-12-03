@@ -16,6 +16,7 @@ import {
   PmStatusMenu,
   type PmMenuAt,
 } from "./pm-fields";
+import { PmAssigneeChips, PmLabelPicker, PmTagChips, type PmLabelKind } from "./pm-label-fields";
 import { PmTaskFeed } from "./PmTaskFeed";
 import { PmInlineTitle } from "./PmTaskRow";
 
@@ -152,6 +153,10 @@ function PmTaskDetailMain({ project, task }: { project: PmProject; task: PmTask 
         <div>
           <PmPriorityPicker withLabel value={task.priority} onChange={(p) => change({ field: "priority", value: p })} />
         </div>
+        <span className="text-fg-dim">{msg.pm.labels.assignee}</span>
+        <PmLabelRow kind="members" project={project} task={task} onChange={(ids) => change({ field: "assignees", value: ids })} />
+        <span className="text-fg-dim">{msg.pm.labels.tags}</span>
+        <PmLabelRow kind="tags" project={project} task={task} onChange={(ids) => change({ field: "tags", value: ids })} />
         <span className="text-fg-dim">{msg.pm.fields.estimate}</span>
         <div className="flex items-center gap-1">
           <input
@@ -216,6 +221,39 @@ function PmTaskDetailMain({ project, task }: { project: PmProject; task: PmTask 
           onPick={(id) => change({ field: "status", value: id })}
         />
       )}
+    </div>
+  );
+}
+
+/** 담당자 · 태그 속성 줄 — 칩(없으면 흐린 "없음")을 누르면 고르기 메뉴. */
+function PmLabelRow({
+  kind,
+  project,
+  task,
+  onChange,
+}: {
+  kind: PmLabelKind;
+  project: PmProject;
+  task: PmTask;
+  onChange: (ids: string[]) => void;
+}) {
+  const msg = useMessages();
+  const [at, setAt] = useState<PmMenuAt | null>(null);
+  const ids = kind === "tags" ? task.tagIds : task.assigneeIds;
+  const name = kind === "tags" ? msg.pm.labels.tags : msg.pm.labels.assignee;
+  const Chips = kind === "tags" ? PmTagChips : PmAssigneeChips;
+  const has = ids.some((id) => project[kind].some((l) => l.id === id));
+  return (
+    <div>
+      <button
+        onClick={(e) => setAt(menuAtElement(e.currentTarget))}
+        aria-label={name}
+        title={name}
+        className="flex min-h-6 max-w-full flex-wrap items-center gap-1 rounded px-1 py-0.5 hover:bg-raised"
+      >
+        {has ? <Chips project={project} ids={ids} /> : <span className="text-fg-dim/60">{msg.pm.labels.none}</span>}
+      </button>
+      {at && <PmLabelPicker kind={kind} project={project} value={ids} onChange={onChange} at={at} onClose={() => setAt(null)} />}
     </div>
   );
 }

@@ -3,19 +3,35 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { PmProject, PmTask } from "../../src/lib/pm-types.ts";
+import type { PmFilterRule, PmProject, PmTask, PmViewConfig } from "../../src/lib/pm-types.ts";
 import {
   pmApplyCreateTask,
   pmApplyDeleteTasks,
+  pmApplyDeleteView,
   pmApplyMoveTasks,
   pmApplyRestoreTasks,
+  pmApplySaveView,
   pmApplyTaskChanges,
 } from "../../src/lib/pm-optimistic.ts";
 import {
+  pmBoardColumns,
+  pmBoardDropTarget,
+  pmDefaultViewConfig,
+  pmDropPlan,
+  pmFilterFormFromRules,
+  pmFilterRulesFromForm,
+  pmFilterTasks,
+  pmGroupChange,
+  pmGroupTasks,
+  pmNextViewName,
   pmRowDropTarget,
   pmRowsLayout,
+  pmSortTasks,
+  pmStatusDeletePlan,
+  pmStatusMoved,
   pmSubtaskCounts,
   pmTrashRoots,
+  pmUnusedColor,
   type PmRow,
   type PmTaskRow,
 } from "../../src/lib/pm-view-engine.ts";
@@ -61,30 +77,47 @@ function project(tasks: PmTask[]): PmProject {
       { id: "doing", name: "Doing", color: "#bbb", kind: "active" },
       { id: "done", name: "Done", color: "#ccc", kind: "done" },
     ],
-    tags: [],
-    members: [],
+    tags: [
+      { id: "tA", name: "Alpha", color: "#111" },
+      { id: "tB", name: "beta", color: "#222" },
+    ],
+    members: [{ id: "m1", name: "Kim", color: "#333" }],
     views: [],
     tasks,
     createdAt: NOW,
   };
 }
 
-const opts = (o: Partial<{ collapsed: string[]; expanded: string[]; showDone: boolean }> = {}) => ({
-  collapsedGroups: new Set(o.collapsed ?? []),
-  expandedTasks: new Set(o.expanded ?? []),
-  showDone: o.showDone ?? true,
-});
+const TODAY = "2026-12-03";
 
-/** 행 배열을 읽기 쉬운 한 줄씩으로 — "g:상태", "t:id@깊이", "q:상태". */
+function cfg(o: Partial<PmViewConfig> = {}): PmViewConfig {
+  return { ...pmDefaultViewConfig(), ...o };
+}
+
+/** 1단계 테스트가 쓰던 모양 그대로 — 상태 그룹 · 중첩 · 수동 순서. */
+function layout(p: PmProject, o: Partial<{ collapsed: string[]; expanded: string[]; showDone: boolean; config: Partial<PmViewConfig>; search: string }> = {}) {
+  return pmRowsLayout(p, cfg({ showDone: o.showDone ?? true, ...o.config }), {
+    collapsedGroups: new Set(o.collapsed ?? []),
+    expandedTasks: new Set(o.expanded ?? []),
+    search: o.search ?? "",
+    today: TODAY,
+  });
+}
+
+/** 행 배열을 읽기 쉬운 한 줄씩으로 — "g:그룹", "t:id@깊이", "q:그룹". */
 function shape(rows: PmRow[]): string[] {
   return rows.map((r) =>
-    r.kind === "group" ? `g:${r.status.id}` : r.kind === "task" ? `t:${r.task.id}@${r.depth}` : `q:${r.statusId}`,
+    r.kind === "group" ? `g:${r.group.key}` : r.kind === "task" ? `t:${r.task.id}@${r.depth}` : `q:${r.groupKey ?? ""}`,
   );
 }
 
+const ids = (tasks: PmTask[]) => tasks.map((t) => t.id);
+const filtered = (p: PmProject, o: Partial<PmViewConfig>, search = "") => ids(pmFilterTasks(p, cfg(o), search, TODAY));
+const rules = (op: "and" | "or", ...r: PmFilterRule[]) => ({ filter: { op, rules: r } });
+
 test("그룹은 상태 배열 순서, 그룹 안은 tasks 배열 순서", () => {
   const p = project([task("b", "doing"), task("a", "todo"), task("c", "todo"), task("d", "done")]);
-  assert.deepEqual(shape(pmRowsLayout(p, opts())), [
+  assert.deepEqual(shape(layout(p)), [
     "g:todo", "t:a@0", "t:c@0", "q:todo",
     "g:doing", "t:b@0", "q:doing",
     "g:done", "t:d@0", "q:done",
@@ -93,7 +126,7 @@ test("그룹은 상태 배열 순서, 그룹 안은 tasks 배열 순서", () => 
 
 test("접힌 그룹은 헤더만 — 행도 빠른 추가도 없다, 개수는 그대로", () => {
   const p = project([task("a", "todo"), task("b", "todo")]);
-  const rows = pmRowsLayout(p, opts({ collapsed: ["todo"] }));
+  const rows = layout(p, { collapsed: ["todo"] });
   assert.deepEqual(shape(rows).slice(0, 2), ["g:todo", "g:doing"]);
   const head = rows[0];
   assert.ok(head.kind === "group" && head.collapsed && head.count === 2);
@@ -101,7 +134,7 @@ test("접힌 그룹은 헤더만 — 행도 빠른 추가도 없다, 개수는 �
 
 test("휴지통 작업은 빠진다", () => {
   const p = project([task("a", "todo"), task("x", "todo", { deletedAt: NOW })]);
-  assert.deepEqual(shape(pmRowsLayout(p, opts())).slice(0, 3), ["g:todo", "t:a@0", "q:todo"]);
+  assert.deepEqual(shape(layout(p)).slice(0, 3), ["g:todo", "t:a@0", "q:todo"]);
 });
 
 test("완료 숨김 — done 그룹과 완료된 하위 작업이 빠진다", () => {
@@ -111,7 +144,7 @@ test("완료 숨김 — done 그룹과 완료된 하위 작업이 빠진다", ()
     task("a2", "todo", { parentId: "a" }),
     task("d", "done"),
   ]);
-  const s = shape(pmRowsLayout(p, opts({ showDone: false, expanded: ["a"] })));
+  const s = shape(layout(p, { showDone: false, expanded: ["a"] }));
   assert.deepEqual(s, ["g:todo", "t:a@0", "t:a2@1", "q:todo", "g:doing", "q:doing"]);
 });
 
@@ -121,29 +154,29 @@ test("하위 작업은 부모가 펼쳐졌을 때만, 깊이를 달고 부모 �
     task("a1", "todo", { parentId: "a" }),
     task("a1x", "todo", { parentId: "a1" }),
   ]);
-  assert.deepEqual(shape(pmRowsLayout(p, opts())).slice(0, 3), ["g:todo", "t:a@0", "q:todo"]);
-  assert.deepEqual(shape(pmRowsLayout(p, opts({ expanded: ["a"] }))).slice(0, 4), ["g:todo", "t:a@0", "t:a1@1", "q:todo"]);
-  assert.deepEqual(shape(pmRowsLayout(p, opts({ expanded: ["a", "a1"] }))).slice(0, 5), [
+  assert.deepEqual(shape(layout(p)).slice(0, 3), ["g:todo", "t:a@0", "q:todo"]);
+  assert.deepEqual(shape(layout(p, { expanded: ["a"] })).slice(0, 4), ["g:todo", "t:a@0", "t:a1@1", "q:todo"]);
+  assert.deepEqual(shape(layout(p, { expanded: ["a", "a1"] })).slice(0, 5), [
     "g:todo", "t:a@0", "t:a1@1", "t:a1x@2", "q:todo",
   ]);
-  const row = pmRowsLayout(p, opts()).find((r) => r.kind === "task" && r.task.id === "a");
+  const row = layout(p).find((r) => r.kind === "task" && r.task.id === "a");
   assert.ok(row?.kind === "task" && row.childCount === 1 && !row.expanded);
 });
 
 test("부모와 다른 상태의 하위 작업은 부모 그룹에 중첩되고 자기 그룹엔 안 나온다", () => {
   // 두 곳에 그리면 같은 작업이 두 번 보인다 — 중첩 자리 하나만(pmRowsLayout 주석).
   const p = project([task("a", "todo"), task("a1", "doing", { parentId: "a" })]);
-  const rows = pmRowsLayout(p, opts({ expanded: ["a"] }));
+  const rows = layout(p, { expanded: ["a"] });
   assert.deepEqual(shape(rows), ["g:todo", "t:a@0", "t:a1@1", "q:todo", "g:doing", "q:doing", "g:done", "q:done"]);
   const sub = rows[2];
-  assert.ok(sub.kind === "task" && sub.groupStatusId === "todo" && sub.status?.id === "doing");
+  assert.ok(sub.kind === "task" && sub.groupKey === "todo" && sub.status?.id === "doing");
   const doing = rows[4];
   assert.ok(doing.kind === "group" && doing.count === 0);
 });
 
 test("부모가 휴지통에 있는 하위 작업(고아)은 최상위로 올라온다", () => {
   const p = project([task("a", "todo", { deletedAt: NOW }), task("a1", "todo", { parentId: "a" })]);
-  assert.deepEqual(shape(pmRowsLayout(p, opts())).slice(0, 3), ["g:todo", "t:a1@0", "q:todo"]);
+  assert.deepEqual(shape(layout(p)).slice(0, 3), ["g:todo", "t:a1@0", "q:todo"]);
 });
 
 test("하위 작업 수 · 완료 수는 휴지통을 뺀다", () => {
@@ -158,23 +191,23 @@ test("하위 작업 수 · 완료 수는 휴지통을 뺀다", () => {
 
 test("드래그 놓을 자리 — 다른 그룹 행 위 = 그 앞 + 그 그룹 상태, 아래쪽 절반 = 다음 작업 앞", () => {
   const p = project([task("a", "todo"), task("b", "todo"), task("c", "doing")]);
-  const rows = pmRowsLayout(p, opts());
+  const rows = layout(p);
   const dragged = rows.find((r) => r.kind === "task" && r.task.id === "a") as PmTaskRow;
   const cIdx = rows.findIndex((r) => r.kind === "task" && r.task.id === "c");
-  assert.deepEqual(pmRowDropTarget(rows, p.tasks, dragged, cIdx, false), { beforeId: "c", statusId: "doing" });
+  assert.deepEqual(pmRowDropTarget(rows, p.tasks, dragged, cIdx, false), { beforeId: "c", groupKey: "doing" });
   const bIdx = rows.findIndex((r) => r.kind === "task" && r.task.id === "b");
-  assert.deepEqual(pmRowDropTarget(rows, p.tasks, dragged, bIdx, true), { beforeId: "c", statusId: "todo" });
+  assert.deepEqual(pmRowDropTarget(rows, p.tasks, dragged, bIdx, true), { beforeId: "c", groupKey: "todo" });
   // 자기 자신 위는 놓을 수 없다
   assert.equal(pmRowDropTarget(rows, p.tasks, dragged, rows.indexOf(dragged), false), null);
 });
 
 test("하위 작업은 형제 사이에서만 놓을 수 있다", () => {
   const p = project([task("a", "todo"), task("a1", "todo", { parentId: "a" }), task("a2", "todo", { parentId: "a" }), task("b", "todo")]);
-  const rows = pmRowsLayout(p, opts({ expanded: ["a"] }));
+  const rows = layout(p, { expanded: ["a"] });
   const a2 = rows.find((r) => r.kind === "task" && r.task.id === "a2") as PmTaskRow;
   const a1Idx = rows.findIndex((r) => r.kind === "task" && r.task.id === "a1");
   const bIdx = rows.findIndex((r) => r.kind === "task" && r.task.id === "b");
-  assert.deepEqual(pmRowDropTarget(rows, p.tasks, a2, a1Idx, false), { beforeId: "a1", statusId: "todo" });
+  assert.deepEqual(pmRowDropTarget(rows, p.tasks, a2, a1Idx, false), { beforeId: "a1", groupKey: "todo" });
   assert.equal(pmRowDropTarget(rows, p.tasks, a2, bIdx, false), null);
   assert.equal(pmRowDropTarget(rows, p.tasks, a2, 0, false), null); // 그룹 헤더
 });
@@ -211,4 +244,263 @@ test("낙관적 적용은 원본을 바꾸지 않는다", () => {
   assert.equal(created.nextSeq, 11);
   assert.deepEqual(deleted.tasks.filter((t) => t.deletedAt).map((t) => t.id), ["a", "a1"]);
   assert.ok(restored.tasks.every((t) => t.deletedAt === null));
+});
+
+// ───────── 2단계: 필터 · 정렬 · 그룹 · 보드 · 드롭 · 뷰 ─────────
+
+test("필터 — 상태 · 우선순위(none) · 담당자 · 태그 · 제목, is/isNot/empty/notEmpty", () => {
+  const p = project([
+    task("a", "todo", { priority: "high", assigneeIds: ["m1"], tagIds: ["tA"], title: "Fix Login" }),
+    task("b", "doing", { tagIds: ["tB"] }),
+    task("c", "done", { priority: "low", assigneeIds: ["m1"] }),
+  ]);
+  assert.deepEqual(filtered(p, rules("and", { field: "status", cmp: "is", value: ["todo", "done"] })), ["a", "c"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "status", cmp: "isNot", value: ["todo"] })), ["b", "c"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "priority", cmp: "is", value: ["none"] })), ["b"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "priority", cmp: "isNot", value: ["high", "none"] })), ["c"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "assignees", cmp: "is", value: ["m1"] })), ["a", "c"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "assignees", cmp: "empty", value: [] })), ["b"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "tags", cmp: "notEmpty", value: [] })), ["a", "b"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "tags", cmp: "isNot", value: ["tA"] })), ["b", "c"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "title", cmp: "contains", value: ["login"] })), ["a"]);
+  // 지워진 id 를 가리키는 값은 아무것도 안 맞는다
+  assert.deepEqual(filtered(p, rules("and", { field: "tags", cmp: "is", value: ["gone"] })), []);
+});
+
+test("필터 — and 는 모두, or 는 하나라도. 지원하지 않는 조합은 무시", () => {
+  const p = project([
+    task("a", "todo", { priority: "high" }),
+    task("b", "doing", { priority: "high" }),
+    task("c", "todo"),
+  ]);
+  const st: PmFilterRule = { field: "status", cmp: "is", value: ["todo"] };
+  const pr: PmFilterRule = { field: "priority", cmp: "is", value: ["high"] };
+  assert.deepEqual(filtered(p, rules("and", st, pr)), ["a"]);
+  assert.deepEqual(filtered(p, rules("or", st, pr)), ["a", "b", "c"]);
+  // status contains · seq is 는 지원하지 않는다 — 없는 규칙으로 친다
+  assert.deepEqual(filtered(p, rules("and", pr, { field: "status", cmp: "contains", value: ["x"] })), ["a", "b"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "seq", cmp: "is", value: ["1"] })), ["a", "b", "c"]);
+});
+
+test("필터 — 날짜: 상대 토큰 · before/after 는 그 날짜 미포함 · empty", () => {
+  const p = project([
+    task("past", "todo", { dueDate: "2026-12-02" }),
+    task("today", "todo", { dueDate: "2026-12-03" }),
+    task("week", "todo", { dueDate: "2026-12-10" }),
+    task("later", "todo", { dueDate: "2026-12-11" }),
+    task("none", "todo"),
+    task("s", "todo", { startDate: "2026-12-05" }),
+  ]);
+  const due = (cmp: PmFilterRule["cmp"], v: string) => filtered(p, rules("and", { field: "dueDate", cmp, value: [v] }));
+  assert.deepEqual(due("before", "today"), ["past"]);
+  assert.deepEqual(due("before", "today+1"), ["past", "today"]);
+  assert.deepEqual(due("before", "today+8"), ["past", "today", "week"]);
+  assert.deepEqual(due("after", "today+7"), ["later"]);
+  assert.deepEqual(due("is", "2026-12-03"), ["today"]);
+  assert.deepEqual(due("before", "garbage"), []);
+  assert.deepEqual(filtered(p, rules("and", { field: "dueDate", cmp: "empty", value: [] })), ["none", "s"]);
+  assert.deepEqual(filtered(p, rules("and", { field: "startDate", cmp: "after", value: ["today-1"] })), ["s"]);
+});
+
+test("필터 — 하위 작업 모드: nested 는 자손이 맞으면 부모를 남기고, flat 은 각자, hidden 은 최상위만", () => {
+  const p = project([
+    task("a", "todo"),
+    task("a1", "todo", { parentId: "a", priority: "urgent" }),
+    task("a2", "todo", { parentId: "a" }),
+    task("b", "todo", { priority: "urgent" }),
+    task("c", "todo"),
+  ]);
+  const urgent = rules("and", { field: "priority", cmp: "is", value: ["urgent"] });
+  assert.deepEqual(filtered(p, { ...urgent, subtasks: "nested" }), ["a", "a1", "b"]);
+  assert.deepEqual(filtered(p, { ...urgent, subtasks: "flat" }), ["a1", "b"]);
+  assert.deepEqual(filtered(p, { ...urgent, subtasks: "hidden" }), ["b"]);
+  // 목록: 부모 a 는 맥락으로 남고, 펼치면 맞는 하위 작업 a1 만 보인다
+  assert.deepEqual(shape(layout(p, { expanded: ["a"], config: urgent })).slice(0, 5), [
+    "g:todo", "t:a@0", "t:a1@1", "t:b@0", "q:todo",
+  ]);
+});
+
+test("필터 — 검색어는 제목과 KEY-seq 에 대소문자 무시, 완료 숨김은 완료된 부모의 하위 작업도 뺀다", () => {
+  const p = project([
+    task("a", "todo", { seq: 12, title: "Deploy" }),
+    task("b", "todo", { seq: 3, title: "write DOCS" }),
+    task("d", "done", { seq: 4 }),
+    task("d1", "todo", { seq: 5, parentId: "d" }),
+  ]);
+  assert.deepEqual(filtered(p, {}, "p-12"), ["a"]);
+  assert.deepEqual(filtered(p, {}, "docs"), ["b"]);
+  assert.deepEqual(filtered(p, { showDone: false }), ["a", "b"]);
+  assert.deepEqual(filtered(p, { showDone: false, subtasks: "flat" }), ["a", "b", "d1"]);
+});
+
+test("정렬 — 값 없는 것은 방향과 무관하게 맨 뒤, 다중 키, 같은 값은 원래 순서(안정)", () => {
+  const p = project([
+    task("n", "todo"),
+    task("x", "doing", { dueDate: "2026-12-10" }),
+    task("y", "todo", { dueDate: "2026-12-01" }),
+    task("z", "todo", { dueDate: "2026-12-10" }),
+  ]);
+  const sorted = (sort: PmViewConfig["sort"]) => ids(pmSortTasks(p, p.tasks, sort));
+  assert.deepEqual(sorted([{ field: "dueDate", dir: "asc" }]), ["y", "x", "z", "n"]);
+  assert.deepEqual(sorted([{ field: "dueDate", dir: "desc" }]), ["x", "z", "y", "n"]);
+  assert.deepEqual(sorted([{ field: "dueDate", dir: "asc" }, { field: "status", dir: "asc" }]), ["y", "z", "x", "n"]);
+  assert.deepEqual(sorted([]), ["n", "x", "y", "z"]);
+});
+
+test("정렬 — 우선순위는 긴급부터, 상태는 상태 순서, 태그는 첫 이름표 이름(언어 규칙)", () => {
+  const p = project([
+    task("lo", "done", { priority: "low", tagIds: ["tB"] }),
+    task("none", "todo"),
+    task("ur", "doing", { priority: "urgent", tagIds: ["tA"] }),
+    task("hi", "todo", { priority: "high" }),
+  ]);
+  const sorted = (field: PmViewConfig["sort"][number]["field"], dir: "asc" | "desc" = "asc") =>
+    ids(pmSortTasks(p, p.tasks, [{ field, dir }]));
+  assert.deepEqual(sorted("priority"), ["ur", "hi", "lo", "none"]);
+  assert.deepEqual(sorted("priority", "desc"), ["lo", "hi", "ur", "none"]);
+  assert.deepEqual(sorted("status"), ["none", "hi", "ur", "lo"]);
+  // "Alpha" < "beta" (대소문자보다 글자 순서) · 태그 없는 것은 뒤
+  assert.deepEqual(sorted("tags"), ["ur", "lo", "none", "hi"]);
+});
+
+test("그룹 — 빈 그룹도 내고, 다중 값은 그룹마다 한 번씩(행 key 는 그룹:작업)", () => {
+  const p = project([task("a", "todo", { tagIds: ["tA", "tB"] }), task("b", "todo")]);
+  const g = pmGroupTasks(p, "tags", true, p.tasks);
+  assert.deepEqual(g.map((x) => [x.group.key, ids(x.tasks)]), [["tA", ["a"]], ["tB", ["a"]], ["none", ["b"]]]);
+  const pr = pmGroupTasks(p, "priority", true, p.tasks);
+  assert.deepEqual(pr.map((x) => [x.group.key, ids(x.tasks)]), [
+    ["urgent", []], ["high", []], ["normal", []], ["low", []], ["none", ["a", "b"]],
+  ]);
+  const rows = layout(p, { config: { groupBy: "tags" } });
+  assert.deepEqual(shape(rows), ["g:tA", "t:a@0", "q:tA", "g:tB", "t:a@0", "q:tB", "g:none", "t:b@0", "q:none"]);
+  const keys = rows.map((r) => r.key);
+  assert.equal(new Set(keys).size, keys.length);
+  assert.ok(keys.includes("t:tA:a") && keys.includes("t:tB:a"));
+});
+
+test("그룹 없음 — 헤더 없이 행들과 맨 아래 빠른 추가 하나. 지원하지 않는 groupBy 도 같다", () => {
+  const p = project([task("a", "doing"), task("b", "todo")]);
+  assert.deepEqual(shape(layout(p, { config: { groupBy: null } })), ["t:a@0", "t:b@0", "q:"]);
+  assert.deepEqual(shape(layout(p, { config: { groupBy: "dueDate" } })), ["t:a@0", "t:b@0", "q:"]);
+});
+
+test("flat 은 하위 작업도 맨 위 행이고 펼칠 수 없다", () => {
+  const p = project([task("a", "todo"), task("a1", "doing", { parentId: "a" })]);
+  const rows = layout(p, { expanded: ["a"], config: { subtasks: "flat" } });
+  assert.deepEqual(shape(rows).slice(0, 6), ["g:todo", "t:a@0", "q:todo", "g:doing", "t:a1@0", "q:doing"]);
+  const a = rows[1];
+  assert.ok(a.kind === "task" && !a.expandable && !a.expanded && a.childCount === 1);
+});
+
+test("그룹 이동의 뜻 — 상태 · 우선순위(none=null) · 태그 빼고 넣기, 같으면 빈 배열", () => {
+  const p = project([]);
+  const t = task("a", "todo", { priority: "high", tagIds: ["tA", "tB"], assigneeIds: [] });
+  assert.deepEqual(pmGroupChange(p, "status", t, "todo", "doing"), [{ field: "status", value: "doing" }]);
+  assert.deepEqual(pmGroupChange(p, "status", t, "todo", "missing"), []);
+  assert.deepEqual(pmGroupChange(p, "priority", t, "high", "none"), [{ field: "priority", value: null }]);
+  assert.deepEqual(pmGroupChange(p, "priority", t, "high", "low"), [{ field: "priority", value: "low" }]);
+  assert.deepEqual(pmGroupChange(p, "tags", t, "tA", "none"), [{ field: "tags", value: ["tB"] }]);
+  assert.deepEqual(pmGroupChange(p, "tags", t, "tA", "tB"), [{ field: "tags", value: ["tB"] }]);
+  assert.deepEqual(pmGroupChange(p, "assignees", t, "none", "m1"), [{ field: "assignees", value: ["m1"] }]);
+  assert.deepEqual(pmGroupChange(p, "tags", t, "tA", "tA"), []);
+});
+
+test("보드 — 열은 그룹(없으면 상태), 카드는 맨 위 작업, flat 이면 하위 작업도 카드", () => {
+  const p = project([
+    task("a", "todo"),
+    task("a1", "done", { parentId: "a" }),
+    task("b", "doing"),
+  ]);
+  const cols = (o: Partial<PmViewConfig>) =>
+    pmBoardColumns(p, cfg(o), "", TODAY).map((c) => [c.group.key, c.cards.map((k) => k.task.id)]);
+  assert.deepEqual(cols({ groupBy: null }), [["todo", ["a"]], ["doing", ["b"]], ["done", []]]);
+  assert.deepEqual(cols({ subtasks: "flat" }), [["todo", ["a"]], ["doing", ["b"]], ["done", ["a1"]]]);
+  const a = pmBoardColumns(p, cfg({}), "", TODAY)[0].cards[0];
+  assert.deepEqual([a.key, a.childCount, a.childDoneCount], ["todo:a", 1, 1]);
+});
+
+test("보드 놓을 자리 — 카드 위/아래 · 열 끝 · 빈 열 · 자기 카드", () => {
+  const p = project([task("a", "todo"), task("b", "todo"), task("c", "doing")]);
+  const cols = pmBoardColumns(p, cfg({}), "", TODAY);
+  assert.deepEqual(pmBoardDropTarget(cols, p.tasks, "c", "todo", "b", false), { groupKey: "todo", beforeId: "b" });
+  assert.deepEqual(pmBoardDropTarget(cols, p.tasks, "c", "todo", "a", true), { groupKey: "todo", beforeId: "b" });
+  assert.deepEqual(pmBoardDropTarget(cols, p.tasks, "a", "todo", null, false), { groupKey: "todo", beforeId: "c" });
+  assert.deepEqual(pmBoardDropTarget(cols, p.tasks, "a", "done", null, false), { groupKey: "done", beforeId: null });
+  assert.deepEqual(pmBoardDropTarget(cols, p.tasks, "a", "todo", "a", false), { groupKey: "todo", beforeId: "b" });
+  assert.equal(pmBoardDropTarget(cols, p.tasks, "a", "nope", null, false), null);
+});
+
+test("드롭 계획 — 수동이면 자리+그룹, 제자리면 없음, 정렬 중이면 그룹 값만", () => {
+  const p = project([task("a", "todo"), task("b", "todo"), task("c", "doing")]);
+  const a = p.tasks[0];
+  assert.deepEqual(pmDropPlan(p, "status", false, a, "todo", { groupKey: "doing", beforeId: "c" }), {
+    kind: "move", beforeId: "c", changes: [{ field: "status", value: "doing" }],
+  });
+  assert.deepEqual(pmDropPlan(p, "status", false, a, "todo", { groupKey: "todo", beforeId: "b" }), { kind: "none" });
+  assert.deepEqual(pmDropPlan(p, "status", false, a, "todo", { groupKey: "todo", beforeId: null }), {
+    kind: "move", beforeId: null, changes: [],
+  });
+  assert.deepEqual(pmDropPlan(p, "status", true, a, "todo", { groupKey: "doing", beforeId: "c" }), {
+    kind: "change", changes: [{ field: "status", value: "doing" }],
+  });
+  assert.deepEqual(pmDropPlan(p, "status", true, a, "todo", { groupKey: "todo", beforeId: null }), { kind: "none" });
+  assert.deepEqual(pmDropPlan(p, null, true, a, null, { groupKey: null, beforeId: null }), { kind: "none" });
+});
+
+test("목록 놓을 자리는 그룹 key 를 돌려준다 — 우선순위 그룹 헤더 위 = 그 그룹 맨 위", () => {
+  const p = project([task("a", "todo", { priority: "high" }), task("b", "todo")]);
+  const rows = layout(p, { config: { groupBy: "priority" } });
+  const b = rows.find((r) => r.kind === "task" && r.task.id === "b") as PmTaskRow;
+  const highIdx = rows.findIndex((r) => r.kind === "group" && r.group.key === "high");
+  assert.deepEqual(pmRowDropTarget(rows, p.tasks, b, highIdx, false), { beforeId: "a", groupKey: "high" });
+  assert.equal(b.groupKey, "none");
+});
+
+test("필터 폼 ↔ 규칙 — 왕복, 폼이 모르는 규칙은 남는다", () => {
+  const prev: PmFilterRule[] = [
+    { field: "title", cmp: "contains", value: ["x"] },
+    { field: "status", cmp: "is", value: ["todo"] },
+    { field: "dueDate", cmp: "before", value: ["today+8"] },
+  ];
+  const form = pmFilterFormFromRules(prev);
+  assert.deepEqual(form, { status: ["todo"], priority: [], assignees: [], tags: [], due: "week" });
+  const next = pmFilterRulesFromForm({ ...form, priority: ["none"], due: "overdue" }, prev);
+  assert.deepEqual(next, [
+    { field: "title", cmp: "contains", value: ["x"] },
+    { field: "status", cmp: "is", value: ["todo"] },
+    { field: "priority", cmp: "is", value: ["none"] },
+    { field: "dueDate", cmp: "before", value: ["today"] },
+  ]);
+  assert.deepEqual(pmFilterRulesFromForm({ ...form, status: [], due: "any" }, prev), [
+    { field: "title", cmp: "contains", value: ["x"] },
+  ]);
+  assert.equal(pmFilterFormFromRules([{ field: "dueDate", cmp: "empty", value: [] }]).due, "none");
+});
+
+test("상태 관리 — 이동 · 삭제 계획(같은 종류로) · 종류의 마지막은 못 지운다 · 안 쓴 색", () => {
+  const p = project([task("a", "doing"), task("b", "doing", { deletedAt: NOW })]);
+  p.statuses.splice(2, 0, { id: "review", name: "Review", color: "#ddd", kind: "active" });
+  assert.deepEqual(pmStatusMoved(p.statuses, "doing", 1).map((s) => s.id), ["todo", "review", "doing", "done"]);
+  assert.deepEqual(pmStatusMoved(p.statuses, "todo", -1).map((s) => s.id), ["todo", "doing", "review", "done"]);
+  const plan = pmStatusDeletePlan(p, "doing");
+  assert.ok(plan);
+  assert.deepEqual(plan.remap, { doing: "review" });
+  assert.equal(plan.count, 1);
+  assert.deepEqual(plan.statuses.map((s) => s.id), ["todo", "review", "done"]);
+  assert.equal(pmStatusDeletePlan(p, "done"), null);
+  assert.equal(pmStatusDeletePlan(p, "todo"), null);
+  assert.equal(pmUnusedColor(["#aaa", "#BBB", "#ccc"], ["#AAA", "#bbb"]), "#ccc");
+  assert.equal(pmUnusedColor(["#aaa", "#bbb"], ["#aaa", "#bbb", "#x"]), "#bbb");
+});
+
+test("뷰 — 새 이름은 겹치면 번호, 저장은 제자리 교체 · 없으면 끝, 마지막 뷰는 안 지운다", () => {
+  assert.equal(pmNextViewName("Board", ["List"]), "Board");
+  assert.equal(pmNextViewName("Board", ["Board", "Board 2"]), "Board 3");
+  const v = (id: string, name: string) => ({ id, name, kind: "list" as const, config: cfg() });
+  const p = { ...project([]), views: [v("v1", "A"), v("v2", "B")] };
+  assert.deepEqual(pmApplySaveView(p, v("v1", "A2")).views.map((x) => x.name), ["A2", "B"]);
+  assert.deepEqual(pmApplySaveView(p, v("v3", "C")).views.map((x) => x.id), ["v1", "v2", "v3"]);
+  const one = pmApplyDeleteView(p, "v1");
+  assert.deepEqual(one.views.map((x) => x.id), ["v2"]);
+  assert.equal(pmApplyDeleteView(one, "v2").views.length, 1);
 });

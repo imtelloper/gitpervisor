@@ -8,8 +8,8 @@ import { usePm } from "../../stores/pm";
 import { useUi } from "../../stores/ui";
 import { PmMenu, PmMenuItem, pmSetDragSelecting, pmSwallowNextClick, type PmMenuAt } from "./pm-fields";
 
-/** 프로젝트 색 고르기 — 데이터 값이라 hex 다(테마 토큰이 아니다: 파일에 저장되고 다른 테마에서도 같은 색이어야 한다). */
-const PM_PROJECT_COLORS = ["#3574f0", "#57965c", "#d6ae58", "#db5c5c", "#a571e6", "#3fb9c6", "#e07b39", "#868a91"];
+/** 프로젝트 · 상태 색 고르기 — 데이터 값이라 hex 다(테마 토큰이 아니다: 파일에 저장되고 다른 테마에서도 같은 색이어야 한다). */
+export const PM_PROJECT_COLORS = ["#3574f0", "#57965c", "#d6ae58", "#db5c5c", "#a571e6", "#3fb9c6", "#e07b39", "#868a91"];
 const PM_KEY_PATTERN = /^[A-Z0-9]{1,6}$/;
 
 /** 드래그로 보지 않는 손떨림 — 이보다 덜 움직이면 클릭이다. */

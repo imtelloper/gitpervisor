@@ -1770,6 +1770,8 @@ pub fn run() {
             commands::pm::pm_add_comment,
             commands::pm::pm_edit_comment,
             commands::pm::pm_delete_comment,
+            commands::pm::pm_save_view,
+            commands::pm::pm_delete_view,
             notifications::notify_set_secret,
             notifications::notify_has_secret,
             notifications::notify_external,

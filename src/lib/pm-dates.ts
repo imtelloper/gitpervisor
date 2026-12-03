@@ -11,6 +11,19 @@ export function pmTodayLocal(now: Date = new Date()): string {
   return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
 }
 
+/** 필터 규칙의 날짜 값 — "YYYY-MM-DD" 그대로, 또는 상대 토큰 "today" · "today+N" · "today-N"(N 일). 못 읽으면 null.
+ *  상대 토큰을 쓰는 이유: 뷰는 파일에 저장된다 — "7일 안"을 날짜로 박으면 다음 날부터 틀린 필터가 된다. */
+export function pmResolveDateToken(token: string, today: string): string | null {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(token)) return token;
+  const m = /^today(?:([+-])(\d{1,5}))?$/.exec(token);
+  const t = /^(\d{4})-(\d{2})-(\d{2})$/.exec(today);
+  if (!m || !t) return null;
+  const n = m[2] ? Number(m[2]) * (m[1] === "-" ? -1 : 1) : 0;
+  // UTC 로 센다 — 로컬 Date 는 서머타임 경계에서 하루가 23·25시간이라 자정 근처에서 날짜가 밀린다.
+  const d = new Date(Date.UTC(Number(t[1]), Number(t[2]) - 1, Number(t[3]) + n));
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
 /** 마감일이 오늘보다 앞서면 기한 지남. 오늘 마감은 아직 지나지 않았다. */
 export function pmIsOverdue(due: string | null, today: string): boolean {
   return due !== null && due < today;

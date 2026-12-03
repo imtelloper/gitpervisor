@@ -2,7 +2,7 @@
 // 진실은 Rust(`pm_store.rs`)의 응답이고, 응답이 오면 캐시를 통째로 갈아 끼운다 — 여기는 "그 사이 보일 모습"만 맞춘다.
 // 원본을 절대 고치지 않는다(실패하면 이전 사본으로 되돌리므로). React·tauri·i18n import 금지(`node --test` 가 실행한다).
 
-import type { PmProject, PmTask, PmTaskChange, PmTaskDraft } from "./pm-types";
+import type { PmProject, PmTask, PmTaskChange, PmTaskDraft, PmView } from "./pm-types";
 
 function statusKindOf(project: PmProject, statusId: string) {
   return project.statuses.find((s) => s.id === statusId)?.kind;
@@ -175,4 +175,19 @@ export function pmApplyDeleteComment(project: PmProject, taskId: string, comment
     ...t,
     comments: t.comments.filter((c) => c.id !== commentId),
   }));
+}
+
+/** 뷰 저장 — 같은 id 가 있으면 그 자리에서 바꾸고(탭 순서 유지), 없으면 맨 끝 탭으로. */
+export function pmApplySaveView(project: PmProject, view: PmView): PmProject {
+  const exists = project.views.some((v) => v.id === view.id);
+  return {
+    ...project,
+    views: exists ? project.views.map((v) => (v.id === view.id ? view : v)) : [...project.views, view],
+  };
+}
+
+/** 마지막 뷰는 그대로 둔다 — Rust 도 거절한다(그때 낙관적 사본과 응답이 어긋나지 않게). */
+export function pmApplyDeleteView(project: PmProject, viewId: string): PmProject {
+  if (project.views.length <= 1) return project;
+  return { ...project, views: project.views.filter((v) => v.id !== viewId) };
 }

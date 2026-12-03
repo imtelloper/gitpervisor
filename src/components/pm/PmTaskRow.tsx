@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, ListTree, Plus, Trash2 } from "lucide-react"
 import { useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
-import type { PmProject } from "../../lib/pm-types";
+import type { PmProject, PmTask } from "../../lib/pm-types";
 import type { PmTaskRow } from "../../lib/pm-view-engine";
 import { usePmActions } from "../../queries";
 import { usePm } from "../../stores/pm";
@@ -18,6 +18,7 @@ import {
   PmStatusMenu,
   type PmMenuAt,
 } from "./pm-fields";
+import { PmAssigneeChips, PmTagChips } from "./pm-label-fields";
 
 export type PmRowDropLine = "above" | "below" | "inside";
 
@@ -59,18 +60,6 @@ export function PmTaskRowView({
   const change = (c: Parameters<typeof actions.changeTasks>[2][number]) =>
     void actions.changeTasks(project.id, [task.id], [c]);
 
-  const addSubtask = () =>
-    useUi.getState().askPrompt({
-      title: msg.pm.rows.addSubtaskTitle,
-      label: msg.pm.rows.addSubtaskLabel(`${project.key}-${task.seq} ${task.title}`),
-      confirmLabel: msg.pm.rows.addConfirm,
-      validate: (v) => (v.trim() ? null : msg.pm.rows.titleEmpty),
-      onConfirm: (v) => {
-        setTaskExpanded(task.id, true);
-        void actions.createTask(project.id, { id: crypto.randomUUID(), title: v.trim(), parentId: task.id, statusId: null });
-      },
-    });
-
   return (
     <div
       data-gpv="pm-task-row"
@@ -100,7 +89,7 @@ export function PmTaskRowView({
       {dropLine === "above" && <div className="pointer-events-none absolute inset-x-0 -top-px h-0.5 bg-accent" />}
       {dropLine === "below" && <div className="pointer-events-none absolute inset-x-0 -bottom-px h-0.5 bg-accent" />}
 
-      {row.childCount > 0 ? (
+      {row.expandable ? (
         <button
           onClick={() => setTaskExpanded(task.id, !row.expanded)}
           title={row.expanded ? msg.pm.rows.collapse : msg.pm.rows.expand}
@@ -158,7 +147,9 @@ export function PmTaskRowView({
           {row.childDoneCount}/{row.childCount}
         </span>
       )}
+      <PmTagChips project={project} ids={task.tagIds} max={3} />
       <div className="min-w-2 flex-1" />
+      <PmAssigneeChips project={project} ids={task.assigneeIds} max={3} />
 
       <PmDateField
         value={task.dueDate}
@@ -182,30 +173,59 @@ export function PmTaskRowView({
           onPick={(id) => change({ field: "status", value: id })}
         />
       )}
-      {ctxAt && (
-        <PmMenu at={ctxAt} onClose={() => setCtxAt(null)}>
-          <PmMenuItem
-            onClick={() => {
-              setCtxAt(null);
-              addSubtask();
-            }}
-          >
-            <Plus size={13} /> {msg.pm.rows.addSubtask}
-          </PmMenuItem>
-          <PmMenuItem
-            danger
-            onClick={() => {
-              setCtxAt(null);
-              // 확인 창 없이 — 휴지통에서 되돌릴 수 있다.
-              if (usePm.getState().openTaskId === task.id) openTask(null);
-              void actions.deleteTasks(project.id, [task.id]);
-            }}
-          >
-            <Trash2 size={13} /> {msg.pm.rows.delete}
-          </PmMenuItem>
-        </PmMenu>
-      )}
+      {ctxAt && <PmTaskContextMenu project={project} task={task} at={ctxAt} onClose={() => setCtxAt(null)} />}
     </div>
+  );
+}
+
+/** 작업 우클릭 메뉴 — 목록 행과 보드 카드가 같은 것을 쓴다. */
+export function PmTaskContextMenu({
+  project,
+  task,
+  at,
+  onClose,
+}: {
+  project: PmProject;
+  task: PmTask;
+  at: PmMenuAt;
+  onClose: () => void;
+}) {
+  const msg = useMessages();
+  const actions = usePmActions();
+  const addSubtask = () =>
+    useUi.getState().askPrompt({
+      title: msg.pm.rows.addSubtaskTitle,
+      label: msg.pm.rows.addSubtaskLabel(`${project.key}-${task.seq} ${task.title}`),
+      confirmLabel: msg.pm.rows.addConfirm,
+      validate: (v) => (v.trim() ? null : msg.pm.rows.titleEmpty),
+      onConfirm: (v) => {
+        usePm.getState().setTaskExpanded(task.id, true);
+        void actions.createTask(project.id, { id: crypto.randomUUID(), title: v.trim(), parentId: task.id, statusId: null });
+      },
+    });
+  return (
+    <PmMenu at={at} onClose={onClose}>
+      <PmMenuItem
+        onClick={() => {
+          onClose();
+          addSubtask();
+        }}
+      >
+        <Plus size={13} /> {msg.pm.rows.addSubtask}
+      </PmMenuItem>
+      <PmMenuItem
+        danger
+        onClick={() => {
+          onClose();
+          // 확인 창 없이 — 휴지통에서 되돌릴 수 있다.
+          const pm = usePm.getState();
+          if (pm.openTaskId === task.id) pm.openTask(null);
+          void actions.deleteTasks(project.id, [task.id]);
+        }}
+      >
+        <Trash2 size={13} /> {msg.pm.rows.delete}
+      </PmMenuItem>
+    </PmMenu>
   );
 }
 

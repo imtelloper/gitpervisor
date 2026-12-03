@@ -4,6 +4,22 @@ import { create } from "zustand";
 // 데이터(프로젝트 · 작업)는 여기 두지 않는다 — react-query 캐시가 진실이다(queries/index.ts 의 usePmProject).
 
 const LAST_KEY = "gp:pm-last";
+/** 프로젝트별 고른 뷰 id — JSON `Record<projectId, viewId>`. gp:pm-last 는 맨 문자열이라 형식을 바꾸지 않고 키를 따로 둔다. */
+const VIEWS_KEY = "gp:pm-views";
+
+function loadViewByProject(): Record<string, string> {
+  const raw = localStorage.getItem(VIEWS_KEY);
+  if (!raw) return {};
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (typeof v !== "object" || v === null) return {};
+    return Object.fromEntries(Object.entries(v).filter((e): e is [string, string] => typeof e[1] === "string"));
+  } catch (e) {
+    // 깨진 값이면 첫 뷰로 떨어질 뿐이다 — 다음 선택이 덮어쓴다.
+    console.warn(`[pm] unreadable ${VIEWS_KEY}`, e);
+    return {};
+  }
+}
 
 interface PmUiState {
   /** 고른 프로젝트. 목록에 없으면(지워졌거나 처음) 화면이 첫 프로젝트로 떨어진다. */
@@ -14,7 +30,13 @@ interface PmUiState {
   sidebarCollapsed: boolean;
   /** 사이드바의 새 프로젝트 입력줄이 열려 있다 — 빈 상태 화면의 [프로젝트 만들기]도 이걸 연다. */
   creatingProject: boolean;
-  /** 접힌 그룹(상태 id) */
+  /** 프로젝트별 고른 뷰 id. 없거나 지워진 id 면 화면이 첫 뷰를 그린다. */
+  viewByProject: Record<string, string>;
+  /** 검색어 — 창마다의 임시 상태(뷰에 저장하지 않는다). 프로젝트를 바꾸면 비운다. */
+  search: string;
+  /** 툴바 [+ 작업] — 지금 뷰의 첫 그룹/열 빠른 추가 입력을 열어 달라는 요청. 그 입력이 열면서 끈다. */
+  quickAddFirst: boolean;
+  /** 접힌 그룹(pmGroupTasks 의 그룹 key) */
   collapsedGroups: Record<string, true>;
   /** 하위 작업을 펼친 작업 id */
   expandedTasks: Record<string, true>;
@@ -25,7 +47,10 @@ interface PmUiState {
   setTrashOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setCreatingProject: (on: boolean) => void;
-  toggleGroup: (statusId: string) => void;
+  selectView: (projectId: string, viewId: string) => void;
+  setSearch: (search: string) => void;
+  setQuickAddFirst: (on: boolean) => void;
+  toggleGroup: (groupKey: string) => void;
   setTaskExpanded: (taskId: string, expanded: boolean) => void;
   setCommentDraft: (taskId: string, text: string) => void;
 }
@@ -44,19 +69,31 @@ export const usePm = create<PmUiState>((set) => ({
   trashOpen: false,
   sidebarCollapsed: false,
   creatingProject: false,
+  viewByProject: loadViewByProject(),
+  search: "",
+  quickAddFirst: false,
   collapsedGroups: {},
   expandedTasks: {},
   commentDrafts: {},
   selectProject: (id) => {
     localStorage.setItem(LAST_KEY, id);
-    set((s) => (s.projectId === id ? s : { projectId: id, openTaskId: null, trashOpen: false }));
+    set((s) => (s.projectId === id ? s : { projectId: id, openTaskId: null, trashOpen: false, search: "" }));
   },
   openTask: (id) => set({ openTaskId: id }),
   setTrashOpen: (open) => set({ trashOpen: open, openTaskId: null }),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
   setCreatingProject: (on) => set(on ? { creatingProject: true, sidebarCollapsed: false } : { creatingProject: false }),
-  toggleGroup: (statusId) =>
-    set((s) => ({ collapsedGroups: toggled(s.collapsedGroups, statusId, !(statusId in s.collapsedGroups)) })),
+  selectView: (projectId, viewId) =>
+    set((s) => {
+      if (s.viewByProject[projectId] === viewId) return s;
+      const viewByProject = { ...s.viewByProject, [projectId]: viewId };
+      localStorage.setItem(VIEWS_KEY, JSON.stringify(viewByProject));
+      return { viewByProject };
+    }),
+  setSearch: (search) => set({ search }),
+  setQuickAddFirst: (on) => set({ quickAddFirst: on }),
+  toggleGroup: (groupKey) =>
+    set((s) => ({ collapsedGroups: toggled(s.collapsedGroups, groupKey, !(groupKey in s.collapsedGroups)) })),
   setTaskExpanded: (taskId, expanded) => set((s) => ({ expandedTasks: toggled(s.expandedTasks, taskId, expanded) })),
   setCommentDraft: (taskId, text) =>
     set((s) => {

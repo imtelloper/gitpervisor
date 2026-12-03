@@ -164,6 +164,34 @@ pub fn status_remap_missing(project_id: &str, status_id: &str) -> String {
     }
 }
 
+pub fn view_name_length(project_id: &str, view_id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("뷰 이름은 1~100자여야 합니다: {project_id}/{view_id}"),
+        Lang::En => format!("View name must be 1-100 characters: {project_id}/{view_id}"),
+    }
+}
+
+pub fn view_too_large(project_id: &str, view_id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("뷰 설정이 너무 큽니다(필터 50 · 값 50 · 값 200자 · 정렬 5 · 열 30): {project_id}/{view_id}"),
+        Lang::En => format!("View config is too large (50 rules, 50 values, 200 chars each, 5 sorts, 30 columns): {project_id}/{view_id}"),
+    }
+}
+
+pub fn view_not_found(project_id: &str, view_id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("뷰를 찾을 수 없습니다: {project_id}/{view_id}"),
+        Lang::En => format!("View not found: {project_id}/{view_id}"),
+    }
+}
+
+pub fn view_last(project_id: &str, view_id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("마지막 뷰는 지울 수 없습니다: {project_id}/{view_id}"),
+        Lang::En => format!("The last view cannot be deleted: {project_id}/{view_id}"),
+    }
+}
+
 pub fn task_title_length(project_id: &str, task_id: &str) -> String {
     match lang() {
         Lang::Ko => format!("작업 제목은 1~500자여야 합니다: {project_id}/{task_id}"),

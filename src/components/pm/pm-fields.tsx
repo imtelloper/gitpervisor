@@ -1,9 +1,12 @@
 import { Check, Flag } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import type { Messages } from "../../i18n/messages";
 import { useMessages } from "../../i18n/ui-language";
 import { pmIsOverdue, pmShortDate } from "../../lib/pm-dates";
 import type { PmPriority, PmStatus } from "../../lib/pm-types";
+import { PM_NONE_KEY, type PmDropPlan, type PmGroup, type PmGroupBy } from "../../lib/pm-view-engine";
+import type { PmActions } from "../../queries";
 
 // 프로젝트(작업 관리) 필드 부품 — 목록 행과 작업 상세가 같은 것을 쓴다(설계 §6.3). 2단계(보드 · 표)도 여기서 가져간다.
 
@@ -56,25 +59,47 @@ export function PmMenu({
   );
 }
 
+/** checked 가 있으면 여러 개 고르는 항목(체크 칸)으로 그린다 — 필터 팝오버. 그때는 눌러도 메뉴를 닫지 않는 게 호출자 몫이다. */
 export function PmMenuItem({
   onClick,
   children,
   danger,
   active,
+  checked,
+  disabled,
+  title,
 }: {
   onClick: () => void;
   children: React.ReactNode;
   danger?: boolean;
   active?: boolean;
+  checked?: boolean;
+  disabled?: boolean;
+  /** 비활성 이유 등 */
+  title?: string;
 }) {
   return (
     <button
-      role="menuitem"
+      role={checked === undefined ? "menuitem" : "menuitemcheckbox"}
+      aria-checked={checked}
+      disabled={disabled}
+      title={title}
       onClick={onClick}
-      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-raised ${
-        danger ? "text-danger" : active ? "text-accent" : "text-fg-muted hover:text-fg"
+      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left ${
+        disabled
+          ? "cursor-default text-fg-dim/60"
+          : `hover:bg-raised ${danger ? "text-danger" : active ? "text-accent" : "text-fg-muted hover:text-fg"}`
       }`}
     >
+      {checked !== undefined && (
+        <span
+          className={`flex size-3.5 shrink-0 items-center justify-center rounded-sm border ${
+            checked ? "border-accent bg-accent text-on-accent" : "border-edge"
+          }`}
+        >
+          {checked && <Check size={10} strokeWidth={3} />}
+        </span>
+      )}
       {children}
     </button>
   );
@@ -145,7 +170,7 @@ export function PmStatusMenu({
 
 const PRIORITY_ORDER: PmPriority[] = ["urgent", "high", "normal", "low"];
 
-function priorityClass(p: PmPriority | null): string {
+export function pmPriorityClass(p: PmPriority | null): string {
   switch (p) {
     case "urgent":
       return "text-danger";
@@ -162,6 +187,35 @@ function priorityClass(p: PmPriority | null): string {
       return never;
     }
   }
+}
+
+/** 그룹(목록 헤더 · 보드 열 · 드래그 고스트)의 화면 이름 — 우선순위와 "없음"은 엔진이 이름을 모른다(PmGroup 주석). */
+export function pmGroupDisplayName(msg: Messages, group: PmGroup, groupBy: PmGroupBy): string {
+  if (group.priority) return msg.pm.fields.priorityNames[group.priority];
+  if (group.key === PM_NONE_KEY && !group.status) return groupBy === "status" ? group.name : msg.pm.toolbar.noneGroup[groupBy];
+  return group.name;
+}
+
+/** 그룹 머리 — 상태는 상태 원과 상태 색 이름, 우선순위는 깃발, 이름표는 색 점, "없음"은 빈 점. */
+export function PmGroupTitle({ group, groupBy }: { group: PmGroup; groupBy: PmGroupBy }) {
+  const msg = useMessages();
+  const name = pmGroupDisplayName(msg, group, groupBy);
+  let mark: React.ReactNode;
+  if (group.status) mark = <PmStatusDot status={group.status} size={12} />;
+  else if (group.priority) mark = <Flag size={13} className={pmPriorityClass(group.priority)} fill="currentColor" />;
+  else if (group.color) mark = <span className="size-2.5 shrink-0 rounded-full" style={{ background: group.color }} />;
+  else mark = <span className="size-2.5 shrink-0 rounded-full border border-fg-dim" />;
+  return (
+    <>
+      {mark}
+      <span
+        className="min-w-0 truncate text-[12px] font-semibold uppercase tracking-wide"
+        style={group.status ? { color: group.status.color } : undefined}
+      >
+        {name}
+      </span>
+    </>
+  );
 }
 
 /** 우선순위 깃발 버튼 + 메뉴. withLabel 이면 이름도 쓴다(상세). */
@@ -186,7 +240,7 @@ export function PmPriorityPicker({
         }}
         title={`${msg.pm.fields.priority}: ${label}`}
         aria-label={`${msg.pm.fields.priority}: ${label}`}
-        className={`flex shrink-0 items-center gap-1 rounded px-1 py-0.5 hover:bg-raised ${priorityClass(value)}`}
+        className={`flex shrink-0 items-center gap-1 rounded px-1 py-0.5 hover:bg-raised ${pmPriorityClass(value)}`}
       >
         <Flag size={13} fill={value ? "currentColor" : "none"} />
         {withLabel && <span className="text-[12px] text-fg">{label}</span>}
@@ -202,7 +256,7 @@ export function PmPriorityPicker({
                 if (p !== value) onChange(p);
               }}
             >
-              <Flag size={13} className={priorityClass(p)} fill={p ? "currentColor" : "none"} />
+              <Flag size={13} className={pmPriorityClass(p)} fill={p ? "currentColor" : "none"} />
               {p ? msg.pm.fields.priorityNames[p] : msg.pm.fields.noPriority}
             </PmMenuItem>
           ))}
@@ -320,4 +374,59 @@ export function pmSwallowNextClick(): void {
 /** 드래그 중에는 글자 선택이 따라 늘어나지 않게 — useDragSize 와 같은 처리. */
 export function pmSetDragSelecting(dragging: boolean): void {
   document.body.style.userSelect = dragging ? "none" : "";
+}
+
+/** 드래그로 보지 않는 손떨림 — 이보다 덜 움직이면 클릭이다. */
+const PM_DRAG_THRESHOLD_PX = 4;
+
+/**
+ * 포인터 드래그 한 번 — 목록 행과 보드 카드가 같이 쓴다. 임계 거리를 넘은 뒤에야 onStart, 놓으면 onEnd(실제로 끌었을 때만).
+ * 입력칸에서 시작한 누름은 글자 선택이라 드래그로 보지 않는다.
+ */
+export function pmPointerDrag(
+  e: React.PointerEvent,
+  h: { onStart: () => void; onMove: (ev: PointerEvent) => void; onEnd: () => void },
+): void {
+  if (e.button !== 0) return;
+  if (e.target instanceof HTMLElement && e.target.closest("input, textarea")) return;
+  const sx = e.clientX;
+  const sy = e.clientY;
+  let active = false;
+  const onMove = (ev: PointerEvent) => {
+    if (!active) {
+      if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < PM_DRAG_THRESHOLD_PX) return;
+      active = true;
+      pmSetDragSelecting(true);
+      h.onStart();
+    }
+    h.onMove(ev);
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    if (!active) return;
+    pmSetDragSelecting(false);
+    pmSwallowNextClick();
+    h.onEnd();
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+/** 놓은 뒤의 계획(pmDropPlan)을 커맨드로 — 목록 · 보드가 같이 쓴다. */
+export function pmRunDropPlan(actions: PmActions, projectId: string, taskId: string, plan: PmDropPlan): void {
+  switch (plan.kind) {
+    case "none":
+      return;
+    case "change":
+      void actions.changeTasks(projectId, [taskId], plan.changes);
+      return;
+    case "move":
+      void actions.moveTasks(projectId, [taskId], plan.beforeId, plan.changes);
+      return;
+    default: {
+      const never: never = plan;
+      return never;
+    }
+  }
 }

@@ -1,16 +1,22 @@
-import { FolderKanban, Plus, Trash2 } from "lucide-react";
+import { FolderKanban, Kanban, List, Pencil, Plus, SearchX, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage } from "../../lib/ipc";
-import type { PmProject } from "../../lib/pm-types";
-import { usePmProject, usePmProjects } from "../../queries";
+import { pmTodayLocal } from "../../lib/pm-dates";
+import type { PmProject, PmView, PmViewKind } from "../../lib/pm-types";
+import { pmDefaultViewConfig, pmFilterTasks, pmNextViewName } from "../../lib/pm-view-engine";
+import { usePmActions, usePmProject, usePmProjects } from "../../queries";
 import { usePm } from "../../stores/pm";
 import { useUi } from "../../stores/ui";
 import { EmptyState } from "../common/EmptyState";
+import { PmMenu, PmMenuItem, type PmMenuAt } from "./pm-fields";
+import { PmBoardView } from "./PmBoardView";
 import { PmRowsView } from "./PmRowsView";
 import { PmSidebar } from "./PmSidebar";
 import { PmTaskDetail } from "./PmTaskDetail";
+import { PmInlineTitle } from "./PmTaskRow";
+import { PmToolbar } from "./PmToolbar";
 import { PmTrash } from "./PmTrash";
 
 /**
@@ -89,62 +95,204 @@ function PmProjectPane({ projectId }: { projectId: string }) {
   return <PmProjectBody project={project} />;
 }
 
+/** 뷰가 하나도 없는 파일(Rust 가 막지만 손으로 고친 파일)도 그린다 — 저장할 곳이 없으니 툴바는 숨긴다. */
+const PM_FALLBACK_VIEW: PmView = { id: "", name: "", kind: "list", config: pmDefaultViewConfig() };
+
 function PmProjectBody({ project }: { project: PmProject }) {
   const msg = useMessages();
+  const actions = usePmActions();
   const trashOpen = usePm((s) => s.trashOpen);
   const setTrashOpen = usePm((s) => s.setTrashOpen);
   const openTaskId = usePm((s) => s.openTaskId);
-  // 1단계 뷰는 목록 하나다. 뷰 종류별 렌더러(보드 · 캘린더 · 간트)는 2~4단계 — 그 전에 다른 종류의 뷰가 있으면
-  // 같은 데이터를 목록으로 보인다(표는 설계상 원래 목록과 같은 렌더러다, §4.3).
-  const [viewId, setViewId] = useState<string | null>(null);
-  const view = project.views.find((v) => v.id === viewId) ?? project.views[0];
+  const viewId = usePm((s) => s.viewByProject[project.id]);
+  const search = usePm((s) => s.search);
+  const setSearch = usePm((s) => s.setSearch);
+  const stored = project.views.find((v) => v.id === viewId) ?? project.views[0];
+  const view = stored ?? PM_FALLBACK_VIEW;
+  // 캘린더 · 간트 · 표 렌더러는 3~5단계 — 그 전에는 같은 데이터를 목록으로 보인다(표는 설계상 원래 목록과 같은 렌더러다, §4.3).
+  const board = view.kind === "board";
   const openTask = openTaskId === null ? undefined : project.tasks.find((t) => t.id === openTaskId);
+  const filtering = view.config.filter.rules.length > 0 || search.trim() !== "";
+  const noMatch = filtering && pmFilterTasks(project, view.config, search, pmTodayLocal()).length === 0;
+
+  let body: React.ReactNode;
+  if (trashOpen) body = <PmTrash project={project} />;
+  else if (noMatch)
+    body = (
+      <EmptyState
+        icon={SearchX}
+        title={msg.pm.toolbar.noMatch}
+        action={
+          <button
+            onClick={() => {
+              setSearch("");
+              if (stored && stored.config.filter.rules.length > 0)
+                void actions.saveView(project.id, { ...stored, config: { ...stored.config, filter: { op: "and", rules: [] } } });
+            }}
+            className="rounded border border-edge px-3 py-1.5 text-[12px] text-fg-muted hover:bg-raised hover:text-fg"
+          >
+            {msg.pm.toolbar.clearFilter}
+          </button>
+        }
+      />
+    );
+  else if (board) body = <PmBoardView project={project} view={view} />;
+  else body = <PmRowsView project={project} view={view} />;
 
   return (
     <>
       <div className="flex h-10 shrink-0 items-center gap-3 border-b border-edge px-4">
         <span className="size-2.5 shrink-0 rounded-full" style={{ background: project.color }} />
-        <span className="min-w-0 truncate text-[14px] font-semibold text-fg">{project.name}</span>
-        <div className="flex min-w-0 items-center gap-0.5">
-          {project.views.map((v) => (
-            <button
-              key={v.id}
-              onClick={() => {
-                setViewId(v.id);
-                setTrashOpen(false);
-              }}
-              className={`rounded px-2 py-0.5 text-[12px] ${
-                !trashOpen && v.id === view?.id
-                  ? "bg-selection font-semibold text-accent"
-                  : "text-fg-dim hover:bg-raised hover:text-fg"
-              }`}
-            >
-              {v.name}
-            </button>
-          ))}
-        </div>
+        <span className="min-w-0 shrink-0 truncate text-[14px] font-semibold text-fg">{project.name}</span>
+        <PmViewTabs project={project} selectedId={trashOpen ? null : (stored?.id ?? null)} />
         <div className="flex-1" />
         <button
           data-gpv="pm-trash-button"
           onClick={() => setTrashOpen(!trashOpen)}
           title={msg.pm.header.trashTitle}
-          className={`flex items-center gap-1 rounded px-2 py-1 text-[12px] ${
+          className={`flex shrink-0 items-center gap-1 rounded px-2 py-1 text-[12px] ${
             trashOpen ? "bg-raised text-accent" : "text-fg-muted hover:bg-raised hover:text-fg"
           }`}
         >
           <Trash2 size={13} /> {msg.pm.header.trash}
         </button>
       </div>
-      <div className="min-h-0 flex-1">
-        {trashOpen ? (
-          <PmTrash project={project} />
-        ) : (
-          <PmRowsView project={project} showDone={view?.config.showDone ?? true} />
-        )}
-      </div>
+      {!trashOpen && stored && <PmToolbar project={project} view={stored} board={board} addDisabled={noMatch} />}
+      <div className="min-h-0 flex-1">{body}</div>
       {/* 본문 열(사이드바 제외) 전체를 덮는다 — 기준은 PmWorkspace 의 relative 열. key: 다른 작업을 열면 다시 마운트해
           앞 작업의 설명 디바운스를 flush 하고(언마운트) 편집기 실행 취소 기록도 가른다. */}
       {openTaskId !== null && <PmTaskDetail key={openTaskId} project={project} task={openTask} />}
     </>
+  );
+}
+
+/** 툴바 [＋] 메뉴에 넣는 종류 — 캘린더 · 간트 · 표는 렌더러가 생기는 단계(3~5)에 더한다. */
+const PM_ADDABLE_VIEW_KINDS = ["list", "board"] as const;
+
+/** 뷰 탭 — 클릭 = 고르기, 더블클릭 = 이름 바꾸기, 우클릭 = 메뉴(이름 · 종류 · 삭제), 끝의 [＋] = 새 뷰. 탭 순서 드래그는 없다. */
+function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: string | null }) {
+  const msg = useMessages();
+  const actions = usePmActions();
+  const selectView = usePm((s) => s.selectView);
+  const setTrashOpen = usePm((s) => s.setTrashOpen);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ at: PmMenuAt; view: PmView } | null>(null);
+  const [addAt, setAddAt] = useState<PmMenuAt | null>(null);
+  const pick = (id: string) => {
+    selectView(project.id, id);
+    setTrashOpen(false);
+  };
+  const addView = (kind: PmViewKind) => {
+    const view: PmView = {
+      id: crypto.randomUUID(),
+      name: pmNextViewName(msg.pm.views.kindNames[kind], project.views.map((v) => v.name)),
+      kind,
+      config: pmDefaultViewConfig(),
+    };
+    void actions.saveView(project.id, view);
+    pick(view.id);
+  };
+  const removeView = (v: PmView) =>
+    useUi.getState().askConfirm({
+      title: msg.pm.views.deleteTitle,
+      message: msg.pm.views.deleteMessage(v.name),
+      confirmLabel: msg.pm.views.deleteConfirm,
+      danger: true,
+      onConfirm: () => void actions.deleteView(project.id, v.id),
+    });
+
+  return (
+    <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto">
+      {project.views.map((v) =>
+        v.id === renamingId ? (
+          <PmInlineTitle
+            key={v.id}
+            initial={v.name}
+            className="h-6 w-28 shrink-0 rounded border border-accent bg-raised px-1.5 text-[12px] text-fg outline-none"
+            onDone={(next) => {
+              setRenamingId(null);
+              if (next !== null && next !== v.name) void actions.saveView(project.id, { ...v, name: next });
+            }}
+          />
+        ) : (
+          <button
+            key={v.id}
+            data-gpv="pm-view-tab"
+            data-pm-view-id={v.id}
+            onClick={() => pick(v.id)}
+            onDoubleClick={() => setRenamingId(v.id)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setMenu({ at: { x: e.clientX, y: e.clientY }, view: v });
+            }}
+            title={msg.pm.views.tabHint}
+            className={`flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-[12px] ${
+              v.id === selectedId ? "bg-selection font-semibold text-accent" : "text-fg-dim hover:bg-raised hover:text-fg"
+            }`}
+          >
+            {v.kind === "board" ? <Kanban size={12} /> : <List size={12} />}
+            {v.name}
+          </button>
+        ),
+      )}
+      <button
+        data-gpv="pm-view-add"
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setAddAt({ x: r.left, y: r.bottom + 4 });
+        }}
+        title={msg.pm.views.add}
+        aria-label={msg.pm.views.add}
+        className="shrink-0 rounded p-1 text-fg-dim hover:bg-raised hover:text-fg"
+      >
+        <Plus size={13} />
+      </button>
+
+      {addAt && (
+        <PmMenu at={addAt} onClose={() => setAddAt(null)}>
+          {PM_ADDABLE_VIEW_KINDS.map((k) => (
+            <PmMenuItem
+              key={k}
+              onClick={() => {
+                setAddAt(null);
+                addView(k);
+              }}
+            >
+              {k === "board" ? <Kanban size={13} /> : <List size={13} />} {msg.pm.views.kindNames[k]}
+            </PmMenuItem>
+          ))}
+        </PmMenu>
+      )}
+      {menu && (
+        <PmMenu at={menu.at} onClose={() => setMenu(null)}>
+          <PmMenuItem onClick={() => (setMenu(null), setRenamingId(menu.view.id))}>
+            <Pencil size={13} /> {msg.pm.views.rename}
+          </PmMenuItem>
+          {menu.view.kind !== "list" && (
+            <PmMenuItem
+              onClick={() => (setMenu(null), void actions.saveView(project.id, { ...menu.view, kind: "list" }))}
+            >
+              <List size={13} /> {msg.pm.views.toList}
+            </PmMenuItem>
+          )}
+          {menu.view.kind !== "board" && (
+            <PmMenuItem
+              onClick={() => (setMenu(null), void actions.saveView(project.id, { ...menu.view, kind: "board" }))}
+            >
+              <Kanban size={13} /> {msg.pm.views.toBoard}
+            </PmMenuItem>
+          )}
+          <div className="my-1 border-t border-edge" />
+          <PmMenuItem
+            danger
+            disabled={project.views.length <= 1}
+            title={project.views.length <= 1 ? msg.pm.views.lastViewLocked : undefined}
+            onClick={() => (setMenu(null), removeView(menu.view))}
+          >
+            <Trash2 size={13} /> {msg.pm.views.delete}
+          </PmMenuItem>
+        </PmMenu>
+      )}
+    </div>
   );
 }

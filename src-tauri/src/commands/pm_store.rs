@@ -1376,6 +1376,47 @@ pub fn pm_delete_comment(p: &mut PmProject, task_id: &str, comment_id: &str) -> 
     Ok(Vec::new())
 }
 
+// ───────────────────────── 뷰 ─────────────────────────
+
+/// 뷰는 "보는 방식"이라 이력을 남기지 않는다. IPC 입력이므로 크기를 막는다 — 파일이 부풀면 모든 변경이 느려진다.
+fn pm_validate_view(project_id: &str, v: &PmView) -> Result<String, IpcError> {
+    pm_validate_id(&v.id)?;
+    let name = v.name.trim();
+    if !(1..=PM_NAME_MAX).contains(&name.chars().count()) {
+        return Err(pm_bad_input(text_pm::view_name_length(project_id, &v.id)));
+    }
+    let c = &v.config;
+    let ok = c.filter.rules.len() <= 50
+        && c.filter.rules.iter().all(|r| r.value.len() <= 50 && r.value.iter().all(|s| s.chars().count() <= 200))
+        && c.sort.len() <= 5
+        && c.columns.len() <= 30;
+    if !ok {
+        return Err(pm_bad_input(text_pm::view_too_large(project_id, &v.id)));
+    }
+    Ok(name.to_string())
+}
+
+pub fn pm_save_view(p: &mut PmProject, view: &PmView) -> Result<Vec<PmActivity>, IpcError> {
+    let name = pm_validate_view(&p.id, view)?;
+    let next = PmView { name, ..view.clone() };
+    match p.views.iter().position(|v| v.id == next.id) {
+        Some(i) => p.views[i] = next,
+        None => p.views.push(next),
+    }
+    Ok(Vec::new())
+}
+
+pub fn pm_delete_view(p: &mut PmProject, view_id: &str) -> Result<Vec<PmActivity>, IpcError> {
+    let Some(i) = p.views.iter().position(|v| v.id == view_id) else {
+        return Err(pm_not_found(text_pm::view_not_found(&p.id, view_id)));
+    };
+    if p.views.len() == 1 {
+        return Err(pm_bad_input(text_pm::view_last(&p.id, view_id)));
+    }
+    p.views.remove(i);
+    Ok(Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1783,5 +1824,98 @@ mod tests {
         }
         println!("[pm] 작업 2000개 · 파일 {bytes} 바이트 · 변경 1회(읽기+적용+저장) {times:?}");
         assert!(times.iter().all(|t| t.as_secs_f64() < 2.0), "{times:?}");
+    }
+    fn view(id: &str, name: &str) -> PmView {
+        PmView { id: id.into(), name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn pm_view_save_adds_then_replaces_in_place() {
+        let (_tmp, dir) = setup(&[]);
+        let save = |v: PmView| pm_mutate_project_at(&dir, "p1", utc(NOW), |p, _| pm_save_view(p, &v)).unwrap().0;
+        let p = save(view("v2", "  보드  "));
+        assert_eq!((p.views.len(), p.views[1].id.as_str(), p.views[1].name.as_str()), (2, "v2", "보드"));
+        let first = p.views[0].id.clone();
+        let p = save(PmView { name: "첫째".into(), id: first.clone(), ..p.views[0].clone() });
+        assert_eq!((p.views.len(), p.views[0].name.as_str(), p.views[1].id.as_str()), (2, "첫째", "v2"));
+        assert_eq!(load(&dir), p);
+    }
+
+    #[test]
+    fn pm_view_delete_rejects_last_and_unknown() {
+        let (_tmp, dir) = setup(&[]);
+        let first = load(&dir).views[0].id.clone();
+        let del = |id: &str| pm_mutate_project_at(&dir, "p1", utc(NOW), |p, _| pm_delete_view(p, id)).map(|(p, _)| p);
+        assert_eq!(del(&first).unwrap_err().code, ErrorCode::Io);
+        assert_eq!(del("nope").unwrap_err().code, ErrorCode::NotFound);
+        assert!(del("nope").unwrap_err().message.contains("p1"));
+        pm_mutate_project_at(&dir, "p1", utc(NOW), |p, _| pm_save_view(p, &view("v2", "B"))).unwrap();
+        let p = del(&first).unwrap();
+        assert_eq!(p.views.len(), 1);
+        assert_eq!(p.views[0].id, "v2");
+    }
+
+    #[test]
+    fn pm_view_save_validates_input() {
+        let (_tmp, dir) = setup(&[]);
+        let mut p = load(&dir);
+        let long = "x".repeat(201);
+        let mut v = view("v2", "ok");
+        assert!(pm_save_view(&mut p, &v).is_ok());
+        for bad in [view("a/b", "x"), view("v3", "   "), view("v3", &"가".repeat(101))] {
+            assert!(pm_save_view(&mut p, &bad).is_err());
+        }
+        v.config.filter.rules = vec![PmFilterRule { value: vec![long], ..Default::default() }];
+        assert!(pm_save_view(&mut p, &v).unwrap_err().message.contains("v2"));
+        v.config.filter.rules = vec![PmFilterRule::default(); 51];
+        assert!(pm_save_view(&mut p, &v).is_err());
+        v.config.filter.rules = vec![PmFilterRule { value: vec!["a".into(); 51], ..Default::default() }];
+        assert!(pm_save_view(&mut p, &v).is_err());
+        v.config.filter.rules.clear();
+        v.config.sort = vec![PmViewSort::default(); 6];
+        assert!(pm_save_view(&mut p, &v).is_err());
+        v.config.sort.clear();
+        v.config.columns = vec![PmViewColumn::default(); 31];
+        assert!(pm_save_view(&mut p, &v).is_err());
+        v.config.columns = vec![PmViewColumn::default(); 30];
+        assert!(pm_save_view(&mut p, &v).is_ok());
+    }
+
+    #[test]
+    fn pm_label_removal_strips_task_references() {
+        let (_tmp, dir) = setup(&[("t1", None)]);
+        let lab = |id: &str| PmLabel { id: id.into(), name: id.into(), color: "#111".into() };
+        let apply = |c: PmProjectChange| {
+            pm_mutate_project_at(&dir, "p1", utc(NOW), |p, now| pm_apply_project_changes(p, &[c], &HashSet::new(), PmActor::User, now)).unwrap().0
+        };
+        apply(PmProjectChange::Tags(vec![lab("a"), lab("b")]));
+        apply(PmProjectChange::Members(vec![lab("m1"), lab("m2")]));
+        change(&dir, &["t1"], vec![PmTaskChange::Tags(ids(&["a", "b"])), PmTaskChange::Assignees(ids(&["m1", "m2"]))]).unwrap();
+        apply(PmProjectChange::Tags(vec![lab("b")]));
+        let p = apply(PmProjectChange::Members(vec![lab("m2")]));
+        assert_eq!((task(&p, "t1").tag_ids.clone(), task(&p, "t1").assignee_ids.clone()), (ids(&["b"]), ids(&["m2"])));
+    }
+
+    #[test]
+    fn pm_status_kind_change_in_place_fixes_closed_at() {
+        let (_tmp, dir) = setup(&[("t1", None), ("t2", None)]);
+        change(&dir, &["t1"], vec![PmTaskChange::Status("done".into())]).unwrap();
+        let set_kind = |id: &str, kind| {
+            pm_mutate_project_at(&dir, "p1", utc(NOW), |p, now| {
+                let mut s = p.statuses.clone();
+                s.iter_mut().find(|x| x.id == id).unwrap().kind = kind;
+                pm_apply_project_changes(p, &[PmProjectChange::Statuses(PmStatusesChange { statuses: s, remap: HashMap::new() })], &HashSet::new(), PmActor::User, now)
+            })
+        };
+        // done 종류가 하나도 안 남으면 거절 — 새 done 을 먼저 만든 뒤 옛 done 을 active 로 바꾼다.
+        assert!(set_kind("done", PmStatusKind::Active).is_err());
+        pm_mutate_project_at(&dir, "p1", utc(NOW), |p, now| {
+            let mut s = p.statuses.clone();
+            s.push(PmStatus { id: "ship".into(), name: "Ship".into(), color: "#000".into(), kind: PmStatusKind::Done });
+            pm_apply_project_changes(p, &[PmProjectChange::Statuses(PmStatusesChange { statuses: s, remap: HashMap::new() })], &HashSet::new(), PmActor::User, now)
+        })
+        .unwrap();
+        let p = set_kind("done", PmStatusKind::Active).unwrap().0;
+        assert_eq!(task(&p, "t1").closed_at, None);
     }
 }

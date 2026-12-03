@@ -213,3 +213,15 @@ pub fn pm_delete_comment(
         super::pm_store::pm_delete_comment(p, &task_id, &comment_id)
     })
 }
+
+// ───────────────────────── 뷰 ─────────────────────────
+
+#[tauri::command(async)]
+pub fn pm_save_view(app: AppHandle, window: tauri::Window, project_id: String, view: PmView) -> Result<PmProject, IpcError> {
+    pm_mutate(&app, PmActor::User, window.label(), &project_id, |p, _actor, _now| super::pm_store::pm_save_view(p, &view))
+}
+
+#[tauri::command(async)]
+pub fn pm_delete_view(app: AppHandle, window: tauri::Window, project_id: String, view_id: String) -> Result<PmProject, IpcError> {
+    pm_mutate(&app, PmActor::User, window.label(), &project_id, |p, _actor, _now| super::pm_store::pm_delete_view(p, &view_id))
+}
