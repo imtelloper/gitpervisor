@@ -117,11 +117,24 @@ fn assistant_model(line: &str) -> Option<(String, Option<String>)> {
 fn ultra_marker(line: &str) -> Option<bool> {
     if line.contains(r#""type":"ultra_effort_enter""#) {
         Some(true)
-    } else if line.contains(r#""type":"ultra_effort_exit""#) {
+    } else if line.contains(r#""type":"ultra_effort_exit""#) || effort_command_turned_ultra_off(line) {
         Some(false)
     } else {
         None
     }
+}
+
+/// `/effort` 로 끄면 Claude Code(2.1.335 실측)는 `ultra_effort_exit` 없이 명령 출력 줄 하나만 남긴다 — 이걸 못 읽어 settings
+/// 시드(`"ultracode": true`)로 돌아가 칩에 ultracode 가 계속 떴다(2026-12-03 사용자 지적). `<`·글자는 JSON 에서 이스케이프되지
+/// 않아 도구 출력에 같은 글이 섞일 수 있다 — 본문이 **문자열**인 user 줄(명령 출력의 꼴)만 센다(도구 결과는 배열이다).
+fn effort_command_turned_ultra_off(line: &str) -> bool {
+    if !line.contains("<local-command-stdout>Ultracode off") {
+        return false;
+    }
+    serde_json::from_str::<Value>(line).ok().is_some_and(|v| {
+        v["type"] == "user"
+            && v["message"]["content"].as_str().is_some_and(|c| c.starts_with("<local-command-stdout>Ultracode off"))
+    })
 }
 
 fn term_model(model_id: String, effort: Option<String>, ultracode: bool) -> AgentTermModel {
@@ -180,6 +193,25 @@ mod tests {
         let m = read_tail(&p, true).unwrap();
         assert_eq!((m.effort.as_deref(), m.ultracode), (Some("high"), true));
         assert!(!read_tail(&p, false).unwrap().ultracode);
+    }
+
+    #[test]
+    fn claude_term_model_effort_command_turns_ultracode_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        let off = r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Ultracode off. Effort stays high.</local-command-stdout>"}}"#;
+        let model = r#"{"type":"assistant","message":{"model":"claude-opus-5-5"},"effort":"high"}"#;
+        // settings 시드가 켜져 있어도 /effort 로 끈 줄이 이긴다.
+        std::fs::write(&p, format!("{off}\n{model}\n")).unwrap();
+        assert!(!read_tail(&p, true).unwrap().ultracode);
+        // 끈 뒤 다시 켜면 켜짐.
+        let on = r#"{"type":"attachment","attachment":{"type":"ultra_effort_enter"}}"#;
+        std::fs::write(&p, format!("{off}\n{on}\n{model}\n")).unwrap();
+        assert!(read_tail(&p, false).unwrap().ultracode);
+        // 도구 결과(배열 본문)에 같은 글이 섞여도 끈 것으로 치지 않는다.
+        let tool = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"<local-command-stdout>Ultracode off. Effort stays high.</local-command-stdout>"}]}}"#;
+        std::fs::write(&p, format!("{tool}\n{model}\n")).unwrap();
+        assert!(read_tail(&p, true).unwrap().ultracode);
     }
 
     #[test]
