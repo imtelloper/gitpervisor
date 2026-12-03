@@ -3,6 +3,7 @@
 // 보이지 않는 탭은 입력을 보내지 않는다(키가 엉뚱한 PC 로 가면 안 된다): 입력 수집은 보이는 탭에만 걸리고, 숨은 탭의 canvas 는
 // display:none 이라 포커스도 받지 못한다. 숨은 탭은 호스트에 일시정지를 건다 — 그리지 않을 화면을 상대 PC 가 캡쳐 · 인코딩하지
 // 않게. 다시 보이면 resume 이 새 캡쳐 run 을 키프레임부터 연다.
+import { info as logInfo } from "@tauri-apps/plugin-log";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -15,6 +16,7 @@ import {
   planRemoteVideoRecovery,
   probeRemoteVideoDecoder,
   RemoteVideoCanvasDecoder,
+  type RemoteVideoStats,
 } from "../../lib/remote-video-decoder";
 import {
   applyRemoteViewerLinkMessage,
@@ -67,6 +69,7 @@ export function RemoteViewerSession({
   const [attempt, setAttempt] = useState(0);
   const [view, setView] = useState<RemoteViewerSessionView>(REMOTE_VIEWER_SESSION_START);
   const [userPaused, setUserPaused] = useState(false);
+  const [videoStats, setVideoStats] = useState<RemoteVideoStats | null>(null);
   // 클립보드 공유(§7.7) — 기본 켜짐, 이 탭이 사는 동안만(저장하지 않는다). 다시 접속해도 그대로다.
   const [clipboardSync, setClipboardSync] = useState(true);
   const [windowHidden, setWindowHidden] = useState(() => document.visibilityState === "hidden");
@@ -109,7 +112,10 @@ export function RemoteViewerSession({
     let live = true;
     let recoveryAtMs: number[] = [];
     setView(REMOTE_VIEWER_SESSION_START);
+    setVideoStats(null);
     setUserPaused(false);
+    // 앱 로그에도 10초마다 한 줄 — 사용자가 "느리다"고 할 때 숫자를 로그로 본다(설치본 WebView 에는 콘솔이 없다).
+    let statsLoggedAtMs = 0;
     pauseSentRef.current = false;
 
     const endSession = (reason: RemoteViewerEndReason, tellRust: boolean) => {
@@ -141,6 +147,17 @@ export function RemoteViewerSession({
           if (pauseSentRef.current) return;
           void enqueueRemoteViewerCommand("pause", () => ipc.remoteViewerPause(sessionId));
           void enqueueRemoteViewerCommand("resume", () => ipc.remoteViewerResume(sessionId));
+        },
+        onStats: (stats) => {
+          setVideoStats(stats);
+          const nowMs = performance.now();
+          if (stats.fps > 0 && nowMs - statsLoggedAtMs >= 10_000) {
+            statsLoggedAtMs = nowMs;
+            const size = stats.size ? `${stats.size.width}x${stats.size.height}` : "none";
+            void logInfo(
+              `[remote-viewer] session #${sessionId} video: ${stats.fps.toFixed(1)} fps, ${Math.round(stats.kbps)} kbps, ${size}, decode ${stats.decodeMs?.toFixed(1) ?? "-"} ms, lag +${stats.lagMs?.toFixed(0) ?? "-"} ms`,
+            );
+          }
         },
         onFatal: (reason, detail) => {
           console.warn(`[remote-viewer] session #${sessionId}: video cannot continue (${reason}): ${detail}`);
@@ -253,6 +270,7 @@ export function RemoteViewerSession({
         createPortal(
           <RemoteViewerSessionControls
             view={view}
+            videoStats={connected ? videoStats : null}
             userPaused={userPaused}
             onTogglePause={() => setUserPaused((p) => !p)}
             onToggleHangul={

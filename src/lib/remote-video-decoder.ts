@@ -164,7 +164,85 @@ export class RemoteVideoPendingBytes {
   oldestSubmittedAtMs(): number | null {
     return this.entries[0]?.submittedAtMs ?? null;
   }
+
+  submittedAtMsOf(timestampUs: number): number | null {
+    return this.entries.find((entry) => entry.timestampUs === timestampUs)?.submittedAtMs ?? null;
+  }
 }
+
+/** 뷰어 툴바의 측정 한 줄(2026-12-03 — "AnyDesk 보다 느리다"를 어디서 막히는지로 가르려고). 1초 묶음. */
+export interface RemoteVideoStats {
+  /** 그린 장 수/초. 화면이 멈춰 있으면 호스트가 장을 안 내므로 0 에 가깝다 — 움직이는 동안의 값을 본다. */
+  fps: number;
+  /** 받은 영상 바이트(kbit/s). */
+  kbps: number;
+  /** 그리고 있는 영상의 크기 — 호스트가 품질 단을 내리면 작아진다. 아직 못 그렸으면 null. */
+  size: { width: number; height: number } | null;
+  /** 디코더에 넣고 그리기까지의 평균(ms). */
+  decodeMs: number | null;
+  /**
+   * 밀림 — 이 run 에서 가장 빨랐던 장보다 몇 ms 늦게 그렸나(묶음 안의 최댓값). 호스트 캡쳐 시각(ts) 기준이라 인코딩 대기 · 송신 대기 ·
+   * 망 · 디코드가 다 들어간다. 두 PC 시계를 맞추지 않으므로 절대 지연이 아니라 "가장 좋았을 때보다 얼마나 더"다.
+   */
+  lagMs: number | null;
+}
+
+/** `RemoteVideoStats` 를 모으는 순수 장부 — 시각은 부르는 쪽이 넣는다(시험할 수 있게). */
+export class RemoteVideoStatsWindow {
+  private windowStartMs: number;
+  private drawn = 0;
+  private bytes = 0;
+  private decodeTotalMs = 0;
+  private decodeSamples = 0;
+  private lagMaxMs: number | null = null;
+  private runMinOffsetMs: number | null = null;
+
+  constructor(nowMs: number) {
+    this.windowStartMs = nowMs;
+  }
+
+  /** 새 캡쳐 run — 타임스탬프가 0 근처에서 다시 시작하므로 기준을 버린다. */
+  onRunStart(): void {
+    this.runMinOffsetMs = null;
+  }
+
+  onSubmit(bytes: number): void {
+    this.bytes += bytes;
+  }
+
+  onDraw(nowMs: number, tsMs: number, submittedAtMs: number | null): void {
+    this.drawn += 1;
+    if (submittedAtMs !== null) {
+      this.decodeTotalMs += nowMs - submittedAtMs;
+      this.decodeSamples += 1;
+    }
+    const offset = nowMs - tsMs;
+    this.runMinOffsetMs = this.runMinOffsetMs === null ? offset : Math.min(this.runMinOffsetMs, offset);
+    const lag = offset - this.runMinOffsetMs;
+    this.lagMaxMs = this.lagMaxMs === null ? lag : Math.max(this.lagMaxMs, lag);
+  }
+
+  take(nowMs: number, size: { width: number; height: number } | null): RemoteVideoStats {
+    const seconds = Math.max(nowMs - this.windowStartMs, 1) / 1000;
+    const stats: RemoteVideoStats = {
+      fps: this.drawn / seconds,
+      kbps: (this.bytes * 8) / seconds / 1000,
+      size,
+      decodeMs: this.decodeSamples > 0 ? this.decodeTotalMs / this.decodeSamples : null,
+      lagMs: this.lagMaxMs,
+    };
+    this.windowStartMs = nowMs;
+    this.drawn = 0;
+    this.bytes = 0;
+    this.decodeTotalMs = 0;
+    this.decodeSamples = 0;
+    this.lagMaxMs = null;
+    return stats;
+  }
+}
+
+/** 툴바 측정을 내는 주기. */
+const REMOTE_VIDEO_STATS_INTERVAL_MS = 1_000;
 
 /** coded 크기에 주는 여유 — 디코더는 매크로블록 정렬 몫을 더한 버퍼를 잡는다(소프트웨어 디코드의 codedHeight 는 1440p 에서 1442 다). */
 const REMOTE_VIDEO_CODED_SIZE_SLACK = 64;
@@ -213,6 +291,8 @@ export interface RemoteVideoCanvasDecoderHooks {
   onNeedsNewRun(why: string): void;
   /** 이 접속은 계속할 수 없다. */
   onFatal(reason: "decoderUnsupported" | "protocolViolation", detail: string): void;
+  /** 1초마다 툴바 측정 한 줄. */
+  onStats(stats: RemoteVideoStats): void;
 }
 
 /** 접속 한 번에 하나 만든다. `stop()` 뒤에는 훅을 부르지 않는다. */
@@ -236,6 +316,8 @@ export class RemoteVideoCanvasDecoder {
   private lastOutputAtMs = 0;
   private hasDrawn = false;
   private stopped = false;
+  private readonly stats = new RemoteVideoStatsWindow(performance.now());
+  private statsDueAtMs = performance.now() + REMOTE_VIDEO_STATS_INTERVAL_MS;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -266,6 +348,7 @@ export class RemoteVideoCanvasDecoder {
     this.runFirstTsMs = null;
     this.newestSubmittedTsMs = null;
     this.runLastDrawnTsMs = null;
+    this.stats.onRunStart();
     const avcc = decodeRemoteAvccBase64(header.avcc);
     const codec = avcc ? remoteAvcCodecString(avcc) : null;
     if (!avcc || !codec) {
@@ -297,6 +380,7 @@ export class RemoteVideoCanvasDecoder {
   /** 영상 프레임 하나. `messageBytes` = 그 Channel 메시지 전체의 바이트 수(Rust 가 센 것과 같은 단위). */
   submitVideoFrame(keyframe: boolean, tsMs: number, avcc: Uint8Array, messageBytes: number): void {
     if (this.stopped) return;
+    this.stats.onSubmit(messageBytes);
     const decoder = this.decoder;
     // 디코더가 없거나(머리 전 · 오류 뒤 새 run 을 기다리는 중) 키프레임 전의 델타는 풀 수 없다 — 버리되 바이트는 돌려준다.
     if (!decoder || (this.awaitingKeyframe && !keyframe)) {
@@ -360,6 +444,7 @@ export class RemoteVideoCanvasDecoder {
       this.runLastDrawnTsMs = tsMs;
       if (this.runId !== null) this.lastDrawn = { runId: this.runId, tsMs };
       this.lastOutputAtMs = performance.now();
+      this.stats.onDraw(this.lastOutputAtMs, tsMs, this.pending.submittedAtMsOf(frame.timestamp));
       this.doneBytes += this.pending.settleThrough(frame.timestamp);
     } finally {
       frame.close();
@@ -393,6 +478,11 @@ export class RemoteVideoCanvasDecoder {
   }
 
   private onInterval(): void {
+    const nowMs = performance.now();
+    if (nowMs >= this.statsDueAtMs) {
+      this.statsDueAtMs = nowMs + REMOTE_VIDEO_STATS_INTERVAL_MS;
+      this.hooks.onStats(this.stats.take(nowMs, this.drawnVideoSize()));
+    }
     if (this.doneBytes > 0) {
       const bytes = this.doneBytes;
       this.doneBytes = 0;

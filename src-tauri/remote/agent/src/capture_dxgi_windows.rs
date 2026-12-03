@@ -674,7 +674,11 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
     let frame_interval = Duration::from_secs(1) / request.fps;
     let started = Instant::now();
     let (mut earliest, mut last_ts_ms, mut next_slot) = (started, None::<u32>, 0);
+    let mut stats = crate::native_capture::CaptureLoopStats::new(started);
     loop {
+        if let Some(line) = stats.report_if_due(Instant::now()) {
+            agent_log!("capture: {line}");
+        }
         // MFT 는 한 번에 한 장만 받는다(출력 뒤에야 다음 입력을 청한다 — §8). 기다리는 동안 Desktop Duplication 이 갱신을 모아 두므로,
         // 청한 뒤에 잡는 그림이 곧 "가장 새 그림"이다.
         encoder.wait_for_input_request()?;
@@ -690,11 +694,15 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
         let captured_ms = started.elapsed().as_millis() as u32;
         let ts_ms = last_ts_ms.map_or(captured_ms, |last| captured_ms.max(last.wrapping_add(1)));
         last_ts_ms = Some(ts_ms);
+        let capture_started = Instant::now();
         duplication.compose()?;
         let (texture, view) = &ring[next_slot];
         next_slot = (next_slot + 1) % ring.len();
         processor.convert(view)?;
+        let encode_started = Instant::now();
         encoder.encode_texture(texture, ts_ms)?;
+        // 하드웨어 인코더는 출력을 직접 stdout 에 쓴다 — 바이트 수는 여기서 모른다.
+        stats.on_frame(encode_started - capture_started, encode_started.elapsed(), None);
         // 한 장이 간격보다 오래 걸려도 밀린 장을 몰아 내지 않는다 — 낸 시각부터 다시 센다.
         earliest = Instant::now() + frame_interval;
     }
