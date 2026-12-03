@@ -437,10 +437,8 @@ export function ReportButton({ className }: { className?: string }) {
 export function GlobalMemoButton({ className }: { className?: string }) {
   const msg = useMessages();
   const btnRef = useRef<HTMLButtonElement>(null);
-  // 타이틀바 우측 버튼이라 좌측 기준(left)이면 팝오버가 창 밖으로 잘린다 — 우측 모서리 정렬
-  const [anchor, setAnchor] = useState<{ right: number; top: number } | null>(
-    null,
-  );
+  // 팝오버는 가로 가운데에 뜨므로 버튼에서는 높이만 가져간다.
+  const [anchor, setAnchor] = useState<{ top: number } | null>(null);
   // 닫기는 팝오버가 심어 주는 close로만 한다 — setAnchor(null)로 직접 끄면 미저장 메모가
   // flush 없이 사라진다(디바운스 500ms 안의 입력 + 빈 초안 정리).
   const closeRef = useRef<(() => void) | null>(null);
@@ -453,7 +451,7 @@ export function GlobalMemoButton({ className }: { className?: string }) {
       return;
     }
     const r = btnRef.current?.getBoundingClientRect();
-    if (r) setAnchor({ right: window.innerWidth - r.right, top: r.bottom + 6 });
+    if (r) setAnchor({ top: r.bottom + 6 });
   };
 
   return (

@@ -4,6 +4,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDownUp,
   ArrowUpToLine,
+  Bot,
+  Code2,
   Copy,
   Download,
   FolderOpen,
@@ -18,6 +20,7 @@ import {
   Plus,
   RefreshCw,
   Settings as SettingsIcon,
+  Sparkles,
   StickyNote,
   Tag,
   Tags,
@@ -28,6 +31,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
+import { openTerminalWith, type TerminalAgent, useStartAgent } from "../../lib/agent-launch";
 import { openLogWindow } from "../../lib/floating";
 import type { OpenTarget, Project } from "../../lib/ipc";
 import { errorMessage, ipc } from "../../lib/ipc";
@@ -401,6 +405,14 @@ export function ProjectList() {
     setMenu(null);
   }
 
+  // 모아보기 칩 메뉴와 같은 네 가지 — 선택 프로젝트를 그쪽으로 옮겨야 새 탭이 바로 보인다.
+  const startAgent = useStartAgent();
+  function handleNewSession(project: Project, agent: TerminalAgent | null) {
+    setMenu(null);
+    selectProject(project.id);
+    openTerminalWith(project.id, agent);
+  }
+
   function handleMemo(project: Project) {
     selectProject(project.id); // memoOpen 초기화됨 → 아래서 다시 연다
     useUi.getState().setMemoOpen(true);
@@ -618,13 +630,34 @@ export function ProjectList() {
         <div
           className="fixed z-50 min-w-44 rounded-md border border-edge bg-panel py-1 text-[13px] shadow-xl"
           style={{
-            left: Math.min(menu.x, window.innerWidth - 190),
+            left: Math.min(menu.x, window.innerWidth - 320), // 세션 열기 항목이 프로젝트 이름을 담아 길다
             // 항목이 늘면 이 상수도 같이 늘려야 한다 — 안 그러면 마지막 항목이 화면 밖으로 나간다
-            // (항목 하나 ≈ 30px · 지금 13~14개 + 구분선 3개).
-            top: Math.min(menu.y, window.innerHeight - 400),
+            // (항목 하나 ≈ 30px · 지금 17~18개 + 구분선 4개).
+            top: Math.max(8, Math.min(menu.y, window.innerHeight - 540)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
+          <MenuItem
+            icon={Terminal}
+            label={msg.app.aggregate.newTerminalIn(menu.project.name)}
+            onClick={() => handleNewSession(menu.project, startAgent)}
+          />
+          <MenuItem
+            icon={Sparkles}
+            label={msg.app.aggregate.claudeSessionIn(menu.project.name)}
+            onClick={() => handleNewSession(menu.project, "claude")}
+          />
+          <MenuItem
+            icon={Code2}
+            label={msg.app.aggregate.codexSessionIn(menu.project.name)}
+            onClick={() => handleNewSession(menu.project, "codex")}
+          />
+          <MenuItem
+            icon={Bot}
+            label={msg.app.aggregate.openCodeSessionIn(menu.project.name)}
+            onClick={() => handleNewSession(menu.project, "opencode")}
+          />
+          <div className="my-1 border-t border-edge" />
           <MenuItem
             icon={Download}
             label="git pull"

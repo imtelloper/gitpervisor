@@ -86,8 +86,9 @@ export function usePanelHeight(storageKey: string, initial: number, min: number)
 /**
  * 드래그로 조절 가능한 박스 크기(폭·높이). localStorage에 JSON으로 영속한다.
  *
- * 델타가 `usePanelWidth`와 반대인 이유: 이 훅을 쓰는 팝오버는 **우상단 앵커**(right/top 고정)라
- * 왼쪽·아래로 끌어야 커진다. 최대는 클램프하지 않는다 — 호출부의 인라인 maxWidth/maxHeight가
+ * 델타가 `usePanelWidth`와 반대인 이유: 이 훅을 쓰는 팝오버는 **가로 가운데·위 고정**이라
+ * 왼쪽·아래로 끌어야 커진다. 가운데 정렬이라 폭은 양쪽으로 함께 늘어난다 — 끈 거리의 2배를 더해야
+ * 왼쪽 모서리가 마우스를 따라온다. 최대는 클램프하지 않는다 — 호출부의 인라인 maxWidth/maxHeight가
  * 이미 창 크기로 자른다.
  */
 export function useDragSize(
@@ -117,7 +118,7 @@ export function useDragSize(
     const start = size;
     const onMove = (ev: MouseEvent) => {
       const w =
-        axis === "y" ? start.w : Math.max(min.w, start.w + startX - ev.clientX);
+        axis === "y" ? start.w : Math.max(min.w, start.w + 2 * (startX - ev.clientX));
       const h =
         axis === "x" ? start.h : Math.max(min.h, start.h + ev.clientY - startY);
       setSize({ w, h });

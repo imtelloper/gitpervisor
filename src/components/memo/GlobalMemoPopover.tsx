@@ -13,16 +13,16 @@ const MEMO_TAB_KEY = "gp:memo-tab";
 /**
  * 타이틀바 "메모장" 팝오버 — 프로젝트와 무관한 전역 메모(예약 키 하나에 몰아 저장).
  *
- * 버튼 rect 기준 fixed + 투명 백드롭 패턴(AggregateTerminals의 NewCellButton과 같다):
- * 타이틀바는 h-8이라 그 안에 두면 잘리고, 우측 끝 버튼이라 left 기준이면 창 밖으로 나간다.
+ * fixed + 투명 백드롭 패턴(AggregateTerminals의 NewCellButton과 같다): 타이틀바는 h-8이라 그 안에 두면
+ * 잘린다. 세로는 버튼 아래, 가로는 창 가운데 — 버튼 우측 정렬이면 넓힐수록 왼쪽으로만 자라 화면 한쪽에 몰렸다.
  */
 export function GlobalMemoPopover({
   anchor,
   onClose,
   closeRef,
 }: {
-  /** 버튼의 getBoundingClientRect() 결과 — 이 아래에 붙인다 */
-  anchor: { right: number; top: number };
+  /** 버튼 rect 에서 구한 자리 — 이 높이 아래에 붙인다 */
+  anchor: { top: number };
   onClose: () => void;
   /** 부모(타이틀바 버튼)가 토글로 닫을 때 쓸 close를 심어 준다 — flush를 거치게 하기 위함. */
   closeRef?: React.RefObject<(() => void) | null>;
@@ -99,20 +99,16 @@ export function GlobalMemoPopover({
     <>
       <div className="fixed inset-0 z-40" onClick={close} />
       <div
-        // 좁은 창에서 화면 밖으로 나가지 않게 **앵커 오프셋을 뺀** 값으로 클램프한다.
-        // `max-w-[calc(100vw-24px)]` 같은 상수는 우측 고정 박스에 아무 소용이 없다 — 폭이
-        // 100vw보다 작아도 right 오프셋(≈384px, macOS 격리 배지가 뜨면 ≈480px)만큼 더 밀려
-        // 왼쪽이 잘린다. 최소 창폭이 1100(lib.rs min_inner_size)이라 실제로 잘린다.
-        //
         // cursor-auto·select-text: 이 팝오버는 타이틀바(<header> select-none cursor-default)
         // 안에 DOM으로 들어가 상속을 받는다 — 편집기에는 상속을 끊어 준다.
         className="fixed z-50 flex cursor-auto overflow-hidden rounded-lg border border-edge bg-panel shadow-xl select-text"
         style={{
-          right: anchor.right,
+          left: "50%",
+          transform: "translateX(-50%)",
           top: anchor.top,
           width: size.w,
           height: size.h,
-          maxWidth: `calc(100vw - ${anchor.right}px - 12px)`,
+          maxWidth: "calc(100vw - 24px)",
           maxHeight: `calc(100vh - ${anchor.top}px - 12px)`,
         }}
       >
@@ -127,7 +123,7 @@ export function GlobalMemoPopover({
         ) : (
           <TodoPanel headerLead={tabs} onClose={close} />
         )}
-        {/* 크기 조절 핸들 — 우상단 앵커라 자유 모서리는 좌하단이다(CellHandles의 좌우 미러).
+        {/* 크기 조절 핸들 — 좌·하·좌하단. 가운데 정렬이라 왼쪽을 끌면 오른쪽도 같이 넓어진다(useDragSize).
             stopPropagation: 드래그 시작이 백드롭 클릭(닫기)으로 새지 않게. */}
         <div
           onMouseDown={(e) => {
