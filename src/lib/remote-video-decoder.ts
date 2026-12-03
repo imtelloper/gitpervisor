@@ -306,28 +306,92 @@ export interface RemoteVideoCanvasDecoderHooks {
   onStats(stats: RemoteVideoStats): void;
 }
 
-/** 디코드된 프레임 한 장을 canvas 에 그리는 쪽 — canvas 크기는 부르는 쪽이 맞춰 둔다. */
+/** 디코드된 프레임 한 장을 canvas 에 그리는 쪽 — canvas 의 크기도 이쪽이 정한다(영상 크기는 디코더가 따로 쥔다). */
 interface RemoteVideoFramePainter {
   readonly kind: "webgl" | "2d";
   paint(frame: VideoFrame, width: number, height: number): void;
+  dispose(): void;
 }
 
+// 화면을 덮는 삼각형 하나. 텍스처 · 중간 버퍼는 첫 행이 그림의 맨 위다 — canvas 에 낼 때만 세로를 뒤집는다(flipY = 1).
 const REMOTE_VIDEO_GL_VERTEX_SHADER = `#version 300 es
+uniform float flipY;
 out vec2 uv;
 void main() {
-  // 화면을 덮는 삼각형 하나. 텍스처의 첫 행이 그림의 맨 위라 세로를 뒤집는다.
   vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-  uv = vec2(p.x, 1.0 - p.y);
+  uv = vec2(p.x, mix(p.y, 1.0 - p.y, flipY));
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }`;
+// 한 축의 Lanczos(a = 2) 재표본. 가로 → 세로 두 번 돈다(한 번에 하면 탭 수가 제곱이다). 줄일 때는 커널을 그만큼 넓혀(stretch)
+// 건너뛰는 화소가 없게 한다 — 안 넓히면 4K 의 1px 글자 획이 깜빡인다. highp: mediump(반정밀도)는 3840 화소 좌표를 가르지 못해
+// 화면 오른쪽 · 아래쪽이 뭉개진다(2026-12-03 — WebGL 로 바꾼 직후 "화질이 떨어졌다").
 const REMOTE_VIDEO_GL_FRAGMENT_SHADER = `#version 300 es
-precision mediump float;
-uniform sampler2D frame;
+precision highp float;
+uniform sampler2D src;
+uniform int lod;
+uniform ivec2 axis;
+uniform float stretch;
 in vec2 uv;
 out vec4 color;
+float lanczos2(float x) {
+  x = abs(x);
+  if (x < 0.0001) return 1.0;
+  if (x >= 2.0) return 0.0;
+  float px = 3.14159265358979 * x;
+  return 2.0 * sin(px) * sin(px * 0.5) / (px * px);
+}
 void main() {
-  color = vec4(texture(frame, uv).rgb, 1.0);
+  ivec2 size = textureSize(src, lod);
+  // 이 패스가 건드리지 않는 축은 원본과 출력의 크기가 같다 — 그 축은 화소 번호 그대로다.
+  ivec2 base = ivec2(floor(uv * vec2(size)));
+  float center = dot(uv * vec2(size) - 0.5, vec2(axis));
+  float radius = 2.0 * stretch;
+  int last = int(floor(center + radius));
+  vec4 sum = vec4(0.0);
+  float weights = 0.0;
+  for (int i = int(ceil(center - radius)); i <= last; i++) {
+    float w = lanczos2((float(i) - center) / stretch);
+    ivec2 at = clamp(base * (ivec2(1) - axis) + i * axis, ivec2(0), size - 1);
+    sum += texelFetch(src, at, lod) * w;
+    weights += w;
+  }
+  color = vec4(sum.rgb / weights, 1.0);
 }`;
+
+/** 한 축에서 커널을 넓히는 한도 — 이보다 더 줄일 때는 밉맵 단을 올려 그 단에서 다시 잰다(탭 수가 축마다 9개를 넘지 않는다). */
+const REMOTE_VIDEO_GL_MAX_STRETCH = 2;
+
+/**
+ * WebGL 화가의 배치 계산(순수) — 상자(부모 요소, CSS px)에 영상을 비율 그대로 넣었을 때 canvas 의 장치 화소 크기와 자리, 그리고
+ * 재표본의 원본으로 쓸 밉맵 단. canvas 를 화면 화소와 1:1 로 맞춰야 한다 — 안 맞추면 브라우저 합성기가 bilinear 로 한 번 더 줄여
+ * 직접 한 재표본이 소용없다. 상자가 없으면(숨은 탭) null.
+ */
+export function remoteVideoGlLayout(
+  boxCssWidth: number,
+  boxCssHeight: number,
+  devicePixelRatio: number,
+  videoWidth: number,
+  videoHeight: number,
+): { width: number; height: number; left: number; top: number; lod: number; sourceWidth: number; sourceHeight: number } | null {
+  const boxWidth = Math.round(boxCssWidth * devicePixelRatio);
+  const boxHeight = Math.round(boxCssHeight * devicePixelRatio);
+  if (boxWidth < 1 || boxHeight < 1 || videoWidth < 1 || videoHeight < 1) return null;
+  const scale = Math.min(boxWidth / videoWidth, boxHeight / videoHeight);
+  const width = Math.min(boxWidth, Math.max(1, Math.round(videoWidth * scale)));
+  const height = Math.min(boxHeight, Math.max(1, Math.round(videoHeight * scale)));
+  let lod = 0;
+  // 원본 단의 폭이 출력 폭의 MAX_STRETCH 배를 넘으면 한 단 올린다.
+  while (lod < 8 && Math.max(1, videoWidth >> lod) > width * REMOTE_VIDEO_GL_MAX_STRETCH) lod += 1;
+  return {
+    width,
+    height,
+    left: Math.floor((boxWidth - width) / 2),
+    top: Math.floor((boxHeight - height) / 2),
+    lod,
+    sourceWidth: Math.max(1, videoWidth >> lod),
+    sourceHeight: Math.max(1, videoHeight >> lod),
+  };
+}
 
 /**
  * WebGL 로 그린다 — 맥(WKWebView) 전용. WebKit 의 2D canvas `drawImage(VideoFrame)` 는 GPU 프로세스가 장마다 CPU 로 색 변환 · 복사한다:
@@ -344,10 +408,23 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
     preserveDrawingBuffer: true,
     powerPreference: "high-performance",
   });
-  if (!gl) return null;
-  // 컨텍스트를 잃으면(GPU 프로세스 재시작 · 절전 복귀) 프로그램 · 텍스처가 사라진다 — 되돌아오면 다시 만든다.
-  let ready = false;
-  const setUp = (): boolean => {
+  const parent = canvas.parentElement;
+  if (!gl || !parent) return null;
+
+  interface Resources {
+    program: WebGLProgram;
+    frameTexture: WebGLTexture;
+    middleTexture: WebGLTexture;
+    framebuffer: WebGLFramebuffer;
+    flipY: WebGLUniformLocation | null;
+    lod: WebGLUniformLocation | null;
+    axis: WebGLUniformLocation | null;
+    stretch: WebGLUniformLocation | null;
+    /** 중간 버퍼를 반정밀도 실수로 — Lanczos 의 음수 · 1 넘는 값이 첫 패스에서 잘리지 않는다. 못 쓰는 GPU 면 8비트로 내려간다. */
+    middleIsFloat: boolean;
+  }
+  // 컨텍스트를 잃으면(GPU 프로세스 재시작 · 절전 복귀) 전부 사라진다 — 되돌아오면 다시 만든다.
+  const setUp = (): Resources | null => {
     const compile = (type: number, source: string) => {
       const shader = gl.createShader(type);
       if (!shader) return null;
@@ -358,52 +435,172 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
     const program = gl.createProgram();
     const vertex = compile(gl.VERTEX_SHADER, REMOTE_VIDEO_GL_VERTEX_SHADER);
     const fragment = compile(gl.FRAGMENT_SHADER, REMOTE_VIDEO_GL_FRAGMENT_SHADER);
-    const texture = gl.createTexture();
-    if (!program || !vertex || !fragment || !texture) return false;
+    const frameTexture = gl.createTexture();
+    const middleTexture = gl.createTexture();
+    const framebuffer = gl.createFramebuffer();
+    if (!program || !vertex || !fragment || !frameTexture || !middleTexture || !framebuffer) return null;
     gl.attachShader(program, vertex);
     gl.attachShader(program, fragment);
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      console.warn(`[remote-viewer] WebGL program did not link: ${gl.getProgramInfoLog(program) ?? ""}`);
-      return false;
+      console.warn(
+        `[remote-viewer] WebGL program did not link: ${gl.getProgramInfoLog(program) ?? ""} ${gl.getShaderInfoLog(fragment) ?? ""}`,
+      );
+      return null;
     }
     gl.useProgram(program);
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    return true;
+    for (const [texture, filter] of [
+      [frameTexture, gl.LINEAR],
+      [middleTexture, gl.NEAREST],
+    ] as const) {
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+    return {
+      program,
+      frameTexture,
+      middleTexture,
+      framebuffer,
+      flipY: gl.getUniformLocation(program, "flipY"),
+      lod: gl.getUniformLocation(program, "lod"),
+      axis: gl.getUniformLocation(program, "axis"),
+      stretch: gl.getUniformLocation(program, "stretch"),
+      middleIsFloat: gl.getExtension("EXT_color_buffer_float") !== null || gl.getExtension("EXT_color_buffer_half_float") !== null,
+    };
   };
-  ready = setUp();
-  if (!ready) return null;
-  canvas.addEventListener("webglcontextlost", (e) => {
+  let resources = setUp();
+  if (!resources) return null;
+  let middleSize = { width: 0, height: 0 };
+  /** 지금 텍스처에 올라가 있는 그림의 크기 — 없으면 null. 상자 크기가 바뀌면 이 텍스처로 다시 그린다. */
+  let video: { width: number; height: number } | null = null;
+  const parentBox = parent.getBoundingClientRect();
+  let box = { width: parentBox.width, height: parentBox.height };
+
+  const allocateMiddle = (res: Resources, width: number, height: number): boolean => {
+    const fits = (float: boolean) => {
+      gl.bindTexture(gl.TEXTURE_2D, res.middleTexture);
+      if (float) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, res.framebuffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, res.middleTexture, 0);
+      return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    };
+    if (res.middleIsFloat && !fits(true)) res.middleIsFloat = false;
+    return res.middleIsFloat || fits(false);
+  };
+
+  /** `frame` 이 있으면 텍스처에 올리고, 지금 상자에 맞춰 그린다. 상자가 없으면(숨은 탭) 올리기만 한다. */
+  const draw = (frame: VideoFrame | null) => {
+    const res = resources;
+    if (!res || !video) return;
+    gl.bindTexture(gl.TEXTURE_2D, res.frameTexture);
+    if (frame) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+    const dpr = window.devicePixelRatio || 1;
+    const layout = remoteVideoGlLayout(box.width, box.height, dpr, video.width, video.height);
+    if (!layout) return;
+    if (canvas.width !== layout.width || canvas.height !== layout.height) {
+      canvas.width = layout.width;
+      canvas.height = layout.height;
+    }
+    // 클래스의 `h-full w-full object-contain` 대신 자리 · 크기를 장치 화소에 맞춰 직접 준다(remoteVideoGlLayout 의 이유).
+    canvas.style.position = "absolute";
+    canvas.style.left = `${layout.left / dpr}px`;
+    canvas.style.top = `${layout.top / dpr}px`;
+    canvas.style.width = `${layout.width / dpr}px`;
+    canvas.style.height = `${layout.height / dpr}px`;
+    if (layout.lod > 0) {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
+      gl.generateMipmap(gl.TEXTURE_2D);
+    } else {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    }
+    if (middleSize.width !== layout.width || middleSize.height !== layout.sourceHeight) {
+      if (!allocateMiddle(res, layout.width, layout.sourceHeight)) return;
+      middleSize = { width: layout.width, height: layout.sourceHeight };
+    }
+    // 가로: 영상 텍스처(밉맵 단 lod) → 중간 버퍼(출력 폭 × 원본 높이)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, res.framebuffer);
+    gl.viewport(0, 0, layout.width, layout.sourceHeight);
+    gl.bindTexture(gl.TEXTURE_2D, res.frameTexture);
+    gl.uniform1f(res.flipY, 0);
+    gl.uniform1i(res.lod, layout.lod);
+    gl.uniform2i(res.axis, 1, 0);
+    gl.uniform1f(res.stretch, Math.max(1, layout.sourceWidth / layout.width));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // 세로: 중간 버퍼 → canvas
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, layout.width, layout.height);
+    gl.bindTexture(gl.TEXTURE_2D, res.middleTexture);
+    gl.uniform1f(res.flipY, 1);
+    gl.uniform1i(res.lod, 0);
+    gl.uniform2i(res.axis, 0, 1);
+    gl.uniform1f(res.stretch, Math.max(1, layout.sourceHeight / layout.height));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+
+  const onContextLost = (e: Event) => {
     // preventDefault 가 있어야 webglcontextrestored 가 온다.
     e.preventDefault();
-    ready = false;
+    resources = null;
+    video = null;
+  };
+  const onContextRestored = () => {
+    resources = setUp();
+    middleSize = { width: 0, height: 0 };
+  };
+  canvas.addEventListener("webglcontextlost", onContextLost);
+  canvas.addEventListener("webglcontextrestored", onContextRestored);
+  // 창 크기 · 탭 전환(숨었다 보임)으로 상자가 바뀌면 새 장을 기다리지 않고 다시 그린다 — 멈춘 화면은 새 장이 오지 않는다.
+  const observer = new ResizeObserver((entries) => {
+    const rect = entries[entries.length - 1]?.contentRect;
+    if (!rect) return;
+    box = { width: rect.width, height: rect.height };
+    draw(null);
   });
-  canvas.addEventListener("webglcontextrestored", () => {
-    ready = setUp();
-  });
+  observer.observe(parent);
+
   return {
     kind: "webgl",
     paint(frame, width, height) {
-      if (!ready) return;
-      gl.viewport(0, 0, width, height);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      video = { width, height };
+      draw(frame);
+    },
+    dispose() {
+      observer.disconnect();
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      const res = resources;
+      resources = null;
+      if (!res) return;
+      gl.deleteTexture(res.frameTexture);
+      gl.deleteTexture(res.middleTexture);
+      gl.deleteFramebuffer(res.framebuffer);
+      gl.deleteProgram(res.program);
     },
   };
 }
 
 function createRemoteVideo2dPainter(canvas: HTMLCanvasElement): RemoteVideoFramePainter | null {
   const context = canvas.getContext("2d", { alpha: false });
-  return context ? { kind: "2d", paint: (frame) => context.drawImage(frame, 0, 0) } : null;
+  if (!context) return null;
+  return {
+    kind: "2d",
+    paint(frame, width, height) {
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      context.drawImage(frame, 0, 0);
+    },
+    dispose() {},
+  };
 }
 
 /** 접속 한 번에 하나 만든다. `stop()` 뒤에는 훅을 부르지 않는다. */
 export class RemoteVideoCanvasDecoder {
-  private readonly canvas: HTMLCanvasElement;
   private readonly painter: RemoteVideoFramePainter | null;
   private readonly maxWidth: number;
   private readonly maxHeight: number;
@@ -420,7 +617,8 @@ export class RemoteVideoCanvasDecoder {
   private doneBytes = 0;
   private lastDrawn: RemoteViewerLastDrawnFrame | null = null;
   private lastOutputAtMs = 0;
-  private hasDrawn = false;
+  /** 지금 canvas 에 그려져 있는 원격 화면의 크기(canvas 의 화소 크기와는 다를 수 있다 — WebGL 은 창 크기로 그린다). */
+  private videoSize: { width: number; height: number } | null = null;
   private stopped = false;
   private readonly stats = new RemoteVideoStatsWindow(performance.now());
   private statsDueAtMs = performance.now() + REMOTE_VIDEO_STATS_INTERVAL_MS;
@@ -430,7 +628,6 @@ export class RemoteVideoCanvasDecoder {
     limits: { maxWidth: number; maxHeight: number },
     hooks: RemoteVideoCanvasDecoderHooks,
   ) {
-    this.canvas = canvas;
     this.maxWidth = limits.maxWidth;
     this.maxHeight = limits.maxHeight;
     this.hooks = hooks;
@@ -444,7 +641,7 @@ export class RemoteVideoCanvasDecoder {
 
   /** 지금 canvas 에 그려져 있는 원격 화면의 크기 — 이 접속에서 아직 한 장도 못 그렸으면 null. */
   drawnVideoSize(): { width: number; height: number } | null {
-    return this.hasDrawn ? { width: this.canvas.width, height: this.canvas.height } : null;
+    return this.videoSize;
   }
 
   /** 새 캡쳐 run 의 머리 — 앞 run 의 디코더를 버리고 이 avcC 로 새로 만든다. */
@@ -523,6 +720,7 @@ export class RemoteVideoCanvasDecoder {
     this.stopped = true;
     window.clearInterval(this.interval);
     this.closeDecoder();
+    this.painter?.dispose();
   }
 
   private onDecoderOutput(decoder: VideoDecoder, frame: VideoFrame): void {
@@ -541,12 +739,8 @@ export class RemoteVideoCanvasDecoder {
         return;
       }
       // coded 크기가 아니라 display 크기로 잡는다(소프트웨어 디코드의 codedHeight 는 1440p 에서 1442 다).
-      if (this.canvas.width !== width || this.canvas.height !== height) {
-        this.canvas.width = width;
-        this.canvas.height = height;
-      }
       painter.paint(frame, width, height);
-      this.hasDrawn = true;
+      this.videoSize = { width, height };
       const tsMs = Math.round(frame.timestamp / 1000);
       this.runLastDrawnTsMs = tsMs;
       if (this.runId !== null) this.lastDrawn = { runId: this.runId, tsMs };
