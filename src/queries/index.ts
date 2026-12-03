@@ -1335,6 +1335,64 @@ export function useRemoveProjectFull() {
   );
 }
 
+/** 워크트리 자식 → 부모(DOCS/agent-worktree-orchestration-design.md §3.1). 키를 `projects` 아래에 둬
+ *  목록을 무효화하는 모든 곳(`projects://changed` 포함)이 이것도 같이 다시 잰다 — 관계는 목록이 바뀔 때만 바뀐다. */
+export function useWorktreeParents() {
+  return useQuery({
+    queryKey: [...keys.projects, "worktree-parents"],
+    queryFn: ipc.worktreeParents,
+    staleTime: Infinity,
+  });
+}
+
+/** 새 워크트리 만들기 — 백엔드가 프로젝트로 등록까지 한다. 선택·터미널 열기는 부르는 쪽(대화상자) 몫. */
+export function useCreateWorktree() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ projectId, name, base }: { projectId: string; name: string; base: string | null }) =>
+      ipc.worktreeCreate(projectId, name, base),
+    onSuccess: (project) => {
+      // useAddProject 와 같은 낙관적 반영 — refetch 응답이 유실돼도 새 워크트리가 바로 보이게.
+      qc.setQueryData<Project[]>(keys.projects, (old) => {
+        const rest = (old ?? []).filter((p) => p.id !== project.id);
+        return [...rest, project].sort((a, b) => a.order - b.order);
+      });
+      void qc.invalidateQueries({ queryKey: keys.projects });
+    },
+    onError: (e) => {
+      // TIMEOUT 은 "모름" — 백엔드엔 만들어졌을 수 있다(useAddProject 와 같은 이유).
+      void qc.invalidateQueries({ queryKey: keys.projects });
+      useUi.getState().pushToast("error", errorMessage(e));
+    },
+  });
+}
+
+/** 워크트리 지우기 — 폴더를 지우고 목록에서 뺀다. `WORKTREE_DIRTY` 는 토스트하지 않는다: 부르는 쪽이
+ *  "변경을 버리고 지우기"를 묻고 force 로 다시 부른다. 터미널 탭은 **성공한 뒤에** 치운다 — PTY 는 Rust 가 지우기 직전에
+ *  닫고, 거절(변경 있음)이면 아무것도 닫지 않아 확인 창에서 취소해도 에이전트 세션이 살아 있다. */
+export function useRemoveWorktree() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ projectId, force }: { projectId: string; force: boolean }) =>
+      ipc.worktreeRemove(projectId, force),
+    onSuccess: (_void, { projectId }) => {
+      useTerminals.getState().closeProjectTerminals(projectId);
+      useUi.getState().closeProjectViewerTabs(projectId);
+      useTreeState.getState().clearProject(projectId);
+      if (useUi.getState().selectedProjectId === projectId) useUi.getState().selectProject(null);
+      qc.setQueryData<Project[]>(keys.projects, (old) =>
+        (old ?? []).filter((p) => p.id !== projectId),
+      );
+      void qc.invalidateQueries({ queryKey: keys.projects });
+    },
+    onError: (e) => {
+      void qc.invalidateQueries({ queryKey: keys.projects });
+      if (isIpcError(e) && e.code === "WORKTREE_DIRTY") return;
+      useUi.getState().pushToast("error", errorMessage(e));
+    },
+  });
+}
+
 /** 옮긴 프로젝트 폴더의 등록 경로 변경 — 목록 캐시를 즉시 갱신하고 그 프로젝트의
  *  상태·트리·diff를 재조회한다(경로가 바뀌었으니 전부 새 위치 기준). */
 export function useUpdateProjectPath() {

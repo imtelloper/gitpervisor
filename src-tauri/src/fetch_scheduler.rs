@@ -156,17 +156,20 @@ pub async fn refresh_remotes(
 /// 대상은 state.projects 최상위 전부 — 중첩 repo 자동 포함은 후속(§3.8).
 async fn run_cycle(app: AppHandle, only: Option<Vec<String>>, force: bool) {
     let state = app.state::<AppState>();
-    let targets: Vec<(String, PathBuf)> = {
-        let projects = state.projects.read().unwrap_or_else(|e| e.into_inner());
-        projects
-            .iter()
-            .filter(|p| {
-                only.as_ref()
-                    .map_or(true, |ids| ids.iter().any(|id| id == &p.id))
+    let projects = state.projects.read().unwrap_or_else(|e| e.into_inner()).clone();
+    // 워크트리는 부모와 refs 를 공유한다 — 둘 다 fetch 하면 같은 ref 잠금이 부딪혀 한쪽이 실패한다.
+    // 자식은 건너뛰고(자식을 콕 집은 수동 새로고침은 부모로 돌린다) 부모의 결과를 자식에도 준다(fetch_one).
+    let worktree_parents = crate::commands::worktree_parent_map(&projects);
+    let targets: Vec<(String, PathBuf)> = projects
+        .iter()
+        .filter(|p| !worktree_parents.contains_key(&p.id))
+        .filter(|p| {
+            only.as_ref().map_or(true, |ids| {
+                ids.iter().any(|id| id == &p.id || worktree_parents.get(id) == Some(&p.id))
             })
-            .map(|p| (p.id.clone(), PathBuf::from(&p.path)))
-            .collect()
-    };
+        })
+        .map(|p| (p.id.clone(), PathBuf::from(&p.path)))
+        .collect();
     if targets.is_empty() {
         return;
     }
@@ -177,8 +180,9 @@ async fn run_cycle(app: AppHandle, only: Option<Vec<String>>, force: bool) {
         // 수동 새로고침 직후 스케줄러 틱이 곧바로 또 도는 것을 막는다. 스로틀 경로는 이미
         // claim_cycle이 찍었고 여기서 한 번 더 찍혀도 사이클 시작 시각으로 갱신될 뿐이다.
         *LAST_CYCLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        // 제거된 프로젝트의 잔여 항목 정리 — 좀비 백오프/캐시가 남지 않게.
-        let live: HashSet<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+        // 제거된 프로젝트의 잔여 항목 정리 — 좀비 백오프/캐시가 남지 않게. 워크트리 자식은 대상이 아니어도
+        // 부모에게서 받은 freshness 를 쥐고 있으므로 등록된 프로젝트 전체를 기준으로 남긴다.
+        let live: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
         state
             .freshness
             .write()
@@ -222,11 +226,16 @@ async fn run_cycle(app: AppHandle, only: Option<Vec<String>>, force: bool) {
         .into_iter()
         .map(|(id, path)| {
             let app = app.clone();
+            let children: Vec<String> = worktree_parents
+                .iter()
+                .filter(|(_, parent)| **parent == id)
+                .map(|(child, _)| child.clone())
+                .collect();
             tauri::async_runtime::spawn(async move {
                 let Ok(_permit) = fetch_sem().acquire().await else {
                     return; // 세마포어가 닫힘(종료 중) — 조용히 양보
                 };
-                fetch_one(&app, &id, &path).await;
+                fetch_one(&app, &id, &path, &children).await;
             })
         })
         .collect();
@@ -237,7 +246,7 @@ async fn run_cycle(app: AppHandle, only: Option<Vec<String>>, force: bool) {
 
 /// 한 레포의 배경 fetch: op 락 논블로킹(실패=사용자 작업 우선 스킵, §3.4) → 원격 유무 확인 →
 /// 자격증명 억제 env로 `fetch --quiet --no-write-fetch-head` → freshness 갱신.
-async fn fetch_one(app: &AppHandle, project_id: &str, path: &Path) {
+async fn fetch_one(app: &AppHandle, project_id: &str, path: &Path, worktree_children: &[String]) {
     let state = app.state::<AppState>();
     let Ok(_guard) = state.try_begin_op(project_id) else {
         return; // 사용자 커밋/pull 등이 락 보유 중 — 이번 사이클은 조용히 양보
@@ -270,15 +279,21 @@ async fn fetch_one(app: &AppHandle, project_id: &str, path: &Path) {
         }
     }
 
-    match run_fetch(path).await {
-        Ok(out) if out.code == 0 => apply_outcome(app, project_id, Outcome::Success),
-        Ok(out) => apply_outcome(
-            app,
-            project_id,
-            Outcome::Failure(classify_fetch_error(&out.stderr)),
-        ),
-        Err(e) => apply_outcome(app, project_id, Outcome::Failure(e.message)),
+    let outcome = match run_fetch(path).await {
+        Ok(out) if out.code == 0 => Outcome::Success,
+        Ok(out) => Outcome::Failure(classify_fetch_error(&out.stderr)),
+        Err(e) => Outcome::Failure(e.message),
+    };
+    // 워크트리 자식은 부모의 refs 를 그대로 본다 — 같은 결과를 주고, 성공이면 ahead/behind 를 다시 재게
+    // `repo://changed` 도 보낸다(자식의 워처는 부모 `.git` 의 refs 변경을 보지 못한다).
+    for child in worktree_children {
+        apply_outcome(app, child, outcome.clone());
+        if matches!(outcome, Outcome::Success) {
+            // 신호일 뿐이다 — 놓치면 다음 사이클·포커스 복귀가 다시 잰다.
+            let _ = app.emit("repo://changed", FreshnessChanged { project_id: child.clone() });
+        }
     }
+    apply_outcome(app, project_id, outcome);
 }
 
 /// fetch 실행. 자격증명 3중 억제(§3.2): GIT_TERMINAL_PROMPT=0은 runner 전역이고, 여기서
@@ -305,6 +320,7 @@ async fn run_fetch(path: &Path) -> Result<runner::GitOutput, IpcError> {
     Ok(out)
 }
 
+#[derive(Clone)]
 enum Outcome {
     Success,
     NoRemote,

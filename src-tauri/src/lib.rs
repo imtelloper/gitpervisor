@@ -18,6 +18,7 @@ mod i18n;
 mod llm;
 mod lsp;
 mod mcp;
+mod mcp_terminal_tools;
 mod monitor;
 mod notifications;
 mod pc_care;
@@ -1496,6 +1497,9 @@ pub fn run() {
             commands::remove_project,
             commands::reorder_projects,
             commands::set_project_tags,
+            commands::worktree_parents,
+            commands::worktree_create,
+            commands::worktree_remove,
             commands::get_statuses,
             commands::get_log,
             commands::get_branches,

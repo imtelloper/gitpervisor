@@ -36,6 +36,7 @@ export const ProjectItem = memo(function ProjectItem({
   isDragging,
   onPointerDownDrag,
   color,
+  worktreeChild = false,
 }: {
   project: Project;
   selected: boolean;
@@ -50,6 +51,8 @@ export const ProjectItem = memo(function ProjectItem({
   onPointerDownDrag?: (e: React.PointerEvent, id: string) => void;
   /** 프로젝트 색 — 이름순 전체 배정(useProjectColors). 모아보기 칩·셀 헤더와 같은 값. */
   color: ProjColor;
+  /** 부모 레포 아래에 묶인 git 워크트리 — 들여 쓰고 이름 자리에 브랜치를 보인다(폴더 이름보다 그게 무엇인지 말한다). */
+  worktreeChild?: boolean;
 }) {
   const msg = useMessages();
   const { data: status, isLoading, error } = useStatus(project.id);
@@ -93,6 +96,7 @@ export const ProjectItem = memo(function ProjectItem({
   return (
     <div
       data-project-id={project.id}
+      data-worktree-child={worktreeChild ? "1" : undefined}
       onClick={() => onSelect(project.id)}
       onContextMenu={onContextMenu ? (e) => onContextMenu(e, project) : undefined}
       onPointerDown={
@@ -104,7 +108,7 @@ export const ProjectItem = memo(function ProjectItem({
       // 그 색도 32슬롯 전부 대비 예산을 다시 받아야 한다. fg-dim은 틴트 위 최악 2.12로 3:1
       // 미달이라 링 색은 fg-muted(최악 3.86)를 쓴다.
       style={{ "--tint": color.bg } as React.CSSProperties}
-      className={`group relative cursor-pointer select-none px-3 py-2 bg-(--tint) hover:ring-1 hover:ring-inset hover:ring-fg-muted ${
+      className={`group relative cursor-pointer select-none py-2 pe-3 ${worktreeChild ? "ps-7" : "ps-3"} bg-(--tint) hover:ring-1 hover:ring-inset hover:ring-fg-muted ${
         selected ? "outline outline-2 -outline-offset-2 outline-accent" : ""
       } ${isDragging ? "opacity-40" : ""} ${
         agent === "working" ? "ai-working" : agent === "done" ? "ai-done" : ""
@@ -126,8 +130,17 @@ export const ProjectItem = memo(function ProjectItem({
         <StatusDot state={dot} />
         {/* 로고는 있으면 좋은 것이지 상태 정보가 아니다 — StatusDot을 대체하지 않고 이름 앞에 덧붙인다.
             (점은 clean/dirty/conflict/error를 나르고, 로고는 그걸 표현할 수 없다.) */}
-        <ProjectLogo projectId={project.id} />
-        <span className="whitespace-nowrap font-medium">{project.name}</span>
+        {worktreeChild ? (
+          <>
+            <GitBranch size={12} className="shrink-0 text-fg-muted" />
+            <span className="whitespace-nowrap font-mono font-medium">{status?.branch ?? project.name}</span>
+          </>
+        ) : (
+          <>
+            <ProjectLogo projectId={project.id} />
+            <span className="whitespace-nowrap font-medium">{project.name}</span>
+          </>
+        )}
         {agent === "working" && (
           <span title={msg.shell.projectItem.agentWorkingTitle} className="flex shrink-0">
             <Loader2
@@ -181,7 +194,8 @@ export const ProjectItem = memo(function ProjectItem({
       </button>
 
       <div className="mt-1 flex items-center gap-2 pl-4 text-xs text-fg-muted">
-        {branchLabel && (
+        {/* 워크트리는 이름 자리에 이미 브랜치가 있다 — detached 일 때만 여기서 커밋을 보인다. */}
+        {branchLabel && !(worktreeChild && status?.branch) && (
           <span className="flex min-w-0 items-center gap-1">
             <GitBranch size={11} className="shrink-0" />
             <span className="truncate font-mono">{branchLabel}</span>

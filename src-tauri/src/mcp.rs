@@ -1,5 +1,6 @@
-//! 로컬 MCP 서버 — 앱이 켜져 있는 동안 에이전트(Claude Code·Cursor)에게 **읽기 전용** 도구를 연다.
-//! 설계·보안 근거: `DOCS/mcp-server-design.md`.
+//! 로컬 MCP 서버 — 앱이 켜져 있는 동안 에이전트(Claude Code·Cursor)에게 읽기 도구를 연다. 설정 `mcp_allow_writes` 를
+//! 켜면 쓰기 도구(터미널 열기·입력·닫기·워크트리 만들기 — `mcp_terminal_tools.rs`)도 연다.
+//! 설계·보안 근거: `DOCS/mcp-server-design.md`, 쓰기 도구는 `DOCS/agent-worktree-orchestration-design.md` §4.
 //!
 //! 별도 프로세스(stdio)가 아니라 앱 안에서 받는 이유: 프로젝트·메모·터미널의 정본은 이 프로세스 메모리에만 있고,
 //! 릴리스 빌드는 single-instance라 `gitpervisor.exe --mcp`는 첫 창으로 넘겨지고 끝난다.
@@ -31,9 +32,15 @@ const MAX_SEARCH_LINES: usize = 200;
 const TERMINAL_SCROLLBACK: usize = 5000;
 
 const INSTRUCTIONS: &str = "Gitpervisor is the user's multi-repository Git dashboard running on this machine. \
-These tools are read-only views of its live state: registered projects, git status of every repo, \
-code search across repos, the user's other open terminals, and project memos. \
+Its read-only tools view its live state: registered projects, git status of every repo, \
+code search across repos, the user's other open terminals (wait_terminals blocks until some go idle), and project memos. \
 Call list_projects first; `project` arguments accept a project id or name.";
+/// 쓰기 도구가 켜져 있을 때만 `INSTRUCTIONS` 뒤에 붙는다(설계 §4.6).
+const WRITE_INSTRUCTIONS: &str = "\n\nWrite tools are enabled. To delegate work: `create_worktree` (or `open_terminal`) with an agent → \
+`wait_terminals` until idle → `send_terminal` the task → `wait_terminals` → `read_terminal` for the result. \
+A terminal that is idle may be showing a permission or trust question — read it before sending anything. \
+`send_terminal` and `close_terminal` only work on terminals opened through this server. \
+Close terminals you opened when done.";
 
 struct Running {
     port: u16,
@@ -134,7 +141,9 @@ fn accept_loop(listener: TcpListener, port: u16, token: String, app: AppHandle, 
         let spawned = std::thread::Builder::new().name("mcp-conn".into()).spawn(move || {
             let _guard = ConnGuard;
             let call = |name: &str, args: &Value| tauri::async_runtime::block_on(call_tool(&app, name, args));
-            if let Err(e) = handle_conn(stream, port, &token, &call) {
+            // 연결 하나 = 요청 하나라 여기서 읽으면 요청마다 읽는 것이다 — 토글을 바꿔도 서버를 다시 띄울 필요가 없다.
+            let allow_writes = app.state::<AppState>().settings.read().unwrap_or_else(|e| e.into_inner()).mcp_allow_writes;
+            if let Err(e) = handle_conn(stream, port, &token, allow_writes, &call) {
                 log::debug!("[mcp] 연결 종료: {e}"); // i18n-ok: 로그
             }
         });
@@ -168,7 +177,7 @@ pub fn mcp_status() -> McpStatus {
 
 type ToolCall<'a> = &'a dyn Fn(&str, &Value) -> Result<String, String>;
 
-fn handle_conn(mut stream: TcpStream, port: u16, token: &str, call: ToolCall) -> std::io::Result<()> {
+fn handle_conn(mut stream: TcpStream, port: u16, token: &str, allow_writes: bool, call: ToolCall) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let Some(req) = read_head(&mut reader)? else {
@@ -186,7 +195,7 @@ fn handle_conn(mut stream: TcpStream, port: u16, token: &str, call: ToolCall) ->
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
-    match dispatch(&body, call) {
+    match dispatch(&body, allow_writes, call) {
         Some(reply) => respond(&mut stream, 200, Some(&reply)),
         None => respond(&mut stream, 202, None),
     }
@@ -250,7 +259,8 @@ fn respond(stream: &mut TcpStream, code: u16, body: Option<&Value>) -> std::io::
 // ---- JSON-RPC ----
 
 /// 요청 하나를 처리한다. None = 응답 본문 없음(알림·클라이언트의 응답 → 202).
-fn dispatch(body: &[u8], call: ToolCall) -> Option<Value> {
+/// `allow_writes` = 설정 `mcp_allow_writes` — 꺼져 있으면 쓰기 도구(`readOnlyHint: false`)는 목록에도 없고 불러도 거절한다.
+fn dispatch(body: &[u8], allow_writes: bool, call: ToolCall) -> Option<Value> {
     let msg: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return Some(rpc_error(Value::Null, -32700, "parse error")),
@@ -277,19 +287,30 @@ fn dispatch(body: &[u8], call: ToolCall) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "gitpervisor", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": INSTRUCTIONS,
+                "instructions": if allow_writes { format!("{INSTRUCTIONS}{WRITE_INSTRUCTIONS}") } else { INSTRUCTIONS.to_string() },
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tool_defs() }),
+        "tools/list" => {
+            let tools: Vec<Value> = tool_defs().into_iter().filter(|t| allow_writes || !is_write_tool(t)).collect();
+            json!({ "tools": tools })
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            if !tool_defs().iter().any(|t| t["name"] == name) {
+            let Some(def) = tool_defs().into_iter().find(|t| t["name"] == name) else {
                 return Some(rpc_error(id, -32602, &format!("unknown tool: {name}")));
-            }
+            };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             // 도구 실패는 프로토콜 오류가 아니라 결과다 — 모델이 메시지를 읽고 인자를 고친다.
-            let (text, is_error) = match call(name, &args) {
+            let result = if is_write_tool(&def) && !allow_writes {
+                Err(format!(
+                    "`{name}` is a write tool and write tools are turned off — the user can enable them in \
+Gitpervisor Settings › AI › MCP server"
+                ))
+            } else {
+                call(name, &args)
+            };
+            let (text, is_error) = match result {
                 Ok(t) => (t, false),
                 Err(e) => (e, true),
             };
@@ -304,17 +325,30 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// 도구 정의 하나. `read_only` 가 곧 쓰기 문지기의 판정 근거다(`is_write_tool`) — 쓰기 도구 이름을 따로 나열하지 않는다.
+pub(crate) fn tool_def(name: &str, description: &str, properties: Value, required: &[&str], read_only: bool) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": properties, "required": required },
+        "annotations": { "readOnlyHint": read_only },
+    })
+}
+
+fn is_write_tool(def: &Value) -> bool {
+    def["annotations"]["readOnlyHint"] != json!(true)
+}
+
+pub(crate) fn project_arg_schema() -> Value {
+    json!({ "type": "string", "description": "Project id or name (from list_projects)." })
+}
+
 fn tool_defs() -> Vec<Value> {
-    let project = json!({ "type": "string", "description": "Project id or name (from list_projects)." });
+    let project = project_arg_schema();
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({
-            "name": name,
-            "description": description,
-            "inputSchema": { "type": "object", "properties": properties, "required": required },
-            "annotations": { "readOnlyHint": true },
-        })
+        tool_def(name, description, properties, required, true)
     };
-    vec![
+    let mut defs = vec![
         tool("list_projects", "List the repositories registered in Gitpervisor (id, name, path).", json!({}), &[]),
         tool(
             "repo_status",
@@ -363,7 +397,9 @@ Returns `project:path:line: text`, at most 200 lines.",
             &["term_id"],
         ),
         tool("read_memos", "The user's memos for one project, or all projects.", json!({ "project": project }), &[]),
-    ]
+    ];
+    defs.extend(crate::mcp_terminal_tools::mcp_terminal_tool_defs());
+    defs
 }
 
 // ---- 도구 ----
@@ -520,7 +556,7 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Result<String, 
             }
             Ok(if out.is_empty() { "no memos".into() } else { out.join("\n") })
         }
-        _ => Err(format!("unknown tool: {name}")),
+        _ => crate::mcp_terminal_tools::call_mcp_terminal_tool(app, &state, name, args).await,
     }
 }
 
@@ -557,7 +593,7 @@ fn resolve(state: &AppState, arg: Option<&str>) -> Result<Vec<Project>, String> 
         .ok_or_else(|| format!("no project matches `{q}` — call list_projects"))
 }
 
-fn resolve_one(state: &AppState, arg: Option<&str>) -> Result<Project, String> {
+pub(crate) fn resolve_one(state: &AppState, arg: Option<&str>) -> Result<Project, String> {
     if arg.map_or(true, |a| a.trim().is_empty()) {
         return Err("`project` is required".into());
     }
@@ -592,7 +628,7 @@ fn compact_status(v: &mut Value) {
 
 /// 원시 PTY 출력을 화면으로 다시 그려 줄 목록(스크롤백 → 화면 순)으로 돌려준다.
 /// ANSI만 지우면 안 된다 — Windows ConPTY는 평범한 셸 출력도 커서 이동으로 다시 그린다(설계 §5.1).
-fn render_terminal_lines(bytes: &[u8], rows: u16, cols: u16) -> Vec<String> {
+pub(crate) fn render_terminal_lines(bytes: &[u8], rows: u16, cols: u16) -> Vec<String> {
     let (rows, cols) = (rows.max(2), cols.max(2));
     let mut parser = vt100::Parser::new(rows, cols, TERMINAL_SCROLLBACK);
     parser.process(bytes);
@@ -648,7 +684,7 @@ mod tests {
     #[test]
     fn mcp_dispatch_handles_lifecycle_and_tool_errors() {
         let call = |name: &str, _: &Value| if name == "list_projects" { Ok("[]".into()) } else { Err("boom".into()) };
-        let send = |v: Value| dispatch(v.to_string().as_bytes(), &call);
+        let send = |v: Value| dispatch(v.to_string().as_bytes(), false, &call);
 
         let init = send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
             .unwrap();
@@ -665,7 +701,16 @@ mod tests {
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            ["list_projects", "repo_status", "git_log", "search_code", "list_terminals", "read_terminal", "read_memos"]
+            [
+                "list_projects",
+                "repo_status",
+                "git_log",
+                "search_code",
+                "list_terminals",
+                "read_terminal",
+                "read_memos",
+                "wait_terminals"
+            ]
         );
 
         let ok = send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_projects"}})).unwrap();
@@ -679,8 +724,45 @@ mod tests {
         let bad_tool = send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rm_rf"}})).unwrap();
         assert_eq!(bad_tool["error"]["code"], -32602);
         assert_eq!(send(json!({"jsonrpc":"2.0","id":7,"method":"nope"})).unwrap()["error"]["code"], -32601);
-        assert_eq!(dispatch(b"{not json", &call).unwrap()["error"]["code"], -32700);
-        assert_eq!(dispatch(b"[]", &call).unwrap()["error"]["code"], -32600);
+        assert_eq!(dispatch(b"{not json", false, &call).unwrap()["error"]["code"], -32700);
+        assert_eq!(dispatch(b"[]", false, &call).unwrap()["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn mcp_write_toggle_hides_and_refuses_every_write_tool() {
+        let called = std::cell::RefCell::new(Vec::<String>::new());
+        let call = |name: &str, _: &Value| {
+            called.borrow_mut().push(name.to_string());
+            Ok("ok".to_string())
+        };
+        let list = |allow: bool| -> Vec<String> {
+            let r = dispatch(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string().as_bytes(), allow, &call)
+                .unwrap();
+            r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        let writes: Vec<String> =
+            tool_defs().iter().filter(|t| is_write_tool(t)).map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        // 쓰기 도구가 하나도 없으면 아래 단언이 전부 공허하게 통과한다.
+        assert!(!writes.is_empty());
+        let (off, on) = (list(false), list(true));
+        for w in &writes {
+            assert!(!off.contains(w), "{w} 가 토글 꺼짐 목록에 있다");
+            assert!(on.contains(w), "{w} 가 토글 켜짐 목록에 없다");
+            let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":w,"arguments":{}}});
+            let r = dispatch(req.to_string().as_bytes(), false, &call).unwrap();
+            assert_eq!(r["result"]["isError"], true, "{w} 가 토글 꺼짐인데 거절되지 않았다");
+        }
+        assert!(called.borrow().is_empty(), "꺼진 쓰기 도구가 실제로 불렸다: {:?}", called.borrow());
+        assert_eq!(on.len(), off.len() + writes.len());
+        // 읽기 도구(wait_terminals 포함)는 토글과 무관하다.
+        assert!(off.contains(&"wait_terminals".to_string()));
+
+        let init = |allow: bool| {
+            let req = json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{}});
+            dispatch(req.to_string().as_bytes(), allow, &call).unwrap()["result"]["instructions"].as_str().unwrap().to_string()
+        };
+        assert!(!init(false).contains("send_terminal"));
+        assert!(init(true).contains("send_terminal"));
     }
 
     #[test]

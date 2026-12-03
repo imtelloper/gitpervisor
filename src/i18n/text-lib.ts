@@ -13,6 +13,11 @@ const ko = {
     projectDoneBody: "작업이 끝났습니다",
     terminalDoneBody: "터미널 작업이 끝났습니다",
   },
+  // MCP 쓰기 도구가 연 터미널(lib/mcp-terminal-events.ts).
+  mcpTerminal: {
+    openedToast: (project: string) => `에이전트가 ${project}에 터미널을 열었습니다`,
+    tabTitle: (title: string) => `[MCP] ${title}`,
+  },
   browserDownload: {
     delegated: "다운로드를 외부 브라우저에서 엽니다",
     unsupported: "이 다운로드는 지원되지 않습니다",
@@ -157,6 +162,10 @@ export const libText = defineText(ko, {
       doneTitle: (project) => `${project} — Task complete`,
       projectDoneBody: "Task finished",
       terminalDoneBody: "Terminal task finished",
+    },
+    mcpTerminal: {
+      openedToast: (project) => `An agent opened a terminal in ${project}`,
+      tabTitle: (title) => `[MCP] ${title}`,
     },
     browserDownload: {
       delegated: "Opening the download in your external browser",

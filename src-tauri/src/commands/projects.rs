@@ -130,7 +130,16 @@ pub async fn add_project(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<Project, IpcError> {
-    let (canonical_str, name) = normalize_project_dir(&path).await?;
+    add_project_in(&app, state.inner(), &path).await
+}
+
+/// `add_project` 본문 — 워크트리 만들기(worktree.rs)도 같은 등록(중복 검사·저장·워처)을 탄다.
+pub(crate) async fn add_project_in(
+    app: &AppHandle,
+    state: &AppState,
+    path: &str,
+) -> Result<Project, IpcError> {
+    let (canonical_str, name) = normalize_project_dir(path).await?;
 
     let project = {
         let mut projects = state.projects.write().unwrap_or_else(|e| e.into_inner());
@@ -157,7 +166,7 @@ pub async fn add_project(
         project
     };
 
-    state::save_projects(&app, &state.projects.read().unwrap_or_else(|e| e.into_inner()))?;
+    state::save_projects(app, &state.projects.read().unwrap_or_else(|e| e.into_inner()))?;
     // 파일 감시 등록을 백그라운드로 — 거대 레포는 재귀 감시 + 캐시 인덱싱이 수 초 걸려
     // 추가 응답이 그만큼 늦어진다. 등록은 미루고 프로젝트를 즉시 반환한다.
     let watch_app = app.clone();
@@ -166,6 +175,16 @@ pub async fn add_project(
         crate::watcher::register(&watch_app, &watch_project);
     });
     Ok(project)
+}
+
+/// 새로 만들 폴더 이름 하나로 쓸 수 있는가 — 빈 이름·경로 구분자·`.`·`..` 거부. 워크트리 이름(worktree.rs)도 같은 검사를 탄다.
+pub(crate) fn is_plain_folder_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+        || name.contains(".."))
 }
 
 /// 임의의 부모 디렉토리 아래에 새 프로젝트 폴더를 만든다(옵션으로 git init). 절대경로를 돌려주며,
@@ -178,13 +197,7 @@ pub async fn create_project_folder(
 ) -> Result<String, IpcError> {
     // 1) 이름 검증 — 빈 이름·경로 구분자·. / .. 거부(프론트 validateName와 동형).
     let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains("..")
-    {
+    if !is_plain_folder_name(trimmed) {
         return Err(IpcError::new(ErrorCode::Io, text_files::invalid_folder_name()));
     }
     // 2) 부모 디렉토리 존재 확인.
@@ -327,6 +340,11 @@ pub fn remove_project(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), IpcError> {
+    remove_project_in(&app, state.inner(), &id)
+}
+
+/// `remove_project` 본문 — 워크트리 지우기(worktree.rs)도 폴더를 지운 뒤 같은 정리 경로를 탄다.
+pub(crate) fn remove_project_in(app: &AppHandle, state: &AppState, id: &str) -> Result<(), IpcError> {
     let removed_path = {
         let mut projects = state.projects.write().unwrap_or_else(|e| e.into_inner());
         let before = projects.len();
@@ -344,7 +362,7 @@ pub fn remove_project(
         }
         path
     };
-    crate::watcher::unregister(&app, &id);
+    crate::watcher::unregister(app, id);
     // 이 프로젝트의 PTY와 언어 서버를 거둔다. 프론트 `useRemoveProjectFull`에도 같은 정리가
     // 있지만, 이 커맨드를 직접 부르는 경로(e2e teardown 등)는 그 경로를 안 탄다. PTY 수명의
     // 단일 진실은 Rust이므로 여기가 정본이고 프론트 쪽은 중복 안전망이다(중복 호출은 무해 —
@@ -352,8 +370,8 @@ pub fn remove_project(
     // CWD는 FILE_SHARE_DELETE 없이 열린 디렉터리 핸들이라 안의 파일만 지워지고 디렉터리가
     // 남아 그 경로를 영영 못 지운다(e2e 픽스처가 회차마다 쌓여 렌더러를 죽인 실제 원인).
     // 두 함수 모두 자기 맵 락을 놓은 뒤 비동기 종료를 던지므로 여기서 잡히는 락은 없다.
-    super::terminal::close_project_sessions(state.inner(), &id);
-    super::lsp::stop_project_sessions(state.inner(), &id);
+    super::terminal::close_project_sessions(state, id);
+    super::lsp::stop_project_sessions(state, id);
     // 이 레포 하위를 서빙하던 로컬 HTML 프리뷰 서버를 폐기한다 — 안 하면 프로젝트를 제거한
     // 뒤에도 루프백으로 파일이 계속 노출된다(preview.rs § 보안). 레지스트리 키는 정규화된
     // 절대경로라 같은 기준으로 맞춰 비교한다.
@@ -367,14 +385,14 @@ pub fn remove_project(
         .ignore_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&id);
+        .remove(id);
     // 메모도 함께 정리 (있을 때만 저장)
-    let removed_note = state.notes.write().unwrap_or_else(|e| e.into_inner()).remove(&id).is_some();
+    let removed_note = state.notes.write().unwrap_or_else(|e| e.into_inner()).remove(id).is_some();
     if removed_note {
         let snapshot = state.notes.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let _ = state::save_notes(&app, &snapshot);
+        let _ = state::save_notes(app, &snapshot);
     }
-    state::save_projects(&app, &state.projects.read().unwrap_or_else(|e| e.into_inner()))
+    state::save_projects(app, &state.projects.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[cfg(test)]

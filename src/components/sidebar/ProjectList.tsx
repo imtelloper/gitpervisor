@@ -11,6 +11,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSync,
+  GitBranchPlus,
   HardDrive,
   History,
   ChevronDown,
@@ -34,7 +35,7 @@ import { useMessages } from "../../i18n/ui-language";
 import { openTerminalWith, type TerminalAgent, useStartAgent } from "../../lib/agent-launch";
 import { openLogWindow } from "../../lib/floating";
 import type { OpenTarget, Project } from "../../lib/ipc";
-import { errorMessage, ipc } from "../../lib/ipc";
+import { errorMessage, ipc, isIpcError } from "../../lib/ipc";
 import { usePanelWidth } from "../../lib/use-panel-width";
 import { NO_COLOR, useProjectColors } from "../../lib/project-color";
 import {
@@ -43,10 +44,12 @@ import {
   useRefreshProjectSizes,
   useProjectGitOps,
   useRemoveProjectFull,
+  useRemoveWorktree,
   useReorderProjects,
   useSetProjectLogo,
   useStatuses,
   useUpdateProjectPath,
+  useWorktreeParents,
 } from "../../queries";
 import { useAgentScanner } from "../../stores/agentActivity";
 import { useOccludesWebview } from "../../stores/occlusion";
@@ -54,6 +57,7 @@ import { useUi } from "../../stores/ui";
 import { ResizeHandle } from "../common/ResizeHandle";
 import { ProjectItem } from "./ProjectItem";
 import { ProjectTagsDialog } from "./ProjectTagsDialog";
+import { WorktreeCreateDialog } from "./WorktreeCreateDialog";
 
 interface MenuState {
   x: number;
@@ -97,6 +101,11 @@ function groupProjectsByFirstTag(list: Project[]): ProjectTagGroup[] {
     .map(([tag, projects]) => ({ tag, projects }));
   if (untagged.length > 0) groups.push({ tag: null, projects: untagged });
   return groups;
+}
+
+/** 워크트리 자식을 부모 바로 뒤로 — 자식은 자기 순서·태그를 갖지 않고 부모를 따라다닌다(DOCS/agent-worktree-orchestration-design.md §3.4). */
+function withWorktreeChildren(list: Project[], childrenOf: ReadonlyMap<string, Project[]>): Project[] {
+  return list.flatMap((p) => [p, ...(childrenOf.get(p.id) ?? [])]);
 }
 
 function MenuItem({
@@ -157,13 +166,29 @@ export function ProjectList() {
 
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [tagsFor, setTagsFor] = useState<Project | null>(null);
+  const [worktreeFor, setWorktreeFor] = useState<Project | null>(null);
   // 우클릭 메뉴가 워크스페이스 영역으로 넘어가면 네이티브 webview에 가린다 — 열린 동안 숨긴다.
-  useOccludesWebview(!!menu || !!tagsFor);
+  useOccludesWebview(!!menu || !!tagsFor || !!worktreeFor);
+
+  // 워크트리 자식 → 부모. 백엔드가 등록된 것끼리만 짝지으므로 부모는 늘 목록에 있다.
+  const { data: worktreeParents } = useWorktreeParents();
+  const worktreeChildrenOf = useMemo(() => {
+    const m = new Map<string, Project[]>();
+    for (const p of projects ?? []) {
+      const parent = worktreeParents?.[p.id];
+      if (!parent) continue;
+      const bucket = m.get(parent);
+      if (bucket) bucket.push(p);
+      else m.set(parent, [p]);
+    }
+    return m;
+  }, [projects, worktreeParents]);
 
   // 변경/활동 우선 정렬: 작업트리 변경 있는 프로젝트 → push/pull 대기 → 깨끗한 순.
   // 같은 등급 안에서는 변경 수 많은 순, 그 다음 등록 순서(order)로 안정 정렬.
+  // 정렬·태그 묶음·드래그는 최상위(워크트리 아닌 것)만 다룬다 — 자식은 그리기 직전에 부모 뒤로 끼운다.
   const orderedProjects = useMemo(() => {
-    const list = projects ?? [];
+    const list = (projects ?? []).filter((p) => !worktreeParents?.[p.id]);
     if (!sortByChanges) return list;
     const byId = new Map((statuses ?? []).map((s) => [s.projectId, s]));
     const changeCount = (p: Project) => {
@@ -193,7 +218,7 @@ export function ProjectList() {
       if (ca !== cb) return cb - ca;
       return a.order - b.order;
     });
-  }, [projects, statuses, sortByChanges]);
+  }, [projects, statuses, sortByChanges, worktreeParents]);
 
   // 태그별 보기는 위 정렬(수동 또는 변경 우선) 결과를 묶기만 한다 — 묶음 안 순서는 그대로다.
   const tagGroups = useMemo(
@@ -213,10 +238,13 @@ export function ProjectList() {
   // (보이지 않는 프로젝트로 선택이 넘어가면 어디로 갔는지 알 수 없다).
   const displayedProjects = useMemo(
     () =>
-      tagGroups
-        ? tagGroups.filter((g) => !collapsedTags.has(g.tag ?? "")).flatMap((g) => g.projects)
-        : orderedProjects,
-    [tagGroups, orderedProjects, collapsedTags],
+      withWorktreeChildren(
+        tagGroups
+          ? tagGroups.filter((g) => !collapsedTags.has(g.tag ?? "")).flatMap((g) => g.projects)
+          : orderedProjects,
+        worktreeChildrenOf,
+      ),
+    [tagGroups, orderedProjects, collapsedTags, worktreeChildrenOf],
   );
 
   // ── 드래그 순서 정렬 (포인터 기반) ──
@@ -253,6 +281,8 @@ export function ProjectList() {
           // over === id 가 되고, 아래 up()이 splice 후 indexOf에서 -1을 받아 **맨 끝으로** 보낸다
           // (그 상태에선 삽입선도 안 떠서 이유가 안 보인다). 빼면 다음 행이 잡혀 제자리다.
           if (el.dataset.projectId === id) continue;
+          // 워크트리 자식 행은 삽입 기준이 못 된다 — 순서 목록(최상위만)에 없어 indexOf 가 -1 이 되면 맨 끝으로 간다.
+          if (el.dataset.worktreeChild) continue;
           const r = el.getBoundingClientRect();
           if (ev.clientY < r.top + r.height / 2) {
             target = el.dataset.projectId ?? null;
@@ -411,6 +441,38 @@ export function ProjectList() {
     setMenu(null);
     selectProject(project.id);
     openTerminalWith(project.id, agent);
+  }
+
+  // 워크트리 지우기 — 확인 → 지우기. git 이 변경 때문에 거절하면 "변경을 버리고 지우기"를 한 번 더 묻고 force 로.
+  const removeWorktreeMutate = useRemoveWorktree().mutate;
+  function runRemoveWorktree(project: Project, force: boolean) {
+    removeWorktreeMutate(
+      { projectId: project.id, force },
+      {
+        onError: (e) => {
+          if (!isIpcError(e) || e.code !== "WORKTREE_DIRTY") return; // 그 밖의 실패는 훅이 토스트한다
+          useUi.getState().askConfirm({
+            title: msg.git.worktree.dirtyTitle,
+            message: msg.git.worktree.dirtyMessage,
+            detail: e.stderr ?? undefined,
+            confirmLabel: msg.git.worktree.dirtyConfirm,
+            danger: true,
+            onConfirm: () => runRemoveWorktree(project, true),
+          });
+        },
+      },
+    );
+  }
+  function handleRemoveWorktree(project: Project) {
+    setMenu(null);
+    useUi.getState().askConfirm({
+      title: msg.git.worktree.removeTitle,
+      message: msg.git.worktree.removeMessage(statusById.get(project.id)?.branch ?? project.name),
+      detail: project.path,
+      confirmLabel: msg.git.worktree.removeConfirm,
+      danger: true,
+      onConfirm: () => runRemoveWorktree(project, false),
+    });
   }
 
   function handleMemo(project: Project) {
@@ -574,7 +636,9 @@ export function ProjectList() {
                 <span className="ms-auto shrink-0 ps-2 font-normal tabular-nums">{g.projects.length}</span>
               </button>
             )}
-            {!collapsed && g.projects.map((p) => (
+            {!collapsed && withWorktreeChildren(g.projects, worktreeChildrenOf).map((p) => {
+              const worktreeChild = !!worktreeParents?.[p.id];
+              return (
               <ProjectItem
                 key={p.id}
                 project={p}
@@ -586,13 +650,16 @@ export function ProjectList() {
                 isDragging={dragId === p.id}
                 // 태그별 보기에서는 끌어서 정렬을 끈다 — 묶음을 넘는 드롭이 태그를 바꾸는지 순서만
                 // 바꾸는지 모호하다. 순서는 "맨 위로 올리기"나 묶음을 끈 뒤 끌어서 바꾼다.
-                onPointerDownDrag={tagGroups ? undefined : beginDrag}
+                // 워크트리 자식은 자기 순서가 없다(부모를 따라간다).
+                onPointerDownDrag={tagGroups || worktreeChild ? undefined : beginDrag}
                 // 색 구분을 끄면 여기서 NO_COLOR로 갈아 끼운다. ProjectItem은 받은 색을 그리기만
                 // 하므로 그쪽도 project-color.ts도 건드릴 필요가 없다(계산은 계속 돌지만 Map 조회
                 // 하나라 무시할 비용이고, 껐다 켤 때 재계산 깜빡임이 없다).
                 color={projectColorsOn ? (colors.get(p.name) ?? NO_COLOR) : NO_COLOR}
+                worktreeChild={worktreeChild}
               />
-            ))}
+              );
+            })}
           </div>
           );
         })}
@@ -632,8 +699,8 @@ export function ProjectList() {
           style={{
             left: Math.min(menu.x, window.innerWidth - 320), // 세션 열기 항목이 프로젝트 이름을 담아 길다
             // 항목이 늘면 이 상수도 같이 늘려야 한다 — 안 그러면 마지막 항목이 화면 밖으로 나간다
-            // (항목 하나 ≈ 30px · 지금 17~18개 + 구분선 4개).
-            top: Math.max(8, Math.min(menu.y, window.innerHeight - 540)),
+            // (항목 하나 ≈ 30px · 지금 18~19개 + 구분선 4개).
+            top: Math.max(8, Math.min(menu.y, window.innerHeight - 570)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -678,6 +745,17 @@ export function ProjectList() {
               setMenu(null);
             }}
           />
+          {/* 워크트리에서 또 만드는 길은 열지 않는다 — 자식은 부모를 따라다니는 한 단계 묶음이다. */}
+          {!worktreeParents?.[menu.project.id] && (
+            <MenuItem
+              icon={GitBranchPlus}
+              label={msg.git.worktree.menuCreate}
+              onClick={() => {
+                setWorktreeFor(menu.project);
+                setMenu(null);
+              }}
+            />
+          )}
           <div className="my-1 border-t border-edge" />
           <MenuItem
             icon={StickyNote}
@@ -744,6 +822,15 @@ export function ProjectList() {
             />
           )}
           <div className="my-1 border-t border-edge" />
+          {/* 워크트리 자식에만 — 부모·일반 레포에서 폴더를 지우는 길은 없다(백엔드도 거절한다). */}
+          {worktreeParents?.[menu.project.id] && (
+            <MenuItem
+              icon={Trash2}
+              label={msg.git.worktree.menuRemove}
+              danger
+              onClick={() => handleRemoveWorktree(menu.project)}
+            />
+          )}
           <MenuItem
             icon={Trash2}
             label={msg.shell.projectList.menuRemoveProject}
@@ -762,6 +849,10 @@ export function ProjectList() {
           allProjects={projects ?? []}
           onClose={() => setTagsFor(null)}
         />
+      )}
+
+      {worktreeFor && (
+        <WorktreeCreateDialog project={worktreeFor} onClose={() => setWorktreeFor(null)} />
       )}
 
       <ResizeHandle onMouseDown={startResize} />

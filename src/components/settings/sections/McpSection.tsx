@@ -50,6 +50,21 @@ export function McpSection({ form, update, hl }: SectionProps) {
           </span>
         </label>
       </Hl>
+      <Hl id="mcpAllowWrites" hl={hl}>
+        <label className={`flex items-start gap-2 ${form.mcpEnabled ? "" : "opacity-50"}`}>
+          <input
+            type="checkbox"
+            checked={form.mcpAllowWrites}
+            disabled={!form.mcpEnabled}
+            onChange={(e) => update("mcpAllowWrites", e.target.checked)}
+            className="mt-0.5 accent-accent"
+          />
+          <span>
+            {msg.settings.mcp.allowWrites}
+            <span className="block text-[11px] text-warn">{msg.settings.mcp.allowWritesHint}</span>
+          </span>
+        </label>
+      </Hl>
       {form.mcpEnabled && (
         <>
           <Hl id="mcpPort" hl={hl}>

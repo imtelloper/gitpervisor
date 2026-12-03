@@ -209,6 +209,24 @@ export async function createTerminal(opts: {
   ensureSizeResyncOnVisible();
   const existing = registry.get(opts.id);
   if (existing) return existing;
+  // 같은 id 로 동시에 두 번 불리면(MCP 가 연 터미널을 그 사이 사용자가 눌러 pane 이 마운트되는 경우 등) 둘 다
+  // registry 를 비어 있다고 보고 term_open 을 두 번 보낸다 — 앞의 셸이 미아로 샌다. 진행 중인 것을 같이 기다린다.
+  const pending = creating.get(opts.id);
+  if (pending) return pending;
+  const run = createTerminalUncached(opts).finally(() => creating.delete(opts.id));
+  creating.set(opts.id, run);
+  return run;
+}
+
+const creating = new Map<string, Promise<TermInstance>>();
+
+async function createTerminalUncached(opts: {
+  id: string;
+  projectId: string;
+  fontSize: number;
+  attach?: boolean;
+  label?: string;
+}): Promise<TermInstance> {
   // 이 창의 레지스트리에 없다 = 여기서 처음 그린다. 이때 같은 id의 PTY가 다른 창(모아보기
   // 별도 창 등)이나 이전 렌더로 이미 살아 있을 수 있다.
   //

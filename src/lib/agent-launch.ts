@@ -75,6 +75,21 @@ export function openTerminalWith(projectId: string, agent: TerminalAgent | null)
   });
 }
 
+/** 새 터미널 탭을 정해진 paneId 로 — MCP `open_terminal`(lib/mcp-terminal-events.ts)은 id 를 Rust 가 먼저 정한다.
+ *  열었으면 `onOpened` 에 탭 id 를 준다(OpenCode 준비를 취소하면 열지 않으므로 부르지 않는다). */
+export function openTerminalWithPaneId(
+  projectId: string,
+  paneId: string,
+  agent: TerminalAgent | null,
+  onOpened?: (tabId: string) => void,
+): void {
+  runWithAgent(agent, (input) => {
+    const { tabId } = useTerminals.getState().openTerminal(projectId, { paneId });
+    if (input) queueInitialInput(paneId, input);
+    onOpened?.(tabId);
+  });
+}
+
 /** 패널 분할 — 새 칸에 에이전트를 띄운다. */
 export function splitPaneWith(
   tabId: string,

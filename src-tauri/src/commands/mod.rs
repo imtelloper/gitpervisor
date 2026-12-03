@@ -54,6 +54,7 @@ mod tree_props;
 mod video;
 mod video_container;
 mod video_remux;
+mod worktree;
 
 pub use actions::*;
 pub use browser::*;
@@ -101,3 +102,4 @@ pub use tree_props::*;
 pub use video::*;
 pub use video_container::*;
 pub use video_remux::*;
+pub use worktree::*;

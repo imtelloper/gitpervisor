@@ -46,6 +46,9 @@ pub enum ErrorCode {
     /// 관리자(root) 권한이 필요하다(리소스 모니터 PC 관리 — DOCS/pc-care-design.md §2). 프런트는 이 코드면
     /// "관리자 권한으로 다시 시도"를 보이고 같은 커맨드를 `elevate: true`로 다시 부른다. 대상은 손대지 않은 상태다.
     PermissionDenied,
+    /// 워크트리에 수정·미추적 파일이 있어 git 이 `worktree remove` 를 거절했다(commands/worktree.rs). 프런트는
+    /// 실패 토스트 대신 "변경을 버리고 지우기" 확인을 띄우고 `force: true` 로 다시 부른다. 폴더는 그대로다.
+    WorktreeDirty,
 }
 
 /// 모든 IPC 커맨드의 공통 오류 형태. 프론트엔드는 code로 분기하고 stderr를 상세로 노출한다.

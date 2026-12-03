@@ -344,12 +344,15 @@ pub struct Settings {
     /// 자동 정지 길이(분, 1..=120) — 무한 증가 방어(설계 §4.8). 일시정지한 시간은 세지 않는다.
     pub record_max_minutes: u32,
     // ---- 로컬 MCP 서버 (DOCS/mcp-server-design.md §8) ----
-    /// 기본 꺼짐 — 켜면 `127.0.0.1:<mcp_port>/mcp`에서 읽기 전용 도구를 연다(`mcp.rs`).
+    /// 기본 꺼짐 — 켜면 `127.0.0.1:<mcp_port>/mcp`에서 읽기 도구를 연다(`mcp.rs` — 쓰기는 `mcp_allow_writes`).
     pub mcp_enabled: bool,
     /// 클라이언트 등록 명령에 박히므로 고정 포트다. dev 앱과 둘 다 켜려면 서로 다르게.
     pub mcp_port: u16,
     /// Bearer 토큰 — 켤 때 프런트가 만든다. 비어 있으면 서버를 띄우지 않는다(§4).
     pub mcp_token: String,
+    /// 기본 꺼짐 — 켜면 쓰기 도구(터미널 열기·입력 등)도 목록에 나온다. 요청마다 읽으므로 서버 재시작이 필요 없다
+    /// (DOCS/agent-worktree-orchestration-design.md §4.1).
+    pub mcp_allow_writes: bool,
 }
 
 impl Default for Settings {
@@ -409,6 +412,7 @@ impl Default for Settings {
             mcp_enabled: false,
             mcp_port: 47820,
             mcp_token: String::new(),
+            mcp_allow_writes: false,
         }
     }
 }

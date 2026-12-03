@@ -349,8 +349,11 @@ const ko = {
   mcp: {
     heading: "MCP 서버",
     intro:
-      "Claude Code·Cursor 같은 에이전트가 이 앱의 레포 상태·전체 검색·다른 터미널 출력·메모를 읽게 합니다. 읽기 전용이며, 이 PC 안(127.0.0.1)에서 토큰을 가진 요청만 받습니다.",
+      "Claude Code·Cursor 같은 에이전트가 이 앱의 레포 상태·전체 검색·다른 터미널 출력·메모를 읽게 합니다. 아래 쓰기 도구를 켜지 않으면 읽기 전용이며, 이 PC 안(127.0.0.1)에서 토큰을 가진 요청만 받습니다.",
     enabled: "MCP 서버 켜기",
+    allowWrites: "쓰기 도구 허용",
+    allowWritesHint:
+      "에이전트가 이 PC 에서 터미널을 열고 명령을 입력할 수 있습니다. 입력·닫기는 MCP 로 연 터미널에만 됩니다.",
     portLabel: "포트",
     portHint: "dev 앱과 둘 다 켜려면 서로 다른 포트를 쓰세요",
     tokenLabel: "토큰",
@@ -466,6 +469,7 @@ const ko = {
       keywords: ["음성", "자막", "엔진", "다운로드", "설치"],
     },
     mcpEnabled: { label: "MCP 서버", keywords: ["mcp", "에이전트", "클로드", "커서", "연동"] },
+    mcpAllowWrites: { label: "MCP 쓰기 도구", keywords: ["mcp", "쓰기", "터미널", "입력", "워크트리", "에이전트"] },
     mcpPort: { label: "MCP 포트", keywords: ["mcp", "포트"] },
     mcpToken: { label: "MCP 토큰", keywords: ["mcp", "토큰", "인증", "등록"] },
     appUpdate: { label: "앱 업데이트", keywords: ["업데이트", "버전", "새 버전", "설치"] },
@@ -816,8 +820,11 @@ export const settingsText = defineText(ko, {
     mcp: {
       heading: "MCP server",
       intro:
-        "Lets agents such as Claude Code and Cursor read this app's repo status, cross-repo search, other terminals' output and memos. Read-only, and it only accepts requests with the token from inside this PC (127.0.0.1).",
+        "Lets agents such as Claude Code and Cursor read this app's repo status, cross-repo search, other terminals' output and memos. Read-only unless write tools are allowed below, and it only accepts requests with the token from inside this PC (127.0.0.1).",
       enabled: "Enable MCP server",
+      allowWrites: "Allow write tools",
+      allowWritesHint:
+        "Agents can open terminals on this PC and type commands into them. Typing and closing only work on terminals opened through MCP.",
       portLabel: "Port",
       portHint: "Use different ports if the dev app runs it too",
       tokenLabel: "Token",
@@ -945,6 +952,7 @@ export const settingsText = defineText(ko, {
         keywords: ["whisper", "whisper.cpp", "vad", "download", "brew"],
       },
       mcpEnabled: { label: "MCP server", keywords: ["mcp", "agent", "claude", "cursor", "integration"] },
+      mcpAllowWrites: { label: "MCP write tools", keywords: ["mcp", "write", "terminal", "input", "worktree", "agent"] },
       mcpPort: { label: "MCP port", keywords: ["mcp", "port"] },
       mcpToken: { label: "MCP token", keywords: ["mcp", "token", "auth", "register"] },
       appUpdate: { label: "App update", keywords: ["update", "version", "upgrade"] },

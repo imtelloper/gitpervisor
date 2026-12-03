@@ -299,6 +299,30 @@ const ko = {
     newBrowser: "새 브라우저",
     newApiClient: "새 API 클라이언트",
   },
+  worktree: {
+    menuCreate: "새 워크트리…",
+    menuRemove: "워크트리 지우기",
+    createTitle: (project: string) => `새 워크트리 — ${project}`,
+    createHint: (folder: string) =>
+      `같은 이름으로 브랜치와 폴더를 만들고 프로젝트로 추가합니다. 폴더는 ${folder} 아래에 생깁니다.`,
+    nameLabel: "이름 (브랜치 · 폴더)",
+    namePlaceholder: "예: auth-fix",
+    nameRequired: "이름을 입력하세요",
+    baseLabel: "기준",
+    basePlaceholder: "비우면 현재 HEAD",
+    agentLabel: "시작 에이전트",
+    agentNone: "없음 (셸만)",
+    create: "만들기",
+    creating: "만드는 중…",
+    removeTitle: "워크트리 지우기",
+    removeMessage: (branch: string) =>
+      `워크트리 폴더를 지우고 목록에서 뺍니다. 브랜치 '${branch}' 는 남습니다.`,
+    removeConfirm: "지우기",
+    dirtyTitle: "변경이 남아 있습니다",
+    dirtyMessage:
+      "수정했거나 추적하지 않는 파일이 있어 git 이 지우기를 거절했습니다. 그 변경을 버리고 지울까요? 되돌릴 수 없습니다.",
+    dirtyConfirm: "변경을 버리고 지우기",
+  },
 };
 
 export const gitText = defineText(ko, {
@@ -580,6 +604,30 @@ export const gitText = defineText(ko, {
       newOpenCodeTerminal: "New terminal with an OpenCode session",
       newBrowser: "New browser",
       newApiClient: "New API client",
+    },
+    worktree: {
+      menuCreate: "New worktree…",
+      menuRemove: "Delete worktree",
+      createTitle: (project) => `New worktree — ${project}`,
+      createHint: (folder) =>
+        `Creates a branch and a folder with the same name and adds it as a project. The folder goes under ${folder}.`,
+      nameLabel: "Name (branch · folder)",
+      namePlaceholder: "e.g. auth-fix",
+      nameRequired: "Enter a name",
+      baseLabel: "Base",
+      basePlaceholder: "Leave empty for the current HEAD",
+      agentLabel: "Start agent",
+      agentNone: "None (shell only)",
+      create: "Create",
+      creating: "Creating…",
+      removeTitle: "Delete worktree",
+      removeMessage: (branch) =>
+        `Deletes the worktree folder and removes it from the list. The branch '${branch}' is kept.`,
+      removeConfirm: "Delete",
+      dirtyTitle: "There are uncommitted changes",
+      dirtyMessage:
+        "git refused to delete the worktree because it has modified or untracked files. Discard those changes and delete it? This can't be undone.",
+      dirtyConfirm: "Discard changes and delete",
     },
   },
 });

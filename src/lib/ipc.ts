@@ -377,6 +377,7 @@ export interface Settings {
   mcpEnabled: boolean; // 기본 false
   mcpPort: number; // 기본 47820 — 클라이언트 등록 명령에 박힌다
   mcpToken: string; // Bearer 토큰 — 켤 때 McpSection 이 만든다, 비면 서버가 안 뜬다
+  mcpAllowWrites: boolean; // 기본 false — 쓰기 도구(터미널 열기·입력)를 연다(DOCS/agent-worktree-orchestration-design.md §4.1)
 }
 
 /** 저장된 설정 기준의 MCP 서버 상태 — 폼의 미저장 값과 다를 수 있다. */
@@ -1568,7 +1569,10 @@ export type ErrorCode =
   // 빠른 재생용 사본 리먹서가 이 파일 구조를 다루지 않는다(video_remux.rs) — 실패가 아니라 ffmpeg 경로로 넘기라는 신호다.
   | "UNSUPPORTED"
   // 관리자 권한 필요(리소스 모니터 PC 관리 — DOCS/pc-care-design.md §2). "관리자 권한으로 다시 시도"를 보인다.
-  | "PERMISSION_DENIED";
+  | "PERMISSION_DENIED"
+  // 워크트리에 수정·미추적 파일이 있어 git 이 지우기를 거절했다(commands/worktree.rs). 폴더는 그대로다 —
+  // "변경을 버리고 지우기"를 묻고 force 로 다시 부른다.
+  | "WORKTREE_DIRTY";
 
 // ---- API 클라이언트 전송 계약 (commands/http.rs §4.9 / §5.1) ----
 // 백엔드 HttpRequest의 camelCase serde와 1:1 정합. lib/apiclient.ts에서 조립한
@@ -1841,6 +1845,15 @@ export const ipc = {
   /** 프로젝트 하나의 태그 집합을 통째로 교체 — 정규화된 결과 프로젝트를 돌려준다. */
   setProjectTags: (id: string, tags: string[]) =>
     callMutating<Project>("set_project_tags", { id, tags }),
+  // ---- git 워크트리 (commands/worktree.rs — DOCS/agent-worktree-orchestration-design.md §3) ----
+  /** 워크트리 자식 projectId → 부모 projectId. 관계는 저장하지 않고 `.git` 파일에서 계산한다. */
+  worktreeParents: () => call<Record<string, string>>("worktree_parents"),
+  /** base 가 null 이면 이 프로젝트의 HEAD 에서 갈라진다. 등록된 새 프로젝트를 돌려준다. */
+  worktreeCreate: (projectId: string, name: string, base: string | null) =>
+    callMutating<Project>("worktree_create", { projectId, name, base }),
+  /** 워크트리 프로젝트만 — 부모·일반 레포는 거절된다. 브랜치는 남긴다. */
+  worktreeRemove: (projectId: string, force: boolean) =>
+    callMutating<void>("worktree_remove", { projectId, force }),
   // 배치: 레포 수 × 콜드 git spawn을 고려해 타임아웃을 넉넉히 잡는다.
   // attempts:1 — 유실돼도 재시도로 슬롯을 길게 점유하지 않는다(다음 이벤트/포커스가 재조회).
   getStatuses: (projectIds: string[]) =>

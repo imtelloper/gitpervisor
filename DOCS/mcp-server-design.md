@@ -100,6 +100,8 @@ Claude Code / Cursor ── POST http://127.0.0.1:<mcpPort>/mcp (Bearer 토큰)
 쓰기 도구는 **별도 토글**(`mcpAllowWrites`) 뒤에 둔다: `add_memo` → `stage`/`commit` → `terminal_input`
 (사실상 임의 명령 실행 — 가장 마지막, 도구마다 확인 대화상자 검토).
 
+쓰기 도구는 `agent-worktree-orchestration-design.md` §4 로 구현됨(`mcp_terminal_tools.rs` — 터미널 열기·입력·닫기·워크트리 만들기, 읽기 도구 `wait_terminals`).
+
 ## 7. 클라이언트 등록
 
 - Claude Code: `claude mcp add --transport http gitpervisor http://127.0.0.1:<포트>/mcp --header "Authorization: Bearer <토큰>"`

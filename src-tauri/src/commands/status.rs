@@ -183,6 +183,11 @@ async fn resolve_git_dir(repo: &Path) -> Option<PathBuf> {
         return Some(dot);
     }
     let text = tokio::fs::read_to_string(&dot).await.ok()?;
+    gitdir_from_dot_git_text(&text, repo)
+}
+
+/// `.git` **파일** 내용(`gitdir: <경로>`)의 해석 — `resolve_git_dir` 와 워크트리 부모 계산(worktree.rs)이 같이 쓴다.
+pub(super) fn gitdir_from_dot_git_text(text: &str, repo: &Path) -> Option<PathBuf> {
     let rest = text.lines().next()?.strip_prefix("gitdir:")?.trim();
     if rest.is_empty() {
         return None;

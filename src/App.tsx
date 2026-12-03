@@ -39,6 +39,7 @@ import { WorkspaceTabs } from "./components/workspace/WorkspaceTabs";
 import { currentMessages, useMessages } from "./i18n/ui-language";
 import { useAgentNotifications } from "./lib/agent-notify";
 import { openDocWindow } from "./lib/floating";
+import { useMcpTerminalEvents } from "./lib/mcp-terminal-events";
 import { errorMessage, ipc, type Project, type RecordSaved } from "./lib/ipc";
 import { isWindows } from "./lib/platform";
 import { isRemoteFeatureVisible } from "./lib/remote-availability";
@@ -105,6 +106,7 @@ export default function App() {
   // events.ts의 focusManager 연결부에서 함께 배선된다(태스크 04).
   useProjectRootsPrefetch(); // 전 프로젝트 루트 병렬 프리페치 → 트리 즉시 표시
   useAgentNotifications(); // AI 작업 완료 OS 알림 (메인 창 1회 — 설정 모드별)
+  useMcpTerminalEvents(); // MCP 쓰기 도구의 터미널 열기·닫기 (메인 창만 듣는다)
   useReportSchedule(); // 주간 리포트 예약 생성 (메인 창 1회 — 태스크 70 §10)
 
   // 선택 테마를 <html data-theme>로 적용 — CSS 변수 오버라이드가 전체 팔레트를 바꾼다

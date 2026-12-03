@@ -874,3 +874,82 @@ pub fn note_image_not_found(id: &str) -> String {
         Lang::En => format!("Note image not found: {id}"),
     }
 }
+
+// ───────────────────────── 워크트리(commands/worktree.rs) ─────────────────────────
+
+pub fn worktree_name_invalid() -> &'static str {
+    match lang() {
+        Lang::Ko => "쓸 수 없는 워크트리 이름입니다 — 빈 값, 경로 구분자, '..', 앞뒤 공백·점, '-' 로 시작하는 이름은 안 됩니다",
+        Lang::En => "Invalid worktree name — it can't be empty, contain path separators or '..', start or end with a space or dot, or start with '-'",
+    }
+}
+
+pub fn worktree_branch_name_invalid(name: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("'{name}' 은(는) git 브랜치 이름으로 쓸 수 없습니다"),
+        Lang::En => format!("'{name}' is not a valid git branch name"),
+    }
+}
+
+pub fn worktree_base_invalid(base: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("기준은 '-' 로 시작할 수 없습니다: {base}"),
+        Lang::En => format!("The base can't start with '-': {base}"),
+    }
+}
+
+pub fn worktree_location_unavailable(repo: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("레포가 드라이브 루트에 있어 워크트리 폴더 자리를 정할 수 없습니다: {repo}"),
+        Lang::En => format!("Can't place a worktree folder for a repository at a drive root: {repo}"),
+    }
+}
+
+pub fn worktree_folder_exists(path: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("같은 이름의 폴더가 이미 있습니다: {path}"),
+        Lang::En => format!("A folder with this name already exists: {path}"),
+    }
+}
+
+pub fn worktree_bundle_create_failed(path: &str, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("워크트리 묶음 폴더를 만들지 못했습니다({path}): {err}"),
+        Lang::En => format!("Couldn't create the worktree folder {path}: {err}"),
+    }
+}
+
+pub fn worktree_create_failed() -> &'static str {
+    match lang() {
+        Lang::Ko => "워크트리를 만들지 못했습니다",
+        Lang::En => "Couldn't create the worktree",
+    }
+}
+
+pub fn worktree_remove_not_worktree() -> &'static str {
+    match lang() {
+        Lang::Ko => "워크트리 프로젝트가 아닙니다 — 부모 레포나 일반 레포는 이 방법으로 지울 수 없습니다",
+        Lang::En => "Not a worktree project — a parent or regular repository can't be deleted this way",
+    }
+}
+
+pub fn worktree_has_changes() -> &'static str {
+    match lang() {
+        Lang::Ko => "수정했거나 추적하지 않는 파일이 있어 워크트리를 지우지 않았습니다",
+        Lang::En => "The worktree has modified or untracked files, so it wasn't deleted",
+    }
+}
+
+pub fn worktree_remove_failed() -> &'static str {
+    match lang() {
+        Lang::Ko => "워크트리를 지우지 못했습니다",
+        Lang::En => "Couldn't delete the worktree",
+    }
+}
+
+pub fn worktree_folder_in_use() -> &'static str {
+    match lang() {
+        Lang::Ko => "다른 프로그램이 이 워크트리 폴더를 쓰고 있어 지우지 못했습니다 — 그 폴더에서 연 터미널·편집기·서버를 닫고 다시 시도하세요",
+        Lang::En => "Couldn't delete the worktree because another program is using its folder — close any terminal, editor or server opened there and try again",
+    }
+}

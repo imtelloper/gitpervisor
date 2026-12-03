@@ -239,11 +239,54 @@ pub struct TerminalSession {
 /// ponytail: 고정 바이트 링 — Claude TUI(~1KB/s)면 수 분치라 "지금 화면"에는 충분, 더 긴 이력이 필요해지면 키운다.
 const TAIL_BYTES: usize = 256 * 1024;
 
+/// 최근 원시 출력 링 + 붙여넣기 모드. 모드는 링에서 다시 읽지 않고 따로 쥔다 — 모드를 켜는 시퀀스는 TUI 가 뜰 때 한 번만
+/// 오므로, 워커가 몇 분만 일해도 링 밖으로 밀려나 "꺼짐"으로 읽혔다(MCP `send_terminal` 의 여러 줄 지시가 전부 거절됨).
 #[derive(Default)]
-struct TermTail(std::collections::VecDeque<u8>);
+struct TermTail(std::collections::VecDeque<u8>, BracketedPasteTrack);
+
+/// `ESC[?2004` + `h`(켬)/`l`(끔). 매개변수를 묶은 꼴(`ESC[?1049;2004h`)은 보지 않는다 — Claude·Codex·셸은 따로 보낸다.
+const BRACKETED_PASTE_PREFIX: &[u8; 7] = b"\x1b[?2004";
+
+#[derive(Default)]
+struct BracketedPasteTrack {
+    on: bool,
+    /// 직전 청크의 끝 7바이트 — 시퀀스가 청크 경계에 걸쳐 와도 잡는다. 펌프의 뜨거운 경로라 힙을 쓰지 않는다.
+    carry: [u8; 7],
+    carry_len: usize,
+}
+
+impl BracketedPasteTrack {
+    fn feed(&mut self, data: &[u8]) {
+        let head = data.len().min(7);
+        let mut joint_buf = [0u8; 14];
+        joint_buf[..self.carry_len].copy_from_slice(&self.carry[..self.carry_len]);
+        joint_buf[self.carry_len..self.carry_len + head].copy_from_slice(&data[..head]);
+        let joint = &joint_buf[..self.carry_len + head];
+        // 8바이트 시퀀스는 7바이트 조각 하나에 다 들어갈 수 없다 — joint 에서 찾은 것은 경계에 걸친 것뿐이고, data 안의 것보다 앞선다.
+        for seg in [joint, data] {
+            if let Some(on) = last_bracketed_paste_switch(seg) {
+                self.on = on;
+            }
+        }
+        let keep = if data.len() >= 7 { &data[data.len() - 7..] } else { &joint[joint.len().saturating_sub(7)..] };
+        let mut next = [0u8; 7];
+        next[..keep.len()].copy_from_slice(keep);
+        self.carry = next;
+        self.carry_len = keep.len();
+    }
+}
+
+fn last_bracketed_paste_switch(bytes: &[u8]) -> Option<bool> {
+    bytes
+        .windows(8)
+        .rev()
+        .find(|w| w[..7] == BRACKETED_PASTE_PREFIX[..] && matches!(w[7], b'h' | b'l'))
+        .map(|w| w[7] == b'h')
+}
 
 impl TermTail {
     fn push(&mut self, data: &[u8]) {
+        self.1.feed(data);
         let data = &data[data.len().saturating_sub(TAIL_BYTES)..];
         let over = (self.0.len() + data.len()).saturating_sub(TAIL_BYTES);
         self.0.drain(..over);
@@ -278,6 +321,8 @@ pub(crate) struct TermSnapshot {
     pub rows: u16,
     pub cols: u16,
     pub tail: Vec<u8>,
+    /// 그 터미널 프로그램이 지금 붙여넣기 모드(`ESC[?2004h`)를 켰는가 — `TermTail` 이 링과 따로 추적한다.
+    pub bracketed_paste: bool,
 }
 
 /// 살아 있는 터미널 전부의 사본. 전역 락은 Arc 복제까지만 쥔다 — 꼬리 복사·크기 조회는 그 밖에서.
@@ -297,8 +342,12 @@ pub(crate) fn term_snapshots(state: &AppState) -> Vec<TermSnapshot> {
         .map(|((term_id, label, project_id, shell), master, tail)| {
             // 크기를 못 읽으면 xterm 기본값으로 다시 그린다 — 읽기용 근사라 틀려도 줄바꿈 위치만 어긋난다.
             let size = master.lock().unwrap_or_else(|e| e.into_inner()).get_size().ok();
-            let tail: Vec<u8> = tail.lock().unwrap_or_else(|e| e.into_inner()).0.iter().copied().collect();
+            let (tail, bracketed_paste) = {
+                let t = tail.lock().unwrap_or_else(|e| e.into_inner());
+                (t.0.iter().copied().collect::<Vec<u8>>(), t.1.on)
+            };
             TermSnapshot {
+                bracketed_paste,
                 term_id,
                 label,
                 project_id,
@@ -629,17 +678,22 @@ pub fn term_write(
     term_id: String,
     data: String,
 ) -> Result<(), IpcError> {
+    term_write_to_session(&state, &term_id, data.as_bytes())
+}
+
+/// `term_write` 의 몸통 — MCP `send_terminal`(mcp_terminal_tools.rs)도 키 입력과 같은 길로 쓰게 뺐다.
+pub(crate) fn term_write_to_session(state: &AppState, term_id: &str, data: &[u8]) -> Result<(), IpcError> {
     // 전역 락은 **Arc 복제까지만** 쥔다. 예전에는 이 락 아래에서 write_all+flush를 했고,
     // 한 세션의 ConPTY 입력 버퍼가 차면 터미널 13개의 키 입력이 함께 막혔다(태스크 63 §3.4).
     let writer = {
         let terms = state.terminals.lock().unwrap_or_else(|e| e.into_inner());
         terms
-            .get(&term_id)
+            .get(term_id)
             .map(|s| Arc::clone(&s.writer))
             .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_git_net::terminal_session_not_found()))?
     };
     let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-    w.write_all(data.as_bytes())
+    w.write_all(data)
         .and_then(|_| w.flush())
         .map_err(|e| IpcError::new(ErrorCode::Io, text_git_net::terminal_write_failed(e)))
 }
@@ -1455,6 +1509,41 @@ mod tail_tests {
         assert_eq!(t.0.len(), TAIL_BYTES);
         assert_eq!(t.0.back(), Some(&b'z'));
         assert!(t.0.iter().all(|&b| b != b'x'));
+    }
+
+    #[test]
+    fn term_tail_tracks_bracketed_paste_mode_past_the_ring() {
+        let mut t = TermTail::default();
+        assert!(!t.1.on);
+        t.push(b"\x1b[?2004h> ");
+        assert!(t.1.on);
+        t.push(b"out\x1b[?2004l$ ");
+        assert!(!t.1.on);
+        // 한 청크 안에서 켰다 껐다 하면 마지막 것.
+        t.push(b"\x1b[?2004h..\x1b[?2004l..\x1b[?2004h");
+        assert!(t.1.on);
+
+        // 시퀀스가 청크 경계에 걸쳐 와도 잡는다 — 자르는 자리를 전부 시험한다(1바이트씩 오는 것 포함).
+        let seq = b"ab\x1b[?2004l";
+        for cut in 1..seq.len() {
+            let mut t = TermTail::default();
+            t.push(b"\x1b[?2004h");
+            t.push(&seq[..cut]);
+            t.push(&seq[cut..]);
+            assert!(!t.1.on, "cut={cut}");
+        }
+        let mut t = TermTail::default();
+        for b in b"x\x1b[?2004hy" {
+            t.push(&[*b]);
+        }
+        assert!(t.1.on);
+
+        // 켠 뒤 링보다 많은 출력이 밀려와도 모드는 남는다.
+        let mut t = TermTail::default();
+        t.push(b"\x1b[?2004h");
+        t.push(&vec![b'k'; 300 * 1024]);
+        assert!(t.1.on);
+        assert!(!t.0.iter().any(|&b| b == 0x1b), "시퀀스는 링에서 밀려났어야 한다");
     }
 
     #[test]
