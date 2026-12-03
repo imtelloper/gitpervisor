@@ -1,5 +1,7 @@
 import { create } from "zustand";
 
+import type { PmAllTasksGroupBy } from "../lib/pm-view-engine";
+
 // 프로젝트(작업 관리) 화면의 UI 상태 — 창마다 따로다(모달이 뜨는 메인 창과 별도 창 doc-pm 이 각자 가진다).
 // 데이터(프로젝트 · 작업)는 여기 두지 않는다 — react-query 캐시가 진실이다(queries/index.ts 의 usePmProject).
 
@@ -42,6 +44,12 @@ interface PmUiState {
   collapsedGroups: Record<string, true>;
   /** 하위 작업을 펼친 작업 id */
   expandedTasks: Record<string, true>;
+  /** 사이드바 "모든 작업" 화면 — 켜져 있으면 프로젝트 화면 대신 그린다. 프로젝트를 고르면 꺼진다. */
+  allTasksOpen: boolean;
+  /** "모든 작업" 화면의 검색어 · 묶기 · 완료 포함 — 뷰가 아니라 창마다의 상태라 저장하지 않는다. */
+  allTasksSearch: string;
+  allTasksGroupBy: PmAllTasksGroupBy;
+  allTasksIncludeDone: boolean;
   /** 작업별 쓰다 만 댓글 — 상세를 닫았다 열어도 남는다(닫을 때 잃는 입력이 없어야 한다, 설계 R-2). */
   commentDrafts: Record<string, string>;
   selectProject: (id: string) => void;
@@ -56,6 +64,10 @@ interface PmUiState {
   toggleGroup: (groupKey: string) => void;
   setTaskExpanded: (taskId: string, expanded: boolean) => void;
   setCommentDraft: (taskId: string, text: string) => void;
+  setAllTasksOpen: (open: boolean) => void;
+  setAllTasksSearch: (search: string) => void;
+  setAllTasksGroupBy: (groupBy: PmAllTasksGroupBy) => void;
+  setAllTasksIncludeDone: (on: boolean) => void;
 }
 
 function toggled(set: Record<string, true>, id: string, on: boolean): Record<string, true> {
@@ -79,9 +91,19 @@ export const usePm = create<PmUiState>((set) => ({
   collapsedGroups: {},
   expandedTasks: {},
   commentDrafts: {},
+  allTasksOpen: false,
+  allTasksSearch: "",
+  allTasksGroupBy: "project",
+  allTasksIncludeDone: false,
   selectProject: (id) => {
     localStorage.setItem(LAST_KEY, id);
-    set((s) => (s.projectId === id ? s : { projectId: id, openTaskId: null, trashOpen: false, search: "" }));
+    set((s) =>
+      s.projectId === id
+        ? s.allTasksOpen
+          ? { allTasksOpen: false }
+          : s
+        : { projectId: id, openTaskId: null, trashOpen: false, search: "", allTasksOpen: false },
+    );
   },
   openTask: (id) => set({ openTaskId: id }),
   setTrashOpen: (open) => set({ trashOpen: open, openTaskId: null }),
@@ -107,4 +129,9 @@ export const usePm = create<PmUiState>((set) => ({
       else delete next[taskId];
       return { commentDrafts: next };
     }),
+  // 상세 · 휴지통을 닫는다 — 안 보이는 층이 남으면 Esc 가 그것부터 "닫아" 한 번 헛돈다.
+  setAllTasksOpen: (open) => set(open ? { allTasksOpen: true, openTaskId: null, trashOpen: false } : { allTasksOpen: false }),
+  setAllTasksSearch: (allTasksSearch) => set({ allTasksSearch }),
+  setAllTasksGroupBy: (allTasksGroupBy) => set({ allTasksGroupBy }),
+  setAllTasksIncludeDone: (allTasksIncludeDone) => set({ allTasksIncludeDone }),
 }));

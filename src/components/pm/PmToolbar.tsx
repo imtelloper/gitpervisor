@@ -1,4 +1,4 @@
-import { ArrowDownUp, Check, Filter, Layers, ListTree, Plus, Search } from "lucide-react";
+import { ArrowDownUp, Check, Download, Filter, Layers, ListTree, Plus, Search } from "lucide-react";
 import { useState } from "react";
 
 import type { Messages } from "../../i18n/messages";
@@ -18,6 +18,7 @@ import {
 import { usePmActions } from "../../queries";
 import { usePm } from "../../stores/pm";
 import { menuAtElement, PmMenu, PmMenuItem, PmStatusDot, type PmMenuAt } from "./pm-fields";
+import { pmExportTableCsv } from "./PmTableView";
 
 const PM_GROUP_OPTIONS: PmGroupBy[] = ["status", "priority", "assignees", "tags"];
 const PM_SUBTASK_MODES: PmViewConfig["subtasks"][] = ["hidden", "nested", "flat"];
@@ -67,6 +68,8 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
   const calendar = view.kind === "calendar";
   // 간트는 늘 트리라 그룹 · 하위 작업이 뜻이 없다. 정렬은 형제 순서로 쓴다.
   const gantt = view.kind === "gantt";
+  // 표는 그룹 없이 하위 작업도 독립 줄로 그린다 — 그룹 · 하위 작업이 뜻이 없다. 정렬은 열 머리와 같은 값.
+  const table = view.kind === "table";
   const update =(patch: Partial<PmViewConfig>) =>
     void actions.saveView(project.id, { ...view, config: { ...config, ...patch } });
   const open = (kind: PmToolbarMenu) => (e: React.MouseEvent<HTMLElement>) =>
@@ -87,7 +90,7 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
 
   return (
     <div data-gpv="pm-toolbar" className="flex h-9 shrink-0 items-center gap-1 border-b border-edge px-3">
-      {!calendar && !gantt && (
+      {!calendar && !gantt && !table && (
         <>
           <PmToolbarButton onClick={open("group")} changed={groupBy !== "status"}>
             <Layers size={13} /> {groupBy !== "status" ? t.groupValue(groupName) : t.group}
@@ -142,10 +145,28 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
           className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-fg-dim"
         />
       </label>
+      {table && (
+        <PmToolbarButton
+          data-gpv="pm-table-export"
+          onClick={() => void pmExportTableCsv(project, view, search, msg)}
+          changed={false}
+          title={msg.pm.table.exportTitle}
+        >
+          <Download size={13} /> {msg.pm.table.export}
+        </PmToolbarButton>
+      )}
       <button
         onClick={() => setQuickAddFirst(true)}
         disabled={addDisabled}
-        title={calendar ? msg.pm.calendar.addTaskTitle : t.addTaskTitle}
+        title={
+          calendar
+            ? msg.pm.calendar.addTaskTitle
+            : gantt
+              ? msg.pm.gantt.addTaskTitle
+              : table
+                ? msg.pm.table.addTaskTitle
+                : t.addTaskTitle
+        }
         className="flex items-center gap-1 rounded bg-accent px-2 py-1 text-[12px] font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
       >
         <Plus size={13} /> {t.addTask}

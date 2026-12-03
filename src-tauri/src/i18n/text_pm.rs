@@ -298,3 +298,24 @@ pub fn file_move_failed(path: impl Display, e: impl Display) -> String {
         Lang::En => format!("Failed to move the project file to the trash ({path}): {e}"),
     }
 }
+
+pub fn export_dialog_title() -> &'static str {
+    match lang() {
+        Lang::Ko => "작업 목록 내보내기",
+        Lang::En => "Export tasks",
+    }
+}
+
+pub fn export_filter_csv() -> &'static str {
+    match lang() {
+        Lang::Ko => "CSV 파일",
+        Lang::En => "CSV file",
+    }
+}
+
+pub fn export_write_failed(path: impl Display, e: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("내보내기 파일을 쓰지 못했습니다({path}): {e}"),
+        Lang::En => format!("Failed to write the export file ({path}): {e}"),
+    }
+}

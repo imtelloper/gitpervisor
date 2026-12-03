@@ -1,4 +1,4 @@
-import { PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
+import { ListChecks, PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -22,6 +22,8 @@ export function PmSidebar({ projects, selectedId }: { projects: PmProjectSummary
   const selectProject = usePm((s) => s.selectProject);
   const creating = usePm((s) => s.creatingProject);
   const setCreating = usePm((s) => s.setCreatingProject);
+  const allTasksOpen = usePm((s) => s.allTasksOpen);
+  const setAllTasksOpen = usePm((s) => s.setAllTasksOpen);
   const actions = usePmActions();
   const [menu, setMenu] = useState<{ at: PmMenuAt; project: PmProjectSummary } | null>(null);
   /** 드래그 중 끼워 넣을 자리(0..projects.length) */
@@ -125,6 +127,19 @@ export function PmSidebar({ projects, selectedId }: { projects: PmProjectSummary
         </button>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5">
+        <button
+          data-gpv="pm-all-tasks-item"
+          onClick={() => setAllTasksOpen(true)}
+          title={msg.pm.allTasks.itemTitle}
+          aria-pressed={allTasksOpen}
+          className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] ${
+            allTasksOpen ? "bg-selection text-fg" : "text-fg-muted hover:bg-raised hover:text-fg"
+          }`}
+        >
+          <ListChecks size={13} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{msg.pm.allTasks.item}</span>
+        </button>
+        <div className="mx-2 my-1 border-t border-edge" />
         {projects.map((p, i) => (
           <div key={p.id} className="relative" data-pm-project-index={i}>
             {dropIndex === i && <PmDropLine top />}

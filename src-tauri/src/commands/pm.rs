@@ -3,20 +3,20 @@
 //! 변경은 전부 `pm_mutate` 를 탄다. 6단계 MCP 도구(mcp.rs)는 같은 함수를 `PmActor::Agent`, origin "mcp" 로 부른다(§8.1) —
 //! 검증과 이력 기록이 한 곳에 있게.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Emitter};
 
 use super::pm_store::*;
 use crate::error::{ErrorCode, IpcError};
-use crate::i18n::text_git_net;
+use crate::i18n::{text_files, text_git_net, text_pm};
 
 /// 읽고-고치고-쓰기를 직렬화한다 — 모달과 별도 창이 동시에 보낸 변경이 서로를 덮지 않게.
 // ponytail: 전역 락 — 프로젝트별 락은 체감 지연이 생기면.
 static PM_LOCK: Mutex<()> = Mutex::new(());
 
-fn pm_dir(app: &AppHandle) -> Result<PathBuf, IpcError> {
+pub(crate) fn pm_dir(app: &AppHandle) -> Result<PathBuf, IpcError> {
     crate::state::data_root(app)
         .map(|d| d.join("pm"))
         .ok_or_else(|| IpcError::new(ErrorCode::Io, text_git_net::data_folder_not_found()))
@@ -224,4 +224,33 @@ pub fn pm_save_view(app: AppHandle, window: tauri::Window, project_id: String, v
 #[tauri::command(async)]
 pub fn pm_delete_view(app: AppHandle, window: tauri::Window, project_id: String, view_id: String) -> Result<PmProject, IpcError> {
     pm_mutate(&app, PmActor::User, window.label(), &project_id, |p, _actor, _now| super::pm_store::pm_delete_view(p, &view_id))
+}
+
+// ───────────────────────── 내보내기 ─────────────────────────
+
+/// 표 뷰의 CSV 를 파일로 — 저장 대화상자를 Rust 가 띄우고 고른 경로에 쓴다. 경로는 프런트에서 받지 않는다(보안 경계).
+/// 취소 = None. `erd_export_save` 와 같은 방식이고, 그걸 빌려 쓰지 않는 이유는 대화상자 제목 · 형식 필터가 ERD 것이라서다.
+#[tauri::command(async)]
+pub async fn pm_export_csv(app: AppHandle, suggested_name: String, text: String) -> Result<Option<String>, IpcError> {
+    use tauri_plugin_dialog::DialogExt;
+    // blocking_save_file 은 대화상자가 닫힐 때까지 async 워커를 붙잡는다 — 콜백 + oneshot.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title(text_pm::export_dialog_title())
+        .set_file_name(&suggested_name)
+        .add_filter(text_pm::export_filter_csv(), &["csv"])
+        .save_file(move |picked| {
+            // 받는 쪽이 사라졌으면(창이 닫힘) 쓸 곳도 없다 — 버려도 된다.
+            let _ = tx.send(picked);
+        });
+    let picked = rx.await.map_err(|_| IpcError::new(ErrorCode::Io, text_files::file_dialog_no_response()))?;
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| IpcError::new(ErrorCode::Io, text_files::file_path_read_failed(e)))?;
+    tokio::fs::write(&path, text.as_bytes())
+        .await
+        .map_err(|e| IpcError::new(ErrorCode::Io, text_pm::export_write_failed(path.display(), e)))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
 }

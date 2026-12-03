@@ -1,4 +1,4 @@
-import { CalendarDays, ChartGantt, FolderKanban, Kanban, List, Pencil, Plus, SearchX, Trash2 } from "lucide-react";
+import { CalendarDays, ChartGantt, FolderKanban, Kanban, List, Pencil, Plus, SearchX, Table2, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -11,11 +11,13 @@ import { usePm } from "../../stores/pm";
 import { useUi } from "../../stores/ui";
 import { EmptyState } from "../common/EmptyState";
 import { PmMenu, PmMenuItem, type PmMenuAt } from "./pm-fields";
+import { PmAllTasksView } from "./PmAllTasksView";
 import { PmBoardView } from "./PmBoardView";
 import { PmCalendarView } from "./PmCalendarView";
 import { PmGanttView } from "./PmGanttView";
 import { PmRowsView } from "./PmRowsView";
 import { PmSidebar } from "./PmSidebar";
+import { PmTableView } from "./PmTableView";
 import { PmTaskDetail } from "./PmTaskDetail";
 import { PmInlineTitle } from "./PmTaskRow";
 import { PmToolbar } from "./PmToolbar";
@@ -32,6 +34,7 @@ export function PmWorkspace({ onEscapeEmpty }: { onEscapeEmpty?: () => void }) {
   const { data: projects, error, isLoading } = usePmProjects();
   const storedId = usePm((s) => s.projectId);
   const setCreatingProject = usePm((s) => s.setCreatingProject);
+  const allTasksOpen = usePm((s) => s.allTasksOpen);
   const projectId = projects?.some((p) => p.id === storedId) ? storedId : (projects?.[0]?.id ?? null);
 
   const escRef = useRef(onEscapeEmpty);
@@ -59,6 +62,7 @@ export function PmWorkspace({ onEscapeEmpty }: { onEscapeEmpty?: () => void }) {
   let main: React.ReactNode;
   if (error) main = <EmptyState icon={FolderKanban} title={msg.pm.loadFailed(errorMessage(error))} />;
   else if (isLoading || !projects) main = <PmCenterText text={msg.pm.loading} />;
+  else if (allTasksOpen) main = <PmAllTasksView projects={projects} />;
   else if (projectId === null)
     main = (
       <EmptyState
@@ -79,7 +83,7 @@ export function PmWorkspace({ onEscapeEmpty }: { onEscapeEmpty?: () => void }) {
 
   return (
     <div data-gpv="pm-workspace" className="flex h-full min-h-0 w-full bg-base">
-      <PmSidebar projects={projects ?? []} selectedId={projectId} />
+      <PmSidebar projects={projects ?? []} selectedId={allTasksOpen ? null : projectId} />
       <div className="relative flex min-w-0 flex-1 flex-col">{main}</div>
     </div>
   );
@@ -111,11 +115,12 @@ function PmProjectBody({ project }: { project: PmProject }) {
   const setSearch = usePm((s) => s.setSearch);
   const stored = project.views.find((v) => v.id === viewId) ?? project.views[0];
   const view = stored ?? PM_FALLBACK_VIEW;
-  // 캘린더 · 간트 · 표 렌더러는 3~5단계 — 그 전에는 같은 데이터를 목록으로 보인다(표는 설계상 원래 목록과 같은 렌더러다, §4.3).
   const board = view.kind === "board";
   const openTask = openTaskId === null ? undefined : project.tasks.find((t) => t.id === openTaskId);
   const filtering = view.config.filter.rules.length > 0 || search.trim() !== "";
-  const noMatch = filtering && pmFilterTasks(project, view.config, search, pmTodayLocal()).length === 0;
+  // 표는 하위 작업을 늘 독립 줄로 거른다 — 뷰의 하위 작업 설정(숨김 · 중첩)으로 세면 보일 줄이 있는데 "없음"이 뜬다.
+  const matchConfig = view.kind === "table" ? { ...view.config, subtasks: "flat" as const } : view.config;
+  const noMatch = filtering && pmFilterTasks(project, matchConfig, search, pmTodayLocal()).length === 0;
 
   let body: React.ReactNode;
   if (trashOpen) body = <PmTrash project={project} />;
@@ -157,6 +162,9 @@ function PmProjectBody({ project }: { project: PmProject }) {
         view={view}
       />
     );
+  else if (view.kind === "table")
+    // key: 다른 뷰 · 프로젝트로 가면 활성 셀 · 고른 줄을 버린다.
+    body = <PmTableView key={`${project.id}:${view.id}`} project={project} view={view} />;
   else body = <PmRowsView project={project} view={view} />;
 
   return (
@@ -186,8 +194,26 @@ function PmProjectBody({ project }: { project: PmProject }) {
   );
 }
 
-/** 툴바 [＋] 메뉴에 넣는 종류 — 캘린더 · 간트 · 표는 렌더러가 생기는 단계(3~5)에 더한다. */
-const PM_ADDABLE_VIEW_KINDS = ["list", "board", "calendar", "gantt"] as const;
+const PM_VIEW_KINDS: readonly PmViewKind[] = ["list", "board", "calendar", "gantt", "table"];
+
+function PmViewKindIcon({ kind, size }: { kind: PmViewKind; size: number }) {
+  switch (kind) {
+    case "list":
+      return <List size={size} />;
+    case "board":
+      return <Kanban size={size} />;
+    case "calendar":
+      return <CalendarDays size={size} />;
+    case "gantt":
+      return <ChartGantt size={size} />;
+    case "table":
+      return <Table2 size={size} />;
+    default: {
+      const never: never = kind;
+      return never;
+    }
+  }
+}
 
 /** 뷰 탭 — 클릭 = 고르기, 더블클릭 = 이름 바꾸기, 우클릭 = 메뉴(이름 · 종류 · 삭제), 끝의 [＋] = 새 뷰. 탭 순서 드래그는 없다. */
 function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: string | null }) {
@@ -250,15 +276,7 @@ function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: s
               v.id === selectedId ? "bg-selection font-semibold text-accent" : "text-fg-dim hover:bg-raised hover:text-fg"
             }`}
           >
-            {v.kind === "board" ? (
-              <Kanban size={12} />
-            ) : v.kind === "calendar" ? (
-              <CalendarDays size={12} />
-            ) : v.kind === "gantt" ? (
-              <ChartGantt size={12} />
-            ) : (
-              <List size={12} />
-            )}
+            <PmViewKindIcon kind={v.kind} size={12} />
             {v.name}
           </button>
         ),
@@ -278,7 +296,7 @@ function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: s
 
       {addAt && (
         <PmMenu at={addAt} onClose={() => setAddAt(null)}>
-          {PM_ADDABLE_VIEW_KINDS.map((k) => (
+          {PM_VIEW_KINDS.map((k) => (
             <PmMenuItem
               key={k}
               onClick={() => {
@@ -286,16 +304,7 @@ function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: s
                 addView(k);
               }}
             >
-              {k === "board" ? (
-                <Kanban size={13} />
-              ) : k === "calendar" ? (
-                <CalendarDays size={13} />
-              ) : k === "gantt" ? (
-                <ChartGantt size={13} />
-              ) : (
-                <List size={13} />
-              )}{" "}
-              {msg.pm.views.kindNames[k]}
+              <PmViewKindIcon kind={k} size={13} /> {msg.pm.views.kindNames[k]}
             </PmMenuItem>
           ))}
         </PmMenu>
@@ -305,20 +314,14 @@ function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: s
           <PmMenuItem onClick={() => (setMenu(null), setRenamingId(menu.view.id))}>
             <Pencil size={13} /> {msg.pm.views.rename}
           </PmMenuItem>
-          {menu.view.kind !== "list" && (
+          {PM_VIEW_KINDS.filter((k) => k !== menu.view.kind).map((k) => (
             <PmMenuItem
-              onClick={() => (setMenu(null), void actions.saveView(project.id, { ...menu.view, kind: "list" }))}
+              key={k}
+              onClick={() => (setMenu(null), void actions.saveView(project.id, { ...menu.view, kind: k }))}
             >
-              <List size={13} /> {msg.pm.views.toList}
+              <PmViewKindIcon kind={k} size={13} /> {msg.pm.views.changeKind(msg.pm.views.kindNames[k])}
             </PmMenuItem>
-          )}
-          {menu.view.kind !== "board" && (
-            <PmMenuItem
-              onClick={() => (setMenu(null), void actions.saveView(project.id, { ...menu.view, kind: "board" }))}
-            >
-              <Kanban size={13} /> {msg.pm.views.toBoard}
-            </PmMenuItem>
-          )}
+          ))}
           <div className="my-1 border-t border-edge" />
           <PmMenuItem
             danger

@@ -1953,6 +1953,17 @@ export function usePmProject(projectId: string | null) {
   });
 }
 
+/** "모든 작업" — 프로젝트마다 usePmProject 와 같은 키 · 같은 조회라 프로젝트 화면과 캐시를 나눠 쓴다(새 커맨드 없음). */
+export function usePmAllProjects(projectIds: string[]) {
+  return useQueries({
+    queries: projectIds.map((id) => ({
+      queryKey: pmKeys.project(id),
+      queryFn: () => ipc.pmGetProject(id),
+      staleTime: Infinity,
+    })),
+  });
+}
+
 export function usePmTaskActivity(projectId: string, taskId: string) {
   return useQuery({
     queryKey: pmKeys.activity(projectId, taskId),

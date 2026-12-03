@@ -740,6 +740,73 @@ export function pmTrashBundleSize(project: PmProject, rootId: string): number {
   return ids.size - 1;
 }
 
+// ───────────────────────── 모든 작업 ─────────────────────────
+
+export type PmAllTasksGroupBy = "project" | "due";
+/** 마감별 묶음 — 기한 지남(오늘 전) · 오늘 · 7일 안(내일~7일 뒤) · 이후 · 날짜 없음. */
+export type PmAllTasksDueKey = "overdue" | "today" | "week" | "later" | "none";
+const PM_ALL_TASKS_DUE_KEYS: readonly PmAllTasksDueKey[] = ["overdue", "today", "week", "later", "none"];
+
+export interface PmAllTaskItem {
+  project: PmProject;
+  task: PmTask;
+  status: PmStatus | undefined;
+}
+
+export type PmAllTasksGroup =
+  | { kind: "project"; key: string; project: PmProject; items: PmAllTaskItem[] }
+  | { kind: "due"; key: PmAllTasksDueKey; items: PmAllTaskItem[] };
+
+export interface PmAllTasksOptions {
+  search: string;
+  groupBy: PmAllTasksGroupBy;
+  /** false 면 kind "done" 상태의 작업을 뺀다 — "열린 작업" 화면 */
+  includeDone: boolean;
+}
+
+function pmDueKeyOf(due: string | null, today: string, weekEnd: string): PmAllTasksDueKey {
+  if (due === null) return "none";
+  if (due < today) return "overdue";
+  if (due === today) return "today";
+  return due <= weekEnd ? "week" : "later";
+}
+
+/**
+ * 프로젝트를 가로지르는 "모든 작업" — 휴지통 제외, 하위 작업도 독립 줄, 검색은 프로젝트 뷰와 같은 엔진(`pmFilterTasks`).
+ * 줄 순서는 마감 빠른 순(없으면 뒤) → 프로젝트 순서(projects 배열) → 프로젝트 안 수동 순서.
+ * 묶음은 비어 있으면 내지 않는다(찾아가는 화면이라 빈 머리는 잡음이다). 마감별 묶음은 날짜만 본다 — 완료 포함이면
+ * 지난 날짜의 완료 작업도 "기한 지남"에 든다(배지가 완료로 보인다).
+ */
+export function pmAllTasksGroups(projects: PmProject[], opts: PmAllTasksOptions, today: string): PmAllTasksGroup[] {
+  const config: PmViewConfig = { ...pmDefaultViewConfig(), subtasks: "flat", showDone: opts.includeDone };
+  const perProject = projects.map((project) => {
+    const statusById = new Map(project.statuses.map((s) => [s.id, s]));
+    return pmFilterTasks(project, config, opts.search, today).map(
+      (task): PmAllTaskItem => ({ project, task, status: statusById.get(task.statusId) }),
+    );
+  });
+  const byDue = (a: PmAllTaskItem, b: PmAllTaskItem) => {
+    const x = a.task.dueDate;
+    const y = b.task.dueDate;
+    if (x === y) return 0;
+    if (x === null || y === null) return x === null ? 1 : -1;
+    return x < y ? -1 : 1;
+  };
+  if (opts.groupBy === "project") {
+    return projects.flatMap((project, i): PmAllTasksGroup[] => {
+      const items = [...perProject[i]].sort(byDue);
+      return items.length > 0 ? [{ kind: "project", key: project.id, project, items }] : [];
+    });
+  }
+  // 프로젝트 순서로 이어 붙인 뒤 안정 정렬 — 같은 마감이면 프로젝트 순서 · 수동 순서가 그대로 남는다.
+  const all = perProject.flat().sort(byDue);
+  const weekEnd = pmResolveDateToken("today+7", today) ?? today;
+  return PM_ALL_TASKS_DUE_KEYS.flatMap((key): PmAllTasksGroup[] => {
+    const items = all.filter((it) => pmDueKeyOf(it.task.dueDate, today, weekEnd) === key);
+    return items.length > 0 ? [{ kind: "due", key, items }] : [];
+  });
+}
+
 export type PmFeedItem =
   | { kind: "comment"; key: string; at: string; comment: PmComment }
   | { kind: "activity"; key: string; at: string; activity: PmActivity };
