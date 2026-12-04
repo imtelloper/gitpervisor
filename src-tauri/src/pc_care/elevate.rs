@@ -21,6 +21,10 @@ pub(crate) enum ElevatedProgram {
     /// 서비스마다 뜬다. 도우미가 받는 인자 형식은 pc_care/services.rs 의 HELPER_FLAG 절.
     #[cfg(windows)]
     ServiceBatchHelper,
+    /// 이 앱 자신을 NTFS MFT 직독 도우미 모드로 — 볼륨을 읽기 전용으로 열려면 관리자 권한이 필요하다.
+    /// 인자 형식은 disk_scan/mft.rs 의 HELPER_FLAG 절.
+    #[cfg(windows)]
+    MftScanHelper,
     #[cfg(target_os = "linux")]
     Systemctl,
     #[cfg(target_os = "macos")]
@@ -38,7 +42,16 @@ impl ElevatedProgram {
             Self::Schtasks => "schtasks.exe",
             Self::Reg => "reg.exe",
             Self::Regsvr32 => "regsvr32.exe",
-            Self::ServiceBatchHelper => "gitpervisor",
+            Self::ServiceBatchHelper | Self::MftScanHelper => "gitpervisor",
+        }
+    }
+
+    #[cfg(windows)]
+    fn timeout_secs(self) -> u64 {
+        match self {
+            // HDD 의 큰 볼륨은 MFT(수 GB) 순차 읽기만으로 1분을 넘길 수 있다. 시간이 다 되면 도우미를 끝내고 walk 로 폴백한다.
+            Self::MftScanHelper => 600,
+            _ => ELEVATED_TIMEOUT_SECS,
         }
     }
 
@@ -105,7 +118,7 @@ mod imp {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    use super::{windows_command_line, ElevatedProgram, ELEVATED_TIMEOUT_SECS};
+    use super::{windows_command_line, ElevatedProgram};
     use crate::error::{ErrorCode, IpcError};
     use crate::i18n::text_pccare;
 
@@ -116,7 +129,7 @@ mod imp {
     pub(super) async fn run(program: ElevatedProgram, args: &[String]) -> Result<(), IpcError> {
         let name = program.exe_name();
         let exe: PathBuf = match program {
-            ElevatedProgram::ServiceBatchHelper => std::env::current_exe()
+            ElevatedProgram::ServiceBatchHelper | ElevatedProgram::MftScanHelper => std::env::current_exe()
                 .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?,
             _ => {
                 // %SystemRoot%\System32 의 절대경로 — PATH 탐색에 맡기면 작업 폴더의 같은 이름 실행 파일이 이긴다.
@@ -125,12 +138,13 @@ mod imp {
             }
         };
         let params = windows_command_line(args);
-        tokio::task::spawn_blocking(move || run_blocking(&exe, &params, name))
+        let timeout = program.timeout_secs();
+        tokio::task::spawn_blocking(move || run_blocking(&exe, &params, name, timeout))
             .await
             .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?
     }
 
-    fn run_blocking(exe: &std::path::Path, params: &str, name: &'static str) -> Result<(), IpcError> {
+    fn run_blocking(exe: &std::path::Path, params: &str, name: &'static str, timeout_secs: u64) -> Result<(), IpcError> {
         let verb = wide("runas".as_ref());
         let file = wide(exe.as_os_str());
         let params = wide(params.as_ref());
@@ -159,10 +173,10 @@ mod imp {
             return Err(IpcError::new(ErrorCode::Io, text_pccare::elevate_exit_code(name, -1)));
         }
         // SAFETY: process 는 SEE_MASK_NOCLOSEPROCESS 로 받은 유효 핸들이고 아래에서 한 번만 닫는다.
-        let waited = unsafe { WaitForSingleObject(process, (ELEVATED_TIMEOUT_SECS * 1000) as u32) };
+        let waited = unsafe { WaitForSingleObject(process, (timeout_secs * 1000) as u32) };
         let result = if waited != WAIT_OBJECT_0 {
             unsafe { TerminateProcess(process, 1) };
-            Err(IpcError::new(ErrorCode::Timeout, text_pccare::elevate_timed_out(name, ELEVATED_TIMEOUT_SECS)))
+            Err(IpcError::new(ErrorCode::Timeout, text_pccare::elevate_timed_out(name, timeout_secs)))
         } else {
             let mut code: u32 = 0;
             unsafe { GetExitCodeProcess(process, &mut code) };

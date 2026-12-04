@@ -918,9 +918,12 @@ export type ProcSortKey = "cpu" | "ram" | "gpu" | "disk";
 
 // ---- 디스크 용량 분석 (disk_scan.rs — DOCS/disk-usage-analyzer-design.md) ----
 export type DiskScanPhase = "idle" | "scanning" | "done" | "cancelled" | "error";
+/** mft = Windows NTFS 볼륨 루트의 MFT 직독(관리자 권한) — 실패하면 스캔 중에 walk 로 바뀐다. */
+export type DiskScanMethod = "walk" | "mft";
 /** disk_scan_status 응답 + 스캔 진행 Channel 메시지 공용. */
 export interface DiskScanStatus {
   phase: DiskScanPhase;
+  method: DiskScanMethod;
   root: string | null;
   bytes: number;
   alloc: number; // 디스크 할당 크기 합(압축·스파스 실측 — §2.2)

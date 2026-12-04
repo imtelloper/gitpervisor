@@ -12,7 +12,7 @@
 
 | # | 항목 | 결론 | 근거 |
 |---|---|---|---|
-| A | 스캔 엔진 | **std 스레드 풀 병렬 walk, 신규 크레이트 0** | 병목은 디렉터리 열거뿐이라 워커 N개면 충분. Windows는 `FindFirstFileExW(LARGE_FETCH)` 직접 열거로 FIND_DATA 직독(§2.1 고속화). MFT 직독(WizTree식)은 관리자 권한+NTFS 한정이라 기각 |
+| A | 스캔 엔진 | **std 스레드 풀 병렬 walk, 신규 크레이트 0** | 병목은 디렉터리 열거뿐이라 워커 N개면 충분. Windows는 `FindFirstFileExW(LARGE_FETCH)` 직접 열거로 FIND_DATA 직독(§2.1 고속화). **Windows NTFS 볼륨 루트는 MFT 직독을 선택적 고속 경로로 채택**(2026-12-04, 사용자 결정 — §2.1-d), 실패하면 walk 로 자동 폴백 |
 | B | 데이터 상주 | **트리는 Rust arena에만, 프론트는 폴더 단위 질의** | 폴더 65만 개 ≈ arena ~60MB. 파일 430만 개는 저장하지 않는다 — 펼칠 때 그 폴더만 live read_dir(§3.3) |
 | C | 진행률 | **Channel 1개(JSON), 250ms 스로틀** | `lsp_ensure`/`video_tool_ensure` 전례 그대로(ipc.ts:1009,1027). 스캔마다 **새 Channel**(재사용 금지 — CLAUDE.md 함정) |
 | D | UI 위치 | **sysmon 창 안 뷰 전환(프로세스 ⇄ 디스크)** | 원문 "리소스 모니터에도". 새 창·새 라벨 불필요, `gp:sysmon` prefs에 `view` 필드만 추가(태스크 05 §3.6 핸드오프 확장) |
@@ -45,7 +45,30 @@
 | (a) 단일 스레드 재귀 read_dir | 기각 — 폴더 65만 개 순차 열거는 분 단위. TreeSize가 "고성능"인 이유가 병렬화다 |
 | (b) **std 스레드 풀 병렬 walk** ✅ | 공유 작업 큐(`Mutex` + Condvar) + 워커 N개(`available_parallelism`, 4~32 클램프). Windows는 열거가 곧 메타데이터라 syscall 추가 비용 0. ~150 LOC, 의존성 0 |
 | (c) `jwalk`/`rayon` 크레이트 | 기각 — 우리는 **정렬된 순회가 필요 없다**(집계만 하면 됨). 크레이트의 가치(순서 보장 병렬 순회)를 안 쓰면서 의존성만 산다 |
-| (d) NTFS MFT 직독(WizTree식) | 기각 — 관리자 권한 요구 + NTFS 한정 + 크로스플랫폼 전멸. 사용자 권한 앱의 선을 넘는다 |
+| (d) NTFS MFT 직독(WizTree식) | **선택적 고속 경로로 채택(2026-12-04, 사용자 결정 — 첫 판단은 "관리자 권한 + NTFS 한정"이라 기각이었다).** 아래 §2.1-d |
+
+#### 2.1-d MFT 직독 고속 경로 (`disk_scan/mft.rs`, Windows 전용)
+
+- **적용 조건**: 스캔 경로가 `X:\` 꼴이고 실제 볼륨 마운트 지점(`GetVolumeNameForVolumeMountPointW` — subst·네트워크
+  드라이브 제외)이며 파일시스템이 NTFS. 폴더 스캔 · exFAT/FAT · macOS · Linux 는 walk 그대로.
+- **권한**: 앱이 이미 관리자면(볼륨 열기 성공) 프로세스 안에서 읽는다. 아니면 앱 자신을 도우미로 `run_elevated`
+  (UAC 1회). 사용자가 UAC 를 거절하면 이번 실행 동안 다시 묻지 않는다(프로세스 전역 플래그).
+- **폴백**: UAC 거절 · 도우미 실패 · 시간 초과(600초) · 결과 파일 없음/해석 실패 · MFT 해석 오류 · 트리 모양 검사 실패
+  → `log::warn!` 에 사유를 남기고 같은 스캔 안에서 walk 로 넘어간다(`ScanStatus.method` 가 `mft` → `walk`).
+- **취소**: 도우미는 관리자 프로세스라 멈출 수 없다 — 취소를 누르면 곧바로 `cancelled` 로 확정하고 늦게 온 결과는 버린다.
+- **도우미 보안 규약**(서비스 일괄 도우미와 같은 모양): 깃발 `--gpv-elevated-mft-scan <드라이브 문자> <결과 파일>`,
+  `lib.rs run()` 맨 앞에서 `args_os` 로 깃발만 보고 가로챈다. 관리자 쪽에서 다시 검증 — 드라이브 문자는 ASCII 영문자
+  한 글자, 결과 경로는 절대 경로 · `..` 없음 · 파일명 `gpv-mft-scan-*.json`, `create_new`(미리 놓인 파일·링크를
+  따라가지 않음). 그 외 인자는 종료 코드 2. 하는 일은 볼륨을 **읽기 전용**으로 열어 MFT 를 읽는 것과 결과 파일
+  하나 쓰기뿐(프로세스 실행·네트워크 없음). 앱은 읽은 뒤 파일을 지우고, arena 인덱스가 성한지 검사한 뒤 받아들인다.
+- **해석**: `FSCTL_GET_NTFS_VOLUME_DATA` → 레코드 0 의 `$DATA` 런리스트 → 4MB 순차 읽기. 레코드 해석은 I/O 와 떨어진
+  순수 함수(fixup · 경계 검사 · 손상 레코드는 버리고 셈). `$MFT` 자체에 `$ATTRIBUTE_LIST` 가 있는 볼륨은 미지원(폴백).
+- **walk 와 알려진 차이**: 하드링크는 첫 이름의 부모에 **한 번만** 센다(walk 는 링크마다) · 권한 거부 폴더도 보인다
+  (skipped=0) · 메타파일(FRN<16, `$Extend` 아래)과 ADS 는 빼고 symlink·정션은 walk 처럼 뺀다. 할당 크기는 walk 와
+  같은 규약(압축·스파스면 compressed size, WOF 압축이면 `WofCompressedData` 스트림 크기, 그 외 논리 크기) — 삭제가
+  트리에서 빼는 값과 맞춘다. 이름·크기가 확장 레코드에만 있는 레코드(`$ATTRIBUTE_LIST`)는 base 에 합친다.
+- **미실측**: 실제 볼륨 읽기 전부(속도 · walk 대비 오차 · 4Kn 디스크 · HDD 시간 · 매우 큰 MFT 의 도우미 JSON 크기).
+  관리자 셸에서 `GP_MFT_VOLUME=C cargo test --lib mft_matches_walk_on_real_volume -- --ignored --nocapture`.
 
 **워커 알고리즘** (핵심만):
 
@@ -216,7 +239,7 @@ squarified 배치(~60 LOC) + div 렌더(2레벨 — 폴더 박스 헤더 + 내�
 | 항목 | 실측 | 비고 |
 |---|---|---|
 | **C:\ 전체 스캔** | **23.5초** — 938GB · 파일 3,828,119 · 폴더 633,869 · 접근불가 668 스킵 | 웜 캐시, 워커 8. 설계 추정(수십 초대) 적중. TreeSize Free 화면과 폴더별 수치 일치(Users 602.7GB — 차이는 스킵·symlink 정책) |
-| **C:\ 전체 스캔 — 고속화 후** | **웜 7.6초**(release·워커 24) — 파일 3,814,420 · 폴더 633,191 · **구 대비 3.1×** | 2026-08-28 고속화: ① Windows `FindFirstFileExW(FindExInfoBasic + LARGE_FETCH)` 직접 열거 — DirEntry/Metadata/PathBuf 생성 없이 FIND_DATA 직독, 일반 파일 힙 할당 0 ② Top-N 후보 사전 판정(크기 문턱) — 파일당 경로 문자열 제거 ③ 워커 8 캡 → 코어 수(4~32 클램프). 워커 스윕(dev, 웜): 8=9.3s · **24=7.9s** · 48=8.2s — 코어 수(24)가 최적점, dev≈release(7.9≈7.6)로 **커널 syscall 바운드** 도달. 유저모드 열거의 사실상 바닥 — 그 밑(WizTree급 콜드 수 초)은 MFT 직독=관리자 권한+NTFS 한정이라 기각 유지(§2.1-d) |
+| **C:\ 전체 스캔 — 고속화 후** | **웜 7.6초**(release·워커 24) — 파일 3,814,420 · 폴더 633,191 · **구 대비 3.1×** | 2026-08-28 고속화: ① Windows `FindFirstFileExW(FindExInfoBasic + LARGE_FETCH)` 직접 열거 — DirEntry/Metadata/PathBuf 생성 없이 FIND_DATA 직독, 일반 파일 힙 할당 0 ② Top-N 후보 사전 판정(크기 문턱) — 파일당 경로 문자열 제거 ③ 워커 8 캡 → 코어 수(4~32 클램프). 워커 스윕(dev, 웜): 8=9.3s · **24=7.9s** · 48=8.2s — 코어 수(24)가 최적점, dev≈release(7.9≈7.6)로 **커널 syscall 바운드** 도달. 유저모드 열거의 사실상 바닥 — 그 밑(WizTree급 콜드 수 초)은 MFT 직독 — 2026-12-04 볼륨 루트 한정 고속 경로로 채택(§2.1-d, 미실측) |
 | `disk_children("")` | **11ms** | 완료 후 루트 질의(캐시 조회 + live read_dir) |
 | `disk_treemap("", 2)` | **23ms** — 레벨1 17개 · 총 76타일 | M2. 드릴다운도 동일 자릿수 |
 | 할당 크기 수집 오버헤드 | **캐시 지배 범위 안**(23.5s → 28.4s → 재스캔 12.6s) | 압축·스파스 속성일 때만 syscall이라 일반 파일 비용 0(§2.2). C:\ 실측 논리 853.8 vs 할당 851.0GB — WinSxS 압축이 실제로 잡힌다 |

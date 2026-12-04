@@ -413,6 +413,7 @@ export function DiskUsageView() {
     // 낙관 반영 — 첫 진행 메시지(250ms 뒤)까지 버튼이 죽은 것처럼 보이지 않게.
     setStatus({
       phase: "scanning",
+      method: "walk", // 첫 진행 메시지가 실제 방식으로 덮는다
       root: path,
       bytes: 0,
       alloc: 0,
@@ -561,10 +562,11 @@ export function DiskUsageView() {
   // 삭제가 끝나면 그 결과로 status 를 덮는다 — 그 사이 새 스캔을 시작하지 못하게 한다.
   const scanLocked = scanning || deleting.size > 0;
   const scanRoot = status?.phase === "done" ? status.root : null;
+  const mftReading = scanning && status?.method === "mft";
   // 드라이브 루트 스캔이면 사용 중 용량이 진행률 분모가 된다(그 외 폴더는 분모 미상).
-  const expected = scanning
-    ? roots.find((r) => r.mount === status?.root)
-    : undefined;
+  // MFT 직독은 끝날 때까지 진행값이 없다 — 0%로 멈춘 막대 대신 맥박 막대를 보인다.
+  const expected =
+    scanning && !mftReading ? roots.find((r) => r.mount === status?.root) : undefined;
   const progressPct = expected
     ? Math.min(
         100,
@@ -652,7 +654,9 @@ export function DiskUsageView() {
               </div>
             ) : null}
             <span className="min-w-0 truncate font-mono text-[10px] text-fg-dim tabular-nums">
-              {scanning
+              {mftReading
+                ? du.scanProgressMft
+                : scanning
                 ? msg.sysmon.diskUsage.scanProgress(
                     formatBytes(status.bytes),
                     status.files,
@@ -673,6 +677,7 @@ export function DiskUsageView() {
                   : status.phase === "cancelled"
                     ? msg.sysmon.diskUsage.scanCancelled
                     : (status.error ?? msg.sysmon.diskUsage.scanFailed)}
+              {status.phase === "done" && status.method === "mft" ? du.scanViaMft : ""}
               {status.skipped > 0
                 ? msg.sysmon.diskUsage.skippedDirs(status.skipped)
                 : ""}

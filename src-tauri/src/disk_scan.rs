@@ -21,6 +21,8 @@ use crate::i18n::text_files;
 use crate::state::AppState;
 
 pub mod delete;
+#[cfg(windows)]
+pub(crate) mod mft;
 
 /// arena 노드 수 상한 — 병리적 볼륨(수천만 폴더)에서 메모리로 죽지 않고 정직하게 중단한다.
 const NODE_CAP: usize = 4_000_000;
@@ -43,11 +45,21 @@ pub enum ScanPhase {
     Error,
 }
 
+/// 스캔 방식 — mft 는 Windows NTFS 볼륨 루트의 MFT 직독(mft.rs), 그 외·폴백은 walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanMethod {
+    Walk,
+    Mft,
+}
+
 /// disk_scan_status 응답 + Channel 진행 메시지 공용.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanStatus {
     pub phase: ScanPhase,
+    /// 스캔 중 MFT 시도가 실패해 walk 로 폴백하면 그때 walk 로 바뀐다.
+    pub method: ScanMethod,
     pub root: Option<String>,
     pub bytes: u64,
     /// 디스크 할당 크기 합 — Windows는 압축·스파스만 실측(그 외 논리 크기와 동일 처리,
@@ -95,7 +107,7 @@ pub struct DirListing {
     pub truncated_files: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopFile {
     pub path: String,
@@ -141,6 +153,8 @@ struct Counters {
 }
 
 /// arena 노드. 자식은 항상 부모보다 뒤 인덱스에 append된다 — 역순 1패스 상향 집계의 근거.
+/// (역)직렬화는 MFT 도우미 → 앱 전달용(mft.rs).
+#[derive(Serialize, serde::Deserialize)]
 struct DirNode {
     name: String,
     parent: u32,
@@ -164,6 +178,7 @@ struct ScanResult {
 
 pub struct DiskScanState {
     phase: ScanPhase,
+    method: ScanMethod,
     root: Option<PathBuf>,
     started: Option<Instant>,
     /// 종료 시 확정된 소요 시간(진행 중엔 started 기준 계산).
@@ -180,6 +195,7 @@ impl Default for DiskScanState {
     fn default() -> Self {
         Self {
             phase: ScanPhase::Idle,
+            method: ScanMethod::Walk,
             root: None,
             started: None,
             elapsed_ms: 0,
@@ -201,6 +217,7 @@ impl DiskScanState {
         };
         ScanStatus {
             phase: self.phase,
+            method: self.method,
             root: self.root.as_ref().map(|p| p.display().to_string()),
             bytes: self.counters.bytes.load(Ordering::Relaxed),
             alloc: self.counters.alloc.load(Ordering::Relaxed),
@@ -625,8 +642,9 @@ fn aggregate(nodes: &mut [DirNode]) {
             let n = &nodes[i];
             (n.bytes, n.alloc, n.files, n.dirs, n.parent as usize)
         };
-        nodes[p].bytes += b;
-        nodes[p].alloc += a;
+        // saturating — MFT 경로는 디스크 원본 u64 를 그대로 더한다(손상 레코드의 거대한 값에 패닉하지 않게).
+        nodes[p].bytes = nodes[p].bytes.saturating_add(b);
+        nodes[p].alloc = nodes[p].alloc.saturating_add(a);
         nodes[p].files += f;
         nodes[p].dirs += d;
     }
@@ -750,6 +768,12 @@ pub fn disk_scan_start(
         ));
     }
 
+    // NTFS 볼륨 루트면 MFT 직독을 먼저 시도한다(실패하면 아래 코디네이터가 walk 로 폴백).
+    #[cfg(windows)]
+    let mft_letter = mft::volume_root_letter(&root);
+    #[cfg(not(windows))]
+    let mft_letter: Option<char> = None;
+
     let scan = Arc::clone(&state.disk_scan);
     let (counters, cancel, epoch) = {
         let mut s = scan.lock().unwrap_or_else(|e| e.into_inner());
@@ -763,6 +787,7 @@ pub fn disk_scan_start(
         // 이전 결과(arena)는 여기서 drop — 동시 스캔 1개, 새 스캔 = 이전 결과 폐기(설계 §2.4).
         *s = DiskScanState {
             phase: ScanPhase::Scanning,
+            method: if mft_letter.is_some() { ScanMethod::Mft } else { ScanMethod::Walk },
             root: Some(root.clone()),
             started: Some(Instant::now()),
             epoch,
@@ -776,10 +801,38 @@ pub fn disk_scan_start(
     let started = Instant::now();
     std::thread::spawn(move || {
         let cancelled = || cancel.load(Ordering::Relaxed);
-        let res = run_scan(root, Arc::clone(&counters), Arc::clone(&cancel));
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut mft_res: Option<ScanResult> = None;
+        #[cfg(windows)]
+        if let Some(letter) = mft_letter {
+            match mft::scan_root(&root, letter, &cancel) {
+                Ok(r) => {
+                    let n = &r.nodes[0];
+                    counters.bytes.store(n.bytes, Ordering::Relaxed);
+                    counters.alloc.store(n.alloc, Ordering::Relaxed);
+                    counters.files.store(n.files, Ordering::Relaxed);
+                    counters.dirs.store(n.dirs, Ordering::Relaxed);
+                    mft_res = Some(r);
+                }
+                Err(why) => {
+                    if !cancelled() {
+                        log::warn!("[disk_scan] MFT 직독 실패 — 폴더 열거로 폴백 {}: {why}", root.display());
+                    }
+                    let mut s = scan2.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.epoch == epoch {
+                        s.method = ScanMethod::Walk;
+                    }
+                }
+            }
+        }
+        // 취소됐으면 run_scan 은 워커가 곧바로 물러나 즉시 돌아온다.
+        let res = match mft_res {
+            Some(r) => Ok(r),
+            None => run_scan(root, Arc::clone(&counters), Arc::clone(&cancel)),
+        };
         let mut s = scan2.lock().unwrap_or_else(|e| e.into_inner());
-        // 그 사이 reset(창 닫힘)·새 스캔이 끼어들었으면 이 결과는 폐기한다.
-        if s.epoch != epoch {
+        // 그 사이 reset(창 닫힘)·새 스캔이 끼어들었거나 MFT 도중 취소로 이미 확정됐으면 이 결과는 폐기한다.
+        if s.epoch != epoch || s.phase != ScanPhase::Scanning {
             return;
         }
         s.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -823,9 +876,16 @@ pub fn disk_scan_start(
 
 #[tauri::command(async)]
 pub fn disk_scan_cancel(state: State<'_, AppState>) {
-    let s = state.disk_scan.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = state.disk_scan.lock().unwrap_or_else(|e| e.into_inner());
     if s.phase == ScanPhase::Scanning {
         s.cancel.store(true, Ordering::Relaxed);
+        // MFT 도우미는 관리자 권한 프로세스라 이 앱이 멈출 수 없다(UAC 창도 마찬가지) — 기다리지 않고 지금 취소로
+        // 확정하고, 도우미가 늦게 돌려준 결과는 코디네이터가 phase 를 보고 버린다. 프로세스 안 MFT 읽기는
+        // cancel 플래그를 덩어리마다 보고 멈춘다.
+        if s.method == ScanMethod::Mft {
+            s.phase = ScanPhase::Cancelled;
+            s.elapsed_ms = s.started.map_or(0, |t| t.elapsed().as_millis() as u64);
+        }
     }
 }
 

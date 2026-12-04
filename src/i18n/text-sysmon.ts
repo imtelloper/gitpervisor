@@ -91,6 +91,8 @@ const ko = {
     stop: "중지",
     scanProgress: (bytes: string, files: number, dirs: number) =>
       `스캔 중 — ${bytes} · 파일 ${fmtInt(files)} · 폴더 ${fmtInt(dirs)}`,
+    scanProgressMft: "MFT 직접 읽는 중… (관리자 권한 요청이 뜨면 허용하세요)",
+    scanViaMft: " · MFT 고속 읽기",
     scanDone: (
       root: string | null,
       bytes: string,
@@ -309,6 +311,8 @@ export const sysmonText = defineText(ko, {
       stop: "Stop",
       scanProgress: (bytes, files, dirs) =>
         `Scanning — ${bytes} · ${fmtInt(files)} ${plural(files, "file", "files")} · ${fmtInt(dirs)} ${plural(dirs, "folder", "folders")}`,
+      scanProgressMft: "Reading the MFT directly… (allow the administrator prompt if it appears)",
+      scanViaMft: " · fast MFT read",
       scanDone: (root, bytes, allocated, files, dirs, seconds) =>
         `${root} — ${bytes}${allocated ? ` (allocated ${allocated})` : ""} · ${fmtInt(files)} ${plural(files, "file", "files")} · ${fmtInt(dirs)} ${plural(dirs, "folder", "folders")} · ${seconds}s`,
       scanCancelled: "Scan cancelled",

@@ -193,6 +193,8 @@ export async function run({ cdp, report: r }) {
       `bytes=${done.bytes} files=${done.files} dirs=${done.dirs}`,
     );
     r.check("스캔: 접근 불가 폴더 없음(skipped=0)", done.skipped === 0, `${done.skipped}`);
+    // MFT 직독은 볼륨 루트 전용 — 폴더 스캔은 walk 여야 한다(UAC 가 뜨면 안 된다).
+    r.check("스캔 방식: 폴더 스캔은 method=walk", done.method === "walk", `method=${done.method}`);
 
     // 진행 Channel — 최소 1건, 마지막 메시지 done=true (250ms 스로틀이라 빠른 스캔도 1건은 온다)
     await sleep(600); // 리포터의 마지막 틱 여유

@@ -1233,6 +1233,13 @@ pub fn run() {
     if let Some(code) = pc_care::services::run_elevated_batch_helper() {
         std::process::exit(code);
     }
+    // 디스크 용량 분석의 NTFS MFT 직독 관리자 권한 도우미 — 같은 모양(disk_scan/mft.rs).
+    #[cfg(windows)]
+    if let Some(code) = disk_scan::mft::run_mft_scan_helper() {
+        std::process::exit(code);
+    }
+    #[cfg(windows)]
+    std::thread::spawn(disk_scan::mft::remove_stale_helper_results);
 
     // 클립보드 보정 (macOS): Finder/Launchpad로 띄운 .app 은 셸의 로케일(LANG/LC_*)을 물려받지
     // 못한다(터미널에서 직접 띄울 때만 상속). 그러면 CoreFoundation 의 +[NSString
