@@ -62,13 +62,16 @@
   따라가지 않음). 그 외 인자는 종료 코드 2. 하는 일은 볼륨을 **읽기 전용**으로 열어 MFT 를 읽는 것과 결과 파일
   하나 쓰기뿐(프로세스 실행·네트워크 없음). 앱은 읽은 뒤 파일을 지우고, arena 인덱스가 성한지 검사한 뒤 받아들인다.
 - **해석**: `FSCTL_GET_NTFS_VOLUME_DATA` → 레코드 0 의 `$DATA` 런리스트 → 4MB 순차 읽기. 레코드 해석은 I/O 와 떨어진
-  순수 함수(fixup · 경계 검사 · 손상 레코드는 버리고 셈). `$MFT` 자체에 `$ATTRIBUTE_LIST` 가 있는 볼륨은 미지원(폴백).
+  순수 함수(fixup · 경계 검사 · 손상 레코드는 버리고 셈). MFT 가 조각나 `$MFT` 의 런리스트가 `$ATTRIBUTE_LIST` 로
+  확장 레코드에 흩어진 볼륨은 그 레코드들을 먼저 읽어 잇는다 — 큰 볼륨에서 흔하다(사용자 C: 가 그랬다).
 - **walk 와 알려진 차이**: 하드링크는 첫 이름의 부모에 **한 번만** 센다(walk 는 링크마다) · 권한 거부 폴더도 보인다
   (skipped=0) · 메타파일(FRN<16, `$Extend` 아래)과 ADS 는 빼고 symlink·정션은 walk 처럼 뺀다. 할당 크기는 walk 와
   같은 규약(압축·스파스면 compressed size, WOF 압축이면 `WofCompressedData` 스트림 크기, 그 외 논리 크기) — 삭제가
   트리에서 빼는 값과 맞춘다. 이름·크기가 확장 레코드에만 있는 레코드(`$ATTRIBUTE_LIST`)는 base 에 합친다.
-- **미실측**: 실제 볼륨 읽기 전부(속도 · walk 대비 오차 · 4Kn 디스크 · HDD 시간 · 매우 큰 MFT 의 도우미 JSON 크기).
-  관리자 셸에서 `GP_MFT_VOLUME=C cargo test --lib mft_matches_walk_on_real_volume -- --ignored --nocapture`.
+- **실측(2026-12-04, 사용자 C: NVMe 843GB · 레코드 580만)**: 도우미 읽기 **7.8초**(release 빌드 — 디버그 빌드는 해석이
+  느려 31.8초), 결과 JSON 72MB. walk 는 설치본 38.8초 · 디버그 33.3초. 손상 0 · 고아 66. walk 대비 크기는 하드링크
+  (anaconda3 −6GB · AppData −9GB)와 권한 거부 폴더(Program Files +31GB)에서 갈렸고, 나머지 상위 폴더는 대부분 바이트 단위로 같았다.
+  미실측: 4Kn 디스크 · HDD · 다른 PC. 관리자 셸에서 `GP_MFT_VOLUME=C cargo test --lib mft_matches_walk_on_real_volume -- --ignored --nocapture`.
 
 **워커 알고리즘** (핵심만):
 

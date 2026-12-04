@@ -267,36 +267,204 @@ pub(super) fn decode_runlist(b: &[u8]) -> Option<Vec<(Option<i64>, u64)>> {
     }
 }
 
-/// 레코드 0($MFT)에서 MFT 자체의 런리스트와 논리 크기를 꺼낸다.
-fn mft_runs(rec0: &mut [u8]) -> Result<(Vec<(Option<i64>, u64)>, u64), String> {
+type Run = (Option<i64>, u64);
+
+/// fixup 을 마친 레코드의 속성들(사용 길이 안). 경계가 어긋나면 Err.
+fn record_attrs<'a>(rec: &'a [u8], what: &str) -> Result<Vec<&'a [u8]>, String> {
+    let used = (rd_u32(rec, 0x18).unwrap_or(0) as usize).min(rec.len());
+    let rec = &rec[..used];
+    let mut off = rd_u16(rec, 0x14).ok_or_else(|| format!("{what} 헤더 손상"))? as usize; // i18n-ok: 로그 전용
+    let mut out = Vec::new();
+    loop {
+        let ty = rd_u32(rec, off).ok_or_else(|| format!("{what} 속성 경계 밖"))?; // i18n-ok: 로그 전용
+        if ty == ATTR_END {
+            return Ok(out);
+        }
+        let len = rd_u32(rec, off + 4).unwrap_or(0) as usize;
+        let attr = rec.get(off..off + len).filter(|_| len >= 0x18).ok_or_else(|| format!("{what} 속성 손상"))?; // i18n-ok: 로그 전용
+        out.push(attr);
+        off += len;
+    }
+}
+
+/// 이름 없는 non-resident $DATA 조각이면 (시작 VCN, 런).
+fn unnamed_data_extent(attr: &[u8]) -> Result<Option<(u64, Vec<Run>)>, String> {
+    if rd_u32(attr, 0).ok_or("$MFT 속성 손상")? != ATTR_DATA || attr[8] == 0 || attr[9] != 0 { // i18n-ok: 로그 전용
+        return Ok(None);
+    }
+    let vcn = rd_u64(attr, 0x10).ok_or("$MFT $DATA 손상")?; // i18n-ok: 로그 전용
+    let runs_at = rd_u16(attr, 0x20).unwrap_or(0) as usize;
+    let runs = attr.get(runs_at..).and_then(decode_runlist).ok_or("$MFT 런리스트 손상")?; // i18n-ok: 로그 전용
+    Ok(Some((vcn, runs)))
+}
+
+/// MFT 안의 바이트 오프셋 → 디스크 바이트 오프셋(VCN 0 부터 이어진 런 기준).
+fn mft_offset_to_disk(runs: &[Run], cluster: u64, off: u64) -> Option<u64> {
+    let want = off / cluster;
+    let mut first = 0u64;
+    for &(lcn, n) in runs {
+        if want < first.checked_add(n)? {
+            let lcn = u64::try_from(lcn?).ok()?;
+            return lcn.checked_add(want - first)?.checked_mul(cluster)?.checked_add(off % cluster);
+        }
+        first = first.checked_add(n)?;
+    }
+    None
+}
+
+/// 시작 VCN 순으로 이어지는 앞부분만 이은 런 — 빈 VCN 이 나오면 거기서 멈춘다.
+fn contiguous_runs(extents: &[(u64, Vec<Run>)]) -> Vec<Run> {
+    let mut out = Vec::new();
+    let mut next = 0u64;
+    for (vcn, runs) in extents {
+        if *vcn != next {
+            break;
+        }
+        for &r in runs {
+            next = next.saturating_add(r.1);
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// 레코드 0($MFT)에서 MFT 자체의 런리스트와 논리 크기를 꺼낸다. MFT 가 많이 조각나면 런리스트가 $ATTRIBUTE_LIST
+/// 로 확장 레코드들에 흩어진다 — 큰 볼륨에서 흔하다(2026-12-04 사용자 C: 843GB 실측에서 첫 MFT 시도가 이 이유로
+/// 폴백했다). 그때는 목록의 $DATA 항목이 가리키는 확장 레코드를 `read_disk(디스크 바이트 오프셋, 버퍼)` 로 읽어
+/// 조각을 시작 VCN 순으로 잇는다. 확장 레코드는 이미 이어진 앞쪽 런 안에 있어야 찾을 수 있다(없으면 Err → walk).
+fn mft_runs(
+    rec0: &mut [u8],
+    cluster: u64,
+    read_disk: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+) -> Result<(Vec<Run>, u64), String> {
     if rec0.get(0..4) != Some(b"FILE".as_slice()) || apply_fixup(rec0).is_none() {
         return Err("$MFT 레코드 서명·fixup 불일치".into()); // i18n-ok: 폴백 사유 로그 전용
     }
-    let used = (rd_u32(rec0, 0x18).unwrap_or(0) as usize).min(rec0.len());
-    let rec = &rec0[..used];
-    let mut off = rd_u16(rec, 0x14).ok_or("$MFT 헤더 손상")? as usize; // i18n-ok: 로그 전용
-    let mut found = None;
-    loop {
-        let ty = rd_u32(rec, off).ok_or("$MFT 속성 경계 밖")?; // i18n-ok: 로그 전용
-        if ty == ATTR_END {
-            break;
-        }
-        let len = rd_u32(rec, off + 4).unwrap_or(0) as usize;
-        let attr = rec.get(off..off + len).filter(|_| len >= 0x18).ok_or("$MFT 속성 손상")?; // i18n-ok: 로그 전용
-        off += len;
-        // ponytail: $MFT 런리스트가 $ATTRIBUTE_LIST 로 여러 레코드에 흩어진 볼륨(MFT 가 극단적으로 조각남)은 지원하지
-        // 않는다 — walk 로 폴백한다. 올리려면 목록의 $DATA 항목이 가리키는 확장 레코드를 먼저 읽어 런을 이어 붙인다.
-        if ty == ATTR_ATTRIBUTE_LIST {
-            return Err("$MFT 에 $ATTRIBUTE_LIST — 미지원".into()); // i18n-ok: 로그 전용
-        }
-        if ty == ATTR_DATA && attr[8] != 0 && attr[9] == 0 && rd_u64(attr, 0x10) == Some(0) {
-            let runs_at = rd_u16(attr, 0x20).unwrap_or(0) as usize;
-            let runs = attr.get(runs_at..).and_then(decode_runlist).ok_or("$MFT 런리스트 손상")?; // i18n-ok: 로그 전용
-            let size = rd_u64(attr, 0x30).ok_or("$MFT 크기 없음")?; // i18n-ok: 로그 전용
-            found = Some((runs, size));
+    let rec_size = rec0.len() as u64;
+    let mut extents: Vec<(u64, Vec<Run>)> = Vec::new();
+    let mut size = None;
+    let mut list: Option<Vec<u8>> = None;
+    for attr in record_attrs(rec0, "$MFT")? {
+        if let Some((vcn, runs)) = unnamed_data_extent(attr)? {
+            if vcn == 0 {
+                size = Some(rd_u64(attr, 0x30).ok_or("$MFT 크기 없음")?); // i18n-ok: 로그 전용
+            }
+            extents.push((vcn, runs));
+        } else if rd_u32(attr, 0) == Some(ATTR_ATTRIBUTE_LIST) {
+            list = Some(read_attr_value(attr, cluster, read_disk)?);
         }
     }
-    found.ok_or_else(|| "$MFT 의 $DATA 없음".into()) // i18n-ok: 로그 전용
+    let size = size.ok_or("$MFT 의 VCN 0 $DATA 없음")?; // i18n-ok: 로그 전용
+
+    if let Some(list) = list {
+        let mut wanted: Vec<(u64, u64)> = attr_list_entries(&list)?
+            .into_iter()
+            .filter(|&(ty, named, _, frn)| ty == ATTR_DATA && !named && frn != 0)
+            .map(|(_, _, vcn, frn)| (vcn, frn))
+            .collect();
+        wanted.sort_unstable();
+        for (vcn, frn) in wanted {
+            if extents.iter().any(|(v, _)| *v == vcn) {
+                continue;
+            }
+            extents.sort_by_key(|(v, _)| *v);
+            let known = contiguous_runs(&extents);
+            let mut rec = vec![0u8; rec_size as usize];
+            // 클러스터가 레코드보다 작으면 레코드 한 장이 서로 다른 런에 걸칠 수 있다 — 클러스터 단위로 옮긴다.
+            let piece = cluster.min(rec_size) as usize;
+            for (i, chunk) in rec.chunks_mut(piece).enumerate() {
+                let mft_off = frn
+                    .checked_mul(rec_size)
+                    .and_then(|o| o.checked_add((i * piece) as u64))
+                    .ok_or("$MFT 확장 레코드 위치 overflow")?; // i18n-ok: 로그 전용
+                let disk = mft_offset_to_disk(&known, cluster, mft_off)
+                    .ok_or_else(|| format!("$MFT 확장 레코드 {frn} 이 아직 모르는 VCN 에 있다"))?; // i18n-ok: 로그 전용
+                read_disk(disk, chunk)?;
+            }
+            if rec.get(0..4) != Some(b"FILE".as_slice()) || apply_fixup(&mut rec).is_none() {
+                return Err(format!("$MFT 확장 레코드 {frn} 서명·fixup 불일치")); // i18n-ok: 로그 전용
+            }
+            let base = rd_u64(&rec, 0x20).unwrap_or(0);
+            if base == 0 || base & FRN_MASK != 0 {
+                return Err(format!("$MFT 확장 레코드 {frn} 의 base 가 $MFT 가 아니다")); // i18n-ok: 로그 전용
+            }
+            let found = record_attrs(&rec, "$MFT 확장")? // i18n-ok: 로그 전용
+                .into_iter()
+                .map(unnamed_data_extent)
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .find(|(v, _)| *v == vcn)
+                .ok_or_else(|| format!("$MFT 확장 레코드 {frn} 에 VCN {vcn} $DATA 없음"))?; // i18n-ok: 로그 전용
+            extents.push(found);
+        }
+    }
+
+    extents.sort_by_key(|(v, _)| *v);
+    let runs = contiguous_runs(&extents);
+    let joined: u64 = extents.iter().map(|(_, r)| r.len() as u64).sum();
+    if runs.len() as u64 != joined {
+        return Err("$MFT 런 조각 사이에 빈 VCN".into()); // i18n-ok: 로그 전용
+    }
+    Ok((runs, size))
+}
+
+/// 속성 값 — resident 면 레코드 안 바이트, non-resident 면 디스크에서 읽어 논리 크기로 자른다.
+fn read_attr_value(
+    attr: &[u8],
+    cluster: u64,
+    read_disk: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    if attr[8] == 0 {
+        let at = rd_u16(attr, 0x14).ok_or("$ATTRIBUTE_LIST 손상")? as usize; // i18n-ok: 로그 전용
+        let len = rd_u32(attr, 0x10).ok_or("$ATTRIBUTE_LIST 손상")? as usize; // i18n-ok: 로그 전용
+        return attr.get(at..at.saturating_add(len)).map(<[u8]>::to_vec).ok_or_else(|| "$ATTRIBUTE_LIST 값 경계 밖".into()); // i18n-ok: 로그 전용
+    }
+    let size = rd_u64(attr, 0x30).ok_or("$ATTRIBUTE_LIST 크기 없음")?; // i18n-ok: 로그 전용
+    // 디스크의 임의 값으로 큰 메모리를 잡지 않게 — 실제 목록은 수십 KB 다.
+    if size > 16 << 20 {
+        return Err(format!("$ATTRIBUTE_LIST 크기 이상 {size}")); // i18n-ok: 로그 전용
+    }
+    let runs_at = rd_u16(attr, 0x20).unwrap_or(0) as usize;
+    let runs = attr.get(runs_at..).and_then(decode_runlist).ok_or("$ATTRIBUTE_LIST 런리스트 손상")?; // i18n-ok: 로그 전용
+    let mut out = Vec::new();
+    for (lcn, n) in runs {
+        if out.len() as u64 >= size {
+            break;
+        }
+        let lcn = lcn.and_then(|l| u64::try_from(l).ok()).ok_or("$ATTRIBUTE_LIST 스파스·음수 LCN")?; // i18n-ok: 로그 전용
+        let bytes = n.checked_mul(cluster).filter(|&b| b <= 16 << 20).ok_or("$ATTRIBUTE_LIST 런 크기 이상")?; // i18n-ok: 로그 전용
+        let start = out.len();
+        out.resize(start + bytes as usize, 0);
+        read_disk(lcn.checked_mul(cluster).ok_or("$ATTRIBUTE_LIST 위치 overflow")?, &mut out[start..])?; // i18n-ok: 로그 전용
+    }
+    if (out.len() as u64) < size {
+        return Err("$ATTRIBUTE_LIST 런이 크기보다 짧음".into()); // i18n-ok: 로그 전용
+    }
+    out.truncate(size as usize);
+    Ok(out)
+}
+
+/// $ATTRIBUTE_LIST 항목들 — (속성 종류, 이름 있음, 시작 VCN, 담긴 레코드 번호).
+fn attr_list_entries(list: &[u8]) -> Result<Vec<(u32, bool, u64, u64)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 0x1A <= list.len() {
+        let ty = rd_u32(list, i).ok_or("$ATTRIBUTE_LIST 항목 손상")?; // i18n-ok: 로그 전용
+        let len = rd_u16(list, i + 4).ok_or("$ATTRIBUTE_LIST 항목 손상")? as usize; // i18n-ok: 로그 전용
+        if ty == ATTR_END || len == 0 {
+            break;
+        }
+        if len < 0x1A {
+            return Err("$ATTRIBUTE_LIST 항목 길이 이상".into()); // i18n-ok: 로그 전용
+        }
+        let named = list[i + 6] != 0;
+        let vcn = rd_u64(list, i + 8).ok_or("$ATTRIBUTE_LIST 항목 손상")?; // i18n-ok: 로그 전용
+        let frn = rd_u64(list, i + 0x10).ok_or("$ATTRIBUTE_LIST 항목 손상")? & FRN_MASK; // i18n-ok: 로그 전용
+        out.push((ty, named, vcn, frn));
+        i += len;
+    }
+    Ok(out)
 }
 
 // ── 레코드 → 트리 ──
@@ -308,6 +476,9 @@ pub(super) struct MftStats {
     pub bad: u64,
     /// 부모가 폴더 표에 없어 버린 폴더·파일(메타 폴더 $Extend 아래 등).
     pub orphans: u64,
+    /// 볼륨 열기부터 트리 완성까지 — 도우미는 로거가 없어 앱이 이 값으로 로그를 남긴다(UAC 대기 시간은 빠진다).
+    #[serde(default)]
+    pub read_ms: u64,
 }
 
 struct DirRec {
@@ -610,7 +781,18 @@ fn scan_volume(letter: char, cancel: &AtomicBool) -> Result<MftOutput, MftError>
     let mut head = vec![0u8; rec_size.max(sector)];
     let mft_at = (vd.MftStartLcn as u64).checked_mul(cluster).ok_or_else(|| fail("MFT 위치", &"overflow"))?; // i18n-ok: 로그 전용
     read_exact_at(&vol, &mut head, mft_at).map_err(|e| fail("$MFT 레코드 읽기", &e))?; // i18n-ok: 로그 전용
-    let (runs, mft_size) = mft_runs(&mut head[..rec_size]).map_err(MftError::Failed)?;
+    // 원시 볼륨 읽기는 오프셋·길이가 섹터 정렬이어야 한다 — 감싸 읽고 필요한 부분만 옮긴다.
+    let mut read_disk = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+        let s = sector as u64;
+        let start = off / s * s;
+        let end = off.checked_add(buf.len() as u64).ok_or("overflow")?.div_ceil(s) * s;
+        let mut tmp = vec![0u8; (end - start) as usize];
+        read_exact_at(&vol, &mut tmp, start).map_err(|e| format!("{letter}: $MFT 확장 읽기 {off}: {e}"))?; // i18n-ok: 로그 전용
+        let o = (off - start) as usize;
+        buf.copy_from_slice(&tmp[o..o + buf.len()]);
+        Ok(())
+    };
+    let (runs, mft_size) = mft_runs(&mut head[..rec_size], cluster, &mut read_disk).map_err(MftError::Failed)?;
     let valid = (vd.MftValidDataLength.max(0) as u64).min(mft_size);
     let total = valid / rec_size as u64;
 
@@ -651,15 +833,8 @@ fn scan_volume(letter: char, cancel: &AtomicBool) -> Result<MftOutput, MftError>
         return Err(fail("MFT 런이 유효 길이보다 짧음", &format!("{frn}/{total}"))); // i18n-ok: 로그 전용
     }
     let root = PathBuf::from(format!("{letter}:\\"));
-    let out = col.finish(&root).map_err(MftError::Failed)?;
-    log::info!(
-        "[disk_scan] MFT {letter}: 레코드 {} · 손상 {} · 고아 {} · 폴더 {} · {}ms", // i18n-ok: 로그
-        out.stats.records,
-        out.stats.bad,
-        out.stats.orphans,
-        out.nodes.len(),
-        started.elapsed().as_millis()
-    );
+    let mut out = col.finish(&root).map_err(MftError::Failed)?;
+    out.stats.read_ms = started.elapsed().as_millis() as u64;
     Ok(out)
 }
 
@@ -717,6 +892,14 @@ pub(super) fn scan_root(root: &Path, letter: char, cancel: &AtomicBool) -> Resul
     if !arena_is_sane(&out.nodes) {
         return Err("MFT 결과의 트리 모양이 깨졌다".into()); // i18n-ok: 로그 전용
     }
+    log::info!(
+        "[disk_scan] MFT {letter}: 레코드 {} · 손상 {} · 고아 {} · 폴더 {} · 읽기 {}ms", // i18n-ok: 로그
+        out.stats.records,
+        out.stats.bad,
+        out.stats.orphans,
+        out.nodes.len(),
+        out.stats.read_ms
+    );
     out.nodes[0].name = root.display().to_string();
     Ok(ScanResult { root: root.to_path_buf(), nodes: out.nodes, top_files: out.top_files })
 }
@@ -1216,7 +1399,7 @@ mod tests {
                 r[i] = v;
                 let mut r0 = r.clone();
                 let _ = parse_record(&mut r);
-                let _ = mft_runs(&mut r0);
+                let _ = mft_runs(&mut r0, REC as u64, &mut |_, _| Err("디스크 없음".into()));
             }
         }
     }
@@ -1236,13 +1419,78 @@ mod tests {
     }
 
     #[test]
-    fn mft_record0_runs_and_attribute_list_rejected() {
+    fn mft_record0_runs_without_attribute_list() {
         let mut r0 = record(0x1, 0, &[std_info(0), file_name(5, "$MFT", 3), data_nonres("", 0, 0, 1 << 20, 1 << 20, 0, &[0x32, 0x00, 0x01, 0x00, 0x00, 0x0C])]);
-        let (runs, size) = mft_runs(&mut r0).unwrap_or_else(|e| panic!("{e}"));
+        let (runs, size) = mft_runs(&mut r0, REC as u64, &mut |_, _| Err("디스크 없음".into())).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((runs, size), (vec![(Some(0x0C_0000), 256)], 1 << 20));
 
+        // 목록만 있고 VCN 0 $DATA 가 없으면 Err.
         let mut listed = record(0x1, 0, &[std_info(0), resident(ATTR_ATTRIBUTE_LIST, "", &[0u8; 32])]);
-        assert!(mft_runs(&mut listed).is_err());
+        assert!(mft_runs(&mut listed, REC as u64, &mut |_, _| Err("디스크 없음".into())).is_err());
+    }
+
+    /// $ATTRIBUTE_LIST 항목 하나(0x20바이트).
+    fn list_entry(ty: u32, vcn: u64, frn: u64) -> Vec<u8> {
+        let mut e = vec![0u8; 0x20];
+        put32(&mut e, 0, ty);
+        put16(&mut e, 4, 0x20);
+        e[7] = 0x1A;
+        put64(&mut e, 8, vcn);
+        put64(&mut e, 0x10, frn | (1 << 48));
+        e
+    }
+
+    /// 클러스터 = 레코드 = 1024바이트인 가짜 디스크에서 mft_runs 를 돌린다.
+    fn runs_from_disk(rec0: Vec<u8>, disk: &[(u64, Vec<u8>)]) -> Result<(Vec<Run>, u64), String> {
+        let mut image = vec![0u8; 64 * REC];
+        for (lcn, bytes) in disk {
+            let at = *lcn as usize * REC;
+            image[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut read = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+            let o = off as usize;
+            buf.copy_from_slice(image.get(o..o + buf.len()).ok_or("디스크 밖")?);
+            Ok(())
+        };
+        let mut rec0 = rec0;
+        mft_runs(&mut rec0, REC as u64, &mut read)
+    }
+
+    #[test]
+    fn mft_runs_follow_attribute_list_into_extension_records() {
+        // 레코드 0 에 VCN 0~3(LCN 10~13), 확장 레코드 2(= VCN 2 = LCN 12)에 VCN 4~5(LCN 30~31).
+        let head = data_nonres("", 0, 0, 6 * REC as u64, 6 * REC as u64, 0, &[0x11, 4, 10]);
+        let ext = record(0x1, 1 << 48, &[data_nonres("", 0, 4, 0, 0, 0, &[0x11, 2, 30])]);
+        let entries = [list_entry(ATTR_STANDARD_INFORMATION, 0, 0), list_entry(ATTR_DATA, 0, 0), list_entry(ATTR_DATA, 4, 2)].concat();
+        let want = vec![(Some(10), 4), (Some(30), 2)];
+
+        // 목록이 resident 일 때.
+        let rec0 = record(0x1, 0, &[std_info(0), resident(ATTR_ATTRIBUTE_LIST, "", &entries), head.clone()]);
+        assert_eq!(runs_from_disk(rec0, &[(12, ext.clone())]).unwrap(), (want.clone(), 6 * REC as u64));
+
+        // 목록이 non-resident(LCN 40) 일 때.
+        let mut list_attr = data_nonres("", 0, 0, REC as u64, entries.len() as u64, 0, &[0x11, 1, 40]);
+        put32(&mut list_attr, 0, ATTR_ATTRIBUTE_LIST);
+        let rec0 = record(0x1, 0, &[std_info(0), list_attr, head.clone()]);
+        assert_eq!(runs_from_disk(rec0, &[(12, ext.clone()), (40, entries.clone())]).unwrap(), (want, 6 * REC as u64));
+
+        // 목록이 없으면 레코드 0 의 런 그대로.
+        let rec0 = record(0x1, 0, &[std_info(0), head.clone()]);
+        assert_eq!(runs_from_disk(rec0, &[]).unwrap(), (vec![(Some(10), 4)], 6 * REC as u64));
+
+        // 확장 조각이 빈 VCN 을 남기거나(5 ≠ 4), 확장 레코드가 $MFT 것이 아니면 Err(→ walk).
+        let gap = record(0x1, 1 << 48, &[data_nonres("", 0, 5, 0, 0, 0, &[0x11, 2, 30])]);
+        let gap_entries = [list_entry(ATTR_DATA, 0, 0), list_entry(ATTR_DATA, 5, 2)].concat();
+        let rec0 = record(0x1, 0, &[resident(ATTR_ATTRIBUTE_LIST, "", &gap_entries), head.clone()]);
+        assert!(runs_from_disk(rec0, &[(12, gap)]).is_err());
+        let foreign = record(0x1, 7, &[data_nonres("", 0, 4, 0, 0, 0, &[0x11, 2, 30])]);
+        let rec0 = record(0x1, 0, &[resident(ATTR_ATTRIBUTE_LIST, "", &entries), head.clone()]);
+        assert!(runs_from_disk(rec0, &[(12, foreign)]).is_err());
+
+        // 확장 레코드가 아직 모르는 VCN(레코드 9 = VCN 9)에 있으면 Err.
+        let far = [list_entry(ATTR_DATA, 0, 0), list_entry(ATTR_DATA, 4, 9)].concat();
+        let rec0 = record(0x1, 0, &[resident(ATTR_ATTRIBUTE_LIST, "", &far), head]);
+        assert!(runs_from_disk(rec0, &[]).is_err());
     }
 
     #[test]
