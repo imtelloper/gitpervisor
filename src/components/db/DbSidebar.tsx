@@ -5,7 +5,6 @@ import {
   Columns3,
   Database,
   KeyRound,
-  Leaf,
   ListTree,
   Loader2,
   Pencil,
@@ -18,6 +17,10 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import type { IconType } from "react-icons";
+import { DiMsqlServer } from "react-icons/di";
+import { SiMongodb, SiPostgresql, SiRedis, SiSqlite } from "react-icons/si";
+import { TbBrandMysql } from "react-icons/tb";
 
 import { useMessages } from "../../i18n/ui-language";
 import type { DbConnection, DbEngine } from "../../lib/ipc";
@@ -44,12 +47,25 @@ interface TablePick {
   onMenu: (e: React.MouseEvent) => void;
 }
 
+/** 연결 목록에서 엔진을 아이콘만으로 가른다 — 전부 같은 원통이라 헷갈렸다(사용자 요청 2026-12-04).
+ *  색은 브랜드 색을 다크 배경에서 읽히게 밝힌 값. Record 라 엔진이 늘면 컴파일러가 빈칸을 잡는다. */
+const ENGINE_ICON: Record<DbEngine, { Icon: IconType; color: string; size?: number }> = {
+  postgres: { Icon: SiPostgresql, color: "#6C9BD2" },
+  mysql: { Icon: TbBrandMysql, color: "#F29111" },
+  sqlite: { Icon: SiSqlite, color: "#5FB0E0" },
+  mssql: { Icon: DiMsqlServer, color: "#E0524F", size: 17 },
+  mongodb: { Icon: SiMongodb, color: "#47A248" },
+  redis: { Icon: SiRedis, color: "#FF4438" },
+};
+
 function EngineIcon({ engine }: { engine: DbEngine }) {
-  if (engine === "mongodb")
-    return <Leaf size={13} className="shrink-0 text-add" />;
-  if (engine === "redis")
-    return <KeyRound size={13} className="shrink-0 text-danger" />;
-  return <Database size={13} className="shrink-0 text-mod" />;
+  const { Icon, color, size = 13 } = ENGINE_ICON[engine];
+  // 크기가 다른 아이콘도 행 높이·글자 정렬은 13px 칸에 맞춘다.
+  return (
+    <span className="flex h-[13px] w-[13px] shrink-0 items-center justify-center">
+      <Icon size={size} color={color} className="shrink-0" />
+    </span>
+  );
 }
 
 function MetaRow({
