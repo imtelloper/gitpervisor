@@ -8,14 +8,13 @@ import { ConnectionDialog } from "./components/db/ConnectionDialog";
 import { TranslateHost } from "./components/common/TranslateCard";
 import { FloatTitleBar } from "./components/FloatTitleBar";
 import { AgentUsageBars } from "./components/StatusBar";
-import { FavoritesButton, GlobalMemoButton, RemoteButton, ReportButton } from "./components/TitleBar";
+import { FavoritesButton, GlobalMemoButton, RemoteSshPmButtonSet, ReportButton } from "./components/TitleBar";
 import { PromptHistoryButton } from "./components/workspace/TermSessionControls";
 import { GitDialog } from "./components/git/GitDialog";
 import { SessionHistoryDialog } from "./components/sessions/SessionHistoryDialog";
 import { FileTreeDialog } from "./components/tree/FileTreeDialog";
 import { useMessages } from "./i18n/ui-language";
 import { announceAggregateWindow, persistAggregateWindowGeom } from "./lib/aggregate-window";
-import { isRemoteFeatureVisible } from "./lib/remote-availability";
 import { refreshTerminalThemes } from "./lib/terminal";
 import { useSettings } from "./queries";
 import { useAgentScanner } from "./stores/agentActivity";
@@ -74,7 +73,7 @@ export function AggregateWindow() {
             <ReportButton />
             <PromptHistoryButton />
             <GlobalMemoButton />
-            {isRemoteFeatureVisible() && <RemoteButton />}
+            <RemoteSshPmButtonSet />
           </div>
         }
         actions={

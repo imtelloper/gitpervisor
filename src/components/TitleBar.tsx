@@ -83,9 +83,7 @@ export function TitleBar() {
         <ReportButton />
         <PromptHistoryButton />
         <GlobalMemoButton />
-        {isRemoteFeatureVisible() && <RemoteButton />}
-        <SshButton />
-        <PmButton />
+        <RemoteSshPmButtonSet />
       </div>
 
       {/* 우: 시스템 모니터 + macOS 격리 도구 배지(차단 항목 있을 때만) + 창 컨트롤 */}
@@ -537,6 +535,17 @@ export function RemoteButton({ className }: { className?: string }) {
         )}
       </button>
       {anchor && <RemotePanel anchor={anchor} onClose={() => setAnchor(null)} />}
+    </>
+  );
+}
+
+/** 원격 · SSH · 프로젝트는 메인 타이틀바와 모아보기 창에 늘 한 세트로 들어간다 — 한쪽에만 버튼을 더하는 일이 없게 묶어 둔다. */
+export function RemoteSshPmButtonSet() {
+  return (
+    <>
+      {isRemoteFeatureVisible() && <RemoteButton />}
+      <SshButton />
+      <PmButton />
     </>
   );
 }
