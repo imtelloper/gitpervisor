@@ -296,6 +296,10 @@ async function memoWindowBlock({ cdp, r, popoverOpen, clickMemoButton, closePopo
   let win;
   try {
     win = await connectLabel(opened.label, { port: cdp.cdpPort });
+    // 새 메모는 창 안에서 만든다 — 우클릭이 팝오버를 flush 하며 닫을 때 손대지 않은 빈 메모(MEMO_ID)는 정리돼 사라진다(MemoPanel flush 계약).
+    const add = await poll(() => win.eval(`!!document.querySelector('[data-memo-add]')`), (v) => v === true, 40, 250);
+    if (!r.check("메모장 창: [새 메모] 버튼이 그려짐", add === true)) return;
+    await win.eval(`document.querySelector('[data-memo-add]').click()`);
     const mounted = await poll(
       () => win.eval(`document.querySelector('.cm-content') ? (window.__gpvMemoEditor?.doc() ?? null) : null`),
       (v) => v === "",
@@ -308,12 +312,13 @@ async function memoWindowBlock({ cdp, r, popoverOpen, clickMemoButton, closePopo
     await win.eval(`(()=>{ window.__gpvMemoEditor.type(${J(TEXT)});
       [...document.querySelectorAll('header button')].pop().click(); })()`);
     const stored = await poll(
-      async () => ((await cdp.invoke("get_notes"))?.[GLOBAL] || []).find((m) => m.id === MEMO_ID)?.text,
-      (v) => v === TEXT,
+      async () => ((await cdp.invoke("get_notes"))?.[GLOBAL] || []).find((m) => m.text === TEXT)?.id ?? null,
+      (v) => !!v,
       20,
       200,
     );
-    r.check("메모장 창: 타이핑 직후 X 로 닫기 → get_notes 에 본문 남음", stored === TEXT, String(stored));
+    r.check("메모장 창: 타이핑 직후 X 로 닫기 → get_notes 에 본문 남음", !!stored, String(stored));
+    if (stored) await cdp.try("delete_memo", { projectId: GLOBAL, memoId: stored });
     const after = await docWindowsBefore(cdp);
     r.check("메모장 창: X 로 닫힘", !after.visible.includes(opened.label), J(after.visible));
   } finally {

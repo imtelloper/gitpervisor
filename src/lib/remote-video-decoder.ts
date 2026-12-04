@@ -342,7 +342,7 @@ float lanczos2(float x) {
 }
 void main() {
   ivec2 size = textureSize(src, lod);
-  // 이 패스가 건드리지 않는 축은 원본과 출력의 크기가 같다 — 그 축은 화소 번호 그대로다.
+  // 이 패스가 건드리지 않는 축은 원본과 출력의 크기가 같다 — 그 축은 화소 번호 그대로다. // i18n-ok: GLSL 셰이더 소스 안의 주석
   ivec2 base = ivec2(floor(uv * vec2(size)));
   float center = dot(uv * vec2(size) - 0.5, vec2(axis));
   float radius = 2.0 * stretch;
