@@ -56,12 +56,13 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 15] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 16] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
     "remote_viewer_input",
     "remote_viewer_frames_done",
+    "remote_viewer_video_stats",
     "remote_viewer_release_all",
     "remote_viewer_pause",
     "remote_viewer_resume",
@@ -839,6 +840,44 @@ fn viewer_window_video_message(frame_body: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// 영상 프레임이 **이 프로세스에 닿은** 시각의 밀림(2026-12-03 — 뷰어 창이 재는 "그린 시각의 밀림"과 견줘 어디서 밀리는지 가른다).
+/// 닿은 시각 − 호스트 캡쳐 시각(ts)의 차가 이 실행에서 가장 작았던 장을 0 으로 본다(두 PC 시계를 맞추지 않는다). 여기서 이미 크면
+/// 호스트 · 망 · 뷰어 net 쪽이고, 여기는 작은데 창의 숫자만 크면 Channel · WebView · 디코드 쪽이다.
+#[derive(Debug, Default)]
+struct ViewerVideoArrivalLag {
+    run_min_offset_ms: Option<i64>,
+    frames: u32,
+    lag_total_ms: u64,
+    lag_max_ms: u64,
+    window_started_ms: i64,
+}
+
+const VIEWER_ARRIVAL_LAG_REPORT_MS: i64 = 10_000;
+
+impl ViewerVideoArrivalLag {
+    /// 새 캡쳐 실행 — ts 가 0 근처에서 다시 시작한다.
+    fn on_video_header(&mut self) {
+        self.run_min_offset_ms = None;
+    }
+
+    /// `now_ms` = 이 접속이 시작된 뒤 지난 시간. 알릴 때가 됐으면 (장 수, 평균 밀림, 최대 밀림)을 돌려주고 새로 센다.
+    fn on_video_frame(&mut self, now_ms: i64, ts_ms: u32) -> Option<(u32, u64, u64)> {
+        let offset = now_ms - i64::from(ts_ms);
+        let min = self.run_min_offset_ms.map_or(offset, |min| min.min(offset));
+        self.run_min_offset_ms = Some(min);
+        let lag = (offset - min) as u64;
+        self.frames += 1;
+        self.lag_total_ms += lag;
+        self.lag_max_ms = self.lag_max_ms.max(lag);
+        if now_ms - self.window_started_ms < VIEWER_ARRIVAL_LAG_REPORT_MS {
+            return None;
+        }
+        let report = (self.frames, self.lag_total_ms / u64::from(self.frames), self.lag_max_ms);
+        (self.frames, self.lag_total_ms, self.lag_max_ms, self.window_started_ms) = (0, 0, 0, now_ms);
+        Some(report)
+    }
+}
+
 /// 창이 받았는가. 실패는 창(webview)이 사라졌다는 뜻이다 — 렌더러만 죽은 경우에는 오류가 나지 않는다(역압의 기한이 잡는다).
 fn send_to_viewer_window(to_window: &Channel<Response>, bytes: Vec<u8>) -> bool {
     match to_window.send(Response::new(bytes)) {
@@ -897,6 +936,8 @@ fn forward_viewer_net_output(
     // 창으로 가는 것은 종류를 가리지 않고 상한에 센다. 보내기 전에 센다 — 창의 보고가 먼저 닿으면 "보낸 것 이하"로 잘려
     // 그 몫이 상한에 영구히 남는다
     let mut window_message_pace = ViewerWindowMessagePace::default();
+    let arrival_clock = Instant::now();
+    let mut arrival_lag = ViewerVideoArrivalLag::default();
     let mut to_window = |bytes: Vec<u8>, kind: ViewerWindowMessageKind| {
         // 건수 상한에 걸리면 다음 1초까지 쉰다 — 끊지 않는다(역압이 풀린 직후의 몰림은 정상이다). 쉬는 사이 끝내기가 시작됐으면
         // 보내지 않는다(받았다고 치고 넘어가면 아래 루프가 남은 출력을 비운다)
@@ -960,6 +1001,7 @@ fn forward_viewer_net_output(
                 Ok(message) => {
                     let message = viewer_net_message_for_window(message);
                     match &message {
+                        ViewerNetToGuiMessage::VideoHeader(_) => arrival_lag.on_video_header(),
                         ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, files, .. } } => {
                             log::info!("[remote-viewer] connected (connect #{connect_seq}, session #{session_id}, permission {permission:?}, files {files})");
                             // 뷰어 net 이 이미 보기 전용에는 끈 값이다 — 여기서도 제어일 때만 믿는다
@@ -986,7 +1028,14 @@ fn forward_viewer_net_output(
                 }
             },
             LocalFrameKind::Video => match viewer_window_video_message(&body) {
-                Some(message) => to_window(message, ViewerWindowMessageKind::Other),
+                Some(message) => {
+                    // 본문 머리 `[flags][ts_ms LE]`(VIDEO_FRAME_META_BYTES) — 길이는 위에서 확인됐다
+                    let ts_ms = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+                    if let Some((frames, avg_ms, max_ms)) = arrival_lag.on_video_frame(arrival_clock.elapsed().as_millis() as i64, ts_ms) {
+                        log::info!("[remote-viewer] arrival stats (connect #{connect_seq}, session #{session_id}): {frames} frames, lag avg +{avg_ms} ms max +{max_ms} ms, {} B queued for the window", window_queue_bytes());
+                    }
+                    to_window(message, ViewerWindowMessageKind::Other)
+                }
                 None => {
                     log::warn!("[remote-viewer] viewer net sent a video frame without picture data — dropped");
                     true
@@ -1481,7 +1530,7 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_fifteen_viewer_tab_commands() {
+    fn viewer_window_reaches_only_the_sixteen_viewer_tab_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
@@ -1498,6 +1547,7 @@ mod tests {
             "remote_viewer_release_all",
             "remote_viewer_resume",
             "remote_viewer_select_display",
+            "remote_viewer_video_stats",
             "remote_viewer_window_attach",
         ];
         let mut allowed = REMOTE_VIEWER_WINDOW_COMMANDS;
@@ -1617,6 +1667,23 @@ mod tests {
                 "core:window:allow-toggle-maximize",
             ]
         );
+    }
+
+    #[test]
+    fn arrival_lag_is_measured_against_the_fastest_frame_of_the_run() {
+        let mut lag = ViewerVideoArrivalLag::default();
+        // 기준 장: 닿은 시각 1000, ts 0 → 차 1000
+        assert_eq!(lag.on_video_frame(1_000, 0), None);
+        // 16ms 뒤의 장이 56ms 뒤에 닿았다 → +40
+        assert_eq!(lag.on_video_frame(1_056, 16), None);
+        // 더 빨리 닿은 장이 기준을 내린다(차 990) — 그 장의 밀림은 0
+        assert_eq!(lag.on_video_frame(1_022, 32), None);
+        // 알릴 때: 넷째 장은 새 기준보다 +10
+        assert_eq!(lag.on_video_frame(11_000, 10_000), Some((4, (0 + 40 + 0 + 10) / 4, 40)));
+        // 새 실행은 기준을 버린다
+        lag.on_video_header();
+        assert_eq!(lag.on_video_frame(11_500, 0), None);
+        assert_eq!(lag.on_video_frame(21_100, 9_600), Some((2, 0, 0)));
     }
 
     #[test]

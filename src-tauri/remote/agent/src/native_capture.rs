@@ -287,6 +287,7 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
     let frame_interval = Duration::from_secs(1) / request.fps;
     let started = Instant::now();
     let mut next_request = started;
+    let mut stats = CaptureLoopStats::new(started);
     loop {
         // 간격은 한 장을 청하기 시작한 시각부터 센다 — 돌아온 뒤부터 세면 긁는 시간(X11 약 5ms)만큼 주기가 늘어 30fps 요청이 27fps 가
         // 됐다(N3 실측). 한 장이 간격보다 오래 걸렸으면 밀린 장을 몰아 내지 않고 지금부터 다시 센다. 원본이 None 을 돌려줘도 다음
@@ -299,13 +300,22 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
             now
         };
         next_request = request_started + frame_interval;
-        let bgra = match source.next_frame(Instant::now() + Duration::from_secs(1)) {
+        if let Some(line) = stats.report_if_due(Instant::now()) {
+            agent_log!("capture: {line}");
+        }
+        let capture_started = Instant::now();
+        let bgra = match source.next_frame(capture_started + Duration::from_secs(1)) {
             Ok(Some(bgra)) => bgra,
-            Ok(None) => continue,
+            Ok(None) => {
+                stats.on_unchanged();
+                continue;
+            }
             Err(code) => return code,
         };
+        let capture_took = capture_started.elapsed();
         // FLV 타임스탬프는 32비트 ms 다 — 49일 뒤에는 되돌아간다(파서도 같은 폭이다).
         let ts_ms = started.elapsed().as_millis() as u32;
+        let encode_started = Instant::now();
         let annexb = match encoder.encode_bgra(bgra, ts_ms) {
             Ok(annexb) => annexb,
             Err(problem) => {
@@ -313,9 +323,73 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
                 return CAPTURE_EXIT_ENCODE_FAILED;
             }
         };
+        stats.on_frame(capture_took, encode_started.elapsed(), Some(annexb.len()));
         if let Err(code) = writer.write_access_unit(annexb, ts_ms) {
             return code;
         }
+    }
+}
+
+/// 원격이 "느리다"를 호스트 쪽에서 가르는 숫자(2026-12-03 — AnyDesk 보다 느리다는 사용자 보고). 낸 장 수(fps)가 요청 fps 에
+/// 못 미치면 긁기 · 인코딩이 병목이고, 다 내는데 뷰어가 느리면 망 · 뷰어 쪽이다. 화면이 안 바뀐 장은 따로 센다.
+const CAPTURE_STATS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) struct CaptureLoopStats {
+    since: std::time::Instant,
+    frames: u32,
+    unchanged: u32,
+    capture_total: std::time::Duration,
+    capture_max: std::time::Duration,
+    encode_total: std::time::Duration,
+    encode_max: std::time::Duration,
+    /// 하드웨어 인코더는 출력을 직접 쓴다 — 그 경로에서는 None.
+    bytes: Option<u64>,
+}
+
+impl CaptureLoopStats {
+    pub(crate) fn new(since: std::time::Instant) -> Self {
+        Self { since, frames: 0, unchanged: 0, capture_total: Default::default(), capture_max: Default::default(), encode_total: Default::default(), encode_max: Default::default(), bytes: None }
+    }
+
+    pub(crate) fn on_unchanged(&mut self) {
+        self.unchanged += 1;
+    }
+
+    pub(crate) fn on_frame(&mut self, capture: std::time::Duration, encode: std::time::Duration, bytes: Option<usize>) {
+        self.frames += 1;
+        self.capture_total += capture;
+        self.capture_max = self.capture_max.max(capture);
+        self.encode_total += encode;
+        self.encode_max = self.encode_max.max(encode);
+        if let Some(bytes) = bytes {
+            self.bytes = Some(self.bytes.unwrap_or(0) + bytes as u64);
+        }
+    }
+
+    /// 주기가 찼으면 한 줄을 돌려주고 새로 센다. 한 장도 안 낸 주기(화면이 멈춰 있음)는 알리지 않는다.
+    pub(crate) fn report_if_due(&mut self, now: std::time::Instant) -> Option<String> {
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed < CAPTURE_STATS_INTERVAL {
+            return None;
+        }
+        let line = (self.frames > 0).then(|| {
+            let secs = elapsed.as_secs_f64();
+            let avg_ms = |total: std::time::Duration| total.as_secs_f64() * 1000.0 / f64::from(self.frames);
+            format!(
+                "stats {:.1}s: sent {:.1} fps ({} frames, {} unchanged), grab avg {:.1} ms max {:.1} ms, encode avg {:.1} ms max {:.1} ms, {}",
+                secs,
+                f64::from(self.frames) / secs,
+                self.frames,
+                self.unchanged,
+                avg_ms(self.capture_total),
+                self.capture_max.as_secs_f64() * 1000.0,
+                avg_ms(self.encode_total),
+                self.encode_max.as_secs_f64() * 1000.0,
+                self.bytes.map_or_else(|| "kbps unknown".to_owned(), |bytes| format!("{:.0} kbps", bytes as f64 * 8.0 / secs / 1000.0)),
+            )
+        });
+        *self = Self::new(now);
+        line
     }
 }
 
@@ -329,6 +403,25 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn capture_stats_report_once_per_interval_and_skip_still_screens() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut stats = CaptureLoopStats::new(start);
+        for _ in 0..100 {
+            stats.on_frame(Duration::from_millis(5), Duration::from_millis(15), Some(12_500));
+        }
+        stats.on_unchanged();
+        assert_eq!(stats.report_if_due(start + Duration::from_secs(9)), None);
+        let line = stats.report_if_due(start + CAPTURE_STATS_INTERVAL).unwrap();
+        assert!(line.contains("sent 10.0 fps (100 frames, 1 unchanged)") && line.contains("grab avg 5.0 ms") && line.contains("encode avg 15.0 ms") && line.contains("1000 kbps"), "{line}");
+        // 멈춘 화면의 주기는 알리지 않는다
+        stats.on_unchanged();
+        assert_eq!(stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 2), None);
+        stats.on_frame(Duration::from_millis(1), Duration::from_millis(2), None);
+        assert!(stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 3).unwrap().contains("kbps unknown"));
     }
 
     #[test]

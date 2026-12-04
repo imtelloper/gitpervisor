@@ -15,9 +15,18 @@ import type {
   RemoteRelayState,
   RemoteSessionEndReason,
 } from "../lib/ipc";
+import type { RemoteVideoStats } from "../lib/remote-video-decoder";
 import type { RemoteViewerEndReason, RemoteViewerFilesAvailability } from "../lib/remote-viewer-session";
 import { defineText } from "./define-text";
 import { fmtInt, plural } from "./format-locale";
+
+function remoteVideoStatsLine(stats: RemoteVideoStats, decodeWord: string, lagWord: string): string {
+  const parts = [`${Math.round(stats.fps)}fps`, stats.kbps >= 1000 ? `${(stats.kbps / 1000).toFixed(1)}Mbps` : `${Math.round(stats.kbps)}kbps`];
+  if (stats.size) parts.push(`${stats.size.width}×${stats.size.height}`);
+  if (stats.decodeMs !== null) parts.push(`${decodeWord} ${Math.round(stats.decodeMs)}ms`);
+  if (stats.lagMs !== null) parts.push(`${lagWord} +${Math.round(stats.lagAvgMs ?? 0)}/${Math.round(stats.lagMs)}ms`);
+  return parts.join(" · ");
+}
 
 function koPermission(permission: RemotePermission): string {
   switch (permission) {
@@ -671,6 +680,9 @@ const ko = {
         }
       }
     },
+    videoStatsLine: (stats: RemoteVideoStats) => remoteVideoStatsLine(stats, "디코드", "밀림"),
+    videoStatsTitle:
+      "fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
     displayLabel: "모니터",
     displayOption: (index: number, display: RemoteDisplay) =>
       `모니터 ${index} · ${display.width}×${display.height}${display.primary ? " (주 모니터)" : ""}`,
@@ -899,6 +911,9 @@ export const remoteText = defineText(ko, {
           }
         }
       },
+      videoStatsLine: (stats) => remoteVideoStatsLine(stats, "decode", "lag"),
+      videoStatsTitle:
+        "fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · video size (shrinks when the remote PC lowers its quality step) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
       displayLabel: "Monitor",
       displayOption: (index, display) =>
         `Monitor ${index} · ${display.width}×${display.height}${display.primary ? " (primary)" : ""}`,

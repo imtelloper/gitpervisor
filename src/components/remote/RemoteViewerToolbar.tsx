@@ -7,6 +7,7 @@ import type { Ref } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import type { RemoteConnectionPath, RemoteViewerTab } from "../../lib/ipc";
+import type { RemoteVideoStats } from "../../lib/remote-video-decoder";
 import type { RemoteViewerFilesAvailability, RemoteViewerLinkView, RemoteViewerSessionView } from "../../lib/remote-viewer-session";
 import { WindowControls } from "../WindowControls";
 
@@ -143,6 +144,7 @@ export function RemoteViewerTabBar({
 /** 보이는 탭의 조작 — 그 탭이 탭 줄의 자리에 portal 로 그린다. */
 export function RemoteViewerSessionControls({
   view,
+  videoStats,
   userPaused,
   onTogglePause,
   onToggleHangul,
@@ -152,6 +154,8 @@ export function RemoteViewerSessionControls({
   onDisconnect,
 }: {
   view: RemoteViewerSessionView;
+  /** 1초 묶음 측정 — 아직 없으면 null. */
+  videoStats: RemoteVideoStats | null;
   userPaused: boolean;
   onTogglePause: () => void;
   /** 입력이 나갈 때(제어 · 접속 중 · 일시정지 아님)만 준다 — 없으면 버튼을 그리지 않는다. */
@@ -192,6 +196,15 @@ export function RemoteViewerSessionControls({
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${remoteViewerPathDotCls(view.path?.path ?? null)}`} aria-hidden />
             {view.path ? t.pathLine(view.path.path, view.path.rttMs) : t.pathUnknown}
           </span>
+          {videoStats && (
+            <span
+              data-gpv="remote-viewer-video-stats"
+              title={t.videoStatsTitle}
+              className="ml-2 shrink-0 font-mono text-[11px] tabular-nums text-fg-dim"
+            >
+              {t.videoStatsLine(videoStats)}
+            </span>
+          )}
           <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />
           {link.displays.length > 0 && (
             <label

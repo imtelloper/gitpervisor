@@ -15,6 +15,7 @@ import {
   planRemoteVideoRecovery,
   probeRemoteVideoDecoder,
   RemoteVideoCanvasDecoder,
+  type RemoteVideoStats,
 } from "../../lib/remote-video-decoder";
 import {
   applyRemoteViewerLinkMessage,
@@ -68,6 +69,7 @@ export function RemoteViewerSession({
   const [attempt, setAttempt] = useState(0);
   const [view, setView] = useState<RemoteViewerSessionView>(REMOTE_VIEWER_SESSION_START);
   const [userPaused, setUserPaused] = useState(false);
+  const [videoStats, setVideoStats] = useState<RemoteVideoStats | null>(null);
   // 클립보드 공유(§7.7) — 기본 켜짐, 이 탭이 사는 동안만(저장하지 않는다). 다시 접속해도 그대로다.
   const [clipboardSync, setClipboardSync] = useState(true);
   const [windowHidden, setWindowHidden] = useState(() => document.visibilityState === "hidden");
@@ -111,7 +113,10 @@ export function RemoteViewerSession({
     let live = true;
     let recoveryAtMs: number[] = [];
     setView(REMOTE_VIEWER_SESSION_START);
+    setVideoStats(null);
     setUserPaused(false);
+    // 앱 로그에도 10초마다 한 줄 — 사용자가 "느리다"고 할 때 숫자를 로그로 본다(이 창에는 로그 플러그인 권한이 없어 전용 커맨드로).
+    let statsLoggedAtMs = 0;
     pauseSentRef.current = false;
 
     const endSession = (reason: RemoteViewerEndReason, tellRust: boolean) => {
@@ -143,6 +148,25 @@ export function RemoteViewerSession({
           if (pauseSentRef.current) return;
           void enqueueRemoteViewerCommand("pause", () => ipc.remoteViewerPause(sessionId));
           void enqueueRemoteViewerCommand("resume", () => ipc.remoteViewerResume(sessionId));
+        },
+        onStats: (stats) => {
+          setVideoStats(stats);
+          const nowMs = performance.now();
+          if (stats.fps > 0 && nowMs - statsLoggedAtMs >= 10_000) {
+            statsLoggedAtMs = nowMs;
+            ipc
+              .remoteViewerVideoStats(sessionId, {
+                fps: stats.fps,
+                kbps: Math.round(stats.kbps),
+                width: stats.size?.width ?? 0,
+                height: stats.size?.height ?? 0,
+                decodeMs: stats.decodeMs,
+                lagMs: stats.lagMs === null ? null : Math.round(stats.lagMs),
+                lagAvgMs: stats.lagAvgMs === null ? null : Math.round(stats.lagAvgMs),
+                webgl: stats.painter === "webgl",
+              })
+              .catch((e: unknown) => warnRemoteViewerHotPathFailure("video_stats", e));
+          }
         },
         onFatal: (reason, detail) => {
           console.warn(`[remote-viewer] session #${sessionId}: video cannot continue (${reason}): ${detail}`);
@@ -255,6 +279,7 @@ export function RemoteViewerSession({
         createPortal(
           <RemoteViewerSessionControls
             view={view}
+            videoStats={connected ? videoStats : null}
             userPaused={userPaused}
             onTogglePause={() => setUserPaused((p) => !p)}
             onToggleHangul={

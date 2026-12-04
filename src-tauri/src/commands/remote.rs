@@ -413,6 +413,33 @@ pub fn remote_viewer_frames_done(
     viewer_video_frames_done(webview.label(), session_id, bytes, last_drawn.map(|frame| (frame.run_id, frame.ts_ms)), decode_queue)
 }
 
+/// 뷰어 창이 10초마다 알리는 측정(툴바의 그 숫자) — 앱 로그에 한 줄 남긴다. 뷰어 창에는 로그 플러그인 권한이 없어(capabilities/
+/// remote-viewer.json) 이 통로로만 남는다. 글이 아니라 숫자만 받는다 — 창이 로그에 임의의 줄을 쓰지 못하게.
+#[tauri::command(async)]
+pub fn remote_viewer_video_stats(
+    webview: tauri::Webview,
+    session_id: u64,
+    fps: f32,
+    kbps: u32,
+    width: u32,
+    height: u32,
+    decode_ms: Option<f32>,
+    lag_ms: Option<u32>,
+    lag_avg_ms: Option<u32>,
+    webgl: bool,
+) -> Result<(), IpcError> {
+    let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
+    log::info!(
+        "[remote-viewer] video stats ({}, session #{session_id}): {fps:.1} fps, {kbps} kbps, {width}x{height} via {}, decode {} ms, drawn lag avg +{} ms max +{} ms",
+        webview.label(),
+        if webgl { "webgl" } else { "2d canvas" },
+        or_dash(decode_ms.map(|ms| format!("{ms:.1}"))),
+        or_dash(lag_avg_ms.map(|ms| ms.to_string())),
+        or_dash(lag_ms.map(|ms| ms.to_string())),
+    );
+    Ok(())
+}
+
 #[tauri::command(async)]
 pub fn remote_viewer_release_all(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::ReleaseAll)

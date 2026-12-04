@@ -300,6 +300,8 @@ struct HostVideoRelay {
     queue: mpsc::Sender<HostVideoOut>,
     dead_before: watch::Sender<u32>,
     display_id: u32,
+    /// 도우미가 마지막으로 알린 디스플레이 번호들 — 뷰어가 고른 번호를 이 안에서만 받는다.
+    known_display_ids: Vec<u32>,
     /// 뷰어가 선언한 최대 크기 — 실행마다 `CaptureStart` 에 실린다.
     capture_box: (u32, u32),
     run_id: u32,
@@ -353,6 +355,24 @@ impl HostVideoRelay {
             let (max_width, max_height) = self.capture_box;
             send_to_agent(agent, &NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: self.ladder.rung(), max_width, max_height }).await?;
             self.capturing = true;
+        }
+        Ok(())
+    }
+
+    /// 뷰어 툴바가 다른 모니터를 골랐다(§6.8) — 새 실행으로 그 출력을 잡는다. 입력 좌표 기준도 도우미가 `CaptureStart` 의
+    /// 번호로 옮긴다. 멈춰 있으면(탭 숨김 · 일시정지) 번호만 바꾸고 다음 `Resume` 이 그 출력으로 띄운다.
+    async fn select_display(&mut self, agent: &mut AgentLinkWriter, display_id: u32) -> std::io::Result<()> {
+        if display_id == self.display_id {
+            return Ok(());
+        }
+        if !self.known_display_ids.contains(&display_id) {
+            eprintln!("remote-net: viewer selected display {display_id} which the host does not have, ignoring");
+            return Ok(());
+        }
+        self.display_id = display_id;
+        // 뷰어가 연달아 보내도 재시작은 관문(1초에 한 번)을 지난다. 미뤄진 시작이 있으면 그것이 새 번호를 싣는다
+        if self.capturing {
+            self.restart_capture(agent).await?;
         }
         Ok(())
     }
@@ -539,6 +559,7 @@ async fn run_host_session(
         queue: video_queue,
         dead_before,
         display_id: primary_display_id(&displays),
+        known_display_ids: displays.iter().map(|display| display.id).collect(),
         capture_box: viewer.capture_box,
         run_id: 0,
         run_open: false,
@@ -598,6 +619,7 @@ async fn run_host_session(
                         HostViewerMessageAction::Pause => (video.pause_capture(&mut agent).await, Ok(())),
                         // 디코더 오류에서 되살아나는 길이기도 하다: 뷰어가 Pause → Resume 을 보내면 새 실행의 머리와 키프레임이 간다(M0 V4)
                         HostViewerMessageAction::Resume => (video.restart_capture(&mut agent).await, Ok(())),
+                        HostViewerMessageAction::SelectDisplay { display_id } => (video.select_display(&mut agent, display_id).await, Ok(())),
                         HostViewerMessageAction::ReplyPong { nonce } => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Pong { nonce }).await),
                         HostViewerMessageAction::ViewerLeft => break 'session RemoteSessionEndReason::ViewerLeft,
                         HostViewerMessageAction::ApplyClipboard { text } => (send_to_agent(&mut agent, &NetToAgentMessage::ClipboardText { text }).await, Ok(())),
@@ -641,6 +663,7 @@ async fn run_host_session(
                     // 모니터 구성이 바뀌었다(§11.3). 캡쳐를 다시 띄우는 것은 도우미다 — 여기는 번호를 따라가고 뷰어에 목록을 넘긴다
                     Some(HostAgentEvent::Message(AgentToNetMessage::Displays { displays, capture_display_id })) => {
                         video.display_id = capture_display_id.unwrap_or_else(|| primary_display_id(&displays));
+                        video.known_display_ids = displays.iter().map(|display| display.id).collect();
                         (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Displays { displays, capture_display_id }).await)
                     }
                 },
