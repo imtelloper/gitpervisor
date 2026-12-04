@@ -153,6 +153,10 @@ PTY 를 Rust 에서 바로 만들면 화면에 탭이 없는 유령 세션이 �
 - 여러 줄이면 bracketed paste(`ESC[200~ … ESC[201~`)로 감싼다. 그 터미널이 지금 그 모드를 켰는지는 꼬리 링을
   `vt100` 으로 재생해 본다(`Screen::bracketed_paste()`). 꺼져 있는데 여러 줄이면 **거절**한다 — 줄마다 따로 실행된다.
 - 64KB 상한. 제어 문자는 `\n` · `\t` 만 받는다(이스케이프 시퀀스로 붙여넣기 틀을 깨는 것을 막는다).
+- 이름 붙은 키 `keys`(2026-12-04 추가): `up` · `down` · `left` · `right` · `enter` · `escape` · `tab` · `backspace` 고정 목록만, 한 번에
+  32개까지. 글자 → 키 하나씩 → Enter 순으로 각각 150ms 간격을 두고 쓴다(ESC 가 뒤 바이트와 묶이면 다른 키로 읽힌다). 임의
+  시퀀스는 이름으로도 못 들어오므로 붙여넣기 틀 닫기는 여전히 막힌다. 이유: Claude 의 폴더 신뢰 질문이 기본 "No, exit" 이고
+  숫자 키를 안 받아 MCP 만으로는 넘길 수 없었다(§7). `text` 는 이제 생략 가능(기본 빈 문자열).
 
 ### 4.5 기다리기 — `wait_terminals`
 
@@ -261,8 +265,10 @@ W · M 이 있으면 대부분 이미 된다. 더하는 것은 둘뿐이다.
   같은 워크트리에 `open_terminal` + `agent: codex`).
 - **MCP 만으로는 Claude 의 신뢰 질문에 답할 수 없다.** 지금 Claude 의 신뢰 화면은 기본 선택이 "No, exit" 이고 숫자 키로 고르지
   못한다 — `send_terminal "2"` 를 보내면 Enter 가 기본값으로 들어가 Claude 가 종료됐다. 화살표는 제어 문자라 `send_terminal` 이
-  거절한다. 그래서 **신뢰한 적 없는 레포에 Claude 를 위임하면 막다른 길**이다(사용자가 그 레포에서 한 번 신뢰해 두면 그 뒤
-  워크트리는 위와 같이 통과).
+  거절한다. 그래서 **신뢰한 적 없는 레포에 Claude 를 위임하면 막다른 길**이었다(사용자가 그 레포에서 한 번 신뢰해 두면 그 뒤
+  워크트리는 위와 같이 통과). → `send_terminal` 에 `keys` 를 넣어 해결(§4.4): 새 레포에서 `keys: ["down"]` 한 번으로 신뢰 질문을
+  넘겨 Claude 프롬프트까지 가는 것을 격리 앱에서 확인했다. 쓰기 안내문(`WRITE_INSTRUCTIONS`)이 이 방법과 Codex 업데이트 안내
+  건너뛰기를 에이전트에게 알려 준다.
 - Codex 는 숫자 키로 고른다: 신뢰 질문(`1. Trust and continue`)은 `send_terminal "1"` 로 통과. **업데이트 안내는 기본 선택이
   "Update now"(`npm install -g`)** 라 Enter 만 보내면 전역 설치가 돈다 — `"2"`(Skip)를 `submit: false` 로 보내야 한다.
 - 실제 에이전트의 위임 왕복: `claude -p --model haiku --mcp-config …`(HTTP + Bearer)로 붙인 Claude 가 `open_terminal` →

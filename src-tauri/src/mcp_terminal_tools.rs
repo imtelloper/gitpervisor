@@ -25,6 +25,8 @@ const MAX_MCP_TERMINALS: usize = 6;
 const MAX_SEND_BYTES: usize = 64 * 1024;
 /// 글자와 Enter 를 한 덩어리로 보내면 Codex TUI 가 붙여넣기로 취급해 제출하지 않는다(§4.4).
 const SUBMIT_DELAY: Duration = Duration::from_millis(150);
+/// 한 번에 누를 수 있는 이름 붙은 키 수 — 메뉴 몇 칸 이동이면 충분하다.
+const MAX_SEND_KEYS: usize = 32;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const APPEAR_POLL: Duration = Duration::from_millis(100);
@@ -73,15 +75,21 @@ coding agent in it. Returns the terminal id. At most 6 terminals opened through 
         ),
         tool_def(
             "send_terminal",
-            "Type text into a terminal opened through this server and press Enter (unless `submit` is false). \
-Up to 64 KB; control characters other than newline and tab are refused. Multi-line text is sent as one bracketed paste, \
+            "Type text into a terminal opened through this server, then press the named `keys` in order, then Enter \
+(unless `submit` is false). Up to 64 KB of text; control characters other than newline and tab are refused — use `keys` \
+for arrows, Escape and the like (e.g. to move through a selection menu). Multi-line text is sent as one bracketed paste, \
 and refused if the program in the terminal has not enabled bracketed paste (each line would run on its own).",
             json!({
                 "term_id": term_id.clone(),
-                "text": { "type": "string" },
-                "submit": { "type": "boolean", "description": "Press Enter after the text. Default true." },
+                "text": { "type": "string", "description": "Default empty." },
+                "keys": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": MCP_KEY_NAMES },
+                    "description": "Keys pressed one by one after the text, at most 32."
+                },
+                "submit": { "type": "boolean", "description": "Press Enter at the end. Default true." },
             }),
-            &["term_id", "text"],
+            &["term_id"],
             false,
         ),
         tool_def(
@@ -146,23 +154,42 @@ pub(crate) async fn call_mcp_terminal_tool(
         }
         "send_terminal" => {
             let id = s("term_id").ok_or("`term_id` is required")?;
-            let text = s("text").ok_or("`text` is required")?;
+            let text = s("text").unwrap_or_default();
+            let key_names: Vec<String> = match args.get("keys") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|k| k.as_str().map(str::to_string).ok_or("`keys` must be an array of key names"))
+                    .collect::<Result<_, _>>()?,
+                Some(_) => return Err("`keys` must be an array of key names".into()),
+            };
             let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(true);
             require_mcp_opened(&id)?;
             let snap = snapshot_of(state, &id).ok_or_else(|| format!("terminal `{id}` has exited"))?;
             let bytes = mcp_send_payload(&text, snap.bracketed_paste)?;
+            let keys = mcp_send_keys(&key_names)?;
             let chars = text.chars().count();
-            log::info!("[mcp] send_terminal {id} {chars}자"); // i18n-ok: 로그
+            log::info!("[mcp] send_terminal {id} {chars}자 키 {}개", keys.len()); // i18n-ok: 로그
+            // 글자 · 키 · Enter 를 따로 쓴다 — 한 덩어리면 TUI 가 붙여넣기로 받거나 ESC 를 뒤 글자와 묶어 다른 키로 읽는다.
+            let mut writes: Vec<&[u8]> = Vec::new();
             if !bytes.is_empty() {
-                crate::commands::term_write_to_session(state, &id, &bytes).map_err(|e| e.to_string())?;
+                writes.push(&bytes);
             }
+            writes.extend(keys.iter().copied());
             if submit {
-                if !bytes.is_empty() {
+                writes.push(b"\r");
+            }
+            for (i, w) in writes.iter().enumerate() {
+                if i > 0 {
                     std::thread::sleep(SUBMIT_DELAY);
                 }
-                crate::commands::term_write_to_session(state, &id, b"\r").map_err(|e| e.to_string())?;
+                crate::commands::term_write_to_session(state, &id, w).map_err(|e| e.to_string())?;
             }
-            Ok(format!("sent {chars} characters{}", if submit { " and pressed Enter" } else { "" }))
+            Ok(format!(
+                "sent {chars} characters{}{}",
+                if key_names.is_empty() { String::new() } else { format!(", keys {}", key_names.join(" ")) },
+                if submit { " and pressed Enter" } else { "" }
+            ))
         }
         "create_worktree" => {
             let project = resolve_one(state, s("project").as_deref())?;
@@ -277,6 +304,30 @@ fn replay_screen(t: &TermSnapshot) -> vt100::Parser {
     p
 }
 
+const MCP_KEY_NAMES: [&str; 8] = ["up", "down", "left", "right", "enter", "escape", "tab", "backspace"];
+
+/// 이름 붙은 키 → 바이트. 고정 목록만 받는다 — 임의 이스케이프를 허용하면 붙여넣기 틀 닫기(§4.4)가 다시 열린다.
+/// 필요한 이유: Claude 의 폴더 신뢰 질문은 기본이 "No, exit" 이고 숫자 키로 못 고른다(설계 §7, 2026-12-04 실측).
+fn mcp_send_keys(names: &[String]) -> Result<Vec<&'static [u8]>, String> {
+    if names.len() > MAX_SEND_KEYS {
+        return Err(format!("{} keys — at most {MAX_SEND_KEYS} per call", names.len()));
+    }
+    names
+        .iter()
+        .map(|n| match n.as_str() {
+            "up" => Ok(&b"\x1b[A"[..]),
+            "down" => Ok(&b"\x1b[B"[..]),
+            "right" => Ok(&b"\x1b[C"[..]),
+            "left" => Ok(&b"\x1b[D"[..]),
+            "enter" => Ok(&b"\r"[..]),
+            "escape" => Ok(&b"\x1b"[..]),
+            "tab" => Ok(&b"\t"[..]),
+            "backspace" => Ok(&b"\x7f"[..]),
+            other => Err(format!("unknown key `{other}` — one of {}", MCP_KEY_NAMES.join(", "))),
+        })
+        .collect()
+}
+
 /// 실제로 PTY 에 쓸 바이트(Enter 제외). `bracketed_paste_on` = 그 터미널 프로그램이 지금 붙여넣기 모드를 켰는가.
 fn mcp_send_payload(text: &str, bracketed_paste_on: bool) -> Result<Vec<u8>, String> {
     if text.len() > MAX_SEND_BYTES {
@@ -285,7 +336,7 @@ fn mcp_send_payload(text: &str, bracketed_paste_on: bool) -> Result<Vec<u8>, Str
     // 이스케이프 시퀀스로 붙여넣기 틀(ESC[201~)을 닫고 그 뒤를 명령으로 실행시키는 것을 막는다(§4.4).
     if let Some(c) = text.chars().find(|c| c.is_control() && *c != '\n' && *c != '\t') {
         return Err(format!(
-            "control character U+{:04X} is not allowed — only newline and tab (use `submit` for Enter)",
+            "control character U+{:04X} is not allowed — only newline and tab (use `keys` for arrows or Escape, `submit` for Enter)",
             c as u32
         ));
     }
@@ -489,6 +540,20 @@ mod tests {
         let at_limit = "a".repeat(MAX_SEND_BYTES);
         assert!(mcp_send_payload(&at_limit, false).is_ok());
         assert!(mcp_send_payload(&format!("{at_limit}a"), false).is_err());
+    }
+
+    #[test]
+    fn mcp_send_keys_maps_only_the_fixed_names() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(mcp_send_keys(&names(&["down", "enter"])).unwrap(), [&b"\x1b[B"[..], b"\r"]);
+        // 목록의 모든 이름이 실제로 매핑된다(스키마 enum 과 매핑이 어긋나면 여기서 빨개진다).
+        assert_eq!(mcp_send_keys(&names(&MCP_KEY_NAMES)).unwrap().len(), MCP_KEY_NAMES.len());
+        // 임의 시퀀스 · 대소문자 변형 · 붙여넣기 틀 닫기는 이름으로도 못 들어온다.
+        for bad in ["\x1b[201~", "Down", "ctrl+c", ""] {
+            assert!(mcp_send_keys(&names(&[bad])).is_err(), "{bad:?}");
+        }
+        assert!(mcp_send_keys(&vec!["down".to_string(); MAX_SEND_KEYS]).is_ok());
+        assert!(mcp_send_keys(&vec!["down".to_string(); MAX_SEND_KEYS + 1]).is_err());
     }
 
     #[test]

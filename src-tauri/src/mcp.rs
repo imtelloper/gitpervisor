@@ -38,7 +38,10 @@ Call list_projects first; `project` arguments accept a project id or name.";
 /// 쓰기 도구가 켜져 있을 때만 `INSTRUCTIONS` 뒤에 붙는다(설계 §4.6).
 const WRITE_INSTRUCTIONS: &str = "\n\nWrite tools are enabled. To delegate work: `create_worktree` (or `open_terminal`) with an agent → \
 `wait_terminals` until idle → `send_terminal` the task → `wait_terminals` → `read_terminal` for the result. \
-A terminal that is idle may be showing a permission or trust question — read it before sending anything. \
+A terminal that is idle may be showing a permission, trust or update question — read it before sending anything, and \
+never press Enter on a menu without checking which option is selected. Claude Code's folder-trust question selects \
+\"No, exit\" by default: to trust a project the user registered in Gitpervisor, send `keys: [\"down\"]` (Enter follows). \
+Codex's update prompt selects \"Update now\" (a global npm install) by default: skip it with `text: \"2\"`, `submit: false`. \
 `send_terminal` and `close_terminal` only work on terminals opened through this server. \
 Close terminals you opened when done.";
 
