@@ -17,6 +17,7 @@ mod health;
 mod i18n;
 mod llm;
 mod lsp;
+mod mac_shell_launcher;
 mod mcp;
 mod mcp_terminal_tools;
 mod mcp_pm_tools;
@@ -1373,6 +1374,13 @@ pub fn run() {
             #[cfg(windows)]
             let _ = install_bundled_conpty(app.handle());
             log::info!("Gitpervisor 시작 v{}", env!("CARGO_PKG_VERSION"));
+            // 터미널 `gitpervisor` 명령(mac_shell_launcher.rs 머리 주석). 릴리스만 — dev 가 만들면 .dev 식별자를 가리켜 설치본 대신 dev 를 연다.
+            #[cfg(all(target_os = "macos", not(debug_assertions)))]
+            {
+                let script = mac_shell_launcher::mac_shell_launcher_script(&app.config().identifier);
+                let outcome = mac_shell_launcher::ensure_mac_shell_launcher(&mac_shell_launcher::mac_shell_launcher_dirs(), &script);
+                log::info!("터미널 명령 gitpervisor: {outcome:?}");
+            }
             // "갑자기 꺼짐" 조기경보 — 이전 세션이 비정상 종료였는지 먼저 판정하고(하트비트
             // 센티널), 이번 세션의 감시를 시작한다. systemd-oomd는 SIGKILL이라 종료 훅이
             // 돌지 않으므로 살아있는 동안 미리 적어 두는 것 말고는 진단할 방법이 없다.
