@@ -129,6 +129,32 @@ const ko = {
     trashDone: (name: string, size: string) =>
       `'${name}'을(를) 휴지통으로 옮겼습니다(${size}) — 휴지통을 비워야 공간이 늘어납니다`,
     deleteDone: (name: string, size: string) => `'${name}'을(를) 영구 삭제했습니다 — ${size} 확보`,
+    reportCopy: "보고서 복사",
+    reportCopyTitle: "용량 큰 폴더와 파일을 텍스트 보고서로 복사합니다 — Claude 등에 붙여 넣어 무엇을 지울지 물어보세요",
+    reportCopied: "디스크 사용량 보고서를 복사했습니다",
+    // 보고서 본문(lib/disk-usage-report.ts) — LLM 이 읽는 평범한 텍스트.
+    report: {
+      title: "디스크 사용량 보고서",
+      root: "스캔 루트",
+      generatedAt: "생성 시각",
+      total: (bytes: string, allocated: string | null) =>
+        `전체 크기: ${bytes}${allocated ? ` (디스크 할당 ${allocated})` : ""}`,
+      counts: (files: number, dirs: number) => `파일 ${fmtInt(files)}개 · 폴더 ${fmtInt(dirs)}개`,
+      volume: (free: string, total: string) => `볼륨 여유: ${free} / 전체 ${total}`,
+      skipped: (count: number) => `접근 권한이 없어 제외된 폴더: ${fmtInt(count)}개`,
+      threshold: (size: string) => `폴더는 ${size} 이상만 실었습니다`,
+      foldersTitle: "큰 폴더",
+      foldersNote: "각 줄: 크기  절대 경로 (들여쓰기 = 하위 폴더, 크기는 하위 전체 합계)",
+      ownFiles: (count: number, size: string) => `(이 폴더 바로 아래 파일 ${fmtInt(count)}개: ${size})`,
+      omittedFolders: (count: number, max: number) =>
+        `… 줄 수 상한(${fmtInt(max)}줄) 때문에 더 작은 폴더 ${fmtInt(count)}개를 뺐습니다`,
+      branchFailed: (path: string, error: string) =>
+        `… 하위 폴더를 더 읽지 못해 이 아래는 생략했습니다: ${path} (${error})`,
+      noFolders: "임계값 이상인 폴더가 없습니다",
+      filesTitle: (count: number) => `큰 파일 (상위 ${fmtInt(count)}개)`,
+      filesNote: "각 줄: 크기  수정일  절대 경로",
+      noFiles: "파일이 없습니다",
+    },
   },
   systemInfo: {
     none: "정보 없음",
@@ -315,6 +341,35 @@ export const sysmonText = defineText(ko, {
       trashDone: (name, size) =>
         `Moved '${name}' to the Trash (${size}) — empty the Trash to free the space`,
       deleteDone: (name, size) => `Permanently deleted '${name}' — ${size} freed`,
+      reportCopy: "Copy report",
+      reportCopyTitle:
+        "Copy the largest folders and files as a text report — paste it into Claude or another assistant to decide what to delete",
+      reportCopied: "Disk usage report copied",
+      report: {
+        title: "Disk usage report",
+        root: "Scan root",
+        generatedAt: "Generated",
+        total: (bytes, allocated) =>
+          `Total size: ${bytes}${allocated ? ` (allocated on disk ${allocated})` : ""}`,
+        counts: (files, dirs) =>
+          `${fmtInt(files)} ${plural(files, "file", "files")} · ${fmtInt(dirs)} ${plural(dirs, "folder", "folders")}`,
+        volume: (free, total) => `Volume free: ${free} / total ${total}`,
+        skipped: (count) =>
+          `Skipped for lack of access: ${fmtInt(count)} ${plural(count, "folder", "folders")}`,
+        threshold: (size) => `Only folders of ${size} or more are listed`,
+        foldersTitle: "Large folders",
+        foldersNote: "Each line: size  absolute path (indent = subfolder, size includes everything below)",
+        ownFiles: (count, size) =>
+          `(${fmtInt(count)} ${plural(count, "file", "files")} directly in this folder: ${size})`,
+        omittedFolders: (count, max) =>
+          `… ${fmtInt(count)} smaller ${plural(count, "folder was", "folders were")} left out (limit of ${fmtInt(max)} lines)`,
+        branchFailed: (path, error) =>
+          `… Could not read deeper below ${path}, so it is omitted (${error})`,
+        noFolders: "No folder reaches the threshold",
+        filesTitle: (count) => `Large files (top ${fmtInt(count)})`,
+        filesNote: "Each line: size  modified  absolute path",
+        noFiles: "No files",
+      },
     },
     systemInfo: {
       none: "Not available",

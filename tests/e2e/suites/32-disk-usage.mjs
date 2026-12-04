@@ -2,13 +2,125 @@
 // 격리된 임시 픽스처 폴더를 스캔해 합산 정확성·자식 목록·Top 파일·경로 가드·취소를 검증한다.
 // 사용자 데이터는 읽지도 쓰지도 않는다(픽스처는 os.tmpdir 아래, 끝나면 제거).
 
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const name = "디스크 용량 분석 (disk_scan_* / disk_children / disk_top_files)";
+import { connectLabel } from "../lib/cdp.mjs";
+
+export const name = "디스크 용량 분석 (disk_scan_* / disk_children / disk_top_files · 보고서 복사)";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const J = JSON.stringify;
+const WIN_API = "/node_modules/@tauri-apps/api/webviewWindow.js";
+
+/** 리소스 모니터 › 디스크 › [보고서 복사] — 화면에서 **진짜 마우스로** 눌러 클립보드에 실린 텍스트를 잰다.
+ *  보고서는 100MB 미만 폴더를 싣지 않으므로 큰 폴더 픽스처를 따로 만든다(truncate 라 쓰기 없이 크기만 잡힌다). */
+async function reportCopyBlock(cdp, r) {
+  const hooks = await cdp.eval(`!!window.__gpvClipboard`).catch(() => false);
+  if (!hooks) {
+    r.skip("보고서 복사", "window.__gpvClipboard 미노출(dev 빌드 아님)");
+    return;
+  }
+  const MB = 1024 * 1024;
+  const root = mkdtempSync(join(tmpdir(), "gpv-e2e-disk-report-"));
+  const bigDir = join(root, "media");
+  const bigFile = join(bigDir, "movie.bin");
+  const smallDir = join(root, "small");
+  const closeSysmon = () =>
+    cdp
+      .eval(
+        `(async()=>{ const m=await import(${J(WIN_API)}); for(const w of await m.getAllWebviewWindows()){ if(w.label==="sysmon") await w.close(); } return true; })()`,
+      )
+      .catch(() => false);
+  let win = null;
+  try {
+    mkdirSync(bigDir, { recursive: true });
+    mkdirSync(smallDir, { recursive: true });
+    writeFileSync(bigFile, "");
+    truncateSync(bigFile, 150 * MB);
+    writeFileSync(join(smallDir, "tiny.bin"), Buffer.alloc(1024));
+
+    const ch = await progressChannel(cdp, "__gpvDiskProg3");
+    await cdp.invoke("disk_scan_start", { path: root, onProgress: ch.ref }, { timeoutMs: 10000 });
+    const done = await waitDone(cdp);
+    if (done.phase !== "done") {
+      r.check("보고서 복사: 픽스처 스캔 완료", false, `phase=${done.phase} err=${done.error ?? ""}`);
+      return;
+    }
+
+    // 창이 이미 떠 있으면 마운트 때 읽은 옛 스캔 상태를 들고 있다 — 닫고 새로 띄운다.
+    await closeSysmon();
+    await sleep(500);
+    const origin = await cdp.eval(`window.location.origin`);
+    await cdp.invoke("open_sysmon_window", { origin }, { timeoutMs: 10000 });
+    win = await connectLabel("sysmon", { port: cdp.cdpPort });
+    await win.eval(
+      `(()=>{ const b=[...document.querySelectorAll("button,[role=tab]")].find((b)=>b.innerText.trim()==="디스크"); b?.click(); return !!b; })()`,
+    );
+    let xy = null;
+    for (let i = 0; i < 30 && !xy; i++) {
+      await sleep(300);
+      xy = await win.eval(
+        `(()=>{ const b=document.querySelector("[data-disk-report-copy]"); if(!b) return null; const rc=b.getBoundingClientRect(); return rc.width>0 ? { x: rc.left+rc.width/2, y: rc.top+rc.height/2 } : null; })()`,
+      );
+    }
+    r.check("보고서 복사: 스캔 완료 뒤 버튼이 보인다", !!xy, xy ? "" : "[data-disk-report-copy] 없음");
+    if (!xy) return;
+
+    // 센티널 기준선 — 복사가 아예 안 돼도 "클립보드에 뭔가 있다"로 통과하지 않게(52 primeClipboard 와 같은 이유).
+    const SENTINEL = `gpv-e2e-disk-report-sentinel-${Date.now()}`;
+    await cdp.eval(`window.__gpvClipboard.fail([])`);
+    const primed = await cdp.eval(`window.__gpvClipboard.copy(${J(SENTINEL)})`);
+    const clipboard = () =>
+      cdp.try("term_paste").then((x) => (x.ok ? String(x.r ?? "") : ""));
+    r.check("보고서 복사: 클립보드 센티널 기준선", !!primed?.ok && (await clipboard()) === SENTINEL);
+
+    for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+      await win._send("Input.dispatchMouseEvent", {
+        type,
+        x: xy.x,
+        y: xy.y,
+        button: type === "mouseMoved" ? "none" : "left",
+        buttons: type === "mousePressed" ? 1 : 0,
+        clickCount: 1,
+      });
+    }
+    let text = SENTINEL;
+    for (let i = 0; i < 40 && text === SENTINEL; i++) {
+      await sleep(250);
+      text = await clipboard();
+    }
+    const lines = text.split(/\r?\n/);
+    // 폴더 줄 = 큰 폴더 절 안의 들여쓰기 + 크기 + 두 칸 + 절대 경로(다음 "## " 절은 파일 줄이다)
+    const from = lines.indexOf("## 큰 폴더");
+    const to = lines.findIndex((l, i) => i > from && l.startsWith("## "));
+    const folderPaths = (from < 0 ? [] : lines.slice(from + 1, to < 0 ? undefined : to))
+      .map((l) => /^\s*\d+(?:\.\d+)? (?:B|KB|MB|GB|TB) {2}(.+)$/.exec(l)?.[1])
+      .filter(Boolean);
+    r.check(
+      "보고서 복사: 스캔 루트 · 큰 폴더(150MB) 줄에 절대 경로가 있다",
+      lines.includes(`스캔 루트: ${root}`) &&
+        folderPaths.includes(root) &&
+        lines.includes(`  150 MB  ${bigDir}`),
+      text === SENTINEL ? "클립보드가 바뀌지 않음" : text.slice(0, 400),
+    );
+    r.check(
+      "보고서 복사: 100MB 미만 폴더는 빠진다",
+      folderPaths.length > 0 && !folderPaths.includes(smallDir),
+      folderPaths.join(" | "),
+    );
+    r.check(
+      "보고서 복사: 큰 파일 줄 = 크기  수정일  절대 경로",
+      lines.some((l) => new RegExp(`^150 MB {2}\\d{4}-\\d{2}-\\d{2} {2}`).test(l) && l.endsWith(`  ${bigFile}`)),
+      lines.filter((l) => l.includes("movie.bin")).join(" | ") || "movie.bin 줄 없음",
+    );
+  } finally {
+    win?.close();
+    await closeSysmon();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
 
 /** 스캔 종결(phase != scanning)까지 status 폴링. */
 async function waitDone(cdp, timeoutMs = 20000) {
@@ -250,6 +362,8 @@ export async function run({ cdp, report: r }) {
       after.phase === "cancelled" || after.phase === "done",
       `phase=${after.phase}`,
     );
+
+    await reportCopyBlock(cdp, r);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

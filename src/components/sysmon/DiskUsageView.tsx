@@ -20,6 +20,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Messages } from "../../i18n/messages";
 import { useMessages } from "../../i18n/ui-language";
 import { copyWithToast } from "../../lib/clipboard";
+import {
+  absPath,
+  buildDiskUsageReport,
+  collectDiskReportTree,
+  fmtDate,
+} from "../../lib/disk-usage-report";
 import { formatBytes } from "../../lib/format";
 import { errorMessage, ipc } from "../../lib/ipc";
 import type { DiskDeleteMode, DiskRoot, DiskScanStatus } from "../../lib/ipc";
@@ -48,14 +54,6 @@ function pctBar(pct: number): string {
   return pct >= 88 ? "bg-danger" : pct >= 70 ? "bg-warn" : "bg-accent";
 }
 
-function fmtDate(ms: number | null): string {
-  if (!ms) return "—";
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-    d.getDate(),
-  ).padStart(2, "0")}`;
-}
-
 function fmtInt(n: number): string {
   return n.toLocaleString("en-US");
 }
@@ -64,15 +62,6 @@ function fmtInt(n: number): string {
 function sizeTip(bytes: number, alloc: number, msg: Messages): string | undefined {
   if (alloc === bytes) return undefined;
   return msg.sysmon.diskUsage.sizeTip(formatBytes(bytes), formatBytes(alloc), alloc < bytes);
-}
-
-/** 스캔 루트 + rel + name → 절대경로 ("탐색기에서 열기"용). 루트의 구분자를 따른다. */
-function absPath(root: string, rel: string, name?: string): string {
-  const sep = root.includes("\\") ? "\\" : "/";
-  const base = root.endsWith(sep) ? root.slice(0, -1) : root;
-  const parts = [base, ...rel.split(/[/\\]/).filter(Boolean)];
-  if (name) parts.push(name);
-  return parts.join(sep);
 }
 
 /** 크기 대비 바 — 부모 폴더 안에서 이 항목이 차지하는 비율(TreeSize의 % 열). */
@@ -540,6 +529,34 @@ export function DiskUsageView() {
     });
   };
 
+  const [reportBusy, setReportBusy] = useState(false);
+  const copyReport = async (scan: DiskScanStatus) => {
+    setReportBusy(true);
+    try {
+      const { tree, failedBranches } = await collectDiskReportTree(
+        scan.bytes,
+        ipc.diskTreemap,
+        errorMessage,
+      );
+      const topFiles = await ipc.diskTopFiles(100);
+      const text = buildDiskUsageReport({
+        scan,
+        volume: roots.find((r) => r.mount === scan.root) ?? null,
+        tree,
+        failedBranches,
+        topFiles,
+        generatedAt: new Date(),
+        formatBytes,
+        labels: du.report,
+      });
+      copyWithToast(text, du.reportCopied);
+    } catch (e) {
+      pushToast("error", errorMessage(e));
+    } finally {
+      setReportBusy(false);
+    }
+  };
+
   const scanning = status?.phase === "scanning";
   // 삭제가 끝나면 그 결과로 status 를 덮는다 — 그 사이 새 스캔을 시작하지 못하게 한다.
   const scanLocked = scanning || deleting.size > 0;
@@ -663,6 +680,19 @@ export function DiskUsageView() {
             {scanRoot ? (
               <>
                 <div className="flex-1" />
+                <button
+                  type="button"
+                  data-disk-report-copy
+                  disabled={reportBusy}
+                  onClick={() => void copyReport(status)}
+                  title={du.reportCopyTitle}
+                  className={`flex shrink-0 items-center gap-1 rounded border border-edge px-2 py-0.5 text-[10px] text-fg-dim transition-colors hover:bg-raised hover:text-fg ${
+                    reportBusy ? "cursor-default opacity-60" : ""
+                  }`}
+                >
+                  <Copy size={10} />
+                  {du.reportCopy}
+                </button>
                 <div className="flex shrink-0 overflow-hidden rounded border border-edge text-[10px]">
                   {(
                     [
