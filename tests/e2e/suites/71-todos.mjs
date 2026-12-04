@@ -1,7 +1,10 @@
 // 할 일 패널(DOCS/memo-todo-category-image-design.md §5·§9) — IPC 왕복(add/update/done/undo/delete) +
 // 순수 함수(__gpvTodoDay: 자정 경계는 실제 시계로 못 재니 합성 데이터로) + 전역 메모 팝오버 "할 일" 탭 DOM
 // (추가/체크/수정/삭제·배지) + 수정 input 의 Esc 가 팝오버를 닫지 않음 + 메모 탭 타이핑 직후 탭 전환 유실 회귀.
-export const name = "할 일 (todos: IPC / 날짜 계산 / 팝오버 탭 / Esc / 탭 전환 flush)";
+// + 메모장 버튼 우클릭 → 별도 창, 그 창 X 닫기 직전 입력 저장.
+import { connectLabel, docWindowsBefore, forgetDocTarget, newDocWindow } from "../lib/cdp.mjs";
+
+export const name = "할 일 (todos: IPC / 날짜 계산 / 팝오버 탭 / Esc / 탭 전환 flush / 메모장 창)";
 
 const IPC_ID = "gpv-e2e-todo-ipc";
 const MEMO_ID = "gpv-e2e-todo-memo";
@@ -254,6 +257,7 @@ async function domBlock({ cdp, r }) {
     r.check("대조: 빈 추가 입력칸의 Esc 는 팝오버를 닫음", closed === false);
 
     await tabFlushBlock({ cdp, r, popoverOpen, clickMemoButton, closePopover, refreshNotes });
+    await memoWindowBlock({ cdp, r, popoverOpen, clickMemoButton, closePopover, refreshNotes });
   } finally {
     await closePopover().catch(() => {});
     for (const id of created) await cdp.try("delete_todo", { todoId: id });
@@ -263,6 +267,58 @@ async function domBlock({ cdp, r }) {
       .catch(() => {});
     await refreshTodos().catch(() => {});
     await refreshNotes().catch(() => {});
+  }
+}
+
+/**
+ * 메모장 버튼 우클릭 → 별도 창(docId "memo"). 그 창에서 친 직후(디바운스 500ms 안) 타이틀바 X 로 닫아도 본문이
+ * 저장돼야 한다 — X 는 패널의 close 를 거치지 않아 DocWindow MemoWindow 의 CloseRequested flush 만이 지킨다.
+ */
+async function memoWindowBlock({ cdp, r, popoverOpen, clickMemoButton, closePopover, refreshNotes }) {
+  const TEXT = "메모장 창 닫기 직전 입력";
+  await cdp.try("delete_memo", { projectId: GLOBAL, memoId: MEMO_ID });
+  await cdp.invoke("add_memo", { projectId: GLOBAL, memoId: MEMO_ID });
+  await refreshNotes();
+  await cdp.eval(`localStorage.setItem("gp:memo-tab","memo");
+    localStorage.removeItem("gp:memo-md");
+    localStorage.setItem(${J(`gp:memo-active:${GLOBAL}`)}, ${J(MEMO_ID)});`);
+  // 팝오버를 연 채 우클릭 — 창으로 옮기면서 팝오버는 닫혀야 한다(같은 메모를 두 곳에서 열어 두지 않는다).
+  await closePopover();
+  await clickMemoButton();
+  await poll(popoverOpen, (v) => v === true);
+  const before = await docWindowsBefore(cdp);
+  await cdp.eval(`document.querySelector('[data-global-memo-button]')
+    .dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}))`);
+  const opened = await newDocWindow(cdp, before);
+  r.check("우클릭 → 메모장 창이 뜸", !!opened, J(opened));
+  r.check("우클릭 → 팝오버는 닫힘", (await poll(popoverOpen, (v) => v === false, 15, 100)) === false);
+  if (!opened) return;
+  let win;
+  try {
+    win = await connectLabel(opened.label, { port: cdp.cdpPort });
+    const mounted = await poll(
+      () => win.eval(`document.querySelector('.cm-content') ? (window.__gpvMemoEditor?.doc() ?? null) : null`),
+      (v) => v === "",
+      40,
+      250,
+    );
+    r.check("메모장 창: 메모 탭 + 빈 메모 편집기", mounted === "", J(mounted));
+    if (mounted !== "") return;
+    // 입력과 X 를 한 eval 안에서 — 디바운스가 먼저 돌 틈이 없다. X = 커스텀 타이틀바의 마지막 버튼.
+    await win.eval(`(()=>{ window.__gpvMemoEditor.type(${J(TEXT)});
+      [...document.querySelectorAll('header button')].pop().click(); })()`);
+    const stored = await poll(
+      async () => ((await cdp.invoke("get_notes"))?.[GLOBAL] || []).find((m) => m.id === MEMO_ID)?.text,
+      (v) => v === TEXT,
+      20,
+      200,
+    );
+    r.check("메모장 창: 타이핑 직후 X 로 닫기 → get_notes 에 본문 남음", stored === TEXT, String(stored));
+    const after = await docWindowsBefore(cdp);
+    r.check("메모장 창: X 로 닫힘", !after.visible.includes(opened.label), J(after.visible));
+  } finally {
+    win?.close();
+    await forgetDocTarget(cdp, "memo");
   }
 }
 

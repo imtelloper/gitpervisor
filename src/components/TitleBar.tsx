@@ -16,7 +16,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../i18n/ui-language";
 import { openAggregateWindow } from "../lib/aggregate-window";
-import { openFolderWindow, openReportWindow } from "../lib/floating";
+import { openFolderWindow, openMemoWindow, openReportWindow } from "../lib/floating";
 import { ipc, type FavoriteFolder } from "../lib/ipc";
 import { isMac, modLabel } from "../lib/platform";
 import { isRemoteFeatureVisible } from "../lib/remote-availability";
@@ -459,6 +459,13 @@ export function GlobalMemoButton({ className }: { className?: string }) {
       <button
         ref={btnRef}
         onClick={onClick}
+        // 우클릭 = 별도 창으로(리포트 · 프로젝트 버튼과 같은 관용구). 팝오버가 떠 있으면 flush 를 거쳐 닫는다 —
+        // 같은 메모를 두 곳에서 열어 두지 않는다.
+        onContextMenu={(e) => {
+          e.preventDefault();
+          closeRef.current?.();
+          openMemoWindow();
+        }}
         data-global-memo-button
         title={msg.app.titleBar.memoButtonTitle}
         className={`flex items-center gap-1 rounded ${

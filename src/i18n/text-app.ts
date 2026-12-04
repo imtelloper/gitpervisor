@@ -97,7 +97,7 @@ const ko = {
       "작업 리포트 — 잔디(활동 히트맵)와 일간·주간·월간 요약\n우클릭: 새 창으로 열기",
     reportButton: "리포트",
     reportOpenInWindow: "새 창으로 열기",
-    memoButtonTitle: "메모장 — 프로젝트와 무관한 전역 메모",
+    memoButtonTitle: "메모장 — 프로젝트와 무관한 전역 메모\n우클릭: 새 창으로 열기",
     memoButton: "메모장",
     quarantineTitle: (count: number) =>
       `brew cask CLI ${count}개가 macOS 격리로 차단됨 — 클릭하여 해제`,
@@ -277,7 +277,7 @@ export const appText = defineText(ko, {
         "Work report — activity heatmap and daily · weekly · monthly summaries\nRight-click: open in new window",
       reportButton: "Report",
       reportOpenInWindow: "Open in new window",
-      memoButtonTitle: "Notes — global notes not tied to any project",
+      memoButtonTitle: "Notes — global notes not tied to any project\nRight-click: open in new window",
       memoButton: "Notes",
       quarantineTitle: (count) =>
         `${count} brew cask ${plural(count, "CLI is", "CLIs are")} blocked by macOS quarantine — click to unblock`,

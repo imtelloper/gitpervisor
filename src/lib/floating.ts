@@ -98,6 +98,8 @@ export interface DocTarget {
   fileManager?: FileManagerRemote;
   /** 있으면 이 창은 **프로젝트(작업 관리)** 화면이다(DOCS/project-tasks-design.md §4.1). 위 필드들과 같은 이유로 옵셔널. */
   pm?: true;
+  /** 있으면 이 창은 **전역 메모장**(메모 | 할 일)이다(타이틀바 [메모장] 우클릭). 위 필드들과 같은 이유로 옵셔널. */
+  memo?: true;
 }
 
 /**
@@ -310,6 +312,21 @@ export function openPmWindow(): void {
     size: [1280, 820],
   }).catch((e) => {
     console.error("프로젝트 창 생성 실패:", e);
+  });
+}
+
+/** 전역 메모장을 **별도 OS 창**으로 연다(타이틀바 [메모장] 우클릭). 리포트 창과 같은 고정 id 라 다시 누르면 기존 창에
+ *  포커스만 준다. 팝오버와 동시에 떠 있어도 된다 — 변경은 `notes://changed` · `todos://changed` 로 오간다. */
+export function openMemoWindow(): void {
+  const title = currentMessages().app.titleBar.memoButton;
+  putDocTarget("memo", { projectId: "", path: title, memo: true });
+  void invoke("open_doc_window", {
+    docId: "memo",
+    title,
+    origin: window.location.origin,
+    size: [820, 560],
+  }).catch((e) => {
+    console.error("메모장 창 생성 실패:", e);
   });
 }
 

@@ -11,40 +11,17 @@ type MemoPopoverTab = "memo" | "todo";
 const MEMO_TAB_KEY = "gp:memo-tab";
 
 /**
- * 타이틀바 "메모장" 팝오버 — 프로젝트와 무관한 전역 메모(예약 키 하나에 몰아 저장).
- *
- * fixed + 투명 백드롭 패턴(AggregateTerminals의 NewCellButton과 같다): 타이틀바는 h-8이라 그 안에 두면
- * 잘린다. 세로는 버튼 아래, 가로는 창 가운데 — 버튼 우측 정렬이면 넓힐수록 왼쪽으로만 자라 화면 한쪽에 몰렸다.
+ * 전역 메모장의 알맹이("메모 | 할 일" 탭 + 그 패널) — 타이틀바 팝오버와 별도 창(DocWindow 의 MemoWindow)이 같이 쓴다.
+ * 크기 · 테두리 · 닫는 방식은 껍데기 몫이다. 닫기 전에는 껍데기가 `flushRef` 를 불러야 한다(MemoPanel 의 flush 계약).
  */
-export function GlobalMemoPopover({
-  anchor,
+export function GlobalMemoTabbedPanels({
   onClose,
-  closeRef,
+  flushRef,
 }: {
-  /** 버튼 rect 에서 구한 자리 — 이 높이 아래에 붙인다 */
-  anchor: { top: number };
   onClose: () => void;
-  /** 부모(타이틀바 버튼)가 토글로 닫을 때 쓸 close를 심어 준다 — flush를 거치게 하기 위함. */
-  closeRef?: React.RefObject<(() => void) | null>;
+  flushRef: React.RefObject<(() => void) | null>;
 }) {
   const msg = useMessages();
-  const flushRef = useRef<(() => void) | null>(null);
-  // 최소폭 480 = 목록 240(MemoPanel의 w-[240px]) + 편집기 최소.
-  const { size, startResize } = useDragSize(
-    "gp:memo-size",
-    { w: 720, h: 420 },
-    { w: 480, h: 300 },
-  );
-  // 워크스페이스의 네이티브 자식 webview(브라우저 탭)는 React DOM과 z-합성되지 않고 항상 위에
-  // 그려진다 — 등록하지 않으면 브라우저가 열려 있을 때 이 팝오버가 통째로 가린다(occlusion.ts).
-  useOccludesWebview(true);
-
-  // 닫기 전에 flush — 미저장분 저장 + 빈 메모 정리(패널 언마운트에 맡기면 StrictMode가 초안을 지운다).
-  function close() {
-    flushRef.current?.();
-    onClose();
-  }
-
   const [tab, setTab] = useState<MemoPopoverTab>(() =>
     localStorage.getItem(MEMO_TAB_KEY) === "todo" ? "todo" : "memo",
   );
@@ -73,6 +50,53 @@ export function GlobalMemoPopover({
       ))}
     </div>
   );
+
+  return tab === "memo" ? (
+    <MemoPanel
+      scopeId={GLOBAL_NOTES_ID}
+      scopeLabel={msg.notes.globalMemo.scopeLabel}
+      onClose={onClose}
+      flushRef={flushRef}
+      headerLead={tabs}
+    />
+  ) : (
+    <TodoPanel headerLead={tabs} onClose={onClose} />
+  );
+}
+
+/**
+ * 타이틀바 "메모장" 팝오버 — 프로젝트와 무관한 전역 메모(예약 키 하나에 몰아 저장).
+ *
+ * fixed + 투명 백드롭 패턴(AggregateTerminals의 NewCellButton과 같다): 타이틀바는 h-8이라 그 안에 두면
+ * 잘린다. 세로는 버튼 아래, 가로는 창 가운데 — 버튼 우측 정렬이면 넓힐수록 왼쪽으로만 자라 화면 한쪽에 몰렸다.
+ */
+export function GlobalMemoPopover({
+  anchor,
+  onClose,
+  closeRef,
+}: {
+  /** 버튼 rect 에서 구한 자리 — 이 높이 아래에 붙인다 */
+  anchor: { top: number };
+  onClose: () => void;
+  /** 부모(타이틀바 버튼)가 토글로 닫을 때 쓸 close를 심어 준다 — flush를 거치게 하기 위함. */
+  closeRef?: React.RefObject<(() => void) | null>;
+}) {
+  const flushRef = useRef<(() => void) | null>(null);
+  // 최소폭 480 = 목록 240(MemoPanel의 w-[240px]) + 편집기 최소.
+  const { size, startResize } = useDragSize(
+    "gp:memo-size",
+    { w: 720, h: 420 },
+    { w: 480, h: 300 },
+  );
+  // 워크스페이스의 네이티브 자식 webview(브라우저 탭)는 React DOM과 z-합성되지 않고 항상 위에
+  // 그려진다 — 등록하지 않으면 브라우저가 열려 있을 때 이 팝오버가 통째로 가린다(occlusion.ts).
+  useOccludesWebview(true);
+
+  // 닫기 전에 flush — 미저장분 저장 + 빈 메모 정리(패널 언마운트에 맡기면 StrictMode가 초안을 지운다).
+  function close() {
+    flushRef.current?.();
+    onClose();
+  }
 
   // Esc 닫기
   useEffect(() => {
@@ -112,17 +136,7 @@ export function GlobalMemoPopover({
           maxHeight: `calc(100vh - ${anchor.top}px - 12px)`,
         }}
       >
-        {tab === "memo" ? (
-          <MemoPanel
-            scopeId={GLOBAL_NOTES_ID}
-            scopeLabel={msg.notes.globalMemo.scopeLabel}
-            onClose={close}
-            flushRef={flushRef}
-            headerLead={tabs}
-          />
-        ) : (
-          <TodoPanel headerLead={tabs} onClose={close} />
-        )}
+        <GlobalMemoTabbedPanels onClose={close} flushRef={flushRef} />
         {/* 크기 조절 핸들 — 좌·하·좌하단. 가운데 정렬이라 왼쪽을 끌면 오른쪽도 같이 넓어진다(useDragSize).
             stopPropagation: 드래그 시작이 백드롭 클릭(닫기)으로 새지 않게. */}
         <div

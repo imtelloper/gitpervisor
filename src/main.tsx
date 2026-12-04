@@ -277,6 +277,8 @@ function docWindowTree(id: string) {
   // **같은 키·같은 인자**여야 하므로 queries의 keys·logQueryOptions를 그대로 쓴다(어긋나면
   // 조용히 두 번 읽는다).
   const t = docTarget(id);
+  // 메모장 창 — 팝오버(메인 · 모아보기 창)에서 고친 메모 · 할 일을 따라간다. 다른 문서 창은 메모를 안 그리므로 걸지 않는다.
+  if (t?.memo) attachMemoTodoEvents(docQc);
   const logProjectId = t?.log;
   if (logProjectId) {
     // git 로그 창 — 첫 페이지 커밋 목록. `useLog`(useInfiniteQuery, CommitList)와 같은 키·

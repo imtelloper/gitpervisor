@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Code2, Eye, FileQuestion, FileWarning } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -11,6 +12,8 @@ import { PromptHost } from "./components/common/PromptDialog";
 import { Toasts } from "./components/common/Toast";
 import { TranslateHost } from "./components/common/TranslateCard";
 import { FloatTitleBar } from "./components/FloatTitleBar";
+// 정적이어도 메인 청크가 커지지 않는다 — TitleBar 가 이미 같은 모듈을 정적으로 끌어온다.
+import { GlobalMemoTabbedPanels } from "./components/memo/GlobalMemoPopover";
 // 정적 import 여도 메인 청크가 커지지 않는다 — WorkspaceTabs 가 이미 같은 모듈을 정적으로 끌어온다.
 import { BrowserPane } from "./components/workspace/BrowserPane";
 import { useMessages } from "./i18n/ui-language";
@@ -108,6 +111,9 @@ export function DocWindow({ docId }: { docId: string }) {
   }
   if (target?.pm) {
     return <PmWindow />;
+  }
+  if (target?.memo) {
+    return <MemoWindow />;
   }
   if (target?.fileManager) {
     return (
@@ -239,7 +245,8 @@ function PmWindow() {
   }, [settings?.theme]);
   return (
     <div className="flex h-screen flex-col bg-base">
-      <FloatTitleBar title={msg.pm.windowTitle} />
+      {/* badge 를 빼면 FloatTitleBar 기본값 "터미널"이 붙는다. */}
+      <FloatTitleBar title={msg.pm.windowTitle} badge={msg.pm.button} />
       <div className="min-h-0 flex-1">
         <Suspense fallback={<Loading />}>
           <PmWorkspace />
@@ -247,6 +254,54 @@ function PmWindow() {
       </div>
       <ConfirmHost />
       <PromptHost />
+      <Toasts />
+    </div>
+  );
+}
+
+/**
+ * 전역 메모장 창(타이틀바 [메모장] 우클릭) — 팝오버와 같은 알맹이를 창에 꽉 채운다.
+ *
+ * 창 닫기는 팝오버의 close 와 같은 계약을 지켜야 한다: 닫기 **전에** flush(디바운스 500ms 안의 입력 저장 + 빈 메모 정리).
+ * 타이틀바 X 는 패널을 거치지 않으므로 CloseRequested 에서 flush 하고, 그 저장이 끝난 뒤에 창을 부순다 —
+ * 핸들러가 끝나면 Tauri 가 바로 destroy 하므로 기다리지 않으면 방금 보낸 저장이 창과 함께 사라질 수 있다.
+ */
+function MemoWindow() {
+  const msg = useMessages();
+  const { data: settings } = useSettings();
+  const qc = useQueryClient();
+  useEffect(() => {
+    if (settings?.theme) document.documentElement.dataset.theme = settings.theme;
+  }, [settings?.theme]);
+  const flushRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    const win = getCurrentWebviewWindow();
+    let off: (() => void) | undefined;
+    let gone = false;
+    void win
+      .onCloseRequested(async () => {
+        flushRef.current?.();
+        // 저장이 2초 넘게 안 끝나면 창은 닫는다 — 닫히지 않는 창이 더 나쁘다.
+        const deadline = Date.now() + 2000;
+        while (qc.isMutating() > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 30));
+      })
+      .then((f) => {
+        if (gone) f();
+        else off = f;
+      })
+      .catch((e) => console.warn("[memo-window] 창 닫기 가로채기를 걸지 못했습니다 — 닫기 직전 입력이 저장되지 않을 수 있다:", e));
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, [qc]);
+  return (
+    <div className="flex h-screen flex-col bg-base">
+      <FloatTitleBar title={msg.app.titleBar.memoButton} badge={msg.notes.globalMemo.scopeLabel} />
+      <div className="min-h-0 flex-1">
+        <GlobalMemoTabbedPanels onClose={() => void getCurrentWebviewWindow().close()} flushRef={flushRef} />
+      </div>
+      {/* 메모 이미지 붙여넣기 실패 토스트(MemoPanel)가 이 창의 스토어를 본다. */}
       <Toasts />
     </div>
   );
