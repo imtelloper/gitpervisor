@@ -154,6 +154,12 @@ npm run tauri build -- --bundles deb    # 로컬 검증은 deb만으로 충분
   무관한 파일 20여 개가 diff에 섞인다(`db.rs`만 400줄+). 실제로 한 번 겪었다.
   포맷팅이 필요하면 별도 커밋으로 분리한다.
 
+- **`CARGO_TARGET_DIR`을 작업마다 새로 만들지 마라.** 폴더 하나가 의존성 전체를 처음부터 다시 빌드해 수~수십 GB가
+  된다 — 2026-11-27~30 원격 시제품 작업이 `~/.gpvspike/t-*` 10개를 따로 잡아 96GB를 남겼다(12-04 삭제).
+  따로 둬야 하면(dev 앱이 target을 잠금 등) `src-tauri/target/<용도>` 하위 폴더 하나를 재사용한다(`e2e-prod`처럼).
+  같은 폴더의 동시 빌드는 cargo가 잠금으로 줄 세울 뿐 깨지지 않는다. 레포 밖에 만든 빌드 폴더·워크트리는
+  만든 세션이 작업 끝에 지운다(워크트리를 지우면 그 안의 target도 같이 사라진다).
+
 - **Linux 빌드는 `openssl-sys`를 vendored로 고정**해 뒀다(`src-tauri/Cargo.toml`).
   native-tls(tiberius/sqlx/lettre/redis)가 시스템 openssl을 요구하는데 `libssl-dev`가 없는
   빌드 호스트에서도 통과하게 하기 위함이다. Windows/macOS는 schannel/Security.framework를
