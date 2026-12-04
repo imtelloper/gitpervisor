@@ -26,3 +26,20 @@
     gpv_exe_released:
   ${EndIf}
 !macroend
+
+; 터미널에서 `gitpervisor` 로 앱을 열 수 있게 설치 폴더를 시스템 PATH 에 넣는다(이미 떠 있으면 single-instance 가 그 창을 앞으로 가져온다).
+; PATH 는 레지스트리를 직접 다룬다 — [Environment]::Get/SetEnvironmentVariable 은 %SystemRoot% 같은 항목을 펼친 채 REG_SZ 로
+; 되써서 시스템 PATH 를 망가뜨린다. 그래서 펼치지 않고 읽고(DoNotExpandEnvironmentNames) REG_EXPAND_SZ 로 쓴다.
+; 업데이트 재설치에도 돌지만 이미 있으면 손대지 않는다. 실패해도 설치는 계속한다 — 명령 하나 없다고 앱 설치를 막을 일은 아니다.
+!macro NSIS_HOOK_POSTINSTALL
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$$true); $$p=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$d='$INSTDIR'.TrimEnd('\'); if(-not ($$p -split ';' | ? { $$_.TrimEnd('\') -ieq $$d })){ $$k.SetValue('Path',((@($$p.TrimEnd(';'),$$d) | ? { $$_ }) -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString) }"`
+  Pop $0
+  ; 이미 떠 있는 탐색기 · 터미널이 새 PATH 를 받게 알린다(WM_SETTINGCHANGE). 이미 열려 있던 셸 창은 새로 열어야 한다.
+  SendMessage 0xFFFF 0x1A 0 "STR:Environment" /TIMEOUT=5000
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$$true); $$p=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$d='$INSTDIR'.TrimEnd('\'); $$n=($$p -split ';' | ? { $$_.TrimEnd('\') -ine $$d }) -join ';'; if($$n -ne $$p){ $$k.SetValue('Path',$$n,[Microsoft.Win32.RegistryValueKind]::ExpandString) }"`
+  Pop $0
+  SendMessage 0xFFFF 0x1A 0 "STR:Environment" /TIMEOUT=5000
+!macroend
