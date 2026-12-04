@@ -254,8 +254,21 @@ W · M 이 있으면 대부분 이미 된다. 더하는 것은 둘뿐이다.
   깨진 프로젝트가 남았다. → 실패하면 한 번 더 닫고 재시도하고, git 이 더는 그 워크트리를 모르면 빈 폴더가 남아도 목록에서 뺀다
   (`worktree_remove_from_disk`). 같은 스위트가 그 경합을 그대로 밟아 초록이 됐다.
 - 폴더 신뢰 질문: **신뢰한 적 없는 레포**의 새 워크트리에서 Claude 는 질문을 띄운다("Saying yes trusts that whole repository").
-  `wait_terminals` 는 그 화면을 idle 로 돌려주며 글자를 그대로 싣는다. 이미 신뢰한 레포의 워크트리에서는 미실측.
-- 미실측: Codex · OpenCode 세션 열기, `claude mcp add` 로 붙인 실제 에이전트의 위임 왕복, 상태줄 주기 갱신 세션의 idle 판정, macOS · Linux.
+  `wait_terminals` 는 그 화면을 idle 로 돌려주며 글자를 그대로 싣는다.
+
+**2026-12-04 추가 실측**(격리 앱, Claude Code 2.1.336 · Codex 0.172.0):
+- **이미 신뢰한 레포의 워크트리에서는 Claude · Codex 모두 신뢰 질문 없이 바로 시작한다**(`create_worktree` + `agent: claude`,
+  같은 워크트리에 `open_terminal` + `agent: codex`).
+- **MCP 만으로는 Claude 의 신뢰 질문에 답할 수 없다.** 지금 Claude 의 신뢰 화면은 기본 선택이 "No, exit" 이고 숫자 키로 고르지
+  못한다 — `send_terminal "2"` 를 보내면 Enter 가 기본값으로 들어가 Claude 가 종료됐다. 화살표는 제어 문자라 `send_terminal` 이
+  거절한다. 그래서 **신뢰한 적 없는 레포에 Claude 를 위임하면 막다른 길**이다(사용자가 그 레포에서 한 번 신뢰해 두면 그 뒤
+  워크트리는 위와 같이 통과).
+- Codex 는 숫자 키로 고른다: 신뢰 질문(`1. Trust and continue`)은 `send_terminal "1"` 로 통과. **업데이트 안내는 기본 선택이
+  "Update now"(`npm install -g`)** 라 Enter 만 보내면 전역 설치가 돈다 — `"2"`(Skip)를 `submit: false` 로 보내야 한다.
+- 실제 에이전트의 위임 왕복: `claude -p --model haiku --mcp-config …`(HTTP + Bearer)로 붙인 Claude 가 `open_terminal` →
+  `wait_terminals` → `send_terminal "Write-Output ("RESULT-" + (6*7))"` → `read_terminal` → `close_terminal` 을 스스로 돌려
+  `RESULT-42` 를 답했고 터미널도 닫았다.
+- 미실측: OpenCode(이 PC 에 미설치), 상태줄 주기 갱신 세션의 idle 판정, macOS · Linux.
 - 알려진 한계: 분리 창으로 옮긴 칸은 `close_terminal` 로 못 닫는다(5초 뒤 사유를 돌려준다) · 상한 6 은 동시 요청이 몰리면 넘칠 수 있다 ·
   `ESC[?1049;2004h` 처럼 매개변수를 묶은 꼴은 붙여넣기 모드로 못 읽는다.
 
