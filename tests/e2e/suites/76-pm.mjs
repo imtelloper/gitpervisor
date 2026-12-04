@@ -1,15 +1,23 @@
 // 프로젝트(작업 관리, pm) — 모달 · 다섯 뷰 · 기한 배지 · MCP pm 도구 · 별도 창 (DOCS/project-tasks-design.md).
 //
-// A. IPC 왕복: 프로젝트 · 작업 · 댓글 · 이력 · 뷰의 만들기/고치기/지우기, 거절해야 하는 입력(자기 의존 · 순환 · 날짜 형식 ·
-//    없는 상태 · 마지막 뷰)은 거절 뒤 다시 읽어 **아무것도 안 바뀌었는지**까지 잰다. rev 는 실제 변경마다 +1.
-// B. 메인 창 DOM(훅 없이): 실제 마우스 · 키 이벤트로 빠른 추가 · Esc 층 · 보드 끌기 · 캘린더 만들기/끌기 · 간트 끌기 ·
+// A. IPC 왕복: 프로젝트 · 작업 · 댓글 · 이력 · 뷰의 만들기/고치기/지우기 · 뷰 순서 · 날짜를 가진 작업 만들기 · 작업이 걸린 상태
+//    지우기, 거절해야 하는 입력(자기 의존 · 순환 · 날짜 형식 · 없는 상태 · 마지막 뷰 · 순열 아닌 뷰 순서 · remap 없는 상태 삭제)은
+//    거절 뒤 다시 읽어 **아무것도 안 바뀌었는지**까지 잰다. rev 는 실제 변경마다 +1.
+// B. 메인 창 DOM(훅 없이): 실제 마우스 · 키 이벤트로 빠른 추가 · Esc 층 · 보드 끌기 · 캘린더 만들기(저장 한 번)/끌기 · 간트 끌기 ·
 //    표 키보드/일괄 변경 · 모든 작업 → 프로젝트 이동 · 기한 지남 배지. 결과는 전부 IPC 로 다시 읽어 확인한다.
+// B2. 같은 방식으로 툴바(그룹 · 정렬 · 필터) · 캘린더 끝 끌기 · 옆 패널 끌기 · 간트 끝 끌기 · 선행 화살표(위반 표시) · 날짜 없는
+//    줄 클릭 · 놓친 pointerup(버튼 없는 이동 → 취소) · 상태 추가/이름/삭제 · 뷰 탭(이름 · 이동 · 삭제 · 종류) · 표 열(숨김 · 폭 ·
+//    활성 셀) · 이름표 색.
 // C. MCP pm 도구(진짜 HTTP): 쓰기 꺼짐/켜짐, actor=agent, 없는 상태 이름의 안내, 인증 없는 요청 거절, 화면 반영(pm://changed).
-// D. 모달의 [새 창으로] → pm 창이 같은 프로젝트를 보인다.
+// D. 모달의 [새 창으로] → pm 창이 같은 프로젝트를 보이고, 그 창에서 뷰 탭을 누르면 그 뷰가 그려진다.
+//
+// prod 모드(`node tests/e2e/shard.mjs prod` — 프로덕션 번들 + CSP, dev 훅 · /node_modules import 없음)에서도 같은 단언이 돈다.
+// 다른 것은 셋뿐이다: 별도 창은 `connectDocWindowProd` 로 찾고, 정리의 dev 훅 호출(캐시 무효화 · 모달 강제 닫기)은 없는 채로 둔다
+// (모든 블록이 자기 프로젝트를 화면이 처음 읽기 전에 만들거나 UI 로 목록을 다시 읽히므로 앞 블록의 낡은 캐시에 기대지 않는다).
 import { createServer } from "node:net";
 import { readFileSync } from "node:fs";
 
-import { connectLabel, docWindowsBefore, forgetDocTarget, newDocWindow } from "../lib/cdp.mjs";
+import { connectDocWindowProd, connectLabel, docWindowsBefore, forgetDocTarget, newDocWindow } from "../lib/cdp.mjs";
 
 export const name = "프로젝트(작업 관리) — IPC 왕복 · 모달 다섯 뷰 · 기한 배지 · MCP pm 도구 · 별도 창";
 
@@ -18,11 +26,16 @@ const J = JSON.stringify;
 
 const PREFIX = "gpv-e2e-pm-";
 const LS_KEYS = ["gp:pm-last", "gp:pm-views", "gp:pm-size"];
-const WIN_API = "/node_modules/@tauri-apps/api/webviewWindow.js";
 // e2e 는 한국어로 돈다 — 영어 쪽은 UI 언어가 바뀌어 있어도 같은 메뉴를 찾게 같이 둔다(text-pm.ts 의 값 그대로).
 const KIND_NAMES = { board: ["보드", "Board"], calendar: ["캘린더", "Calendar"], gantt: ["간트", "Gantt"], table: ["표", "Table"] };
 const BULK_STATUS = ["상태", "Status"];
-const OPEN_IN_WINDOW = ["새 창으로", "Open in window"];
+const GROUP_PRIORITY = ["우선순위", "Priority"];
+const SORT_TITLE = ["제목", "Title"];
+const RENAME = ["이름 바꾸기", "Rename"];
+const STATUS_DELETE = ["삭제", "Delete"];
+const VIEW_DELETE = ["뷰 삭제", "Delete view"];
+const TO_TABLE = ["표 뷰로 바꾸기", "Change to Table view"];
+const CONFIRM_DELETE = ["삭제", "Delete"];
 
 const MODAL = `document.querySelector('[data-gpv="pm-modal"]')`;
 const inModal = (sel) => `${MODAL}?.querySelector(${J(sel)})`;
@@ -45,23 +58,35 @@ const addDays = (ymd, n) => {
 const diffDays = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000);
 
 export async function run({ cdp, report: r, port }) {
+  const prod = !(await cdp.eval("!!window.__gpv?.ui").catch(() => false));
+  if (prod) {
+    const origin = await cdp.eval("location.origin").catch(() => null);
+    // dev 훅도 없고 앱 프로토콜도 아니면 엉뚱한 앱 · 빌드에 붙은 것이다 — skip 이 아니라 실패(72 와 같은 판정).
+    if (!r.check("(prod) 훅 없는 창의 origin 이 http://tauri.localhost 다", origin === "http://tauri.localhost", `origin=${origin}`)) return;
+  }
   await purgeLeftovers({ cdp, r });
   await ipcBlock({ cdp, r });
   await waitFloatPoolWarm(cdp);
   await domBlock({ cdp, r });
+  await featureBlock({ cdp, r });
   await mcpBlock({ cdp, r });
-  await windowBlock({ cdp, r, port });
+  await windowBlock({ cdp, r, port, prod });
 }
 
 /**
  * 앱은 부팅 직후 유휴 시점에 숨김 풀 창(float-pool-N)을 하나 만든다 — 그 순간 메인 창 웹뷰가 잠깐 포커스를 잃는다
- * (document.hasFocus() false). pm 의 빈 입력(빠른 추가 · 새 프로젝트 이름)은 blur 에 닫히므로, 이 스위트만 혼자 돌려
- * 부팅 직후에 B 가 시작되면 입력이 닫힌 채 누른 Esc 가 모달을 닫아 뒤가 전부 빨개졌다(단독 실행 27회 중 4회 실측).
- * 풀 창이 생길 때까지 기다린 뒤 시작한다. 안 생기는 앱(메모리 경보 · 훅 없는 빌드)이면 기다리다 그냥 간다.
+ * (document.hasFocus() false). pm 의 빈 입력(빠른 추가 · 새 프로젝트 이름)은 blur 에 닫히고 진행 중인 끌기도 window blur 에
+ * 취소되므로, 이 스위트만 혼자 돌려 부팅 직후에 B 가 시작되면 입력이 닫힌 채 누른 Esc 가 모달을 닫아 뒤가 전부 빨개졌다
+ * (단독 실행 27회 중 4회 실측). 풀 창이 생길 때까지 기다린 뒤 시작한다. 안 생기는 앱(메모리 경보)이면 기다리다 그냥 간다.
+ * 창 목록은 창 플러그인 커맨드로 묻는다 — /node_modules 의 Tauri API 모듈은 prod 번들에 없다.
  */
 async function waitFloatPoolWarm(cdp) {
-  const warmed = await poll(async () => (await docWindowsBefore(cdp)).all, (all) => all.some((l) => l.startsWith("float-pool-")), 40, 300);
-  if (!warmed?.some((l) => l.startsWith("float-pool-"))) console.log("  (76) 풀 창이 12초 안에 안 생김 — 그대로 진행");
+  const labels = async () => {
+    const res = await cdp.try("plugin:window|get_all_windows", {});
+    return res.ok && Array.isArray(res.r) ? res.r.map((w) => (typeof w === "string" ? w : w?.label ?? "")) : [];
+  };
+  const warmed = await poll(labels, (all) => all.some((l) => l.startsWith("float-pool-")), 40, 300);
+  if (!warmed?.some((l) => l.startsWith("float-pool-"))) console.log(`  (76) 풀 창이 12초 안에 안 생김 — 그대로 진행 (창: ${J(warmed)})`);
   await sleep(800); // 창이 생긴 뒤 포커스가 메인 웹뷰로 돌아오는 시간
 }
 
@@ -88,6 +113,11 @@ function input(cdp) {
     await mouse("mouseMoved", x, y, { button: "none" });
     await mouse("mousePressed", x, y, { buttons: 1 });
     await mouse("mouseReleased", x, y);
+  };
+  const rightClick = async ({ x, y }) => {
+    await mouse("mouseMoved", x, y, { button: "none" });
+    await mouse("mousePressed", x, y, { button: "right", buttons: 2 });
+    await mouse("mouseReleased", x, y, { button: "right" });
   };
   // 임계(4px)를 넘는 이동을 여러 번 — 한 번에 뛰면 pointermove 하나로 시작과 끝이 겹쳐 미리보기 상태를 건너뛴다.
   const drag = async (from, to, steps = 8) => {
@@ -124,8 +154,21 @@ function input(cdp) {
          const b=el.getBoundingClientRect(); if(!b.width||!b.height) return null;
          return {x:b.left+b.width/2,y:b.top+b.height/2,l:b.left,t:b.top,w:b.width,h:b.height}; })()`,
     );
-  return { click, drag, press, typeInto, rectOf };
+  /** 굴리지 않고 지금 자리 — 앞에서 굴려 둔 다른 요소의 위치를 흐트러뜨리지 않는다. */
+  const rectNow = (expr) =>
+    cdp.eval(
+      `(()=>{ const el=(${expr}); if(!el) return null; const b=el.getBoundingClientRect(); if(!b.width||!b.height) return null;
+         return {x:b.left+b.width/2,y:b.top+b.height/2,l:b.left,t:b.top,w:b.width,h:b.height}; })()`,
+    );
+  return { mouse, click, rightClick, drag, press, typeInto, rectOf, rectNow };
 }
+
+/** 열린 메뉴(role=menu)에서 글자가 맞는 항목 — 이름이 여러 언어 후보면 그중 하나. */
+const menuItem = (names) =>
+  `[...document.querySelectorAll('[role="menu"] button')].find((b)=>${J(names)}.includes(b.textContent.trim()))`;
+/** 전역 확인 · 입력 대화상자(ConfirmHost · PromptHost — z-[60] 바탕) 안의 요소. */
+const DIALOG = `document.querySelector('.fixed.inset-0.z-\\\\[60\\\\]')`;
+const dialogButton = (names) => `[...(${DIALOG})?.querySelectorAll("button") ?? []].find((b)=>${J(names)}.includes(b.textContent.trim()))`;
 
 const saveLs = (cdp) => cdp.eval(`(${J(LS_KEYS)}).map((k)=>localStorage.getItem(k))`);
 const restoreLs = (cdp, saved) =>
@@ -293,12 +336,67 @@ async function ipcBlock({ cdp, r }) {
       J(acts.map((a) => [a.kind, a.field, a.from, a.to, a.actor])),
     );
 
+    // ── 날짜를 가진 초안(캘린더 빈 칸 만들기가 쓰는 길) — 저장 한 번 · 이력 created 한 줄 ──
+    const revD = (await get()).rev;
+    p = await cdp.invoke("pm_create_task", {
+      projectId: P,
+      draft: { id: "d1", title: "날짜 작업", parentId: null, statusId: null, startDate: "2026-03-02", dueDate: "2026-03-06" },
+    });
+    r.check(
+      "pm_create_task(날짜 초안): 시작 · 마감이 든 채 생김 · rev+1",
+      find(p, "d1")?.startDate === "2026-03-02" && find(p, "d1")?.dueDate === "2026-03-06" && p.rev === revD + 1,
+      J({ d1: find(p, "d1") && [find(p, "d1").startDate, find(p, "d1").dueDate], rev: [revD, p.rev] }),
+    );
+    const dActs = await cdp.invoke("pm_get_task_activity", { projectId: P, taskId: "d1" });
+    r.check("pm_create_task(날짜 초안): 이력은 created 한 줄뿐", J(dActs.map((a) => a.kind)) === J(["created"]), J(dActs.map((a) => [a.kind, a.field])));
+    const dDraft = (extra) => ({ draft: { id: "d2", title: "날짜 거절", parentId: null, statusId: null, ...extra } });
+    await mustReject("초안 날짜 형식 오류(2026-3-6) — 작업이 안 생긴다", "pm_create_task", dDraft({ dueDate: "2026-3-6" }));
+    await mustReject("초안 시작일 > 마감일 — 작업이 안 생긴다", "pm_create_task", dDraft({ startDate: "2026-03-10", dueDate: "2026-03-01" }));
+
+    // ── 작업이 걸린 상태 지우기(pm_apply_statuses): remap 없으면 거절, 있으면 작업이 옮겨 가고 이력이 남는다 ──
+    const st0 = (await get()).statuses;
+    const activeName = st0.find((s) => s.id === "active")?.name;
+    await cdp.invoke("pm_update_project", {
+      projectId: P,
+      changes: [{ field: "statuses", value: { statuses: [...st0, { id: "e2e-s", name: "e2e 상태", color: "#3574f0", kind: "active" }], remap: {} } }],
+    });
+    p = await cdp.invoke("pm_change_tasks", { projectId: P, taskIds: ["t2"], changes: [{ field: "status", value: "e2e-s" }] });
+    r.check("상태 추가 · 작업(t2)을 그 상태로", find(p, "t2")?.statusId === "e2e-s", find(p, "t2")?.statusId);
+    await mustReject("작업이 걸린 상태를 remap 없이 지우기", "pm_update_project", {
+      changes: [{ field: "statuses", value: { statuses: st0, remap: {} } }],
+    });
+    p = await cdp.invoke("pm_update_project", { projectId: P, changes: [{ field: "statuses", value: { statuses: st0, remap: { "e2e-s": "active" } } }] });
+    const t2Acts = await cdp.invoke("pm_get_task_activity", { projectId: P, taskId: "t2" });
+    const lastT2 = t2Acts[t2Acts.length - 1];
+    r.check(
+      "remap 으로 지우기: 상태가 빠지고 t2 는 active 로 · 이력 changed(status) e2e 상태 → 진행 중",
+      J(p.statuses.map((s) => s.id)) === J(st0.map((s) => s.id)) &&
+        find(p, "t2")?.statusId === "active" &&
+        lastT2?.kind === "changed" && lastT2.field === "status" && lastT2.from === "e2e 상태" && lastT2.to === activeName,
+      J({ statuses: p.statuses.map((s) => s.id), t2: find(p, "t2")?.statusId, last: lastT2 && [lastT2.kind, lastT2.field, lastT2.from, lastT2.to] }),
+    );
+
     // ── 뷰 ──
     const base = (await get()).views[0];
     p = await cdp.invoke("pm_save_view", { projectId: P, view: { ...base, id: "e2e-v2", name: "e2e 보드", kind: "board" } });
     r.check("pm_save_view: 새 뷰 추가(2개)", p.views.length === 2 && p.views.some((v) => v.id === "e2e-v2" && v.kind === "board"), J(p.views.map((v) => v.id)));
     await mustReject("깨진 뷰(이름 빈칸)", "pm_save_view", { view: { ...base, id: "e2e-v3", name: "   " } });
     await mustReject("깨진 뷰(없는 종류)", "pm_save_view", { view: { ...base, id: "e2e-v3", kind: "nope" } }, null);
+
+    // ── 뷰 순서(pm_reorder_views): 순열만 받는다, 이력은 없다 ──
+    p = await cdp.invoke("pm_save_view", { projectId: P, view: { ...base, id: "e2e-v3", name: "e2e 표", kind: "table" } });
+    const revV = p.rev;
+    p = await cdp.invoke("pm_reorder_views", { projectId: P, viewIds: ["e2e-v3", base.id, "e2e-v2"] });
+    r.check(
+      "pm_reorder_views: 순서가 [v3, 기본, v2] 로 · rev+1",
+      J(p.views.map((v) => v.id)) === J(["e2e-v3", base.id, "e2e-v2"]) && p.rev === revV + 1,
+      J({ order: p.views.map((v) => v.id), rev: [revV, p.rev] }),
+    );
+    r.check("pm_reorder_views: 다시 읽어도 그 순서", J((await get()).views.map((v) => v.id)) === J(["e2e-v3", base.id, "e2e-v2"]));
+    await mustReject("뷰 순서: 개수가 다름", "pm_reorder_views", { viewIds: ["e2e-v3", base.id] });
+    await mustReject("뷰 순서: 없는 id", "pm_reorder_views", { viewIds: ["e2e-v3", base.id, "e2e-nope"] });
+    await mustReject("뷰 순서: 중복 id", "pm_reorder_views", { viewIds: ["e2e-v3", "e2e-v3", "e2e-v2"] });
+    p = await cdp.invoke("pm_delete_view", { projectId: P, viewId: "e2e-v3" });
     p = await cdp.invoke("pm_delete_view", { projectId: P, viewId: "e2e-v2" });
     r.check("pm_delete_view: 1개로", p.views.length === 1 && p.views[0].id === base.id, J(p.views.map((v) => v.id)));
     await mustReject("마지막 뷰 지우기", "pm_delete_view", { viewId: base.id });
@@ -358,7 +456,7 @@ async function domBlock({ cdp, r }) {
     // ── 열기 · UI 로 새 프로젝트 ──
     if (!r.check("모달 열림([data-gpv=pm-button] 클릭)", await openModal(cdp, io))) return;
     if (!(await cdp.eval(`!!${inModal('[data-gpv="pm-sidebar"]')}`))) {
-      const ex = await io.rectOf(inModal('button[aria-label="사이드바 펼치기"]'));
+      const ex = await io.rectOf(inModal('[data-gpv="pm-sidebar-expand"]'));
       if (ex) await io.click(ex);
     }
     const np = await poll(() => io.rectOf(inModal('[data-gpv="pm-new-project"]')), (v) => !!v, 15);
@@ -491,10 +589,20 @@ async function domBlock({ cdp, r }) {
       await poll(() => cdp.eval(`!!(${calInput})`), (v) => v === true, 15);
       const CAL = `e2e cal ${ts}`;
       r.check("캘린더 빈 칸 클릭 → 입력", await io.typeInto(calInput, CAL));
+      const revCal = (await get(A)).rev;
       await io.press("Enter");
       const calTask = await poll(async () => (await get(A)).tasks.find((t) => t.title === CAL), (t) => t?.dueDate === pair[0], 25);
       r.check("캘린더 Enter → 그 날 마감인 작업", calTask?.dueDate === pair[0], J(calTask && { dueDate: calTask.dueDate }));
       if (calTask) {
+        // 예전 길(만들기 → 마감 바꾸기)은 저장이 두 번이고 두 번째가 조금 늦게 온다 — 그 시간을 기다린 뒤 잰다.
+        await sleep(700);
+        const revAfter = (await get(A)).rev;
+        const calActs = await cdp.invoke("pm_get_task_activity", { projectId: A, taskId: calTask.id });
+        r.check(
+          "캘린더 빈 칸 만들기는 저장 한 번(rev+1 · 이력 created 한 줄)",
+          revAfter === revCal + 1 && J(calActs.map((a) => a.kind)) === J(["created"]),
+          J({ rev: [revCal, revAfter], acts: calActs.map((a) => [a.kind, a.field]) }),
+        );
         const bar = await poll(() => io.rectOf(inModal(`[data-gpv="pm-calendar-bar"][data-pm-task-id="${calTask.id}"]`), "nearest"), (v) => !!v, 20);
         const d2 = await io.rectOf(dayCell(pair[1]), "nearest");
         if (r.check("캘린더: 막대 · 놓을 칸 보임", !!bar && !!d2)) {
@@ -631,6 +739,484 @@ async function domBlock({ cdp, r }) {
     for (const id of [A, B, ui?.id]) if (id) await cdp.try("pm_delete_project", { projectId: id });
     await restoreLs(cdp, savedLs).catch(() => {});
     // 메인 창이 부른 지우기는 이 창 캐시가 무시한다 — dev 훅이 있으면 비워 사이드바 · 배지가 지운 프로젝트를 들고 있지 않게.
+    await cdp.eval(`window.__gpv?.queryClient?.invalidateQueries({ queryKey: ["pm"] })`).catch(() => {});
+  }
+}
+
+// ─────────────────────────────── B2. 툴바 · 끝 끌기 · 취소 · 상태 · 뷰 탭 · 표 열 · 이름표 색 ───────────────────────────────
+
+const weekdayOf = (ymd) => {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+};
+
+async function featureBlock({ cdp, r }) {
+  const io = input(cdp);
+  const now = await cdp.eval(
+    `(()=>{ const d=new Date(); const p=(n)=>String(n).padStart(2,"0"); return {today:d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate()), min:d.getHours()*60+d.getMinutes()}; })()`,
+  );
+  if (now.min >= 23 * 60 + 55) {
+    r.skip("B2. 툴바 · 끝 끌기 · 상태 · 뷰 탭 · 표 열", `자정 직전(${now.today}) — 날짜 단언이 흔들려 이번 회차는 건너뛴다`);
+    return;
+  }
+  const today = now.today;
+  const ts = Date.now();
+  const C = `${PREFIX}c-${ts}`;
+  const UI2 = `${PREFIX}ui2-${ts}`;
+  const K = {
+    resize: "c-resize",
+    pre: "c-pre",
+    ok: "c-ok",
+    bad: "c-bad",
+    calbar: "c-calbar",
+    side: "c-side",
+    nodate: "c-nodate",
+    tag: "c-tag",
+  };
+  // 만드는 순서 = 수동 순서. 제목 첫 글자를 섞어 두어 제목 정렬이 줄 순서를 실제로 바꾸게 한다.
+  const TITLES = { resize: "m resize", pre: "d pre", ok: "w ok", bad: "b bad", calbar: "t calbar", side: "k side", nodate: "p nodate", tag: "f tag" };
+  const TAG_A = "e2e-tag-a";
+  const TAG_B = "e2e-tag-b";
+  const NEW_COLOR = "#db5c5c";
+  const PRIO_KEYS = ["urgent", "high", "normal", "low", "none"];
+  // 캘린더: 오늘+1~+7 에는 다른 막대가 있다. 그와 겹치지 않고 한 주 줄 안에서 4일(일~수 시작)이 남는 날 D, 옆 패널을 떨굴 날 S.
+  const month = today.slice(0, 7);
+  const busy = new Set([1, 2, 3, 4, 5, 6, 7].map((n) => addDays(today, n)));
+  const monthDays = Array.from({ length: 28 }, (_, i) => `${month}-${String(i + 1).padStart(2, "0")}`);
+  const D = monthDays.find((d) => weekdayOf(d) <= 3 && [0, 1, 2, 3].every((k) => !busy.has(addDays(d, k))));
+  const S = monthDays.find((d) => !busy.has(d) && (!D || diffDays(D, d) < 0 || diffDays(D, d) > 3));
+  const savedLs = await saveLs(cdp);
+  const get = () => cdp.invoke("pm_get_project", { projectId: C });
+  const task = async (id) => (await get()).tasks.find((t) => t.id === id);
+  const viewOf = async (id) => (await get()).views.find((v) => v.id === id);
+  const viewOrder = async () => (await get()).views.map((v) => v.id);
+  const menuOpen = () => cdp.eval(`!!document.querySelector('[role="menu"]')`);
+  const clickWhenReady = async (expr, label, tries = 15) => {
+    const at = await poll(() => io.rectOf(expr), (v) => !!v, tries);
+    if (!r.check(label, !!at)) return false;
+    await io.click(at);
+    return true;
+  };
+
+  try {
+    if (!r.check("B2 준비: 이번 달의 캘린더 날짜(D · S)", !!D && !!S, J({ today, D, S }))) return;
+    // ── 준비: 전부 IPC 로, 화면이 C 를 처음 읽기 전에(메인 창 origin 의 변경은 이 창 캐시가 무시한다) ──
+    await cdp.invoke("pm_create_project", { projectId: C, name: C, copyFrom: null });
+    await cdp.invoke("pm_update_project", {
+      projectId: C,
+      changes: [{ field: "tags", value: [{ id: TAG_A, name: "e2e 태그 A", color: "#3574f0" }, { id: TAG_B, name: "e2e 태그 B", color: "#57965c" }] }],
+    });
+    for (const [k, id] of Object.entries(K))
+      await cdp.invoke("pm_create_task", { projectId: C, draft: { id, title: TITLES[k], parentId: null, statusId: k === "tag" ? "active" : null } });
+    const dates = (id, s, d, extra = []) =>
+      cdp.invoke("pm_change_tasks", { projectId: C, taskIds: [id], changes: [{ field: "startDate", value: s }, { field: "dueDate", value: d }, ...extra] });
+    await dates(K.resize, addDays(today, 1), addDays(today, 2));
+    await dates(K.pre, addDays(today, 3), addDays(today, 4));
+    await dates(K.ok, addDays(today, 6), addDays(today, 7), [{ field: "dependsOn", value: [K.pre] }]);
+    // 선행(c-pre)이 끝나는 날에 시작한다 — 순서가 어긋난 관계(위반)
+    await dates(K.bad, addDays(today, 4), addDays(today, 5), [{ field: "dependsOn", value: [K.pre] }]);
+    await dates(K.calbar, D, addDays(D, 1));
+    await cdp.invoke("pm_change_tasks", { projectId: C, taskIds: [K.tag], changes: [{ field: "tags", value: [TAG_A] }] });
+    const c0 = await get();
+    const LIST = c0.views[0].id;
+    const todoName = c0.statuses.find((s) => s.id === "todo")?.name;
+    const activeName = c0.statuses.find((s) => s.id === "active")?.name;
+
+    // ── 열기 · 목록을 다시 읽히려고 UI 로 빈 프로젝트를 하나 만든다(그 무효화에 C 가 같이 실린다 — B 와 같은 길) ──
+    if (!r.check("B2: 모달 열림", await openModal(cdp, io))) return;
+    if (!(await cdp.eval(`!!${inModal('[data-gpv="pm-sidebar"]')}`))) {
+      const ex = await io.rectOf(inModal('[data-gpv="pm-sidebar-expand"]'));
+      if (ex) await io.click(ex);
+    }
+    const npInput = inModal('[data-gpv="pm-sidebar"] input');
+    let typed = false;
+    for (let n = 0; n < 3 && !typed; n++) {
+      if (!(await cdp.eval(`!!(${npInput})`))) {
+        const np = await poll(() => io.rectOf(inModal('[data-gpv="pm-new-project"]')), (v) => !!v, 15);
+        if (np) await io.click(np);
+        await poll(() => cdp.eval(`!!(${npInput})`), (v) => v === true, 15);
+      }
+      typed = await io.typeInto(npInput, UI2);
+    }
+    if (!r.check("B2: 새 프로젝트 이름 입력", typed)) return;
+    await io.press("Enter");
+    const cAt = await poll(() => io.rectOf(inModal(`[data-gpv="pm-project-item"][data-pm-project-id="${C}"]`)), (v) => !!v, 25);
+    if (!r.check("B2: 사이드바에 C 보임(UI 로 만든 프로젝트의 목록 무효화)", !!cAt)) return;
+    await io.click(cAt);
+    const ROWS = inModal('[data-gpv="pm-rows"]');
+    const rowIds = () => cdp.eval(`[...(${ROWS})?.querySelectorAll('[data-gpv="pm-task-row"]') ?? []].map((e)=>e.dataset.pmTaskId)`);
+    const headKeys = () => cdp.eval(`[...(${ROWS})?.querySelectorAll('[data-gpv="pm-group-header"]') ?? []].map((e)=>e.dataset.pmGroupKey)`);
+    const r0 = await poll(rowIds, (v) => v?.length === 8, 25);
+    if (!r.check("B2: C 고르기 → 목록 뷰에 작업 8줄", r0?.length === 8, J(r0))) return;
+
+    // ── 4. 툴바: 그룹 · 정렬 · 필터 ──
+    const h0 = await headKeys();
+    r.check("툴바: 처음 그룹 머리는 상태 id", h0.length > 0 && h0.every((k) => c0.statuses.some((s) => s.id === k)), J(h0));
+    if (!(await clickWhenReady(inModal('[data-gpv="pm-group-button"]'), "툴바 [그룹] 버튼"))) return;
+    if (!(await clickWhenReady(menuItem(GROUP_PRIORITY), "그룹 메뉴 › 우선순위"))) return;
+    const h1 = await poll(headKeys, (v) => v?.length > 0 && v.every((k) => PRIO_KEYS.includes(k)), 20);
+    r.check("그룹 → 우선순위: 그룹 머리가 우선순위 키로(없음 포함)", h1?.length > 0 && h1.every((k) => PRIO_KEYS.includes(k)) && h1.includes("none"), J(h1));
+    const g1 = await poll(() => viewOf(LIST), (v) => v?.config.groupBy === "priority", 20);
+    r.check("그룹 → 우선순위: view.config.groupBy 저장(디스크)", g1?.config.groupBy === "priority", J(g1?.config.groupBy));
+
+    const manual = Object.values(K);
+    const byTitle = Object.keys(K).sort((a, b) => (TITLES[a] < TITLES[b] ? -1 : 1)).map((k) => K[k]);
+    const before = await rowIds();
+    r.check("정렬 전: 줄 순서 = 만든 순서(제목 순과 다르다)", J(before) === J(manual) && J(manual) !== J(byTitle), J(before));
+    if (!(await clickWhenReady(inModal('[data-gpv="pm-sort-button"]'), "툴바 [정렬] 버튼"))) return;
+    if (!(await clickWhenReady(menuItem(SORT_TITLE), "정렬 메뉴 › 제목"))) return;
+    const sorted = await poll(rowIds, (v) => J(v) === J(byTitle), 20);
+    r.check("정렬 → 제목: 줄 순서가 제목 오름차순으로", J(sorted) === J(byTitle), J(sorted));
+    const s1 = await poll(() => viewOf(LIST), (v) => J(v?.config.sort) === J([{ field: "title", dir: "asc" }]), 20);
+    r.check("정렬 → 제목: view.config.sort 저장(디스크)", J(s1?.config.sort) === J([{ field: "title", dir: "asc" }]), J(s1?.config.sort));
+
+    if (!(await clickWhenReady(inModal('[data-gpv="pm-filter-button"]'), "툴바 [필터] 버튼"))) return;
+    if (!(await clickWhenReady(menuItem([todoName]), `필터 메뉴 › 상태 "${todoName}"`))) return;
+    const f1 = await poll(rowIds, (v) => v?.length === 7, 20);
+    r.check("필터(상태=할 일): 줄이 하나 준다(진행 중인 c-tag 가 빠짐)", f1?.length === 7 && !f1.includes(K.tag), J(f1));
+    const fr1 = await poll(() => viewOf(LIST), (v) => v?.config.filter.rules.length === 1, 20);
+    r.check("필터: 규칙 1개 저장(디스크)", fr1?.config.filter.rules.length === 1, J(fr1?.config.filter));
+    // 체크 항목은 메뉴를 닫지 않는다 — 같은 항목을 다시 눌러 푼다.
+    if (!(await clickWhenReady(menuItem([todoName]), "필터 메뉴가 열린 채 · 같은 항목 다시"))) return;
+    const f2 = await poll(rowIds, (v) => v?.length === 8, 20);
+    r.check("필터 풀기: 줄 수가 돌아온다", f2?.length === 8, J(f2));
+    const fr2 = await poll(() => viewOf(LIST), (v) => v?.config.filter.rules.length === 0, 20);
+    r.check("필터 풀기: 규칙 0개(디스크)", fr2?.config.filter.rules.length === 0, J(fr2?.config.filter));
+    await io.press("Escape");
+    if (!r.check("필터 메뉴 Esc: 메뉴만 닫힘", !!(await poll(() => cdp.eval(`!document.querySelector('[role="menu"]') && !!${MODAL}`), (v) => v === true, 15)))) return;
+
+    // ── 2. 캘린더: 막대 끝 끌기 · 옆 패널(일정 없음) → 날짜 칸 ──
+    if (!r.check("B2: 뷰 추가 › 캘린더", await addView(cdp, io, "calendar"))) return;
+    const dayCell = (d) => inModal(`[data-gpv="pm-calendar-day"][data-pm-date="${d}"]`);
+    const calBar = inModal(`[data-gpv="pm-calendar-bar"][data-pm-task-id="${K.calbar}"]`);
+    const cb = await poll(() => io.rectOf(calBar, "nearest"), (v) => !!v, 25);
+    const d3 = await io.rectNow(dayCell(addDays(D, 3)));
+    if (r.check("캘린더: D~D+1 막대 · D+3 칸 보임", !!cb && !!d3, J({ D, cb: !!cb, d3: !!d3 }))) {
+      const grab = { x: cb.l + cb.w - 2, y: cb.y };
+      const hit = await cdp.eval(`document.elementFromPoint(${grab.x},${grab.y})?.closest('[data-gpv="pm-calendar-bar"]')?.dataset.pmTaskId ?? null`);
+      if (r.check("캘린더: 막대 오른쪽 끝(손잡이 6px 안)이 그 막대", hit === K.calbar, String(hit))) {
+        await io.drag(grab, { x: d3.x, y: cb.y });
+        const t = await poll(() => task(K.calbar), (x) => x?.dueDate === addDays(D, 3), 20);
+        r.check(
+          "캘린더 막대 끝 끌기(+2칸) → 마감만 +2일(시작은 그대로)",
+          t?.startDate === D && t?.dueDate === addDays(D, 3),
+          J(t && { s: t.startDate, d: t.dueDate, want: [D, addDays(D, 3)] }),
+        );
+      }
+    }
+    const sideItem = inModal(`[data-gpv="pm-calendar-side-item"][data-pm-task-id="${K.side}"]`);
+    const si = await poll(() => io.rectOf(sideItem, "nearest"), (v) => !!v, 20);
+    const sCell = await io.rectNow(dayCell(S));
+    if (r.check("캘린더: 옆 패널 '일정 없음'에 c-side · 놓을 칸(S) 보임", !!si && !!sCell, J({ S }))) {
+      await io.drag({ x: si.x, y: si.y }, { x: sCell.x, y: sCell.y });
+      const t = await poll(() => task(K.side), (x) => x?.dueDate === S, 20);
+      r.check("옆 패널 항목 → 날짜 칸으로 끌기 → 마감일이 그 날(시작일 없음)", t?.dueDate === S && t?.startDate === null, J(t && { s: t.startDate, d: t.dueDate }));
+      r.check("옆 패널 끌기: 놓은 자리의 click 이 상세를 열지 않는다", !(await cdp.eval(`!!${inModal('[data-gpv="pm-task-detail"]')}`)));
+    }
+
+    // ── 3 · 9. 간트: 끝 끌기 · 선행 화살표 · 놓친 pointerup · 날짜 없는 줄 클릭 ──
+    if (!r.check("B2: 뷰 추가 › 간트", await addView(cdp, io, "gantt"))) return;
+    const src = readFileSync(new URL("../../../src/lib/pm-gantt-layout.ts", import.meta.url), "utf8");
+    const dayPx = Number(/PM_GANTT_DAY_PX[^=]*=\s*\{[^}]*\bday:\s*(\d+)/.exec(src)?.[1]);
+    const scaleBtn = inModal('[data-gpv="pm-gantt-scale"][data-pm-gantt-scale="day"]');
+    if (!(await clickWhenReady(scaleBtn, "간트: 일 단위 버튼", 20))) return;
+    await poll(() => cdp.eval(`(${scaleBtn})?.getAttribute("aria-pressed")`), (v) => v === "true", 20);
+    const links = await poll(
+      () => cdp.eval(`[...(${inModal('[data-gpv="pm-gantt"]')})?.querySelectorAll('[data-gpv="pm-gantt-link"]') ?? []].map((p)=>[p.dataset.pmFrom,p.dataset.pmTo,p.dataset.pmViolated==="1"])`),
+      (v) => v?.length === 2,
+      20,
+    );
+    const linkOf = (to) => links?.find((l) => l[0] === K.pre && l[1] === to);
+    r.check(
+      "간트 선행 화살표: c-pre→c-ok(정상) · c-pre→c-bad(위반 표시) 둘",
+      links?.length === 2 && linkOf(K.ok)?.[2] === false && linkOf(K.bad)?.[2] === true,
+      J(links),
+    );
+
+    const resizeBar = inModal(`[data-gpv="pm-gantt-bar"][data-pm-task-id="${K.resize}"]:not([data-pm-summary])`);
+    const gb = await poll(() => io.rectOf(resizeBar), (v) => !!v && Math.abs(v.w - 2 * dayPx) <= 2, 20);
+    if (r.check("간트: c-resize 막대(2일 폭)", !!gb && Number.isFinite(dayPx), J({ w: gb?.w, dayPx }))) {
+      const grab = { x: gb.l + gb.w - 2, y: gb.y };
+      const hit = await cdp.eval(`document.elementFromPoint(${grab.x},${grab.y})?.closest('[data-gpv="pm-gantt-bar"]')?.dataset.pmTaskId ?? null`);
+      if (r.check("간트: 막대 오른쪽 끝이 그 막대(가리지 않음)", hit === K.resize, String(hit))) {
+        await io.drag(grab, { x: grab.x + 2 * dayPx, y: grab.y });
+        const t = await poll(() => task(K.resize), (x) => x?.dueDate === addDays(today, 4), 20);
+        r.check(
+          "간트 막대 끝 끌기(+2일 px) → 마감만 +2일",
+          t?.startDate === addDays(today, 1) && t?.dueDate === addDays(today, 4),
+          J(t && { s: t.startDate, d: t.dueDate }),
+        );
+      }
+    }
+
+    // 9. 끄는 중 pointerup 을 놓친 경우 — 버튼이 떼진 이동(buttons 0)이 오면 저장 없이 취소돼야 한다.
+    const gb2 = await poll(() => io.rectOf(resizeBar), (v) => !!v && Math.abs(v.w - 4 * dayPx) <= 2, 20);
+    if (r.check("간트(취소): c-resize 막대(4일 폭)", !!gb2, J({ w: gb2?.w }))) {
+      const rev0 = (await get()).rev;
+      const t0 = await task(K.resize);
+      const { mouse } = io;
+      await mouse("mouseMoved", gb2.x, gb2.y, { button: "none" });
+      await mouse("mousePressed", gb2.x, gb2.y, { buttons: 1 });
+      for (const dx of [8, 16, 24]) {
+        await mouse("mouseMoved", gb2.x + dx, gb2.y, { buttons: 1 });
+        await sleep(40);
+      }
+      // 임계를 넘겨 끌기가 실제로 시작됐는지(미리보기 테두리) — 아니면 아래 "안 바뀜"은 아무것도 재지 않는다.
+      const dragging = await poll(() => cdp.eval(`(${resizeBar})?.classList.contains("ring-2") ?? false`), (v) => v === true, 10, 50);
+      const far = { x: gb2.x + 3 * dayPx, y: gb2.y };
+      await mouse("mouseMoved", far.x, far.y, { button: "none", buttons: 0 });
+      await sleep(80);
+      const after = await cdp.eval(`(${resizeBar})?.classList.contains("ring-2") ?? null`);
+      await mouse("mouseReleased", far.x, far.y);
+      await sleep(700);
+      const t1 = await task(K.resize);
+      const rev1 = (await get()).rev;
+      r.check("간트(취소): 버튼 누른 이동으로 끌기가 시작됐다(미리보기 테두리)", dragging === true, String(dragging));
+      r.check("간트(취소): 버튼이 떼진 이동(buttons 0) → 미리보기가 사라진다", after === false, String(after));
+      r.check(
+        "간트(취소): 이어서 mouseReleased 가 와도 날짜 · rev 그대로",
+        rev1 === rev0 && t1?.startDate === t0?.startDate && t1?.dueDate === t0?.dueDate,
+        J({ rev: [rev0, rev1], s: [t0?.startDate, t1?.startDate], d: [t0?.dueDate, t1?.dueDate] }),
+      );
+      if (await cdp.eval(`!!${inModal('[data-gpv="pm-task-detail"]')}`)) await io.press("Escape");
+    }
+
+    const treeRow = inModal(`[data-gpv="pm-gantt-row"][data-pm-task-id="${K.nodate}"]`);
+    const tr = await poll(() => io.rectOf(treeRow, "nearest"), (v) => !!v, 20);
+    const todayLine = await io.rectOf(inModal('[data-gpv="pm-gantt-today"]'));
+    const tr2 = await io.rectNow(treeRow);
+    if (r.check("간트: 날짜 없는 줄(c-nodate) · 오늘 선 보임", !!tr && !!todayLine && !!tr2)) {
+      const at = { x: todayLine.l + 0.5, y: tr2.y };
+      const hit = await cdp.eval(
+        `(()=>{ const e=document.elementFromPoint(${at.x},${at.y}); return e ? { bar: !!e.closest('[data-gpv="pm-gantt-bar"]'), tree: !!e.closest('[data-gpv="pm-gantt-row"]') } : null; })()`,
+      );
+      if (r.check("간트: 누를 자리가 막대 · 트리가 아닌 타임라인 줄", !!hit && !hit.bar && !hit.tree, J(hit))) {
+        await io.click(at);
+        const t = await poll(() => task(K.nodate), (x) => x?.startDate === today && x?.dueDate === today, 20);
+        r.check("간트: 날짜 없는 줄의 타임라인 클릭 → 그 날 하루짜리 일정", t?.startDate === today && t?.dueDate === today, J(t && { s: t.startDate, d: t.dueDate }));
+      }
+    }
+
+    // ── 5. 상태 관리(보드): 추가 → 이름 바꾸기 → 작업을 옮겨 둔 채 삭제 ──
+    if (!r.check("B2: 뷰 추가 › 보드", await addView(cdp, io, "board"))) return;
+    const S_NAME = `e2e 새 상태 ${ts}`;
+    const S_RENAMED = `e2e 고친 상태 ${ts}`;
+    if (!(await clickWhenReady(inModal('[data-gpv="pm-status-add"] button'), "보드: [+ 상태 추가]", 20))) return;
+    const addInput = inModal('[data-gpv="pm-status-add"] input');
+    await poll(() => cdp.eval(`!!(${addInput})`), (v) => v === true, 15);
+    if (!r.check("상태 추가: 이름 입력", await io.typeInto(addInput, S_NAME))) return;
+    await io.press("Enter");
+    const added = await poll(async () => (await get()).statuses.find((s) => s.name === S_NAME), (v) => !!v, 20);
+    if (!r.check("상태 추가 → statuses 에 생김(종류 active)", added?.kind === "active", J(added))) return;
+    const col = inModal(`[data-gpv="pm-board-column"][data-pm-group-key="${added.id}"]`);
+    const colHead = `${col}?.firstElementChild`;
+    const openStatusMenu = async () => {
+      const h = await poll(() => io.rectOf(colHead, "nearest"), (v) => !!v, 20);
+      if (!h) return false;
+      await io.rightClick({ x: h.l + 40, y: h.y });
+      return !!(await poll(menuOpen, (v) => v === true, 15));
+    };
+    if (!r.check("새 상태 열 머리 우클릭 → 상태 메뉴", await openStatusMenu())) return;
+    if (!(await clickWhenReady(menuItem(RENAME), "상태 메뉴 › 이름 바꾸기"))) return;
+    const promptInput = `${DIALOG}?.querySelector("input")`;
+    // 입력 대화상자는 setTimeout 뒤에 포커스하고 기본값을 전부 고른다 — 그 뒤에 넣어야 덮어쓴다.
+    const focused = await poll(() => cdp.eval(`document.activeElement === (${promptInput}) && (${promptInput}).selectionEnd > 0`), (v) => v === true, 20);
+    if (!r.check("이름 바꾸기 대화상자: 입력에 포커스 · 기본값 선택", focused === true)) return;
+    r.check("이름 바꾸기: 새 이름 입력", await io.typeInto(promptInput, S_RENAMED));
+    await io.press("Enter");
+    const renamed = await poll(async () => (await get()).statuses.find((s) => s.id === added.id), (v) => v?.name === S_RENAMED, 20);
+    r.check("상태 이름 바꾸기 → statuses 이름(디스크)", renamed?.name === S_RENAMED, J(renamed));
+
+    // 작업을 걸어 둔다 — 지울 때 Rust 가 remap 을 요구하는 경우(pm_apply_statuses)를 화면 경로로 잰다.
+    const tagCard = inModal(`[data-gpv="pm-board-card"][data-pm-task-id="${K.tag}"]`);
+    const colBody = await poll(() => io.rectOf(`${col}?.children[1]`, "nearest"), (v) => !!v, 20);
+    const card = await io.rectNow(tagCard);
+    if (r.check("보드: c-tag 카드 · 새 상태 열 동시에 보임", !!colBody && !!card)) {
+      await io.drag(card, colBody);
+      const moved = await poll(() => task(K.tag), (t) => t?.statusId === added.id, 20);
+      r.check("보드 끌기 → c-tag 가 새 상태로(디스크)", moved?.statusId === added.id, moved?.statusId);
+    }
+    if (!r.check("새 상태 메뉴 다시 열기", await openStatusMenu())) return;
+    if (!(await clickWhenReady(menuItem(STATUS_DELETE), "상태 메뉴 › 삭제"))) return;
+    if (!(await clickWhenReady(dialogButton(CONFIRM_DELETE), "상태 삭제 확인 대화상자 [삭제]"))) return;
+    const gone = await poll(get, (p) => !p.statuses.some((s) => s.id === added.id), 20);
+    const tagT = gone?.tasks.find((t) => t.id === K.tag);
+    const tagActs = await cdp.invoke("pm_get_task_activity", { projectId: C, taskId: K.tag });
+    const lastTag = tagActs[tagActs.length - 1];
+    r.check(
+      "작업이 걸린 상태 삭제 → statuses 에서 빠지고 c-tag 는 같은 종류 첫 상태(active)로 · 이력 changed(status)",
+      !!gone && !gone.statuses.some((s) => s.id === added.id) && tagT?.statusId === "active" &&
+        lastTag?.kind === "changed" && lastTag.field === "status" && lastTag.from === S_RENAMED && lastTag.to === activeName,
+      J({ status: tagT?.statusId, last: lastTag && [lastTag.kind, lastTag.field, lastTag.from, lastTag.to] }),
+    );
+
+    // ── 6. 뷰 탭: 이름 바꾸기 · 좌우 이동 · 삭제 · 목록 → 표 ──
+    const [, CAL, GANTT, BOARD] = await viewOrder();
+    const tab = (id) => inModal(`[data-gpv="pm-view-tab"][data-pm-view-id="${id}"]`);
+    const selectedTabs = () =>
+      cdp.eval(`[...(${MODAL})?.querySelectorAll('[data-gpv="pm-view-tab"]') ?? []].filter((b)=>b.className.includes("bg-selection")).map((b)=>b.dataset.pmViewId)`);
+    const storedView = () => cdp.eval(`(()=>{ try { return JSON.parse(localStorage.getItem("gp:pm-views")||"{}")[${J(C)}] ?? null; } catch { return null; } })()`);
+    const tabMenu = async (id) => {
+      const at = await poll(() => io.rectOf(tab(id)), (v) => !!v, 15);
+      if (!at) return false;
+      await io.rightClick(at);
+      return !!(await poll(menuOpen, (v) => v === true, 15));
+    };
+    if (!r.check("뷰 탭: 4개(목록 · 캘린더 · 간트 · 보드) · 고른 뷰 = 보드", !!BOARD && J(await selectedTabs()) === J([BOARD]), J(await viewOrder()))) return;
+
+    if (!r.check("뷰 탭(간트) 우클릭 → 메뉴", await tabMenu(GANTT))) return;
+    if (!(await clickWhenReady(menuItem(RENAME), "탭 메뉴 › 이름 바꾸기"))) return;
+    const renameInput = inModal('[data-gpv="pm-view-rename-input"] input');
+    await poll(() => cdp.eval(`!!(${renameInput})`), (v) => v === true, 15);
+    const V_NAME = `e2e 고친 뷰 ${ts}`;
+    r.check("탭 이름 입력(기존 이름을 덮음)", await io.typeInto(renameInput, V_NAME));
+    await io.press("Enter");
+    const vr = await poll(() => viewOf(GANTT), (v) => v?.name === V_NAME, 20);
+    r.check("탭 이름 바꾸기 → view.name(디스크)", vr?.name === V_NAME, vr?.name);
+
+    if (!r.check("뷰 탭(캘린더) 우클릭 → 메뉴", await tabMenu(CAL))) return;
+    if (!(await clickWhenReady(`document.querySelector('[role="menu"] [data-gpv="pm-view-move-left"] button')`, "탭 메뉴 › 왼쪽으로 이동"))) return;
+    const o1 = await poll(viewOrder, (v) => J(v) === J([CAL, LIST, GANTT, BOARD]), 20);
+    r.check("왼쪽으로 이동 → views 순서 [캘린더, 목록, 간트, 보드](디스크)", J(o1) === J([CAL, LIST, GANTT, BOARD]), J(o1));
+    r.check("이동해도 고른 뷰(보드)는 그대로", J(await selectedTabs()) === J([BOARD]) && (await storedView()) === BOARD, J({ tabs: await selectedTabs(), ls: await storedView() }));
+    if (!r.check("맨 앞 탭(캘린더) 우클릭 → 메뉴", await tabMenu(CAL))) return;
+    const leftDisabled = await cdp.eval(`document.querySelector('[role="menu"] [data-gpv="pm-view-move-left"] button')?.disabled ?? null`);
+    r.check("맨 앞 탭: [왼쪽으로 이동] 비활성", leftDisabled === true, String(leftDisabled));
+    await io.press("Escape");
+    await poll(menuOpen, (v) => v === false, 15);
+    if (!r.check("맨 끝 탭(보드) 우클릭 → 메뉴", await tabMenu(BOARD))) return;
+    const rightDisabled = await cdp.eval(`document.querySelector('[role="menu"] [data-gpv="pm-view-move-right"] button')?.disabled ?? null`);
+    r.check("맨 끝 탭: [오른쪽으로 이동] 비활성", rightDisabled === true, String(rightDisabled));
+    if (!(await clickWhenReady(`document.querySelector('[role="menu"] [data-gpv="pm-view-move-left"] button')`, "맨 끝 탭 › 왼쪽으로 이동"))) return;
+    const o2 = await poll(viewOrder, (v) => J(v) === J([CAL, LIST, BOARD, GANTT]), 20);
+    r.check("보드를 왼쪽으로 → [캘린더, 목록, 보드, 간트](디스크) · 고른 뷰 그대로", J(o2) === J([CAL, LIST, BOARD, GANTT]) && J(await selectedTabs()) === J([BOARD]), J(o2));
+
+    if (!r.check("뷰 탭(캘린더) 우클릭 → 메뉴(삭제)", await tabMenu(CAL))) return;
+    if (!(await clickWhenReady(menuItem(VIEW_DELETE), "탭 메뉴 › 뷰 삭제"))) return;
+    if (!(await clickWhenReady(dialogButton(CONFIRM_DELETE), "뷰 삭제 확인 대화상자 [삭제]"))) return;
+    const o3 = await poll(viewOrder, (v) => J(v) === J([LIST, BOARD, GANTT]), 20);
+    r.check("뷰 삭제 → views 에서 빠짐(디스크) · 고른 뷰 그대로", J(o3) === J([LIST, BOARD, GANTT]) && J(await selectedTabs()) === J([BOARD]), J(o3));
+
+    const l0 = await viewOf(LIST);
+    r.check("목록 뷰: Rust 기본 config.columns 3개(마감 · 우선순위 · 상태)", l0?.config.columns.length === 3, J(l0?.config.columns));
+    if (!r.check("뷰 탭(목록) 우클릭 → 메뉴(종류)", await tabMenu(LIST))) return;
+    if (!(await clickWhenReady(menuItem(TO_TABLE), "탭 메뉴 › 표 뷰로 바꾸기"))) return;
+    const l1 = await poll(() => viewOf(LIST), (v) => v?.kind === "table", 20);
+    r.check("목록 → 표: kind=table · config.columns 비움(= 전부 보임)", l1?.kind === "table" && l1.config.columns.length === 0, J(l1 && { kind: l1.kind, columns: l1.config.columns }));
+    const lt = await io.rectOf(tab(LIST));
+    if (lt) await io.click(lt);
+    const GRID = inModal('[data-gpv="pm-table"]');
+    const ths = () => cdp.eval(`[...(${GRID})?.querySelectorAll("thead th") ?? []].map((th)=>th.dataset.pmField)`);
+    const h12 = await poll(ths, (v) => v?.length === 12, 20);
+    r.check("표로 바꾼 뷰: 열 머리 12개가 다 보인다", h12?.length === 12, J(h12));
+    if (h12?.length !== 12) return;
+
+    // ── 8. 표 열: 숨김/다시 켜기 · 폭 끌기(놓을 때 한 번 저장) · 폭 초기화 ──
+    const colMenu = async () => {
+      if (!(await clickWhenReady(inModal('[data-gpv="pm-table-columns"]'), "툴바 [열] 버튼"))) return false;
+      return !!(await poll(menuOpen, (v) => v === true, 15));
+    };
+    const colItem = (f) => `document.querySelector('[role="menu"] [data-pm-field="${f}"] button')`;
+    if (!r.check("[열] 메뉴 열림", await colMenu())) return;
+    if (!(await clickWhenReady(colItem("tags"), "[열] 메뉴 › 태그"))) return;
+    const hNoTags = await poll(ths, (v) => v?.length === 11 && !v.includes("tags"), 20);
+    const cNoTags = await poll(() => viewOf(LIST), (v) => v?.config.columns.length === 7, 20);
+    r.check(
+      "열 끄기(태그) → th 사라짐 · config.columns 7개에 태그 없음(디스크)",
+      hNoTags?.length === 11 && !hNoTags.includes("tags") && cNoTags?.config.columns.length === 7 && !cNoTags.config.columns.some((c) => c.field === "tags"),
+      J({ th: hNoTags, cols: cNoTags?.config.columns.map((c) => c.field) }),
+    );
+    if (!(await clickWhenReady(colItem("tags"), "[열] 메뉴가 열린 채 › 태그 다시"))) return;
+    const hTags = await poll(ths, (v) => v?.includes("tags"), 20);
+    const cTags = await poll(() => viewOf(LIST), (v) => v?.config.columns.some((c) => c.field === "tags"), 20);
+    r.check("열 다시 켜기 → th 돌아옴 · config.columns 에 태그(디스크)", !!hTags?.includes("tags") && !!cTags, J(hTags));
+    await io.press("Escape");
+    if (!r.check("[열] 메뉴 Esc: 메뉴만 닫힘", !!(await poll(() => cdp.eval(`!document.querySelector('[role="menu"]') && !!${MODAL}`), (v) => v === true, 15)))) return;
+
+    const tableSrc = readFileSync(new URL("../../../src/components/pm/PmTableView.tsx", import.meta.url), "utf8");
+    const dueDefault = Number(/PM_TABLE_WIDTH[^=]*=\s*\{[^}]*\bdueDate:\s*(\d+)/.exec(tableSrc)?.[1]);
+    const handle = inModal('[data-gpv="pm-table-col-resize"][data-pm-field="dueDate"]');
+    const hd = await poll(() => io.rectOf(handle, "nearest"), (v) => !!v, 15);
+    if (r.check("표: 마감일 열 폭 손잡이 · 기본 폭(PmTableView.tsx)", !!hd && Number.isFinite(dueDefault), J({ dueDefault }))) {
+      const revW = (await get()).rev;
+      await io.drag({ x: hd.x, y: hd.y }, { x: hd.x + 60, y: hd.y });
+      const w1 = await poll(() => viewOf(LIST), (v) => v?.config.columns.find((c) => c.field === "dueDate")?.width === dueDefault + 60, 20);
+      await sleep(500);
+      const revW2 = (await get()).rev;
+      const thW = await cdp.eval(`(${GRID})?.querySelector('th[data-pm-field="dueDate"]')?.getBoundingClientRect().width ?? null`);
+      r.check(
+        `열 폭 끌기(+60px) → dueDate width ${dueDefault + 60} 저장 · 저장은 놓을 때 한 번(rev+1) · 화면 폭도 그만큼`,
+        w1?.config.columns.find((c) => c.field === "dueDate")?.width === dueDefault + 60 && revW2 === revW + 1 && Math.abs(thW - (dueDefault + 60)) <= 2,
+        J({ width: w1?.config.columns.find((c) => c.field === "dueDate")?.width, rev: [revW, revW2], thW }),
+      );
+      if (!r.check("[열] 메뉴 열림(폭 초기화)", await colMenu())) return;
+      if (!(await clickWhenReady(`document.querySelector('[role="menu"] [data-gpv="pm-table-columns-reset"] button')`, "[열] 메뉴 › 폭 초기화"))) return;
+      const w2 = await poll(() => viewOf(LIST), (v) => v?.config.columns.every((c) => c.width === null), 20);
+      r.check("폭 초기화 → 모든 열 width null(디스크)", !!w2, J(w2?.config.columns));
+      await poll(menuOpen, (v) => v === false, 10);
+    }
+
+    // 활성 셀은 열 이름으로 기억한다 — 왼쪽 열(상태)을 꺼도 태그 칸에 남고, Enter 가 이름표 메뉴를 연다.
+    const activeDesc = `(()=>{ const g=${GRID}; const id=g?.getAttribute("aria-activedescendant"); const c=id && document.getElementById(id);
+        return c ? {field:c.dataset.pmField, task:c.closest("tr")?.dataset.pmTaskId} : null; })()`;
+    const tagCell = inModal(`[data-gpv="pm-table-row"][data-pm-task-id="${K.tag}"] [data-gpv="pm-table-cell"][data-pm-field="tags"]`);
+    const tc = await poll(() => io.rectOf(tagCell, "nearest"), (v) => !!v, 15);
+    if (!r.check("표: c-tag 줄의 태그 칸 보임", !!tc)) return;
+    // 칸 안 버튼(이름표 메뉴)이 아니라 칸 여백(px-1.5)을 누른다 — 활성만 옮긴다.
+    const pad = { x: tc.l + 2, y: tc.y };
+    const padHit = await cdp.eval(`document.elementFromPoint(${pad.x},${pad.y})?.closest("button") ? "button" : document.elementFromPoint(${pad.x},${pad.y})?.dataset.pmField ?? null`);
+    if (!r.check("표: 태그 칸 여백이 버튼이 아닌 칸", padHit === "tags", String(padHit))) return;
+    await io.click(pad);
+    const a1 = await poll(() => cdp.eval(activeDesc), (v) => v?.task === K.tag && v?.field === "tags", 15);
+    r.check("표: 태그 칸 클릭 → 활성 셀 = 태그", a1?.task === K.tag && a1?.field === "tags", J(a1));
+    if (!r.check("[열] 메뉴 열림(상태 끄기)", await colMenu())) return;
+    if (!(await clickWhenReady(colItem("status"), "[열] 메뉴 › 상태"))) return;
+    await poll(ths, (v) => v && !v.includes("status"), 20);
+    await io.press("Escape");
+    if (!r.check("[열] 메뉴 Esc 닫힘", !!(await poll(() => cdp.eval(`!document.querySelector('[role="menu"]') && !!${MODAL}`), (v) => v === true, 15)))) return;
+    const a2 = await cdp.eval(activeDesc);
+    r.check("상태 열을 꺼도 활성 셀은 태그에 남는다(번호로 밀리지 않음)", a2?.task === K.tag && a2?.field === "tags", J(a2));
+    // 표에 포커스만 준다 — "#" 머리는 버튼이 없어 활성 셀을 바꾸지 않는다.
+    const idxTh = await io.rectNow(`(${GRID})?.querySelector('th[data-pm-field="index"]')`);
+    if (idxTh) await io.click(idxTh);
+    const gridFocused = await poll(() => cdp.eval(`document.activeElement === (${GRID})`), (v) => v === true, 10);
+    if (!r.check("표에 포커스(# 머리 클릭)", gridFocused === true, J(await cdp.eval(`document.activeElement?.tagName`)))) return;
+    await io.press("Enter");
+    const labelRow = `document.querySelector('[role="menu"] [data-pm-label-id="${TAG_A}"]')`;
+    const lm = await poll(() => cdp.eval(`!!(${labelRow})`), (v) => v === true, 15);
+    if (!r.check("Enter → 활성 칸(태그)의 이름표 메뉴가 열린다", lm === true)) return;
+
+    // ── 7. 이름표 색 바꾸기 · Esc 층 ──
+    if (!(await clickWhenReady(`(${labelRow})?.querySelector("button[aria-expanded]")`, "이름표 줄의 [색] 버튼"))) return;
+    const swatch = `document.querySelector('[data-gpv="pm-label-color"][data-pm-color="${NEW_COLOR}"]')`;
+    if (!(await clickWhenReady(swatch, `색 줄 › ${NEW_COLOR}`))) return;
+    const pressed = await poll(() => cdp.eval(`(${swatch})?.getAttribute("aria-pressed")`), (v) => v === "true", 20);
+    const tagsNow = (await get()).tags;
+    r.check(
+      "이름표 색 → tags 의 color 가 바뀜(디스크) · 다른 이름표는 그대로 · 고른 색이 눌림 표시",
+      pressed === "true" && tagsNow.find((t) => t.id === TAG_A)?.color === NEW_COLOR && tagsNow.find((t) => t.id === TAG_B)?.color === "#57965c",
+      J({ pressed, tags: tagsNow.map((t) => [t.id, t.color]) }),
+    );
+    await io.press("Escape");
+    r.check(
+      "이름표 메뉴 Esc 1회: 색 줄만 접힌다(메뉴는 남음)",
+      !!(await poll(() => cdp.eval(`!document.querySelector('[data-gpv="pm-label-color"]') && !!(${labelRow})`), (v) => v === true, 15)),
+    );
+    await io.press("Escape");
+    r.check(
+      "이름표 메뉴 Esc 2회: 메뉴가 닫히고 모달은 남는다",
+      !!(await poll(() => cdp.eval(`!document.querySelector('[role="menu"]') && !!${MODAL}`), (v) => v === true, 15)),
+    );
+
+    r.check("B2 끝: Esc 로 모달 닫힘", await closeModal(cdp, io));
+  } catch (e) {
+    r.check("B2. 툴바 · 끝 끌기 · 상태 · 뷰 탭 · 표 열 (예외)", false, e.message);
+  } finally {
+    await closeModal(cdp, io).catch(() => {});
+    const ui = (await cdp.try("pm_list_projects", {})).r?.find((p) => p.name === UI2);
+    for (const id of [C, ui?.id]) if (id) await cdp.try("pm_delete_project", { projectId: id });
+    await restoreLs(cdp, savedLs).catch(() => {});
+    // dev 에서만 있는 훅 — prod 는 다음 블록이 자기 프로젝트를 처음 읽기 전에 만들므로 낡은 목록에 기대지 않는다.
     await cdp.eval(`window.__gpv?.queryClient?.invalidateQueries({ queryKey: ["pm"] })`).catch(() => {});
   }
 }
@@ -784,51 +1370,66 @@ async function mcpBlock({ cdp, r }) {
 
 // ─────────────────────────────── D. 별도 창 ───────────────────────────────
 
-async function windowBlock({ cdp, r, port }) {
+async function windowBlock({ cdp, r, port, prod }) {
   const io = input(cdp);
   const ts = Date.now();
   const W = `${PREFIX}win-${ts}`;
+  const BOARD = "e2e-win-board";
   const savedLs = await saveLs(cdp);
   let label = null;
   let docId = null;
   let wcdp = null;
   try {
-    await cdp.invoke("pm_create_project", { projectId: W, name: W, copyFrom: null });
+    const wp = await cdp.invoke("pm_create_project", { projectId: W, name: W, copyFrom: null });
+    // 창이 처음 읽기 전에 뷰를 하나 더 둔다 — 그 창에서 탭을 눌러 고르는 데 쓴다.
+    await cdp.invoke("pm_save_view", { projectId: W, view: { ...wp.views[0], id: BOARD, name: "e2e 창 보드", kind: "board" } });
     // 새 창의 pm 스토어는 gp:pm-last 로 시작한다 — 같은 출처라 localStorage 를 메인 창과 나눈다.
     await cdp.eval(`localStorage.setItem("gp:pm-last", ${J(W)})`);
     if (!r.check("별도 창: 모달 열림", await openModal(cdp, io))) return;
+    // prod 번들에는 docWindowsBefore 가 쓰는 Tauri API 모듈 경로가 없다 — 그 경우 keys(localStorage)만 쓸모 있다.
     const before = await docWindowsBefore(cdp);
-    const btn = `[...(${MODAL})?.querySelectorAll("button") ?? []].find((b)=>${J(OPEN_IN_WINDOW)}.includes(b.textContent.trim()))`;
-    const at = await io.rectOf(btn);
-    if (!r.check("모달 [새 창으로] 버튼", !!at)) return;
+    const at = await io.rectOf(inModal('[data-gpv="pm-open-window"]'));
+    if (!r.check("모달 [새 창으로] 버튼(data-gpv=pm-open-window)", !!at)) return;
     await io.click(at);
     r.check("[새 창으로] → 모달은 닫힌다", !!(await poll(() => cdp.eval(`!${MODAL}`), (v) => v === true, 15)));
-    const opened = await newDocWindow(cdp, before);
-    label = opened?.label ?? null;
-    docId = opened?.docId ?? null;
-    if (!r.check("pm 창이 떴다(doc-pm 또는 풀 창)", !!label, label || "미발견")) return;
-    wcdp = await connectLabel(label, { port }).catch((e) => {
-      r.check("pm 창 CDP 연결", false, e.message);
-      return null;
-    });
-    if (!wcdp) return;
-    const head = await poll(
-      () => wcdp.eval(headerTextExpr(`document.querySelector('[data-gpv="pm-workspace"]')`)),
-      (v) => typeof v === "string" && v.includes(W),
-      30,
-      300,
-    );
+    if (prod) {
+      const found = await connectDocWindowProd({ port });
+      label = found?.label ?? null;
+      wcdp = found?.cdp ?? null;
+      const keys = (await docWindowsBefore(cdp)).keys.filter((k) => !before.keys.includes(k));
+      docId = keys.length === 1 ? keys[0] : null;
+      if (!r.check("(prod) pm 창이 떴고 CDP 로 붙는다(doc-pm 또는 풀 창)", !!wcdp, label || "미발견")) return;
+    } else {
+      const opened = await newDocWindow(cdp, before);
+      label = opened?.label ?? null;
+      docId = opened?.docId ?? null;
+      if (!r.check("pm 창이 떴다(doc-pm 또는 풀 창)", !!label, label || "미발견")) return;
+      wcdp = await connectLabel(label, { port }).catch((e) => {
+        r.check("pm 창 CDP 연결", false, e.message);
+        return null;
+      });
+      if (!wcdp) return;
+    }
+    const WS = `document.querySelector('[data-gpv="pm-workspace"]')`;
+    const head = await poll(() => wcdp.eval(headerTextExpr(WS)), (v) => typeof v === "string" && v.includes(W), 30, 300);
     r.check("pm 창이 같은 프로젝트(gp:pm-last)를 보인다", typeof head === "string" && head.includes(W), head?.slice(0, 120));
+
+    // 그 창에서 뷰 탭을 누르면 그 뷰가 그려진다 — 창마다 따로 도는 pm 스토어 · 쿼리가 메인 창 없이도 움직이는지.
+    const wio = input(wcdp);
+    const tab = await poll(() => wio.rectOf(`${WS}?.querySelector('[data-gpv="pm-view-tab"][data-pm-view-id="${BOARD}"]')`), (v) => !!v, 20);
+    if (r.check("pm 창: 두 번째 뷰(보드) 탭 보임", !!tab)) {
+      await wio.click(tab);
+      const drawn = await poll(() => wcdp.eval(`!!${WS}?.querySelector('[data-gpv="pm-board"]') && !${WS}?.querySelector('[data-gpv="pm-rows"]')`), (v) => v === true, 25);
+      r.check("pm 창: 보드 탭 클릭 → 보드 뷰가 그려진다(목록은 사라짐)", drawn === true);
+    }
   } catch (e) {
     r.check("D. 별도 창 (예외)", false, e.message);
   } finally {
     if (wcdp) wcdp.close();
     if (label) {
-      await cdp
-        .eval(
-          `(async()=>{ try{ const m=await import(${J(WIN_API)}); for(const w of await m.getAllWebviewWindows()){ if(w.label===${J(label)}) await w.close(); } return true; }catch(e){ return false; } })()`,
-        )
-        .catch(() => false);
+      // 창 플러그인 커맨드로 닫는다 — prod 번들에는 /node_modules 의 Tauri API 모듈이 없다(61 과 같은 길).
+      const closed = await cdp.try("plugin:window|close", { label }, { timeoutMs: 5000 });
+      if (!closed.ok) console.log(`  (76) pm 창(${label}) 닫기 실패: ${closed.code} ${closed.message}`);
       await forgetDocTarget(cdp, docId);
     }
     await closeModal(cdp, io).catch(() => {});

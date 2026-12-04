@@ -47,6 +47,7 @@ import {
   pmApplyDeleteView,
   pmApplyEditComment,
   pmApplyMoveTasks,
+  pmApplyReorderViews,
   pmApplyRestoreTasks,
   pmApplySaveView,
   pmApplyTaskChanges,
@@ -2153,6 +2154,8 @@ function pmActionsFor(qc: QueryClient) {
       pmMutateProject(qc, projectId, (p) => pmApplySaveView(p, view), () => ipc.pmSaveView(projectId, view)),
     deleteView: (projectId: string, viewId: string) =>
       pmMutateProject(qc, projectId, (p) => pmApplyDeleteView(p, viewId), () => ipc.pmDeleteView(projectId, viewId)),
+    reorderViews: (projectId: string, viewIds: string[]) =>
+      pmMutateProject(qc, projectId, (p) => pmApplyReorderViews(p, viewIds), () => ipc.pmReorderViews(projectId, viewIds)),
   };
 }
 

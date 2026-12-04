@@ -95,8 +95,8 @@ export function pmApplyCreateTask(project: PmProject, draft: PmTaskDraft, now: s
     priority: null,
     assigneeIds: [],
     tagIds: [],
-    startDate: null,
-    dueDate: null,
+    startDate: draft.startDate ?? null,
+    dueDate: draft.dueDate ?? null,
     estimateMin: null,
     checklist: [],
     comments: [],
@@ -190,4 +190,12 @@ export function pmApplySaveView(project: PmProject, view: PmView): PmProject {
 export function pmApplyDeleteView(project: PmProject, viewId: string): PmProject {
   if (project.views.length <= 1) return project;
   return { ...project, views: project.views.filter((v) => v.id !== viewId) };
+}
+
+/** 지금 뷰 id 들의 순열일 때만 그 순서로 — 아니면 그대로(Rust 가 거절하는 입력과 같다). */
+export function pmApplyReorderViews(project: PmProject, viewIds: string[]): PmProject {
+  const unique = new Set(viewIds);
+  const ok = viewIds.length === project.views.length && unique.size === viewIds.length && project.views.every((v) => unique.has(v.id));
+  if (!ok) return project;
+  return { ...project, views: viewIds.flatMap((id) => project.views.filter((v) => v.id === id)) };
 }

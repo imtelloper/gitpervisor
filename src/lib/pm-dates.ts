@@ -11,6 +11,11 @@ export function pmTodayLocal(now: Date = new Date()): string {
   return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
 }
 
+/** now 에서 다음 로컬 자정(다음 날의 첫 순간)까지 ms. 24시간을 더하지 않고 달력 필드로 — 서머타임 날은 23·25시간이다. */
+export function pmMsUntilNextLocalMidnight(now: Date): number {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - now.getTime();
+}
+
 /** 필터 규칙의 날짜 값 — "YYYY-MM-DD" 그대로, 또는 상대 토큰 "today" · "today+N" · "today-N"(N 일). 못 읽으면 null.
  *  상대 토큰을 쓰는 이유: 뷰는 파일에 저장된다 — "7일 안"을 날짜로 박으면 다음 날부터 틀린 필터가 된다. */
 export function pmResolveDateToken(token: string, today: string): string | null {

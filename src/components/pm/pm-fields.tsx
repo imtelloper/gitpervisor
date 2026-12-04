@@ -385,17 +385,42 @@ const PM_DRAG_THRESHOLD_PX = 4;
 /**
  * 포인터 드래그 한 번 — 목록 행과 보드 카드가 같이 쓴다. 임계 거리를 넘은 뒤에야 onStart, 놓으면 onEnd(실제로 끌었을 때만).
  * 입력칸에서 시작한 누름은 글자 선택이라 드래그로 보지 않는다.
+ * 놓는 순간(pointerup)을 못 받으면 — 끄는 중 Alt+Tab · 다른 창이 앞에 뜸 · 포인터 취소 — 버튼 없이 움직여도 끌기가 이어지고
+ * 다음 클릭에 엉뚱한 자리로 저장된다. 그래서 그런 기미(buttons 0 · pointercancel · 창 blur)가 보이면 저장 없이 onCancel 로 끝낸다.
  */
 export function pmPointerDrag(
   e: React.PointerEvent,
-  h: { onStart: () => void; onMove: (ev: PointerEvent) => void; onEnd: () => void },
+  h: { onStart: () => void; onMove: (ev: PointerEvent) => void; onEnd: () => void; onCancel?: () => void },
 ): void {
   if (e.button !== 0) return;
   if (e.target instanceof HTMLElement && e.target.closest("input, textarea")) return;
   const sx = e.clientX;
   const sy = e.clientY;
+  const pointerId = e.pointerId;
   let active = false;
+  const stop = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onPointerCancel);
+    window.removeEventListener("blur", cancel);
+  };
+  const cancel = () => {
+    stop();
+    if (!active) return;
+    pmSetDragSelecting(false);
+    h.onCancel?.();
+  };
+  const onPointerCancel = (ev: PointerEvent) => {
+    if (ev.pointerId === pointerId) cancel();
+  };
   const onMove = (ev: PointerEvent) => {
+    // 다른 포인터(터치 중 마우스 호버 등)의 buttons 0 으로 끌기를 끊지 않게 — 누른 그 포인터만 본다.
+    if (ev.pointerId !== pointerId) return;
+    // 마우스 왼쪽 · 펜 접촉 · 터치 접촉 중이면 buttons 의 1 비트가 서 있다. 0 이면 이미 떼졌는데 pointerup 을 놓친 것이다.
+    if (ev.buttons === 0) {
+      cancel();
+      return;
+    }
     if (!active) {
       if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < PM_DRAG_THRESHOLD_PX) return;
       active = true;
@@ -405,8 +430,7 @@ export function pmPointerDrag(
     h.onMove(ev);
   };
   const onUp = () => {
-    window.removeEventListener("pointermove", onMove);
-    window.removeEventListener("pointerup", onUp);
+    stop();
     if (!active) return;
     pmSetDragSelecting(false);
     pmSwallowNextClick();
@@ -414,6 +438,8 @@ export function pmPointerDrag(
   };
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onPointerCancel);
+  window.addEventListener("blur", cancel);
 }
 
 /** 놓은 뒤의 계획(pmDropPlan)을 커맨드로 — 목록 · 보드가 같이 쓴다. */

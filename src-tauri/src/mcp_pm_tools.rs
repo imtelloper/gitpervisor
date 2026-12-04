@@ -449,7 +449,14 @@ fn mcp_pm_write_at(dir: &Path, name: &str, args: &Value, now: DateTime<Utc>) -> 
             if let Some(Some(v)) = mcp_pm_nullable(args, "due_date") {
                 changes.push(PmTaskChange::DueDate(Some(mcp_pm_date_arg("due_date", v)?)));
             }
-            let draft = PmTaskDraft { id: uuid::Uuid::new_v4().simple().to_string(), title: title.to_string(), parent_id, status_id };
+            let draft = PmTaskDraft {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                title: title.to_string(),
+                parent_id,
+                status_id,
+                start_date: None,
+                due_date: None,
+            };
             let task_id = draft.id.clone();
             // 생성과 속성을 한 저장으로 — rev 1 증가, 이벤트 1회. 속성 검증이 실패하면 생성도 남지 않는다.
             let (saved, changed) = pm_mutate_project_at(dir, &p.id, now, |p, now| {

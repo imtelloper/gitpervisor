@@ -67,6 +67,11 @@ export function PmRowsView({ project, view }: { project: PmProject; view: PmView
       for (const r of rows) if (r.kind === "group" && r.group.key === key) return pmGroupDisplayName(msg, r.group, groupBy);
       return "";
     };
+    const clear = () => {
+      ghostRef.current?.update(null);
+      setDrop(null);
+      setDraggingKey(null);
+    };
     pmPointerDrag(e, {
       onStart: () => setDraggingKey(row.key),
       onMove: (ev) => {
@@ -91,12 +96,11 @@ export function PmRowsView({ project, view }: { project: PmProject; view: PmView
         ghostRef.current?.update({ x: ev.clientX, y: ev.clientY, label, dest: target ? groupName(target.groupKey) : null });
       },
       onEnd: () => {
-        ghostRef.current?.update(null);
-        setDrop(null);
-        setDraggingKey(null);
+        clear();
         if (!target) return;
         pmRunDropPlan(actions, project.id, row.task.id, pmDropPlan(project, groupBy, sorted, row.task, row.groupKey, target));
       },
+      onCancel: clear,
     });
   };
 

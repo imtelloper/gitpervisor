@@ -34,6 +34,7 @@ export function PmSidebar({ projects, selectedId }: { projects: PmProjectSummary
     return (
       <div className="flex w-8 shrink-0 flex-col items-center border-r border-edge bg-panel pt-2">
         <button
+          data-gpv="pm-sidebar-expand"
           onClick={toggleSidebar}
           title={msg.pm.sidebar.expand}
           aria-label={msg.pm.sidebar.expand}

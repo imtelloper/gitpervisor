@@ -198,7 +198,7 @@ interface PmViewConfig {
 - **정렬이 켜져 있으면 끌어서 순서를 못 바꾼다**(그룹만 바뀐다). 수동 순서일 때만 놓은 자리가 저장된다.
 - **필터 날짜 값**은 `YYYY-MM-DD` 또는 상대 토큰 `today` · `today±N` — "기한 지남"은 `dueDate before today` 한 줄이라 날이 바뀌어도 뜻이 유지된다. 엔진이 모르는 (필드, 비교) 조합은 없는 규칙으로 친다.
 - **중첩 모드의 필터**: 자기가 맞거나 자손 중 하나가 맞으면 보인다(부모는 맥락으로 남는다).
-- 뷰 탭 순서 바꾸기(`pm_reorder_views`)는 만들지 않았다 — 요청이 오면.
+- 뷰 탭 순서 바꾸기는 탭 우클릭 메뉴의 [왼쪽으로 이동] · [오른쪽으로 이동](`pm_reorder_views`)이다 — 이웃 탭과 자리를 바꾼다. 끌어서 옮기기는 없다.
 
 ### 6.2 파이프라인 — 전부 순수 함수(`src/lib/pm-view-engine.ts`)
 
@@ -232,11 +232,12 @@ PmProject.tasks ─▶ pmFilterTasks ─▶ pmSortTasks ─▶ pmGroupTasks ─�
 | `pm_create_project` | `project_id, name, copy_from?` → `PmProject` | `callMutating` |
 | `pm_update_project` | `project_id, patch: PmProjectChange[]` (이름 · 키 · 색 · 상태 세트 · 태그 · 담당자) → `PmProject` | `callMutating` |
 | `pm_delete_project` · `pm_reorder_projects` | — | `callMutating` |
-| `pm_create_task` | `project_id, draft` → `PmProject` | `callMutating` |
+| `pm_create_task` | `project_id, draft` (id · title · parentId · statusId · 선택 `startDate` · `dueDate` — 날짜 형식과 시작 ≤ 마감을 넣기 전에 검증, 이력은 `created` 한 줄) → `PmProject` | `callMutating` |
 | `pm_change_tasks` | `project_id, task_ids, changes: PmTaskChange[]` → `PmProject` | `callMutating` |
 | `pm_move_tasks` | `project_id, task_ids, before_id?, changes` → `PmProject` | `callMutating` |
 | `pm_delete_tasks` · `pm_restore_tasks` | `project_id, task_ids` → `PmProject` | `callMutating` |
 | `pm_save_view` · `pm_delete_view` | `project_id, view` / `project_id, view_id` → `PmProject`. 이력은 남기지 않는다. 마지막 뷰는 못 지운다 | `callMutating` |
+| `pm_reorder_views` | `project_id, view_ids` → `PmProject`. `view_ids` 는 지금 뷰 id 들의 순열이어야 한다(아니면 거절). 이력은 남기지 않는다 | `callMutating` |
 | `pm_add_comment` · `pm_edit_comment` · `pm_delete_comment` | → `PmProject` | `callMutating` |
 
 - **변경은 필드 단위 유니온으로 보낸다**: `PmTaskChange = { field: "status", value: string } | { field: "dueDate", value: string | null } | …`. 작업 통째로 보내면 다른 창의 낡은 사본이 방금 고친 필드를 덮는다. 유니온 한 갈래가 이력 한 줄에 그대로 대응하고, `null` 로 지우는 것과 "안 건드림"이 헷갈리지 않는다(Rust 는 `#[serde(tag = "field", content = "value")]` enum, TS 는 `never` 검사).

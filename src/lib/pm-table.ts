@@ -2,7 +2,7 @@
 // `node --test`(tests/unit/pm-table.test.ts)가 이 파일을 그대로 실행한다(값 import 는 `.ts` 확장자까지).
 
 import { pmFilterTasks, pmSortTasks } from "./pm-view-engine.ts";
-import type { PmFieldKey, PmPriority, PmProject, PmTask, PmViewConfig } from "./pm-types";
+import type { PmFieldKey, PmPriority, PmProject, PmTask, PmView, PmViewConfig, PmViewKind } from "./pm-types";
 
 /** 열 순서(고정) — ☐ · # · 번호 · 제목 · 상태 · 우선순위 · 담당자 · 태그 · 시작일 · 마감일 · 예상 시간 · 고친 날. */
 export const PM_TABLE_COLUMNS = [
@@ -26,6 +26,77 @@ export const PM_TABLE_CSV_COLUMNS = PM_TABLE_COLUMNS.filter(
   (c): c is Exclude<PmTableColumn, "select" | "index"> => c !== "select" && c !== "index",
 );
 export type PmTableCsvColumn = (typeof PM_TABLE_CSV_COLUMNS)[number];
+
+// ───────────────────────── 열 선택 · 열 폭 ─────────────────────────
+
+/** [열] 메뉴로 켜고 끄며 폭을 끌어 바꾸는 열 — 이름이 곧 config.columns 의 field. ☐ · # · 번호 · 제목은 늘 보이고 폭도 고정이다. */
+export const PM_TABLE_OPTIONAL_COLUMNS = [
+  "status",
+  "priority",
+  "assignees",
+  "tags",
+  "startDate",
+  "dueDate",
+  "estimate",
+  "updatedAt",
+] as const satisfies readonly PmFieldKey[];
+export type PmTableOptionalColumn = (typeof PM_TABLE_OPTIONAL_COLUMNS)[number];
+export type PmTableViewColumns = PmViewConfig["columns"];
+
+export const PM_TABLE_COL_MIN_PX = 48;
+export const PM_TABLE_COL_MAX_PX = 600;
+
+export function pmTableIsOptionalColumn(col: string): col is PmTableOptionalColumn {
+  return (PM_TABLE_OPTIONAL_COLUMNS as readonly string[]).includes(col);
+}
+
+export function pmTableClampWidth(px: number): number {
+  return Math.round(Math.min(Math.max(px, PM_TABLE_COL_MIN_PX), PM_TABLE_COL_MAX_PX));
+}
+
+/** 보이는 열(고정 순서). columns 가 비었으면 전부 — 열을 한 번도 안 고른 뷰는 예전 그대로다. */
+export function pmTableVisibleColumns(columns: PmTableViewColumns): PmTableColumn[] {
+  if (columns.length === 0) return [...PM_TABLE_COLUMNS];
+  return PM_TABLE_COLUMNS.filter((c) => !pmTableIsOptionalColumn(c) || columns.some((x) => x.field === c));
+}
+
+/**
+ * 뷰 종류 바꾸기. 표로 바꿀 때는 columns 를 비운다(= 전부 보임) — columns 를 읽는 건 표뿐이라, 다른 종류에서 넘어온 값
+ * (Rust 기본 목록 뷰의 [마감일 · 우선순위 · 상태])이 그대로 "보이는 열"로 읽혀 사용자가 끈 적 없는 열이 사라진다.
+ */
+export function pmViewWithKind(view: PmView, kind: PmViewKind): PmView {
+  if (kind !== "table" || view.kind === "table") return { ...view, kind };
+  return { ...view, kind, config: { ...view.config, columns: [] } };
+}
+
+/** 저장된 폭(최소 · 최대로 자름). null = 기본 폭. 저장 값은 MCP · 손 편집에서도 오므로 그릴 때 한 번 더 자른다. */
+export function pmTableColumnWidth(columns: PmTableViewColumns, col: PmTableOptionalColumn): number | null {
+  const w = columns.find((x) => x.field === col)?.width ?? null;
+  return w === null ? null : pmTableClampWidth(w);
+}
+
+/** 빈 배열(= 전부 보임)을 명시 목록으로 펼친다 — 그대로 두면 하나를 끄거나 폭을 정할 자리가 없다. */
+function pmTableExplicitColumns(columns: PmTableViewColumns): PmTableViewColumns {
+  return columns.length > 0 ? columns : PM_TABLE_OPTIONAL_COLUMNS.map((field) => ({ field, width: null }));
+}
+
+export function pmTableToggleColumn(columns: PmTableViewColumns, field: PmTableOptionalColumn): PmTableViewColumns {
+  const base = pmTableExplicitColumns(columns);
+  if (!base.some((x) => x.field === field)) return [...base, { field, width: null }];
+  const next = base.filter((x) => x.field !== field);
+  // 다 끄면 빈 배열 = "전부 보임"으로 읽힌다 — 늘 보이는 제목을 자리 표시로 남긴다(Rust 는 어떤 필드든 받는다).
+  return next.length > 0 ? next : [{ field: "title", width: null }];
+}
+
+/** 폭 정하기 — 최소 · 최대로 자르고, null = 기본 폭. 안 보이는 열이면 그대로. */
+export function pmTableSetColumnWidth(
+  columns: PmTableViewColumns,
+  field: PmTableOptionalColumn,
+  width: number | null,
+): PmTableViewColumns {
+  const w = width === null ? null : pmTableClampWidth(width);
+  return pmTableExplicitColumns(columns).map((x) => (x.field === field ? { ...x, width: w } : x));
+}
 
 /** Enter · F2 로 편집기가 열리는 열. 나머지(☐ · # · 번호 · 고친 날)는 셀 이동이 지나가기만 한다. */
 export function pmTableEditable(col: PmTableColumn): boolean {
@@ -234,11 +305,20 @@ function pmCsvValue(project: PmProject, labels: PmTableCsvLabels, t: PmTask, col
   }
 }
 
-/** 표 → CSV 글자. 첫 줄 머리, 줄바꿈 CRLF, 맨 앞 UTF-8 BOM(Excel 이 BOM 없는 UTF-8 을 시스템 코드페이지로 읽어 한글이 깨진다). */
-export function pmTableCsv(rows: readonly PmTask[], project: PmProject, labels: PmTableCsvLabels): string {
+/**
+ * 표 → CSV 글자. 열은 지금 보이는 것만(visible, 고정 순서). 첫 줄 머리, 줄바꿈 CRLF,
+ * 맨 앞 UTF-8 BOM(Excel 이 BOM 없는 UTF-8 을 시스템 코드페이지로 읽어 한글이 깨진다).
+ */
+export function pmTableCsv(
+  rows: readonly PmTask[],
+  project: PmProject,
+  labels: PmTableCsvLabels,
+  visible: readonly PmTableColumn[],
+): string {
+  const cols = PM_TABLE_CSV_COLUMNS.filter((c) => visible.includes(c));
   const lines = [
-    PM_TABLE_CSV_COLUMNS.map((c) => pmCsvCell(labels.headers[c])).join(","),
-    ...rows.map((t) => PM_TABLE_CSV_COLUMNS.map((c) => pmCsvCell(pmCsvValue(project, labels, t, c))).join(",")),
+    cols.map((c) => pmCsvCell(labels.headers[c])).join(","),
+    ...rows.map((t) => cols.map((c) => pmCsvCell(pmCsvValue(project, labels, t, c))).join(",")),
   ];
   return `﻿${lines.join("\r\n")}\r\n`;
 }

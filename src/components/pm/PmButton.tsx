@@ -1,9 +1,11 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { KanbanSquare } from "lucide-react";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { openPmWindow } from "../../lib/floating";
-import { usePmProjects } from "../../queries";
+import { pmMsUntilNextLocalMidnight } from "../../lib/pm-dates";
+import { pmKeys, usePmProjects } from "../../queries";
 import { useUi } from "../../stores/ui";
 
 /** lazy — 이 화면은 버튼을 누르기 전엔 필요 없다. 메인 창 첫 로드에 목록 · 상세 · 편집기 배선을 싣지 않는다. */
@@ -20,6 +22,20 @@ export function PmButton() {
   // 기한 지난 작업 배지 — pm://changed 가 이 쿼리를 무효화하므로 폴링하지 않는다.
   const { data: projects } = usePmProjects();
   const overdue = projects?.reduce((n, p) => n + p.overdueCount, 0) ?? 0;
+  const qc = useQueryClient();
+  // 날짜만 바뀌면 파일 변경 · 포커스 이벤트가 없다 — 포커스를 쥔 채 자정을 넘기면 어제 기준 수가 남는다. 그래서 자정마다 다시 센다.
+  // 몇 초 늦게 거는 이유: 타이머가 자정보다 살짝 일찍 깨면 아직 어제라 같은 수를 센다.
+  useEffect(() => {
+    let timer = 0;
+    const arm = () => {
+      timer = window.setTimeout(() => {
+        void qc.invalidateQueries({ queryKey: pmKeys.projects });
+        arm();
+      }, pmMsUntilNextLocalMidnight(new Date()) + 5_000);
+    };
+    arm();
+    return () => window.clearTimeout(timer);
+  }, [qc]);
   return (
     <>
       <button

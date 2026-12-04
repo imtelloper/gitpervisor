@@ -1,9 +1,10 @@
-import { CalendarDays, ChartGantt, FolderKanban, Kanban, List, Pencil, Plus, SearchX, Table2, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, CalendarDays, ChartGantt, FolderKanban, Kanban, List, Pencil, Plus, SearchX, Table2, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage } from "../../lib/ipc";
 import { pmTodayLocal } from "../../lib/pm-dates";
+import { pmViewWithKind } from "../../lib/pm-table";
 import type { PmProject, PmView, PmViewKind } from "../../lib/pm-types";
 import { pmDefaultViewConfig, pmFilterTasks, pmNextViewName, pmSortTasks } from "../../lib/pm-view-engine";
 import { usePmActions, usePmProject, usePmProjects } from "../../queries";
@@ -171,7 +172,7 @@ function PmProjectBody({ project }: { project: PmProject }) {
     <>
       <div className="flex h-10 shrink-0 items-center gap-3 border-b border-edge px-4">
         <span className="size-2.5 shrink-0 rounded-full" style={{ background: project.color }} />
-        <span className="min-w-0 shrink-0 truncate text-[14px] font-semibold text-fg">{project.name}</span>
+        <span data-gpv="pm-project-title" className="min-w-0 shrink-0 truncate text-[14px] font-semibold text-fg">{project.name}</span>
         <PmViewTabs project={project} selectedId={trashOpen ? null : (stored?.id ?? null)} />
         <div className="flex-1" />
         <button
@@ -215,7 +216,7 @@ function PmViewKindIcon({ kind, size }: { kind: PmViewKind; size: number }) {
   }
 }
 
-/** 뷰 탭 — 클릭 = 고르기, 더블클릭 = 이름 바꾸기, 우클릭 = 메뉴(이름 · 종류 · 삭제), 끝의 [＋] = 새 뷰. 탭 순서 드래그는 없다. */
+/** 뷰 탭 — 클릭 = 고르기, 더블클릭 = 이름 바꾸기, 우클릭 = 메뉴(이름 · 종류 · 좌우 이동 · 삭제), 끝의 [＋] = 새 뷰. 탭 순서 드래그는 없다(메뉴로 옮긴다). */
 function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: string | null }) {
   const msg = useMessages();
   const actions = usePmActions();
@@ -246,20 +247,29 @@ function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: s
       danger: true,
       onConfirm: () => void actions.deleteView(project.id, v.id),
     });
+  const menuIndex = menu ? project.views.findIndex((v) => v.id === menu.view.id) : -1;
+  const moveView = (step: -1 | 1) => {
+    const ids = project.views.map((v) => v.id);
+    [ids[menuIndex], ids[menuIndex + step]] = [ids[menuIndex + step], ids[menuIndex]];
+    setMenu(null);
+    void actions.reorderViews(project.id, ids);
+  };
 
   return (
     <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto">
       {project.views.map((v) =>
         v.id === renamingId ? (
-          <PmInlineTitle
-            key={v.id}
-            initial={v.name}
-            className="h-6 w-28 shrink-0 rounded border border-accent bg-raised px-1.5 text-[12px] text-fg outline-none"
-            onDone={(next) => {
-              setRenamingId(null);
-              if (next !== null && next !== v.name) void actions.saveView(project.id, { ...v, name: next });
-            }}
-          />
+          // PmInlineTitle 은 남의 파일이라 속성을 받지 않는다 — contents 래퍼에 달고 테스트는 안쪽 input 을 찾는다.
+          <span key={v.id} data-gpv="pm-view-rename-input" className="contents">
+            <PmInlineTitle
+              initial={v.name}
+              className="h-6 w-28 shrink-0 rounded border border-accent bg-raised px-1.5 text-[12px] text-fg outline-none"
+              onDone={(next) => {
+                setRenamingId(null);
+                if (next !== null && next !== v.name) void actions.saveView(project.id, { ...v, name: next });
+              }}
+            />
+          </span>
         ) : (
           <button
             key={v.id}
@@ -317,11 +327,23 @@ function PmViewTabs({ project, selectedId }: { project: PmProject; selectedId: s
           {PM_VIEW_KINDS.filter((k) => k !== menu.view.kind).map((k) => (
             <PmMenuItem
               key={k}
-              onClick={() => (setMenu(null), void actions.saveView(project.id, { ...menu.view, kind: k }))}
+              onClick={() => (setMenu(null), void actions.saveView(project.id, pmViewWithKind(menu.view, k)))}
             >
               <PmViewKindIcon kind={k} size={13} /> {msg.pm.views.changeKind(msg.pm.views.kindNames[k])}
             </PmMenuItem>
           ))}
+          <div className="my-1 border-t border-edge" />
+          {/* PmMenuItem 은 data 속성을 안 받아 감싼다 — e2e 가 [data-gpv] button 으로 찾는다. */}
+          <div data-gpv="pm-view-move-left">
+            <PmMenuItem disabled={menuIndex <= 0} onClick={() => moveView(-1)}>
+              <ArrowLeft size={13} /> {msg.pm.views.moveLeft}
+            </PmMenuItem>
+          </div>
+          <div data-gpv="pm-view-move-right">
+            <PmMenuItem disabled={menuIndex < 0 || menuIndex >= project.views.length - 1} onClick={() => moveView(1)}>
+              <ArrowRight size={13} /> {msg.pm.views.moveRight}
+            </PmMenuItem>
+          </div>
           <div className="my-1 border-t border-edge" />
           <PmMenuItem
             danger

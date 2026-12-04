@@ -296,6 +296,11 @@ pub struct PmTaskDraft {
     pub title: String,
     pub parent_id: Option<String>,
     pub status_id: Option<String>,
+    /// 날짜와 함께 만들기(캘린더 빈 칸) — 따로 changeTasks 를 부르면 저장이 두 번이고, 두 번째가 실패하면 날짜 없는 작업이 남는다.
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub due_date: Option<String>,
 }
 
 /// 변경 한 갈래 = 이력 한 줄. 작업 통째로 받지 않는다 — 다른 창의 낡은 사본이 방금 고친 필드를 덮지 않게(§7.1).
@@ -962,6 +967,14 @@ pub fn pm_create_task(p: &mut PmProject, draft: &PmTaskDraft, actor: PmActor, no
         return Err(pm_already_exists(text_pm::task_exists(&p.id, &draft.id)));
     }
     let title = pm_trimmed_title(&p.id, &draft.id, &draft.title)?;
+    for d in [&draft.start_date, &draft.due_date].into_iter().flatten() {
+        pm_validate_date(d)?;
+    }
+    if let (Some(s), Some(d)) = (&draft.start_date, &draft.due_date) {
+        if s > d {
+            return Err(pm_bad_input(text_pm::start_after_due(&p.id, &draft.id)));
+        }
+    }
     let parent_status = match &draft.parent_id {
         Some(pid) => {
             let parent = &p.tasks[pm_task_index(p, pid)?];
@@ -994,6 +1007,8 @@ pub fn pm_create_task(p: &mut PmProject, draft: &PmTaskDraft, actor: PmActor, no
         parent_id: draft.parent_id.clone(),
         title,
         status_id,
+        start_date: draft.start_date.clone(),
+        due_date: draft.due_date.clone(),
         created_at: now.to_string(),
         updated_at: now.to_string(),
         closed_at: is_done.then(|| now.to_string()),
@@ -1417,6 +1432,15 @@ pub fn pm_delete_view(p: &mut PmProject, view_id: &str) -> Result<Vec<PmActivity
     Ok(Vec::new())
 }
 
+pub fn pm_reorder_views(p: &mut PmProject, view_ids: &[String]) -> Result<Vec<PmActivity>, IpcError> {
+    let unique: HashSet<&str> = view_ids.iter().map(String::as_str).collect();
+    if view_ids.len() != p.views.len() || unique.len() != view_ids.len() || !p.views.iter().all(|v| unique.contains(v.id.as_str())) {
+        return Err(pm_bad_input(text_pm::view_order_mismatch(&p.id)));
+    }
+    p.views.sort_by_key(|v| view_ids.iter().position(|id| *id == v.id));
+    Ok(Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,7 +1456,14 @@ mod tests {
     }
 
     fn draft(id: &str, parent: Option<&str>) -> PmTaskDraft {
-        PmTaskDraft { id: id.into(), title: format!("작업 {id}"), parent_id: parent.map(str::to_string), status_id: None }
+        PmTaskDraft {
+            id: id.into(),
+            title: format!("작업 {id}"),
+            parent_id: parent.map(str::to_string),
+            status_id: None,
+            start_date: None,
+            due_date: None,
+        }
     }
 
     /// 새 프로젝트 + 작업들을 디스크에 만든다. 작업은 (id, 부모) 순서대로.
@@ -1578,6 +1609,46 @@ mod tests {
         assert!(change(&dir, &["t1"], vec![PmTaskChange::StartDate(Some("2026-02-30".into()))]).is_err());
         assert!(change(&dir, &["t1"], vec![PmTaskChange::StartDate(Some("2026-1-05".into()))]).is_err());
         assert_eq!(task(&load(&dir), "t1").start_date, None);
+    }
+
+    #[test]
+    fn pm_create_task_with_dates_is_one_save() {
+        let (_tmp, dir) = setup(&[]);
+        let rev = load(&dir).rev;
+        let create = |d: PmTaskDraft| pm_mutate_project_at(&dir, "p1", utc(NOW), |p, now| pm_create_task(p, &d, PmActor::User, now));
+        let dated = |id: &str, s: Option<&str>, d: Option<&str>| PmTaskDraft {
+            start_date: s.map(str::to_string),
+            due_date: d.map(str::to_string),
+            ..draft(id, None)
+        };
+
+        create(dated("t1", Some("2026-12-01"), Some("2026-12-10"))).unwrap();
+        let p = load(&dir);
+        assert_eq!(p.rev, rev + 1);
+        let t = task(&p, "t1");
+        assert_eq!((t.start_date.as_deref(), t.due_date.as_deref()), (Some("2026-12-01"), Some("2026-12-10")));
+        let acts = pm_read_task_activity(&dir, "p1", "t1").unwrap();
+        assert_eq!(acts.iter().map(|a| (a.kind, a.field.as_deref())).collect::<Vec<_>>(), vec![(PmActivityKind::Created, None)]);
+
+        // 거절되면 작업이 생기지 않는다(번호도 소모되지 않는다).
+        let before = std::fs::read(pm_project_path(&dir, "p1").unwrap()).unwrap();
+        for bad in [dated("t2", None, Some("2026-1-05")), dated("t2", Some("2026-02-30"), None)] {
+            let err = create(bad).unwrap_err();
+            assert!(err.message.contains("2026-"), "{}", err.message);
+        }
+        let err = create(dated("t2", Some("2026-12-11"), Some("2026-12-10"))).unwrap_err();
+        assert!(err.message.contains("t2"), "{}", err.message);
+        assert_eq!(std::fs::read(pm_project_path(&dir, "p1").unwrap()).unwrap(), before);
+        assert!(load(&dir).tasks.iter().all(|t| t.id != "t2"));
+
+        // 날짜 키가 없는 기존 초안(JSON)도 그대로 받는다.
+        let old: PmTaskDraft = serde_json::from_str(r#"{"id":"t3","title":"옛 초안","parentId":null,"statusId":null}"#).unwrap();
+        create(old).unwrap();
+        let t = task(&load(&dir), "t3").clone();
+        assert_eq!((t.start_date, t.due_date, t.seq), (None, None, 2));
+        let only_due: PmTaskDraft = serde_json::from_str(r#"{"id":"t4","title":"마감만","parentId":null,"statusId":null,"dueDate":"2026-12-24"}"#).unwrap();
+        create(only_due).unwrap();
+        assert_eq!(task(&load(&dir), "t4").due_date.as_deref(), Some("2026-12-24"));
     }
 
     #[test]
@@ -1807,7 +1878,8 @@ mod tests {
         pm_mutate_project_at(&dir, "p1", utc(NOW), |p, now| {
             for i in 0..2000 {
                 let parent = (i % 5 != 0).then(|| format!("t{}", i - i % 5));
-                pm_create_task(p, &PmTaskDraft { id: format!("t{i}"), title: format!("작업 제목 {i}"), parent_id: parent, status_id: None }, PmActor::User, now)?;
+                let d = PmTaskDraft { title: format!("작업 제목 {i}"), ..draft(&format!("t{i}"), parent.as_deref()) };
+                pm_create_task(p, &d, PmActor::User, now)?;
                 p.tasks[i].description = "설명 ".repeat(60);
                 p.tasks[i].due_date = Some("2026-12-31".into());
             }
@@ -1853,6 +1925,25 @@ mod tests {
         let p = del(&first).unwrap();
         assert_eq!(p.views.len(), 1);
         assert_eq!(p.views[0].id, "v2");
+    }
+
+    #[test]
+    fn pm_view_reorder_accepts_only_permutations() {
+        let (_tmp, dir) = setup(&[]);
+        let first = load(&dir).views[0].id.clone();
+        pm_mutate_project_at(&dir, "p1", utc(NOW), |p, _| pm_save_view(p, &view("v2", "B"))).unwrap();
+        pm_mutate_project_at(&dir, "p1", utc(NOW), |p, _| pm_save_view(p, &view("v3", "C"))).unwrap();
+        let reorder = |order: &[&str]| pm_mutate_project_at(&dir, "p1", utc(NOW), |p, _| pm_reorder_views(p, &ids(order))).map(|(p, _)| p);
+        let order = |p: &PmProject| p.views.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+        let p = reorder(&["v3", &first, "v2"]).unwrap();
+        assert_eq!(order(&p), ids(&["v3", &first, "v2"]));
+        assert_eq!(load(&dir), p);
+        for bad in [vec!["v3", "v2"], vec!["v3", &first, "nope"], vec!["v3", "v3", "v2"], vec!["v3", &first, "v2", "v2"]] {
+            let err = reorder(&bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Io, "{bad:?}");
+            assert!(err.message.contains("p1"), "{bad:?}");
+        }
+        assert_eq!(order(&load(&dir)), ids(&["v3", &first, "v2"]));
     }
 
     #[test]

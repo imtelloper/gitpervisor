@@ -6,20 +6,26 @@ import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, ipc } from "../../lib/ipc";
 import { pmShortDateTime, pmTodayLocal } from "../../lib/pm-dates";
 import {
-  PM_TABLE_COLUMNS,
   pmCommonLabelIds,
   pmLabelBatches,
   pmParseEstimate,
+  pmTableClampWidth,
+  pmTableColumnWidth,
   pmTableCsv,
   pmTableEditable,
+  pmTableIsOptionalColumn,
   pmTableMove,
   pmTableNextSort,
   pmTableRange,
   pmTableRows,
+  pmTableSetColumnWidth,
   pmTableSortField,
+  pmTableVisibleColumns,
   type PmTableCell,
   type PmTableColumn,
   type PmTableKey,
+  type PmTableOptionalColumn,
+  type PmTableViewColumns,
 } from "../../lib/pm-table";
 import type { PmProject, PmTask, PmTaskChange, PmView } from "../../lib/pm-types";
 import { PM_PRIORITIES } from "../../lib/pm-view-engine";
@@ -31,6 +37,7 @@ import {
   PmDateField,
   PmMenu,
   PmMenuItem,
+  pmPointerDrag,
   PmPriorityPicker,
   pmPriorityClass,
   PmStatusBadge,
@@ -41,7 +48,7 @@ import { PmAssigneeChips, PmLabelPicker, PmTagChips, type PmLabelKind } from "./
 import { PmQuickAddField } from "./PmQuickAdd";
 import { PmInlineTitle } from "./PmTaskRow";
 
-/** 열 폭(px). 제목만 남는 폭을 다 가진다 — 좁으면 표가 가로로 스크롤된다(제목 최소 TITLE_MIN_PX). */
+/** 기본 열 폭(px). 제목만 남는 폭을 다 가진다 — 좁으면 표가 가로로 스크롤된다(제목 최소 TITLE_MIN_PX). */
 const PM_TABLE_WIDTH: Record<Exclude<PmTableColumn, "title">, number> = {
   select: 32,
   index: 44,
@@ -56,8 +63,20 @@ const PM_TABLE_WIDTH: Record<Exclude<PmTableColumn, "title">, number> = {
   updatedAt: 100,
 };
 const TITLE_MIN_PX = 240;
-const PM_TABLE_MIN_PX = Object.values(PM_TABLE_WIDTH).reduce((a, b) => a + b, TITLE_MIN_PX);
-const TITLE_COL = PM_TABLE_COLUMNS.indexOf("title");
+// ☐ · # · 번호 · 제목은 늘 맨 앞 넷이라 보이는 열에서도 제목 자리가 같다.
+const TITLE_COL = 3;
+
+/** 그릴 폭 — 끄는 중이면 미리보기, 아니면 저장된 폭, 없으면 기본 폭. 제목은 undefined(남는 폭). */
+function pmTableColPx(
+  col: PmTableColumn,
+  columns: PmTableViewColumns,
+  preview: { col: PmTableOptionalColumn; width: number } | null,
+): number | undefined {
+  if (col === "title") return undefined;
+  if (!pmTableIsOptionalColumn(col)) return PM_TABLE_WIDTH[col];
+  if (preview?.col === col) return preview.width;
+  return pmTableColumnWidth(columns, col) ?? PM_TABLE_WIDTH[col];
+}
 
 type PmTablePopup =
   | { kind: "status"; at: PmMenuAt; taskIds: string[] }
@@ -85,10 +104,12 @@ function pmTableKeyOf(key: string, shift: boolean): PmTableKey | null {
 /** 툴바 [내보내기] — 지금 보이는 줄을 CSV 로. 저장 대화상자 + 쓰기는 ERD 내보내기와 같은 커맨드(새 IPC 없음). */
 export async function pmExportTableCsv(project: PmProject, view: PmView, search: string, msg: Messages): Promise<void> {
   const today = pmTodayLocal();
-  const csv = pmTableCsv(pmTableRows(project, view.config, search, today), project, {
-    headers: msg.pm.table.columns,
-    priorityNames: msg.pm.fields.priorityNames,
-  });
+  const csv = pmTableCsv(
+    pmTableRows(project, view.config, search, today),
+    project,
+    { headers: msg.pm.table.columns, priorityNames: msg.pm.fields.priorityNames },
+    pmTableVisibleColumns(view.config.columns),
+  );
   try {
     const path = await ipc.pmExportCsv(`${project.key}-${today}.csv`, csv);
     if (path) useUi.getState().pushToast("success", msg.pm.table.exported(path));
@@ -117,14 +138,41 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
   const rootRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLTableElement>(null);
   const quickRef = useRef<HTMLDivElement>(null);
-  const [active, setActive] = useState<PmTableCell>({ row: 0, col: TITLE_COL });
+  // 칸은 번호가 아니라 열 이름으로 기억한다 — 열을 켜고 끄면 같은 번호가 다른 열을 가리킨다.
+  const [active, setActive] = useState<{ row: number; field: PmTableColumn }>({ row: 0, field: "title" });
   const [editingTitle, setEditingTitle] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const anchor = useRef<string | null>(null);
   const [popup, setPopup] = useState<PmTablePopup | null>(null);
   const closePopup = () => setPopup(null);
+  const visible = useMemo(() => pmTableVisibleColumns(config.columns), [config.columns]);
+  // 열 폭 끌기의 미리보기 — 놓을 때 한 번만 저장한다(끄는 동안 매번 저장하면 파일 쓰기가 줄을 선다).
+  const [resizePreview, setResizePreview] = useState<{ col: PmTableOptionalColumn; width: number } | null>(null);
+  const colPx = (col: PmTableColumn) => pmTableColPx(col, config.columns, resizePreview);
+  const tableMinPx = visible.reduce((sum, col) => sum + (colPx(col) ?? TITLE_MIN_PX), 0);
 
-  const act = rows.length === 0 ? null : { row: Math.min(active.row, rows.length - 1), col: active.col };
+  const startResize = (col: PmTableOptionalColumn) => (e: React.PointerEvent<HTMLDivElement>) => {
+    const sx = e.clientX;
+    const start = colPx(col) ?? PM_TABLE_WIDTH[col];
+    let last = start;
+    pmPointerDrag(e, {
+      onStart: () => setResizePreview({ col, width: start }),
+      onMove: (ev) => {
+        last = pmTableClampWidth(start + ev.clientX - sx);
+        setResizePreview({ col, width: last });
+      },
+      onEnd: () => {
+        setResizePreview(null);
+        if (last === start) return;
+        void actions.saveView(project.id, { ...view, config: { ...config, columns: pmTableSetColumnWidth(config.columns, col, last) } });
+      },
+      onCancel: () => setResizePreview(null),
+    });
+  };
+
+  // 활성 열을 숨기면 늘 보이는 제목으로 간다.
+  const activeCol = visible.indexOf(active.field);
+  const act = rows.length === 0 ? null : { row: Math.min(active.row, rows.length - 1), col: activeCol >= 0 ? activeCol : TITLE_COL };
   const cellId = (row: number, col: number) => `${baseId}-c${row}-${col}`;
   const selectedTasks = rows.filter((r) => selected.has(r.id));
   const allSelected = rows.length > 0 && selectedTasks.length === rows.length;
@@ -159,8 +207,8 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
   /** Enter · F2 · Space — 제목은 인라인 입력, 고르기 칸은 체크, 그 밖은 셀 안 버튼(편집기 · 상세 열기)을 누른다. */
   const activate = (cell: PmTableCell, key: string): boolean => {
     const task = rows[cell.row];
-    const col = PM_TABLE_COLUMNS[cell.col];
-    if (!task) return false;
+    const col = visible[cell.col];
+    if (!task || !col) return false;
     if (col === "select") {
       if (key !== " " && key !== "Enter") return false;
       toggleRow(task.id, false);
@@ -181,14 +229,14 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
     if (act === null) return false;
     const move = pmTableKeyOf(key, shift);
     if (move) {
-      const next = pmTableMove(act, move, rows.length, PM_TABLE_COLUMNS.length);
+      const next = pmTableMove(act, move, rows.length, visible.length);
       if (next === null) {
         // 마지막 셀의 Tab: 표 바로 뒤가 아니라 표 안의 첫 버튼으로 가 버린다(DOM 순서) — 빠른 추가로 보낸다.
         if (move !== "Tab") return false;
         quickRef.current?.querySelector<HTMLElement>("button, input")?.focus();
         return true;
       }
-      setActive(next);
+      setActive({ row: next.row, field: visible[next.col] ?? "title" });
       gridRef.current?.focus({ preventScroll: true });
       return true;
     }
@@ -363,7 +411,9 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
       {selectedTasks.length > 0 && (
         <div data-gpv="pm-table-bulk" className="flex h-9 shrink-0 items-center gap-1 border-b border-edge bg-panel px-3 text-[12px]">
           <span className="mr-2 font-semibold text-fg">{t.selectedCount(selectedTasks.length)}</span>
-          <PmBulkButton onClick={openBulk((at) => ({ kind: "status", at, taskIds: bulkIds }))}>{msg.pm.fields.status}</PmBulkButton>
+          <PmBulkButton data-gpv="pm-table-bulk-status" onClick={openBulk((at) => ({ kind: "status", at, taskIds: bulkIds }))}>
+            {msg.pm.fields.status}
+          </PmBulkButton>
           <PmBulkButton onClick={openBulk((at) => ({ kind: "priority", at, taskIds: bulkIds }))}>
             <Flag size={13} /> {msg.pm.fields.priority}
           </PmBulkButton>
@@ -415,22 +465,24 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
             if (handleKey(e.key, e.shiftKey, target === e.currentTarget)) e.preventDefault();
           }}
           className="w-full table-fixed border-separate border-spacing-0 text-[12px] outline-none"
-          style={{ minWidth: PM_TABLE_MIN_PX }}
+          style={{ minWidth: tableMinPx }}
         >
           <colgroup>
-            {PM_TABLE_COLUMNS.map((col) => (
-              <col key={col} style={col === "title" ? undefined : { width: PM_TABLE_WIDTH[col] }} />
-            ))}
+            {visible.map((col) => {
+              const px = colPx(col);
+              return <col key={col} style={px === undefined ? undefined : { width: px }} />;
+            })}
           </colgroup>
           <thead>
             <tr>
-              {PM_TABLE_COLUMNS.map((col) => {
+              {visible.map((col) => {
                 const field = pmTableSortField(col);
                 const dir = field !== null && sort?.field === field ? sort.dir : null;
                 return (
                   <th
                     key={col}
                     scope="col"
+                    data-pm-field={col}
                     aria-sort={dir === "asc" ? "ascending" : dir === "desc" ? "descending" : undefined}
                     className="sticky top-0 z-[1] h-8 border-r border-b border-edge bg-base px-1.5 text-left text-[11px] font-semibold text-fg-dim"
                   >
@@ -454,6 +506,17 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
                         {dir && <span>{dir === "desc" ? "↓" : "↑"}</span>}
                       </button>
                     )}
+                    {/* 정렬 버튼의 형제라 그냥 눌러도 정렬되지 않고, 끈 뒤의 click 은 pmPointerDrag 가 삼킨다. 폭 초기화는 [열] 메뉴. */}
+                    {pmTableIsOptionalColumn(col) && (
+                      <div
+                        data-gpv="pm-table-col-resize"
+                        data-pm-field={col}
+                        aria-hidden
+                        title={t.resizeHint}
+                        onPointerDown={startResize(col)}
+                        className="absolute top-0 right-0 h-full w-1.5 cursor-col-resize hover:bg-accent/50"
+                      />
+                    )}
                   </th>
                 );
               })}
@@ -470,14 +533,14 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
                   aria-selected={sel}
                   className={sel ? "bg-selection" : "hover:bg-raised/60"}
                 >
-                  {PM_TABLE_COLUMNS.map((col, c) => (
+                  {visible.map((col, c) => (
                     <td
                       key={col}
                       id={cellId(r, c)}
                       role="gridcell"
                       data-gpv="pm-table-cell"
                       data-pm-field={col}
-                      onMouseDown={() => setActive({ row: r, col: c })}
+                      onMouseDown={() => setActive({ row: r, field: col })}
                       onDoubleClick={col === "title" ? () => setEditingTitle(task.id) : undefined}
                       className={`h-8 scroll-mt-8 overflow-hidden border-r border-b border-edge/50 px-1.5 ${
                         act?.row === r && act.col === c ? "ring-1 ring-accent ring-inset" : ""
@@ -494,7 +557,7 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
         <div
           ref={quickRef}
           className="flex h-8 items-center border-b border-edge/50 px-3"
-          style={{ minWidth: PM_TABLE_MIN_PX }}
+          style={{ minWidth: tableMinPx }}
         >
           <PmQuickAddField project={project} groupBy={null} groupKey={null} first />
         </div>
@@ -582,14 +645,17 @@ function PmBulkButton({
   danger,
   title,
   children,
+  "data-gpv": dataGpv,
 }: {
   onClick: (e: React.MouseEvent<HTMLElement>) => void;
   danger?: boolean;
   title?: string;
   children: React.ReactNode;
+  "data-gpv"?: string;
 }) {
   return (
     <button
+      data-gpv={dataGpv}
       onClick={onClick}
       title={title}
       className={`flex items-center gap-1 rounded px-2 py-1 hover:bg-raised ${

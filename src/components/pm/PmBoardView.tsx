@@ -58,6 +58,11 @@ export function PmBoardView({ project, view }: { project: PmProject; view: PmVie
   const startDrag = (e: React.PointerEvent, card: PmBoardCard, fromKey: string) => {
     let target: PmDropTarget | null = null;
     const label = `${project.key}-${card.task.seq} ${card.task.title}`;
+    const clear = () => {
+      ghostRef.current?.update(null);
+      setHint(null);
+      setDraggingKey(null);
+    };
     pmPointerDrag(e, {
       onStart: () => setDraggingKey(card.key),
       onMove: (ev) => {
@@ -86,12 +91,11 @@ export function PmBoardView({ project, view }: { project: PmProject; view: PmVie
         });
       },
       onEnd: () => {
-        ghostRef.current?.update(null);
-        setHint(null);
-        setDraggingKey(null);
+        clear();
         if (!target) return;
         pmRunDropPlan(actions, project.id, card.task.id, pmDropPlan(project, groupBy, sorted, card.task, fromKey, target));
       },
+      onCancel: clear,
     });
   };
 

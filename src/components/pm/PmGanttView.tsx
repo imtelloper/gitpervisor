@@ -134,6 +134,7 @@ export function PmGanttView({ project, tasks, view }: { project: PmProject; task
         const changes = pmDateDragChanges(task, part, delta);
         if (changes.length > 0) void actions.changeTasks(project.id, [task.id], changes);
       },
+      onCancel: () => setPreview(null),
     });
   };
   const openMenu = (e: React.MouseEvent, task: PmTask) => {
@@ -345,6 +346,8 @@ export function PmGanttView({ project, tasks, view }: { project: PmProject; task
                     <path
                       key={`${l.fromId}>${l.toId}`}
                       data-gpv="pm-gantt-link"
+                      data-pm-from={l.fromId}
+                      data-pm-to={l.toId}
                       data-pm-violated={violated ? "1" : undefined}
                       d={pmLinkPath(
                         xOf(a.end) + dayPx,

@@ -1785,6 +1785,7 @@ pub fn run() {
             commands::pm::pm_save_view,
             commands::pm::pm_delete_view,
             commands::pm::pm_export_csv,
+            commands::pm::pm_reorder_views,
             notifications::notify_set_secret,
             notifications::notify_has_secret,
             notifications::notify_external,

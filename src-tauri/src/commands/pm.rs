@@ -242,6 +242,11 @@ pub fn pm_delete_view(app: AppHandle, window: tauri::Window, project_id: String,
     pm_mutate(&app, PmActor::User, window.label(), &project_id, |p, _actor, _now| super::pm_store::pm_delete_view(p, &view_id))
 }
 
+#[tauri::command(async)]
+pub fn pm_reorder_views(app: AppHandle, window: tauri::Window, project_id: String, view_ids: Vec<String>) -> Result<PmProject, IpcError> {
+    pm_mutate(&app, PmActor::User, window.label(), &project_id, |p, _actor, _now| super::pm_store::pm_reorder_views(p, &view_ids))
+}
+
 // ───────────────────────── 내보내기 ─────────────────────────
 
 /// 표 뷰의 CSV 를 파일로 — 저장 대화상자를 Rust 가 띄우고 고른 경로에 쓴다. 경로는 프런트에서 받지 않는다(보안 경계).

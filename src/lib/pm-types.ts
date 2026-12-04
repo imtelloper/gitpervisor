@@ -141,6 +141,9 @@ export interface PmTaskDraft {
   parentId: string | null;
   /** null = 하위 작업이면 부모와 같은 상태, 아니면 첫 "todo" 상태 */
   statusId: string | null;
+  /** 날짜와 함께 만들기(캘린더 빈 칸) — 저장 한 번 · 이력 "created" 한 줄 */
+  startDate?: string | null;
+  dueDate?: string | null;
 }
 
 /** 작업 변경 한 갈래 = 이력 한 줄. Rust `PmTaskChange`(tag = "field", content = "value"). */

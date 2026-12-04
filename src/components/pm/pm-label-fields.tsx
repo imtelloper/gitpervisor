@@ -1,5 +1,5 @@
-import { Check, Pencil, Plus, Trash2 } from "lucide-react";
-import { useRef, useState } from "react";
+import { Check, Palette, Pencil, Plus, Trash2 } from "lucide-react";
+import { Fragment, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import type { PmLabel, PmProject } from "../../lib/pm-types";
@@ -83,9 +83,9 @@ const hasName = (labels: PmLabel[], name: string, except?: string) =>
   labels.some((l) => l.id !== except && l.name.toLowerCase() === name.toLowerCase());
 
 /**
- * 이름표 고르기 메뉴 — 검색 · 체크 목록 · 만들기 · 이름 바꾸기 · 삭제.
+ * 이름표 고르기 메뉴 — 검색 · 체크 목록 · 만들기 · 이름 바꾸기 · 색 바꾸기 · 삭제.
  * 항목을 눌러도 메뉴는 열려 있다(여러 개를 연달아 고른다). Esc 는 PmMenu 가 캡처 단계에서 먹으므로
- * 이름 바꾸는 중이면 그 onClose 가 바꾸기만 접는다(안쪽부터 닫기).
+ * 이름 바꾸는 중이거나 색 줄이 펼쳐져 있으면 그 onClose 가 그것만 접는다(안쪽부터 닫기).
  */
 export function PmLabelPicker({
   kind,
@@ -106,6 +106,7 @@ export function PmLabelPicker({
   const actions = usePmActions();
   const [query, setQuery] = useState("");
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const [coloring, setColoring] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const busy = useRef(false);
 
@@ -146,6 +147,13 @@ export function PmLabelPicker({
     }
   };
 
+  const recolor = (l: PmLabel, color: string) => {
+    if (l.color === color) return;
+    void actions.updateProject(project.id, [
+      { field: kind, value: labels.map((x) => (x.id === l.id ? { ...x, color } : x)) },
+    ]);
+  };
+
   const remove = (l: PmLabel) =>
     useUi.getState().askConfirm({
       title: msg.deleteTitle[kind],
@@ -160,10 +168,13 @@ export function PmLabelPicker({
     <PmMenu
       at={at}
       onClose={() => {
-        if (renaming) {
+        // 지워졌거나 검색어에 걸러진 줄의 입력 · 색 줄은 화면에 없다 — 그걸 접는 데 Esc 를 쓰지 않는다.
+        const isShown = (id: string) => shown.some((l) => l.id === id);
+        if (renaming && isShown(renaming.id)) {
           setRenaming(null);
           setError(null);
-        } else onClose();
+        } else if (coloring && isShown(coloring)) setColoring(null);
+        else onClose();
       }}
     >
       <div className="w-56 px-2 pb-1">
@@ -186,7 +197,7 @@ export function PmLabelPicker({
         {shown.map((l) => {
           const on = selected.includes(l.id);
           return renaming?.id === l.id ? (
-            <div key={l.id} className="px-3 py-1">
+            <div key={l.id} data-pm-label-id={l.id} className="px-3 py-1">
               <input
                 autoFocus
                 value={renaming.name}
@@ -206,37 +217,65 @@ export function PmLabelPicker({
               {error && <div className="pt-0.5 text-[11px] text-danger">{error}</div>}
             </div>
           ) : (
-            <div key={l.id} className="group flex items-center hover:bg-raised">
-              <button
-                role="menuitemcheckbox"
-                aria-checked={on}
-                onClick={() => toggle(l.id)}
-                className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 pl-3 text-left text-fg-muted group-hover:text-fg"
-              >
-                <span className="flex w-3 shrink-0 justify-center">{on && <Check size={12} className="text-accent" />}</span>
-                <span className="size-2.5 shrink-0 rounded-full" style={{ background: l.color }} />
-                <span className="truncate">{l.name}</span>
-              </button>
-              <button
-                onClick={() => {
-                  setRenaming({ id: l.id, name: l.name });
-                  setError(null);
-                }}
-                title={msg.rename}
-                aria-label={msg.rename}
-                className="shrink-0 rounded p-1 text-fg-dim opacity-0 hover:text-fg group-hover:opacity-100 focus:opacity-100"
-              >
-                <Pencil size={12} />
-              </button>
-              <button
-                onClick={() => remove(l)}
-                title={msg.delete}
-                aria-label={msg.delete}
-                className="mr-2 shrink-0 rounded p-1 text-fg-dim opacity-0 hover:text-danger group-hover:opacity-100 focus:opacity-100"
-              >
-                <Trash2 size={12} />
-              </button>
-            </div>
+            <Fragment key={l.id}>
+              <div data-pm-label-id={l.id} className="group flex items-center hover:bg-raised">
+                <button
+                  role="menuitemcheckbox"
+                  aria-checked={on}
+                  onClick={() => toggle(l.id)}
+                  className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 pl-3 text-left text-fg-muted group-hover:text-fg"
+                >
+                  <span className="flex w-3 shrink-0 justify-center">{on && <Check size={12} className="text-accent" />}</span>
+                  <span className="size-2.5 shrink-0 rounded-full" style={{ background: l.color }} />
+                  <span className="truncate">{l.name}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setRenaming({ id: l.id, name: l.name });
+                    setError(null);
+                  }}
+                  title={msg.rename}
+                  aria-label={msg.rename}
+                  className="shrink-0 rounded p-1 text-fg-dim opacity-0 hover:text-fg group-hover:opacity-100 focus:opacity-100"
+                >
+                  <Pencil size={12} />
+                </button>
+                <button
+                  onClick={() => setColoring(coloring === l.id ? null : l.id)}
+                  title={msg.color}
+                  aria-label={msg.color}
+                  aria-expanded={coloring === l.id}
+                  className={`shrink-0 rounded p-1 text-fg-dim hover:text-fg group-hover:opacity-100 focus:opacity-100 ${coloring === l.id ? "text-fg opacity-100" : "opacity-0"}`}
+                >
+                  <Palette size={12} />
+                </button>
+                <button
+                  onClick={() => remove(l)}
+                  title={msg.delete}
+                  aria-label={msg.delete}
+                  className="mr-2 shrink-0 rounded p-1 text-fg-dim opacity-0 hover:text-danger group-hover:opacity-100 focus:opacity-100"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+              {coloring === l.id && (
+                <div className="flex items-center gap-1.5 py-1.5 pr-3 pl-8">
+                  {PM_PROJECT_COLORS.map((c) => (
+                    <button
+                      key={c}
+                      data-gpv="pm-label-color"
+                      data-pm-color={c}
+                      aria-pressed={c === l.color}
+                      onClick={() => recolor(l, c)}
+                      title={msg.colorTitle(c)}
+                      aria-label={msg.colorTitle(c)}
+                      className={`size-3.5 rounded-full ${c === l.color ? "ring-2 ring-fg" : "hover:ring-2 hover:ring-edge"}`}
+                      style={{ background: c }}
+                    />
+                  ))}
+                </div>
+              )}
+            </Fragment>
           );
         })}
         {shown.length === 0 && !canCreate && <div className="px-3 py-1.5 text-fg-dim">{msg.empty[kind]}</div>}

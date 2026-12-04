@@ -9,6 +9,7 @@ import {
   pmApplyDeleteTasks,
   pmApplyDeleteView,
   pmApplyMoveTasks,
+  pmApplyReorderViews,
   pmApplyRestoreTasks,
   pmApplySaveView,
   pmApplyTaskChanges,
@@ -244,6 +245,19 @@ test("낙관적 적용은 원본을 바꾸지 않는다", () => {
   assert.equal(created.nextSeq, 11);
   assert.deepEqual(deleted.tasks.filter((t) => t.deletedAt).map((t) => t.id), ["a", "a1"]);
   assert.ok(restored.tasks.every((t) => t.deletedAt === null));
+});
+
+test("작업 생성 — 초안의 날짜를 그대로 싣고, 없으면 null", () => {
+  const p = project([task("a", "todo")]);
+  const dated = pmApplyCreateTask(p, { id: "n", title: "new", parentId: null, statusId: null, dueDate: "2026-12-24" }, NOW);
+  const n = dated.tasks.at(-1);
+  assert.equal(n?.id, "n");
+  assert.equal(n?.dueDate, "2026-12-24");
+  assert.equal(n?.startDate, null);
+  const both = pmApplyCreateTask(p, { id: "m", title: "m", parentId: null, statusId: null, startDate: "2026-12-01", dueDate: "2026-12-03" }, NOW);
+  assert.deepEqual([both.tasks.at(-1)?.startDate, both.tasks.at(-1)?.dueDate], ["2026-12-01", "2026-12-03"]);
+  const plain = pmApplyCreateTask(p, { id: "o", title: "o", parentId: null, statusId: null }, NOW);
+  assert.deepEqual([plain.tasks.at(-1)?.startDate, plain.tasks.at(-1)?.dueDate], [null, null]);
 });
 
 // ───────── 2단계: 필터 · 정렬 · 그룹 · 보드 · 드롭 · 뷰 ─────────
@@ -503,4 +517,13 @@ test("뷰 — 새 이름은 겹치면 번호, 저장은 제자리 교체 · 없�
   const one = pmApplyDeleteView(p, "v1");
   assert.deepEqual(one.views.map((x) => x.id), ["v2"]);
   assert.equal(pmApplyDeleteView(one, "v2").views.length, 1);
+});
+
+test("뷰 순서 — 지금 뷰 id 의 순열일 때만 재배열, 아니면 그대로", () => {
+  const v = (id: string) => ({ id, name: id, kind: "list" as const, config: cfg() });
+  const p = { ...project([]), views: [v("v1"), v("v2"), v("v3")] };
+  assert.deepEqual(pmApplyReorderViews(p, ["v3", "v1", "v2"]).views.map((x) => x.id), ["v3", "v1", "v2"]);
+  for (const bad of [["v3", "v1"], ["v3", "v1", "nope"], ["v3", "v3", "v1"], ["v3", "v1", "v2", "v2"]]) {
+    assert.equal(pmApplyReorderViews(p, bad), p, bad.join(","));
+  }
 });

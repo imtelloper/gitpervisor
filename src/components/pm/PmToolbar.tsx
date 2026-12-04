@@ -1,8 +1,14 @@
-import { ArrowDownUp, Check, Download, Filter, Layers, ListTree, Plus, Search } from "lucide-react";
+import { ArrowDownUp, Check, Columns3, Download, Filter, Layers, ListTree, Plus, Search } from "lucide-react";
 import { useState } from "react";
 
 import type { Messages } from "../../i18n/messages";
 import { useMessages } from "../../i18n/ui-language";
+import {
+  PM_TABLE_COLUMNS,
+  PM_TABLE_OPTIONAL_COLUMNS,
+  pmTableToggleColumn,
+  pmTableVisibleColumns,
+} from "../../lib/pm-table";
 import type { PmFieldKey, PmProject, PmView, PmViewConfig } from "../../lib/pm-types";
 import {
   PM_NONE_KEY,
@@ -49,7 +55,7 @@ function pmSortFieldName(msg: Messages, field: PmFieldKey): string {
   }
 }
 
-type PmToolbarMenu = "group" | "subtasks" | "sort" | "filter";
+type PmToolbarMenu = "group" | "subtasks" | "sort" | "filter" | "columns";
 
 /**
  * 뷰 탭 아래 한 줄 — 그룹 · 하위 작업 · 정렬 · 필터 · 완료 표시 · 검색 · [+ 작업](설계 §4.2).
@@ -87,12 +93,13 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
     const cur = form[field];
     setForm({ ...form, [field]: cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value] });
   };
+  const tableColumns = pmTableVisibleColumns(config.columns);
 
   return (
     <div data-gpv="pm-toolbar" className="flex h-9 shrink-0 items-center gap-1 border-b border-edge px-3">
       {!calendar && !gantt && !table && (
         <>
-          <PmToolbarButton onClick={open("group")} changed={groupBy !== "status"}>
+          <PmToolbarButton data-gpv="pm-group-button" onClick={open("group")} changed={groupBy !== "status"}>
             <Layers size={13} /> {groupBy !== "status" ? t.groupValue(groupName) : t.group}
           </PmToolbarButton>
           <PmToolbarButton onClick={open("subtasks")} changed={config.subtasks !== "nested"}>
@@ -102,7 +109,7 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
         </>
       )}
       {!calendar && (
-        <PmToolbarButton onClick={open("sort")} changed={sortKey !== undefined} title={t.sortHint}>
+        <PmToolbarButton data-gpv="pm-sort-button" onClick={open("sort")} changed={sortKey !== undefined} title={t.sortHint}>
           <ArrowDownUp size={13} />
           {sortKey ? t.sortValue(pmSortFieldName(msg, sortKey.field), sortKey.dir === "desc") : t.sort}
         </PmToolbarButton>
@@ -145,6 +152,16 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
           className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-fg-dim"
         />
       </label>
+      {table && (
+        <PmToolbarButton
+          data-gpv="pm-table-columns"
+          onClick={open("columns")}
+          changed={tableColumns.length < PM_TABLE_COLUMNS.length}
+          title={msg.pm.table.columnsMenuTitle}
+        >
+          <Columns3 size={13} /> {msg.pm.table.columnsMenu}
+        </PmToolbarButton>
+      )}
       {table && (
         <PmToolbarButton
           data-gpv="pm-table-export"
@@ -293,6 +310,33 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
           >
             {t.filterClear}
           </PmMenuItem>
+        </PmMenu>
+      )}
+      {menu?.kind === "columns" && (
+        <PmMenu at={menu.at} onClose={close}>
+          {/* PmMenuItem 은 data 속성을 안 받아 감싼다 — e2e 가 [data-pm-field] button 으로 찾는다. */}
+          {PM_TABLE_OPTIONAL_COLUMNS.map((f) => (
+            <div key={f} data-pm-field={f}>
+              <PmMenuItem
+                checked={tableColumns.includes(f)}
+                onClick={() => update({ columns: pmTableToggleColumn(config.columns, f) })}
+              >
+                {msg.pm.table.columns[f]}
+              </PmMenuItem>
+            </div>
+          ))}
+          <div className="my-1 border-t border-edge" />
+          <div data-gpv="pm-table-columns-reset">
+            <PmMenuItem
+              disabled={config.columns.every((c) => c.width === null)}
+              onClick={() => {
+                close();
+                update({ columns: config.columns.map((c) => ({ ...c, width: null })) });
+              }}
+            >
+              {msg.pm.table.resetColumnWidths}
+            </PmMenuItem>
+          </div>
         </PmMenu>
       )}
     </div>

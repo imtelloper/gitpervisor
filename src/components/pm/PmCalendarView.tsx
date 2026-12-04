@@ -144,12 +144,17 @@ export function PmCalendarView({ project, tasks, view }: { project: PmProject; t
         const changes = pmDateDragChanges(task, part, delta);
         if (changes.length > 0) void actions.changeTasks(project.id, [task.id], changes);
       },
+      onCancel: () => setDrag(null),
     });
   };
 
   const startSideDrag = (e: React.PointerEvent, task: PmTask) => {
     let day: string | null = null;
     const label = `${project.key}-${task.seq} ${task.title}`;
+    const clear = () => {
+      ghostRef.current?.update(null);
+      setDropDay(null);
+    };
     pmPointerDrag(e, {
       onStart: () => {},
       onMove: (ev) => {
@@ -158,22 +163,19 @@ export function PmCalendarView({ project, tasks, view }: { project: PmProject; t
         ghostRef.current?.update({ x: ev.clientX, y: ev.clientY, label, dest: day ? pmShortDate(day, today) : null });
       },
       onEnd: () => {
-        ghostRef.current?.update(null);
-        setDropDay(null);
+        clear();
         if (day === null || day === task.dueDate) return;
         const changes: PmTaskChange[] = [{ field: "dueDate", value: day }];
         // 시작일이 새 마감보다 뒤면 깨진 구간이 된다 — 시작을 마감에 맞춘다.
         if (task.startDate !== null && task.startDate > day) changes.push({ field: "startDate", value: day });
         void actions.changeTasks(project.id, [task.id], changes);
       },
+      onCancel: clear,
     });
   };
 
-  const create = async (day: string, title: string) => {
-    const id = crypto.randomUUID();
-    const ok = await actions.createTask(project.id, { id, title, parentId: null, statusId: null });
-    if (ok) void actions.changeTasks(project.id, [id], [{ field: "dueDate", value: day }]);
-  };
+  const create = (day: string, title: string) =>
+    actions.createTask(project.id, { id: crypto.randomUUID(), title, parentId: null, statusId: null, dueDate: day });
 
   const navButton = "rounded p-1 text-fg-muted hover:bg-raised hover:text-fg";
   return (

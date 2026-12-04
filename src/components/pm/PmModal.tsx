@@ -54,6 +54,7 @@ export default function PmModal() {
           <span className="text-[13px] font-semibold text-fg">{msg.pm.modal.title}</span>
           <div className="flex-1" />
           <button
+            data-gpv="pm-open-window"
             onClick={() => {
               openPmWindow();
               close();
@@ -64,6 +65,7 @@ export default function PmModal() {
             <ExternalLink size={13} /> {msg.pm.modal.openInWindow}
           </button>
           <button
+            data-gpv="pm-modal-close"
             onClick={close}
             title={msg.pm.modal.close}
             aria-label={msg.pm.modal.close}

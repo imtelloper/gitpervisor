@@ -3168,6 +3168,7 @@ export const ipc = {
   /** 표 뷰 CSV — 저장 대화상자를 Rust 가 띄우고 거기 쓴다. 취소하면 null, 저장하면 그 경로. 대화상자가 떠 있는 동안 기다린다. */
   pmExportCsv: (suggestedName: string, text: string) =>
     callMutating<string | null>("pm_export_csv", { suggestedName, text }, 30 * 60_000),
+  pmReorderViews: (projectId: string, viewIds: string[]) => callMutating<PmProject>("pm_reorder_views", { projectId, viewIds }),
 };
 
 // ---- 로컬 LLM 타입 (llm/acquire.rs · chat.rs, 태스크 59) ----

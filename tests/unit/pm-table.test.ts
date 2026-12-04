@@ -3,18 +3,25 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { PmProject, PmTask } from "../../src/lib/pm-types.ts";
+import type { PmProject, PmTask, PmView } from "../../src/lib/pm-types.ts";
 import {
+  PM_TABLE_COL_MAX_PX,
+  PM_TABLE_COL_MIN_PX,
   PM_TABLE_COLUMNS,
   pmCommonLabelIds,
   pmCsvCell,
   pmLabelBatches,
   pmParseEstimate,
+  pmTableColumnWidth,
   pmTableCsv,
   pmTableMove,
   pmTableNextSort,
   pmTableRange,
   pmTableRows,
+  pmTableSetColumnWidth,
+  pmTableToggleColumn,
+  pmTableVisibleColumns,
+  pmViewWithKind,
   type PmTableCsvLabels,
 } from "../../src/lib/pm-table.ts";
 import { pmAllTasksGroups, pmDefaultViewConfig } from "../../src/lib/pm-view-engine.ts";
@@ -232,13 +239,105 @@ test("pmTableCsv: BOM + 머리 + 줄마다 CRLF, 이름표 · 상태 · 우선�
     }),
     task("b", { seq: 13, title: "=cmd|' /C calc'!A0" }),
   ]);
-  const csv = pmTableCsv(p.tasks, p, LABELS);
+  const csv = pmTableCsv(p.tasks, p, LABELS, PM_TABLE_COLUMNS);
   assert.equal(
     csv,
     "﻿Key,Title,Status,Priority,Assignees,Tags,Start,Due,Estimate,Updated\r\n" +
       'NQ-12,"웹, 이관",Doing,High,"Lee, Kim",Beta,2026-12-01,2026-12-11,90,2026-12-02T03:04:05.000Z\r\n' +
       `NQ-13,'=cmd|' /C calc'!A0,To do,,,,,,,${NOW}\r\n`,
   );
+});
+
+test("pmTableCsv: 숨긴 열은 빠진다 — 보이는 열만, 고정 순서", () => {
+  const p = project("p", "NQ", [task("a", { seq: 7, title: "T", priority: "low", dueDate: "2026-12-09" })]);
+  const visible = pmTableVisibleColumns([
+    { field: "dueDate", width: null },
+    { field: "priority", width: 120 },
+  ]);
+  assert.equal(pmTableCsv(p.tasks, p, LABELS, visible), "﻿Key,Title,Priority,Due\r\nNQ-7,T,Low,2026-12-09\r\n");
+});
+
+// ───────────────────────── 열 선택 · 열 폭 ─────────────────────────
+
+test("pmTableVisibleColumns: 빈 배열 = 전부, 아니면 고정 넷 + 고른 열(저장 순서와 무관하게 고정 순서)", () => {
+  assert.deepEqual(pmTableVisibleColumns([]), [...PM_TABLE_COLUMNS]);
+  assert.deepEqual(
+    pmTableVisibleColumns([
+      { field: "updatedAt", width: null },
+      { field: "status", width: null },
+    ]),
+    ["select", "index", "key", "title", "status", "updatedAt"],
+  );
+  // 제목 자리 표시만 남은 목록 = 고른 열 없음(다 끈 상태)
+  assert.deepEqual(pmTableVisibleColumns([{ field: "title", width: null }]), ["select", "index", "key", "title"]);
+});
+
+test("pmTableToggleColumn: 빈 배열에서 끄면 나머지 일곱을 펼치고, 다시 켜면 뒤에 붙는다", () => {
+  const off = pmTableToggleColumn([], "tags");
+  assert.deepEqual(
+    off.map((c) => c.field),
+    ["status", "priority", "assignees", "startDate", "dueDate", "estimate", "updatedAt"],
+  );
+  assert.ok(off.every((c) => c.width === null));
+  assert.deepEqual(
+    pmTableToggleColumn(off, "tags").map((c) => c.field),
+    ["status", "priority", "assignees", "startDate", "dueDate", "estimate", "updatedAt", "tags"],
+  );
+});
+
+test("pmTableToggleColumn: 마지막 하나를 끄면 빈 배열(= 전부)이 아니라 제목 자리 표시", () => {
+  const next = pmTableToggleColumn([{ field: "status", width: 90 }], "status");
+  assert.deepEqual(next, [{ field: "title", width: null }]);
+  assert.deepEqual(pmTableVisibleColumns(next), ["select", "index", "key", "title"]);
+  // 다른 열의 폭은 끄고 켜도 그대로
+  assert.deepEqual(
+    pmTableToggleColumn(
+      [
+        { field: "status", width: 90 },
+        { field: "tags", width: 200 },
+      ],
+      "tags",
+    ),
+    [{ field: "status", width: 90 }],
+  );
+});
+
+test("pmTableSetColumnWidth: 최소 · 최대로 자르고 반올림, null = 기본 폭, 빈 배열은 펼친 뒤 그 열만", () => {
+  const cols = pmTableSetColumnWidth([], "dueDate", 10);
+  assert.equal(cols.length, 8);
+  assert.deepEqual(cols.find((c) => c.field === "dueDate"), { field: "dueDate", width: PM_TABLE_COL_MIN_PX });
+  assert.ok(cols.filter((c) => c.field !== "dueDate").every((c) => c.width === null));
+  const wide = pmTableSetColumnWidth(cols, "dueDate", 99999);
+  assert.equal(pmTableColumnWidth(wide, "dueDate"), PM_TABLE_COL_MAX_PX);
+  assert.equal(pmTableColumnWidth(pmTableSetColumnWidth(cols, "dueDate", 150.6), "dueDate"), 151);
+  assert.equal(pmTableColumnWidth(pmTableSetColumnWidth(cols, "dueDate", null), "dueDate"), null);
+  // 손 편집 · MCP 로 들어온 범위 밖 값도 그릴 때 자른다
+  assert.equal(pmTableColumnWidth([{ field: "tags", width: 3 }], "tags"), PM_TABLE_COL_MIN_PX);
+  assert.equal(pmTableColumnWidth([], "tags"), null);
+});
+
+test("pmViewWithKind: 표로 바꾸면 다른 종류에서 넘어온 columns 를 비우고, 표에서 나갈 때는 그대로", () => {
+  // Rust 기본 목록 뷰(pm_store.rs)의 columns — 표가 읽으면 담당자 · 태그 · 시작일 · 예상 시간 · 고친 날이 사라진다
+  const list: PmView = {
+    id: "default",
+    name: "List",
+    kind: "list",
+    config: {
+      ...pmDefaultViewConfig(),
+      columns: [
+        { field: "dueDate", width: null },
+        { field: "priority", width: null },
+        { field: "status", width: null },
+      ],
+    },
+  };
+  const table = pmViewWithKind(list, "table");
+  assert.equal(table.kind, "table");
+  assert.deepEqual(table.config.columns, []);
+  assert.deepEqual(pmTableVisibleColumns(table.config.columns), [...PM_TABLE_COLUMNS]);
+  assert.deepEqual(pmViewWithKind(list, "board").config.columns, list.config.columns);
+  const picked: PmView = { ...table, config: { ...table.config, columns: [{ field: "tags", width: 200 }] } };
+  assert.deepEqual(pmViewWithKind(picked, "list").config.columns, [{ field: "tags", width: 200 }]);
 });
 
 // ───────────────────────── 모든 작업 ─────────────────────────

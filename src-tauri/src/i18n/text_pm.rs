@@ -192,6 +192,13 @@ pub fn view_last(project_id: &str, view_id: &str) -> String {
     }
 }
 
+pub fn view_order_mismatch(project_id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("뷰 순서에는 지금 있는 뷰가 빠짐없이 한 번씩 들어 있어야 합니다: {project_id}"),
+        Lang::En => format!("The view order must list every current view exactly once: {project_id}"),
+    }
+}
+
 pub fn task_title_length(project_id: &str, task_id: &str) -> String {
     match lang() {
         Lang::Ko => format!("작업 제목은 1~500자여야 합니다: {project_id}/{task_id}"),
