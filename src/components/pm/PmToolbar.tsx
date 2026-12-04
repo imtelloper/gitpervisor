@@ -1,4 +1,4 @@
-import { ArrowDownUp, Check, Columns3, Download, Filter, Layers, ListTree, Plus, Search } from "lucide-react";
+import { ArrowDownUp, Check, ChevronsDownUp, ChevronsUpDown, Columns3, Download, Filter, Layers, ListTree, Plus, Search } from "lucide-react";
 import { useState } from "react";
 
 import type { Messages } from "../../i18n/messages";
@@ -17,6 +17,7 @@ import {
   pmFilterFormFromRules,
   pmFilterRulesFromForm,
   pmGroupByOf,
+  pmSubtaskCounts,
   type PmDueFilter,
   type PmFilterForm,
   type PmGroupBy,
@@ -68,6 +69,8 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
   const search = usePm((s) => s.search);
   const setSearch = usePm((s) => s.setSearch);
   const setQuickAddFirst = usePm((s) => s.setQuickAddFirst);
+  const expandedTasks = usePm((s) => s.expandedTasks);
+  const setTasksExpanded = usePm((s) => s.setTasksExpanded);
   const [menu, setMenu] = useState<{ kind: PmToolbarMenu; at: PmMenuAt } | null>(null);
   const config = view.config;
   // 캘린더는 그룹 · 하위 작업 · 정렬을 안 쓴다(날짜가 자리를 정하고, 하위 작업도 독립 항목이다).
@@ -94,6 +97,10 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
     setForm({ ...form, [field]: cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value] });
   };
   const tableColumns = pmTableVisibleColumns(config.columns);
+  // [전체 펼치기 · 접기] — 하위 작업을 접었다 펴는 뷰(목록의 중첩 · 간트)에서만. 대상은 이 프로젝트의 하위 작업 있는 작업 전부다.
+  const treeView = gantt || (view.kind === "list" && config.subtasks === "nested");
+  const parentIds = treeView ? [...pmSubtaskCounts(project).keys()] : [];
+  const allExpanded = parentIds.every((id) => id in expandedTasks);
 
   return (
     <div data-gpv="pm-toolbar" className="flex h-9 shrink-0 items-center gap-1 border-b border-edge px-3">
@@ -132,6 +139,17 @@ export function PmToolbar({ project, view, board, addDisabled }: { project: PmPr
         </span>
         {t.showDone}
       </PmToolbarButton>
+      {parentIds.length > 0 && (
+        <PmToolbarButton
+          data-gpv="pm-expand-all"
+          onClick={() => setTasksExpanded(parentIds, !allExpanded)}
+          changed={false}
+          title={allExpanded ? t.collapseAllTitle : t.expandAllTitle}
+        >
+          {allExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
+          {allExpanded ? t.collapseAll : t.expandAll}
+        </PmToolbarButton>
+      )}
       <div className="flex-1" />
       <label className="flex h-6 w-52 items-center gap-1.5 rounded border border-edge bg-raised px-2 focus-within:border-accent">
         <Search size={12} className="shrink-0 text-fg-dim" />

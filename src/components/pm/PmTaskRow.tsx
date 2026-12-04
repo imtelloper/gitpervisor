@@ -152,6 +152,14 @@ export function PmTaskRowView({
       <PmAssigneeChips project={project} ids={task.assigneeIds} max={3} />
 
       <PmDateField
+        value={task.startDate}
+        today={today}
+        label={msg.pm.fields.startDate}
+        placeholder={msg.pm.fields.startDate}
+        onChange={(v) => change({ field: "startDate", value: v })}
+        className="w-16"
+      />
+      <PmDateField
         value={task.dueDate}
         today={today}
         label={msg.pm.fields.dueDate}

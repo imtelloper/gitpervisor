@@ -277,11 +277,14 @@ export function PmDateField({
   label,
   warnOverdue,
   className,
+  placeholder,
 }: {
   value: string | null;
   today: string;
   onChange: (v: string | null) => void;
   label: string;
+  /** 비었을 때 보일 글자 — 생략하면 "날짜". 한 줄에 날짜 칸이 둘이면(시작 · 마감) 어느 칸인지 보이게 준다. */
+  placeholder?: string;
   /** 지난 날짜를 위험 색으로(마감일) */
   warnOverdue?: boolean;
   className?: string;
@@ -352,7 +355,7 @@ export function PmDateField({
         overdue ? "text-danger" : value ? "text-fg-muted" : "text-fg-dim/60"
       } ${className ?? ""}`}
     >
-      {value ? pmShortDate(value, today) : msg.pm.fields.noDate}
+      {value ? pmShortDate(value, today) : (placeholder ?? msg.pm.fields.noDate)}
     </button>
   );
 }

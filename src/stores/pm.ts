@@ -9,6 +9,30 @@ const LAST_KEY = "gp:pm-last";
 /** 프로젝트별 고른 뷰 id — JSON `Record<projectId, viewId>`. gp:pm-last 는 맨 문자열이라 형식을 바꾸지 않고 키를 따로 둔다. */
 const VIEWS_KEY = "gp:pm-views";
 
+/** 펼친 작업 · 접은 그룹 — 모달을 닫았다 열거나 앱을 다시 켜도 그대로(창끼리도 같은 origin 이라 공유). JSON 배열. */
+const EXPANDED_KEY = "gp:pm-expanded-tasks";
+const COLLAPSED_KEY = "gp:pm-collapsed-groups";
+
+// ponytail: 지운 작업 id 도 남는다 — 작업 하나가 수십 바이트라 수천 개가 쌓여야 문제가 된다. 그때 프로젝트 로드 시 정리를 붙인다.
+function loadIdSet(key: string): Record<string, true> {
+  const raw = localStorage.getItem(key);
+  if (!raw) return {};
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (!Array.isArray(v)) return {};
+    return Object.fromEntries(v.filter((x): x is string => typeof x === "string").map((x) => [x, true as const]));
+  } catch (e) {
+    // 깨진 값이면 전부 접힌 처음 상태로 떨어질 뿐이다 — 다음 펼치기가 덮어쓴다.
+    console.warn(`[pm] unreadable ${key}`, e);
+    return {};
+  }
+}
+
+function saveIdSet(key: string, set: Record<string, true>): Record<string, true> {
+  localStorage.setItem(key, JSON.stringify(Object.keys(set)));
+  return set;
+}
+
 function loadViewByProject(): Record<string, string> {
   const raw = localStorage.getItem(VIEWS_KEY);
   if (!raw) return {};
@@ -63,6 +87,8 @@ interface PmUiState {
   setQuickAddFirst: (on: boolean) => void;
   toggleGroup: (groupKey: string) => void;
   setTaskExpanded: (taskId: string, expanded: boolean) => void;
+  /** 툴바 [전체 펼치기 · 전체 접기] — 하위 작업이 있는 작업들을 한 번에 */
+  setTasksExpanded: (taskIds: readonly string[], expanded: boolean) => void;
   setCommentDraft: (taskId: string, text: string) => void;
   setAllTasksOpen: (open: boolean) => void;
   setAllTasksSearch: (search: string) => void;
@@ -88,8 +114,8 @@ export const usePm = create<PmUiState>((set) => ({
   viewByProject: loadViewByProject(),
   search: "",
   quickAddFirst: false,
-  collapsedGroups: {},
-  expandedTasks: {},
+  collapsedGroups: loadIdSet(COLLAPSED_KEY),
+  expandedTasks: loadIdSet(EXPANDED_KEY),
   commentDrafts: {},
   allTasksOpen: false,
   allTasksSearch: "",
@@ -120,8 +146,13 @@ export const usePm = create<PmUiState>((set) => ({
   setSearch: (search) => set({ search }),
   setQuickAddFirst: (on) => set({ quickAddFirst: on }),
   toggleGroup: (groupKey) =>
-    set((s) => ({ collapsedGroups: toggled(s.collapsedGroups, groupKey, !(groupKey in s.collapsedGroups)) })),
-  setTaskExpanded: (taskId, expanded) => set((s) => ({ expandedTasks: toggled(s.expandedTasks, taskId, expanded) })),
+    set((s) => ({
+      collapsedGroups: saveIdSet(COLLAPSED_KEY, toggled(s.collapsedGroups, groupKey, !(groupKey in s.collapsedGroups))),
+    })),
+  setTaskExpanded: (taskId, expanded) =>
+    set((s) => ({ expandedTasks: saveIdSet(EXPANDED_KEY, toggled(s.expandedTasks, taskId, expanded)) })),
+  setTasksExpanded: (taskIds, expanded) =>
+    set((s) => ({ expandedTasks: saveIdSet(EXPANDED_KEY, taskIds.reduce((acc, id) => toggled(acc, id, expanded), s.expandedTasks)) })),
   setCommentDraft: (taskId, text) =>
     set((s) => {
       const next = { ...s.commentDrafts };

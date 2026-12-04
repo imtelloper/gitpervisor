@@ -25,7 +25,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const J = JSON.stringify;
 
 const PREFIX = "gpv-e2e-pm-";
-const LS_KEYS = ["gp:pm-last", "gp:pm-views", "gp:pm-size"];
+const LS_KEYS = ["gp:pm-last", "gp:pm-views", "gp:pm-size", "gp:pm-expanded-tasks", "gp:pm-collapsed-groups"];
 // e2e 는 한국어로 돈다 — 영어 쪽은 UI 언어가 바뀌어 있어도 같은 메뉴를 찾게 같이 둔다(text-pm.ts 의 값 그대로).
 const KIND_NAMES = { board: ["보드", "Board"], calendar: ["캘린더", "Calendar"], gantt: ["간트", "Gantt"], table: ["표", "Table"] };
 const BULK_STATUS = ["상태", "Status"];
@@ -69,6 +69,7 @@ export async function run({ cdp, report: r, port }) {
   await waitFloatPoolWarm(cdp);
   await domBlock({ cdp, r });
   await featureBlock({ cdp, r });
+  await expandAllBlock({ cdp, r });
   await mcpBlock({ cdp, r });
   await windowBlock({ cdp, r, port, prod });
 }
@@ -1217,6 +1218,114 @@ async function featureBlock({ cdp, r }) {
     for (const id of [C, ui?.id]) if (id) await cdp.try("pm_delete_project", { projectId: id });
     await restoreLs(cdp, savedLs).catch(() => {});
     // dev 에서만 있는 훅 — prod 는 다음 블록이 자기 프로젝트를 처음 읽기 전에 만들므로 낡은 목록에 기대지 않는다.
+    await cdp.eval(`window.__gpv?.queryClient?.invalidateQueries({ queryKey: ["pm"] })`).catch(() => {});
+  }
+}
+
+// ─────────────────────────────── B3. 툴바 [전체 펼치기 · 접기] · 펼침 기억 ───────────────────────────────
+
+async function expandAllBlock({ cdp, r }) {
+  const io = input(cdp);
+  const ts = Date.now();
+  const E = `${PREFIX}x-${ts}`;
+  const UI3 = `${PREFIX}ui3-${ts}`;
+  const savedLs = await saveLs(cdp);
+  const BTN = inModal('[data-gpv="pm-expand-all"]');
+  const ROWS = inModal('[data-gpv="pm-rows"]');
+  const rowIds = () => cdp.eval(`[...(${ROWS})?.querySelectorAll('[data-gpv="pm-task-row"]') ?? []].map((e)=>e.dataset.pmTaskId)`);
+  const stored = () => cdp.eval(`JSON.parse(localStorage.getItem("gp:pm-expanded-tasks") || "[]")`);
+  const clickBtn = async () => {
+    const at = await poll(() => io.rectOf(BTN), (v) => !!v, 15);
+    if (at) await io.click(at);
+    return !!at;
+  };
+  try {
+    // 화면이 E 를 처음 읽기 전에 IPC 로 — 부모 둘 · 각자 하위 작업 하나.
+    await cdp.invoke("pm_create_project", { projectId: E, name: E, copyFrom: null });
+    for (const [id, parentId] of [["x-p1", null], ["x-c1", "x-p1"], ["x-p2", null], ["x-c2", "x-p2"]])
+      await cdp.invoke("pm_create_task", { projectId: E, draft: { id, title: id, parentId, statusId: null } });
+    if (!r.check("B3: 모달 열림", await openModal(cdp, io))) return;
+    if (!(await cdp.eval(`!!${inModal('[data-gpv="pm-sidebar"]')}`))) {
+      const ex = await io.rectOf(inModal('[data-gpv="pm-sidebar-expand"]'));
+      if (ex) await io.click(ex);
+    }
+    // 목록을 다시 읽히려고 UI 로 빈 프로젝트를 하나 만든다(B2 와 같은 길).
+    const npInput = inModal('[data-gpv="pm-sidebar"] input');
+    let typed = false;
+    for (let n = 0; n < 3 && !typed; n++) {
+      if (!(await cdp.eval(`!!(${npInput})`))) {
+        const np = await poll(() => io.rectOf(inModal('[data-gpv="pm-new-project"]')), (v) => !!v, 15);
+        if (np) await io.click(np);
+        await poll(() => cdp.eval(`!!(${npInput})`), (v) => v === true, 15);
+      }
+      typed = await io.typeInto(npInput, UI3);
+    }
+    if (!r.check("B3: 새 프로젝트 이름 입력", typed)) return;
+    await io.press("Enter");
+    const eAt = await poll(() => io.rectOf(inModal(`[data-gpv="pm-project-item"][data-pm-project-id="${E}"]`)), (v) => !!v, 25);
+    if (!r.check("B3: 사이드바에 E 보임", !!eAt)) return;
+    await io.click(eAt);
+
+    const r0 = await poll(rowIds, (v) => J(v) === J(["x-p1", "x-p2"]), 25);
+    r.check("B3: 처음엔 하위 작업이 접혀 부모 두 줄만", J(r0) === J(["x-p1", "x-p2"]), J(r0));
+    const label0 = await cdp.eval(`${BTN}?.textContent.trim() ?? null`);
+    r.check("B3: 툴바 버튼이 [전체 펼치기]", ["전체 펼치기", "Expand all"].includes(label0), J(label0));
+
+    if (!r.check("B3: [전체 펼치기] 누름", await clickBtn())) return;
+    const r1 = await poll(rowIds, (v) => v?.length === 4, 20);
+    r.check("B3: 전체 펼치기 → 하위 작업까지 네 줄", J(r1) === J(["x-p1", "x-c1", "x-p2", "x-c2"]), J(r1));
+    const label1 = await poll(() => cdp.eval(`${BTN}?.textContent.trim() ?? null`), (v) => ["전체 접기", "Collapse all"].includes(v), 15);
+    r.check("B3: 다 펼치면 버튼이 [전체 접기]", ["전체 접기", "Collapse all"].includes(label1), J(label1));
+    const s1 = await stored();
+    r.check("B3: 펼침이 localStorage(gp:pm-expanded-tasks)에 남는다", s1.includes("x-p1") && s1.includes("x-p2"), J(s1));
+
+    // 하나만 접으면 "다 펼쳐짐"이 아니다 — 버튼이 다시 [전체 펼치기]
+    const tog = await io.rectOf(`${ROWS}?.querySelector('[data-pm-task-id="x-p1"] [aria-expanded]')`);
+    if (r.check("B3: 부모 행의 펼침 단추", !!tog)) {
+      await io.click(tog);
+      const r2 = await poll(rowIds, (v) => v?.length === 3, 20);
+      r.check("B3: 하나 접기 → 세 줄", J(r2) === J(["x-p1", "x-p2", "x-c2"]), J(r2));
+      const label2 = await poll(() => cdp.eval(`${BTN}?.textContent.trim() ?? null`), (v) => ["전체 펼치기", "Expand all"].includes(v), 15);
+      r.check("B3: 하나라도 접혀 있으면 버튼이 [전체 펼치기]", ["전체 펼치기", "Expand all"].includes(label2), J(label2));
+      await clickBtn();
+      await poll(rowIds, (v) => v?.length === 4, 20);
+    }
+
+    if (!r.check("B3: [전체 접기] 누름", await clickBtn())) return;
+    const r3 = await poll(rowIds, (v) => v?.length === 2, 20);
+    r.check("B3: 전체 접기 → 부모 두 줄", J(r3) === J(["x-p1", "x-p2"]), J(r3));
+    const s3 = await stored();
+    r.check("B3: 접힘도 localStorage 에 반영(두 부모가 빠짐)", !s3.includes("x-p1") && !s3.includes("x-p2"), J(s3));
+
+    // 목록 행의 시작일 칸 — 마감일 칸 옆. 달력에서 고른 것처럼 값을 넣으면 그 자리에서 저장된다(PmDateField onChange → blur).
+    const START = ["시작일", "Start date"];
+    const startBtn = `[...(${ROWS})?.querySelectorAll('[data-pm-task-id="x-p1"] button') ?? []].find((b)=>${J(START)}.includes(b.getAttribute("aria-label")))`;
+    const sAt = await io.rectOf(startBtn);
+    if (r.check("B3: 목록 행에 시작일 칸이 있다", !!sAt)) {
+      await io.click(sAt);
+      const startInput = `(${ROWS})?.querySelector('[data-pm-task-id="x-p1"] input[type="date"]')`;
+      const set = await poll(
+        () =>
+          cdp.eval(`(()=>{ const el=${startInput}; if(!el) return false;
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,"2026-12-01");
+            el.dispatchEvent(new Event('input',{bubbles:true})); return true; })()`),
+        (v) => v === true,
+        15,
+      );
+      const saved = await poll(
+        async () => (await cdp.invoke("pm_get_project", { projectId: E })).tasks.find((t) => t.id === "x-p1")?.startDate ?? null,
+        (v) => v === "2026-12-01",
+        20,
+      );
+      r.check("B3: 시작일 칸에서 고른 날짜가 저장된다", set === true && saved === "2026-12-01", J({ set, saved }));
+    }
+  } catch (e) {
+    r.check("B3. 전체 펼치기 · 접기 (예외)", false, e.message);
+  } finally {
+    await closeModal(cdp, io).catch(() => {});
+    const ui = (await cdp.try("pm_list_projects", {})).r?.find((p) => p.name === UI3);
+    for (const id of [E, ui?.id]) if (id) await cdp.try("pm_delete_project", { projectId: id });
+    await restoreLs(cdp, savedLs).catch(() => {});
     await cdp.eval(`window.__gpv?.queryClient?.invalidateQueries({ queryKey: ["pm"] })`).catch(() => {});
   }
 }
