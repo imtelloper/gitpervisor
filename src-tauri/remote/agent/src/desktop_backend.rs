@@ -311,7 +311,7 @@ impl DesktopBackend {
     pub(crate) fn capture_desktop_probe(&self) -> fn() -> bool {
         match self {
             #[cfg(windows)]
-            Self::Windows(_) => crate::screen_saver_windows::input_desktop_is_elsewhere,
+            Self::Windows(_) => crate::capture_dxgi_windows::dxgi_screen_is_unavailable,
             _ => || false,
         }
     }

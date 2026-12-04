@@ -276,7 +276,7 @@ fn windows_session_is_locked() -> bool {
 }
 
 /// 지금은 이 세션의 화면을 복제할 수 없다(보안 데스크톱 · 화면 보호기 · 잠금 화면).
-fn dxgi_screen_is_unavailable() -> bool {
+pub(crate) fn dxgi_screen_is_unavailable() -> bool {
     crate::screen_saver_windows::input_desktop_is_elsewhere() || windows_session_is_locked()
 }
 

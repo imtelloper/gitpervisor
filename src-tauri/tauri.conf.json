@@ -50,7 +50,8 @@
       "nsis": {
         "installMode": "perMachine",
         "languages": ["Korean", "English"],
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installerHooks": "./windows/installer-hooks.nsh"
       }
     },
     "macOS": {

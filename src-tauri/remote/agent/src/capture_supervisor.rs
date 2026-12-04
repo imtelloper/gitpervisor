@@ -26,8 +26,16 @@ use crate::NetFrameWriter;
 const CAPTURE_OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 /// stdout 을 닫은 자식이 종료 코드를 남기고 끝나기를 기다리는 시간. 넘으면 죽인다.
 const CAPTURE_EXIT_GRACE_MS: u64 = 500;
-/// 입력 데스크톱이 사용자 것이 아니라서 캡쳐가 끝났을 때 같은 후보로 다시 띄우기까지(§13-Q46).
+/// 입력 데스크톱이 사용자 것이 아니라서 캡쳐가 끝났을 때 같은 후보로 다시 띄우기까지(§13-Q46). 그때 데스크톱이 아직 딴 데 있으면
+/// 띄우지 않고 이 간격으로 다시 잰다 — 재는 것은 거의 공짜고, 띄우는 것은 프로세스 하나다.
 const CAPTURE_DESKTOP_RETRY_MS: u64 = 1_000;
+/// 잴 수 없는 이유(자식의 종료 코드로만 아는 접근 거부)로 계속 끝나면 간격을 이만큼까지 늘린다. 2026-12-04 설치본에서는 잠금 화면
+/// 48분 동안 1초마다 다시 띄워 캡쳐 자식이 약 2,400번 떴다.
+const CAPTURE_DESKTOP_RETRY_MAX_MS: u64 = 8_000;
+
+fn next_desktop_retry_ms(previous: Option<u64>) -> u64 {
+    previous.map_or(CAPTURE_DESKTOP_RETRY_MS, |ms| ms.saturating_mul(2).min(CAPTURE_DESKTOP_RETRY_MAX_MS))
+}
 /// `stop_and_wait` 의 기한 — 감독 스레드가 막혀도 세션 종료 정리(화면 유지 해제 · 잠금)는 이어져야 한다. net 이 그 정리를 기다리는
 /// 3초(`AGENT_SESSION_END_TIMEOUT_MS`)보다 짧아야 한다: 길면 정리의 남은 단계가 돌기 전에 net 이 도우미를 끝낸다.
 /// 정상 정지는 kill + wait + 합류로 수십 ms 다(M0: p50 24~42ms).
@@ -109,8 +117,8 @@ struct WantedCapture {
     request_id: u64,
     request: CaptureRequest,
     fallback: EncoderFallback,
-    /// 입력 데스크톱이 돌아오기를 기다리는 중 — 로그를 한 번만 남긴다.
-    waiting_for_desktop: bool,
+    /// 입력 데스크톱이 돌아오기를 기다리는 중이면 지금의 재시도 간격. 기다리기 시작할 때 로그를 한 번만 남기고, 첫 프레임에서 비운다.
+    desktop_retry_ms: Option<u64>,
 }
 
 enum CapturePhase {
@@ -155,7 +163,7 @@ impl CaptureSupervision {
                 Some(CaptureSupervisorEvent::Start { request_id, request }) => {
                     self.stop_running_child();
                     let fallback = EncoderFallback::new(request.candidates.len());
-                    self.wanted = Some(WantedCapture { request_id, request, fallback, waiting_for_desktop: false });
+                    self.wanted = Some(WantedCapture { request_id, request, fallback, desktop_retry_ms: None });
                     self.launch_current_candidate();
                 }
                 Some(CaptureSupervisorEvent::Stop { stopped }) => {
@@ -169,6 +177,7 @@ impl CaptureSupervision {
                         if child.run == run {
                             *first_frame_deadline = None;
                             wanted.fallback.on_first_frame();
+                            wanted.desktop_retry_ms = None;
                         }
                     }
                 }
@@ -181,7 +190,7 @@ impl CaptureSupervision {
                 None => match &self.phase {
                     // 종료 코드를 기다리지 않고 기한에 죽인다 — 인코더를 못 열고도 끝나지 않는 ffmpeg 가 있다(M0 V2: amf).
                     CapturePhase::Running { .. } => self.finish_failed_run(Duration::ZERO, EncoderFallback::on_first_frame_timeout),
-                    CapturePhase::WaitingToRetry { .. } => self.launch_current_candidate(),
+                    CapturePhase::WaitingToRetry { .. } => self.retry_once_the_desktop_is_back(),
                     CapturePhase::Idle => {}
                 },
             }
@@ -206,16 +215,17 @@ impl CaptureSupervision {
         // 코드로 직접 말한다(접근 거부 · 모드 변경) — 입력 데스크톱을 다시 재기 전에 끝나도 같은 취급이다.
         let source_was_the_cause = matches!(code, Some(CAPTURE_EXIT_SOURCE_ACCESS_DENIED | CAPTURE_EXIT_SOURCE_CHANGED));
         if source_was_the_cause || (self.desktop_is_elsewhere)() {
-            if !wanted.waiting_for_desktop {
+            if wanted.desktop_retry_ms.is_none() {
                 agent_log!(
                     "capture stopped (exit code {code:?}) because the screen is not available (screen saver, UAC, lock or a mode change); retrying the same encoder until it returns"
                 );
-                wanted.waiting_for_desktop = true;
             }
-            self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(CAPTURE_DESKTOP_RETRY_MS) };
+            let delay_ms = next_desktop_retry_ms(wanted.desktop_retry_ms);
+            wanted.desktop_retry_ms = Some(delay_ms);
+            self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(delay_ms) };
             return;
         }
-        wanted.waiting_for_desktop = false;
+        wanted.desktop_retry_ms = None;
         match failure(&mut wanted.fallback) {
             EncoderFallbackStep::Retry { delay_ms } => self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(delay_ms) },
             EncoderFallbackStep::NextCandidate { candidate } => {
@@ -225,6 +235,16 @@ impl CaptureSupervision {
             }
             EncoderFallbackStep::EndSession => self.give_up("the last encoder candidate kept failing"),
         }
+    }
+
+    /// 데스크톱을 기다리던 중이면 먼저 잰다 — 아직 딴 데 있으면 띄워 봐야 곧바로 끝난다.
+    fn retry_once_the_desktop_is_back(&mut self) {
+        let waiting_for_desktop = self.wanted.as_ref().is_some_and(|wanted| wanted.desktop_retry_ms.is_some());
+        if waiting_for_desktop && (self.desktop_is_elsewhere)() {
+            self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(CAPTURE_DESKTOP_RETRY_MS) };
+            return;
+        }
+        self.launch_current_candidate();
     }
 
     fn give_up(&mut self, why: &str) {
@@ -507,9 +527,43 @@ mod tests {
 
         let written = written_net_frames(&written);
         let messages = exited_frames(&written);
-        assert!(messages.iter().all(|message| matches!(message, AgentToNetMessage::CaptureExited { .. })), "{messages:?}");
-        // 1초마다 같은 후보로 다시 띄웠다
-        assert!(messages.len() >= 3, "{messages:?}");
+        // 첫 실행 하나뿐이다 — 데스크톱이 딴 데 있는 동안은 1초마다 재기만 하고 띄우지 않는다(옛 동작: 1초마다 띄워 4개 이상)
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(matches!(messages[0], AgentToNetMessage::CaptureExited { code: Some(_) }), "{messages:?}");
+    }
+
+    static DESKTOP_IS_ELSEWHERE_FOR_RETURN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    #[test]
+    fn a_capture_waiting_for_the_desktop_starts_again_once_it_returns() {
+        use std::sync::atomic::Ordering;
+        let (net, written) = memory_net_writer();
+        let probe = || DESKTOP_IS_ELSEWHERE_FOR_RETURN_TEST.load(Ordering::SeqCst);
+        let mut supervisor = CaptureSupervisor::spawn_thread(net, probe, |_| {}).unwrap();
+        let program = Some(std::env::current_exe().unwrap());
+        supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("only", 7)] });
+        std::thread::sleep(Duration::from_millis(1_800));
+        let while_away = exited_frames(&written_net_frames(&written)).len();
+        DESKTOP_IS_ELSEWHERE_FOR_RETURN_TEST.store(false, Ordering::SeqCst);
+        // 다음 재기(1초 간격)에서 돌아온 것을 보고 다시 띄운다
+        std::thread::sleep(Duration::from_millis(2_500));
+        supervisor.stop_and_wait();
+
+        let messages = exited_frames(&written_net_frames(&written)).len();
+        assert_eq!(while_away, 1, "launched again while the desktop was away");
+        assert!(messages >= 2, "not launched again after the desktop returned: {messages}");
+    }
+
+    #[test]
+    fn desktop_retry_interval_doubles_up_to_its_cap() {
+        let mut delays = Vec::new();
+        let mut previous = None;
+        for _ in 0..6 {
+            let next = next_desktop_retry_ms(previous);
+            delays.push(next);
+            previous = Some(next);
+        }
+        assert_eq!(delays, [1_000, 2_000, 4_000, 8_000, 8_000, 8_000]);
     }
 
     /// 이 테스트 바이너리를 캡쳐 자식으로 띄우면(`stand_in_exiting_with`) 이 시험 하나만 돌고, 인자에 실린 `STAND_IN_EXIT_PREFIX<N>` 의
