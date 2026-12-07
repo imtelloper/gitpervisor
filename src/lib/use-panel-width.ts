@@ -111,14 +111,23 @@ export function useDragSize(
     localStorage.setItem(storageKey, JSON.stringify(size));
   }, [storageKey, size]);
 
-  const startResize = (e: React.MouseEvent, axis: "x" | "y" | "both") => {
+  const startResize = (
+    e: React.MouseEvent,
+    axis: "x" | "y" | "both",
+    /** 핸들이 박스의 어느 쪽 가장자리인지 — "right"면 오른쪽으로 끌어야 커진다. */
+    edge: "left" | "right" = "left",
+  ) => {
     e.preventDefault();
     const startX = e.clientX;
     const startY = e.clientY;
-    const start = size;
+    // 저장값이 호출부의 maxWidth/maxHeight보다 크면(창을 줄였거나 한껏 끌어 둔 뒤) 화면에 보이는 크기에서
+    // 시작해야 한다 — 저장값에서 시작하면 그 차이만큼 끌 때까지 박스가 꿈쩍도 안 해 "조절이 안 된다"로 보인다.
+    const box = (e.currentTarget as HTMLElement).parentElement?.getBoundingClientRect();
+    const start = box ? { w: Math.round(box.width), h: Math.round(box.height) } : size;
+    const dir = edge === "left" ? 1 : -1;
     const onMove = (ev: MouseEvent) => {
       const w =
-        axis === "y" ? start.w : Math.max(min.w, start.w + 2 * (startX - ev.clientX));
+        axis === "y" ? start.w : Math.max(min.w, start.w + 2 * dir * (startX - ev.clientX));
       const h =
         axis === "x" ? start.h : Math.max(min.h, start.h + ev.clientY - startY);
       setSize({ w, h });
@@ -130,7 +139,13 @@ export function useDragSize(
       document.body.style.userSelect = "";
     };
     document.body.style.cursor =
-      axis === "x" ? "col-resize" : axis === "y" ? "row-resize" : "nesw-resize";
+      axis === "x"
+        ? "col-resize"
+        : axis === "y"
+          ? "row-resize"
+          : edge === "left"
+            ? "nesw-resize"
+            : "nwse-resize";
     document.body.style.userSelect = "none";
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);

@@ -137,7 +137,7 @@ export function GlobalMemoPopover({
         }}
       >
         <GlobalMemoTabbedPanels onClose={close} flushRef={flushRef} />
-        {/* 크기 조절 핸들 — 좌·하·좌하단. 가운데 정렬이라 왼쪽을 끌면 오른쪽도 같이 넓어진다(useDragSize).
+        {/* 크기 조절 핸들 — 좌·우·하·양쪽 아래 모서리. 가운데 정렬이라 한쪽을 끌면 반대쪽도 같이 넓어진다(useDragSize).
             stopPropagation: 드래그 시작이 백드롭 클릭(닫기)으로 새지 않게. */}
         <div
           onMouseDown={(e) => {
@@ -159,6 +159,21 @@ export function GlobalMemoPopover({
             startResize(e, "both");
           }}
           className="absolute bottom-0 left-0 z-20 size-3 cursor-nesw-resize hover:bg-accent/40"
+        />
+        {/* 오른쪽 가장자리 · 우하단 — 사람들이 먼저 잡아 보는 자리다. 위쪽 헤더(닫기 버튼) 높이는 비워 둔다. */}
+        <div
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            startResize(e, "x", "right");
+          }}
+          className="absolute bottom-0 right-0 top-12 z-10 w-1.5 cursor-col-resize hover:bg-accent/50"
+        />
+        <div
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            startResize(e, "both", "right");
+          }}
+          className="absolute bottom-0 right-0 z-20 size-3 cursor-nwse-resize hover:bg-accent/40"
         />
       </div>
     </>
