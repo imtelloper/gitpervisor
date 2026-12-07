@@ -51,6 +51,11 @@ mod text;
 mod tools;
 // Windows 업데이트 — 설치 프로그램이 떠진 뒤에만 앱을 내린다(DOCS/windows-silent-update-design.md §4.2).
 mod update_apply;
+// 권한 창 없는 업데이트 — 관리자 권한 도우미와 그것을 띄우는 예약 작업(같은 설계서 §5 · §6).
+#[cfg(windows)]
+mod update_elevated_helper;
+#[cfg(windows)]
+mod update_task;
 mod watcher;
 mod webview_guard;
 
@@ -1231,6 +1236,16 @@ fn prepare_relaunch(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 업데이트 권한 도우미(예약 작업이 관리자 권한으로 띄운다)와 그 작업의 등록(설치 프로그램 훅) — 다른 도우미보다 먼저,
+    // 창·플러그인·WebView2 를 올리기 전에 끝낸다(DOCS/windows-silent-update-design.md §6 · SU6).
+    #[cfg(windows)]
+    if let Some(code) = update_elevated_helper::run_update_elevated_helper() {
+        std::process::exit(code);
+    }
+    #[cfg(windows)]
+    if let Some(code) = update_task::run_update_task_registrar() {
+        std::process::exit(code);
+    }
     // 서비스 일괄 제어의 관리자 권한 도우미로 띄워진 경우 — 창·플러그인·로그 없이 일만 하고 끝낸다(pc_care/services.rs).
     #[cfg(windows)]
     if let Some(code) = pc_care::services::run_elevated_batch_helper() {
@@ -1616,6 +1631,8 @@ pub fn run() {
             open_doc_window,
             prepare_relaunch,
             update_apply::update_download_and_launch_installer,
+            update_apply::update_silent_path_available,
+            update_apply::update_download_and_apply_silently,
             commands::term_open,
             commands::term_attach,
             commands::term_project,

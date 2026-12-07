@@ -193,9 +193,11 @@ const ko = {
     checkFailed: "업데이트 확인 실패 — 잠시 후 다시 시도하세요",
     installNow: "지금 업데이트하고 재시작",
     uacNote: "설치 시 관리자 권한 승격(UAC) 창이 한 번 뜹니다. 설치 후 앱이 자동 재시작됩니다.",
+    silentNote: "권한 창 없이 설치됩니다. 설치 후 앱이 자동 재시작됩니다.",
     downloadingPercent: (percent: number) => `다운로드 중… ${percent}%`,
     installedRestarting: "설치 완료 — 재시작하는 중…",
     launchingInstaller: "설치 프로그램을 시작하는 중 — 관리자 권한 창을 승인하세요",
+    launchingInstallerSilent: "설치 프로그램을 시작하는 중…",
     remoteUacConfirmTitle: "원격 접속 중에 업데이트",
     remoteUacConfirmMessage:
       "관리자 권한 창이 뜹니다. 그 창은 원격으로 누를 수 없습니다 — 이 PC 앞에 누를 사람이 없으면 취소하세요.",
@@ -672,9 +674,11 @@ export const settingsText = defineText(ko, {
       installNow: "Update now and restart",
       uacNote:
         "An administrator permission (UAC) prompt appears once during installation. The app restarts automatically afterward.",
+      silentNote: "Installs without a permission prompt. The app restarts automatically afterward.",
       downloadingPercent: (percent) => `Downloading… ${percent}%`,
       installedRestarting: "Installed — restarting…",
       launchingInstaller: "Starting the installer — approve the administrator permission prompt",
+      launchingInstallerSilent: "Starting the installer…",
       remoteUacConfirmTitle: "Update during a remote session",
       remoteUacConfirmMessage:
         "An administrator permission prompt will appear. It can't be clicked remotely — cancel if no one is at this PC to approve it.",

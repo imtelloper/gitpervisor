@@ -36,6 +36,22 @@
   Pop $0
   ; 이미 떠 있는 탐색기 · 터미널이 새 PATH 를 받게 알린다(WM_SETTINGCHANGE). 이미 열려 있던 셸 창은 새로 열어야 한다.
   SendMessage 0xFFFF 0x1A 0 "STR:Environment" /TIMEOUT=5000
+  ; 권한 창 없는 업데이트의 예약 작업 "Gitpervisor Update" 를 등록한다(DOCS/windows-silent-update-design.md §5 — 설치 = 이미 관리자
+  ; 동의를 받은 순간). 업데이트 모드에서도 돈다 — 등록기는 같은 내용이면 손대지 않는다(조용한 업데이트 중에는 그 작업이 실행 중이다).
+  ; 실패해도 설치는 계속한다 — 등록이 안 되면 업데이트가 권한 창 경로로 갈 뿐이다.
+  nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --gpv-register-update-task'
+  Pop $0
+!macroend
+
+; 설치 폴더를 지우기 전(템플릿의 Section Uninstall 맨 앞)에 예약 작업과 그 사본 폴더를 거둔다 — 제거 프로그램의 RMDir "$INSTDIR" 는
+; 비어 있을 때만 지우므로 update-staging 이 남으면 폴더째 남는다. 업데이트 모드의 제거 단계에서는 둘 다 다음 판이 쓴다.
+; schtasks 는 $SYSDIR 절대 경로로 부른다 — 관리자 권한 제거 프로그램이 PATH 로 exe 를 찾지 않게.
+!macro NSIS_HOOK_PREUNINSTALL
+  ${If} $UpdateMode <> 1
+    nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "Gitpervisor Update" /F'
+    Pop $0
+    RMDir /r "$INSTDIR\update-staging"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

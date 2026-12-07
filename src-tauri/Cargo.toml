@@ -29,6 +29,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# build.rs 가 Tauri 설정에서 업데이트 공개키 · 식별자를 읽는다(src/update_elevated_helper.rs). 잠금 파일에 이미 있는 판.
+serde_json = "1"
 
 [features]
 # 원격 데스크톱 e2e 스위치(DOCS/remote-desktop-design.md §12.3 ③) — 켜져 있고 GPV_REMOTE_E2E=1 이면 호스트 net 을 로컬 테스트
@@ -191,7 +193,11 @@ keyring = { version = "3", features = ["apple-native"] }
 # Win32_System_LibraryLoader: 번들 ConPTY 사이드로드(SetDllDirectoryW/GetModuleHandleW — lib.rs, 태스크 33).
 # Win32_System_Diagnostics_Debug(+_Kernel·_Memory — MiniDumpWriteDump 의 cfg 조건): UI 스레드 멈춤 때 자기 미니덤프(health/ui_stall.rs).
 # Win32_Globalization: GetACP — 인코딩 탐지의 마지막 폴백(한국어 Windows = CP949, text/encoding.rs).
-windows-sys = { version = "0.59", features = ["Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Globalization", "Win32_System_Services", "Win32_System_RestartManager", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry", "Wdk_Graphics_Direct3D"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Globalization", "Win32_System_Services", "Win32_System_RestartManager", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry", "Wdk_Graphics_Direct3D", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com"] }
+# Win32_Security(+_Authorization) · Win32_System_Com(windows-sys): 업데이트 권한 도우미의 승격 확인 · 사용자 SID · 알려진 폴더 경로
+# (update_elevated_helper.rs · update_task.rs). minisign-verify: 그 도우미가 플러그인과 같은 절차로 설치 파일 서명을 스스로
+# 검증한다 — 플러그인의 의존성이라 잠금 파일에 있는 판(DOCS/windows-silent-update-design.md §6-5).
+minisign-verify = "0.2.5"
 # 추출한 아이콘 BGRA→PNG 인코딩(리소스 모니터). tauri image-png가 같은 0.25를 트리에 가져 비용 미미.
 # jpeg: 화면 캡쳐 오버레이의 **표시용** 프레임. PNG는 같은 프레임에 667ms/9.75MB가 들어 예산을
 # 통째로 먹는다(실측 — DOCS/screen-capture-design.md §2.3). 최종 결과물은 항상 무손실 원본에서 뜬다.

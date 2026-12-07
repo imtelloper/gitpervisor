@@ -5,7 +5,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
 
 import { currentMessages } from "../i18n/ui-language";
-import { errorMessage, ipc, isIpcError } from "../lib/ipc";
+import { errorMessage, ipc, isIpcError, type UpdateApplyEvent } from "../lib/ipc";
 import { isWindows } from "../lib/platform";
 import { useUi } from "./ui";
 
@@ -19,7 +19,8 @@ function downloadPercent(downloaded: number, total: number): number {
 //  idle → checking → (upToDate | available | error)
 //  available → downloading(percent) → installed → relaunch()                  (macOS · Linux)
 //  available → downloading(percent) → launchingInstaller → installed → 앱 종료  (Windows)
-//                                      └ 권한 창 거절 → available
+//                                      ├ 권한 창 거절 → available
+//                                      └ 조용한 경로 실패 → available + "권한 창으로 설치할까요"(설계 K13)
 export type UpdaterStatus =
   | "idle"
   | "checking"
@@ -51,8 +52,15 @@ interface UpdaterState {
   setAutoCheck: (v: boolean) => void;
   /** 업데이트 확인. silent면 실패를 조용히(수동 확인만 에러 노출·있음 시 토스트). */
   check: (opts?: { silent?: boolean }) => Promise<void>;
-  /** 다운로드+설치 후 재실행(Windows 는 설치 프로그램이 앱을 다시 켠다). */
-  downloadAndInstall: () => Promise<void>;
+  /** Windows: 권한 창 없는 경로(예약 작업 — DOCS/windows-silent-update-design.md)가 있는가. null = 아직 묻지 않음. */
+  silentPathAvailable: boolean | null;
+  /** 진행 중인 Windows 설치가 조용한 경로인가 — 진행 문구가 권한 창 승인을 청하지 않게. */
+  silentInstalling: boolean;
+  /** 조용한 경로 유무를 다시 묻는다(실패하면 false). */
+  refreshSilentPath: () => Promise<boolean>;
+  /** 다운로드+설치 후 재실행(Windows 는 설치 프로그램이 앱을 다시 켠다). `confirmElevated` 는 Windows 에서 권한 창
+   *  경로로 갈 때만 부른다 — 원격 세션 확인(설계 K9)은 화면이 가진 정보라 호출자가 넘긴다. 조용한 경로에는 권한 창이 없다. */
+  downloadAndInstall: (confirmElevated?: (proceed: () => void) => void) => Promise<void>;
 }
 
 export const useUpdater = create<UpdaterState>((set, get) => ({
@@ -66,6 +74,22 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
   lastCheckedAt: null,
   notifiedVersion: null,
   autoCheck: localStorage.getItem(LS_AUTOCHECK) !== "off",
+  silentPathAvailable: null,
+  silentInstalling: false,
+
+  refreshSilentPath: async () => {
+    let available = false;
+    if (isWindows) {
+      try {
+        available = await ipc.updateSilentPathAvailable();
+      } catch (e) {
+        // 모르면 "없음"으로 친다 — 권한 창 경로는 늘 열려 있으니 조회 실패가 업데이트를 막지 않는다.
+        console.warn("권한 창 없는 업데이트 경로 조회 실패(권한 창 경로로 진행):", e);
+      }
+    }
+    set({ silentPathAvailable: available });
+    return available;
+  },
 
   setAutoCheck: (v) => {
     localStorage.setItem(LS_AUTOCHECK, v ? "on" : "off");
@@ -123,7 +147,7 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     }
   },
 
-  downloadAndInstall: async () => {
+  downloadAndInstall: async (confirmElevated = (proceed) => proceed()) => {
     const { update } = get();
     if (!update) return;
     set({ status: "downloading", progress: 0, error: null });
@@ -132,38 +156,14 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     // 수신까지 내렸다 — 2026-12-07 원격으로 쓰던 PC 에서 UAC 를 누를 사람이 없어 설치는 시작도 안 되고 앱·원격 수신만
     // 꺼진 채 남았다(DOCS/windows-silent-update-design.md §1). Rust 가 직접 띄우고, 설치 프로그램이 떠진 뒤에만 앱을 내린다.
     if (isWindows) {
-      try {
-        let total = 0;
-        await ipc.updateDownloadAndLaunchInstaller((ev) => {
-          switch (ev.type) {
-            case "downloadStarted":
-              total = ev.total ?? 0;
-              break;
-            case "progress":
-              set({ progress: downloadPercent(ev.downloaded, total) });
-              break;
-            case "launchingInstaller":
-              set({ status: "launchingInstaller", progress: 100 });
-              break;
-            case "installerStarted":
-              set({ status: "installed" });
-              break;
-            default: {
-              const unreachable: never = ev;
-              void unreachable;
-            }
-          }
-        });
-        // 설치 프로그램이 떠졌으면 Rust 가 프로세스를 끝내 여기로 돌아오지 않는다.
-      } catch (e) {
-        if (isIpcError(e) && e.code === "CANCELLED") {
-          // 권한 창 거절 — 오류가 아니다. 앱·원격 수신은 그대로이고 다시 누를 수 있게 둔다.
-          set({ status: "available", progress: 0 });
-          useUi.getState().pushToast("info", currentMessages().stores.updater.installCancelled);
-          return;
-        }
-        set({ status: "error", error: errorMessage(e) });
+      // 조회하는 동안에도 downloading 이다 — 버튼이 사라져 두 번 눌러 설치가 겹치지 않게.
+      if (await get().refreshSilentPath()) {
+        await runWindowsInstall(true);
+        return;
       }
+      // 확인 창은 모달이라 그동안 버튼을 다시 누를 수 없다. 취소하면 그대로 available 로 남는다.
+      set({ status: "available" });
+      confirmElevated(() => void runWindowsInstall(false));
       return;
     }
     try {
@@ -208,3 +208,55 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     }
   },
 }));
+
+/** Windows 두 경로 — 조용한 경로(예약 작업의 도우미) · 권한 창 경로(U1). 진행 이벤트는 같고 부르는 커맨드만 다르다. */
+async function runWindowsInstall(silent: boolean): Promise<void> {
+  const set = useUpdater.setState;
+  set({ status: "downloading", progress: 0, error: null, silentInstalling: silent });
+  let total = 0;
+  const onEvent = (ev: UpdateApplyEvent) => {
+    switch (ev.type) {
+      case "downloadStarted":
+        total = ev.total ?? 0;
+        break;
+      case "progress":
+        set({ progress: downloadPercent(ev.downloaded, total) });
+        break;
+      case "launchingInstaller":
+        set({ status: "launchingInstaller", progress: 100 });
+        break;
+      case "installerStarted":
+        set({ status: "installed" });
+        break;
+      default: {
+        const unreachable: never = ev;
+        void unreachable;
+      }
+    }
+  };
+  try {
+    await (silent ? ipc.updateDownloadAndApplySilently(onEvent) : ipc.updateDownloadAndLaunchInstaller(onEvent));
+    // 설치 프로그램이 떠졌으면 Rust 가 프로세스를 끝내 여기로 돌아오지 않는다.
+  } catch (e) {
+    if (isIpcError(e) && e.code === "CANCELLED") {
+      // 권한 창 거절 — 오류가 아니다. 앱·원격 수신은 그대로이고 다시 누를 수 있게 둔다.
+      set({ status: "available", progress: 0 });
+      useUi.getState().pushToast("info", currentMessages().stores.updater.installCancelled);
+      return;
+    }
+    if (silent && isIpcError(e) && e.code === "PERMISSION_DENIED") {
+      // 조용한 경로 실패(작업 실행 실패 · 도우미 거절 · 무응답) — 앱은 아무것도 내리지 않았다. 자동으로 권한 창 경로로 넘어가지
+      // 않는다: 원격에서는 그 창을 누를 수 없다(설계 K13). 이 확인이 원격 세션 확인(K9)을 겸하므로 그것을 또 띄우지 않는다.
+      set({ status: "available", progress: 0 });
+      const t = currentMessages().stores.updater;
+      useUi.getState().askConfirm({
+        title: t.silentInstallFailedTitle,
+        message: t.silentInstallFailedMessage(e.message),
+        confirmLabel: t.silentInstallFailedConfirmLabel,
+        onConfirm: () => void runWindowsInstall(false),
+      });
+      return;
+    }
+    set({ status: "error", error: errorMessage(e) });
+  }
+}

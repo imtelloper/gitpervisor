@@ -1689,7 +1689,7 @@ export type UpdateApplyEvent =
   | { type: "downloadStarted"; total: number | null }
   /** 누적 바이트 */
   | { type: "progress"; downloaded: number }
-  /** 설치 프로그램 실행 요청 — 여기서부터 권한(UAC) 창 대기 */
+  /** 설치 프로그램 실행 요청 — 여기서부터 권한(UAC) 창 대기(조용한 경로는 도우미의 결과 대기) */
   | { type: "launchingInstaller" }
   | { type: "installerStarted" };
 
@@ -1989,6 +1989,16 @@ export const ipc = {
     const onEventChannel = new Channel<UpdateApplyEvent>();
     onEventChannel.onmessage = onEvent;
     return callMutating<void>("update_download_and_launch_installer", { onEvent: onEventChannel }, 60 * 60_000);
+  },
+  /** Windows 릴리스 빌드에서 권한 창 없는 업데이트(예약 작업)를 쓸 수 있는가. dev 빌드 · 다른 OS 는 false. */
+  updateSilentPathAvailable: () => call<boolean>("update_silent_path_available"),
+  /** Windows 업데이트(권한 창 없이): 내려받아 예약 작업의 도우미에게 넘긴다. 설치가 시작되면 앱이 끝나 돌아오지 않는다.
+   *  조용한 경로 실패(작업 실행 실패 · 도우미 거절 · 무응답)는 PERMISSION_DENIED — 앱 그대로(설계 K13). */
+  updateDownloadAndApplySilently: (onEvent: (e: UpdateApplyEvent) => void) => {
+    // 호출마다 새 Channel — 같은 Channel 을 두 번 넘기면 출력이 영구 정지한다(CLAUDE.md).
+    const onEventChannel = new Channel<UpdateApplyEvent>();
+    onEventChannel.onmessage = onEvent;
+    return callMutating<void>("update_download_and_apply_silently", { onEvent: onEventChannel }, 60 * 60_000);
   },
   mcpStatus: () => call<McpStatus>("mcp_status", {}, { lane: "background", attempts: 1 }),
   setSettings: (settings: Settings) =>

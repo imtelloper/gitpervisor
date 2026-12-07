@@ -16,6 +16,9 @@ Tauri 2 공식 **`tauri-plugin-updater`**가 서명 검증 → 다운로드 → 
         → [지금 업데이트] → 내려받기(진행률) → minisign 서명 검증
         → Windows: 설치 프로그램을 직접 실행(perMachine = UAC 승격) → **떠진 뒤에** 자식 정리 → 종료 → 설치 프로그램이 앱을 다시 켠다
           (UAC 거절 · 시간 초과면 아무것도 끄지 않는다 — `update_apply.rs`, DOCS/windows-silent-update-design.md)
+          단, 설치 때 예약 작업 "Gitpervisor Update" 가 등록된 PC 는 **권한 창 없이** 간다: 설치 파일 · 요청을 앱 로컬 데이터에
+          쓰고 작업을 실행 → 관리자 권한 도우미가 서명 · 버전을 다시 검사해 설치 프로그램을 띄운다 → 그 결과를 확인한 뒤에 정리 · 종료.
+          실패하면 아무것도 끄지 않고 "권한 창으로 설치할까요"를 묻는다(windows-silent-update-design.md §4.1)
         → macOS · Linux: install() → 자식 정리 → relaunch()
 ```
 

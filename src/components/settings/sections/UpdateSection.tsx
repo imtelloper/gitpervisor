@@ -31,26 +31,33 @@ export function UpdateSection({ hl }: { hl: Set<string> }) {
     s.status === "launchingInstaller" ||
     s.status === "installed";
 
+  // 버튼 아래 안내가 맞는 말을 하게 — 조용한 경로가 있는 PC 에서 "권한 창이 뜹니다"라고 하지 않는다.
+  useEffect(() => {
+    void useUpdater.getState().refreshSilentPath();
+  }, []);
+
   const qc = useQueryClient();
-  // Windows 는 설치 때 관리자 권한(UAC) 창이 뜬다. 이 PC 에 원격 세션이 붙어 있으면 그 창을 원격으로 누를 수 없으니
-  // 먼저 묻는다(설계 K9). 붙어 있지 않으면 묻지 않는다 — 그 PC 앞의 사람에게는 버튼 아래 uacNote 로 충분하다.
+  // Windows 권한 창 경로(조용한 경로가 없을 때 — 스토어가 고른다)는 관리자 권한(UAC) 창이 뜬다. 이 PC 에 원격 세션이
+  // 붙어 있으면 그 창을 원격으로 누를 수 없으니 먼저 묻는다(설계 K9). 붙어 있지 않으면 묻지 않는다 — 그 PC 앞의 사람에게는
+  // 버튼 아래 uacNote 로 충분하다.
   // 세션은 react-query 캐시에서만 읽는다: remote_host_status 를 새로 부르면 수신이 꺼진 PC 에서도 호스트 net 을
   // 띄운다(ensure_host_net_child). 캐시는 제목 줄 원격 버튼이 채우고 remote://host-session 이벤트가 갱신한다.
   // 캐시가 없거나 조회가 실패한 상태면 묻지 않고 진행한다 — 상태를 모른다는 이유로 업데이트를 막지 않는다.
-  const startInstall = () => {
+  const confirmUacIfRemote = (proceed: () => void) => {
     const hostStatus = qc.getQueryState<RemoteHostStatus>(REMOTE_QUERY_KEYS.hostStatus);
     const session = hostStatus?.status === "error" ? null : (hostStatus?.data?.session ?? null);
     if (!isWindows || session === null) {
-      void s.downloadAndInstall();
+      proceed();
       return;
     }
     useUi.getState().askConfirm({
       title: msg.settings.update.remoteUacConfirmTitle,
       message: msg.settings.update.remoteUacConfirmMessage,
       confirmLabel: msg.settings.update.remoteUacConfirmLabel,
-      onConfirm: () => void s.downloadAndInstall(),
+      onConfirm: proceed,
     });
   };
+  const startInstall = () => void s.downloadAndInstall(confirmUacIfRemote);
 
   return (
     <div className="space-y-3">
@@ -103,7 +110,7 @@ export function UpdateSection({ hl }: { hl: Set<string> }) {
                 {msg.settings.update.installNow}
               </button>
               <div className="text-[10px] leading-4 text-fg-dim">
-                {msg.settings.update.uacNote}
+                {s.silentPathAvailable ? msg.settings.update.silentNote : msg.settings.update.uacNote}
               </div>
             </>
           )}
@@ -123,7 +130,9 @@ export function UpdateSection({ hl }: { hl: Set<string> }) {
             </div>
           )}
           {s.status === "launchingInstaller" && (
-            <div className="text-[12px] text-fg-muted">{msg.settings.update.launchingInstaller}</div>
+            <div className="text-[12px] text-fg-muted">
+              {s.silentInstalling ? msg.settings.update.launchingInstallerSilent : msg.settings.update.launchingInstaller}
+            </div>
           )}
           {s.status === "installed" && (
             <div className="text-[12px] text-fg-muted">{msg.settings.update.installedRestarting}</div>

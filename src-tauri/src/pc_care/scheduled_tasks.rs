@@ -203,7 +203,7 @@ async fn capture(program: &str, args: &[&str]) -> Result<std::process::Output, S
 }
 
 #[cfg(windows)]
-mod imp {
+pub(crate) mod imp {
     use chrono::TimeZone;
     use windows::core::{Interface, BSTR};
     use windows::Win32::Foundation::{E_ACCESSDENIED, RPC_E_CHANGED_MODE, VARIANT_FALSE, VARIANT_TRUE};
@@ -223,10 +223,11 @@ mod imp {
     use crate::pc_care::elevate::{run_elevated, ElevatedProgram};
 
     /// 이 스레드의 COM 초기화 짝. spawn_blocking 스레드는 재사용되니 init 마다 uninit 을 맞춘다.
-    struct ComGuard(bool);
+    /// 업데이트 예약 작업(update_task.rs)도 이것과 connect 를 쓴다.
+    pub(crate) struct ComGuard(bool);
 
     impl ComGuard {
-        fn init() -> windows::core::Result<Self> {
+        pub(crate) fn init() -> windows::core::Result<Self> {
             // SAFETY: 예약 인자 None, 같은 스레드에서 Drop 이 짝을 맞춘다.
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             if hr == RPC_E_CHANGED_MODE {
@@ -247,7 +248,7 @@ mod imp {
         }
     }
 
-    fn connect() -> windows::core::Result<ITaskService> {
+    pub(crate) fn connect() -> windows::core::Result<ITaskService> {
         // SAFETY: COM 이 이 스레드에서 초기화된 뒤에만 부른다(ComGuard).
         unsafe {
             let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;

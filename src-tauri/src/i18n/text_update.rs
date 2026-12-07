@@ -76,3 +76,51 @@ pub fn update_installer_no_process(path: impl Display) -> String {
         Lang::En => format!("Could not confirm the installer started ({path}) — the app was left running"),
     }
 }
+
+#[cfg(windows)]
+pub fn update_silent_path_check_failed(err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("권한 창 없는 업데이트를 쓸 수 있는지 확인하지 못했습니다: {err}"),
+        Lang::En => format!("Could not check whether updates can install without a permission prompt: {err}"),
+    }
+}
+
+#[cfg(windows)]
+pub fn update_request_dir_unavailable() -> &'static str {
+    match lang() {
+        Lang::Ko => "업데이트 요청 폴더(앱 로컬 데이터)를 찾지 못했습니다",
+        Lang::En => "Could not locate the update request folder (app local data)",
+    }
+}
+
+#[cfg(windows)]
+pub fn update_silent_outside_program_files() -> &'static str {
+    match lang() {
+        Lang::Ko => "권한 창 없이 설치하지 못했습니다 — 앱이 Program Files 아래에 설치돼 있지 않습니다",
+        Lang::En => "Couldn't install without a permission prompt — the app is not installed under Program Files",
+    }
+}
+
+#[cfg(windows)]
+pub fn update_silent_task_run_failed(err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("권한 창 없이 설치하지 못했습니다 — 업데이트 예약 작업을 실행하지 못했습니다: {err}"),
+        Lang::En => format!("Couldn't install without a permission prompt — failed to run the update scheduled task: {err}"),
+    }
+}
+
+#[cfg(windows)]
+pub fn update_silent_helper_rejected(reason: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("권한 창 없이 설치하지 못했습니다 — 업데이트 도우미가 설치를 거절했습니다 (사유: {reason})"),
+        Lang::En => format!("Couldn't install without a permission prompt — the update helper refused the installer (reason: {reason})"),
+    }
+}
+
+#[cfg(windows)]
+pub fn update_silent_no_response(secs: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("권한 창 없이 설치하지 못했습니다 — 업데이트 도우미가 {secs}초 안에 응답하지 않았습니다"),
+        Lang::En => format!("Couldn't install without a permission prompt — the update helper did not respond within {secs} seconds"),
+    }
+}

@@ -29,6 +29,10 @@ const ko = {
     newVersionAvailable: (version: string) => `새 버전 v${version}이 나왔습니다`,
     openUpdate: "업데이트 열기",
     installCancelled: "업데이트가 취소됐습니다 — 앱은 그대로 실행 중입니다",
+    silentInstallFailedTitle: "권한 창 없이 설치하지 못했습니다",
+    silentInstallFailedMessage: (reason: string) =>
+      `${reason} — 권한 창으로 설치할 수 있습니다. 원격으로 접속 중이라면 권한 창을 누를 수 없으니, 그 PC 앞에 사람이 있을 때만 진행하세요.`,
+    silentInstallFailedConfirmLabel: "권한 창으로 설치",
   },
 };
 
@@ -58,6 +62,10 @@ export const storesText = defineText(ko, {
       newVersionAvailable: (version) => `New version v${version} is available`,
       openUpdate: "View update",
       installCancelled: "Update cancelled — the app is still running",
+      silentInstallFailedTitle: "Couldn't install without a permission prompt",
+      silentInstallFailedMessage: (reason) =>
+        `${reason} — You can install with an administrator permission prompt instead. That prompt can't be clicked remotely — continue only if someone is at this PC.`,
+      silentInstallFailedConfirmLabel: "Install with permission prompt",
     },
   },
 });
