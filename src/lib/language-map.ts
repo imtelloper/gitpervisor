@@ -141,9 +141,9 @@ export function isPlayable(path: string): boolean {
   return isVideo(path) || isAudio(path);
 }
 
-// Office 문서 — 웹뷰가 렌더할 수 없는 ZIP+XML(또는 OLE) 바이너리다. 뷰어에서 텍스트 diff를
-// 시도하면 "바이너리 파일"이라는 막다른 안내만 나오므로, 라우팅을 갈라 OS 기본 앱
-// (Word/Excel/PowerPoint)으로 넘긴다. csv는 일부러 뺐다 — 텍스트라 Monaco에서 보는 게 낫다.
+// Office 문서 — ZIP+XML(또는 OLE) 바이너리다. 뷰어에서 텍스트 diff를 시도하면 "바이너리 파일"이라는
+// 막다른 안내만 나오므로 라우팅을 가른다 — OOXML 은 자체 보기(isXlsx·isDocx·isPptx), 구형 이진 형식은
+// OS 기본 앱(Word/Excel/PowerPoint)으로. csv는 일부러 뺐다 — 텍스트라 Monaco에서 보는 게 낫다.
 const OFFICE_EXT = new Set([
   "doc",
   "docx",
@@ -154,11 +154,30 @@ const OFFICE_EXT = new Set([
   "ppt",
   "pptx",
   "pptm",
+  "ppsx",
 ]);
 
-/** OS 기본 앱으로 넘길 Office 문서인가 (뷰어 라우팅·diff 게이팅 공용). */
+/** Office 문서인가 — 자체 보기 또는 OS 기본 앱 카드로 갈 파일(뷰어 라우팅·diff 게이팅 공용). */
 export function isOffice(path: string): boolean {
   return OFFICE_EXT.has(extOf(path));
+}
+
+/** 앱 안 시트 보기(XlsxView)로 열 Excel 통합 문서인가 — 구형 이진 `.xls` 는 빠진다(DOCS/office-viewer-design.md). */
+export function isXlsx(path: string): boolean {
+  const ext = extOf(path);
+  return ext === "xlsx" || ext === "xlsm";
+}
+
+/** 앱 안 문서 보기(DocxView)로 열 Word 문서인가 — 구형 이진 `.doc` 은 빠진다(DOCS/office-viewer-design.md). */
+export function isDocx(path: string): boolean {
+  const ext = extOf(path);
+  return ext === "docx" || ext === "docm";
+}
+
+/** 앱 안 슬라이드 보기(PptxView)로 열 PowerPoint 문서인가 — 구형 이진 `.ppt` 는 빠진다(DOCS/office-viewer-design.md). */
+export function isPptx(path: string): boolean {
+  const ext = extOf(path);
+  return ext === "pptx" || ext === "pptm" || ext === "ppsx";
 }
 
 /** 내장 PDF 뷰어로 열 문서인가. */

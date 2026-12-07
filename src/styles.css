@@ -546,3 +546,11 @@ textarea {
     10px -10px,
     -10px 0;
 }
+
+/* Office 보기 찾기 — 흰 종이 위라 앱 테마색 대신 형광펜 노랑, 현재 결과는 주황(DOCS/office-viewer-design.md「⑤ › 찾기」). */
+::highlight(gpv-office-find) {
+  background-color: #fff176;
+}
+::highlight(gpv-office-find-current) {
+  background-color: #ff9800;
+}

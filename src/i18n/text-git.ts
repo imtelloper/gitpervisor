@@ -65,9 +65,6 @@ const ko = {
     officeExcel: "Excel 통합 문서",
     officePowerPoint: "PowerPoint 프레젠테이션",
     officeGeneric: "Office 문서",
-    officeDescCommit:
-      "웹뷰에서는 표시할 수 없는 형식입니다. 이 커밋 버전이 아니라 작업 트리의 현재 파일이 열립니다.",
-    officeDesc: "웹뷰에서는 표시할 수 없는 형식입니다. 기본 앱으로 열어 확인하세요.",
     openExternally: "외부 앱으로 열기",
     modeWorktree: "인덱스 ↔ 워킹 트리",
     modeIndex: "HEAD ↔ 인덱스 (staged)",
@@ -372,9 +369,6 @@ export const gitText = defineText(ko, {
       officeExcel: "Excel workbook",
       officePowerPoint: "PowerPoint presentation",
       officeGeneric: "Office document",
-      officeDescCommit:
-        "This format can't be shown in the webview. The current working tree file opens, not this commit's version.",
-      officeDesc: "This format can't be shown in the webview. Open it in the default app.",
       openExternally: "Open in external app",
       modeWorktree: "Index ↔ working tree",
       modeIndex: "HEAD ↔ index (staged)",

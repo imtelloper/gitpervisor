@@ -742,6 +742,410 @@ export interface VideoFilmstrip {
   tileH: number;
 }
 
+// ── Office 차트 — 세 형식 공용(DOCS/office-viewer-design.md「⑤ 차트」). 값은 차트 부품의 캐시에서 ──
+
+export interface OfficeChart {
+  kind: "bar" | "line" | "area" | "pie" | "doughnut" | "scatter" | "radar" | "unsupported";
+  horizontal?: boolean;
+  grouping?: "clustered" | "stacked" | "percentStacked";
+  title?: string;
+  categories: string[];
+  series: {
+    name: string;
+    values: (number | null)[];
+    /** scatter */
+    xValues?: (number | null)[];
+    color?: string;
+    /** 혼합 차트에서 판 종류와 다를 때 */
+    kind?: "bar" | "line" | "area" | "scatter";
+  }[];
+  /** pie · doughnut 의 점 색 */
+  pointColors?: (string | null)[];
+  /** 테마 accent1~6 */
+  palette: string[];
+  legend?: "right" | "left" | "top" | "bottom";
+  xTitle?: string;
+  yTitle?: string;
+}
+
+/** Office 보기의 커밋 보기 인자 — 없으면 작업 폴더 파일, `rev` 면 그 커밋, `revParent` 면 그 부모 커밋의 파일. */
+export interface OfficeRev {
+  rev?: string;
+  revParent?: boolean;
+}
+
+// ── xlsx 보기(DOCS/office-viewer-design.md「IPC 계약」) — Rust `xlsx_read_sheet` 와 필드를 같이 맞춘다 ──
+
+/** 시트 왼쪽 위(A1 모서리) 기준 px. row_start = 0 응답에만 온다. */
+export type XlsxDrawing = { x: number; y: number; w: number; h: number } & (
+  | { type: "pic"; part: string; mime: string }
+  | { type: "chart"; chart: OfficeChart }
+);
+
+export interface XlsxBorder {
+  color: string;
+  width: 1 | 2 | 3;
+  line: "solid" | "dashed" | "dotted" | "double";
+}
+
+export interface XlsxCellStyle {
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  color?: string;
+  bg?: string;
+  /** pt */
+  fontSize?: number;
+  fontName?: string;
+  hAlign?: "left" | "center" | "right";
+  vAlign?: "top" | "middle" | "bottom";
+  wrap: boolean;
+  borderTop?: XlsxBorder;
+  borderRight?: XlsxBorder;
+  borderBottom?: XlsxBorder;
+  borderLeft?: XlsxBorder;
+}
+
+export interface XlsxCell {
+  /** 0 기반 열 */
+  c: number;
+  /** 표시 문자열(숫자 서식 적용 끝) */
+  v: string;
+  /** 숫자·날짜 / 글자 / 참거짓 / 오류 — 기본 정렬을 가른다 */
+  k: "n" | "s" | "b" | "e";
+  /** styles 인덱스 */
+  s?: number;
+  /** 수식 원문("=" 없이) */
+  f?: string;
+  /** 조건부 서식 데이터 막대 */
+  bar?: { pct: number; color: string };
+  /** 편집 원문 — 표시 문자열 v 와 다를 때만(서식 없는 숫자 · ISO 날짜 · "TRUE"/"FALSE") */
+  e?: string;
+}
+
+export interface XlsxMerge {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
+}
+
+export interface XlsxSheetView {
+  /** 숨김 시트 제외, 통합 문서 순서 */
+  sheetNames: string[];
+  sheetIndex: number;
+  /** px. 길이 = 보여 줄 열 수. 0 = 숨긴 열 */
+  colWidths: number[];
+  defaultRowHeight: number;
+  /** 기본과 다른 행만. h=0 = 숨긴 행 */
+  rowHeights: { r: number; h: number }[];
+  rowCount: number;
+  /** r 오름차순, 빈 행 생략. cells 는 c 오름차순 */
+  rows: { r: number; cells: XlsxCell[] }[];
+  /** 0 기반, 양끝 포함 */
+  merges: XlsxMerge[];
+  /** 조각마다 다시 번호를 매긴다 — 화면이 합칠 때 밀어서 붙인다 */
+  styles: XlsxCellStyle[];
+  /** 열 상한에 걸렸다 */
+  truncated: boolean;
+  totalRows: number;
+  /** 있으면 행이 더 있다 — 이 값을 rowStart 로 다시 부른다 */
+  nextRowStart?: number;
+  /** row_start = 0 응답에만(옛 Rust 는 안 준다 — ipc.xlsxReadSheet 가 [] 로 채운다) */
+  drawings: XlsxDrawing[];
+  /** `<mtime_ms>:<len>` — row_start = 0 · 작업 트리 파일일 때만. 저장의 expectedStamp 로 돌려준다 */
+  fileStamp?: string;
+  /** 시트 보호 · 읽기 상한에서 끊긴 시트 — 고칠 수 없다 */
+  readOnly?: "protected" | "cut";
+  /** 이 앱으로 저장한 뒤 Excel 이 아직 다시 계산하지 않았다 — 수식 칸의 값이 옛 값일 수 있다 */
+  formulasStale?: boolean;
+}
+
+/** `xlsx_save_cells` 편집 하나 — sheet 는 읽기의 sheetIndex(숨김 제외), text 는 친 그대로 */
+export interface XlsxCellEdit {
+  sheet: number;
+  r: number;
+  c: number;
+  text: string;
+}
+
+export interface XlsxSaveResult {
+  stamp: string;
+  /** 이번 저장에서 원본 백업을 만들었을 때 */
+  backupPath?: string;
+}
+
+/** `office_save_text` 편집 하나(DOCS/office-viewer-design.md「④ … 글자(2차)」) — was 는 편집을 시작할 때 `office_paragraph_text` 로 받은 글자 */
+export interface OfficeTextEdit {
+  part: string;
+  at: number;
+  was: string;
+  text: string;
+}
+
+export type OfficeSaveResult = XlsxSaveResult;
+
+// ── docx 보기(DOCS/office-viewer-design.md「② Word 보기」) — Rust `docx_read` 와 필드를 같이 맞춘다 ──
+
+export interface DocxBorder {
+  color: string;
+  /** px, 최소 1 */
+  width: number;
+  line: "solid" | "dashed" | "dotted" | "double";
+}
+
+export type DocxRun =
+  | {
+      t: "text";
+      text: string;
+      bold?: boolean;
+      italic?: boolean;
+      underline?: boolean;
+      strike?: boolean;
+      caps?: boolean;
+      color?: string;
+      highlight?: string;
+      /** pt — 상속을 끝낸 값 */
+      fontSize?: number;
+      fontName?: string;
+      fontNameEa?: string;
+      vertAlign?: "super" | "sub";
+      link?: string;
+      /** 각주 번호 run — 누르면 그 각주로 간다 */
+      note?: { kind: "foot" | "end"; index: number };
+    }
+  | { t: "image"; /** images 인덱스 */ image: number; width: number; height: number }
+  | { t: "break" }
+  | { t: "chart"; /** charts 인덱스 */ chart: number; width: number; height: number }
+  | { t: "math"; math: MathNode; /** m:oMathPara — 한 줄을 차지한다 */ block?: boolean };
+
+/** OMML 수식 — serde tag = "m" */
+export type MathNode =
+  | { m: "row"; items: MathNode[] }
+  | { m: "text"; text: string; /** m:nor — 기울이지 않는다 */ plain?: boolean }
+  | { m: "frac"; num: MathNode; den: MathNode }
+  | { m: "sup"; base: MathNode; sup: MathNode }
+  | { m: "sub"; base: MathNode; sub: MathNode }
+  | { m: "subsup"; base: MathNode; sub: MathNode; sup: MathNode }
+  | { m: "rad"; deg?: MathNode; body: MathNode }
+  | { m: "nary"; op: string; sub?: MathNode; sup?: MathNode; body: MathNode }
+  | { m: "delim"; open: string; close: string; sep: string; items: MathNode[] }
+  | { m: "func"; name: MathNode; arg: MathNode }
+  | { m: "matrix"; rows: MathNode[][] }
+  | { m: "over"; body: MathNode; mark: string }
+  | { m: "under"; body: MathNode; mark: string };
+
+export interface DocxNote {
+  /** "1", "i" 또는 사용자 지정 기호 */
+  mark: string;
+  blocks: DocxBlock[];
+}
+
+export interface DocxParagraph {
+  runs: DocxRun[];
+  align?: "left" | "center" | "right" | "justify";
+  /** px. 내어쓰기는 indentFirstLine 음수 */
+  indentLeft?: number;
+  indentRight?: number;
+  indentFirstLine?: number;
+  spaceBefore?: number;
+  spaceAfter?: number;
+  /** 배수(lineRule auto) */
+  lineHeight?: number;
+  /** px(exact · atLeast) */
+  lineHeightPx?: number;
+  /** 1~9 */
+  heading?: number;
+  list?: { marker: string; level: number };
+  bg?: string;
+  borderTop?: DocxBorder;
+  borderBottom?: DocxBorder;
+  /** 문단 주소 — 자기 부품(DocxView.parts) 기준. 작업 트리 파일만, 쪽 나눔으로 갈린 블록은 같은 값 */
+  at?: number;
+}
+
+export interface DocxCell {
+  blocks: DocxBlock[];
+  colSpan?: number;
+  rowSpan?: number;
+  bg?: string;
+  vAlign?: "top" | "middle" | "bottom";
+  borderTop?: DocxBorder;
+  borderRight?: DocxBorder;
+  borderBottom?: DocxBorder;
+  borderLeft?: DocxBorder;
+}
+
+export interface DocxTable {
+  /** px (tblGrid) */
+  colWidths: number[];
+  align?: "left" | "center" | "right";
+  rows: { height?: number; cells: DocxCell[] }[];
+}
+
+export type DocxBlock =
+  | ({ type: "p" } & DocxParagraph)
+  | ({ type: "table" } & DocxTable)
+  | { type: "textbox"; blocks: DocxBlock[] }
+  | { type: "pageBreak" };
+
+export interface DocxView {
+  /** px */
+  page: { width: number; marginTop: number; marginRight: number; marginBottom: number; marginLeft: number };
+  blocks: DocxBlock[];
+  /** base64. 그릴 수 없는 형식·상한 초과분은 data: "" */
+  images: { mime: string; data: string }[];
+  truncated: boolean;
+  header?: DocxBlock[];
+  footer?: DocxBlock[];
+  /** 아래 셋은 옛 Rust 가 안 준다 — ipc.docxRead 가 [] 로 채운다 */
+  footnotes: DocxNote[];
+  endnotes: DocxNote[];
+  charts: OfficeChart[];
+  /** 아래 둘은 작업 트리 파일일 때만(커밋 보기는 없다) — `<mtime_ms>:<len>` */
+  fileStamp?: string;
+  /** 문단 at 의 기준 부품 경로 — 본문 · 표 칸 · 글상자는 body */
+  parts?: { body: string; header?: string; footer?: string; footnotes?: string; endnotes?: string };
+}
+
+// ── pptx 보기(DOCS/office-viewer-design.md「③ PowerPoint 보기」) — Rust `pptx_read` 와 필드를 같이 맞춘다. 길이 px · 글자 pt ──
+
+export type PptxFill =
+  | { kind: "solid"; color: string }
+  | { kind: "gradient"; /** CSS linear-gradient 각도 */ angle: number; stops: { pos: number; color: string }[] }
+  | { kind: "image"; part: string; mime: string };
+
+export interface PptxLine {
+  color: string;
+  width: number;
+  dash?: "dash" | "dot";
+  headArrow?: boolean;
+  tailArrow?: boolean;
+}
+
+export type PptxRun =
+  | {
+      t: "text";
+      text: string;
+      fontSize: number;
+      bold?: boolean;
+      italic?: boolean;
+      underline?: boolean;
+      strike?: boolean;
+      color?: string;
+      fontName?: string;
+      fontNameEa?: string;
+      vertAlign?: "super" | "sub";
+      link?: string;
+    }
+  | { t: "break"; fontSize: number };
+
+export interface PptxParagraph {
+  runs: PptxRun[];
+  align?: "left" | "center" | "right" | "justify";
+  marginLeft?: number;
+  /** 음수 = 내어쓰기 */
+  indent?: number;
+  spaceBefore?: number;
+  spaceAfter?: number;
+  /** 배수(spcPct) */
+  lineHeight?: number;
+  /** spcPts */
+  lineHeightPx?: number;
+  bullet?: { text: string; color?: string; font?: string; sizePct?: number };
+  /** pt. run 이 없을 때 이 문단 높이를 정하는 글자 크기 */
+  emptySize: number;
+  /** 문단 주소(PptxSlide.part 기준) — 슬라이드 부품에서 온 문단만(레이아웃 · 마스터 · 노트 글자는 없음 = 고칠 수 없음) */
+  at?: number;
+}
+
+export interface PptxTextBody {
+  anchor: "top" | "middle" | "bottom";
+  /** 왼 · 위 · 오른 · 아래 */
+  insets: [number, number, number, number];
+  wrap: boolean;
+  vert?: "vert" | "vert270" | "eaVert";
+  paragraphs: PptxParagraph[];
+}
+
+export interface PptxCell {
+  text: PptxTextBody;
+  colSpan?: number;
+  rowSpan?: number;
+  fill?: string;
+  borderTop?: { color: string; width: number };
+  borderRight?: { color: string; width: number };
+  borderBottom?: { color: string; width: number };
+  borderLeft?: { color: string; width: number };
+}
+
+interface PptxShapeBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** 도, 시계 방향 */
+  rot?: number;
+  flipH?: boolean;
+  flipV?: boolean;
+}
+
+/** a:outerShdw — px */
+export interface PptxShadow {
+  dx: number;
+  dy: number;
+  blur: number;
+  color: string;
+}
+
+export type PptxShape = PptxShapeBox &
+  (
+    | {
+        type: "shape";
+        geom: string;
+        path?: string;
+        fill?: PptxFill;
+        line?: PptxLine;
+        text?: PptxTextBody;
+        /** a:avLst 의 gd(name → "val N" 의 N 그대로) */
+        adj?: Record<string, number>;
+        shadow?: PptxShadow;
+      }
+    | {
+        type: "pic";
+        part: string;
+        /** "" = 못 그리는 형식 */
+        mime: string;
+        crop?: { l: number; t: number; r: number; b: number };
+        shadow?: PptxShadow;
+        /** 포스터 그림 + 재생 표시(재생은 못 한다) */
+        media?: "video" | "audio";
+      }
+    | { type: "table"; colWidths: number[]; rows: { height: number; cells: PptxCell[] }[] }
+    | { type: "chart"; chart: OfficeChart }
+    | { type: "placeholder"; kind: "chart" | "diagram" | "ole" | "media" | "other" }
+  );
+
+export interface PptxSlide {
+  bg?: PptxFill;
+  /** 그리는 순서(뒤가 위) */
+  shapes: PptxShape[];
+  hidden?: boolean;
+  notes?: string;
+  /** 슬라이드 부품 경로(예 `ppt/slides/slide3.xml`) — 작업 트리 파일만 */
+  part?: string;
+}
+
+export interface PptxView {
+  width: number;
+  height: number;
+  slides: PptxSlide[];
+  truncated: boolean;
+  /** 작업 트리 파일일 때만 */
+  fileStamp?: string;
+}
+
 /** 프로젝트 로고 — 레포 안에서 찾은 이미지, 없으면 GitHub 소유자 아바타. 못 찾으면 null. */
 export interface ProjectLogo {
   /** `data:image/…;base64,…` — 16px로 그려지므로 원본이 작으면 그대로 통과시킨다. */
@@ -2138,6 +2542,41 @@ export const ipc = {
   // 파일트리에서 실행 파일 더블클릭 → OS 기본 실행기로 띄운다(프론트가 확인 후 호출).
   runExecutable: (projectId: string, relPath: string) =>
     callMutating<void>("run_executable", { projectId, relPath }),
+  /** xlsx 시트 하나 — 부를 때마다 zip 을 다시 연다(설계 DOCS/office-viewer-design.md). 수십 MB 통합 문서를 감안해 넉넉히 기다리고 재시도는 한 번만. */
+  // 아래 셋의 `?? []` 는 계약 ⑤ 에서 늘어난 필드를 옛 응답에도 채워 두는 **유일한** 자리다 — 화면은 있다고 믿고 쓴다.
+  xlsxReadSheet: (projectId: string, relPath: string, sheetIndex: number, rowStart = 0, r: OfficeRev = {}) =>
+    call<XlsxSheetView>(
+      "xlsx_read_sheet",
+      { projectId, relPath, sheetIndex, rowStart, rev: r.rev, revParent: r.revParent },
+      { timeoutMs: 30_000, attempts: 2 },
+    ).then((v) => ({ ...v, drawings: v.drawings ?? [] })),
+  /** xlsx 셀 편집 저장 — 여러 시트를 한 번에, 파일은 한 번만 쓴다. 읽은 뒤 파일이 바뀌었으면 CONFLICT. */
+  xlsxSaveCells: (projectId: string, relPath: string, edits: XlsxCellEdit[], expectedStamp: string) =>
+    callMutating<XlsxSaveResult>("xlsx_save_cells", { projectId, relPath, edits, expectedStamp }),
+  /** docx 한 편 — 그림까지 base64 로 실려 올 수 있어 넉넉히 기다린다(설계 DOCS/office-viewer-design.md ②). */
+  docxRead: (projectId: string, relPath: string, r: OfficeRev = {}) =>
+    call<DocxView>(
+      "docx_read",
+      { projectId, relPath, rev: r.rev, revParent: r.revParent },
+      { timeoutMs: 30_000, attempts: 2 },
+    ).then((v) => ({ ...v, footnotes: v.footnotes ?? [], endnotes: v.endnotes ?? [], charts: v.charts ?? [] })),
+  /** pptx 구조만 — 그림은 싣지 않고 부품 경로만 준다(설계 DOCS/office-viewer-design.md ③). */
+  pptxRead: (projectId: string, relPath: string, r: OfficeRev = {}) =>
+    call<PptxView>("pptx_read", { projectId, relPath, rev: r.rev, revParent: r.revParent }, { timeoutMs: 30_000, attempts: 2 }),
+  /** docx · pptx 문단 하나의 편집 글자(편집 상자를 열 때) — 읽은 뒤 파일이 바뀌었으면 CONFLICT. */
+  officeParagraphText: (projectId: string, relPath: string, part: string, at: number, expectedStamp: string) =>
+    call<{ text: string }>("office_paragraph_text", { projectId, relPath, part, at, expectedStamp }).then((r) => r.text),
+  /** docx · pptx 문단 글자 저장 — 파일은 한 번만 쓴다. 읽은 뒤 파일이 바뀌었으면 CONFLICT. */
+  officeSaveText: (projectId: string, relPath: string, edits: OfficeTextEdit[], expectedStamp: string) =>
+    callMutating<OfficeSaveResult>("office_save_text", { projectId, relPath, edits, expectedStamp }),
+  /** Office 문서 안 그림 한 장(`ppt/media/…` · `xl/media/…` · `word/media/…`) raw 바이트 — readFileRaw 와 같은 모양.
+   *  같은 부품을 두 번 부르지 않는 건 화면의 문서 단위 캐시 몫이다. */
+  officeReadMedia: (projectId: string, relPath: string, part: string, r: OfficeRev = {}) =>
+    call<ArrayBuffer | number[]>(
+      "office_read_media",
+      { projectId, relPath, part, rev: r.rev, revParent: r.revParent },
+      { timeoutMs: 60_000, attempts: 1, dedup: false },
+    ).then(rawResponseBytes),
   // 로컬 .html을 내장 브라우저에서 열 루프백 URL을 만든다(파일트리 우클릭 → "브라우저로 열기").
   // 반환된 http://127.0.0.1 URL은 classifyMode가 iframe 경로로 태워 렌더한다.
   // 폴더별 포트 캐시로 멱등이라 call(타임아웃+재시도)이 안전 — 응답 유실 시 영구 대기 방지.

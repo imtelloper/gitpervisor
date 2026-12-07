@@ -106,6 +106,8 @@ flate2 = "1"
 tar = "0.4"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Office 문서 보기(DOCS/office-viewer-design.md) — xlsx 의 XML 파서. 이미 전이 의존으로 잠금 파일에 있는 판이라 새로 받지 않는다.
+quick-xml = "0.37"
 tauri-plugin-process = "2"
 # 화면 캡쳐 전역 단축키(DOCS/screen-capture-design.md §5.4). 앱이 포커스가 아닐 때 동작하는 것이
 # 기능의 전제라 인앱 단축키로는 대체되지 않는다. 등록은 Rust에서만 하므로 JS 권한은 안 준다.

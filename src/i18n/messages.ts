@@ -39,6 +39,7 @@ import { remoteText } from "./text-remote";
 import { fileManagerText } from "./text-file-manager";
 import { sshText } from "./text-ssh";
 import { pmText } from "./text-pm";
+import { officeText } from "./text-office";
 
 export function messagesFor(locale: Locale) {
   return {
@@ -77,6 +78,7 @@ export function messagesFor(locale: Locale) {
     ssh: sshText[locale],
     fileManager: fileManagerText[locale],
     pm: pmText[locale],
+    office: officeText[locale],
   };
 }
 

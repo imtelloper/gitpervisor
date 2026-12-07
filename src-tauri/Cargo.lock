@@ -2992,6 +2992,7 @@ dependencies = [
  "openssl-sys",
  "percent-encoding",
  "portable-pty",
+ "quick-xml 0.37.5",
  "redis",
  "reqwest",
  "russh",

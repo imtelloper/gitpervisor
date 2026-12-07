@@ -23,6 +23,7 @@ mod mcp_terminal_tools;
 mod mcp_pm_tools;
 mod monitor;
 mod notifications;
+mod office;
 mod pc_care;
 mod proc_icons;
 // 타이핑 경로 우선순위 — 비특권 우선순위 상향이 Windows에만 있다(모듈 머리 주석).
@@ -1588,6 +1589,13 @@ pub fn run() {
             commands::font_read_raw,
             commands::open_external_url,
             commands::open_urls_in_chrome,
+            commands::xlsx_read_sheet,
+            commands::xlsx_save_cells,
+            commands::docx_read,
+            commands::pptx_read,
+            commands::office_read_media,
+            commands::office_paragraph_text,
+            commands::office_save_text,
             commands::ocr_image,
             commands::image_doc_read,
             commands::image_doc_write,

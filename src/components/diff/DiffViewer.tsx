@@ -45,11 +45,14 @@ import { currentMessages, useMessages } from "../../i18n/ui-language";
 import { encodingLabel, errorMessage, ipc, isIpcError } from "../../lib/ipc";
 import type { DiffTarget } from "../../lib/ipc";
 import { isMod } from "../../lib/platform";
-import { isImage, isOffice, isPdf, isPlayable, languageOf, opensInOwnViewer } from "../../lib/language-map";
+import { isDocx, isImage, isOffice, isPdf, isPlayable, isPptx, isXlsx, languageOf, opensInOwnViewer } from "../../lib/language-map";
 import { translateRequest } from "../../lib/translate";
 import { useDiff, useReopenWithEncoding, useSettings, useWriteFile } from "../../queries";
 import { useUi } from "../../stores/ui";
 import { EmptyState } from "../common/EmptyState";
+import DocxView from "../office/DocxView";
+import PptxView from "../office/PptxView";
+import XlsxView from "../office/XlsxView";
 import ImageView from "./ImageView";
 import MediaView from "./MediaView";
 import MarkdownView from "./MarkdownView";
@@ -77,11 +80,10 @@ function officeKindName(prefix: (typeof OFFICE_KIND)[number]["prefix"], msg: Mes
 }
 
 /**
- * Office 문서 카드 — 웹뷰가 못 그리는 형식을 OS 기본 앱으로 넘긴다.
+ * Office 문서 카드 — 앱 안에서 그리지 않는 경우에 OS 기본 앱으로 넘긴다.
  *
- * 인앱 렌더를 하지 않는 이유: docx/xlsx는 라이브러리로 대략 그릴 수 있지만 pptx는 브라우저에서
- * 쓸 만한 렌더러가 없어 **세 종류 중 하나만 되는 반쪽 기능**이 된다. Word/Excel/PowerPoint는
- * 이미 설치돼 있고 서식·수식·차트를 정확히 그린다. ImageView의 미지원 형식 폴백과 같은 처리다.
+ * OOXML(xlsx·xlsm → XlsxView, docx·docm → DocxView, pptx·pptm·ppsx → PptxView)은 커밋 보기까지 자체 보기가 그린다. 여기로
+ * 오는 것은 구형 이진 형식(.doc·.xls·.ppt)뿐이다. 단계·범위는 DOCS/office-viewer-design.md.
  */
 function OfficeView({
   projectId,
@@ -98,7 +100,7 @@ function OfficeView({
   const kind = OFFICE_KIND.find((k) => ext.startsWith(k.prefix));
   // 커밋 뷰에서도 여는 건 **작업 트리의 현재 파일**이다(다른 뷰와 달리 과거 버전을 꺼내지
   // 않는다). 말 안 하면 사용자는 그 커밋 시점 문서를 본다고 믿는다 — 조용히 다른 내용이다.
-  const desc = mode === "commit" ? msg.git.diff.officeDescCommit : msg.git.diff.officeDesc;
+  const desc = mode === "commit" ? msg.office.common.legacyDescCommit : msg.office.common.legacyDesc;
   return (
     <EmptyState
       icon={kind?.icon ?? FileQuestion}
@@ -299,6 +301,8 @@ export default function DiffViewer({
   const isMediaView = isPlayable(target.path);
   // Office 문서(docx/xlsx/pptx…) — 웹뷰가 못 그리는 바이너리라 OS 기본 앱으로 넘긴다.
   const isOfficeView = isOffice(target.path);
+  // 커밋 보기는 그 커밋의 판을 꺼내 그린다(뷰어 안 [이 커밋 | 이전] 으로 부모 판).
+  const officeRev = target.mode === "commit" ? target.sha : undefined;
   // PDF — 모드와 무관하게 워크트리 파일을 내장 pdf.js 뷰어로 렌더(보기 전용, M1).
   const isPdfView = isPdf(target.path);
   // 자기 뷰어로 여는 파일(이미지·미디어·Office·PDF)은 useDiff 가 꺼져 있어 diff 가 **직전 파일의
@@ -932,6 +936,12 @@ export default function DiffViewer({
               selectionRef={selectionRef}
             />
           </Suspense>
+        ) : isOfficeView && isXlsx(path) ? (
+          <XlsxView key={`${projectId}:${path}:${officeRev ?? ""}`} projectId={projectId} path={path} rev={officeRev} />
+        ) : isOfficeView && isDocx(path) ? (
+          <DocxView key={`${projectId}:${path}:${officeRev ?? ""}`} projectId={projectId} path={path} rev={officeRev} />
+        ) : isOfficeView && isPptx(path) ? (
+          <PptxView key={`${projectId}:${path}:${officeRev ?? ""}`} projectId={projectId} path={path} rev={officeRev} />
         ) : isOfficeView ? (
           <OfficeView projectId={projectId} path={path} mode={target.mode} />
         ) : isLoading ? (
