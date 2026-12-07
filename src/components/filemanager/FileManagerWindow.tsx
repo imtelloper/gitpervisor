@@ -31,10 +31,13 @@ function readSplit(): number {
   }
 }
 
-/** 마지막 폴더 기억 키 — ssh 는 호스트마다, 원격 데스크톱 세션은 번호가 매번 달라 기억하지 않는다. */
-function lastFolderKey(remote: FileManagerRemote | "local"): string | null {
+/**
+ * 마지막 폴더 기억 키 — ssh 는 호스트마다. 원격 데스크톱은 세션 번호가 매번 달라 내가 붙인 호스트 이름(`label`)으로 가른다.
+ * ponytail: 이름이 같은 호스트 둘은 한 칸을 나눠 쓴다(없는 폴더면 홈으로 떨어진다) — 거슬리면 호스트 고유 id 를 FmRemoteInfo 에 실어라.
+ */
+function lastFolderKey(remote: FileManagerRemote | "local", label: string): string {
   if (remote === "local") return "gp:fm-last:local";
-  return remote.kind === "ssh" ? `gp:fm-last:ssh:${remote.hostId}` : null;
+  return remote.kind === "ssh" ? `gp:fm-last:ssh:${remote.hostId}` : `gp:fm-last:rd:${label}`;
 }
 
 /**
@@ -187,7 +190,7 @@ export default function FileManagerWindow({ remote }: { remote: FileManagerRemot
                 home={localHome}
                 source={localSource}
                 deletePermanent={false}
-                storageKey={lastFolderKey("local")}
+                storageKey={lastFolderKey("local", "")}
                 refreshTick={refreshLocal}
                 canTransfer={ready}
                 onTransfer={send}
@@ -230,7 +233,7 @@ export default function FileManagerWindow({ remote }: { remote: FileManagerRemot
                 home={status.info.home}
                 source={remoteSource}
                 deletePermanent={status.info.deleteIsPermanent}
-                storageKey={lastFolderKey(remote)}
+                storageKey={lastFolderKey(remote, status.info.label)}
                 refreshTick={refreshRemote}
                 canTransfer
                 onTransfer={receive}

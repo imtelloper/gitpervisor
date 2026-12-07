@@ -110,8 +110,8 @@ export function FileManagerPane({
   home: string;
   source: FmPaneSource;
   deletePermanent: boolean;
-  /** 마지막 폴더를 기억할 localStorage 키 — null 이면 기억하지 않는다(원격 데스크톱 세션은 번호가 매번 다르다) */
-  storageKey: string | null;
+  /** 마지막 폴더를 기억할 localStorage 키 */
+  storageKey: string;
   refreshTick: number;
   canTransfer: boolean;
   /** 이 창의 선택을 반대편으로 — 보내기/받기 버튼·우클릭·끌어 놓기가 모두 이것을 부른다 */
@@ -184,7 +184,7 @@ export function FileManagerPane({
           setFilter("");
           if (scroller.current) scroller.current.scrollTop = 0;
         }
-        if (storageKey) writeStorage(storageKey, target);
+        writeStorage(storageKey, target);
         // 폴더가 0개여도 부른다 — 새 호출이 앞 폴더의 스캔을 멈추게 한다(Rust 쪽 계약).
         const scan = ++sizeScan.current;
         pendingSizes.current = [];
@@ -227,12 +227,10 @@ export function FileManagerPane({
   // 마운트: 마지막 폴더 → 안 열리면 홈. 루트 목록(드라이브)도 함께.
   useEffect(() => {
     let last: string | null = null;
-    if (storageKey) {
-      try {
-        last = localStorage.getItem(storageKey);
-      } catch {
-        last = null; // 못 읽으면 홈에서 시작
-      }
+    try {
+      last = localStorage.getItem(storageKey);
+    } catch {
+      last = null; // 못 읽으면 홈에서 시작
     }
     void (async () => {
       const ok = last ? await go(last, { push: false }) : false;
