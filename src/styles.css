@@ -413,6 +413,14 @@ textarea {
   max-width: none;
   padding: 12px 16px 48px;
 }
+/* 메모 검색어 강조 — 편집기(장식)와 MD 렌더 뷰(CSS Custom Highlight)가 같은 색. 검색 패널·세션 기록의
+ * 일치 표시(bg-accent/40)와 같은 값이다. 글자색은 그대로 둔다. */
+.cm-memo-search-hit {
+  background: color-mix(in srgb, var(--color-accent) 40%, transparent);
+}
+::highlight(gpv-memo-search) {
+  background-color: color-mix(in srgb, var(--color-accent) 40%, transparent);
+}
 
 /* ── AI(Claude Code) 작업 상태 — PROJECTS 바 행 배경 ──────────────────────
  * 작업 중: 은은하게 흐르는 무지개 그라데이션(배경 이미지라 텍스트는 그대로 위에).

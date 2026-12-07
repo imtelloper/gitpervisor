@@ -5,6 +5,11 @@ import { useEffect, useImperativeHandle, useRef } from "react";
 
 import { imageFilesOf } from "../../lib/memo-image-pipeline";
 import { insertMemoImages, memoLivePreview } from "../../lib/memo-live-preview";
+import {
+  memoSearchHighlight,
+  scrollToFirstMemoSearchHit,
+  setMemoEditorSearchQuery,
+} from "../../lib/memo-search-highlight";
 
 export interface MemoEditorHandle {
   getDoc: () => string;
@@ -26,6 +31,8 @@ interface MemoEditorProps {
   placeholder: string;
   /** 마운트하면서 포커스를 잡고 커서를 끝에 둔다. */
   autoFocus?: boolean;
+  /** 메모 패널 검색칸의 글자 — 본문의 일치를 배경색으로 칠하고, 열 때·바뀔 때 첫 일치로 스크롤한다. */
+  searchQuery?: string;
   ref?: React.Ref<MemoEditorHandle>;
 }
 
@@ -78,6 +85,7 @@ export default function MemoEditor({
   onBlur,
   placeholder,
   autoFocus,
+  searchQuery = "",
   ref,
 }: MemoEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -104,6 +112,7 @@ export default function MemoEditor({
           EditorView.contentAttributes.of({ spellcheck: "false" }),
           memoEditorTheme,
           memoLivePreview(),
+          memoSearchHighlight(searchQuery),
           EditorView.updateListener.of((update) => {
             if (!update.docChanged) return;
             if (update.transactions.some((tr) => tr.annotation(externalReplace))) return;
@@ -139,12 +148,20 @@ export default function MemoEditor({
       view.focus();
       view.dispatch({ selection: { anchor: view.state.doc.length } });
     }
+    // 커서를 끝에 둔 뒤에 건다 — 검색으로 연 메모는 커서 자리보다 일치가 보여야 한다.
+    scrollToFirstMemoSearchHit(view);
     return () => {
       viewRef.current = null;
       view.destroy();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 마운트 1회. 메모 전환은 부모의 key 가 다시 마운트한다.
   }, []);
+
+  // 마운트 때의 값은 위에서 초기 상태로 들어갔다 — 같은 값이면 setMemoEditorSearchQuery 가 아무것도 안 한다.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view) setMemoEditorSearchQuery(view, searchQuery);
+  }, [searchQuery]);
 
   useImperativeHandle(
     ref,

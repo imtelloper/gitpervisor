@@ -37,6 +37,7 @@ import { MenuItem } from "../workspace/TerminalPane";
 import { MemoCategoryMenu } from "./MemoCategoryMenu";
 import type { MemoEditorHandle } from "./MemoEditor";
 import { MemoMarkdownImage } from "./MemoMarkdownImage";
+import { useMemoSearchHighlight } from "./useMemoSearchHighlight";
 
 // CodeMirror 는 메모장을 처음 열 때만 불러온다 — 타이틀바(메모장 버튼)는 앱이 뜨는 순간부터 있다.
 const MemoEditor = lazy(() => import("./MemoEditor"));
@@ -185,6 +186,9 @@ export function MemoPanel({
   // 반대로 "지금 이 메모를 고쳐 쓰는 중"은 과도 상태라 영속하지 않는다 — 다시 열면
   // 렌더된 본문부터 보는 게 MD 모드를 켠 이유다.
   const [editing, setEditing] = useState(false);
+  // 상태로 받는 ref — MD 렌더 뷰가 붙고 떨어질 때 검색어 강조를 다시 건다.
+  const [mdViewEl, setMdViewEl] = useState<HTMLDivElement | null>(null);
+  useMemoSearchHighlight(mdViewEl, query, draft.text);
   function toggleMdMode() {
     const next = !mdMode;
     if (next) localStorage.setItem("gp:memo-md", "1");
@@ -850,6 +854,7 @@ export function MemoPanel({
                 ref={editorRef}
                 initialText={draft.text}
                 autoFocus
+                searchQuery={query}
                 placeholder={t.editorPlaceholder}
                 onChange={(text) => {
                   setDraft((d) => ({ ...d, text }));
@@ -867,6 +872,7 @@ export function MemoPanel({
           )
         ) : (
           <div
+            ref={setMdViewEl}
             onClick={startEditing}
             className="min-h-0 flex-1 cursor-text overflow-y-auto"
           >
