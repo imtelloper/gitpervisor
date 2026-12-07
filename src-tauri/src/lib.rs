@@ -1587,6 +1587,7 @@ pub fn run() {
             commands::pdf_font_candidates,
             commands::font_read_raw,
             commands::open_external_url,
+            commands::open_urls_in_chrome,
             commands::ocr_image,
             commands::image_doc_read,
             commands::image_doc_write,

@@ -24,6 +24,7 @@ import type {
   ReportMap,
   ReportRecord,
   RepoStatus,
+  Settings,
   TargetSize,
   Todo,
 } from "../lib/ipc";
@@ -1229,6 +1230,29 @@ export function useSetSettings() {
     },
     onError: (e) => useUi.getState().pushToast("error", errorMessage(e)),
   });
+}
+
+/**
+ * 설정의 일부만 고친다 — **직전 설정을 다시 읽어** 덮는다. 설정 다이얼로그가 열린 채라면 그쪽 폼이 들고 있던 옛 스냅샷이
+ * 이쪽 변경을 덮을 수 있는데, 적어도 이 호출이 다른 키를 되돌리지는 않게 한다. 성공하면 true.
+ */
+export function useUpdateSettings() {
+  const setSettings = useSetSettings();
+  return async (patch: (cur: Settings) => Partial<Settings>): Promise<boolean> => {
+    let cur: Settings;
+    try {
+      cur = await ipc.getSettings();
+    } catch (e) {
+      useUi.getState().pushToast("error", errorMessage(e));
+      return false;
+    }
+    try {
+      await setSettings.mutateAsync({ ...cur, ...patch(cur) });
+      return true;
+    } catch {
+      return false; // 토스트는 useSetSettings 의 onError 가 이미 냈다
+    }
+  };
 }
 
 // (구 useAutoFetch 제거 — 자동 fetch는 Rust 스케줄러(fetch_scheduler.rs)가 담당한다.

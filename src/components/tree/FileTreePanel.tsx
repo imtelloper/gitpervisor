@@ -20,6 +20,7 @@ import {
   Pencil,
   PencilLine,
   Play,
+  Star,
   Trash2,
   Type,
   X,
@@ -60,7 +61,7 @@ import { openDocWindow, openFolderWindow } from "../../lib/floating";
 import { formatBytes } from "../../lib/format";
 import { errorMessage, ipc, isIpcError } from "../../lib/ipc";
 import { logFatal } from "../../lib/logging";
-import type { ChangeKind, DirEntry, FileChange, RepoStatus, TreeKindFile } from "../../lib/ipc";
+import type { ChangeKind, DirEntry, FavoriteFile, FileChange, RepoStatus, TreeKindFile } from "../../lib/ipc";
 import { isHtml, isImage, isVideo } from "../../lib/language-map";
 import { joinPath, parentDir, validateEntryName } from "../../lib/path";
 import { isSqliteFileName, openSqliteFile } from "../../lib/sqlite-file";
@@ -80,8 +81,10 @@ import {
   usePasteClipboardFiles,
   useSaveImage,
   useSetProjectLogo,
+  useSettings,
   useStatus,
   useTreeKindFiles,
+  useUpdateSettings,
 } from "../../queries";
 import { isPreviewUrl, useBrowsers } from "../../stores/browser";
 import {
@@ -96,6 +99,7 @@ import { useTreeState } from "../../stores/treeState";
 import { selectActiveDiff, selectBlockingOverlay, useUi } from "../../stores/ui";
 import { CollapsedPanelStrip } from "../common/CollapsedPanelStrip";
 import { DragGhost, type DragGhostHandle } from "../common/DragGhost";
+import { sameFavoriteFile } from "../launcher/FavoriteFilesTool";
 import { ProjectLogo } from "../common/ProjectLogo";
 import { ResizeHandle } from "../common/ResizeHandle";
 import { PathPropertiesDialog, type PropsTarget, usePathProperties } from "./PathPropertiesDialog";
@@ -663,6 +667,8 @@ export function FileTreePanel({
   const { data: projects } = useProjects();
   const pushToast = useUi((s) => s.pushToast);
   const askConfirm = useUi((s) => s.askConfirm);
+  const { data: settings } = useSettings();
+  const updateSettings = useUpdateSettings();
   const askPrompt = useUi((s) => s.askPrompt);
   const selectDiff = useUi((s) => s.selectDiff);
   // 로컬 .html을 내장 브라우저 탭으로 열기 위한 스토어 액션.
@@ -1556,6 +1562,20 @@ export function FileTreePanel({
   const menuIsRunnable = menu
     ? !menu.isDir && !menu.root && isRunnable(menu.name)
     : false;
+  // 즐겨찾는 파일(기능 모음) — 파일만. 실행 파일이 아니어도 된다: 누르면 OS 기본 앱으로 열린다.
+  const menuFavorite: FavoriteFile | null =
+    menu && !menu.isDir && !menu.root ? { projectId, relPath: menu.path } : null;
+  const menuIsFavorite =
+    !!menuFavorite && (settings?.favoriteFiles ?? []).some((f) => sameFavoriteFile(f, menuFavorite));
+  const toggleFavoriteFile = (f: FavoriteFile) =>
+    void updateSettings((cur) => {
+      const list = cur.favoriteFiles ?? [];
+      return {
+        favoriteFiles: list.some((x) => sameFavoriteFile(x, f))
+          ? list.filter((x) => !sameFavoriteFile(x, f))
+          : [...list, f],
+      };
+    });
   // 멀티선택된 변환 가능 이미지들 — 우클릭 대상이 선택에 포함되면 일괄 변환 메뉴를 띄운다.
   const selImages = useMemo(
     () => [...treeSel].filter((p) => isImage(p) && !/\.svg$/i.test(p)),
@@ -1742,6 +1762,16 @@ export function FileTreePanel({
                   onClick={() => {
                     // 더블클릭 실행과 동일 경로 — 토스트 처리까지 onDouble이 담당한다.
                     onDouble(menu.path, menu.name);
+                    setMenu(null);
+                  }}
+                />
+              )}
+              {menuFavorite && (
+                <MenuItem
+                  icon={Star}
+                  label={menuIsFavorite ? msg.tree.menu.removeFavoriteFile : msg.tree.menu.addFavoriteFile}
+                  onClick={() => {
+                    toggleFavoriteFile(menuFavorite);
                     setMenu(null);
                   }}
                 />

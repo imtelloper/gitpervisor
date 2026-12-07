@@ -223,6 +223,23 @@ pub struct FavoriteFolder {
     pub name: String,
 }
 
+/// URL 묶음 하나(타이틀바 기능 모음) — [열기]를 누르면 `urls` 를 크롬 새 창에 탭으로 한꺼번에 연다(commands/url_group.rs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlGroup {
+    pub id: String,
+    pub name: String,
+    pub urls: Vec<String>,
+}
+
+/// 즐겨찾는 파일 — 파일 트리 우클릭으로 등록, 기능 모음에서 눌러 실행한다(`run_executable` 과 같은 경로·가드).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoriteFile {
+    pub project_id: String,
+    pub rel_path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -324,6 +341,8 @@ pub struct Settings {
     /// 즐겨찾기 폴더 (태스크 66). **이 목록이 곧 `commands/favorites.rs` 의 허용 루트다** —
     /// 등록되지 않은 경로는 읽기·썸네일·열기가 전부 거부된다. 비어 있으면 폴더 창을 열 수 없다.
     pub favorite_folders: Vec<FavoriteFolder>,
+    pub url_groups: Vec<UrlGroup>,
+    pub favorite_files: Vec<FavoriteFile>,
     /// 화면 캡쳐를 확정하면 클립보드에 더해 스크린샷 폴더에도 PNG 로 남긴다(commands/capture.rs). 기본 켬 —
     /// 사용자가 쓰던 캡쳐 툴(PicPick)이 "자동 저장 + 항상 클립보드" 였다(2026-11-10).
     pub capture_auto_save: bool,
@@ -401,6 +420,8 @@ impl Default for Settings {
             stt_model: "turbo-q5".to_string(),
             stt_language: "auto".to_string(),
             favorite_folders: Vec::new(),
+            url_groups: Vec::new(),
+            favorite_files: Vec::new(),
             capture_auto_save: true,
             capture_save_dir: None,
             record_save_dir: None,

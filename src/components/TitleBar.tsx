@@ -19,7 +19,6 @@ import { openAggregateWindow } from "../lib/aggregate-window";
 import { openFolderWindow, openMemoWindow, openReportWindow } from "../lib/floating";
 import { ipc, type FavoriteFolder } from "../lib/ipc";
 import { isMac, modLabel } from "../lib/platform";
-import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useProjects, useQuarantinedTools, useSettings, useSetSettings, useTodos } from "../queries";
 import { useOccludesWebview } from "../stores/occlusion";
 import { attachRemoteHostEvents } from "../stores/remote";
@@ -27,13 +26,13 @@ import { useTerminals } from "../stores/terminals";
 import { useUi } from "../stores/ui";
 import { FolderPeek } from "./folder/FolderPeek";
 import { GlobalMemoPopover } from "./memo/GlobalMemoPopover";
-import { PmButton } from "./pm/PmButton";
 import { useRemoteHostStatus } from "./remote/remote-panel-parts";
 import { RemotePanel } from "./remote/RemotePanel";
 import { SshPanel } from "./ssh/SshPanel";
 import { SysMonitor } from "./SysMonitor";
+import { TitleBarTools } from "./TitleBarTools";
 import { WindowControls } from "./WindowControls";
-import { PromptHistoryButton } from "./workspace/TermSessionControls";
+import { titleBarToolAnchorRect } from "../lib/titlebar-tool-anchor";
 
 const appWindow = getCurrentWindow();
 const isMacOS = /Mac/i.test(navigator.userAgent);
@@ -75,16 +74,9 @@ export function TitleBar() {
         </span>
       </div>
 
-      {/* 가운데: 모아보기 토글 + 즐겨찾기 폴더 + 작업 리포트 + 전체 프롬프트 히스토리 + 메모장 + 원격.
+      {/* 가운데: 핀한 편의 도구 + [전체 도구] 그리드(TitleBarTools).
           버튼마다 오른쪽 mr-2.5가 붙어 있어 같은 폭(pl-2.5)을 왼쪽에 줘야 버튼들이 정확히 가운데다. */}
-      <div data-gpv="titlebar-tools" className="flex h-full items-center pl-2.5">
-        <AggregateButton />
-        <FavoritesButton />
-        <ReportButton />
-        <PromptHistoryButton />
-        <GlobalMemoButton />
-        <RemoteSshPmButtonSet />
-      </div>
+      <TitleBarTools withAggregate dataGpv="titlebar-tools" />
 
       {/* 우: 시스템 모니터 + macOS 격리 도구 배지(차단 항목 있을 때만) + 창 컨트롤 */}
       <div data-tauri-drag-region data-gpv="titlebar-right" className="flex h-full items-center justify-end">
@@ -221,7 +213,7 @@ export function FavoritesButton({ className }: { className?: string }) {
   const unadded = presets.filter((p) => !favs.some((f) => f.path === p.path));
 
   return (
-    <div className="relative mr-2.5" onClick={(e) => e.stopPropagation()}>
+    <div className={`relative ${className ? "" : "mr-2.5"}`} onClick={(e) => e.stopPropagation()}>
       <button
         onClick={() => setOpen((v) => !v)}
         title={msg.app.titleBar.favoritesButtonTitle}
@@ -315,7 +307,7 @@ export function FavoritesButton({ className }: { className?: string }) {
 }
 
 /** 터미널 모아보기 토글 버튼 — 열린 터미널이 하나라도 있을 때만 표시. 클릭할 때마다 열림/닫힘. */
-function AggregateButton() {
+export function AggregateButton({ className }: { className?: string }) {
   const msg = useMessages();
   const aggregateOpen = useUi((s) => s.aggregateOpen);
   const toggleAggregate = useUi((s) => s.toggleAggregate);
@@ -338,11 +330,11 @@ function AggregateButton() {
           ? msg.app.titleBar.aggregateInWindowTitle
           : msg.app.titleBar.aggregateButtonTitle(hotkeyLabel)
       }
-      className={`mr-2.5 flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${
+      className={`flex items-center gap-1 rounded ${
         aggregateOpen || windowOpen
           ? "bg-raised text-accent"
           : "text-fg-muted hover:bg-raised hover:text-fg"
-      }`}
+      } ${className ?? "mr-2.5 px-1.5 py-0.5 text-[10px]"}`}
     >
       <LayoutGrid size={11} /> {msg.app.titleBar.aggregateButton}
     </button>
@@ -450,7 +442,7 @@ export function GlobalMemoButton({ className }: { className?: string }) {
       closeRef.current?.();
       return;
     }
-    const r = btnRef.current?.getBoundingClientRect();
+    const r = titleBarToolAnchorRect(btnRef.current);
     if (r) setAnchor({ top: r.bottom + 6 });
   };
 
@@ -517,7 +509,7 @@ export function RemoteButton({ className }: { className?: string }) {
       setAnchor(null);
       return;
     }
-    const r = btnRef.current?.getBoundingClientRect();
+    const r = titleBarToolAnchorRect(btnRef.current);
     if (r) setAnchor({ right: window.innerWidth - r.right, top: r.bottom + 6 });
   };
 
@@ -546,19 +538,8 @@ export function RemoteButton({ className }: { className?: string }) {
   );
 }
 
-/** 원격 · SSH · 프로젝트는 메인 타이틀바와 모아보기 창에 늘 한 세트로 들어간다 — 한쪽에만 버튼을 더하는 일이 없게 묶어 둔다. */
-export function RemoteSshPmButtonSet() {
-  return (
-    <>
-      {isRemoteFeatureVisible() && <RemoteButton />}
-      <SshButton />
-      <PmButton />
-    </>
-  );
-}
-
 /** SSH 호스트 진입점(DOCS/ssh-manager-design.md §4) — 원격 버튼 오른쪽. 원격 기능 표시 여부와 무관하게 항상 보인다. */
-export function SshButton() {
+export function SshButton({ className }: { className?: string }) {
   const msg = useMessages();
   const btnRef = useRef<HTMLButtonElement>(null);
   const [anchor, setAnchor] = useState<{ right: number; top: number } | null>(null);
@@ -568,7 +549,7 @@ export function SshButton() {
       setAnchor(null);
       return;
     }
-    const r = btnRef.current?.getBoundingClientRect();
+    const r = titleBarToolAnchorRect(btnRef.current);
     if (r) setAnchor({ right: window.innerWidth - r.right, top: r.bottom + 6 });
   };
 
@@ -579,9 +560,9 @@ export function SshButton() {
         onClick={onClick}
         data-gpv="ssh-button"
         title={msg.ssh.buttonTitle}
-        className={`mr-2.5 flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${
+        className={`flex items-center gap-1 rounded ${
           anchor ? "bg-raised text-accent" : "text-fg-muted hover:bg-raised hover:text-fg"
-        }`}
+        } ${className ?? "mr-2.5 px-1.5 py-0.5 text-[10px]"}`}
       >
         <Server size={11} /> {msg.ssh.button}
       </button>

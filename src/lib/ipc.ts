@@ -364,6 +364,8 @@ export interface Settings {
   /** 즐겨찾기 폴더 (태스크 66). **이 목록이 곧 백엔드의 허용 루트다** — `fav_*` 커맨드는 여기
    *  등록된 폴더 아래가 아니면 거부한다. 비어 있으면 폴더 창을 열 수 있는 경로가 없다. */
   favoriteFolders: FavoriteFolder[];
+  urlGroups: UrlGroup[];
+  favoriteFiles: FavoriteFile[];
   captureAutoSave: boolean; // 캡쳐 확정 시 스크린샷 폴더에도 PNG — 기본 true(commands/capture.rs)
   // 화면 캡처·녹화 (commands/capture.rs · record.rs) — 폴더 null = OS 기본(recordDefaultDirs)
   captureSaveDir: string | null;
@@ -480,6 +482,19 @@ export interface FmTransferSummary {
 export interface FavoriteFolder {
   path: string;
   name: string;
+}
+
+/** URL 묶음 — 기능 모음의 [URL 묶음]에서 [열기]를 누르면 크롬 새 창에 탭으로 한꺼번에 연다(commands/url_group.rs). */
+export interface UrlGroup {
+  id: string;
+  name: string;
+  urls: string[];
+}
+
+/** 즐겨찾는 파일 — 파일 트리 우클릭으로 등록, 기능 모음에서 눌러 실행(runExecutable). */
+export interface FavoriteFile {
+  projectId: string;
+  relPath: string;
 }
 
 /** 즐겨찾기 폴더 안의 항목 하나 (commands/favorites.rs `fav_list`). */
@@ -1953,6 +1968,9 @@ export const ipc = {
   // PDF 링크를 OS 기본 앱으로 — http/https/mailto만 허용(Rust가 신뢰 경계에서 재검증).
   openExternalUrl: (url: string) =>
     callMutating<void>("open_external_url", { url }, 10_000),
+  /** http(s) 만 — 하나라도 아니면 통째로 거절. "default" = 크롬이 없어 기본 브라우저로 열었다. */
+  openUrlsInChrome: (urls: string[]) =>
+    callMutating<"chrome" | "default">("open_urls_in_chrome", { urls }, 15_000),
   // 프리페치 배치 (worktree 전용) — background 레인(클릭에 양보), 재시도 없음, 짧은 타임아웃
   getWorktreeDiffs: (projectId: string, paths: string[]) =>
     call<FileDiff[]>(

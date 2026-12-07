@@ -126,9 +126,12 @@ export function GlobalMemoPopover({
         // cursor-auto·select-text: 이 팝오버는 타이틀바(<header> select-none cursor-default)
         // 안에 DOM으로 들어가 상속을 받는다 — 편집기에는 상속을 끊어 준다.
         className="fixed z-50 flex cursor-auto overflow-hidden rounded-lg border border-edge bg-panel shadow-xl select-text"
+        // 가운데 정렬은 transform 이 아니라 좌우 0 + auto 여백으로 한다 — transform 이 걸리면 안쪽 fixed
+        // 메뉴(메모 행 우클릭)가 화면이 아니라 이 상자 기준으로 놓여 커서에서 멀리 떨어져 뜬다.
         style={{
-          left: "50%",
-          transform: "translateX(-50%)",
+          left: 0,
+          right: 0,
+          marginInline: "auto",
           top: anchor.top,
           width: size.w,
           height: size.h,

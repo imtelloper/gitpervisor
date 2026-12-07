@@ -15,7 +15,7 @@ const PmModal = lazy(() => import("./PmModal"));
  * 타이틀바 [프로젝트](작업 관리, DOCS/project-tasks-design.md §4.1) — SSH 버튼 오른쪽. 모양은 SSH 버튼과 같다.
  * 클릭 = 모달 열기/닫기, 우클릭 = 별도 창(리포트 버튼과 같은 관용구). 모달이 떠 있을 때의 재클릭은 모달 백드롭이 받아 닫는다.
  */
-export function PmButton() {
+export function PmButton({ className }: { className?: string }) {
   const msg = useMessages();
   const pmOpen = useUi((s) => s.pmOpen);
   const setPmOpen = useUi((s) => s.setPmOpen);
@@ -46,9 +46,9 @@ export function PmButton() {
         }}
         data-gpv="pm-button"
         title={msg.pm.buttonTitle}
-        className={`mr-2.5 flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${
+        className={`flex items-center gap-1 rounded ${
           pmOpen ? "bg-raised text-accent" : "text-fg-muted hover:bg-raised hover:text-fg"
-        }`}
+        } ${className ?? "mr-2.5 px-1.5 py-0.5 text-[10px]"}`}
       >
         <KanbanSquare size={11} /> {msg.pm.button}
         {overdue > 0 && (

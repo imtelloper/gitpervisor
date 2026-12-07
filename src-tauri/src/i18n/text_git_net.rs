@@ -166,6 +166,20 @@ pub fn external_link_invalid() -> &'static str {
     }
 }
 
+pub fn url_group_invalid(url: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("http(s) 주소가 아닙니다: {url}"),
+        Lang::En => format!("Not an http(s) address: {url}"),
+    }
+}
+
+pub fn url_group_empty() -> &'static str {
+    match lang() {
+        Lang::Ko => "열 주소가 없습니다",
+        Lang::En => "No addresses to open",
+    }
+}
+
 pub fn external_link_not_allowed() -> &'static str {
     match lang() {
         Lang::Ko => "허용되지 않는 링크입니다",
