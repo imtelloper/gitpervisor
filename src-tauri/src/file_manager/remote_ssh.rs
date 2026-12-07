@@ -13,8 +13,9 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, FileType, SftpString, StatusCode};
 use tauri::ipc::Channel;
 use tauri::AppHandle;
+use tokio_util::sync::CancellationToken;
 
-use super::transfer_plan::{fm_native_to_wire, fm_path_style_from_wire_home, fm_remote_join, fm_remote_name, fm_remote_parent, fm_wire_to_native, FmWalkKind};
+use super::transfer_plan::{fm_native_to_wire, fm_path_style_from_wire_home, fm_remote_join, fm_remote_name, fm_remote_parent, fm_wire_to_native, FmWalkKind, FM_WALK_MAX_ENTRIES};
 use super::{FileManagerRemote, FmEntry, FmEntryKind, FmPathStyle, FmRemoteInfo};
 use crate::commands::validate_new_name;
 use crate::error::{ErrorCode, IpcError};
@@ -273,6 +274,37 @@ impl FmSshRemote {
             }
         }
         Ok(())
+    }
+
+    /// 폴더 안 파일 크기의 합 `(바이트, 다 셌나)` — 취소되면 None(`fm_dir_sizes`). 링크는 따라가지 않는다.
+    pub(crate) async fn fm_ssh_dir_size(&self, path: &str, cancel: &CancellationToken) -> Option<(u64, bool)> {
+        let (mut bytes, mut entries, mut complete) = (0u64, 0usize, true);
+        let mut stack = vec![SftpString::from(self.wire(path))];
+        while let Some(dir) = stack.pop() {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            // 권한 없는 폴더 하나 때문에 전체 값을 버리지 않는다 — 건너뛰고 하한(complete=false)으로 보인다.
+            let Ok(listing) = self.sftp.read_dir(dir.clone()).await else {
+                complete = false;
+                continue;
+            };
+            for e in listing {
+                entries += 1;
+                if entries > FM_WALK_MAX_ENTRIES {
+                    return Some((bytes, false));
+                }
+                let meta = e.metadata();
+                // ponytail: 나열 속성을 stat 으로 주는 서버에선 폴더 링크가 폴더로 보여 따라 들어간다 — 순환은 항목 상한이 끊는다.
+                // 정확히 하려면 폴더마다 lstat(지우기의 `fm_ssh_delete_one` 처럼) — 폴더 수만큼 왕복이 는다.
+                match meta.file_type() {
+                    FileType::Dir => stack.push(dir.join(e.file_name())),
+                    FileType::File => bytes = bytes.saturating_add(meta.len()),
+                    FileType::Symlink | FileType::Other => {}
+                }
+            }
+        }
+        Some((bytes, complete))
     }
 
     // ── 전송이 쓰는 것(transfer_run.rs) ────────────────────────────────────────

@@ -19,6 +19,9 @@ use crate::error::{ErrorCode, IpcError};
 use crate::i18n::{text_file_manager, text_files, text_remote};
 use crate::remote_viewer_link::{viewer_file_rpc_begin, viewer_file_transfer_begin, viewer_files_host_name, viewer_net_send_to_session, ViewerFileTransferNews};
 
+/// 폴더 크기 하나에 방문할 폴더 상한 — 호스트가 RPC 를 초당 50건으로 늦춰(`FILE_RPC_PER_SECOND_MAX`) 3천 개면 1분이다.
+const FM_RD_SIZE_MAX_DIRS: usize = 3_000;
+
 pub(crate) struct FmRdRemote {
     /// 뷰어 창의 탭 번호 — 그 탭이 다시 접속해도 같다.
     pub(crate) session_id: u64,
@@ -225,6 +228,45 @@ impl FmRdRemote {
     pub(crate) async fn fm_rd_trash(&self, paths: &[String]) -> Result<(), IpcError> {
         let first = paths.first().map(String::as_str).unwrap_or_default();
         self.fm_rd_done(FileRpcOp::Trash { paths: paths.to_vec() }).await.map_err(|f| f.into_ipc(|m| text_file_manager::fm_delete_failed(first, &m)))
+    }
+
+    /// 폴더 안 파일 크기의 합 `(바이트, 다 셌나)` — 취소되면 None(`fm_dir_sizes`). 링크는 따라가지 않는다(호스트 목록은 링크의 대상을
+    /// 알려 주지 않는다). 방문 폴더가 `FM_RD_SIZE_MAX_DIRS` 를 넘으면 거기까지의 하한.
+    pub(crate) async fn fm_rd_dir_size(&self, path: &str, cancel: &CancellationToken) -> Option<(u64, bool)> {
+        // ponytail: 폴더마다 RPC 왕복 — 느리면 호스트 쪽에 dir-size RPC 를 더한다(프로토콜 변경)
+        let (mut bytes, mut entries, mut dirs, mut complete) = (0u64, 0usize, 0usize, true);
+        let mut stack = vec![path.to_string()];
+        while let Some(dir) = stack.pop() {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            dirs += 1;
+            if dirs > FM_RD_SIZE_MAX_DIRS {
+                return Some((bytes, false));
+            }
+            let listing = match self.fm_rd_list_all(&dir).await {
+                Ok(listing) => listing,
+                // 권한 없는 폴더 하나 때문에 전체 값을 버리지 않는다 — 건너뛰고 하한(complete=false)으로 보인다.
+                Err(FmRdFailure::Host(_)) => {
+                    complete = false;
+                    continue;
+                }
+                // 접속이 끝났거나(남은 폴더도 다 실패한다) 한 폴더가 항목 상한을 넘었다 — 거기까지의 하한.
+                Err(FmRdFailure::Link(_)) => return Some((bytes, false)),
+            };
+            for entry in listing {
+                entries += 1;
+                if entries > FM_WALK_MAX_ENTRIES {
+                    return Some((bytes, false));
+                }
+                match entry.kind {
+                    FileWireEntryKind::Dir => stack.push(fm_remote_join(&dir, &entry.name, self.style)),
+                    FileWireEntryKind::File => bytes = bytes.saturating_add(entry.size),
+                    FileWireEntryKind::Symlink | FileWireEntryKind::Other | FileWireEntryKind::Unknown => {}
+                }
+            }
+        }
+        Some((bytes, complete))
     }
 
     // ── 전송이 쓰는 것(transfer_run.rs) ────────────────────────────────────────

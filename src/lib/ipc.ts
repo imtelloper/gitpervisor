@@ -448,6 +448,12 @@ export interface FmPromptRequest {
   kind: "hostKey" | "secret" | "text";
   message: string;
 }
+/** 폴더 하나의 재귀 크기. complete=false 면 하한값(상한에 걸렸거나 못 읽은 하위 폴더가 있다) */
+export interface FmDirSize {
+  name: string;
+  bytes: number;
+  complete: boolean;
+}
 export type FmTransferDirection = "upload" | "download";
 /** 보낼/받을 항목 — 원본 쪽의 절대 경로 */
 export interface FmTransferItem {
@@ -1994,6 +2000,16 @@ export const ipc = {
   fmLocalRename: (path: string, newName: string) => callMutating<string>("fm_local_rename", { path, newName }),
   /** 휴지통으로 */
   fmLocalTrash: (paths: string[]) => callMutating<void>("fm_local_trash", { paths }),
+  /** 같은 폴더에 zip 이름의 새 폴더를 만들어 풀고 그 절대 경로를 돌려준다(이미 있으면 "이름 (1)") */
+  fmLocalUnzip: (path: string) => callMutating<string>("fm_local_unzip", { path }, 2 * 60 * 60_000),
+  /** `dir` 안의 `names` 폴더를 차례로 재어 `onSize` 로 하나씩 보낸다. remote null = 이 PC. 같은 창·같은 쪽의 새 호출이 앞 스캔을 취소한다. */
+  fmDirSizes: (remote: FileManagerRemote | null, dir: string, names: string[], onSize: (s: FmDirSize) => void) => {
+    // 호출마다 새 Channel — 같은 Channel 을 두 번 넘기면 출력이 영구 정지한다(CLAUDE.md).
+    const onSizeChannel = new Channel<FmDirSize>();
+    onSizeChannel.onmessage = onSize;
+    // call 이 아니라 callMutating — call 은 같은 인자의 진행 중 호출을 합치고 다시 불러 두 번째 Channel 이 아무것도 못 받는다.
+    return callMutating<void>("fm_dir_sizes", { remote, dir, names, onSize: onSizeChannel }, 30 * 60_000);
+  },
   /** 원격에 붙는다 — 묻는 것이 있으면 `onPrompt` 로 온다(답할 때까지 기다리므로 시한이 길다). 창이 닫히면 Rust 가 스스로 끊는다. */
   fmRemoteOpen: (remote: FileManagerRemote, onPrompt: (p: FmPromptRequest) => void) => {
     const onPromptChannel = new Channel<FmPromptRequest>();

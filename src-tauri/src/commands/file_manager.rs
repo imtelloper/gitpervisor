@@ -11,7 +11,7 @@ use crate::error::{ErrorCode, IpcError};
 use crate::file_manager::transfer_run::{
     fm_transfer_execute, FmConflictAnswer, FmConflictReply, FmTransferDirection, FmTransferEvent, FmTransferItem, FmTransferSummary,
 };
-use crate::file_manager::{self as fm, local_files, remote_desktop, remote_ssh, FileManagerRemote, FmEntry, FmRemoteInfo};
+use crate::file_manager::{self as fm, local_files, local_unzip, remote_desktop, remote_ssh, FileManagerRemote, FmDirSize, FmEntry, FmRemoteInfo};
 use crate::i18n::text_file_manager;
 use crate::ssh::ssh_sftp::{ssh_fm_prompt_answer, FmPromptRequest};
 
@@ -172,6 +172,35 @@ pub async fn fm_transfer_cancel(window: Window, transfer_id: String) -> Result<(
     Ok(())
 }
 
+/// `dir` 안의 폴더 `names` 를 차례로 재어 다 잴 때마다 `on_size` 로 보낸다(`remote: None` = 이 PC). (창, 이 PC/원격)마다 스캔은
+/// 하나 — 새 호출이 앞 스캔을 멈춘다(프런트는 폴더를 옮길 때마다 부른다, names 가 비어도).
+#[tauri::command(async)]
+pub async fn fm_dir_sizes(
+    window: Window,
+    remote: Option<FileManagerRemote>,
+    dir: String,
+    names: Vec<String>,
+    on_size: Channel<FmDirSize>,
+) -> Result<(), IpcError> {
+    let label = file_manager_window_guard(&window)?;
+    let side = remote.is_some();
+    // 연결을 찾기 전에 시작한다 — 연결이 끊겨 실패하는 호출도 앞 스캔은 멈춘다.
+    let (scan_id, cancel) = fm::fm_size_scan_begin(&label, side);
+    let result = match remote.as_ref().map(|r| fm::fm_remote_connection(&label, r)).transpose() {
+        Ok(conn) => fm::fm_dir_sizes_run(conn, &dir, &names, &cancel, |s| on_size.send(s).is_ok()).await,
+        Err(e) => Err(e),
+    };
+    fm::fm_size_scan_end(&label, side, scan_id);
+    result
+}
+
+/// 이 PC 의 zip 을 옆의 새 폴더에 풀고 그 폴더의 절대 경로를 돌려준다.
+#[tauri::command(async)]
+pub async fn fm_local_unzip(window: Window, path: String) -> Result<String, IpcError> {
+    file_manager_window_guard(&window)?;
+    local_unzip::fm_local_unzip(&path).await
+}
+
 #[cfg(test)]
 mod tests {
     /// 새 `fm_*` 커맨드가 창 가드 없이 추가되지 않게 — 본문에 가드 호출이 있어야 한다.
@@ -194,6 +223,6 @@ mod tests {
         }
         // 다른 모양(동기 `pub fn`)으로 선언해 이 검사를 비껴가지 못하게.
         assert!(!src.contains(sync_decl), "fm_ 커맨드는 pub async fn 으로 선언한다");
-        assert_eq!(seen, 17, "fm_ 커맨드 수가 바뀌었다 — lib.rs invoke_handler 와 이 숫자를 함께 고쳐라");
+        assert_eq!(seen, 19,"fm_ 커맨드 수가 바뀌었다 — lib.rs invoke_handler 와 이 숫자를 함께 고쳐라");
     }
 }

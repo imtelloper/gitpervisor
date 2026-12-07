@@ -1882,6 +1882,8 @@ pub fn run() {
             commands::fm_transfer_run,
             commands::fm_transfer_answer,
             commands::fm_transfer_cancel,
+            commands::fm_dir_sizes,
+            commands::fm_local_unzip,
         ]))
         .on_menu_event(|_app, _event| {
             #[cfg(target_os = "macos")]

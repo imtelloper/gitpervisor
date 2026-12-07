@@ -121,6 +121,37 @@ pub fn fm_name_exists(path: &str) -> String {
     }
 }
 
+// ── zip 풀기(이 PC) ──────────────────────────────────────────────────────────
+
+pub fn fm_unzip_failed(path: &str, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("압축을 풀지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not extract ({path}): {err}"),
+    }
+}
+
+/// 항목 이름이 풀 폴더 밖을 가리키거나(`..`·절대 경로·드라이브) 이 PC 에 만들 수 없는 이름이다 — 하나라도 있으면 전체를 풀지 않는다.
+pub fn fm_unzip_entry_unsafe(name: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("폴더 밖을 가리키거나 이 PC 에 만들 수 없는 이름이 들어 있습니다: {name}"),
+        Lang::En => format!("The archive has a name that points outside the folder or can't be created on this PC: {name}"),
+    }
+}
+
+pub fn fm_unzip_entry_symlink(name: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("심볼릭 링크가 들어 있어 풀지 않았습니다: {name}"),
+        Lang::En => format!("The archive has a symbolic link, so it was not extracted: {name}"),
+    }
+}
+
+pub fn fm_unzip_entry_failed(name: &str, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("항목을 풀지 못했습니다({name}): {err}"),
+        Lang::En => format!("Could not extract an item ({name}): {err}"),
+    }
+}
+
 // ── 전송 ────────────────────────────────────────────────────────────────────
 
 pub fn fm_transfer_busy() -> &'static str {

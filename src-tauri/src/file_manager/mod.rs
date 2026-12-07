@@ -6,6 +6,7 @@
 //! 원격은 `FileManagerRemote` 하나로 갈린다(설계 F3) — SSH(SFTP)는 remote_ssh.rs, 원격 데스크톱은 remote_desktop.rs.
 
 pub mod local_files;
+pub mod local_unzip;
 pub mod remote_desktop;
 pub mod remote_ssh;
 pub mod transfer_plan;
@@ -58,6 +59,15 @@ pub struct FmEntry {
 pub enum FmPathStyle {
     Windows,
     Unix,
+}
+
+/// `fm_dir_sizes` 가 폴더 하나를 다 잴 때마다 보낸다. `complete: false` = 하한(상한에 걸렸거나 읽지 못한 하위 폴더가 있었다).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FmDirSize {
+    pub name: String,
+    pub bytes: u64,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +145,38 @@ impl FmRemoteConn {
             Self::RemoteDesktop(rd) => rd.fm_rd_trash(paths).await,
         }
     }
+
+    /// 폴더 크기 `(바이트, 다 셌나)` — 취소되면 None.
+    pub(crate) async fn fm_dir_size(&self, path: &str, cancel: &CancellationToken) -> Option<(u64, bool)> {
+        match self {
+            Self::Ssh(ssh) => ssh.fm_ssh_dir_size(path, cancel).await,
+            Self::RemoteDesktop(rd) => rd.fm_rd_dir_size(path, cancel).await,
+        }
+    }
+}
+
+/// `dir` 안의 폴더 `names` 를 차례로 재어 하나씩 `send` 한다(`conn: None` = 이 PC). `send` 가 false 면(창이 받지 못한다) 멈춘다.
+pub(crate) async fn fm_dir_sizes_run(
+    conn: Option<FmRemoteConn>,
+    dir: &str,
+    names: &[String],
+    cancel: &CancellationToken,
+    mut send: impl FnMut(FmDirSize) -> bool,
+) -> Result<(), IpcError> {
+    for name in names {
+        let measured = match &conn {
+            None => local_files::fm_local_dir_size_in(dir, name, cancel).await?,
+            Some(conn) => conn.fm_dir_size(&transfer_plan::fm_remote_join(dir, name, conn.style()), cancel).await,
+        };
+        // 취소된 스캔은 더 보내지 않는다 — 창은 이미 다른 폴더를 보고 있다.
+        let Some((bytes, complete)) = measured.filter(|_| !cancel.is_cancelled()) else {
+            return Ok(());
+        };
+        if !send(FmDirSize { name: name.clone(), bytes, complete }) {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 struct FmWindow {
@@ -142,6 +184,13 @@ struct FmWindow {
     open_seq: u64,
     remote: Option<(FileManagerRemote, FmRemoteConn)>,
     transfer: Option<FmTransferSlot>,
+    /// 폴더 크기 스캔 — `[이 PC, 원격]` 마다 하나(`fm_size_scan_begin`).
+    size_scans: [Option<FmSizeScanSlot>; 2],
+}
+
+struct FmSizeScanSlot {
+    id: u64,
+    cancel: CancellationToken,
 }
 
 struct FmTransferSlot {
@@ -153,6 +202,7 @@ struct FmTransferSlot {
 static FM_WINDOWS: LazyLock<Mutex<HashMap<String, FmWindow>>> = LazyLock::new(Default::default);
 /// 전역 번호 — 창이 닫히고 같은 라벨로 다시 열려도(같은 호스트의 파일 창) 옛 접속의 번호와 겹치지 않는다.
 static FM_OPEN_SEQ: AtomicU64 = AtomicU64::new(0);
+static FM_SIZE_SCAN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn fm_windows() -> std::sync::MutexGuard<'static, HashMap<String, FmWindow>> {
     FM_WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
@@ -163,6 +213,7 @@ fn fm_window_entry<'a>(map: &'a mut HashMap<String, FmWindow>, label: &str) -> &
         open_seq: 0,
         remote: None,
         transfer: None,
+        size_scans: [None, None],
     })
 }
 
@@ -289,13 +340,39 @@ pub(crate) fn fm_transfer_cancel(label: &str, id: &str) {
     }
 }
 
-/// 창이 사라졌다(lib.rs Destroyed 훅 — 메인 이벤트 루프 위다, 막지 않는다): 전송 취소 · 질문 취소 · SFTP 세션 종료.
+/// 폴더 크기 스캔을 시작한다 — 같은 (창, 이 PC/원격)의 앞 스캔을 멈추고 이번 번호 · 취소 토큰을 돌려준다.
+pub(crate) fn fm_size_scan_begin(label: &str, remote: bool) -> (u64, CancellationToken) {
+    let id = FM_SIZE_SCAN_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let cancel = CancellationToken::new();
+    let mut map = fm_windows();
+    let slot = &mut fm_window_entry(&mut map, label).size_scans[usize::from(remote)];
+    if let Some(old) = slot.replace(FmSizeScanSlot { id, cancel: cancel.clone() }) {
+        old.cancel.cancel();
+    }
+    (id, cancel)
+}
+
+/// 자기 스캔일 때만 비운다 — 이미 새 스캔이 자리를 차지했으면 그대로 둔다.
+pub(crate) fn fm_size_scan_end(label: &str, remote: bool, id: u64) {
+    let mut map = fm_windows();
+    if let Some(w) = map.get_mut(label) {
+        let slot = &mut w.size_scans[usize::from(remote)];
+        if slot.as_ref().is_some_and(|s| s.id == id) {
+            *slot = None;
+        }
+    }
+}
+
+/// 창이 사라졌다(lib.rs Destroyed 훅 — 메인 이벤트 루프 위다, 막지 않는다): 전송 · 크기 스캔 취소 · 질문 취소 · SFTP 세션 종료.
 pub(crate) fn fm_window_destroyed(label: &str) {
     let removed = fm_windows().remove(label);
     crate::ssh::ssh_sftp::ssh_fm_prompts_cancel(label);
     let Some(w) = removed else { return };
     if let Some(t) = w.transfer {
         t.cancel.cancel();
+    }
+    for scan in w.size_scans.into_iter().flatten() {
+        scan.cancel.cancel();
     }
     if let Some((_, conn)) = w.remote {
         log::info!("[file-manager] window closed, closing its remote connection");
@@ -350,6 +427,62 @@ mod tests {
         fm_transfer_end(label, "t3");
         fm_transfer_begin(label, "t4").unwrap();
         fm_window_destroyed(label);
+    }
+
+    #[test]
+    fn fm_size_scan_new_call_cancels_the_previous_one_per_side() {
+        let label = "doc-fm-test-size";
+        let (local1, c_local1) = fm_size_scan_begin(label, false);
+        let (_remote1, c_remote1) = fm_size_scan_begin(label, true);
+        let (local2, c_local2) = fm_size_scan_begin(label, false);
+        assert!(c_local1.is_cancelled(), "a new local scan stops the previous local scan");
+        assert!(!c_remote1.is_cancelled(), "the remote side has its own scan");
+        // 늦게 끝난 옛 스캔이 새 스캔의 자리를 비우지 않는다
+        fm_size_scan_end(label, false, local1);
+        assert_eq!(fm_windows().get(label).and_then(|w| w.size_scans[0].as_ref().map(|s| s.id)), Some(local2));
+        fm_window_destroyed(label);
+        assert!(c_local2.is_cancelled() && c_remote1.is_cancelled(), "closing the window stops its scans");
+    }
+
+    #[test]
+    fn fm_dir_sizes_run_sends_each_folder_and_stops_when_cancelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, bytes) in [("a", 3usize), ("b", 5)] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join("f"), vec![0u8; bytes]).unwrap();
+        }
+        let root = dir.path().to_string_lossy().into_owned();
+        let names = vec!["a".to_string(), "b".to_string()];
+        tauri::async_runtime::block_on(async {
+            let mut sent = Vec::new();
+            fm_dir_sizes_run(None, &root, &names, &CancellationToken::new(), |s| {
+                sent.push(s);
+                true
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                sent,
+                [
+                    FmDirSize { name: "a".into(), bytes: 3, complete: true },
+                    FmDirSize { name: "b".into(), bytes: 5, complete: true }
+                ]
+            );
+            // 받는 쪽이 사라지면 첫 건 뒤에 멈춘다
+            let mut count = 0;
+            fm_dir_sizes_run(None, &root, &names, &CancellationToken::new(), |_| {
+                count += 1;
+                false
+            })
+            .await
+            .unwrap();
+            assert_eq!(count, 1);
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            fm_dir_sizes_run(None, &root, &names, &cancelled, |_| unreachable!("a cancelled scan sends nothing")).await.unwrap();
+        });
+        let s = FmDirSize { name: "a".into(), bytes: 123, complete: true };
+        assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"name":"a","bytes":123,"complete":true}"#);
     }
 
     #[test]

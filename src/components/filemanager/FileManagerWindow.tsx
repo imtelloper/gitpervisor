@@ -18,6 +18,19 @@ import { FileConflictDialog, FileTransferList } from "./FileTransferList";
 
 type RemoteStatus = { kind: "connecting" } | { kind: "ready"; info: FmRemoteInfo } | { kind: "failed"; reason: string };
 
+/** 이 PC 창이 차지하는 비율(0.2~0.8) */
+const SPLIT_KEY = "gp:fm-split";
+const clampSplit = (v: number) => Math.min(0.8, Math.max(0.2, v));
+
+function readSplit(): number {
+  try {
+    const v = Number(localStorage.getItem(SPLIT_KEY));
+    return v >= 0.2 && v <= 0.8 ? v : 0.5;
+  } catch {
+    return 0.5; // 저장소를 못 읽으면 반반
+  }
+}
+
 /** 마지막 폴더 기억 키 — ssh 는 호스트마다, 원격 데스크톱 세션은 번호가 매번 달라 기억하지 않는다. */
 function lastFolderKey(remote: FileManagerRemote | "local"): string | null {
   if (remote === "local") return "gp:fm-last:local";
@@ -45,6 +58,15 @@ export default function FileManagerWindow({ remote }: { remote: FileManagerRemot
   const remotePath = useRef("");
   const refreshLocal = useFileTransfers((s) => s.refreshLocal);
   const refreshRemote = useFileTransfers((s) => s.refreshRemote);
+  const [split, setSplit] = useState(readSplit);
+  const splitBox = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    try {
+      localStorage.setItem(SPLIT_KEY, String(split));
+    } catch {
+      /* 용량 초과·차단 — 기억만 못 할 뿐 폭 조절은 그대로 동작한다 */
+    }
+  }, [split]);
 
   useEffect(() => {
     useFileTransfers.getState().setRemote(remote);
@@ -117,6 +139,8 @@ export default function FileManagerWindow({ remote }: { remote: FileManagerRemot
       rename: ipc.fmLocalRename,
       remove: ipc.fmLocalTrash,
       roots: ipc.fmLocalRoots,
+      dirSizes: (dir, names, onSize) => ipc.fmDirSizes(null, dir, names, onSize),
+      unzip: ipc.fmLocalUnzip,
     }),
     [],
   );
@@ -127,6 +151,7 @@ export default function FileManagerWindow({ remote }: { remote: FileManagerRemot
       rename: (path, newName) => ipc.fmRemoteRename(remote, path, newName),
       remove: (paths) => ipc.fmRemoteDelete(remote, paths),
       roots: () => ipc.fmRemoteRoots(remote),
+      dirSizes: (dir, names, onSize) => ipc.fmDirSizes(remote, dir, names, onSize),
     }),
     [remote],
   );
@@ -151,62 +176,86 @@ export default function FileManagerWindow({ remote }: { remote: FileManagerRemot
     <div className="relative flex h-screen flex-col bg-base">
       <FloatTitleBar title={title} badge={t.badge} />
       <div className="flex min-h-0 flex-1">
-        <div className="flex min-w-0 flex-1 divide-x divide-edge">
-          {localHome !== null ? (
-            <FileManagerPane
-              side="local"
-              name={t.localName}
-              icon={<HardDrive size={14} />}
-              pathStyle={isWindows ? "windows" : "unix"}
-              home={localHome}
-              source={localSource}
-              deletePermanent={false}
-              storageKey={lastFolderKey("local")}
-              refreshTick={refreshLocal}
-              canTransfer={ready}
-              onTransfer={send}
-              onPathChange={onLocalPath}
-            />
-          ) : (
-            <div className="flex min-w-0 flex-1 items-center justify-center px-4 text-center text-[12px] text-fg-dim">
-              {localHomeError ?? msg.fileManager.pane.loading}
-            </div>
-          )}
-          {status.kind === "ready" ? (
-            <FileManagerPane
-              key={attempt}
-              side="remote"
-              name={status.info.label}
-              icon={<Server size={14} />}
-              pathStyle={status.info.pathStyle}
-              home={status.info.home}
-              source={remoteSource}
-              deletePermanent={status.info.deleteIsPermanent}
-              storageKey={lastFolderKey(remote)}
-              refreshTick={refreshRemote}
-              canTransfer
-              onTransfer={receive}
-              onPathChange={onRemotePath}
-            />
-          ) : (
-            <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center text-[12px] text-fg-dim">
-              {status.kind === "connecting" ? (
-                <span>{t.window.connecting}</span>
-              ) : (
-                <>
-                  <span role="alert" className="break-all text-danger">
-                    {t.window.connectFailed(status.reason)}
-                  </span>
-                  <button
-                    onClick={() => setAttempt((n) => n + 1)}
-                    className="rounded border border-edge px-3 py-1.5 text-[13px] text-fg-muted hover:bg-raised hover:text-fg"
-                  >
-                    {t.window.reconnect}
-                  </button>
-                </>
-              )}
-            </div>
-          )}
+        <div ref={splitBox} className="flex min-w-0 flex-1">
+          <div className="flex min-w-0 shrink-0" style={{ width: `${split * 100}%` }}>
+            {localHome !== null ? (
+              <FileManagerPane
+                side="local"
+                name={t.localName}
+                icon={<HardDrive size={14} />}
+                pathStyle={isWindows ? "windows" : "unix"}
+                home={localHome}
+                source={localSource}
+                deletePermanent={false}
+                storageKey={lastFolderKey("local")}
+                refreshTick={refreshLocal}
+                canTransfer={ready}
+                onTransfer={send}
+                onPathChange={onLocalPath}
+              />
+            ) : (
+              <div className="flex min-w-0 flex-1 items-center justify-center px-4 text-center text-[12px] text-fg-dim">
+                {localHomeError ?? msg.fileManager.pane.loading}
+              </div>
+            )}
+          </div>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t.window.splitResize}
+            title={t.window.splitResize}
+            data-gpv="fm-split"
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              const box = splitBox.current;
+              if (!box || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              const r = box.getBoundingClientRect();
+              if (r.width > 0) setSplit(clampSplit((e.clientX - r.left) / r.width));
+            }}
+            onDoubleClick={() => setSplit(0.5)}
+            className="w-[3px] shrink-0 cursor-col-resize bg-edge transition-colors hover:bg-accent/60"
+          />
+          <div className="flex min-w-0 flex-1">
+            {status.kind === "ready" ? (
+              <FileManagerPane
+                key={attempt}
+                side="remote"
+                name={status.info.label}
+                icon={<Server size={14} />}
+                pathStyle={status.info.pathStyle}
+                home={status.info.home}
+                source={remoteSource}
+                deletePermanent={status.info.deleteIsPermanent}
+                storageKey={lastFolderKey(remote)}
+                refreshTick={refreshRemote}
+                canTransfer
+                onTransfer={receive}
+                onPathChange={onRemotePath}
+              />
+            ) : (
+              <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center text-[12px] text-fg-dim">
+                {status.kind === "connecting" ? (
+                  <span>{t.window.connecting}</span>
+                ) : (
+                  <>
+                    <span role="alert" className="break-all text-danger">
+                      {t.window.connectFailed(status.reason)}
+                    </span>
+                    <button
+                      onClick={() => setAttempt((n) => n + 1)}
+                      className="rounded border border-edge px-3 py-1.5 text-[13px] text-fg-muted hover:bg-raised hover:text-fg"
+                    >
+                      {t.window.reconnect}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
         <div className="w-[280px] shrink-0">
           <FileTransferList />

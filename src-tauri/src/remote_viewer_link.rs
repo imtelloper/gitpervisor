@@ -1258,7 +1258,10 @@ pub(crate) enum ViewerFileTransferNews {
 ///
 /// 뷰어 net 이 올리는 JSON 은 초당 `VIEWER_LINK_MESSAGES_PER_SECOND_MAX`(256)건을 넘으면 세션이 끊기고, 파일 메시지도 거기 같이 센다.
 /// 폴더 걷기는 정상적으로 수천 건의 `list` · `stat` 을 낸다 — 그래도 닿지 않는다: 파일 창의 요청은 답을 받고 다음 것을 보내고(엔진 ·
-/// 화면 모두 await), 호스트는 RPC 를 초당 `FILE_RPC_PER_SECOND_MAX`(50)건으로 늦춘다. 답은 요청 수를 넘지 못하므로 초당 50건 + 진행 통지
+/// 화면 모두 await), 호스트는 RPC 를 초당 `FILE_RPC_PER_SECOND_MAX`(50)건으로 늦춘다. 폴더 크기 스캔(`fm_dir_sizes`)이 화면 · 전송과
+/// 나란히 순차 사슬을 하나 더 돌려도 같다 — 뷰어 net 은 접속의 RPC 를 스트림 하나로 보내고(`run_viewer_file_rpc`) 호스트는 접속마다
+/// RPC 스트림을 하나만 받아(`HostFileStreamSlot`) 그 스트림에서 늦추므로, 사슬 수와 무관하게 접속 전체가 50건이다. 답은 요청 수를 넘지
+/// 못하므로 초당 50건 + 진행 통지
 /// (전송 하나 · 초당 10건) + 평소 몫(경로 · 상태 초당 한두 건) ≈ 62건이다. 호스트가 늦추기를 어기고 즉시 답하면 왕복 시간이 4ms 아래일 때
 /// 넘을 수 있는데, 그것은 규약을 어긴 호스트라 끊는 것이 맞다.
 #[derive(Default)]

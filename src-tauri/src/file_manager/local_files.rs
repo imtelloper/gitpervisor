@@ -4,12 +4,15 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use tokio_util::sync::CancellationToken;
+
+use super::transfer_plan::FM_WALK_MAX_ENTRIES;
 use super::{FmEntry, FmEntryKind};
 use crate::commands::{rename_in_place, validate_new_name};
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::{text_file_manager, text_files};
 
-fn fm_local_absolute(path: &str) -> Result<&Path, IpcError> {
+pub(super) fn fm_local_absolute(path: &str) -> Result<&Path, IpcError> {
     let p = Path::new(path);
     if p.is_absolute() {
         Ok(p)
@@ -18,7 +21,7 @@ fn fm_local_absolute(path: &str) -> Result<&Path, IpcError> {
     }
 }
 
-fn fm_io_code(e: &std::io::Error) -> ErrorCode {
+pub(super) fn fm_io_code(e: &std::io::Error) -> ErrorCode {
     match e.kind() {
         std::io::ErrorKind::NotFound => ErrorCode::NotFound,
         std::io::ErrorKind::AlreadyExists => ErrorCode::AlreadyExists,
@@ -116,9 +119,83 @@ pub fn fm_local_trash(paths: &[String]) -> Result<(), IpcError> {
     trash::delete_all(&ps).map_err(|e| IpcError::new(ErrorCode::Io, text_files::fav_trash_failed(e)))
 }
 
+/// `dir` 안의 폴더 `name` 의 크기(`fm_local_dir_size`) — 막히는 걷기라 블로킹 스레드에서.
+pub(crate) async fn fm_local_dir_size_in(dir: &str, name: &str, cancel: &CancellationToken) -> Result<Option<(u64, bool)>, IpcError> {
+    let root = fm_local_absolute(dir)?.join(name);
+    let shown = root.to_string_lossy().into_owned();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || fm_local_dir_size(&root, &cancel, FM_WALK_MAX_ENTRIES))
+        .await
+        .map_err(|e| IpcError::new(ErrorCode::Io, text_file_manager::fm_list_failed(&shown, &e)))
+}
+
+/// 폴더 안 파일 크기의 합 `(바이트, 다 셌나)` — 취소되면 None. 링크는 따라가지 않는다(순환) — Windows 의 정션도 `file_type` 이
+/// 링크로 보여 `is_dir` 가 거짓이다. 항목이 `max_entries` 를 넘으면 거기까지의 하한을 돌려준다.
+pub(crate) fn fm_local_dir_size(root: &Path, cancel: &CancellationToken, max_entries: usize) -> Option<(u64, bool)> {
+    let (mut bytes, mut entries, mut complete) = (0u64, 0usize, true);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        // 권한 없는 폴더 하나 때문에 전체 값을 버리지 않는다 — 건너뛰고 하한(complete=false)으로 보인다.
+        let Ok(listing) = std::fs::read_dir(&dir) else {
+            complete = false;
+            continue;
+        };
+        for entry in listing {
+            entries += 1;
+            if entries > max_entries {
+                return Some((bytes, false));
+            }
+            // 나열하는 사이 지워진 항목 · 속성을 못 읽은 항목 — 위와 같은 이유로 하한으로 친다.
+            let Ok((entry, ft)) = entry.and_then(|e| e.file_type().map(|ft| (e, ft))) else {
+                complete = false;
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                match entry.metadata() {
+                    Ok(meta) => bytes = bytes.saturating_add(meta.len()),
+                    Err(_) => complete = false,
+                }
+            }
+        }
+    }
+    Some((bytes, complete))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fm_local_dir_size_sums_nested_files_and_honours_cancel_and_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("top");
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("one.bin"), [0u8; 10]).unwrap();
+        std::fs::write(root.join("a").join("two.bin"), [0u8; 20]).unwrap();
+        std::fs::write(root.join("a").join("b").join("three.bin"), [0u8; 30]).unwrap();
+        let never = CancellationToken::new();
+        assert_eq!(fm_local_dir_size(&root, &never, FM_WALK_MAX_ENTRIES), Some((60, true)));
+        // 항목 6개(파일 3 · 폴더 3) — 상한이 그보다 작으면 하한
+        let (partial, complete) = fm_local_dir_size(&root, &never, 3).unwrap();
+        assert!(!complete && partial <= 60, "{partial}");
+        assert_eq!(fm_local_dir_size(&root, &never, 6), Some((60, true)));
+        // 읽지 못한 폴더는 건너뛰고 하한
+        assert_eq!(fm_local_dir_size(&dir.path().join("missing"), &never, 10), Some((0, false)));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(fm_local_dir_size(&root, &cancelled, FM_WALK_MAX_ENTRIES), None);
+        tauri::async_runtime::block_on(async {
+            let parent = dir.path().to_string_lossy().into_owned();
+            assert_eq!(fm_local_dir_size_in(&parent, "top", &never).await.unwrap(), Some((60, true)));
+            assert_eq!(fm_local_dir_size_in("relative", "top", &never).await.unwrap_err().code, ErrorCode::Io);
+        });
+    }
 
     #[test]
     fn fm_local_list_mkdir_rename_roundtrip() {

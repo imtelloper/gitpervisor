@@ -6,8 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
-  File,
-  Folder,
+  FolderArchive,
   FolderPlus,
   Home,
   Link2,
@@ -23,19 +22,20 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useMessages } from "../../i18n/ui-language";
 import { fmtDate } from "../../i18n/format-locale";
 import { copyWithToast } from "../../lib/clipboard";
+import { fileIcon, folderIcon } from "../../lib/file-icon";
+import { type FmSortKey, fmEntryTypeLabel, fmSortEntries } from "../../lib/fm-entry-sort";
 import { type FmPathStyle, fmJoin, fmParent } from "../../lib/fm-paths";
 import { formatBytes } from "../../lib/format";
-import { errorMessage, type FmEntry, type FmTransferItem } from "../../lib/ipc";
+import { errorMessage, type FmDirSize, type FmEntry, type FmTransferItem } from "../../lib/ipc";
 import { useUi } from "../../stores/ui";
 import { FileManagerPathBar } from "./FileManagerPathBar";
 
 /** 행 높이가 고정이라 `scrollTop / ROW_H` 로 보일 구간을 바로 구한다(라이브러리 없이 창 자르기 — node_modules 같은 수만 행 폴더용). */
 const ROW_H = 26;
 const OVERSCAN = 8;
-const COLS = "grid-cols-[minmax(0,1fr)_112px_72px]";
+const COLS = "grid-cols-[minmax(0,1fr)_112px_64px_72px]";
 /** 값 "1" = 숨김 파일을 감춘다. 기본(키 없음)은 보인다 — 개발 도구라 `.ssh`·`.env` 를 옮기는 일이 잦다. */
 const HIDDEN_KEY = "gp:fm-hidden";
-const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 export interface FmPaneSource {
   list: (path: string) => Promise<FmEntry[]>;
@@ -43,23 +43,12 @@ export interface FmPaneSource {
   rename: (path: string, newName: string) => Promise<string>;
   remove: (paths: string[]) => Promise<void>;
   roots: () => Promise<string[]>;
+  dirSizes: (dir: string, names: string[], onSize: (s: FmDirSize) => void) => Promise<void>;
+  /** 이 PC 창만 — SFTP 에는 원격 실행이 없고 원격 데스크톱 호스트에는 그런 RPC 가 없다 */
+  unzip?: (path: string) => Promise<string>;
 }
 
-type SortKey = "name" | "mtime" | "size";
 type PaneMenu = { x: number; y: number; kind: "row" | "more" };
-
-function sortEntries(list: FmEntry[], key: SortKey, desc: boolean): FmEntry[] {
-  const dir = desc ? -1 : 1;
-  return [...list].sort((a, b) => {
-    const ad = a.kind === "dir";
-    if (ad !== (b.kind === "dir")) return ad ? -1 : 1; // 폴더 먼저 — 정렬 방향과 무관
-    let c = 0;
-    if (key === "mtime") c = (a.mtimeMs ?? 0) - (b.mtimeMs ?? 0);
-    else if (key === "size") c = a.size - b.size;
-    if (c === 0) return collator.compare(a.name, b.name) * (key === "name" ? dir : 1);
-    return c * dir;
-  });
-}
 
 function readHideHidden(): boolean {
   try {
@@ -142,7 +131,14 @@ export function FileManagerPane({
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [cursor, setCursor] = useState<number | null>(null);
   const anchor = useRef<number | null>(null);
-  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "name", desc: false });
+  const [sort, setSort] = useState<{ key: FmSortKey; desc: boolean }>({ key: "name", desc: false });
+  const [dirSizes, setDirSizes] = useState<Map<string, FmDirSize>>(new Map());
+  const [sizing, setSizing] = useState(false);
+  const sizeScan = useRef(0);
+  // 크기가 폴더마다 하나씩 와서(node_modules 면 수백 번) 한 프레임에 모아 한 번만 다시 그린다.
+  const pendingSizes = useRef<FmDirSize[]>([]);
+  const sizeFrame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(sizeFrame.current), []);
   const [hideHidden, setHideHidden] = useState(readHideHidden);
   const [filterOpen, setFilterOpen] = useState(false);
   const [filter, setFilter] = useState("");
@@ -189,6 +185,34 @@ export function FileManagerPane({
           if (scroller.current) scroller.current.scrollTop = 0;
         }
         if (storageKey) writeStorage(storageKey, target);
+        // 폴더가 0개여도 부른다 — 새 호출이 앞 폴더의 스캔을 멈추게 한다(Rust 쪽 계약).
+        const scan = ++sizeScan.current;
+        pendingSizes.current = [];
+        if (prev !== target) setDirSizes(new Map());
+        setSizing(true);
+        const dirNames = list.filter((e) => e.kind === "dir").map((e) => e.name);
+        source
+          .dirSizes(target, dirNames, (s) => {
+            if (scan !== sizeScan.current) return;
+            pendingSizes.current.push(s);
+            if (sizeFrame.current) return;
+            sizeFrame.current = requestAnimationFrame(() => {
+              sizeFrame.current = 0;
+              const batch = pendingSizes.current;
+              pendingSizes.current = [];
+              if (batch.length > 0)
+                setDirSizes((m) => {
+                  const next = new Map(m);
+                  for (const b of batch) next.set(b.name, b);
+                  return next;
+                });
+            });
+          })
+          // 목록은 이미 보인다 — 크기를 못 재도 화면 오류로 올리지 않는다.
+          .catch((e) => console.warn(`[file-manager] ${name} 폴더 크기 실패 — ${target}:`, e))
+          .finally(() => {
+            if (scan === sizeScan.current) setSizing(false);
+          });
         return true;
       } catch (e) {
         if (my === seq.current) setError(t.loadFailed(target, errorMessage(e)));
@@ -197,7 +221,7 @@ export function FileManagerPane({
         if (my === seq.current) setLoading(false);
       }
     },
-    [source, storageKey, t],
+    [source, storageKey, t, name],
   );
 
   // 마운트: 마지막 폴더 → 안 열리면 홈. 루트 목록(드라이브)도 함께.
@@ -233,11 +257,14 @@ export function FileManagerPane({
     if (pathRef.current) void go(pathRef.current, { push: false });
   }, [refreshTick, go]);
 
+  const typeLabels = useMemo(() => ({ folder: t.typeFolder, link: t.typeLink, file: t.typeFile }), [t]);
+  // 크기 정렬일 때만 폴더 크기가 순서를 바꾼다 — 다른 정렬은 크기가 올 때마다 다시 줄 세우지 않는다.
+  const sizesForSort = sort.key === "size" ? dirSizes : null;
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
     const shown = entries.filter((e) => (!hideHidden || !e.name.startsWith(".")) && (q === "" || e.name.toLowerCase().includes(q)));
-    return sortEntries(shown, sort.key, sort.desc);
-  }, [entries, hideHidden, filter, sort]);
+    return fmSortEntries(shown, sort.key, sort.desc, typeLabels, (n) => sizesForSort?.get(n)?.bytes);
+  }, [entries, hideHidden, filter, sort, typeLabels, sizesForSort]);
 
   const selected = useMemo(() => visible.filter((e) => sel.has(e.name)), [visible, sel]);
 
@@ -296,6 +323,21 @@ export function FileManagerPane({
           .catch(fail);
       },
     });
+  };
+  const unzipTarget = source.unzip && selected.length === 1 && selected[0].kind === "file" && /\.zip$/i.test(selected[0].name) ? selected[0] : null;
+  const unzip = () => {
+    if (!source.unzip || !unzipTarget) return;
+    const dir = path;
+    useUi.getState().pushToast("info", t.unzipStarted(unzipTarget.name));
+    void source
+      .unzip(fmJoin(pathStyle, dir, unzipTarget.name))
+      .then(async (out) => {
+        const folder = out.split(/[\\/]/).filter(Boolean).pop() ?? out;
+        // 큰 zip 은 오래 걸린다 — 그사이 다른 폴더로 갔으면 끌고 돌아오지 않는다.
+        if (pathRef.current === dir && (await go(dir, { push: false }))) setSel(new Set([folder]));
+        useUi.getState().pushToast("success", t.unzipDone(folder));
+      })
+      .catch(fail);
   };
   const remove = () => {
     if (selected.length === 0) return;
@@ -451,7 +493,7 @@ export function FileManagerPane({
   const rows = visible.slice(first, last);
   const atRoot = fmParent(pathStyle, path) === null;
   const activeRoot = roots.find((r) => path.toLowerCase().startsWith(r.replace(/[\\/]+$/, "").toLowerCase())) ?? "";
-  const sortHeader = (key: SortKey, label: string, extra = "") => (
+  const sortHeader = (key: FmSortKey, label: string, extra = "") => (
     <button
       role="columnheader"
       aria-sort={sort.key === key ? (sort.desc ? "descending" : "ascending") : "none"}
@@ -621,6 +663,7 @@ export function FileManagerPane({
         <div role="row" className={`grid h-6 shrink-0 ${COLS} border-b border-edge bg-panel text-[11px] text-fg-dim`}>
           {sortHeader("name", t.colName)}
           {sortHeader("mtime", t.colModified)}
+          {sortHeader("type", t.colType)}
           {sortHeader("size", t.colSize, "justify-end")}
         </div>
         <div ref={scroller} onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)} className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
@@ -631,7 +674,16 @@ export function FileManagerPane({
             {rows.map((e, k) => {
               const i = first + k;
               const isSel = sel.has(e.name);
-              const Icon = e.kind === "dir" ? Folder : e.kind === "symlink" ? Link2 : File;
+              const { Icon, color } = e.kind === "symlink" ? { Icon: Link2, color: undefined } : e.kind === "dir" ? folderIcon(false) : fileIcon(e.name);
+              const dirSize = e.kind === "dir" ? dirSizes.get(e.name) : undefined;
+              const sizeText =
+                e.kind !== "dir"
+                  ? formatBytes(e.size)
+                  : dirSize
+                    ? `${formatBytes(dirSize.bytes)}${dirSize.complete ? "" : "+"}`
+                    : sizing
+                      ? "…"
+                      : "";
               return (
                 <div
                   key={e.name}
@@ -658,14 +710,21 @@ export function FileManagerPane({
                   }`}
                 >
                   <span role="gridcell" className="flex min-w-0 items-center gap-1.5 px-2" title={e.name}>
-                    <Icon size={13} className={`shrink-0 ${e.kind === "dir" ? "text-accent" : "text-fg-dim"}`} />
+                    <Icon size={13} color={color} className={`shrink-0 ${color ? "" : "text-fg-dim"}`} />
                     <span className="truncate">{e.name}</span>
                   </span>
                   <span role="gridcell" className="truncate px-2 text-fg-dim">
                     {formatModified(e.mtimeMs)}
                   </span>
-                  <span role="gridcell" className="truncate px-2 text-right text-fg-dim">
-                    {e.kind === "dir" ? "" : formatBytes(e.size)}
+                  <span role="gridcell" className="truncate px-2 text-fg-dim">
+                    {fmEntryTypeLabel(e, typeLabels)}
+                  </span>
+                  <span
+                    role="gridcell"
+                    title={dirSize && !dirSize.complete ? t.sizePartial : undefined}
+                    className="truncate px-2 text-right text-fg-dim"
+                  >
+                    {sizeText}
                   </span>
                 </div>
               );
@@ -687,7 +746,7 @@ export function FileManagerPane({
           />
           <div
             role="menu"
-            style={{ left: Math.min(menu.x, window.innerWidth - 200), top: Math.min(menu.y, window.innerHeight - 190) }}
+            style={{ left: Math.min(menu.x, window.innerWidth - 200), top: Math.min(menu.y, window.innerHeight - 220) }}
             className="fixed z-[54] min-w-[180px] cursor-auto rounded border border-edge bg-panel py-1 text-[12px] font-normal shadow-lg"
           >
             {menu.kind === "more" ? (
@@ -721,6 +780,16 @@ export function FileManagerPane({
                     onClick={() => {
                       setMenu(null);
                       transferSelected();
+                    }}
+                  />
+                )}
+                {unzipTarget && (
+                  <PaneMenuItem
+                    icon={<FolderArchive size={13} />}
+                    label={t.unzip}
+                    onClick={() => {
+                      setMenu(null);
+                      unzip();
                     }}
                   />
                 )}
