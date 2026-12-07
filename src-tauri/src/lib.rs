@@ -1689,6 +1689,7 @@ pub fn run() {
             disk_scan::disk_treemap,
             disk_scan::disk_roots,
             disk_scan::delete::disk_delete_entry,
+            disk_scan::open_grant::disk_open_grant,
             proc_icons::get_process_icons,
             // pc_care: health
             pc_care::disk_health::disk_health_list,

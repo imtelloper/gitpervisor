@@ -986,6 +986,11 @@ export interface DiskDeleteResult {
   bytes: number; // 지운(옮긴) 크기
   status: DiskScanStatus; // 트리를 고친 뒤의 스캔 요약
 }
+/** disk_open_grant — 디스크 탭 "열기"가 울타리를 넓힌 부모 폴더(실제 경로)와 파일 이름. */
+export interface DiskOpenGrant {
+  dir: string;
+  name: string;
+}
 /** 작업 끝내기 결과 — 종료 성공 수 + 실패(권한 부족) pid + 자기보호로 건너뛴 pid. */
 export interface KillOutcome {
   killed: number;
@@ -2735,6 +2740,8 @@ export const ipc = {
   // 스캔 결과의 항목 하나 삭제 — 큰 폴더 영구 삭제는 수 분 걸릴 수 있어 시한을 길게(재시도 없음).
   diskDeleteEntry: (path: string, mode: DiskDeleteMode) =>
     callMutating<DiskDeleteResult>("disk_delete_entry", { path, mode }, 60 * 60_000),
+  // 스캔 결과 안의 파일을 앱 뷰어·기본 앱으로 열 수 있게 그 폴더를 허용 목록에 넣는다(리소스 모니터 창만).
+  diskOpenGrant: (path: string) => callMutating<DiskOpenGrant>("disk_open_grant", { path }),
   // 파일 위치 열기 — 탐색기에서 폴더 열고 그 파일 선택(리소스 모니터).
   revealPath: (path: string) => callMutating<void>("reveal_path", { path }),
   // 레포 안 파일의 위치 열기(오디오 플레이어) — 백엔드가 레포 밖 경로를 거절한다.

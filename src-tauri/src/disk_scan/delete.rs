@@ -32,7 +32,7 @@ pub struct DiskDeleteResult {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum DeleteReject {
+pub(super) enum DeleteReject {
     InvalidPath,
     OutsideScan,
     FilesystemRoot,
@@ -74,6 +74,25 @@ fn key_under(child: &[String], parent: &[String]) -> bool {
 }
 
 fn check_delete_target(target: &Path, scan_root: &Path, guard: &DeleteGuard) -> Result<(), DeleteReject> {
+    check_inside_scan(target, scan_root)?;
+    let t = path_key(target);
+    for os in &guard.os_dirs {
+        let k = path_key(os);
+        if key_under(&t, &k) || key_under(&k, &t) {
+            return Err(DeleteReject::Protected(os.clone()));
+        }
+    }
+    for p in &guard.keep {
+        if key_under(&path_key(p), &t) {
+            return Err(DeleteReject::Protected(p.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// 스캔 루트 **안쪽**(루트 자신 제외)의 절대 경로인가 — 삭제와 디스크 "열기"(`open_grant.rs`)가 같이 쓴다.
+/// 보호 위치 검사는 삭제에만 붙는다(열기는 읽기다).
+pub(super) fn check_inside_scan(target: &Path, scan_root: &Path) -> Result<(), DeleteReject> {
     if !target.is_absolute()
         || target
             .components()
@@ -88,17 +107,6 @@ fn check_delete_target(target: &Path, scan_root: &Path, guard: &DeleteGuard) -> 
     let root = path_key(scan_root);
     if t.len() <= root.len() || !key_under(&t, &root) {
         return Err(DeleteReject::OutsideScan);
-    }
-    for os in &guard.os_dirs {
-        let k = path_key(os);
-        if key_under(&t, &k) || key_under(&k, &t) {
-            return Err(DeleteReject::Protected(os.clone()));
-        }
-    }
-    for p in &guard.keep {
-        if key_under(&path_key(p), &t) {
-            return Err(DeleteReject::Protected(p.clone()));
-        }
     }
     Ok(())
 }
@@ -167,7 +175,7 @@ fn delete_guard(app: &AppHandle) -> DeleteGuard {
 }
 
 /// 스캔 루트 아래 상대 이름들 — 검사(`check_delete_target`)를 통과한 경로에만 쓴다.
-fn rel_names(target: &Path, scan_root: &Path) -> Vec<String> {
+pub(super) fn rel_names(target: &Path, scan_root: &Path) -> Vec<String> {
     let skip = dunce::simplified(scan_root).components().count();
     dunce::simplified(target)
         .components()
@@ -176,7 +184,7 @@ fn rel_names(target: &Path, scan_root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn node_at(nodes: &[DirNode], names: &[String]) -> Option<usize> {
+pub(super) fn node_at(nodes: &[DirNode], names: &[String]) -> Option<usize> {
     let mut idx = 0usize;
     for name in names {
         idx = nodes[idx]

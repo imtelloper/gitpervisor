@@ -1,13 +1,15 @@
 import {
+  AppWindow,
   ChevronDown,
   ChevronRight,
   Copy,
-  File,
+  ExternalLink,
   Folder,
   FolderOpen,
   FolderSearch,
   HardDrive,
   LayoutGrid,
+  Play,
   Square,
   Trash2,
   X,
@@ -26,8 +28,11 @@ import {
   collectDiskReportTree,
   fmtDate,
 } from "../../lib/disk-usage-report";
+import { fileIcon } from "../../lib/file-icon";
+import { favProjectId, openDocWindow } from "../../lib/floating";
 import { formatBytes } from "../../lib/format";
 import { errorMessage, ipc } from "../../lib/ipc";
+import { isPlayable, viewsInApp } from "../../lib/language-map";
 import type { DiskDeleteMode, DiskRoot, DiskScanStatus } from "../../lib/ipc";
 import { useDiskChildren } from "../../queries";
 import { useUi } from "../../stores/ui";
@@ -219,6 +224,7 @@ function DirLevel({
       {data.files.map((f) => {
         const path = absPath(scanRoot, rel, f.name);
         const busy = deleting.has(path);
+        const { Icon, color } = fileIcon(f.name);
         return (
         <div
           key={`f:${f.name}`}
@@ -234,7 +240,7 @@ function DirLevel({
           }
         >
           <span className="w-3 shrink-0" />
-          <File size={13} className="shrink-0 text-fg-dim" />
+          <Icon size={13} color={color} className="shrink-0" />
           <span className="min-w-0 flex-1 truncate text-fg-muted" title={f.name}>
             {f.name}
           </span>
@@ -301,7 +307,10 @@ function TopFilesList({
   const max = data?.[0]?.bytes ?? 0;
   return (
     <>
-      {(data ?? []).map((f, i) => (
+      {(data ?? []).map((f, i) => {
+        const name = f.path.split(/[/\\]/).pop() ?? f.path;
+        const { Icon, color } = fileIcon(name);
+        return (
         <div
           key={f.path}
           className={`group flex items-center gap-1.5 border-b border-edge/40 px-2 py-[3px] text-[11px] hover:bg-raised/50 ${
@@ -312,7 +321,7 @@ function TopFilesList({
           onContextMenu={(e) =>
             onMenu(e, {
               path: f.path,
-              name: f.path.split(/[/\\]/).pop() ?? f.path,
+              name,
               bytes: f.bytes,
               isDir: false,
             })
@@ -321,7 +330,7 @@ function TopFilesList({
           <span className="w-6 shrink-0 text-right font-mono text-[10px] text-fg-dim tabular-nums">
             {i + 1}
           </span>
-          <File size={13} className="shrink-0 text-fg-dim" />
+          <Icon size={13} color={color} className="shrink-0" />
           <span
             className="min-w-0 flex-1 truncate text-fg"
             title={f.path}
@@ -347,7 +356,8 @@ function TopFilesList({
             {fmtDate(f.modified)}
           </span>
         </div>
-      ))}
+        );
+      })}
     </>
   );
 }
@@ -453,6 +463,25 @@ export function DiskUsageView() {
 
   const reveal = (path: string) => {
     void ipc.revealPath(path).catch((e) => pushToast("error", errorMessage(e)));
+  };
+
+  // 앱이 볼 수 있는 파일은 문서 창으로, 나머지는 OS 기본 앱으로 — 폴더 창(FolderWindow openEntry)과 같은 갈래.
+  // 더블클릭에는 묶지 않는다: 정리 도구에서 실수로 실행 파일이 돌면 안 된다.
+  const openFile = (entry: DiskEntry) => {
+    void ipc
+      .diskOpenGrant(entry.path)
+      .then((grant) => {
+        if (viewsInApp(grant.name)) {
+          openDocWindow(
+            favProjectId(grant.dir),
+            grant.name,
+            isPlayable(grant.name) ? { size: [1180, 860] } : undefined,
+          );
+          return;
+        }
+        return ipc.favOpen(absPath(grant.dir, "", grant.name), "default");
+      })
+      .catch((e) => pushToast("error", errorMessage(e)));
   };
 
   // ── 우클릭 메뉴 ──
@@ -801,10 +830,32 @@ export function DiskUsageView() {
           className="fixed z-50 min-w-48 rounded-md border border-edge bg-panel py-1 text-[12px] shadow-xl"
           style={{
             left: Math.min(menu.x, window.innerWidth - 210),
-            top: Math.min(menu.y, window.innerHeight - 290),
+            top: Math.min(menu.y, window.innerHeight - 320),
           }}
           onClick={(e) => e.stopPropagation()}
         >
+          {!menu.entry.isDir ? (
+            <>
+              {viewsInApp(menu.entry.name) ? (
+                <MenuItem
+                  icon={isPlayable(menu.entry.name) ? <Play size={13} /> : <AppWindow size={13} />}
+                  label={
+                    isPlayable(menu.entry.name)
+                      ? msg.folder.window.menuPlayInApp
+                      : msg.folder.window.menuOpenInApp
+                  }
+                  onClick={menuAction(() => openFile(menu.entry))}
+                />
+              ) : (
+                <MenuItem
+                  icon={<ExternalLink size={13} />}
+                  label={msg.folder.menuOpenDefault}
+                  onClick={menuAction(() => openFile(menu.entry))}
+                />
+              )}
+              <div className="my-1 border-t border-edge/60" />
+            </>
+          ) : null}
           <MenuItem
             icon={<FolderOpen size={13} />}
             label={msg.sysmon.common.revealInExplorer}

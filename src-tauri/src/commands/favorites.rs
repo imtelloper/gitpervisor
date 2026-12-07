@@ -80,8 +80,13 @@ const TMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 ///
 /// 아래 커맨드들과 썸네일 스킴(`thumb_protocol.rs`)은 전부 첫 단계에서 이것을 부른다. 하나라도
 /// 빠뜨리면 그 통로가 파일시스템 전체를 읽는다 — 프론트를 믿고 검사를 생략하지 마라.
+///
+/// 세 번째 통로: **디스크 열기 허용 폴더**(`disk_scan/open_grant.rs`). 리소스 모니터 창의 `disk_open_grant` 가, 스캔 결과
+/// 안의 파일을 사용자가 "열기" 했을 때만 그 부모 폴더를 넣는다. 프로젝트와 같이 `.git` 을 거부하는 쪽 목록에 얹는다.
+/// 이 함수(`allowed`)만 본다 — `roots` 로 판정하는 쓰기·삭제·이름 바꾸기 커맨드에는 열리지 않는다.
 pub(crate) fn allowed(state: &State<'_, AppState>, path: &str) -> Result<PathBuf, IpcError> {
-    let (favs, projects) = roots(state);
+    let (favs, mut projects) = roots(state);
+    projects.extend(crate::disk_scan::open_grant::disk_open_granted_dirs());
     allowed_in(Path::new(path), &favs, &projects)
 }
 
@@ -1310,6 +1315,14 @@ mod tests {
         // 즐겨찾기로 등록된 곳은 종전 그대로(.git 규칙은 프로젝트 판정에만 붙는다).
         let favs = vec![base.to_string_lossy().to_string()];
         assert!(allowed_in(&outside, &favs, &projects).is_ok(), "즐겨찾기 안");
+
+        // 디스크 열기 허용 폴더(`allowed` 가 프로젝트 목록에 얹는다) — 그 안은 통과, 그 안의 .git 은 거부, 밖은 거부.
+        let granted = vec![proj.join("data").to_string_lossy().to_string()];
+        assert!(allowed_in(&file, &[], &granted).is_ok(), "허용 폴더 안");
+        std::fs::create_dir_all(proj.join("data").join(".git")).unwrap();
+        assert!(allowed_in(&proj.join("data").join(".git"), &[], &granted).is_err(), "허용 폴더 안의 .git");
+        assert!(allowed_in(&hook, &[], &granted).is_err(), "허용 폴더 밖(부모의 .git)");
+        assert!(allowed_in(&outside, &[], &granted).is_err(), "허용 폴더 밖");
 
         // 여러 개 삭제는 전부 통과해야 넘긴다 — 하나라도 밖이면 통째로 거부(안쪽 파일도 지우지 않는다).
         let s = |p: &Path| p.to_string_lossy().to_string();

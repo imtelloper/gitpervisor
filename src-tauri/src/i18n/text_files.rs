@@ -829,6 +829,27 @@ pub fn disk_delete_trash_failed(path: &str, err: impl Display) -> String {
     }
 }
 
+pub fn disk_open_window_not_allowed() -> &'static str {
+    match lang() {
+        Lang::Ko => "디스크 항목 열기는 리소스 모니터 창에서만 할 수 있습니다",
+        Lang::En => "Disk items can only be opened from the Resource Monitor window",
+    }
+}
+
+pub fn disk_open_outside_scan(path: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("스캔한 폴더 안쪽 파일만 열 수 있습니다: {path}"),
+        Lang::En => format!("Only files inside the scanned folder can be opened: {path}"),
+    }
+}
+
+pub fn disk_open_not_a_file(path: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("일반 파일만 열 수 있습니다(폴더·링크 제외): {path}"),
+        Lang::En => format!("Only regular files can be opened (not folders or links): {path}"),
+    }
+}
+
 // ---- 이미지 라이브러리 (commands/library.rs) ----
 
 pub fn image_library_too_large_8mb() -> &'static str {

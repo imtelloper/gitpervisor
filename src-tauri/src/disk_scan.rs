@@ -21,6 +21,7 @@ use crate::i18n::text_files;
 use crate::state::AppState;
 
 pub mod delete;
+pub mod open_grant;
 #[cfg(windows)]
 pub(crate) mod mft;
 
