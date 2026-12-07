@@ -1679,6 +1679,15 @@ export interface HttpResponse {
   verifyTls: boolean; // 실제 사용된 verifyTls echo — "검증 꺼짐" 경고 배지용(§4.A/§10.4)
 }
 
+/** Rust `UpdateApplyEvent`(src-tauri/src/update_apply.rs). */
+export type UpdateApplyEvent =
+  | { type: "downloadStarted"; total: number | null }
+  /** 누적 바이트 */
+  | { type: "progress"; downloaded: number }
+  /** 설치 프로그램 실행 요청 — 여기서부터 권한(UAC) 창 대기 */
+  | { type: "launchingInstaller" }
+  | { type: "installerStarted" };
+
 export interface IpcError {
   code: ErrorCode;
   message: string;
@@ -1968,6 +1977,14 @@ export const ipc = {
   getSettings: () => call<Settings>("get_settings"),
   /** 지금 UI 언어 — 설정이 "system"이면 Rust가 판정한 OS 표시 언어. 프런트는 이 값만 쓴다. */
   uiLanguageResolved: () => call<UiLocale>("ui_language_resolved"),
+  /** Windows 업데이트: 내려받아 설치 프로그램을 띄운다. 설치 프로그램이 시작되면 앱이 끝나 돌아오지 않는다.
+   *  권한 창 거절은 CANCELLED(앱 그대로). 내려받기 + 권한 창 대기라 타임아웃을 길게 둔다. */
+  updateDownloadAndLaunchInstaller: (onEvent: (e: UpdateApplyEvent) => void) => {
+    // 호출마다 새 Channel — 같은 Channel 을 두 번 넘기면 출력이 영구 정지한다(CLAUDE.md).
+    const onEventChannel = new Channel<UpdateApplyEvent>();
+    onEventChannel.onmessage = onEvent;
+    return callMutating<void>("update_download_and_launch_installer", { onEvent: onEventChannel }, 60 * 60_000);
+  },
   mcpStatus: () => call<McpStatus>("mcp_status", {}, { lane: "background", attempts: 1 }),
   setSettings: (settings: Settings) =>
     callMutating<void>("set_settings", { settings }),

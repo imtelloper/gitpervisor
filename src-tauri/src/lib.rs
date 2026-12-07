@@ -49,6 +49,8 @@ mod ssh;
 mod sysinfo_static;
 mod text;
 mod tools;
+// Windows 업데이트 — 설치 프로그램이 떠진 뒤에만 앱을 내린다(DOCS/windows-silent-update-design.md §4.2).
+mod update_apply;
 mod watcher;
 mod webview_guard;
 
@@ -1613,6 +1615,7 @@ pub fn run() {
             open_aggregate_window,
             open_doc_window,
             prepare_relaunch,
+            update_apply::update_download_and_launch_installer,
             commands::term_open,
             commands::term_attach,
             commands::term_project,

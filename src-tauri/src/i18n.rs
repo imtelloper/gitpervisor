@@ -26,6 +26,7 @@ pub mod text_remote;
 pub mod text_ssh;
 pub mod text_file_manager;
 pub mod text_pm;
+pub mod text_update;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {

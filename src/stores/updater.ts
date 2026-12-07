@@ -5,19 +5,29 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
 
 import { currentMessages } from "../i18n/ui-language";
+import { errorMessage, ipc, isIpcError } from "../lib/ipc";
+import { isWindows } from "../lib/platform";
 import { useUi } from "./ui";
+
+function downloadPercent(downloaded: number, total: number): number {
+  return total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
+}
 
 // 자동 업데이트(Tauri updater) 상태. 서명 검증·다운로드·설치는 플러그인이 처리하고, 여기선
 // "언제 확인하고 어떤 상태를 보여줄지"만 다룬다. 업데이트 확인은 네이티브 HTTP라 웹뷰 CSP와 무관.
 //
 //  idle → checking → (upToDate | available | error)
-//  available → downloading(percent) → installed → relaunch()
+//  available → downloading(percent) → installed → relaunch()                  (macOS · Linux)
+//  available → downloading(percent) → launchingInstaller → installed → 앱 종료  (Windows)
+//                                      └ 권한 창 거절 → available
 export type UpdaterStatus =
   | "idle"
   | "checking"
   | "upToDate"
   | "available"
   | "downloading"
+  /** Windows: 설치 프로그램을 띄우는 중 — 관리자 권한(UAC) 창 대기. */
+  | "launchingInstaller"
   | "installed"
   | "error";
 
@@ -41,7 +51,7 @@ interface UpdaterState {
   setAutoCheck: (v: boolean) => void;
   /** 업데이트 확인. silent면 실패를 조용히(수동 확인만 에러 노출·있음 시 토스트). */
   check: (opts?: { silent?: boolean }) => Promise<void>;
-  /** 다운로드+설치 후 재실행. */
+  /** 다운로드+설치 후 재실행(Windows 는 설치 프로그램이 앱을 다시 켠다). */
   downloadAndInstall: () => Promise<void>;
 }
 
@@ -63,7 +73,8 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
   },
 
   check: async ({ silent = false } = {}) => {
-    if (get().status === "checking" || get().status === "downloading") return;
+    const busyStatus = get().status;
+    if (busyStatus === "checking" || busyStatus === "downloading" || busyStatus === "launchingInstaller") return;
     set({ status: "checking", error: null });
     try {
       const current = await getVersion().catch(() => null);
@@ -116,43 +127,78 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     const { update } = get();
     if (!update) return;
     set({ status: "downloading", progress: 0, error: null });
+    // Windows 는 플러그인의 install() 을 쓰지 않는다. 그 install 은 설치 프로그램을 띄우고 UAC 승인 여부와 무관하게
+    // `std::process::exit(0)` 한다(tauri-plugin-updater 2.10.1 updater.rs). 예전에는 그 앞에서 prepare_relaunch 로 원격
+    // 수신까지 내렸다 — 2026-12-07 원격으로 쓰던 PC 에서 UAC 를 누를 사람이 없어 설치는 시작도 안 되고 앱·원격 수신만
+    // 꺼진 채 남았다(DOCS/windows-silent-update-design.md §1). Rust 가 직접 띄우고, 설치 프로그램이 떠진 뒤에만 앱을 내린다.
+    if (isWindows) {
+      try {
+        let total = 0;
+        await ipc.updateDownloadAndLaunchInstaller((ev) => {
+          switch (ev.type) {
+            case "downloadStarted":
+              total = ev.total ?? 0;
+              break;
+            case "progress":
+              set({ progress: downloadPercent(ev.downloaded, total) });
+              break;
+            case "launchingInstaller":
+              set({ status: "launchingInstaller", progress: 100 });
+              break;
+            case "installerStarted":
+              set({ status: "installed" });
+              break;
+            default: {
+              const unreachable: never = ev;
+              void unreachable;
+            }
+          }
+        });
+        // 설치 프로그램이 떠졌으면 Rust 가 프로세스를 끝내 여기로 돌아오지 않는다.
+      } catch (e) {
+        if (isIpcError(e) && e.code === "CANCELLED") {
+          // 권한 창 거절 — 오류가 아니다. 앱·원격 수신은 그대로이고 다시 누를 수 있게 둔다.
+          set({ status: "available", progress: 0 });
+          useUi.getState().pushToast("info", currentMessages().stores.updater.installCancelled);
+          return;
+        }
+        set({ status: "error", error: errorMessage(e) });
+      }
+      return;
+    }
     try {
       let total = 0;
       let downloaded = 0;
-      // 다운로드와 설치를 **갈라서** 부른다. downloadAndInstall로 묶으면 Windows에서
-      // 아래 정리(prepare_relaunch)가 영원히 실행되지 않는다 — 플러그인의 Windows용
-      // install이 설치본을 띄운 직후 `std::process::exit(0)`으로 프로세스를 즉사시켜
-      // 이 await가 반환되지 않기 때문이다(tauri-plugin-updater 2.10.1 updater.rs).
-      // 그 결과 `session::mark_clean()`이 찍히지 않아, **업데이트가 성공할 때마다** 다음
-      // 실행에서 "지난 실행이 비정상 종료되었습니다" 배너가 100% 거짓으로 떴다. 진짜 크래시
-      // 경보를 늑대소년으로 만드는 것이 이 버그의 본체다.
+      // 다운로드와 설치를 **갈라서** 부른다 — 정리(prepare_relaunch)를 install 과 relaunch 사이에 끼워야 한다.
+      // (옛 사고: downloadAndInstall 로 묶었을 때 Windows 에서 install 이 프로세스를 즉사시켜 정리가 영원히 안 돌았고,
+      // `session::mark_clean()` 이 안 찍혀 **업데이트가 성공할 때마다** 다음 실행에 "지난 실행이 비정상 종료되었습니다"
+      // 배너가 100% 거짓으로 떴다 — 진짜 크래시 경보를 늑대소년으로 만든 버그. Windows 는 이제 위의 Rust 경로가 맡는다.)
       await update.download((ev) => {
         if (ev.event === "Started") {
           total = ev.data.contentLength ?? 0;
         } else if (ev.event === "Progress") {
           downloaded += ev.data.chunkLength;
-          const pct = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
-          set({ progress: pct });
+          set({ progress: downloadPercent(downloaded, total) });
         } else if (ev.event === "Finished") {
           set({ progress: 100 });
         }
       });
+      // 설치 **먼저**. macOS · Linux 의 install 은 돌아온다. Linux deb 는 이 안에서 암호 창(pkexec)이 뜬다 — 예전처럼
+      // 정리(원격 수신 포함)를 앞에 두면 원격으로 쓰던 PC 에서 그 창을 띄운 채 접속이 끊겼다(Windows 와 같은 사고, 설계서 U0).
+      // 거절하면 install 이 throw 하고, 아직 아무것도 내리지 않았으니 앱·자식은 그대로다.
+      await update.install();
       set({ status: "installed" });
-      // 설치·재실행 **전에** 자식(PTY 셸·LSP 서버·브라우저 webview·보조 창)을 먼저 정리한다.
+      // 재실행 **전에** 자식(PTY 셸·LSP 서버·브라우저 webview·보조 창·원격 수신)을 정리한다.
       // relaunch()는 request_restart → 이벤트 루프 종료 → exec 순서라, 앱 쪽 RunEvent::Exit
       // 훅만 믿으면 이미 루프가 내려가는 중이라 창 close 메시지가 펌프되지 않는다. 여기서
       // await 하면 정리가 끝난 것을 확인한 뒤 새 프로세스가 떠, 구·신 버전의 자식 프로세스가
       // 겹쳐 사는 구간이 없어진다(2026-08-01 프로세스 누적 사건의 경로 중 하나).
-      // shutdown_children이 마지막에 session::mark_clean()까지 찍으므로, Windows처럼 install이
-      // 프로세스를 즉사시키는 플랫폼에서도 "정상 종료" 표식이 남는다(거짓 크래시 배너 방지).
-      // 실패해도 설치는 막지 않는다 — Rust의 RunEvent::Exit 경로가 백스톱이고, 정리 실패로
-      // 업데이트가 중단되면 사용자는 "설치됐는데 안 바뀐다" 상태에 갇힌다.
+      // shutdown_children이 마지막에 session::mark_clean()까지 찍으므로 "정상 종료" 표식이 남는다(거짓 크래시 배너 방지).
+      // 실패해도 재실행은 막지 않는다 — Rust의 RunEvent::Exit 경로가 백스톱이고, 정리 실패로
+      // 재실행이 중단되면 사용자는 "설치됐는데 안 바뀐다" 상태에 갇힌다.
       await invoke("prepare_relaunch").catch((e) => {
-        console.warn("설치 전 정리 실패(무시하고 진행):", e);
+        console.warn("재실행 전 정리 실패(무시하고 진행):", e);
       });
-      // 설치 실행. **Windows에서는 여기서 반환되지 않는다**(플러그인이 process::exit(0)).
-      await update.install();
-      // 여기까지 오면 Windows가 아닌 플랫폼 — 새 버전으로 재실행한다.
       await relaunch();
     } catch (e) {
       set({

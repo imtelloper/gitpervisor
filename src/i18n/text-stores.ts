@@ -28,6 +28,7 @@ const ko = {
   updater: {
     newVersionAvailable: (version: string) => `새 버전 v${version}이 나왔습니다`,
     openUpdate: "업데이트 열기",
+    installCancelled: "업데이트가 취소됐습니다 — 앱은 그대로 실행 중입니다",
   },
 };
 
@@ -56,6 +57,7 @@ export const storesText = defineText(ko, {
     updater: {
       newVersionAvailable: (version) => `New version v${version} is available`,
       openUpdate: "View update",
+      installCancelled: "Update cancelled — the app is still running",
     },
   },
 });
