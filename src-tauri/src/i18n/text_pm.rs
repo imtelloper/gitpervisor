@@ -220,10 +220,11 @@ pub fn date_invalid(value: &str) -> String {
     }
 }
 
-pub fn start_after_due(project_id: &str, task_id: &str) -> String {
+/// task = 사용자가 알아볼 표시(`KEY-seq 제목`, 만드는 중이면 제목) — 내부 id 는 UUID 라 읽을 수 없다.
+pub fn start_after_due(task: &str) -> String {
     match lang() {
-        Lang::Ko => format!("시작일이 마감일보다 늦습니다: {project_id}/{task_id}"),
-        Lang::En => format!("The start date is after the due date: {project_id}/{task_id}"),
+        Lang::Ko => format!("시작일이 마감일보다 늦습니다: {task}"),
+        Lang::En => format!("The start date is after the due date: {task}"),
     }
 }
 

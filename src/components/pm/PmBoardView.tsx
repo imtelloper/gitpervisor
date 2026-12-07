@@ -9,6 +9,7 @@ import {
   pmBoardDropTarget,
   pmBoardGroupBy,
   pmDropPlan,
+  pmTaskIsDone,
   pmUnusedColor,
   type PmBoardCard,
   type PmBoardColumn,
@@ -234,7 +235,7 @@ function PmBoardCardView({
   const { task } = card;
   const isOpen = usePm((s) => s.openTaskId === task.id);
   const checkDone = task.checklist.filter((c) => c.done).length;
-  const overdue = pmIsOverdue(task.dueDate, today);
+  const overdue = !pmTaskIsDone(project, task) && pmIsOverdue(task.dueDate, today);
   return (
     <div
       data-gpv="pm-board-card"

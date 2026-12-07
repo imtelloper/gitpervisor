@@ -163,7 +163,7 @@ export function PmTaskRowView({
         value={task.dueDate}
         today={today}
         label={msg.pm.fields.dueDate}
-        warnOverdue
+        warnOverdue={row.status?.kind !== "done"}
         onChange={(v) => change({ field: "dueDate", value: v })}
         className="w-20"
       />

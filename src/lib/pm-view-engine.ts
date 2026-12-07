@@ -118,38 +118,40 @@ function pmTaskTree(live: PmTask[]): { roots: PmTask[]; children: Map<string, Pm
 }
 
 /**
- * 뷰에 보일 작업(tasks 배열 순서). 휴지통 제외 · `showDone=false` 면 kind "done" 상태의 작업을 뺀다(완료된 부모를 빼면
- * 그 아래 하위 작업도 함께 빠진다 — 1단계와 같다). 규칙(`config.filter`, and/or)과 검색어(제목 · `KEY-seq`, 대소문자 무시)는
- * 둘 다 맞아야 한다. 지원하지 않는 규칙은 무시한다(`pmRuleMatches` 가 null).
+ * 뷰에 보일 작업(tasks 배열 순서). 휴지통 제외 · `showDone=false` 면 kind "done" 상태의 작업을 뺀다. 규칙(`config.filter`,
+ * and/or)과 검색어(제목 · `KEY-seq`, 대소문자 무시)는 둘 다 맞아야 한다. 지원하지 않는 규칙은 무시한다(`pmRuleMatches` 가 null).
+ * 툴바의 "기한 지남" 규칙은 완료 작업에 맞지 않는다.
  *
- * 하위 작업 모드: `nested` 는 자기가 맞거나 자손 중 하나라도 맞으면 보인다(부모는 맥락으로 남는다), `flat` 은 모든 작업을
- * 각자 판정, `hidden` 은 최상위만.
+ * 하위 작업 모드: `nested` 는 자기가 맞거나 자손 중 하나라도 보이면 보인다(부모는 맥락으로 남는다 — 완료 숨김이어도
+ * 완료된 부모 아래 미완료 하위 작업이 있으면 그 부모가 남는다. 배지 · 열린 작업 수에 세어지는 작업이 사라지면 안 된다),
+ * `flat` 은 모든 작업을 각자 판정, `hidden` 은 최상위만.
  */
 export function pmFilterTasks(project: PmProject, config: PmViewConfig, search: string, today: string): PmTask[] {
   const kindOf = new Map(project.statuses.map((s) => [s.id, s.kind]));
   const q = search.trim().toLowerCase();
   const rules = config.filter.rules;
+  const isDone = (t: PmTask) => kindOf.get(t.statusId) === "done";
   const matches = (t: PmTask) => {
     if (q && !t.title.toLowerCase().includes(q) && !`${project.key}-${t.seq}`.toLowerCase().includes(q)) return false;
     const results: boolean[] = [];
     for (const r of rules) {
-      const m = pmRuleMatches(t, r, today);
+      // "기한 지남"은 끝내지 못한 일이라는 뜻 — 날짜 규칙은 날짜만 보므로 완료 작업을 여기서 뺀다.
+      const m = pmDueFilterOf(r) === "overdue" && isDone(t) ? false : pmRuleMatches(t, r, today);
       if (m !== null) results.push(m);
     }
     if (results.length === 0) return true;
     return config.filter.op === "or" ? results.some(Boolean) : results.every(Boolean);
   };
-  const doneOk = (t: PmTask) => config.showDone || kindOf.get(t.statusId) !== "done";
+  const doneOk = (t: PmTask) => config.showDone || !isDone(t);
   const live = project.tasks.filter((t) => t.deletedAt === null);
   if (config.subtasks === "flat") return live.filter((t) => doneOk(t) && matches(t));
   const { roots, children } = pmTaskTree(live);
   if (config.subtasks === "hidden") return roots.filter((t) => doneOk(t) && matches(t));
   const keep = new Set<string>();
   const visit = (t: PmTask): boolean => {
-    if (!doneOk(t)) return false;
     let anyChild = false;
     for (const c of children.get(t.id) ?? []) if (visit(c)) anyChild = true;
-    if (!anyChild && !matches(t)) return false;
+    if (!anyChild && (!doneOk(t) || !matches(t))) return false;
     keep.add(t.id);
     return true;
   };
@@ -262,16 +264,14 @@ export function pmTopTasks(visible: PmTask[], subtasks: PmViewConfig["subtasks"]
 
 const NONE_GROUP: PmGroup = { key: PM_NONE_KEY, name: "", color: "" };
 
-function pmGroupsOf(project: PmProject, groupBy: PmGroupBy, showDone: boolean): PmGroup[] {
+function pmGroupsOf(project: PmProject, groupBy: PmGroupBy): PmGroup[] {
   const labelGroups = (labels: PmLabel[]): PmGroup[] => [
     ...labels.map((l) => ({ key: l.id, name: l.name, color: l.color })),
     NONE_GROUP,
   ];
   switch (groupBy) {
     case "status":
-      return project.statuses
-        .filter((s) => showDone || s.kind !== "done")
-        .map((s) => ({ key: s.id, name: s.name, color: s.color, status: s }));
+      return project.statuses.map((s) => ({ key: s.id, name: s.name, color: s.color, status: s }));
     case "priority":
       return [...PM_PRIORITIES.map((p) => ({ key: p, name: "", color: "", priority: p })), NONE_GROUP];
     case "assignees":
@@ -308,13 +308,14 @@ function pmGroupKeysOf(project: PmProject, groupBy: PmGroupBy, t: PmTask): strin
 
 /**
  * 그룹마다 맨 위 작업(순서는 들어온 순서). 빈 그룹도 낸다 — 상태 · 우선순위 · 이름표 전부 + "없음".
- * `showDone=false` 면 kind "done" 상태 그룹은 아예 없다. 그룹에 없는 상태의 작업은 빠진다(Rust 가 statusId 실재를 검증한다).
+ * `showDone=false` 면 kind "done" 상태 그룹은 비어 있을 때 내지 않는다 — 미완료 하위 작업의 맥락으로 남은 완료 부모가
+ * 있으면 그 그룹은 나온다(`pmFilterTasks`). 그룹에 없는 상태의 작업은 빠진다(Rust 가 statusId 실재를 검증한다).
  */
 export function pmGroupTasks(project: PmProject, groupBy: PmGroupBy, showDone: boolean, tops: PmTask[]): PmTaskGroup[] {
-  const out = pmGroupsOf(project, groupBy, showDone).map((group) => ({ group, tasks: [] as PmTask[] }));
+  const out = pmGroupsOf(project, groupBy).map((group) => ({ group, tasks: [] as PmTask[] }));
   const byKey = new Map(out.map((g) => [g.group.key, g]));
   for (const t of tops) for (const k of pmGroupKeysOf(project, groupBy, t)) byKey.get(k)?.tasks.push(t);
-  return out;
+  return showDone ? out : out.filter((g) => g.group.status?.kind !== "done" || g.tasks.length > 0);
 }
 
 /**
@@ -671,6 +672,10 @@ export function pmFilterRulesFromForm(form: PmFilterForm, prev: PmFilterRule[]):
 
 // ───────────────────────── 상태 관리 ─────────────────────────
 
+export function pmTaskIsDone(project: Pick<PmProject, "statuses">, task: Pick<PmTask, "statusId">): boolean {
+  return project.statuses.find((s) => s.id === task.statusId)?.kind === "done";
+}
+
 /** Rust 가 상태 세트에 요구하는 것 — 할 일 · 진행 중 · 완료 종류가 하나 이상씩(`pm_apply_statuses`). */
 export function pmStatusesCoverKinds(statuses: PmStatus[]): boolean {
   return (["todo", "active", "done"] as const).every((k) => statuses.some((s) => s.kind === k));
@@ -743,9 +748,9 @@ export function pmTrashBundleSize(project: PmProject, rootId: string): number {
 // ───────────────────────── 모든 작업 ─────────────────────────
 
 export type PmAllTasksGroupBy = "project" | "due";
-/** 마감별 묶음 — 기한 지남(오늘 전) · 오늘 · 7일 안(내일~7일 뒤) · 이후 · 날짜 없음. */
-export type PmAllTasksDueKey = "overdue" | "today" | "week" | "later" | "none";
-const PM_ALL_TASKS_DUE_KEYS: readonly PmAllTasksDueKey[] = ["overdue", "today", "week", "later", "none"];
+/** 마감별 묶음 — 기한 지남(오늘 전) · 오늘 · 7일 안(내일~7일 뒤) · 이후 · 날짜 없음 · 완료(날짜 무관). */
+export type PmAllTasksDueKey = "overdue" | "today" | "week" | "later" | "none" | "done";
+const PM_ALL_TASKS_DUE_KEYS: readonly PmAllTasksDueKey[] = ["overdue", "today", "week", "later", "none", "done"];
 
 export interface PmAllTaskItem {
   project: PmProject;
@@ -764,7 +769,9 @@ export interface PmAllTasksOptions {
   includeDone: boolean;
 }
 
-function pmDueKeyOf(due: string | null, today: string, weekEnd: string): PmAllTasksDueKey {
+function pmDueKeyOf(item: PmAllTaskItem, today: string, weekEnd: string): PmAllTasksDueKey {
+  if (item.status?.kind === "done") return "done";
+  const due = item.task.dueDate;
   if (due === null) return "none";
   if (due < today) return "overdue";
   if (due === today) return "today";
@@ -774,8 +781,8 @@ function pmDueKeyOf(due: string | null, today: string, weekEnd: string): PmAllTa
 /**
  * 프로젝트를 가로지르는 "모든 작업" — 휴지통 제외, 하위 작업도 독립 줄, 검색은 프로젝트 뷰와 같은 엔진(`pmFilterTasks`).
  * 줄 순서는 마감 빠른 순(없으면 뒤) → 프로젝트 순서(projects 배열) → 프로젝트 안 수동 순서.
- * 묶음은 비어 있으면 내지 않는다(찾아가는 화면이라 빈 머리는 잡음이다). 마감별 묶음은 날짜만 본다 — 완료 포함이면
- * 지난 날짜의 완료 작업도 "기한 지남"에 든다(배지가 완료로 보인다).
+ * 묶음은 비어 있으면 내지 않는다(찾아가는 화면이라 빈 머리는 잡음이다). 마감별 묶음에서 완료 작업은 날짜와 무관하게
+ * 맨 끝 "완료" 묶음에 든다 — 지난 날짜의 완료 작업이 빨간 "기한 지남"에 들면 끝낸 일이 밀린 일처럼 보인다.
  */
 export function pmAllTasksGroups(projects: PmProject[], opts: PmAllTasksOptions, today: string): PmAllTasksGroup[] {
   const config: PmViewConfig = { ...pmDefaultViewConfig(), subtasks: "flat", showDone: opts.includeDone };
@@ -802,7 +809,7 @@ export function pmAllTasksGroups(projects: PmProject[], opts: PmAllTasksOptions,
   const all = perProject.flat().sort(byDue);
   const weekEnd = pmResolveDateToken("today+7", today) ?? today;
   return PM_ALL_TASKS_DUE_KEYS.flatMap((key): PmAllTasksGroup[] => {
-    const items = all.filter((it) => pmDueKeyOf(it.task.dueDate, today, weekEnd) === key);
+    const items = all.filter((it) => pmDueKeyOf(it, today, weekEnd) === key);
     return items.length > 0 ? [{ kind: "due", key, items }] : [];
   });
 }

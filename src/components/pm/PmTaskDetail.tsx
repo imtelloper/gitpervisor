@@ -148,7 +148,7 @@ function PmTaskDetailMain({ project, task }: { project: PmProject; task: PmTask 
             value={task.dueDate}
             today={today}
             label={msg.pm.fields.dueDate}
-            warnOverdue
+            warnOverdue={status?.kind !== "done"}
             onChange={(v) => change({ field: "dueDate", value: v })}
           />
         </div>

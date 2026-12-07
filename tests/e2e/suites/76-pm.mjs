@@ -683,6 +683,9 @@ async function domBlock({ cdp, r }) {
       }
       const bothChecked = await cdp.eval(`[${J(T.table)},${J(T.over)}].every((id)=>document.querySelector('[data-gpv="pm-table-row"][data-pm-task-id="'+id+'"]')?.getAttribute("aria-selected")==="true")`);
       r.check("표: 두 줄 체크(aria-selected)", bothChecked === true);
+      // 완료 작업의 지난 마감일은 빨갛지 않아야 한다(2026-12-07 사용자 보고) — 완료 전엔 빨간 칸이 있어야 단언이 의미가 있다.
+      const overRowDanger = `!!document.querySelector('[data-gpv="pm-table-row"][data-pm-task-id="${T.over}"] .text-danger')`;
+      r.check("표: 완료 전 기한 지난 작업의 마감일 칸은 빨갛다", (await cdp.eval(overRowDanger)) === true);
       const bulkBtn = `[...(${inModal('[data-gpv="pm-table-bulk"]')})?.querySelectorAll("button") ?? []].find((b)=>${J(BULK_STATUS)}.includes(b.textContent.trim()))`;
       const bb = await poll(() => io.rectOf(bulkBtn), (v) => !!v, 15);
       if (r.check("표: 일괄 막대 [상태]", !!bb)) {
@@ -699,6 +702,8 @@ async function domBlock({ cdp, r }) {
           20,
         );
         r.check("표 일괄 상태 → 두 작업 모두 done · closedAt", !!both?.every((t) => t?.statusId === "done" && !!t.closedAt), J(both?.map((t) => t?.statusId)));
+        const dangerGone = await poll(() => cdp.eval(overRowDanger), (v) => v === false, 15);
+        r.check("표: 완료한 작업은 마감일이 지났어도 빨갛지 않다", dangerGone === false);
 
         // ── 9b. 기한 지난 작업을 끝냈으니 배지가 하나 준다 ──
         const b1 = await poll(() => badgeVsSum(cdp), (v) => v?.match && v.sum === (b0?.sum ?? NaN) - 1, 25);

@@ -28,7 +28,7 @@ import {
   type PmTableViewColumns,
 } from "../../lib/pm-table";
 import type { PmProject, PmTask, PmTaskChange, PmView } from "../../lib/pm-types";
-import { PM_PRIORITIES } from "../../lib/pm-view-engine";
+import { PM_PRIORITIES, pmTaskIsDone } from "../../lib/pm-view-engine";
 import { usePmActions } from "../../queries";
 import { usePm } from "../../stores/pm";
 import { useUi } from "../../stores/ui";
@@ -381,7 +381,7 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
             value={col === "dueDate" ? task.dueDate : task.startDate}
             today={today}
             label={msg.pm.fields[col]}
-            warnOverdue={col === "dueDate"}
+            warnOverdue={col === "dueDate" && !pmTaskIsDone(project, task)}
             onChange={(v) => change([task.id], col === "dueDate" ? { field: "dueDate", value: v } : { field: "startDate", value: v })}
             className="w-full"
           />
@@ -423,7 +423,7 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
               value={commonDue}
               today={today}
               label={msg.pm.fields.dueDate}
-              warnOverdue
+              warnOverdue={selectedTasks.some((x) => !pmTaskIsDone(project, x))}
               onChange={(v) => change(bulkIds, { field: "dueDate", value: v })}
             />
           </span>

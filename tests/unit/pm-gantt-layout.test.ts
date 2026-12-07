@@ -178,11 +178,27 @@ test("의존성 — 둘 다 보이는 줄만, 후행 시작 <= 선행 끝이면 
     task("T4", { dependsOn: ["T1", "ghost"] }),
   ];
   const rows = pmGanttRows(project(ts), ts, new Set());
-  assert.deepEqual(pmGanttLinks(rows), [
-    { fromId: "T1", toId: "T2", fromRow: 0, toRow: 1, violated: true },
-    { fromId: "T1", toId: "T3", fromRow: 0, toRow: 2, violated: false },
-    { fromId: "T1", toId: "T4", fromRow: 0, toRow: 3, violated: false },
+  assert.deepEqual(pmGanttLinks(rows, new Set(["done"])), [
+    { fromId: "T1", toId: "T2", fromRow: 0, toRow: 1, fromDone: false, violated: true },
+    { fromId: "T1", toId: "T3", fromRow: 0, toRow: 2, fromDone: false, violated: false },
+    { fromId: "T1", toId: "T4", fromRow: 0, toRow: 3, fromDone: false, violated: false },
   ]);
+});
+
+test("의존성 — 선행이 완료면 날짜가 겹쳐도 위반 아님", () => {
+  const ts = [
+    task("T1", { statusId: "done", startDate: "2026-12-01", dueDate: "2026-12-05" }),
+    task("T2", { startDate: "2026-12-03", dueDate: "2026-12-07", dependsOn: ["T1"] }),
+    task("T3", { startDate: "2026-12-04", dependsOn: ["T2"] }),
+  ];
+  const rows = pmGanttRows(project(ts), ts, new Set());
+  assert.deepEqual(
+    pmGanttLinks(rows, new Set(["done"])).map((l) => [l.fromId, l.fromDone, l.violated]),
+    [
+      ["T1", true, false],
+      ["T2", false, true],
+    ],
+  );
 });
 
 test("순환 판정 — 후보가 직접 · 간접으로 나를 선행으로 가지면 순환", () => {

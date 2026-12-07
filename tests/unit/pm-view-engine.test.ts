@@ -15,6 +15,7 @@ import {
   pmApplyTaskChanges,
 } from "../../src/lib/pm-optimistic.ts";
 import {
+  pmAllTasksGroups,
   pmBoardColumns,
   pmBoardDropTarget,
   pmDefaultViewConfig,
@@ -334,17 +335,75 @@ test("필터 — 하위 작업 모드: nested 는 자손이 맞으면 부모를 
   ]);
 });
 
-test("필터 — 검색어는 제목과 KEY-seq 에 대소문자 무시, 완료 숨김은 완료된 부모의 하위 작업도 뺀다", () => {
+test("필터 — 검색어는 제목과 KEY-seq 에 대소문자 무시, 완료 숨김이어도 미완료 하위 작업의 완료 부모는 맥락으로 남는다", () => {
   const p = project([
     task("a", "todo", { seq: 12, title: "Deploy" }),
     task("b", "todo", { seq: 3, title: "write DOCS" }),
     task("d", "done", { seq: 4 }),
     task("d1", "todo", { seq: 5, parentId: "d" }),
+    task("e", "done", { seq: 6 }),
+    task("e1", "done", { seq: 7, parentId: "e" }),
   ]);
   assert.deepEqual(filtered(p, {}, "p-12"), ["a"]);
   assert.deepEqual(filtered(p, {}, "docs"), ["b"]);
-  assert.deepEqual(filtered(p, { showDone: false }), ["a", "b"]);
+  // 완료 부모 e 아래가 전부 완료면 e 도 숨는다. d1 은 열린 작업이라 부모 d 와 함께 보인다.
+  assert.deepEqual(filtered(p, { showDone: false }), ["a", "b", "d", "d1"]);
   assert.deepEqual(filtered(p, { showDone: false, subtasks: "flat" }), ["a", "b", "d1"]);
+  assert.deepEqual(filtered(p, { showDone: false, subtasks: "hidden" }), ["a", "b"]);
+});
+
+test("완료 숨김 — 완료 부모가 남으면 done 그룹은 그 부모만 담아 나오고, 비면 안 나온다", () => {
+  const p = project([task("a", "todo"), task("d", "done"), task("d1", "todo", { parentId: "d" }), task("x", "done")]);
+  assert.deepEqual(shape(layout(p, { showDone: false, expanded: ["d"] })), [
+    "g:todo", "t:a@0", "q:todo",
+    "g:doing", "q:doing",
+    "g:done", "t:d@0", "t:d1@1", "q:done",
+  ]);
+  const noOpen = project([task("a", "todo"), task("x", "done")]);
+  assert.deepEqual(shape(layout(noOpen, { showDone: false })), ["g:todo", "t:a@0", "q:todo", "g:doing", "q:doing"]);
+  // 보드도 같은 그룹 규칙
+  const cols = pmBoardColumns(p, cfg({ showDone: false }), "", TODAY);
+  assert.deepEqual(cols.map((c) => `${c.group.key}:${c.cards.map((k) => k.task.id).join(",")}`), ["todo:a", "doing:", "done:d"]);
+});
+
+test("필터 — 툴바 \"기한 지남\"은 완료 작업을 빼고, 다른 마감 필터 · 일반 날짜 규칙은 날짜만 본다", () => {
+  const p = project([
+    task("late", "todo", { dueDate: "2026-12-01" }),
+    task("lateDone", "done", { dueDate: "2026-12-01" }),
+    task("todayDone", "done", { dueDate: "2026-12-03" }),
+  ]);
+  const form = (due: "overdue" | "dueToday") => pmFilterRulesFromForm({ status: [], priority: [], assignees: [], tags: [], due }, []);
+  assert.deepEqual(filtered(p, { filter: { op: "and", rules: form("overdue") } }), ["late"]);
+  assert.deepEqual(filtered(p, { filter: { op: "and", rules: form("dueToday") } }), ["late", "lateDone", "todayDone"]);
+  // 같은 날짜 비교라도 툴바 규칙과 모양이 다르면(MCP · 저장된 날짜) 완료도 맞는다
+  assert.deepEqual(filtered(p, rules("and", { field: "dueDate", cmp: "before", value: ["2026-12-03"] })), ["late", "lateDone"]);
+});
+
+test("작업 생성 — 완료된 부모의 하위 작업은 첫 todo · closedAt 없음, 진행 중 부모면 부모 상태", () => {
+  const p = project([task("d", "done"), task("g", "doing")]);
+  const underDone = pmApplyCreateTask(p, { id: "n", title: "n", parentId: "d", statusId: null }, NOW).tasks.at(-1);
+  assert.deepEqual([underDone?.statusId, underDone?.closedAt], ["todo", null]);
+  const underDoing = pmApplyCreateTask(p, { id: "m", title: "m", parentId: "g", statusId: null }, NOW).tasks.at(-1);
+  assert.equal(underDoing?.statusId, "doing");
+  // 상태를 직접 고르면 그대로
+  const explicit = pmApplyCreateTask(p, { id: "o", title: "o", parentId: "d", statusId: "done" }, NOW).tasks.at(-1);
+  assert.deepEqual([explicit?.statusId, explicit?.closedAt], ["done", NOW]);
+});
+
+test("모든 작업 마감별 — 완료 작업은 날짜와 무관하게 맨 끝 \"완료\" 묶음", () => {
+  const p = project([
+    task("late", "todo", { dueDate: "2026-12-01" }),
+    task("lateDone", "done", { dueDate: "2026-12-01" }),
+    task("noDateDone", "done"),
+    task("none", "todo"),
+  ]);
+  const groups = pmAllTasksGroups([p], { search: "", groupBy: "due", includeDone: true }, TODAY);
+  assert.deepEqual(
+    groups.map((g) => `${g.key}:${g.items.map((it) => it.task.id).join(",")}`),
+    ["overdue:late", "none:none", "done:lateDone,noDateDone"],
+  );
+  const open = pmAllTasksGroups([p], { search: "", groupBy: "due", includeDone: false }, TODAY);
+  assert.deepEqual(open.map((g) => g.key), ["overdue", "none"]);
 });
 
 test("정렬 — 값 없는 것은 방향과 무관하게 맨 뒤, 다중 키, 같은 값은 원래 순서(안정)", () => {

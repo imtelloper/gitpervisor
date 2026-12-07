@@ -204,12 +204,14 @@ export interface PmGanttLink {
   toId: string;
   fromRow: number;
   toRow: number;
-  /** 후행의 시작이 선행의 끝보다 이르거나 같다(둘 다 날짜가 있을 때만) */
+  /** 선행 작업이 kind "done" 상태 — 이미 끝났으니 날짜가 겹쳐도 위반이 아니다 */
+  fromDone: boolean;
+  /** 선행이 완료가 아니고, 후행의 시작이 선행의 끝보다 이르거나 같다(둘 다 날짜가 있을 때만) */
   violated: boolean;
 }
 
 /** 화면에 둘 다 보이는 줄 사이의 의존성 — `task.dependsOn` 의 선행 작업(from) → 이 작업(to). */
-export function pmGanttLinks(rows: PmGanttRow[]): PmGanttLink[] {
+export function pmGanttLinks(rows: PmGanttRow[], doneStatusIds: ReadonlySet<string>): PmGanttLink[] {
   const rowOf = new Map(rows.map((r, i) => [r.task.id, i]));
   const out: PmGanttLink[] = [];
   rows.forEach((to, toRow) => {
@@ -217,8 +219,9 @@ export function pmGanttLinks(rows: PmGanttRow[]): PmGanttLink[] {
       const fromRow = rowOf.get(fromId);
       if (fromRow === undefined || fromRow === toRow) continue;
       const from = rows[fromRow];
-      const violated = from.end !== null && to.start !== null && to.start <= from.end;
-      out.push({ fromId, toId: to.task.id, fromRow, toRow, violated });
+      const fromDone = doneStatusIds.has(from.task.statusId);
+      const violated = !fromDone && from.end !== null && to.start !== null && to.start <= from.end;
+      out.push({ fromId, toId: to.task.id, fromRow, toRow, fromDone, violated });
     }
   });
   return out;

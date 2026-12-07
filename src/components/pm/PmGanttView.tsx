@@ -73,7 +73,10 @@ export function PmGanttView({ project, tasks, view }: { project: PmProject; task
   const rows = useMemo(() => pmGanttRows(project, tasks, new Set(Object.keys(expanded))), [project, tasks, expanded]);
   const range = useMemo(() => pmGanttRange(rows, today, scale), [rows, today, scale]);
   const ticks = useMemo(() => pmGanttTicks(range, scale), [range, scale]);
-  const links = useMemo(() => pmGanttLinks(rows), [rows]);
+  const links = useMemo(
+    () => pmGanttLinks(rows, new Set(project.statuses.filter((s) => s.kind === "done").map((s) => s.id))),
+    [rows, project.statuses],
+  );
   const statusById = useMemo(() => new Map(project.statuses.map((s) => [s.id, s])), [project.statuses]);
   const [preview, setPreview] = useState<PmGanttPreview | null>(null);
   const [ctx, setCtx] = useState<{ at: PmMenuAt; task: PmTask } | null>(null);
@@ -340,7 +343,7 @@ export function PmGanttView({ project, tasks, view }: { project: PmProject; task
                   if (!a || !b) return null;
                   // 끄는 중인 막대에 걸린 화살표는 미리 그린 날짜로 다시 판정한다.
                   const moving = preview !== null && (preview.taskId === l.fromId || preview.taskId === l.toId);
-                  const violated = moving ? b.start <= a.end : l.violated;
+                  const violated = moving ? !l.fromDone && b.start <= a.end : l.violated;
                   const yTurn = l.toRow > l.fromRow ? l.toRow * ROW_PX : (l.toRow + 1) * ROW_PX;
                   return (
                     <path

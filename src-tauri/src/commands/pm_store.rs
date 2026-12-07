@@ -295,6 +295,7 @@ pub struct PmTaskDraft {
     pub id: String,
     pub title: String,
     pub parent_id: Option<String>,
+    /// None = 하위 작업이면 부모와 같은 상태(부모가 완료면 첫 todo), 아니면 첫 todo.
     pub status_id: Option<String>,
     /// 날짜와 함께 만들기(캘린더 빈 칸) — 따로 changeTasks 를 부르면 저장이 두 번이고, 두 번째가 실패하면 날짜 없는 작업이 남는다.
     #[serde(default)]
@@ -972,7 +973,7 @@ pub fn pm_create_task(p: &mut PmProject, draft: &PmTaskDraft, actor: PmActor, no
     }
     if let (Some(s), Some(d)) = (&draft.start_date, &draft.due_date) {
         if s > d {
-            return Err(pm_bad_input(text_pm::start_after_due(&p.id, &draft.id)));
+            return Err(pm_bad_input(text_pm::start_after_due(&title)));
         }
     }
     let parent_status = match &draft.parent_id {
@@ -992,8 +993,9 @@ pub fn pm_create_task(p: &mut PmProject, draft: &PmTaskDraft, actor: PmActor, no
             }
             s.clone()
         }
-        (None, Some(parent)) => parent,
-        (None, None) => p
+        // 완료된 부모를 물려받으면 새 하위 작업이 태어날 때부터 완료로 닫힌다 — 그때는 첫 todo 로.
+        (None, Some(parent)) if pm_status_kind(&p.statuses, &parent) != Some(PmStatusKind::Done) => parent,
+        (None, _) => p
             .statuses
             .iter()
             .find(|s| s.kind == PmStatusKind::Todo)
@@ -1219,7 +1221,7 @@ pub fn pm_change_tasks(
         }
         if let (Some(s), Some(d)) = (&task.start_date, &task.due_date) {
             if s > d {
-                return Err(pm_bad_input(text_pm::start_after_due(&p.id, &task.id)));
+                return Err(pm_bad_input(text_pm::start_after_due(&format!("{}-{} {}", p.key, task.seq, task.title))));
             }
         }
     }
@@ -1609,6 +1611,42 @@ mod tests {
         assert!(change(&dir, &["t1"], vec![PmTaskChange::StartDate(Some("2026-02-30".into()))]).is_err());
         assert!(change(&dir, &["t1"], vec![PmTaskChange::StartDate(Some("2026-1-05".into()))]).is_err());
         assert_eq!(task(&load(&dir), "t1").start_date, None);
+    }
+
+    #[test]
+    fn pm_start_after_due_message_names_key_not_internal_id() {
+        let uuid = "0f8e2c1a9b7d4e6f8a1b2c3d4e5f6a7b";
+        let (_tmp, dir) = setup(&[(uuid, None)]);
+        change(&dir, &[uuid], vec![PmTaskChange::DueDate(Some("2026-12-10".into()))]).unwrap();
+        let err = change(&dir, &[uuid], vec![PmTaskChange::StartDate(Some("2026-12-11".into()))]).unwrap_err();
+        assert!(err.message.contains(&format!("ALP-1 작업 {uuid}")), "{}", err.message);
+        assert!(!err.message.contains(&format!("p1/{uuid}")), "{}", err.message);
+
+        let bad = PmTaskDraft {
+            title: "새 작업".into(),
+            start_date: Some("2026-12-11".into()),
+            due_date: Some("2026-12-10".into()),
+            ..draft("1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d", None)
+        };
+        let err = pm_mutate_project_at(&dir, "p1", utc(NOW), |p, now| pm_create_task(p, &bad, PmActor::User, now)).unwrap_err();
+        assert!(err.message.contains("새 작업"), "{}", err.message);
+        assert!(!err.message.contains("1a2b3c4d"), "{}", err.message);
+    }
+
+    #[test]
+    fn pm_subtask_of_done_parent_starts_as_todo() {
+        let (_tmp, dir) = setup(&[("done_parent", None), ("active_parent", None)]);
+        change(&dir, &["done_parent"], vec![PmTaskChange::Status("done".into())]).unwrap();
+        change(&dir, &["active_parent"], vec![PmTaskChange::Status("active".into())]).unwrap();
+        let (p, _) = pm_mutate_project_at(&dir, "p1", utc(NOW), |p, now| {
+            let mut acts = pm_create_task(p, &draft("s1", Some("done_parent")), PmActor::User, now)?;
+            acts.extend(pm_create_task(p, &draft("s2", Some("active_parent")), PmActor::User, now)?);
+            Ok(acts)
+        })
+        .unwrap();
+        let s1 = task(&p, "s1");
+        assert_eq!((s1.status_id.as_str(), s1.closed_at.as_deref()), ("todo", None));
+        assert_eq!(task(&p, "s2").status_id, "active");
     }
 
     #[test]

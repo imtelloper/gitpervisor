@@ -78,10 +78,11 @@ export function pmApplyMoveTasks(
 /** 새 작업은 배열 맨 끝 — 그래서 그룹(상태)·형제들 사이에서도 맨 아래에 보인다(빠른 추가 자리와 같다). */
 export function pmApplyCreateTask(project: PmProject, draft: PmTaskDraft, now: string): PmProject {
   const parent = draft.parentId ? project.tasks.find((t) => t.id === draft.parentId) : undefined;
-  // PmTaskDraft 주석의 규칙: null = 하위 작업이면 부모 상태, 아니면 첫 "todo" 상태.
+  // PmTaskDraft 주석의 규칙: null = 하위 작업이면 부모 상태(부모가 완료면 첫 "todo"), 아니면 첫 "todo" 상태.
+  const parentStatusId = parent && statusKindOf(project, parent.statusId) !== "done" ? parent.statusId : undefined;
   const statusId =
     draft.statusId ??
-    parent?.statusId ??
+    parentStatusId ??
     project.statuses.find((s) => s.kind === "todo")?.id ??
     project.statuses[0]?.id ??
     "";
