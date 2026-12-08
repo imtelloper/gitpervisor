@@ -1481,6 +1481,10 @@ pub fn run() {
             let reports = state::load_reports(app.handle());
             // 저장된 git 경로를 부팅 시 적용 (이후 set_settings로 갱신)
             git::runner::set_git_override(settings.git_path.as_ref().map(PathBuf::from));
+            match app.path().app_local_data_dir() {
+                Ok(dir) => git::portable::init(&dir),
+                Err(e) => log::warn!("[portable-git] 앱 데이터 경로 없음 — 받아 둔 git 을 쓰지 않는다: {e}"),
+            }
             // 바인드만 하고 accept는 자기 스레드라 setup을 막지 않는다. 기본 꺼짐(DOCS/mcp-server-design.md).
             mcp::apply(app.handle(), &settings);
             app.manage(AppState::new(projects.clone(), settings, notes, todos, reports));
@@ -1523,6 +1527,8 @@ pub fn run() {
         // `.invoke_handler` 를 한 번 더 부르면 이것을 통째로 갈아치운다 — 구조 테스트가 본다.
         .invoke_handler(remote_viewer_link::guard_remote_viewer_window_commands(tauri::generate_handler![
             commands::check_git,
+            git::portable::git_portable_install,
+            git::portable::git_mac_install_tools,
             commands::capture_trigger,
             commands::capture_current,
             commands::capture_overlay_ready,
@@ -1599,6 +1605,11 @@ pub fn run() {
             commands::font_read_raw,
             commands::open_external_url,
             commands::open_urls_in_chrome,
+            commands::hyperv_available,
+            commands::hyperv_list_vms,
+            commands::hyperv_vm_action,
+            commands::hyperv_connect,
+            commands::hyperv_open_manager,
             commands::xlsx_read_sheet,
             commands::xlsx_save_cells,
             commands::docx_read,

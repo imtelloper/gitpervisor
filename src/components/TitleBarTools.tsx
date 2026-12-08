@@ -6,6 +6,7 @@ import {
   KanbanSquare,
   LayoutGrid,
   Link2,
+  Monitor,
   RotateCcw,
   ScreenShare,
   Server,
@@ -19,6 +20,7 @@ import { useMessages } from "../i18n/ui-language";
 import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useOccludesWebview } from "../stores/occlusion";
 import { FavoriteFilesButton } from "./launcher/FavoriteFilesTool";
+import { HyperVButton, useHyperVAvailable } from "./launcher/HyperVTool";
 import { UrlGroupsButton } from "./launcher/UrlGroupsTool";
 import { PmButton } from "./pm/PmButton";
 import {
@@ -43,6 +45,7 @@ const TITLEBAR_TOOL_IDS = [
   "pm",
   "urls",
   "files",
+  "hyperv",
 ] as const;
 export type TitleBarToolId = (typeof TITLEBAR_TOOL_IDS)[number];
 
@@ -61,6 +64,7 @@ const TOOL_ICON: Record<TitleBarToolId, LucideIcon> = {
   pm: KanbanSquare,
   urls: Link2,
   files: Star,
+  hyperv: Monitor,
 };
 
 export function normalizeTitleBarPins(raw: unknown): TitleBarToolId[] {
@@ -95,6 +99,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   const [draft, setDraft] = useState<TitleBarToolId[] | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   useOccludesWebview(open);
+  const hypervAvailable = useHyperVAvailable();
 
   // 다른 창(메인 ↔ 모아보기)에서 저장하면 따라간다 — storage 이벤트는 저장한 창이 아닌 쪽에만 온다.
   useEffect(() => {
@@ -123,7 +128,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   }, [open]);
 
   const available = TITLEBAR_TOOL_IDS.filter(
-    (id) => (withAggregate || id !== "aggregate") && (isRemoteFeatureVisible() || id !== "remote"),
+    (id) => (withAggregate || id !== "aggregate") && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv"),
   );
   const t = msg.app.titleBar;
   const label: Record<TitleBarToolId, string> = {
@@ -137,6 +142,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
     pm: msg.pm.button,
     urls: t.urlGroupsButton,
     files: t.favoriteFilesButton,
+    hyperv: t.hypervButton,
   };
   const render = (id: TitleBarToolId, className?: string): ReactNode => {
     switch (id) {
@@ -150,6 +156,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
       case "pm": return <PmButton className={className} />;
       case "urls": return <UrlGroupsButton className={className} />;
       case "files": return <FavoriteFilesButton className={className} />;
+      case "hyperv": return <HyperVButton className={className} />;
       default: {
         const never: never = id;
         return never;

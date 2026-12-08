@@ -491,6 +491,19 @@ export interface UrlGroup {
   urls: string[];
 }
 
+/** Hyper-V VM 하나(commands/hyperv.rs `HyperVVm`). state 는 PowerShell VMState 이름, 드문 것은 "Other". */
+export type HyperVVmState =
+  | "Running" | "Off" | "Saved" | "Paused" | "Starting" | "Stopping" | "Saving" | "Pausing" | "Resuming" | "Other";
+export interface HyperVVm {
+  id: string;
+  name: string;
+  state: HyperVVmState;
+  cpuUsage: number;
+  memoryAssignedMb: number;
+  uptimeSecs: number;
+}
+export type HyperVAction = "start" | "shutdown" | "turnOff" | "save" | "pause" | "resume";
+
 /** 즐겨찾는 파일 — 파일 트리 우클릭으로 등록, 기능 모음에서 눌러 실행(runExecutable). */
 export interface FavoriteFile {
   projectId: string;
@@ -1808,6 +1821,8 @@ export interface GitCheck {
   version: string | null;
   path: string | null;
   reason: string | null;
+  /** git 이 없을 때 Linux 배포판에 맞는 설치 명령(commands/check.rs). 다른 OS · 모르는 배포판은 null. */
+  installHint: string | null;
 }
 
 // ---- Rust target 용량 관리 (commands/disk.rs) ----
@@ -2272,6 +2287,10 @@ function progressChannel<T>(onProgress?: (p: T) => void): Channel<string> {
 
 export const ipc = {
   checkGit: () => call<GitCheck>("check_git"),
+  /** Windows 전용 — MinGit(약 50MB)을 받아 앱 데이터 폴더에 푼다(git/portable.rs). 느린 회선을 생각해 10분. */
+  gitPortableInstall: () => callMutating<GitCheck>("git_portable_install", {}, 600_000),
+  /** macOS 전용 — Xcode 명령줄 도구 설치 창만 띄우고 돌아온다(설치는 Apple 창에서 몇 분). */
+  gitMacInstallTools: () => callMutating<void>("git_mac_install_tools", {}, 15_000),
   listProjects: () => call<Project[]>("list_projects"),
   addProject: (path: string) => callMutating<Project>("add_project", { path }),
   /** 부모 폴더 아래 새 프로젝트 폴더 생성(옵션 git init) → 절대경로 반환(이어서 addProject). */
@@ -2375,6 +2394,14 @@ export const ipc = {
   /** http(s) 만 — 하나라도 아니면 통째로 거절. "default" = 크롬이 없어 기본 브라우저로 열었다. */
   openUrlsInChrome: (urls: string[]) =>
     callMutating<"chrome" | "default">("open_urls_in_chrome", { urls }, 15_000),
+  hypervAvailable: () => call<boolean>("hyperv_available"),
+  // PowerShell 기동만 ~1s — 부하가 걸려도 8초 재시도에 겹치지 않게 넉넉히, 폴링이라 재시도는 없다.
+  hypervListVms: () => call<HyperVVm[]>("hyperv_list_vms", {}, { timeoutMs: 30_000, attempts: 1 }),
+  /** 조작 뒤의 VM 목록을 돌려준다. 게스트 종료는 1분 넘게 걸릴 수 있다(Rust 170초). */
+  hypervVmAction: (vmId: string, action: HyperVAction) =>
+    callMutating<HyperVVm[]>("hyperv_vm_action", { vmId, action }, 180_000),
+  hypervConnect: (vmId: string) => callMutating<void>("hyperv_connect", { vmId }, 10_000),
+  hypervOpenManager: () => callMutating<void>("hyperv_open_manager", {}, 10_000),
   // 프리페치 배치 (worktree 전용) — background 레인(클릭에 양보), 재시도 없음, 짧은 타임아웃
   getWorktreeDiffs: (projectId: string, paths: string[]) =>
     call<FileDiff[]>(

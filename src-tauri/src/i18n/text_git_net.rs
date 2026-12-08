@@ -967,3 +967,54 @@ pub fn worktree_folder_in_use() -> &'static str {
         Lang::En => "Couldn't delete the worktree because another program is using its folder — close any terminal, editor or server opened there and try again",
     }
 }
+
+// ── git/portable.rs — 앱이 받아 두는 Git(MinGit) ──────────────────────────────
+
+pub fn portable_git_download_failed(err: &dyn std::fmt::Display) -> String {
+    match lang() {
+        Lang::Ko => format!("Git(MinGit)을 내려받지 못했습니다 — 인터넷 연결을 확인하세요: {err}"),
+        Lang::En => format!("Could not download Git (MinGit) — check your internet connection: {err}"),
+    }
+}
+
+pub fn portable_git_integrity_failed() -> &'static str {
+    match lang() {
+        Lang::Ko => "내려받은 Git 파일의 SHA-256 이 공식 릴리스와 다릅니다 — 설치하지 않았습니다",
+        Lang::En => "The downloaded Git file's SHA-256 does not match the official release — not installed",
+    }
+}
+
+pub fn portable_git_write_failed(path: &std::path::Path, err: &dyn std::fmt::Display) -> String {
+    match lang() {
+        Lang::Ko => format!("Git 설치 폴더에 쓰지 못했습니다({}): {err}", path.display()),
+        Lang::En => format!("Could not write the Git install folder ({}): {err}", path.display()),
+    }
+}
+
+pub fn portable_git_exe_missing(path: &std::path::Path) -> String {
+    match lang() {
+        Lang::Ko => format!("풀어 둔 Git 에 cmd/git.exe 가 없습니다: {}", path.display()),
+        Lang::En => format!("cmd/git.exe is missing from the extracted Git: {}", path.display()),
+    }
+}
+
+pub fn portable_git_windows_only() -> &'static str {
+    match lang() {
+        Lang::Ko => "Git 자동 설치는 Windows에서만 됩니다 — git-scm.com 에서 설치하세요",
+        Lang::En => "Automatic Git install is Windows-only — install it from git-scm.com",
+    }
+}
+
+pub fn git_mac_install_tools_failed(err: &dyn std::fmt::Display) -> String {
+    match lang() {
+        Lang::Ko => format!("Xcode 명령줄 도구 설치 창을 띄우지 못했습니다 — 터미널에서 xcode-select --install 을 실행하세요: {err}"),
+        Lang::En => format!("Could not open the Xcode Command Line Tools installer — run xcode-select --install in a terminal: {err}"),
+    }
+}
+
+pub fn git_mac_install_tools_macos_only() -> &'static str {
+    match lang() {
+        Lang::Ko => "Xcode 명령줄 도구 설치는 macOS에서만 됩니다",
+        Lang::En => "Installing the Xcode Command Line Tools is macOS-only",
+    }
+}

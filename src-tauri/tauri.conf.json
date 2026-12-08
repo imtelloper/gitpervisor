@@ -56,6 +56,10 @@
     },
     "macOS": {
       "hardenedRuntime": false
+    },
+    "linux": {
+      "deb": { "depends": ["git"] },
+      "rpm": { "depends": ["git"] }
     }
   }
 }

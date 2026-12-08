@@ -861,7 +861,7 @@ async fn ensure_native(
     Ok(())
 }
 
-fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), IpcError> {
+pub(crate) fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), IpcError> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| IpcError::new(ErrorCode::Io, text_tools::lsp_zip_open_failed(&e)))?;
@@ -885,7 +885,7 @@ fn parse_shasums(text: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Sha256;
     let mut h = Sha256::new();
     h.update(bytes);

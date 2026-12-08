@@ -155,6 +155,8 @@ pub struct GitCheck {
     pub version: Option<String>,
     pub path: Option<String>,
     pub reason: Option<String>,
+    /// git 이 없을 때 Linux 배포판에 맞는 설치 명령(`sudo apt install git` 등). 다른 OS · 모르는 배포판은 None.
+    pub install_hint: Option<String>,
 }
 
 // ---- M3: 히스토리 (로그 / 브랜치 / 커밋 상세) ----

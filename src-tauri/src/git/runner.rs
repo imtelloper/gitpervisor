@@ -41,7 +41,8 @@ pub fn git_path() -> Option<PathBuf> {
     if let Some(p) = GIT_OVERRIDE.read().unwrap_or_else(|e| e.into_inner()).clone() {
         return Some(p);
     }
-    GIT_PATH.get_or_init(find_git).clone()
+    // 시스템 git 이 없을 때만 앱이 받아 둔 MinGit(git/portable.rs). 매 호출 stat 두 번이지만 git 이 없는 PC 에서만 닿는다.
+    GIT_PATH.get_or_init(find_git).clone().or_else(super::portable::portable_git_exe)
 }
 
 /// 커밋 해시 인자 검증 — hex만 허용해 `-`로 시작하는 플래그 인젝션·잘못된 rev를 차단한다.

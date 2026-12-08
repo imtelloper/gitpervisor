@@ -580,3 +580,35 @@ pub fn codex_session_bad_id(id: &str) -> String {
         Lang::En => format!("Invalid Codex session ID — it must be a UUID: {id}"),
     }
 }
+
+// ── commands/hyperv.rs — 기능 모음 [Hyper-V] ─────────────────────────────────
+
+pub fn hyperv_bad_vm_id(id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("잘못된 VM ID입니다 — GUID 꼴이어야 합니다: {id}"),
+        Lang::En => format!("Invalid VM ID — it must be a GUID: {id}"),
+    }
+}
+
+pub fn hyperv_bad_output(err: &dyn Display, raw: &str) -> String {
+    let head: String = raw.trim().chars().take(160).collect();
+    match lang() {
+        Lang::Ko => format!("Hyper-V 응답을 읽지 못했습니다({err}): {head}"),
+        Lang::En => format!("Could not read the Hyper-V response ({err}): {head}"),
+    }
+}
+
+pub fn hyperv_connect_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("VM 연결 창(vmconnect)을 띄우지 못했습니다: {err}"),
+        Lang::En => format!("Could not start the VM connection window (vmconnect): {err}"),
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))] // 비 Windows 빌드에서만 쓴다
+pub fn hyperv_windows_only() -> &'static str {
+    match lang() {
+        Lang::Ko => "Hyper-V는 Windows에서만 쓸 수 있습니다",
+        Lang::En => "Hyper-V is only available on Windows",
+    }
+}

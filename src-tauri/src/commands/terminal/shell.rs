@@ -512,6 +512,14 @@ fn spawn_in_pty(
     // → 같은 바이너리도 "dev/터미널 실행은 정상, 메뉴 설치본은 깨짐"의 진짜 원인.
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    if let Some(dir) = crate::git::portable::active_cmd_dir() {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        match std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&inherited))) {
+            Ok(path) => cmd.env("PATH", path),
+            // 경로에 ';' 가 든 PATH 항목 — 앞에 붙이지 못해도 셸은 뜬다(git 만 안 잡힌다).
+            Err(e) => log::warn!("[portable-git] PTY PATH 에 git 폴더를 붙이지 못함: {e}"),
+        }
+    }
     let child = pair
         .slave
         .spawn_command(cmd)
