@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 
 use crate::file_transfer_io::{copy_exact_file_bytes, FilePartWriter, FileSendStreamGuard};
 use crate::host_file_audit::{HostFileAuditLog, HostFileAuditOp};
+use crate::host_file_zip::serve_host_file_zip;
 use crate::host_files::{host_file_open_for_download, host_file_rpc_answer, host_file_upload_target, HostFileTrash};
 use crate::remote_frame_io::{read_wire_message_within, write_wire_message_within};
 
@@ -131,6 +132,14 @@ async fn serve_host_file_stream(send: SendStream, mut recv: RecvStream, ctx: Hos
                 return;
             };
             serve_host_file_upload(&mut send, &mut recv, HostFileUpload { dir, name, size, mtime_ms, mode, overwrite }, &ctx).await;
+        }
+        // 묶기는 디스크를 받기 · 보내기만큼 오래 붙잡는다 — 같은 자리를 쓴다
+        FileStreamOpen::Zip { dir, names, zip_name } => {
+            let Some(_slot) = HostFileStreamSlot::take(&transfer_busy) else {
+                eprintln!("remote-net: a second file transfer stream was reset");
+                return;
+            };
+            serve_host_file_zip(&mut send, dir, names, zip_name, &ctx.audit).await;
         }
         FileStreamOpen::Unknown => eprintln!("remote-net: a file stream of an unknown kind was reset"),
     }

@@ -816,6 +816,7 @@ fn remote_viewer_file_message_kind(message: &ViewerNetToGuiMessage) -> &'static 
     match message {
         ViewerNetToGuiMessage::FileRpcReply { .. } => "FileRpcReply",
         ViewerNetToGuiMessage::FileTransferProgress { .. } => "FileTransferProgress",
+        ViewerNetToGuiMessage::FileZipStarted { .. } => "FileZipStarted",
         ViewerNetToGuiMessage::FileTransferEnded { .. } => "FileTransferEnded",
         _ => "other",
     }
@@ -994,7 +995,7 @@ fn forward_viewer_net_output(
                 }
                 // 파일 RPC 의 답 · 전송 진행 · 끝은 파일 창(doc-fm-rd-*)의 몫이다 — 뷰어 창으로는 넘기지 않고 GUI 안의 대기자에게 준다
                 // (파일 전송 설계서 R-K9). 위의 JSON 건수 상한에는 같이 세어진다 — 그 계산은 `ViewerFileWaiters` 주석
-                Ok(message @ (ViewerNetToGuiMessage::FileRpcReply { .. } | ViewerNetToGuiMessage::FileTransferProgress { .. } | ViewerNetToGuiMessage::FileTransferEnded { .. })) => {
+                Ok(message @ (ViewerNetToGuiMessage::FileRpcReply { .. } | ViewerNetToGuiMessage::FileTransferProgress { .. } | ViewerNetToGuiMessage::FileZipStarted { .. } | ViewerNetToGuiMessage::FileTransferEnded { .. })) => {
                     deliver_viewer_file_message((session_id, connect_seq), message);
                     true
                 }
@@ -1244,11 +1245,13 @@ fn viewer_net_try_send(session: &ViewerNetSession, frame: Vec<u8>) -> Result<(),
 
 // ── 파일 창의 응답 대기(DOCS/remote-file-transfer-design.md §7) ─────────────────
 
-/// 파일 전송 하나의 소식(뷰어 net 의 `FileTransferProgress` · `FileTransferEnded`).
+/// 파일 전송 하나의 소식(뷰어 net 의 `FileTransferProgress` · `FileZipStarted` · `FileTransferEnded`).
 #[derive(Debug)]
 pub(crate) enum ViewerFileTransferNews {
     /// 이 전송에서 지금까지 오간 바이트.
     Progress(u64),
+    /// zip 의 호스트가 원본을 다 걸었다 — 묶을 바이트의 합. zip 전송에만, 진행보다 먼저 한 번 온다.
+    ZipStarted(u64),
     Ended(FileTransferResult),
 }
 
@@ -1309,6 +1312,9 @@ impl ViewerFileWaiters {
             ViewerNetToGuiMessage::FileRpcReply { id, reply } => self.rpcs.remove(&(connect_seq, id)).map(|tx| drop(tx.send(reply))).is_some(),
             ViewerNetToGuiMessage::FileTransferProgress { transfer_id, bytes_done } => {
                 self.transfers.get(&(connect_seq, transfer_id)).map(|tx| drop(tx.send(ViewerFileTransferNews::Progress(bytes_done)))).is_some()
+            }
+            ViewerNetToGuiMessage::FileZipStarted { transfer_id, total_bytes } => {
+                self.transfers.get(&(connect_seq, transfer_id)).map(|tx| drop(tx.send(ViewerFileTransferNews::ZipStarted(total_bytes)))).is_some()
             }
             ViewerNetToGuiMessage::FileTransferEnded { transfer_id, result } => {
                 self.transfers.remove(&(connect_seq, transfer_id)).map(|tx| drop(tx.send(ViewerFileTransferNews::Ended(result)))).is_some()
@@ -2353,6 +2359,7 @@ mod tests {
         let (transfer_id, mut news) = viewer_file_waiters().add_transfer(connect_seq);
         let json = |message: &ViewerNetToGuiMessage| encode_local_json_frame(message).unwrap();
         let mut output = encode_local_version_frame(REMOTE_APP_VERSION).unwrap();
+        output.extend(json(&ViewerNetToGuiMessage::FileZipStarted { transfer_id, total_bytes: 9000 }));
         output.extend(json(&ViewerNetToGuiMessage::FileTransferProgress { transfer_id, bytes_done: 4096 }));
         output.extend(json(&ViewerNetToGuiMessage::FileRpcReply { id: rpc_id, reply: FileRpcReply::Ok(FileRpcOk::Done {}) }));
         // 아무도 기다리지 않는 id(뷰어 net 이 지어낸 답) — 버리고 계속 읽는다
@@ -2362,6 +2369,7 @@ mod tests {
         let lost = viewer_window_json_message(&ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::ConnectionLost } }).unwrap();
         assert_eq!(forwarded.received, [lost], "파일 메시지가 뷰어 창으로 갔다");
         assert_eq!(reply.try_recv(), Ok(FileRpcReply::Ok(FileRpcOk::Done {})));
+        assert!(matches!(news.try_recv(), Ok(ViewerFileTransferNews::ZipStarted(9000))));
         assert!(matches!(news.try_recv(), Ok(ViewerFileTransferNews::Progress(4096))));
         assert!(matches!(news.try_recv(), Ok(ViewerFileTransferNews::Ended(FileTransferResult::Ok))));
         // 끝난 전송은 표에서 빠진다(보내는 쪽이 사라졌다)

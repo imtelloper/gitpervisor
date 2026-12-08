@@ -1,5 +1,6 @@
 // 파일 매니저 창 하나의 전송 대기열·진행 상태. 스토어는 창마다 별개(별도 웹뷰)라 이 창의 것만 담는다.
 // 한 창에 전송은 한 번에 하나(DOCS/file-manager-design.md F9) — 요청이 겹치면 대기열에 쌓고 차례로 `fmTransferRun` 을 부른다.
+// 원격 zip(`fmRemoteZipRun`)도 같은 창 자리를 쓰는 전송 하나라 같은 대기열에 선다.
 import { create } from "zustand";
 
 import {
@@ -8,6 +9,7 @@ import {
   type FileManagerRemote,
   type FmConflictAnswer,
   type FmTransferDirection,
+  type FmTransferEvent,
   type FmTransferItem,
   type FmTransferSummary,
 } from "../lib/ipc";
@@ -19,11 +21,14 @@ export interface FmJobFailure {
   message: string;
 }
 
+export type FmJobTask =
+  | { kind: "transfer"; direction: FmTransferDirection; items: FmTransferItem[]; destDir: string }
+  /** 원격 PC 가 `dir` 안의 `names` 를 같은 폴더의 `zipName` 으로 묶는다 */
+  | { kind: "zip"; dir: string; names: string[]; zipName: string };
+
 export interface FmJob {
   id: string;
-  direction: FmTransferDirection;
-  items: FmTransferItem[];
-  destDir: string;
+  task: FmJobTask;
   status: FmJobStatus;
   /** 폴더를 다 걸은 뒤에야 채워진다 */
   planned: { files: number; bytes: number } | null;
@@ -46,6 +51,7 @@ interface FileTransfersState {
   refreshRemote: number;
   setRemote: (remote: FileManagerRemote | null) => void;
   enqueue: (direction: FmTransferDirection, items: FmTransferItem[], destDir: string) => void;
+  enqueueZip: (dir: string, names: string[], zipName: string) => void;
   cancel: (id: string) => void;
   answerConflict: (id: string, answer: FmConflictAnswer, applyToRest: boolean) => void;
   clearEnded: () => void;
@@ -59,23 +65,11 @@ export const useFileTransfers = create<FileTransfersState>((set, get) => ({
   setRemote: (remote) => set({ remote }),
   enqueue: (direction, items, destDir) => {
     if (items.length === 0) return;
-    const job: FmJob = {
-      id: crypto.randomUUID(),
-      direction,
-      items,
-      destDir,
-      status: "queued",
-      planned: null,
-      bytesDone: 0,
-      bytesPerSec: 0,
-      filesEnded: 0,
-      conflict: null,
-      summary: null,
-      failures: [],
-      error: null,
-    };
-    set((s) => ({ jobs: [...s.jobs, job] }));
-    pumpQueue();
+    pushJob({ kind: "transfer", direction, items, destDir });
+  },
+  enqueueZip: (dir, names, zipName) => {
+    if (names.length === 0) return;
+    pushJob({ kind: "zip", dir, names, zipName });
   },
   cancel: (id) => {
     const job = get().jobs.find((j) => j.id === id);
@@ -99,6 +93,38 @@ export const useFileTransfers = create<FileTransfersState>((set, get) => ({
   clearEnded: () => set((s) => ({ jobs: s.jobs.filter((j) => j.status !== "ended") })),
 }));
 
+function pushJob(task: FmJobTask): void {
+  const job: FmJob = {
+    id: crypto.randomUUID(),
+    task,
+    status: "queued",
+    planned: null,
+    bytesDone: 0,
+    bytesPerSec: 0,
+    filesEnded: 0,
+    conflict: null,
+    summary: null,
+    failures: [],
+    error: null,
+  };
+  useFileTransfers.setState((s) => ({ jobs: [...s.jobs, job] }));
+  pumpQueue();
+}
+
+function startJob(job: FmJob, remote: FileManagerRemote, onEvent: (e: FmTransferEvent) => void): Promise<FmTransferSummary> {
+  const task = job.task;
+  switch (task.kind) {
+    case "transfer":
+      return ipc.fmTransferRun(job.id, remote, task.direction, task.items, task.destDir, onEvent);
+    case "zip":
+      return ipc.fmRemoteZipRun(job.id, remote, task.dir, task.names, task.zipName, onEvent);
+    default: {
+      const unreachable: never = task;
+      return unreachable;
+    }
+  }
+}
+
 function patchJob(id: string, patch: Partial<FmJob>): void {
   useFileTransfers.setState((s) => ({ jobs: s.jobs.map((j) => (j.id === id ? { ...j, ...patch } : j)) }));
 }
@@ -120,7 +146,7 @@ async function runJob(job: FmJob): Promise<void> {
   patchJob(job.id, { status: "running" });
   const pathOfIndex = new Map<number, string>();
   try {
-    const summary = await ipc.fmTransferRun(job.id, remote, job.direction, job.items, job.destDir, (e) => {
+    const summary = await startJob(job, remote, (e) => {
       switch (e.type) {
         case "planned":
           patchJob(job.id, { planned: { files: e.files, bytes: e.bytes } });
@@ -155,9 +181,11 @@ async function runJob(job: FmJob): Promise<void> {
   } catch (e) {
     patchJob(job.id, { status: "ended", error: errorMessage(e), conflict: null });
   }
-  // 받은 쪽(= 방향의 도착지)을 새로 고친다 — 일부만 끝났거나 취소됐어도 이미 쓴 파일이 있다.
+  // 받은 쪽(= 방향의 도착지, zip 은 원격)을 새로 고친다 — 일부만 끝났거나 취소됐어도 이미 쓴 파일이 있다.
   useFileTransfers.setState((s) =>
-    job.direction === "download" ? { refreshLocal: s.refreshLocal + 1 } : { refreshRemote: s.refreshRemote + 1 },
+    job.task.kind === "transfer" && job.task.direction === "download"
+      ? { refreshLocal: s.refreshLocal + 1 }
+      : { refreshRemote: s.refreshRemote + 1 },
   );
   pumpQueue();
 }

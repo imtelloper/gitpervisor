@@ -209,6 +209,9 @@ pub enum GuiToViewerNetMessage {
     FileDownload { transfer_id: u32, remote_path: String, local_path: String, overwrite: bool },
     /// 이 PC `local_path` → 원격 `remote_dir` 안의 `name`.
     FileUpload { transfer_id: u32, local_path: String, remote_dir: String, name: String, overwrite: bool },
+    /// 원격 `remote_dir` 안의 `names` 를 같은 폴더의 `zip_name` 으로 묶는다(호스트가 자기 디스크에서 만든다 — `FileStreamOpen::Zip`).
+    /// 전송 하나로 센다: 진행 · 끝 · 취소가 받기 · 보내기와 같은 메시지로 오가고, 그 앞에 `FileZipStarted` 가 한 번 온다.
+    FileZip { transfer_id: u32, remote_dir: String, names: Vec<String>, zip_name: String },
     FileTransferCancel { transfer_id: u32 },
 }
 
@@ -268,6 +271,8 @@ pub enum ViewerNetToGuiMessage {
     FileRpcReply { id: u32, reply: FileRpcReply },
     /// 전송 하나당 초당 10건 이하.
     FileTransferProgress { transfer_id: u32, bytes_done: u64 },
+    /// `FileZip` 의 호스트가 원본을 다 걸었다 — 묶을 바이트의 합. 이 뒤의 `FileTransferProgress.bytes_done` 은 이 값을 넘지 않는다.
+    FileZipStarted { transfer_id: u32, total_bytes: u64 },
     /// 전송 하나의 끝 — 시작한 전송에는 이것이 꼭 한 번 온다(세션이 먼저 끊기면 `State { disconnected }` 가 대신한다).
     FileTransferEnded { transfer_id: u32, result: FileTransferResult },
 }
@@ -370,7 +375,7 @@ mod tests {
     #[test]
     fn file_link_messages_keep_their_json_shape() {
         use crate::file_wire::{FileRpcOk, FileWireErrorCode};
-        let shapes: [(GuiToViewerNetMessage, &str); 4] = [
+        let shapes: [(GuiToViewerNetMessage, &str); 5] = [
             (GuiToViewerNetMessage::FileRpc { id: 3, request: FileRpcOp::Stat { path: "/a".into() } }, r#"{"type":"FileRpc","id":3,"request":{"op":"stat","path":"/a"}}"#),
             (
                 GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: "/r".into(), local_path: r"C:\l".into(), overwrite: false },
@@ -380,6 +385,10 @@ mod tests {
                 GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: "/l".into(), remote_dir: r"C:\d".into(), name: "n".into(), overwrite: true },
                 r#"{"type":"FileUpload","transferId":2,"localPath":"/l","remoteDir":"C:\\d","name":"n","overwrite":true}"#,
             ),
+            (
+                GuiToViewerNetMessage::FileZip { transfer_id: 4, remote_dir: "/d".into(), names: vec!["a".into(), "b".into()], zip_name: "a.zip".into() },
+                r#"{"type":"FileZip","transferId":4,"remoteDir":"/d","names":["a","b"],"zipName":"a.zip"}"#,
+            ),
             (GuiToViewerNetMessage::FileTransferCancel { transfer_id: 2 }, r#"{"type":"FileTransferCancel","transferId":2}"#),
         ];
         for (message, expected) in shapes {
@@ -387,8 +396,9 @@ mod tests {
             assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
             assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(message));
         }
-        let shapes: [(ViewerNetToGuiMessage, &str); 5] = [
+        let shapes: [(ViewerNetToGuiMessage, &str); 6] = [
             (ViewerNetToGuiMessage::FileRpcReply { id: 3, reply: FileRpcReply::Ok(FileRpcOk::Done {}) }, r#"{"type":"FileRpcReply","id":3,"reply":{"ok":{}}}"#),
+            (ViewerNetToGuiMessage::FileZipStarted { transfer_id: 4, total_bytes: 9 }, r#"{"type":"FileZipStarted","transferId":4,"totalBytes":9}"#),
             (ViewerNetToGuiMessage::FileTransferProgress { transfer_id: 1, bytes_done: 4096 }, r#"{"type":"FileTransferProgress","transferId":1,"bytesDone":4096}"#),
             (ViewerNetToGuiMessage::FileTransferEnded { transfer_id: 1, result: FileTransferResult::Ok }, r#"{"type":"FileTransferEnded","transferId":1,"result":{"kind":"ok"}}"#),
             (ViewerNetToGuiMessage::FileTransferEnded { transfer_id: 1, result: FileTransferResult::Cancelled }, r#"{"type":"FileTransferEnded","transferId":1,"result":{"kind":"cancelled"}}"#),

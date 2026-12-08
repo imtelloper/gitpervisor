@@ -11,7 +11,7 @@ use crate::error::{ErrorCode, IpcError};
 use crate::file_manager::transfer_run::{
     fm_transfer_execute, FmConflictAnswer, FmConflictReply, FmTransferDirection, FmTransferEvent, FmTransferItem, FmTransferSummary,
 };
-use crate::file_manager::{self as fm, local_files, local_unzip, remote_desktop, remote_ssh, FileManagerRemote, FmDirSize, FmEntry, FmRemoteInfo};
+use crate::file_manager::{self as fm, local_files, local_unzip, remote_desktop, remote_ssh, remote_zip, FileManagerRemote, FmDirSize, FmEntry, FmRemoteInfo};
 use crate::i18n::text_file_manager;
 use crate::ssh::ssh_sftp::{ssh_fm_prompt_answer, FmPromptRequest};
 
@@ -154,6 +154,30 @@ pub async fn fm_transfer_run(
     result
 }
 
+/// 원격 PC 가 자기 디스크에서 `dir` 바로 아래 `names` 를 같은 폴더의 `zip_name` 으로 묶는다(원격 데스크톱만). 전송과 같은 창 자리 · 같은
+/// 취소(`fm_transfer_cancel`)를 쓰고, 진행은 파일 하나짜리 전송의 이벤트로 온다.
+#[tauri::command(async)]
+pub async fn fm_remote_zip_run(
+    window: Window,
+    transfer_id: String,
+    remote: FileManagerRemote,
+    dir: String,
+    names: Vec<String>,
+    zip_name: String,
+    on_event: Channel<FmTransferEvent>,
+) -> Result<FmTransferSummary, IpcError> {
+    let label = file_manager_window_guard(&window)?;
+    let conn = fm::fm_remote_connection(&label, &remote)?;
+    let (cancel, _answers) = fm::fm_transfer_begin(&label, &transfer_id)?;
+    // 창이 사라져 이벤트를 못 받으면 Destroyed 훅이 이 zip 을 취소한다 — 여기서는 버린다.
+    let emit = |e: FmTransferEvent| {
+        let _ = on_event.send(e);
+    };
+    let result = remote_zip::fm_remote_zip_execute(&conn, &dir, &names, &zip_name, emit, &cancel).await;
+    fm::fm_transfer_end(&label, &transfer_id);
+    result
+}
+
 #[tauri::command(async)]
 pub async fn fm_transfer_answer(
     window: Window,
@@ -223,6 +247,6 @@ mod tests {
         }
         // 다른 모양(동기 `pub fn`)으로 선언해 이 검사를 비껴가지 못하게.
         assert!(!src.contains(sync_decl), "fm_ 커맨드는 pub async fn 으로 선언한다");
-        assert_eq!(seen, 19,"fm_ 커맨드 수가 바뀌었다 — lib.rs invoke_handler 와 이 숫자를 함께 고쳐라");
+        assert_eq!(seen, 20,"fm_ 커맨드 수가 바뀌었다 — lib.rs invoke_handler 와 이 숫자를 함께 고쳐라");
     }
 }

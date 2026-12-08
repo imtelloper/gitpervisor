@@ -14,6 +14,7 @@ pub mod host_audit;
 pub mod host_control;
 pub mod host_file_audit;
 mod host_file_streams;
+mod host_file_zip;
 pub mod host_files;
 pub mod host_instance_pid;
 pub mod host_peers;

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  FileArchive,
   FolderArchive,
   FolderPlus,
   Home,
@@ -24,7 +25,7 @@ import { fmtDate } from "../../i18n/format-locale";
 import { copyWithToast } from "../../lib/clipboard";
 import { fileIcon, folderIcon } from "../../lib/file-icon";
 import { type FmSortKey, fmEntryTypeLabel, fmSortEntries } from "../../lib/fm-entry-sort";
-import { type FmPathStyle, fmJoin, fmParent } from "../../lib/fm-paths";
+import { type FmPathStyle, fmJoin, fmParent, fmZipName } from "../../lib/fm-paths";
 import { formatBytes } from "../../lib/format";
 import { errorMessage, type FmDirSize, type FmEntry, type FmTransferItem } from "../../lib/ipc";
 import { useUi } from "../../stores/ui";
@@ -46,6 +47,8 @@ export interface FmPaneSource {
   dirSizes: (dir: string, names: string[], onSize: (s: FmDirSize) => void) => Promise<void>;
   /** 이 PC 창만 — SFTP 에는 원격 실행이 없고 원격 데스크톱 호스트에는 그런 RPC 가 없다 */
   unzip?: (path: string) => Promise<string>;
+  /** 원격 데스크톱 원격 창만 — 원격 PC 가 `dir` 안의 `names` 를 같은 폴더의 `zipName` 으로 묶게 전송 대기열에 넣는다 */
+  zip?: (dir: string, names: string[], zipName: string) => void;
 }
 
 type PaneMenu = { x: number; y: number; kind: "row" | "more" };
@@ -336,6 +339,11 @@ export function FileManagerPane({
         useUi.getState().pushToast("success", t.unzipDone(folder));
       })
       .catch(fail);
+  };
+  const zip = () => {
+    if (!source.zip || selected.length === 0) return;
+    const zipName = fmZipName(pathStyle, path, selected, entries.map((e) => e.name));
+    source.zip(path, selected.map((e) => e.name), zipName);
   };
   const remove = () => {
     if (selected.length === 0) return;
@@ -788,6 +796,16 @@ export function FileManagerPane({
                     onClick={() => {
                       setMenu(null);
                       unzip();
+                    }}
+                  />
+                )}
+                {source.zip && selected.length > 0 && (
+                  <PaneMenuItem
+                    icon={<FileArchive size={13} />}
+                    label={t.zip}
+                    onClick={() => {
+                      setMenu(null);
+                      zip();
                     }}
                   />
                 )}

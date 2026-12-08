@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use gpv_remote_core::file_paths::{FILE_NAME_MAX_BYTES, HOST_FILE_PATH_MAX_BYTES};
 use gpv_remote_core::file_wire::{
-    FileDownloadHead, FileRpcOk, FileRpcOp, FileRpcReply, FileRpcRequest, FileRpcResponse, FileStreamOpen, FileUploadReply, FileWireError, FileWireErrorCode, FILE_LIST_PAGE_MAX_ENTRIES,
+    FileDownloadHead, FileRpcOk, FileRpcOp, FileRpcReply, FileRpcRequest, FileRpcResponse, FileStreamOpen, FileUploadReply, FileWireError, FileWireErrorCode, FileZipFrame, FILE_LIST_PAGE_MAX_ENTRIES,
     FILE_RPC_FRAME_MAX_BYTES, FILE_RPC_REPLY_TIMEOUT_MS, FILE_STREAM_HEAD_MAX_BYTES, FILE_TRANSFER_IDLE_TIMEOUT_MS, FILE_TRANSFER_PROGRESS_PER_SECOND_MAX,
 };
 use gpv_remote_core::local_frame::{FileTransferResult, ViewerNetToGuiMessage};
@@ -311,6 +311,62 @@ async fn viewer_file_upload(conn: Connection, sink: ViewerGuiSink, transfer_id: 
     }
 }
 
+struct ViewerFileZip {
+    remote_dir: String,
+    names: Vec<String>,
+    zip_name: String,
+}
+
+/// 호스트가 자기 디스크에서 묶는 것을 지켜본다 — 바이트는 오가지 않고 진행 프레임만 온다. 취소는 받는 쪽을 놓아 알린다(이 future 가
+/// 놓이면 수신 스트림이 stop 된다).
+async fn viewer_file_zip(conn: Connection, sink: ViewerGuiSink, transfer_id: u32, zip: ViewerFileZip) -> Result<(), FileWireError> {
+    let head = FileStreamOpen::Zip { dir: zip.remote_dir, names: zip.names, zip_name: zip.zip_name };
+    // 넘는 머리를 보내면 호스트가 스트림을 reset 해서 "옛 호스트"와 구별되지 않는다 — 열기 전에 거른다
+    if gpv_remote_core::wire::encode_wire_frame_within(&head, FILE_STREAM_HEAD_MAX_BYTES).is_err() {
+        return Err(viewer_file_error(FileWireErrorCode::TooManyEntries, "too many items are selected to compress at once — select fewer and try again"));
+    }
+    let (send, mut recv) = viewer_file_open_stream(&conn).await?;
+    let mut send = FileSendStreamGuard::new(send);
+    write_wire_message_within(send.stream(), &head, FILE_STREAM_HEAD_MAX_BYTES).await.map_err(|e| viewer_file_link_error(&e))?;
+    send.finish();
+    let mut total: Option<u64> = None;
+    let mut first_frame = true;
+    let mut pace = ViewerFileProgressPace::default();
+    loop {
+        let read = tokio::time::timeout(Duration::from_millis(FILE_TRANSFER_IDLE_TIMEOUT_MS), read_wire_message_within::<_, FileZipFrame>(&mut recv, FILE_STREAM_HEAD_MAX_BYTES)).await;
+        let frame = match read {
+            Ok(Ok(Some(frame))) => frame,
+            // 이 스트림 종류를 모르는 호스트는 머리를 받자마자 reset 한다. 취소 직후 다시 청해 호스트가 아직 전송 자리를 쥔 채
+            // reset 한 경우도 이 문구로 읽힌다
+            Ok(Ok(None) | Err(_)) if first_frame => {
+                return Err(viewer_file_error(FileWireErrorCode::Io, "the host did not start compressing — its app may be older than this feature"));
+            }
+            Ok(Ok(None)) => return Err(viewer_file_error(FileWireErrorCode::Io, "the host closed the zip stream before the zip was finished")),
+            Ok(Err(e)) => return Err(viewer_file_link_error(&e)),
+            Err(_) => return Err(viewer_file_error(FileWireErrorCode::Io, &format!("the host sent nothing about the zip for {}s", FILE_TRANSFER_IDLE_TIMEOUT_MS / 1000))),
+        };
+        first_frame = false;
+        match frame {
+            FileZipFrame::Started { total_bytes } => {
+                if total.is_some() {
+                    return Err(viewer_file_error(FileWireErrorCode::Io, "the host started the same zip twice"));
+                }
+                total = Some(total_bytes);
+                // GUI 가 떠났으면 세션 루프가 곧 본다
+                let _gui_gone = sink.message(&ViewerNetToGuiMessage::FileZipStarted { transfer_id, total_bytes }).await;
+            }
+            // 호스트를 믿지 않는다 — 알린 합을 넘는 진행은 자르고, 합을 알리기 전(걷는 중)의 것은 넘기지 않는다
+            FileZipFrame::Progress { bytes_done } => {
+                if let Some(total) = total {
+                    viewer_file_progress(&sink, &mut pace, transfer_id, bytes_done.min(total));
+                }
+            }
+            FileZipFrame::Done { .. } => return Ok(()),
+            FileZipFrame::Err(e) => return Err(e),
+        }
+    }
+}
+
 /// 전송 하나의 일생: 끝(성공 · 실패) 또는 취소 중 먼저 온 것. 취소면 `work` 가 놓이며 송신 스트림 reset · `.gpv-part` 삭제가 먼저
 /// 끝나고, 그 뒤에 GUI 가 끝을 듣는다.
 async fn run_viewer_file_transfer(sink: ViewerGuiSink, transfer_id: u32, cancel: oneshot::Receiver<()>, work: impl Future<Output = Result<(), FileWireError>>) {
@@ -394,6 +450,12 @@ impl ViewerFileSession {
 
     pub(crate) async fn upload(&mut self, transfer_id: u32, local_path: String, remote_dir: String, name: String, overwrite: bool) {
         let work = viewer_file_upload(self.conn.clone(), self.sink.clone(), transfer_id, ViewerFileUpload { local_path, remote_dir, name, overwrite });
+        self.start_transfer(transfer_id, work).await;
+    }
+
+    /// 묶기도 전송 하나로 센다 — 동시에 하나 · 취소 · 허용 검사가 받기 · 보내기와 같다.
+    pub(crate) async fn zip(&mut self, transfer_id: u32, remote_dir: String, names: Vec<String>, zip_name: String) {
+        let work = viewer_file_zip(self.conn.clone(), self.sink.clone(), transfer_id, ViewerFileZip { remote_dir, names, zip_name });
         self.start_transfer(transfer_id, work).await;
     }
 

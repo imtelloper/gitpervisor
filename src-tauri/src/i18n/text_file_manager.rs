@@ -225,3 +225,25 @@ pub fn fm_rd_transfer_failed(path: &str, err: &dyn Display) -> String {
         Lang::En => format!("Could not transfer ({path}): {err}"),
     }
 }
+
+pub fn fm_zip_ssh_unsupported() -> &'static str {
+    match lang() {
+        Lang::Ko => "zip 으로 압축은 원격 데스크톱 원격에서만 됩니다 — SSH 원격은 지원하지 않습니다",
+        Lang::En => "Compressing to zip works only on a remote desktop remote — SSH remotes are not supported",
+    }
+}
+
+pub fn fm_zip_nothing_selected() -> &'static str {
+    match lang() {
+        Lang::Ko => "압축할 항목을 고르세요",
+        Lang::En => "Select the items to compress",
+    }
+}
+
+/// 원격 데스크톱 호스트가 zip 을 실패로 끝냈다 — `err` 는 뷰어 net(또는 호스트)이 준 사유 문구.
+pub fn fm_rd_zip_failed(path: &str, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("zip 으로 압축하지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not compress to zip ({path}): {err}"),
+    }
+}

@@ -45,9 +45,34 @@ pub enum FileStreamOpen {
         mode: Option<u32>,
         overwrite: bool,
     },
+    /// `dir` 안의 항목 `names`(파일 · 폴더)를 같은 폴더의 `zip_name` 으로 묶는다 — 호스트가 자기 디스크에서 만든다. 뷰어는 머리만 보내고
+    /// 송신을 끝낸다. 호스트 → `FileZipFrame`: `started` 한 번 → `progress` 여러 번 → `done` | `err` → FIN. 취소 = 뷰어가 스트림을 놓는다.
+    /// 전송(받기 · 보내기)과 같은 자리를 쓴다 — 세션에 동시에 하나.
+    Zip { dir: String, names: Vec<String>, zip_name: String },
     #[serde(other)]
     Unknown,
 }
+
+/// `zip` 스트림에서 호스트가 보내는 프레임(상한 `FILE_STREAM_HEAD_MAX_BYTES`). 묶는 동안 프레임 사이가 `FILE_ZIP_KEEPALIVE_MS` 를 넘지
+/// 않는다 — 뷰어 net 은 `FILE_TRANSFER_IDLE_TIMEOUT_MS` 동안 조용하면 끊는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum FileZipFrame {
+    /// 원본을 다 걸었다 — 묶을 파일 바이트의 합(압축 전).
+    Started { total_bytes: u64 },
+    /// 지금까지 읽어 넣은 원본 바이트(누적).
+    Progress { bytes_done: u64 },
+    /// zip 이 완성본 이름으로 놓였다 — 그 파일의 크기.
+    Done { size: u64 },
+    Err(FileWireError),
+}
+
+/// 호스트가 `progress` 를 보내는 간격(값이 바뀌었을 때).
+pub const FILE_ZIP_PROGRESS_INTERVAL_MS: u64 = 200;
+/// 진행이 없어도(큰 폴더를 걷는 중 · 느린 디스크) 이 간격으로는 `progress` 를 보낸다.
+pub const FILE_ZIP_KEEPALIVE_MS: u64 = 5_000;
+/// zip 하나에 넣는 항목(파일 + 폴더) 수 — 넘으면 `tooManyEntries`.
+pub const FILE_ZIP_MAX_ENTRIES: usize = 200_000;
 
 /// 오류 코드 — 양쪽이 같은 enum 을 쓴다. `Unknown` 은 이 코드 뒤에 생긴 값이다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +248,19 @@ mod tests {
         let frame = encode_wire_frame_within(&upload, FILE_STREAM_HEAD_MAX_BYTES).unwrap();
         assert_eq!(decode_control_frame_body::<FileStreamOpen>(&frame[4..]).unwrap(), upload);
         assert_eq!(serde_json::from_str::<FileStreamOpen>(r#"{"type":"resume","offset":3}"#).unwrap(), FileStreamOpen::Unknown);
+        let zip = FileStreamOpen::Zip { dir: "/home/me".into(), names: vec!["a".into(), "사진".into()], zip_name: "a.zip".into() };
+        assert_eq!(json(&zip), r#"{"type":"zip","dir":"/home/me","names":["a","사진"],"zipName":"a.zip"}"#);
+        assert_eq!(serde_json::from_str::<FileStreamOpen>(&json(&zip)).unwrap(), zip);
+        let zip_frames = [
+            (FileZipFrame::Started { total_bytes: 10 }, r#"{"started":{"totalBytes":10}}"#),
+            (FileZipFrame::Progress { bytes_done: 4 }, r#"{"progress":{"bytesDone":4}}"#),
+            (FileZipFrame::Done { size: 7 }, r#"{"done":{"size":7}}"#),
+            (FileZipFrame::Err(FileWireError::new(FileWireErrorCode::Exists, "m")), r#"{"err":{"code":"exists","message":"m"}}"#),
+        ];
+        for (frame, expected) in zip_frames {
+            assert_eq!(json(&frame), expected);
+            assert_eq!(serde_json::from_str::<FileZipFrame>(expected).unwrap(), frame);
+        }
 
         assert_eq!(json(&FileDownloadHead::Ok { size: 5, mtime_ms: Some(9), mode: None }), r#"{"ok":{"size":5,"mtimeMs":9}}"#);
         let err = FileDownloadHead::Err(FileWireError::new(FileWireErrorCode::UnsupportedPath, "no"));

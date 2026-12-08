@@ -581,6 +581,10 @@ async fn viewer_session_on_connection(conn: &Connection, start: &ViewerStart, gu
                         files.upload(transfer_id, local_path, remote_dir, name, overwrite).await;
                         Ok(())
                     }
+                    Some(GuiToViewerNetMessage::FileZip { transfer_id, remote_dir, names, zip_name }) => {
+                        files.zip(transfer_id, remote_dir, names, zip_name).await;
+                        Ok(())
+                    }
                     Some(GuiToViewerNetMessage::FileTransferCancel { transfer_id }) => {
                         files.cancel(transfer_id);
                         Ok(())

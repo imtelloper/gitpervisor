@@ -155,6 +155,10 @@ export default function FileManagerWindow({ remote }: { remote: FileManagerRemot
       remove: (paths) => ipc.fmRemoteDelete(remote, paths),
       roots: () => ipc.fmRemoteRoots(remote),
       dirSizes: (dir, names, onSize) => ipc.fmDirSizes(remote, dir, names, onSize),
+      zip:
+        remote.kind === "remoteDesktop"
+          ? (dir, names, zipName) => useFileTransfers.getState().enqueueZip(dir, names, zipName)
+          : undefined,
     }),
     [remote],
   );

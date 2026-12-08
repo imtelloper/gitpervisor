@@ -29,6 +29,7 @@ use super::transfer_plan::{fm_keep_both_name, fm_remote_join, fm_remote_name, fm
 use super::{FmPathStyle, FmRemoteConn};
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_file_manager;
+use crate::remote_viewer_link::ViewerFileTransferNews;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,14 +103,18 @@ pub struct FmTransferSummary {
 const FM_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const FM_COPY_CHUNK: usize = 256 * 1024;
 
-struct FmProgressMeter {
+pub(super) struct FmProgressMeter {
     started: Instant,
     last: Option<(Instant, u64)>,
 }
 
 impl FmProgressMeter {
+    pub(super) fn new() -> Self {
+        Self { started: Instant::now(), last: None }
+    }
+
     /// 보낼 때가 됐으면 `(누적 바이트, 초당 바이트)`. 속도는 직전 보낸 때부터 잰다.
-    fn fm_progress_tick(&mut self, now: Instant, done: u64) -> Option<(u64, u64)> {
+    pub(super) fn fm_progress_tick(&mut self, now: Instant, done: u64) -> Option<(u64, u64)> {
         let (since, base) = match self.last {
             Some((t, _)) if now.duration_since(t) < FM_PROGRESS_INTERVAL => return None,
             Some(last) => last,
@@ -670,9 +675,11 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
         let cancel = self.cancel;
         let mut counted = 0u64;
         let end = rd
-            .fm_rd_transfer(start, cancel, |bytes_done| {
-                self.fm_add_bytes(bytes_done.saturating_sub(counted));
-                counted = counted.max(bytes_done);
+            .fm_rd_transfer(start, cancel, |news| {
+                if let ViewerFileTransferNews::Progress(bytes_done) = news {
+                    self.fm_add_bytes(bytes_done.saturating_sub(counted));
+                    counted = counted.max(bytes_done);
+                }
             })
             .await;
         match end {

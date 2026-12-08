@@ -9,6 +9,7 @@ pub mod local_files;
 pub mod local_unzip;
 pub mod remote_desktop;
 pub mod remote_ssh;
+pub mod remote_zip;
 pub mod transfer_plan;
 pub mod transfer_run;
 

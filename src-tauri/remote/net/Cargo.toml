@@ -19,6 +19,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 호스트에서 원격이 지운 파일은 휴지통으로 간다(DOCS/remote-file-transfer-design.md R-K8) — 네트워크 크레이트가 아니다. 메인 패키지와 같은 판.
 trash = "5.2.9"
+# 원격 PC 에서 선택 항목을 zip 으로 묶는다(호스트가 자기 디스크에서 만든다) — 메인 패키지와 같은 판 · 같은 features.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 # 기한 테스트가 가상 시계로 돈다(start_paused).

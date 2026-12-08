@@ -21,6 +21,8 @@ pub enum HostFileAuditOp {
     Mkdir,
     Rename,
     Trash,
+    /// 경로 = 만든 zip(완성본 이름), 바이트 = 그 zip 의 크기.
+    Zip,
 }
 
 #[derive(Serialize)]

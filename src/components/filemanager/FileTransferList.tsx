@@ -1,4 +1,4 @@
-import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, X } from "lucide-react";
+import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, FileArchive, X } from "lucide-react";
 import { useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -19,16 +19,20 @@ function JobCard({ job }: { job: FmJob }) {
   const t = useMessages().fileManager.transfers;
   const cancel = useFileTransfers((s) => s.cancel);
   const [showFailures, setShowFailures] = useState(false);
-  const Icon = job.direction === "upload" ? ArrowUpFromLine : ArrowDownToLine;
-  const name = t.itemsLabel(lastSegment(job.items[0]?.path ?? ""), job.items.length);
+  const task = job.task;
+  const zip = task.kind === "zip";
+  const Icon = zip ? FileArchive : task.direction === "upload" ? ArrowUpFromLine : ArrowDownToLine;
+  const kindLabel = zip ? t.zip : task.direction === "upload" ? t.upload : t.download;
+  const name = zip ? task.zipName : t.itemsLabel(lastSegment(task.items[0]?.path ?? ""), task.items.length);
+  const sources = zip ? task.names : task.items.map((i) => i.path);
   const s = job.summary;
   const pct = jobPercent(job);
 
   return (
     <li data-gpv="fm-transfer-job" className="rounded border border-edge bg-base px-2 py-1.5">
       <div className="flex items-center gap-1.5">
-        <Icon size={13} className="shrink-0 text-fg-dim" aria-label={job.direction === "upload" ? t.upload : t.download} />
-        <span className="min-w-0 flex-1 truncate font-medium" title={job.items.map((i) => i.path).join("\n")}>
+        <Icon size={13} className="shrink-0 text-fg-dim" aria-label={kindLabel} />
+        <span className="min-w-0 flex-1 truncate font-medium" title={zip ? `${kindLabel}\n${sources.join("\n")}` : sources.join("\n")}>
           {name}
         </span>
         {job.status !== "ended" && (
@@ -60,7 +64,8 @@ function JobCard({ job }: { job: FmJob }) {
             {job.planned ? (
               <>
                 <span className="truncate">
-                  {formatBytes(job.bytesDone)} / {formatBytes(job.planned.bytes)} · {t.files(job.filesEnded, job.planned.files)}
+                  {formatBytes(job.bytesDone)} / {formatBytes(job.planned.bytes)}
+                  {zip ? "" : ` · ${t.files(job.filesEnded, job.planned.files)}`}
                 </span>
                 <span className="shrink-0">{formatBytes(job.bytesPerSec)}/s</span>
               </>

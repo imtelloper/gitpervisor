@@ -72,6 +72,33 @@ export function fmCrumbs(style: FmPathStyle, path: string): FmCrumb[] {
   return crumbs;
 }
 
+/**
+ * 원격 zip 의 새 이름 — 호스트는 같은 이름이 있으면 덮지 않고 거절하므로 빈 이름을 여기서 고른다. 하나면 그 이름(파일은 마지막 확장자를
+ * 뗀다), 여럿이면 지금 폴더 이름, 루트면 `archive`. 겹치면 `이름 (1).zip` … — windows 원격은 대소문자를 가리지 않는다.
+ */
+export function fmZipName(
+  style: FmPathStyle,
+  dir: string,
+  selected: { name: string; kind: string }[],
+  existing: string[],
+): string {
+  let base: string;
+  if (selected.length === 1) {
+    const { name, kind } = selected[0];
+    const dot = name.lastIndexOf(".");
+    base = kind === "file" && dot > 0 ? name.slice(0, dot) : name;
+  } else {
+    const crumbs = fmCrumbs(style, dir);
+    base = crumbs.length > 1 ? crumbs[crumbs.length - 1].label : "archive";
+  }
+  const fold = (n: string) => (style === "windows" ? n.toLowerCase() : n);
+  const taken = new Set(existing.map(fold));
+  for (let i = 0; ; i++) {
+    const candidate = i === 0 ? `${base}.zip` : `${base} (${i}).zip`;
+    if (!taken.has(fold(candidate))) return candidate;
+  }
+}
+
 // ---- 자체 점검: `node --experimental-strip-types src/lib/fm-paths.ts --self-test` ----
 // 이 파일이 직접 실행됐을 때만 돈다(번들·브라우저에선 process 가 없어 건너뛴다).
 function fmPathsSelfTest(): void {

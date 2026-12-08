@@ -40,7 +40,7 @@ pub(crate) fn host_file_checked_path(path: &str) -> Result<PathBuf, FileWireErro
     Err(FileWireError::new(FileWireErrorCode::InvalidPath, "the path must be absolute, without '..' or control characters"))
 }
 
-fn host_file_checked_name(name: &str) -> Result<(), FileWireError> {
+pub(crate) fn host_file_checked_name(name: &str) -> Result<(), FileWireError> {
     if local_child_name_is_safe(name, HOST_FILE_WINDOWS_RULES) {
         Ok(())
     } else {

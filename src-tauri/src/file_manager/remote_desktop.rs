@@ -314,13 +314,14 @@ impl FmRdRemote {
         }
     }
 
-    /// 뷰어 net 에 받기 · 보내기 하나를 맡기고 끝까지 기다린다. `on_progress` 는 이 전송에서 오간 바이트(누적)를 받는다. 취소하면 뷰어 net 에
-    /// 취소를 보내고 그 끝을 기다린다 — 뷰어 net 이 `.gpv-part` 를 지운 뒤에 끝을 알린다.
+    /// 뷰어 net 에 받기 · 보내기 · zip 하나를 맡기고 끝까지 기다린다. `on_news` 는 끝을 뺀 소식(진행 = 이 전송에서 오간 누적 바이트, zip 이면
+    /// 그 앞의 시작 소식)을 받는다 — 끝은 반환값이다. 취소하면 뷰어 net 에 취소를 보내고 그 끝을 기다린다 — 뷰어 net(받기) · 호스트(보내기 ·
+    /// zip)가 `.gpv-part` 를 지운 뒤에 끝을 알린다.
     pub(crate) async fn fm_rd_transfer(
         &self,
         start: impl FnOnce(u32) -> GuiToViewerNetMessage,
         cancel: &CancellationToken,
-        mut on_progress: impl FnMut(u64),
+        mut on_news: impl FnMut(ViewerFileTransferNews),
     ) -> FmRdTransferEnd {
         let (transfer_id, mut news) = match viewer_file_transfer_begin(self.session_id, start) {
             Ok(begun) => begun,
@@ -340,11 +341,24 @@ impl FmRdRemote {
                 news = news.recv() => news,
             };
             match next {
-                Some(ViewerFileTransferNews::Progress(bytes_done)) => on_progress(bytes_done),
                 Some(ViewerFileTransferNews::Ended(result)) => return fm_rd_transfer_end(Some(result), cancel_sent),
+                Some(news) => on_news(news),
                 None => return fm_rd_transfer_end(None, cancel_sent),
             }
         }
+    }
+
+    /// 호스트가 자기 디스크에서 `dir` 바로 아래 `names` 를 같은 폴더의 `zip_name` 으로 묶게 맡긴다 — 받기 · 보내기와 같은 전송 하나로 흐른다.
+    pub(crate) async fn fm_rd_zip(
+        &self,
+        dir: &str,
+        names: &[String],
+        zip_name: &str,
+        cancel: &CancellationToken,
+        on_news: impl FnMut(ViewerFileTransferNews),
+    ) -> FmRdTransferEnd {
+        let start = |transfer_id| GuiToViewerNetMessage::FileZip { transfer_id, remote_dir: dir.to_string(), names: names.to_vec(), zip_name: zip_name.to_string() };
+        self.fm_rd_transfer(start, cancel, on_news).await
     }
 }
 

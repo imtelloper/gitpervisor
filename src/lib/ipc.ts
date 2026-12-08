@@ -2500,6 +2500,24 @@ export const ipc = {
       24 * 60 * 60_000,
     );
   },
+  /** 원격 PC 가 자기 디스크에서 `dir` 바로 아래 `names` 를 같은 폴더의 `zipName` 으로 묶는다(원격 데스크톱만, 이미 있으면 호스트가 거절).
+   *  전송 하나처럼 돈다 — 같은 창 자리·`fmTransferCancel` 로 취소, 진행은 파일 하나짜리 `onEvent`. 호출마다 새 Channel. */
+  fmRemoteZipRun: (
+    transferId: string,
+    remote: FileManagerRemote,
+    dir: string,
+    names: string[],
+    zipName: string,
+    onEvent: (e: FmTransferEvent) => void,
+  ) => {
+    const onEventChannel = new Channel<FmTransferEvent>();
+    onEventChannel.onmessage = onEvent;
+    return callMutating<FmTransferSummary>(
+      "fm_remote_zip_run",
+      { transferId, remote, dir, names, zipName, onEvent: onEventChannel },
+      24 * 60 * 60_000,
+    );
+  },
   fmTransferAnswer: (transferId: string, answer: FmConflictAnswer, applyToRest: boolean) =>
     callMutating<void>("fm_transfer_answer", { transferId, answer, applyToRest }),
   fmTransferCancel: (transferId: string) => callMutating<void>("fm_transfer_cancel", { transferId }),

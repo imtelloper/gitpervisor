@@ -84,6 +84,7 @@
 | `rpc` | — | 양쪽이 `[u32][JSON]` 프레임(256KiB 이하)을 주고받는다. 세션당 1개 |
 | `download` | `path` | 호스트 → `[u32][JSON { ok: { size, mtimeMs, mode? } } \| { err }]` → **날 바이트 `size`개** → FIN |
 | `upload` | `dir`, `name`, `size`, `mtimeMs`, `mode?`, `overwrite` | 호스트 → `{ ok } \| { err }` → 뷰어가 날 바이트 `size`개 + FIN → 호스트가 rename 뒤 최종 `{ ok } \| { err }` |
+| `zip` | `dir`, `names[]`, `zipName` | 호스트가 자기 디스크에서 `dir` 바로 아래 `names` 를 같은 폴더의 `zipName` 으로 묶는다 — 원본을 다 걸면 묶을 바이트 합, 그 뒤 진행 · 끝. 같은 이름이 있으면 `{ err: exists }`(덮어쓰지 않는다). 프레임 세부는 net 구현을 본다 |
 
 - 날 바이트에는 조각 프레임이 없다 — 순서·흐름 제어·끝(FIN)은 QUIC 스트림이 준다. 취소는 뷰어의 reset/`stop_sending`.
 - `download`: 보내는 도중 파일이 줄면 호스트가 reset(= 실패). 뷰어는 `size`를 넘는 바이트가 오면 끊는다.
@@ -136,6 +137,13 @@
     `FileUpload { transfer_id, local_path, remote_dir, name, overwrite }` · `FileTransferCancel { transfer_id }`
   - net → GUI: `FileRpcReply { id, reply }` · `FileTransferProgress { transfer_id, bytes_done }`(초당 10건 이하) ·
     `FileTransferEnded { transfer_id, result }`
+  - zip(원격 창 우클릭 "zip 으로 압축"): GUI → net `FileZip { transfer_id, remote_dir, names, zip_name }`, net → GUI
+    `FileZipStarted { transfer_id, total_bytes }`(원본을 다 걸은 뒤 한 번). 그 뒤는 받기 · 보내기와 같다 — 진행 `FileTransferProgress`,
+    끝 `FileTransferEnded`, 취소 `FileTransferCancel`. **전송 하나로 센다**(뷰어 net 은 세션에 받기 · 보내기 · zip 합쳐 하나만 받는다).
+    취소 = 스트림 놓기. 호스트는 `.gpv-part` 에 쓰고 완성되면 rename 한다. 옛 호스트는 `zip` 스트림을 모르는 종류로 reset 하고, 뷰어 net
+    은 그것을 "원격 앱이 오래됐을 수 있다"는 실패로 끝낸다. GUI 는 `fm_remote_zip_run`(file_manager/remote_zip.rs)이 전송과 같은
+    창 자리 · 취소 토큰을 쓰고 소식을 파일 하나짜리 전송 이벤트로 옮긴다 — 화면에서는 전송 목록의 한 작업이다. zip 이름은 프런트가
+    지금 목록과 겹치지 않게 고른다(`fmZipName`, src/lib/fm-paths.ts).
 - **뷰어 net**은 받을 때 `local_path + ".gpv-part"`에 쓰고 rename, 보낼 때 `local_path`를 읽는다. 경로는 GUI가 만든 것만 쓴다 —
   호스트가 준 글자로 경로를 만들지 않는다(FT3).
 - **호스트 응답에 대한 상한**(악성 호스트 기준): 목록 한 페이지 1000개 · 프레임 256KiB · 이름 255바이트 · `size`를 넘는 바이트

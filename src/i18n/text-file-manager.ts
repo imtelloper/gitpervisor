@@ -55,6 +55,7 @@ const ko = {
     unzip: "압축 풀기",
     unzipStarted: (name: string) => `압축 푸는 중 — ${name}`,
     unzipDone: (folder: string) => `압축을 풀었습니다 — ${folder}`,
+    zip: "zip 으로 압축",
     sortBy: (col: string) => `${col} 기준 정렬`,
     loading: "읽는 중…",
     empty: "빈 폴더입니다",
@@ -86,6 +87,7 @@ const ko = {
     failedWhole: (reason: string) => `전송하지 못했습니다 — ${reason}`,
     noReason: "사유 없음",
     itemsLabel: (first: string, n: number) => (n > 1 ? `${first} 외 ${n - 1}개` : first),
+    zip: "원격에서 zip 으로 압축",
     clearEnded: "끝난 전송 지우기",
   },
   conflict: {
@@ -161,6 +163,7 @@ export const fileManagerText = defineText(ko, {
       unzip: "Extract here",
       unzipStarted: (name: string) => `Extracting — ${name}`,
       unzipDone: (folder: string) => `Extracted — ${folder}`,
+      zip: "Compress to zip",
       sortBy: (col: string) => `Sort by ${col}`,
       loading: "Reading…",
       empty: "This folder is empty",
@@ -192,6 +195,7 @@ export const fileManagerText = defineText(ko, {
       failedWhole: (reason: string) => `Transfer failed — ${reason}`,
       noReason: "No reason given",
       itemsLabel: (first: string, n: number) => (n > 1 ? `${first} and ${n - 1} more` : first),
+      zip: "Compressing to zip on the remote",
       clearEnded: "Clear finished transfers",
     },
     conflict: {

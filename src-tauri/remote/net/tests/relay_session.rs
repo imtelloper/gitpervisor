@@ -1655,3 +1655,134 @@ async fn cancelling_a_transfer_from_the_viewer_leaves_no_part_file_on_either_sid
     end_product_session(&mut paired, viewer, agent).await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
+
+/// zip 의 시작(묶을 바이트 합) · 끝 · 그 사이 진행 통지 수. 진행은 알린 합을 넘지 않아야 한다.
+async fn file_zip_end(viewer: &mut ViewerGui, transfer_id: u32) -> (Option<u64>, FileTransferResult, usize) {
+    let mut total = None;
+    let mut progress = 0;
+    loop {
+        match next_viewer_message(viewer).await {
+            ViewerNetToGuiMessage::FileZipStarted { transfer_id: id, total_bytes } if id == transfer_id => {
+                assert!(total.is_none(), "zip {transfer_id} 의 시작이 두 번 왔다");
+                total = Some(total_bytes);
+            }
+            ViewerNetToGuiMessage::FileTransferProgress { transfer_id: id, bytes_done } if id == transfer_id => {
+                assert!(total.is_some_and(|total| bytes_done <= total), "zip {transfer_id}: 시작 전이거나 합을 넘는 진행 {bytes_done} (합 {total:?})");
+                progress += 1;
+            }
+            ViewerNetToGuiMessage::FileTransferEnded { transfer_id: id, result } if id == transfer_id => return (total, result, progress),
+            other => panic!("zip {transfer_id} 의 끝을 기다리는데 {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zip_is_made_on_the_host_and_reported_from_start_to_done_with_an_audit_line() {
+    let mut paired = PairedHost::start("files-zip", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir_all(host_dir.join("sub").join("empty")).unwrap();
+    let text = b"hello zip ".repeat(1000);
+    let binary = file_test_bytes(3 * 1024 * 1024 + 9, 6);
+    std::fs::write(host_dir.join("a.txt"), &text).unwrap();
+    std::fs::write(host_dir.join("sub").join("b.bin"), &binary).unwrap();
+    std::fs::write(host_dir.join("not-selected.txt"), b"x").unwrap();
+    let (mut viewer, agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+
+    let zip_path = host_dir.join("묶음.zip");
+    let zip_of = |transfer_id, names: &[&str], zip_name: &str| GuiToViewerNetMessage::FileZip {
+        transfer_id,
+        remote_dir: path_text(&host_dir),
+        names: names.iter().map(|name| name.to_string()).collect(),
+        zip_name: zip_name.into(),
+    };
+    viewer.send(zip_of(1, &["a.txt", "sub"], "묶음.zip")).await;
+    let (total, result, _progress) = file_zip_end(&mut viewer, 1).await;
+    assert_eq!(result, FileTransferResult::Ok);
+    assert_eq!(total, Some((text.len() + binary.len()) as u64));
+    assert!(part_files_in(&host_dir).is_empty());
+    let zip_size = std::fs::metadata(&zip_path).unwrap().len();
+    {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut names: Vec<String> = archive.file_names().map(String::from).collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "sub/", "sub/b.bin", "sub/empty/"]);
+        let mut unpacked = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("sub/b.bin").unwrap(), &mut unpacked).unwrap();
+        assert!(unpacked == binary, "zip 에서 꺼낸 바이트가 다르다");
+    }
+
+    // 같은 이름은 덮지 않는다 — 시작도 하지 않고 거절되고 있던 zip 은 그대로다
+    let before = std::fs::read(&zip_path).unwrap();
+    viewer.send(zip_of(2, &["a.txt"], "묶음.zip")).await;
+    let (total, result, _) = file_zip_end(&mut viewer, 2).await;
+    assert!(total.is_none() && matches!(result, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::Exists, .. })), "{total:?} {result:?}");
+    assert!(std::fs::read(&zip_path).unwrap() == before);
+    // 호스트에 만들 수 없는 이름 · 폴더 밖을 가리키는 원본
+    viewer.send(zip_of(3, &["a.txt"], "../escape.zip")).await;
+    assert!(matches!(file_zip_end(&mut viewer, 3).await.1, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::InvalidPath, .. })));
+    viewer.send(zip_of(4, &["../a.txt"], "x.zip")).await;
+    assert!(matches!(file_zip_end(&mut viewer, 4).await.1, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::InvalidPath, .. })));
+    assert!(!paired.dir.0.join("escape.zip").exists() && !host_dir.join("x.zip").exists() && part_files_in(&host_dir).is_empty());
+
+    end_product_session(&mut paired, viewer, agent).await;
+    let lines = file_audit_lines(&paired);
+    assert!(lines.contains(&("zip".into(), path_text(&zip_path), Some(zip_size), true)), "{lines:?}");
+    assert!(lines.contains(&("zip".into(), path_text(&zip_path), None, false)), "{lines:?}");
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_zip_from_the_viewer_leaves_neither_the_zip_nor_a_part_file() {
+    let mut paired = PairedHost::start("files-zip-cancel", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    // 압축되지 않는 내용을 deflate 한다 — 첫 진행 통지 뒤에 취소해도 한참 남는다
+    std::fs::write(host_dir.join("big.bin"), file_test_bytes(64 * 1024 * 1024, 7)).unwrap();
+    let (mut viewer, agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+
+    viewer.send(GuiToViewerNetMessage::FileZip { transfer_id: 1, remote_dir: path_text(&host_dir), names: vec!["big.bin".into()], zip_name: "big.zip".into() }).await;
+    // 시작 → 첫 진행: 호스트가 `.gpv-part` 에 쓰고 있다
+    loop {
+        match next_viewer_message(&mut viewer).await {
+            ViewerNetToGuiMessage::FileZipStarted { transfer_id: 1, .. } => {}
+            ViewerNetToGuiMessage::FileTransferProgress { transfer_id: 1, .. } => break,
+            other => panic!("zip 의 진행을 기다리는데 {other:?}"),
+        }
+    }
+    assert!(!part_files_in(&host_dir).is_empty(), "진행이 왔는데 .gpv-part 가 없다");
+    viewer.send(GuiToViewerNetMessage::FileTransferCancel { transfer_id: 1 }).await;
+    assert_eq!(file_transfer_end(&mut viewer, 1).await.0, FileTransferResult::Cancelled);
+    until_no_part_file_in(&host_dir, "the host to remove the part file of the cancelled zip").await;
+    assert!(!host_dir.join("big.zip").exists(), "취소한 zip 이 완성본으로 남았다");
+
+    // 취소 뒤에도 세션의 파일 기능은 그대로다
+    assert!(matches!(file_rpc(&mut viewer, 2, FileRpcOp::Stat { path: path_text(&host_dir.join("big.bin")) }).await, FileRpcReply::Ok(FileRpcOk::Stat { kind: FileWireEntryKind::File, .. })));
+    end_product_session(&mut paired, viewer, agent).await;
+    assert!(file_audit_lines(&paired).contains(&("zip".into(), path_text(&host_dir.join("big.zip")), None, false)));
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_the_session_mid_zip_removes_the_part_file() {
+    let mut paired = PairedHost::start("files-zip-session-end", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    std::fs::write(host_dir.join("big.bin"), file_test_bytes(64 * 1024 * 1024, 8)).unwrap();
+    let raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    let (mut send, recv) = within("a zip stream to open", raw.conn.open_bi()).await.unwrap();
+    let head = FileStreamOpen::Zip { dir: path_text(&host_dir), names: vec!["big.bin".into()], zip_name: "big.zip".into() };
+    write_wire_message_within(&mut send, &head, FILE_STREAM_HEAD_MAX_BYTES).await.unwrap();
+    send.finish().unwrap();
+    within("the part file to appear", async {
+        while part_files_in(&host_dir).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    // zip 스트림은 쥔 채(받는 쪽을 놓지 않고) 세션을 끝낸다 — 호스트의 묶는 스레드가 세션 끝을 보고 멈춰야 한다
+    raw.end().await;
+    until_no_part_file_in(&host_dir, "the host to remove the part file of the ended session's zip").await;
+    assert!(!host_dir.join("big.zip").exists());
+    drop((send, recv));
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
