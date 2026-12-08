@@ -961,3 +961,39 @@ mount | grep /Volumes                                                 # 외장 �
 3. `[log-queue] N줄을 버렸다` 는 로그 폭주로 대기열(8192줄)이 찬 것이다.
 4. 누가 몰아 쓰는지는 성능 모니터의 `\Cache\Dirty Pages` 가 한도를 넘는 순간, 작업 관리자 › 세부 정보의 "I/O 쓰기 바이트"가
    급히 느는 프로세스로 찾는다. Hyper-V 이벤트 로그(Worker-Admin 18510 저장 · 18596 복원)의 시각과도 맞춰 본다.
+
+---
+
+## 20. Ubuntu(GNOME Wayland)에서 앱이 흔적 없이 끝난다 — 원인 미확정
+
+### 증상
+
+- 창이 사라지고 프로세스가 없다. 다음 실행에 "지난번에 비정상 종료됐습니다 — 원인을 알 수 없습니다"가 뜬다.
+- 2026-12-08 Ubuntu 24.04.5 Desktop(Hyper-V VM · Wayland 세션)에서 3번: 20분 쓰던 중 1번(v0.23.0, 밖에서 `wl-copy` 로 클립보드를
+  바꾼 순간), 패키지를 다시 깐 직후 첫 실행이 **뜬 지 1~2초 만에** 2번(HEAD 빌드). Xorg 세션에서는 못 봤다(짧게만 봤다).
+
+### 확인한 것
+
+- 치명 신호가 아니다: apport 가 켜져 있고 시험 삼아 `kill -ABRT` 한 프로세스는 `/var/log/apport.log` 에 남는데, 앱은 한 줄도 없다.
+  커널 로그에 segfault · OOM · AppArmor 거부도 없다. systemd-oomd 기록도 없다.
+- 밖에서 멈춘 것이 아니다: 저널에 그 scope 의 `Stopping` 줄 없이 `Consumed … CPU time` 만 있다(안의 프로세스가 스스로 다 끝났다).
+- 앱의 종료 경로를 타지 않았다: `session.json` 이 `cleanExit: false`, 로그에 `[health] 종료 신호 수신` 이 없다.
+  stderr(저널)에도 GTK · Xlib 의 종료 문구가 없다. 마지막 로그 줄은 평소 시작 로그 그대로다(대기열에 남은 줄은 사라질 수 있다 — 19번).
+- 재현: 같은 세션에서 종료 → 실행 3번, 새 세션 직후 실행 3번, 재설치 직후 실행 15번(그중 10번은 아래 추적기를 켠 채) 모두 정상.
+
+### 다시 보이면
+
+누가 `exit` 를 부르는지, 누가 신호를 보내는지를 잡는다(`sudo apt install bpftrace`, 앱을 띄우기 **전에** 켜 둔다):
+
+```
+sudo bpftrace --unsafe -e '
+tracepoint:sched:sched_process_exec /str(args->filename) == "/usr/bin/gitpervisor"/ { @app[pid] = 1; }
+tracepoint:signal:signal_generate /args->sig == 9 || args->sig == 15 || args->sig == 1 || args->sig == 13/
+  { printf("%s SIGNAL %d -> %s(%d) by %s(%d)\n", strftime("%H:%M:%S", nsecs), args->sig, args->comm, args->pid, comm, pid); }
+uprobe:/lib/x86_64-linux-gnu/libc.so.6:exit, uprobe:/lib/x86_64-linux-gnu/libc.so.6:_exit /@app[pid]/
+  { printf("%s %s(%d) pid %d thread %s\n%s\n", strftime("%H:%M:%S", nsecs), probe, arg0, pid, comm, ustack(perf, 40)); signal("SIGSTOP"); }'
+```
+
+`exit` 에 들어선 프로세스는 SIGSTOP 으로 멈춰 두므로 스택 · `/proc/<pid>/maps` 를 그대로 읽을 수 있다(릴리스 바이너리는 심볼이 없어
+모듈 + 오프셋으로 나온다). 두 번째 인스턴스가 single-instance 로 끝나는 것(`exit(0)`, 메인 스레드)도 여기 잡히니 부모가 누구인지부터 본다.
+이 추적기를 켠 동안에는 앱을 평소처럼 끄면 그 `exit` 도 붙잡힌다 — `pkill -KILL -x gitpervisor` 로 끈다.
