@@ -330,6 +330,18 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
     }
 }
 
+/// 하드웨어 루프의 다음 캡쳐 시각. 눈금은 고정 간격으로 나아간다 — 잡은 시각부터 다시 세면 장마다 잡기 + 인코딩(1~2ms)만큼 주기가
+/// 밀려 60Hz 화면에서 몇 장에 한 번씩 수직 동기를 건너뛰었다(2026-12-08 실사용 로그: 1080p 60fps 요청이 54~57fps). 한 간격 넘게
+/// 늦었을 때만(멈춘 화면 · 느린 인코더 뒤) 잡은 시각부터 다시 센다 — 밀린 장을 몰아 내지 않는다.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn next_capture_due(due: std::time::Instant, captured_at: std::time::Instant, frame_interval: std::time::Duration) -> std::time::Instant {
+    if captured_at > due + frame_interval {
+        captured_at + frame_interval
+    } else {
+        due + frame_interval
+    }
+}
+
 /// 원격이 "느리다"를 호스트 쪽에서 가르는 숫자(2026-12-03 — AnyDesk 보다 느리다는 사용자 보고). 낸 장 수(fps)가 요청 fps 에
 /// 못 미치면 긁기 · 인코딩이 병목이고, 다 내는데 뷰어가 느리면 망 · 뷰어 쪽이다. 화면이 안 바뀐 장은 따로 센다.
 const CAPTURE_STATS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -338,6 +350,8 @@ pub(crate) struct CaptureLoopStats {
     since: std::time::Instant,
     frames: u32,
     unchanged: u32,
+    /// 하드웨어 루프의 정지 직후 화질 보정 장(같은 그림을 다시 넣은 장) — 낸 장(fps)에 섞지 않는다.
+    refine: u32,
     capture_total: std::time::Duration,
     capture_max: std::time::Duration,
     encode_total: std::time::Duration,
@@ -348,11 +362,16 @@ pub(crate) struct CaptureLoopStats {
 
 impl CaptureLoopStats {
     pub(crate) fn new(since: std::time::Instant) -> Self {
-        Self { since, frames: 0, unchanged: 0, capture_total: Default::default(), capture_max: Default::default(), encode_total: Default::default(), encode_max: Default::default(), bytes: None }
+        Self { since, frames: 0, unchanged: 0, refine: 0, capture_total: Default::default(), capture_max: Default::default(), encode_total: Default::default(), encode_max: Default::default(), bytes: None }
     }
 
     pub(crate) fn on_unchanged(&mut self) {
         self.unchanged += 1;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn on_refine(&mut self) {
+        self.refine += 1;
     }
 
     pub(crate) fn on_frame(&mut self, capture: std::time::Duration, encode: std::time::Duration, bytes: Option<usize>) {
@@ -366,7 +385,8 @@ impl CaptureLoopStats {
         }
     }
 
-    /// 주기가 찼으면 한 줄을 돌려주고 새로 센다. 한 장도 안 낸 주기(화면이 멈춰 있음)는 알리지 않는다.
+    /// 주기가 찼으면 한 줄을 돌려주고 새로 센다. 한 장도 안 낸 주기(화면이 멈춰 있음)는 알리지 않는다 — 보정 장만 나간 주기도 그렇다:
+    /// 보정 장은 실제 변화 장 뒤 1초 남짓에만 나가므로 그런 주기는 움직임이 주기 끝에 멎었을 때뿐이고, 그 수는 앞 주기의 숫자로 충분하다.
     pub(crate) fn report_if_due(&mut self, now: std::time::Instant) -> Option<String> {
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < CAPTURE_STATS_INTERVAL {
@@ -376,7 +396,7 @@ impl CaptureLoopStats {
             let secs = elapsed.as_secs_f64();
             let avg_ms = |total: std::time::Duration| total.as_secs_f64() * 1000.0 / f64::from(self.frames);
             format!(
-                "stats {:.1}s: sent {:.1} fps ({} frames, {} unchanged), grab avg {:.1} ms max {:.1} ms, encode avg {:.1} ms max {:.1} ms, {}",
+                "stats {:.1}s: sent {:.1} fps ({} frames, {} unchanged), grab avg {:.1} ms max {:.1} ms, encode avg {:.1} ms max {:.1} ms, {}{}",
                 secs,
                 f64::from(self.frames) / secs,
                 self.frames,
@@ -386,6 +406,7 @@ impl CaptureLoopStats {
                 avg_ms(self.encode_total),
                 self.encode_max.as_secs_f64() * 1000.0,
                 self.bytes.map_or_else(|| "kbps unknown".to_owned(), |bytes| format!("{:.0} kbps", bytes as f64 * 8.0 / secs / 1000.0)),
+                if self.refine > 0 { format!(", {} refine", self.refine) } else { String::new() },
             )
         });
         *self = Self::new(now);
@@ -416,12 +437,41 @@ mod tests {
         stats.on_unchanged();
         assert_eq!(stats.report_if_due(start + Duration::from_secs(9)), None);
         let line = stats.report_if_due(start + CAPTURE_STATS_INTERVAL).unwrap();
-        assert!(line.contains("sent 10.0 fps (100 frames, 1 unchanged)") && line.contains("grab avg 5.0 ms") && line.contains("encode avg 15.0 ms") && line.contains("1000 kbps"), "{line}");
+        assert!(line.contains("sent 10.0 fps (100 frames, 1 unchanged)") && line.contains("grab avg 5.0 ms") && line.contains("encode avg 15.0 ms") && line.ends_with("1000 kbps"), "{line}");
         // 멈춘 화면의 주기는 알리지 않는다
         stats.on_unchanged();
         assert_eq!(stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 2), None);
+        // 보정 장은 낸 장에 섞지 않고 끝에 따로 적는다
         stats.on_frame(Duration::from_millis(1), Duration::from_millis(2), None);
-        assert!(stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 3).unwrap().contains("kbps unknown"));
+        for _ in 0..60 {
+            stats.on_refine();
+        }
+        let line = stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 3).unwrap();
+        assert!(line.contains("sent 0.1 fps (1 frames, 0 unchanged)") && line.ends_with("kbps unknown, 60 refine"), "{line}");
+        // 보정 장만 나간 주기도 알리지 않는다
+        stats.on_refine();
+        assert_eq!(stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 4), None);
+    }
+
+    #[test]
+    fn the_capture_due_time_keeps_its_grid_unless_a_whole_interval_late() {
+        use std::time::{Duration, Instant};
+        let interval = Duration::from_secs(1) / 60;
+        let start = Instant::now();
+        // 제때 · 조금 늦게 잡았다 → 눈금 그대로
+        assert_eq!(next_capture_due(start, start, interval), start + interval);
+        assert_eq!(next_capture_due(start, start + Duration::from_millis(2), interval), start + interval);
+        // 꼭 한 간격 늦음까지는 눈금 그대로다(다음 눈금 = 지금 — 곧바로 다음 장을 잡는다)
+        assert_eq!(next_capture_due(start, start + interval, interval), start + interval);
+        // 한 간격 넘게 늦었다(멈춘 화면 뒤) → 잡은 시각부터 다시
+        let late = start + interval + Duration::from_millis(1);
+        assert_eq!(next_capture_due(start, late, interval), late + interval);
+        // 60장을 장마다 2ms 늦게 잡아도 밀림이 쌓이지 않는다
+        let mut due = start;
+        for _ in 0..59 {
+            due = next_capture_due(due, due + Duration::from_millis(2), interval);
+        }
+        assert_eq!(due, start + interval * 59);
     }
 
     #[test]

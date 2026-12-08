@@ -434,7 +434,7 @@ impl PairedHost {
         // 제품의 뷰어 net 은 늘 파일을 청한다 — 되는지는 권한이 정한다
         let files = session.permission == RemotePermission::Control;
         assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices, files });
-        assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160 }));
+        assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
         (viewer, agent, session)
     }
 }
@@ -814,7 +814,7 @@ async fn pause_then_resume_starts_a_new_run_with_its_own_header() {
     viewer.send(GuiToViewerNetMessage::Pause).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
     viewer.send(GuiToViewerNetMessage::Resume).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160 }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
     // 새 캡쳐 자식의 출력 = 새 실행: 머리(새 run_id)와 키프레임부터 다시 온다
     agent.send_capture_output(FLV_FIXTURE).await;
     let (second, frames) = viewer.video_run(8).await;
@@ -862,7 +862,7 @@ async fn a_monitor_change_reaches_the_viewer_and_the_next_runs_carry_the_new_dis
     viewer.send(GuiToViewerNetMessage::Pause).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
     viewer.send(GuiToViewerNetMessage::Resume).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
 
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
@@ -1006,7 +1006,7 @@ async fn a_second_device_is_told_busy_and_a_waiting_viewer_can_leave() {
     agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
     assert!(matches!(laptop.next_state().await, RemoteViewerLinkState::Connected { permission: RemotePermission::View, .. }));
     // 디스플레이 목록이 비어 있으면 0번으로 시작한다
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160 }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
 
     // 세션이 있는 동안 온 다른 기기는 busy — 승인 창도 뜨지 않는다
     let mut desk = ViewerGui::connect(&paired.viewer_key_file, &paired.host_address, RemotePermission::View).await;
@@ -1156,7 +1156,7 @@ async fn a_viewer_that_grants_no_video_stream_does_not_jam_the_video_queue() {
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
     assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { .. })));
     agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1280, max_height: 4320 }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1280, max_height: 4320, boost: false }));
 
     // 캡쳐 자식이 죽고 다시 뜨기를 되풀이한다(도우미의 감독 루프). 실행마다 머리 1 + 프레임 8 이 송신 대기에 선다 —
     // 20회면 180개로 대기 120칸을 넘는다

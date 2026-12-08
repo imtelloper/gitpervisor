@@ -111,6 +111,127 @@ mod rate_control_tests {
     }
 }
 
+/// 움직임이 멈춘 뒤 같은 그림을 인코더에 몇 장 더 넣으면 마지막 장의 흐림이 걷히는가(2026-12-08 — 화질 보정 장 측정). 하드웨어
+/// (`h264_mf_windows`)와 이 인코더의 `#[ignore]` 측정이 같은 그림 · 같은 표를 쓴다. ffmpeg 이 PATH 에 있어야 한다(출력을 풀어 원본과 견준다).
+#[cfg(test)]
+pub(crate) mod still_picture_measure {
+    pub(crate) const MEASURE_SIZE: (usize, usize) = (1920, 1080);
+    /// 움직임 뒤에 넣는 같은 그림의 장 수.
+    pub(crate) const STILL_FRAMES: usize = 12;
+
+    /// 움직임 구간 `index` 번째 장의 Y 평면. 위 3/4 은 가는 글자 줄 비슷한 무늬를 장마다 아래로 37 · 옆으로 11 픽셀 밀고, 아래 1/4 은
+    /// 장마다 바뀌는 약한 잡음(±8)이다 — 상한에 붙어 QP 가 오르게.
+    pub(crate) fn moving_screen_luma(index: usize) -> Vec<u8> {
+        let (width, height) = MEASURE_SIZE;
+        let noise_from = height * 3 / 4;
+        (0..width * height)
+            .map(|at| {
+                let (x, y) = (at % width, at / width);
+                if y < noise_from {
+                    let (tx, ty) = (x + index * 11, y + index * 37);
+                    let mut h = ((tx / 6) as u32).wrapping_mul(0x9e37_79b9) ^ ((ty / 14) as u32).wrapping_mul(0x85eb_ca6b);
+                    h ^= h >> 13;
+                    if ty % 14 < 10 && tx % 6 < 4 && h % 3 != 0 { 220 } else { 30 }
+                } else {
+                    let mut h = (at as u32).wrapping_mul(0x9e37_79b9) ^ (index as u32).wrapping_mul(0x85eb_ca6b);
+                    h ^= h >> 15;
+                    120 + (h.wrapping_mul(0x2c1b_3c6d) >> 28) as u8
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn psnr_y(decoded: &[u8], reference: &[u8]) -> f64 {
+        let squared: u64 = decoded.iter().zip(reference).map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum();
+        let mse = squared as f64 / reference.len() as f64;
+        if mse == 0.0 { 99.0 } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+    }
+
+    /// `encoded`(FLV · Annex B)를 ffmpeg 로 풀어 장마다 Y 평면을 돌려준다. 장 수를 바꾸지 않게 passthrough.
+    pub(crate) fn decode_y_planes(encoded: &std::path::Path) -> Vec<Vec<u8>> {
+        let (width, height) = MEASURE_SIZE;
+        let decoded = encoded.with_extension("yuv");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(encoded)
+            .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p"])
+            .arg(&decoded)
+            .status()
+            .expect("ffmpeg on PATH");
+        assert!(status.success(), "ffmpeg could not decode {}", encoded.display());
+        let raw = std::fs::read(&decoded).unwrap();
+        std::fs::remove_file(&decoded).unwrap();
+        raw.chunks_exact(width * height * 3 / 2).map(|frame| frame[..width * height].to_vec()).collect()
+    }
+
+    /// 움직임 마지막 세 장과 정지 장마다 (번호 · 바이트 · 그때 화면에 있는 그림의 PSNR(Y)). `outputs` = 나온 장의 (넣은 번호, 바이트) —
+    /// 건너뛴 장은 없다. `reference_y(n)` = n 번째로 넣은 그림의 Y(인코더 입력 그대로).
+    pub(crate) fn print_still_refinement_table(label: &str, moving: usize, outputs: &[(usize, usize)], decoded: &[Vec<u8>], reference_y: impl Fn(usize) -> Vec<u8>) {
+        assert_eq!(outputs.len(), decoded.len(), "{label}: every encoded frame decodes");
+        let text_rows = MEASURE_SIZE.0 * MEASURE_SIZE.1 * 3 / 4;
+        println!("{label}: {} frames in, {} came out", moving + STILL_FRAMES, outputs.len());
+        for index in moving - 3..moving + STILL_FRAMES {
+            let Some(shown) = outputs.iter().rposition(|&(input, _)| input <= index) else { continue };
+            let bytes = outputs.iter().find(|&&(input, _)| input == index).map_or(0, |&(_, bytes)| bytes);
+            let reference = reference_y(index.min(moving - 1));
+            let kind = if index < moving { "moving".to_string() } else { format!("still +{}", index - moving + 1) };
+            println!(
+                "  {index:>4} {kind:>9} {bytes:>7} B  PSNR(Y) {:.2} dB (text {:.2})",
+                psnr_y(&decoded[shown], &reference),
+                psnr_y(&decoded[shown][..text_rows], &reference[..text_rows])
+            );
+        }
+    }
+
+    /// 측정 파일을 둘 곳 — `GPV_MEASURE_DIR`, 없으면 임시 폴더. 측정이 끝나면 지운다.
+    pub(crate) fn measure_file(name: &str) -> std::path::PathBuf {
+        std::env::var_os("GPV_MEASURE_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join(name)
+    }
+}
+
+#[cfg(test)]
+mod still_picture_tests {
+    use super::still_picture_measure::*;
+    use super::*;
+    use openh264::formats::YUVSource;
+
+    /// 상한에 붙은 움직임 2초 뒤 같은 BGRA 를 `STILL_FRAMES` 장 더 넣는다 — 소프트웨어 경로의 화질 보정 장 근거(2026-12-08).
+    /// `cargo test -p gpv-remote-agent --lib openh264_refines_a_still_picture -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures how OpenH264 treats a repeated picture — run by hand (needs ffmpeg)"]
+    fn openh264_refines_a_still_picture() {
+        let (width, height) = MEASURE_SIZE;
+        for (fps, max_kbps) in [(30, 8_000), (30, 4_000)] {
+            let bgra_of = |index: usize| -> Vec<u8> { moving_screen_luma(index).into_iter().flat_map(|v| [v, v, v, 255]).collect() };
+            let mut encoder = OpenH264ScreenEncoder::open(width as u32, height as u32, fps, max_kbps).unwrap();
+            let moving = 2 * fps as usize;
+            let (mut stream, mut outputs) = (Vec::new(), Vec::new());
+            let mut still = Vec::new();
+            for index in 0..moving + STILL_FRAMES {
+                if index < moving {
+                    still = bgra_of(index);
+                }
+                let annexb = encoder.encode_bgra(&still, (index as u64 * 1000 / u64::from(fps)) as u32).unwrap();
+                if !annexb.is_empty() {
+                    outputs.push((index, annexb.len()));
+                    stream.extend_from_slice(annexb);
+                }
+            }
+            let path = measure_file(&format!("gpv-still-refine-openh264-{fps}-{max_kbps}.h264"));
+            std::fs::write(&path, &stream).unwrap();
+            let decoded = decode_y_planes(&path);
+            std::fs::remove_file(&path).unwrap();
+            let moving_kbps = outputs.iter().filter(|&&(input, _)| input < moving).map(|&(_, bytes)| bytes).sum::<usize>() as f64 * 8.0 / 2.0 / 1000.0;
+            let label = format!("OpenH264 {width}x{height} {fps}fps cap {max_kbps}k (moving {moving_kbps:.0} kbps)");
+            print_still_refinement_table(&label, moving, &outputs, &decoded, |index| {
+                let mut yuv = YUVBuffer::new(width, height);
+                yuv.read_bgra8(BgraSliceU8::new(&bgra_of(index), (width, height)));
+                yuv.y().to_vec()
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod build_speed_tests {
     use super::*;

@@ -328,8 +328,15 @@ mod x11 {
         let source = format!("x11:{left},{top},{width}x{height}");
         let (width, height) = (u32::from(width), u32::from(height));
         let mut pids = Vec::new();
-        // 품질 사다리의 세 단(capture_args.rs 의 x11_capture_child_spec — 2560×1440 안의 모니터 기준)
-        for (rung, size, fps, max_kbps) in [(0, (width & !1, height & !1), 30, 8000), (1, (width * 2 / 3 & !1, height * 2 / 3 & !1), 30, 4000), (2, (width / 2 & !1, height / 2 & !1), 15, 1500)] {
+        // 품질 사다리의 세 단(capture_args.rs 의 x11_capture_child_spec — 2560×1440 안의 모니터 기준): 단의 분수를 곱하되 짧은 변은
+        // 바닥(단 1 은 1080 · 단 2 는 720, 원본이 더 작으면 원본)까지만
+        let rung_size = |numerator: u32, denominator: u32, floor: u32| {
+            let short_side = width.min(height);
+            let floor = short_side.min(floor);
+            let (numerator, denominator) = if short_side * numerator / denominator < floor { (floor, short_side) } else { (numerator, denominator) };
+            (width * numerator / denominator & !1, height * numerator / denominator & !1)
+        };
+        for (rung, size, fps, max_kbps) in [(0, (width & !1, height & !1), 30, 8000), (1, rung_size(2, 3, 1080), 30, 4000), (2, rung_size(1, 2, 720), 15, 1500)] {
             let child = CaptureChild::spawn(&display_name, &source, size, fps, max_kbps);
             pids.push(child.process.id());
             let first_frame_after = child.wait_for_frames(1, Duration::from_secs(10)).unwrap_or_else(|| panic!("rung {rung}: no first frame within 10 s"));

@@ -3,6 +3,7 @@
 //! (`h264_mf_windows`)에 넘기고, 소프트웨어 경로는 BGRA 를 CPU 로 읽어 OpenH264 에 넘긴다 — 축소는 두 경로 모두 GPU 가 한다.
 //! 화면 내용은 이 프로세스의 메모리를 지나 stdout 으로만 간다. 로그에는 크기 · 결과 코드만 쓴다(본 설계서 §11.6).
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,15 @@ const DXGI_DUPLICATE_AGAIN_INTERVAL: Duration = Duration::from_millis(100);
 const DXGI_NV12_RING_SLOTS: usize = 4;
 /// 화면이 멈춰 있는 동안 인코더 이벤트 스레드의 끝(파이프 닫힘 · 인코딩 실패)을 보러 깨어나는 간격.
 const DXGI_IDLE_WAKE: Duration = Duration::from_millis(250);
+/// 상한에 눌린 움직임이 멈춘 뒤 같은 그림을 더 넣는 장 수(정지 직후 화질 보정 장). 하드웨어 MFT 의 레이트 컨트롤은 시각이 아니라 장 수로
+/// 움직여 남는 비트를 이 장들에 나눠 쓴다 — 2026-12-08 NVIDIA 1080p 60fps 8000k 글자 문서 스크롤(§8 표 1): 장마다 54px 이면 +60장에
+/// +18.3dB(누적 296KB), 18px 이면 +8장에 +4.8dB · +60장에 +5.7dB(102KB). 수렴한 뒤의 장은 70B 안팎의 건너뛴 장이다.
+const DXGI_STILL_REFINE_FRAMES: u32 = 60;
+/// 실제 변화 장의 출력이 장당 평균 예산(`mean_frame_bytes`)의 이 분의 일 이상이면 "인코더가 눌렸다"로 보고 보정 장을 채운다.
+/// 같은 측정에서 스크롤 장은 중앙값 6.3~15.8KB(예산 12.5KB), 수렴한 화면의 깜빡이는 커서 장은 120~670B 였다 — 문턱 3.1KB 가 둘을 가른다.
+/// 오래 멈춘 뒤 첫 작은 변화는 인코더가 남은 비트를 몰아 써 14~20KB 로 나와 한 번 더 채우지만, 그 뒤의 깜빡임은 다시 가볍다(§8 표 4).
+/// NVIDIA 에 QualityVsSpeed 33 을 건 뒤에도 같다(§8 표 7 — 스크롤 장 중앙값 6.4~8.4KB, 커서 장 73~135B, 54px +60장 +19.3dB · 321KB).
+const DXGI_STILL_REFINE_HEAVY_DIVISOR: usize = 4;
 
 // ───────────────────────── 순수 계산: 회전 · 크기 · 커서 ─────────────────────────
 
@@ -660,6 +670,42 @@ impl DxgiVideoProcessor {
 
 // ───────────────────────── 하드웨어 경로: NV12 → MFT ─────────────────────────
 
+/// 정지 직후 화질 보정 장을 몇 장 더 넣을지. 아무 변화에나 채우지 않는다 — 깜빡이는 커서(0.5초마다 작은 장)에도 60장씩 보내면 호스트
+/// 인코더와 뷰어가 쉬지 못한다. 실제 변화 장의 출력이 무거웠을 때(상한에 눌렸을 때)만 채우고, 가벼운 장은 남은 수를 그대로 둔다 —
+/// 스크롤의 마지막 장은 가벼워도 흐리다(측정: 2.8KB 에 22.7dB).
+#[derive(Debug)]
+pub(crate) struct DxgiStillRefine {
+    remaining: u32,
+    heavy_bytes: usize,
+    /// 넣었지만 출력 크기를 아직 받지 못한 장(true = 실제 화면 변화, false = 보정 장). MFT 는 넣은 순서대로 낸다(B 프레임 없음 — §8).
+    /// 장을 버리는 MFT 를 만나면 짝이 한 칸 밀린다 — 그래도 보정 장의 큰 출력이 실제 장으로 읽혀 한 번 더 채울 뿐이고, 수렴한 뒤의 장은
+    /// 가벼워 저절로 멎는다.
+    in_flight: VecDeque<bool>,
+}
+
+impl DxgiStillRefine {
+    pub(crate) fn new(mean_frame_bytes: usize) -> Self {
+        Self { remaining: 0, heavy_bytes: mean_frame_bytes / DXGI_STILL_REFINE_HEAVY_DIVISOR, in_flight: VecDeque::new() }
+    }
+
+    pub(crate) fn on_submitted(&mut self, real_change: bool) {
+        self.in_flight.push_back(real_change);
+        if !real_change {
+            self.remaining = self.remaining.saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn on_output(&mut self, bytes: usize) {
+        if self.in_flight.pop_front() == Some(true) && bytes >= self.heavy_bytes {
+            self.remaining = DXGI_STILL_REFINE_FRAMES;
+        }
+    }
+
+    pub(crate) fn wants_refine(&self) -> bool {
+        self.remaining > 0
+    }
+}
+
 /// `--source dxgi:… --encoder mf-hw`. 돌려주는 값이 종료 코드다.
 pub(crate) fn run_dxgi_capture_with_hardware_h264(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs) -> i32 {
     match capture_dxgi_with_hardware_h264(adapter_index, output_index, request) {
@@ -689,8 +735,9 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
             })?;
     let frame_interval = Duration::from_secs(1) / request.fps;
     let started = Instant::now();
-    let (mut earliest, mut last_ts_ms, mut next_slot) = (started, None::<u32>, 0);
+    let (mut due, mut last_ts_ms, mut next_slot) = (started, None::<u32>, 0);
     let mut stats = crate::native_capture::CaptureLoopStats::new(started);
+    let mut refine = DxgiStillRefine::new(encoder.mean_frame_bytes());
     loop {
         if let Some(line) = stats.report_if_due(Instant::now()) {
             agent_log!("capture: {line}");
@@ -698,18 +745,43 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
         // MFT 는 한 번에 한 장만 받는다(출력 뒤에야 다음 입력을 청한다 — §8). 기다리는 동안 Desktop Duplication 이 갱신을 모아 두므로,
         // 청한 뒤에 잡는 그림이 곧 "가장 새 그림"이다.
         encoder.wait_for_input_request()?;
+        while let Some(bytes) = encoder.take_output_bytes() {
+            refine.on_output(bytes);
+        }
         let now = Instant::now();
-        if earliest > now {
-            std::thread::sleep(earliest - now);
+        if due > now {
+            std::thread::sleep(due - now);
         }
-        // 화면이 멈춰 있으면 내지 않는다 — 하드웨어 MFT 는 뒤따르는 입력 없이도 마지막 장을 내놓는다(§8: 10/10).
-        while !duplication.wait_for_change(Instant::now() + DXGI_IDLE_WAKE)? {
+        // 화면이 멈춰 있으면 내지 않는다 — 하드웨어 MFT 는 뒤따르는 입력 없이도 마지막 장을 내놓는다(§8: 10/10). 다만 상한에 눌린 장
+        // 뒤에는 이 눈금까지 변화가 없으면 보정 장을 넣는다(`DxgiStillRefine`) — Desktop Duplication 이 갱신을 모아 두므로 눈금에서 한 번
+        // 보는 것으로 충분하다.
+        let changed = loop {
+            if refine.wants_refine() {
+                break duplication.wait_for_change(Instant::now())?;
+            }
+            if duplication.wait_for_change(Instant::now() + DXGI_IDLE_WAKE)? {
+                break true;
+            }
             encoder.check_still_running()?;
-        }
+            // ponytail: 출력보다 입력을 먼저 청하는 MFT 라면 무거운 장의 크기가 여기서야 와 보정이 이 간격(최대 250ms)만큼 늦는다.
+            while let Some(bytes) = encoder.take_output_bytes() {
+                refine.on_output(bytes);
+            }
+        };
+        due = crate::native_capture::next_capture_due(due, Instant::now(), frame_interval);
         // FLV 타임스탬프는 32비트 ms 다(49일 뒤 되돌아간다 — 파서도 같은 폭). 뷰어의 디코더는 장마다 다른 값을 요구한다.
         let captured_ms = started.elapsed().as_millis() as u32;
         let ts_ms = last_ts_ms.map_or(captured_ms, |last| captured_ms.max(last.wrapping_add(1)));
         last_ts_ms = Some(ts_ms);
+        if !changed {
+            // 마지막으로 인코딩한 슬롯을 compose · convert 없이 다시 넣는다. 링은 비디오 프로세서가 MFT 가 아직 읽는 텍스처에 쓰지 않게
+            // 돌리는 것이다 — 이 장은 아무것도 쓰지 않고, 다음 실제 장은 여전히 `next_slot`(이 슬롯이 아니다)에 쓴다.
+            let (texture, _) = &ring[(next_slot + ring.len() - 1) % ring.len()];
+            encoder.encode_texture(texture, ts_ms)?;
+            refine.on_submitted(false);
+            stats.on_refine();
+            continue;
+        }
         let capture_started = Instant::now();
         duplication.compose()?;
         let (texture, view) = &ring[next_slot];
@@ -717,10 +789,9 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
         processor.convert(view)?;
         let encode_started = Instant::now();
         encoder.encode_texture(texture, ts_ms)?;
-        // 하드웨어 인코더는 출력을 직접 stdout 에 쓴다 — 바이트 수는 여기서 모른다.
+        refine.on_submitted(true);
+        // 하드웨어 인코더는 출력을 직접 stdout 에 쓴다 — 바이트 수는 장이 나온 뒤에야 오고(`take_output_bytes`) 보정 판단에만 쓴다.
         stats.on_frame(encode_started - capture_started, encode_started.elapsed(), None);
-        // 한 장이 간격보다 오래 걸려도 밀린 장을 몰아 내지 않는다 — 낸 시각부터 다시 센다.
-        earliest = Instant::now() + frame_interval;
     }
 }
 
@@ -947,5 +1018,38 @@ mod tests {
         assert_eq!(dxgi_exit_code_for(E_ACCESSDENIED, CAPTURE_EXIT_SOURCE_OPEN_FAILED), CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
         assert_eq!(dxgi_exit_code_for(DXGI_ERROR_SESSION_DISCONNECTED, CAPTURE_EXIT_ENCODE_FAILED), CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
         assert_eq!(dxgi_exit_code_for(windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED, CAPTURE_EXIT_SOURCE_OPEN_FAILED), CAPTURE_EXIT_SOURCE_OPEN_FAILED);
+    }
+
+    #[test]
+    fn still_refine_frames_follow_only_heavy_real_changes() {
+        // 1080p 60fps 8000k: 평균 6M → 장당 12500B, 문턱 3125B
+        let mut refine = DxgiStillRefine::new(12_500);
+        assert!(!refine.wants_refine(), "nothing before the first frame");
+        // 가벼운 실제 장(깜빡이는 커서)은 채우지 않는다
+        refine.on_submitted(true);
+        refine.on_output(400);
+        assert!(!refine.wants_refine());
+        // 무거운 실제 장(스크롤) → 60장, 마지막 스크롤 장이 가벼워도 남은 수를 그대로 둔다
+        refine.on_submitted(true);
+        refine.on_output(3_125);
+        refine.on_submitted(true);
+        refine.on_output(2_800);
+        let mut sent = 0;
+        while refine.wants_refine() {
+            refine.on_submitted(false);
+            // 보정 장의 출력은 무거워도 다시 채우지 않는다
+            refine.on_output(18_000);
+            sent += 1;
+        }
+        assert_eq!(sent, DXGI_STILL_REFINE_FRAMES);
+        // 출력이 늦게 오는 MFT: 넣은 순서대로 짝을 짓는다 — 보정 장 · 실제 장이 겹쳐 있어도 실제 장의 크기로만 채운다
+        refine.on_submitted(true);
+        refine.on_submitted(false);
+        refine.on_output(20_000);
+        assert!(refine.wants_refine(), "the heavy output belonged to the real change");
+        let left = refine.remaining;
+        refine.on_output(20_000);
+        assert_eq!(refine.remaining, left, "the refine frame's output does not refill");
+        assert_eq!(left, DXGI_STILL_REFINE_FRAMES, "the refine frame put in before the heavy output arrived does not count against the new fill");
     }
 }

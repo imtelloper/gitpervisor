@@ -311,6 +311,28 @@ struct HostVideoRelay {
     capturing: bool,
     restart_gate: HostCaptureRestartGate,
     started: Instant,
+    /// 마지막으로 보낸 `CaptureStart` 의 (단, boost) — 지금 도는 실행의 품질.
+    sent_quality: Option<(u8, bool)>,
+    /// 마지막 영상 프레임을 넘긴 세션 시각 — 이만큼 지났으면 화면이 멈춰 있다.
+    last_frame_ms: u64,
+    /// 사다리가 지금 실행보다 높은 품질을 원하기 시작한 세션 시각(올라가는 재시작을 멈춘 화면까지 미루는 동안).
+    step_up_wanted_since_ms: Option<u64>,
+}
+
+/// 올라가는 재시작은 화면이 이만큼 멈췄을 때 한다 — 다시 띄우는 0.4~0.6초 끊김과 새 키프레임이 보이지 않게.
+const CAPTURE_STEP_UP_STILL_MS: u64 = 1_000;
+/// 영상을 계속 틀어 놓은 화면은 멈추지 않는다 — 이만큼 기다려도 안 멈추면 그냥 올린다.
+const CAPTURE_STEP_UP_WAIT_MAX_MS: u64 = 10_000;
+
+/// 지금 도는 실행(sent)과 사다리가 원하는 품질(wanted)이 다를 때 언제 다시 띄우나. 내려가는 것(혼잡 · 중계로 떨어짐)은 곧바로다 —
+/// 실행 중 비트레이트 변경은 NVIDIA MFT 가 무시해서(remote-native-capture-design.md §8 2026-12-08 표 2) 다시 띄우는 수밖에 없다.
+fn capture_quality_restart_due(sent: (u8, bool), wanted: (u8, bool), still_ms: u64, wanted_higher_for_ms: u64) -> bool {
+    if sent == wanted {
+        return false;
+    }
+    // 단 번호가 작을수록 높고, 같은 단에서는 boost 가 켜진 쪽이 높다
+    let wanted_lower = wanted.0 > sent.0 || (wanted.0 == sent.0 && sent.1 && !wanted.1);
+    wanted_lower || still_ms >= CAPTURE_STEP_UP_STILL_MS || wanted_higher_for_ms >= CAPTURE_STEP_UP_WAIT_MAX_MS
 }
 
 impl HostVideoRelay {
@@ -349,11 +371,31 @@ impl HostVideoRelay {
         self.start_capture_if_due(agent).await
     }
 
+    /// 사다리의 결정 · 경로 변경 · 1초 틱 뒤에 부른다: 도는 실행의 품질이 사다리와 다르면 `capture_quality_restart_due` 가 허락할 때
+    /// 다시 띄운다. 캡쳐 중일 때만 — 멈춰 있거나 시작이 미뤄져 있으면 다음 `CaptureStart` 가 새 품질을 싣는다.
+    async fn follow_ladder(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
+        let Some(sent) = self.sent_quality.filter(|_| self.capturing) else { return Ok(()) };
+        let wanted = (self.ladder.rung(), self.ladder.peak_boost());
+        if sent == wanted {
+            self.step_up_wanted_since_ms = None;
+            return Ok(());
+        }
+        let now = self.session_ms();
+        let wanted_since = *self.step_up_wanted_since_ms.get_or_insert(now);
+        if capture_quality_restart_due(sent, wanted, now.saturating_sub(self.last_frame_ms), now - wanted_since) {
+            self.restart_capture(agent).await?;
+        }
+        Ok(())
+    }
+
     /// 미뤄 둔 시작을 내보낸다. 세션 루프가 1초마다(경로 폴링) 부른다.
     async fn start_capture_if_due(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
         if self.restart_gate.take_due_start(self.session_ms()) {
             let (max_width, max_height) = self.capture_box;
-            send_to_agent(agent, &NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: self.ladder.rung(), max_width, max_height }).await?;
+            let quality = (self.ladder.rung(), self.ladder.peak_boost());
+            send_to_agent(agent, &NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1 }).await?;
+            self.sent_quality = Some(quality);
+            self.step_up_wanted_since_ms = None;
             self.capturing = true;
         }
         Ok(())
@@ -413,6 +455,7 @@ impl HostVideoRelay {
                     // 빈 프레임은 FLV 파서가 내보내지 않고 4MiB 초과는 파서의 태그 상한이 막는다 — 여기 오면 규약 안이다
                     let Ok(len) = encode_video_frame_len(data.len()) else { continue };
                     self.latest_ts_ms = ts_ms;
+                    self.last_frame_ms = self.session_ms();
                     let mut frame = Vec::with_capacity(len.len() + 5 + data.len());
                     frame.extend_from_slice(&len);
                     frame.extend_from_slice(&encode_video_frame_meta(keyframe, ts_ms));
@@ -450,6 +493,7 @@ impl HostVideoRelay {
             delay_ms: self.latest_ts_ms.saturating_sub(last_ts_ms),
             send_queue_frames: self.send_queue_frames(),
             decode_queue,
+            acked_ts_ms: last_ts_ms,
         })
     }
 }
@@ -567,6 +611,9 @@ async fn run_host_session(
         capturing: false,
         restart_gate: HostCaptureRestartGate::default(),
         started: Instant::now(),
+        sent_quality: None,
+        last_frame_ms: 0,
+        step_up_wanted_since_ms: None,
     };
 
     let mut last_path = None;
@@ -591,6 +638,8 @@ async fn run_host_session(
         if write_control_message(&mut control_tx, &hello_ack).await.is_err() {
             break 'session RemoteSessionEndReason::ConnectionLost;
         }
+        // 허용만 넣는다 — 올리기는 사다리가 잔잔함을 잰 뒤에 한다(세션 첫 화면이 느린 링크에서 밀리지 않게)
+        video.ladder.set_peak_boost_allowed(selected_connection_path(conn).is_some_and(|(path, _)| path == RemoteConnectionPath::Direct));
         if video.restart_capture(&mut agent).await.is_err() {
             break 'session RemoteSessionEndReason::CaptureFailed;
         }
@@ -614,7 +663,8 @@ async fn run_host_session(
                         HostViewerMessageAction::ReleaseAll => (send_to_agent(&mut agent, &NetToAgentMessage::ReleaseAll).await, Ok(())),
                         HostViewerMessageAction::VideoAck { run_id, last_ts_ms, decode_queue } => match video.on_video_ack(run_id, last_ts_ms, decode_queue) {
                             QualityLadderDecision::Hold => (Ok(()), Ok(())),
-                            QualityLadderDecision::StepDown | QualityLadderDecision::StepUp => (video.restart_capture(&mut agent).await, Ok(())),
+                            // 내려가면 곧바로, 올라가면 화면이 멈출 때(아니면 1초 틱이 다시 본다)
+                            QualityLadderDecision::StepDown | QualityLadderDecision::StepUp => (video.follow_ladder(&mut agent).await, Ok(())),
                         },
                         HostViewerMessageAction::Pause => (video.pause_capture(&mut agent).await, Ok(())),
                         // 디코더 오류에서 되살아나는 길이기도 하다: 뷰어가 Pause → Resume 을 보내면 새 실행의 머리와 키프레임이 간다(M0 V4)
@@ -672,10 +722,13 @@ async fn run_host_session(
                         if last_path != Some(path) {
                             last_path = Some(path);
                             let _core_gone = ctx.events.send(HostEvent::PathChanged { conn_serial: ctx.conn_serial, path });
+                            // 올려 둔 채 중계로 떨어졌으면 아래 follow_ladder 가 곧바로 다시 띄운다
+                            video.ladder.set_peak_boost_allowed(path == RemoteConnectionPath::Direct);
                         }
                     }
                     // ponytail: 미룬 시작은 이 1초 틱에 나간다(최소 간격 + 최대 1초 늦음). 더 촘촘해야 하면 전용 타이머를 select 에 둔다
-                    (video.start_capture_if_due(&mut agent).await, Ok(()))
+                    let started = video.start_capture_if_due(&mut agent).await;
+                    (if started.is_ok() { video.follow_ladder(&mut agent).await } else { started }, Ok(()))
                 }
             };
             if agent_write.is_err() {
@@ -728,5 +781,22 @@ mod tests {
         let code: Vec<&str> = production.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
         assert!(code.iter().any(|line| line.contains("tokio::time::timeout(hello_wait, incoming)")), "the handshake wait lost its deadline");
         assert!(code.iter().all(|line| !line.contains("incoming.await")), "the handshake is awaited without a deadline");
+    }
+
+    #[test]
+    fn a_quality_change_restarts_down_at_once_and_up_on_a_still_screen() {
+        use super::capture_quality_restart_due as due;
+        // 같으면 다시 띄우지 않는다
+        assert!(!due((0, true), (0, true), 60_000, 60_000));
+        // 내려가는 것(단이 내려감 · 같은 단에서 boost 꺼짐)은 화면이 움직여도 곧바로
+        assert!(due((0, false), (1, false), 0, 0));
+        assert!(due((0, true), (0, false), 0, 0));
+        assert!(due((0, true), (1, false), 0, 0));
+        // 올라가는 것은 화면이 1초 멈췄을 때 — 움직이는 동안은 10초까지 기다린다
+        for (sent, wanted) in [((1, false), (0, false)), ((0, false), (0, true)), ((2, false), (1, false))] {
+            assert!(!due(sent, wanted, 999, 9_999), "{sent:?} → {wanted:?}");
+            assert!(due(sent, wanted, 1_000, 0), "{sent:?} → {wanted:?}");
+            assert!(due(sent, wanted, 0, 10_000), "{sent:?} → {wanted:?}");
+        }
     }
 }

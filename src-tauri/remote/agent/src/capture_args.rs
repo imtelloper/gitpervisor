@@ -49,6 +49,9 @@ pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::ca
 struct QualityRungCapture {
     /// 원본 크기에 곱하는 분수(분자, 분모).
     scale: (u32, u32),
+    /// 줄여도 짧은 변은 이 아래로 내리지 않는다(원본이 더 작으면 원본 그대로). 글자는 줄이면 못 읽는다 — 단을 내리면 fps ·
+    /// 비트레이트를 먼저 내리고 해상도는 바닥까지만(2026-12-08 실사용: 1080p 호스트가 720p · 540p 로 내려가 흐렸다).
+    min_short_side: u32,
     // X11 의 후보는 OpenH264 하나다(하드웨어 인코더는 아직 없다 — 설계서 §6.2).
     #[cfg_attr(not(windows), allow(dead_code))]
     hardware_fps: u32,
@@ -61,18 +64,40 @@ struct QualityRungCapture {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn quality_rung_capture(rung: u8) -> QualityRungCapture {
     match rung {
-        0 => QualityRungCapture { scale: (1, 1), hardware_fps: 60, software_fps: 30, max_kbps: 8_000 },
-        1 => QualityRungCapture { scale: (2, 3), hardware_fps: 30, software_fps: 30, max_kbps: 4_000 },
+        0 => QualityRungCapture { scale: (1, 1), min_short_side: 0, hardware_fps: 60, software_fps: 30, max_kbps: 8_000 },
+        1 => QualityRungCapture { scale: (2, 3), min_short_side: 1080, hardware_fps: 30, software_fps: 30, max_kbps: 4_000 },
         // 사다리의 바닥. net 이 그 아래 단을 보낼 일은 없지만, 모르는 단을 원본 품질로 받지는 않는다.
-        _ => QualityRungCapture { scale: (1, 2), hardware_fps: 15, software_fps: 15, max_kbps: 1_500 },
+        _ => QualityRungCapture { scale: (1, 2), min_short_side: 720, hardware_fps: 15, software_fps: 15, max_kbps: 1_500 },
     }
 }
 
-/// 그 단에서 내보낼 그림 크기: 단의 분수를 곱한 뒤 뷰어 상자 안으로(`fit_inside_viewer_box`).
+/// 직결 최고 상한(§6.7): 단 0 의 `--max-kbps` 에 곱한다(8000k → 16000k). 중계 서버는 공유 자원이라 net 이 직결에서만 켠다.
+const CAPTURE_PEAK_BOOST_FACTOR: u32 = 2;
+
+/// net 이 `CaptureStart.boost` 를 실은 단 0 실행이면 후보마다 비트레이트 상한을 올린다. OS 별 조립이 끝난 목록에 한 번 건다 — 조립
+/// 함수마다 인자를 더하면 이 PC 에서 컴파일되지 않는 X11 · macOS 경로까지 손대야 한다. 읽히지 않는 인자(테스트 대역)는 그대로 둔다.
+pub(crate) fn capture_spec_with_peak_boost(spec: crate::capture_supervisor::CaptureChildSpec, rung: u8, boost: bool) -> crate::capture_supervisor::CaptureChildSpec {
+    use crate::native_capture::{parse_native_capture_args, NATIVE_CAPTURE_ARG};
+    if !boost || rung != 0 || spec.args.first().map(String::as_str) != Some(NATIVE_CAPTURE_ARG) {
+        return spec;
+    }
+    let Ok(mut args) = parse_native_capture_args(&spec.args[1..]) else { return spec };
+    args.max_kbps = args.max_kbps.saturating_mul(CAPTURE_PEAK_BOOST_FACTOR);
+    crate::capture_supervisor::CaptureChildSpec { encoder_name: spec.encoder_name, args: args.to_child_args() }
+}
+
+/// 그 단에서 내보낼 그림 크기: 단의 분수를 곱한 뒤(짧은 변은 단의 바닥까지만) 뷰어 상자 안으로(`fit_inside_viewer_box`).
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) fn capture_frame_size(display_width: u32, display_height: u32, rung: u8, viewer_box: ViewerCaptureBox) -> (u32, u32) {
-    let (numerator, denominator) = quality_rung_capture(rung).scale;
-    let scaled = |side: u32| u64::from(side) * u64::from(numerator) / u64::from(denominator);
+    let rung_capture = quality_rung_capture(rung);
+    let (mut numerator, mut denominator) = (u64::from(rung_capture.scale.0), u64::from(rung_capture.scale.1));
+    let short_side = u64::from(display_width.min(display_height));
+    let floor = short_side.min(u64::from(rung_capture.min_short_side));
+    // 짧은 변이 0 이면 바닥도 0 이라 이 분기에 들지 않는다 — 0 으로 나누지 않는다.
+    if short_side * numerator / denominator < floor {
+        (numerator, denominator) = (floor, short_side);
+    }
+    let scaled = |side: u32| u64::from(side) * numerator / denominator;
     fit_inside_viewer_box(scaled(display_width), scaled(display_height), viewer_box)
 }
 
@@ -216,6 +241,22 @@ mod software_size_tests {
     }
 
     #[test]
+    fn a_lower_rung_shrinks_the_short_side_only_down_to_its_floor() {
+        // 단 1 은 짧은 변 1080 · 단 2 는 720 아래로 줄이지 않는다 — 그 위라면 단의 분수(2/3 · 1/2)대로다
+        let rungs = |width, height| (capture_frame_size(width, height, 1, DEFAULT_BOX), capture_frame_size(width, height, 2, DEFAULT_BOX));
+        assert_eq!(rungs(1920, 1080), ((1920, 1080), (1280, 720)));
+        assert_eq!(rungs(2560, 1440), ((1920, 1080), (1280, 720)));
+        assert_eq!(rungs(3840, 2160), ((2560, 1440), (1920, 1080)));
+        assert_eq!(rungs(2560, 1600), ((1728, 1080), (1280, 800)));
+        assert_eq!(rungs(1366, 768), ((1366, 768), (1280, 720)));
+        // 바닥보다 작은 원본은 키우지 않는다 · 세로 그림은 가로 변이 짧은 변이다
+        assert_eq!(rungs(1280, 720), ((1280, 720), (1280, 720)));
+        assert_eq!(rungs(1080, 1920), ((1080, 1920), (720, 1280)));
+        assert_eq!(capture_frame_size(1, 1, 2, DEFAULT_BOX), (2, 2));
+        assert_eq!(capture_frame_size(0, 0, 2, DEFAULT_BOX), (2, 2));
+    }
+
+    #[test]
     fn the_software_size_cap_is_the_same_for_portrait_pictures() {
         // 세로 그림에는 상자를 돌려 댄다(긴 변 2560 · 짧은 변 1440). 가로 상자를 그대로 대던 때는 순서대로 1080×1440 · 960×1440 ·
         // 1296×1440 · 808×1440 이었다
@@ -247,9 +288,12 @@ mod windows_tests {
         assert_eq!(capture_frame_size(3840, 2160, 1, DEFAULT_BOX), (2560, 1440));
         assert_eq!(capture_frame_size(3840, 2160, 2, DEFAULT_BOX), (1920, 1080));
         assert_eq!(capture_frame_size(2560, 1600, 0, DEFAULT_BOX), (2560, 1600));
+        // 짧은 변은 단의 바닥(단 1 은 1080 · 단 2 는 720)까지만 줄인다
+        assert_eq!(capture_frame_size(2560, 1600, 1, DEFAULT_BOX), (1728, 1080));
+        assert_eq!(capture_frame_size(1366, 768, 2, DEFAULT_BOX), (1280, 720));
         // 짝수로 내린다
-        assert_eq!(capture_frame_size(2560, 1600, 1, DEFAULT_BOX), (1706, 1066));
-        assert_eq!(capture_frame_size(1366, 768, 2, DEFAULT_BOX), (682, 384));
+        assert_eq!(capture_frame_size(1366, 767, 0, DEFAULT_BOX), (1366, 766));
+        assert_eq!(capture_frame_size(1366, 767, 2, DEFAULT_BOX), (1282, 720));
         // 뷰어의 기본 상한 3840×2160 을 넘는 원본: 5K · 세로로 세운 4K · 32:9
         assert_eq!(capture_frame_size(5120, 2880, 0, DEFAULT_BOX), (3840, 2160));
         assert_eq!(capture_frame_size(2160, 3840, 0, DEFAULT_BOX), (1214, 2160));
@@ -335,6 +379,26 @@ mod windows_tests {
         }
         assert_eq!(checked, 60);
     }
+
+    #[test]
+    fn peak_boost_doubles_only_the_rung_zero_cap_of_every_candidate() {
+        let boosted = |rung, boost| windows_capture_child_specs_for_source(&UHD_ON_ADAPTER_0, rung, DEFAULT_BOX).into_iter().map(|spec| capture_spec_with_peak_boost(spec, rung, boost)).map(|spec| (spec.encoder_name, spec.args.join(" "))).collect::<Vec<_>>();
+        assert_eq!(
+            boosted(0, true),
+            [
+                ("h264_mf", "--capture --source dxgi:0:0 --encoder mf-hw --size 3840x2160 --fps 60 --max-kbps 16000".to_string()),
+                ("openh264", "--capture --source dxgi:0:0 --encoder openh264 --size 2560x1440 --fps 30 --max-kbps 16000".to_string()),
+            ]
+        );
+        assert_eq!(boosted(0, false), lines(&UHD_ON_ADAPTER_0, 0, DEFAULT_BOX));
+        // boost 는 단 0 에서만 뜻이 있다
+        assert_eq!(boosted(1, true), lines(&UHD_ON_ADAPTER_0, 1, DEFAULT_BOX));
+        // 읽히지 않는 인자(테스트 대역)는 그대로 둔다
+        let stand_in = crate::capture_supervisor::CaptureChildSpec { encoder_name: "stand-in", args: vec!["--capture".into(), "--max-kbps".into()] };
+        assert_eq!(capture_spec_with_peak_boost(stand_in, 0, true).args, ["--capture", "--max-kbps"]);
+        let other = crate::capture_supervisor::CaptureChildSpec { encoder_name: "stand-in", args: vec!["--sleep".into(), "5".into()] };
+        assert_eq!(capture_spec_with_peak_boost(other, 0, true).args, ["--sleep", "5"]);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -355,8 +419,8 @@ mod x11_tests {
         let spec = x11_capture_child_spec(RIGHT_FHD, 0, DEFAULT_BOX);
         assert_eq!(spec.encoder_name, "openh264");
         assert_eq!(spec.args.join(" "), "--capture --source x11:1920,0,1920x1080 --encoder openh264 --size 1920x1080 --fps 30 --max-kbps 8000");
-        // 단 1 · 2: 2/3 · 절반 크기, 단 2 는 15fps · 1.5M
-        assert_eq!(line(RIGHT_FHD, 1, DEFAULT_BOX), "--capture --source x11:1920,0,1920x1080 --encoder openh264 --size 1280x720 --fps 30 --max-kbps 4000");
+        // 단 1 · 2: 2/3 · 절반 크기(짧은 변은 1080 · 720 까지만 — 1080p 는 단 1 에서 그대로다), 단 2 는 15fps · 1.5M
+        assert_eq!(line(RIGHT_FHD, 1, DEFAULT_BOX), "--capture --source x11:1920,0,1920x1080 --encoder openh264 --size 1920x1080 --fps 30 --max-kbps 4000");
         assert_eq!(
             line(DesktopPixelRect { left: 0, top: 360, width: 2560, height: 1440 }, 2, DEFAULT_BOX),
             "--capture --source x11:0,360,2560x1440 --encoder openh264 --size 1280x720 --fps 15 --max-kbps 1500"
