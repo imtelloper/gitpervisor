@@ -9,12 +9,15 @@
 #     Forged           위조 요청 4가지가 거절되고 앱 · 설치본이 그대로인가(실기 3 · SU1~SU3 · K3) -ViaTask 필수
 #     SilentUpdate     앱이 하는 일을 흉내 내 N+1 로 조용히 업데이트(실기 1 · 2 · A1 · A3 · A8 · A9 · A11) -ViaTask 필수
 #     Imports          gitpervisor.exe 의 임포트 DLL 이 설치 폴더 · System32 에 다 있는가(SU11 · 실기 7)
+#     LaunchApp        사용자처럼 탐색기를 거쳐 앱을 띄운다(WebView2 디버깅 포트를 켠 채)              -ViaTask 필수
+#     RealButton       앱 설정 › 업데이트의 실제 [지금 업데이트하고 재시작] 버튼을 눌러 N+1 까지(실기 1 · 2 — 앱 쪽 흐름 전부)
+#                      LaunchApp 뒤에, -ViaTask 없이(승격된 세션에서 프로세스 · 권한 창을 지켜본다)
 #
 # PowerShell Direct 세션은 승격된 비대화형 세션이다. -ViaTask 는 대화형으로 로그온한 사용자(자동 로그온한 gpv)의 세션에서
 # RunLevel Limited 임시 예약 작업으로 같은 단계를 다시 띄워(= UAC 로 걸러진 토큰) 그 출력을 읽어 온다.
 # 이 파일은 사용자가 평소 쓰는 PC 에서 돌리지 않는다 — 작업을 실행 · 고치려 들고 설치 프로그램을 띄운다.
 param(
-    [ValidateSet('Env', 'TaskInfo', 'ProbeUnelevated', 'Forged', 'SilentUpdate', 'Imports')]
+    [ValidateSet('Env', 'TaskInfo', 'ProbeUnelevated', 'Forged', 'SilentUpdate', 'Imports', 'LaunchApp', 'RealButton', 'UacDecline', 'UacAccept')]
     [string]$Step,
     [switch]$ViaTask,
     [string]$Root = 'C:\gpv-test',
@@ -29,8 +32,10 @@ $TaskName = 'Gitpervisor Update'
 $ApplyFlag = '--gpv-apply-update'
 $AppIdentifier = 'com.greathoon.gitpervisor'
 $HelperWaitMs = 60000
+$CdpPort = 9222
 
-$script:ResultFile = $null
+# $ResultFile 은 param 이라 이미 스크립트 범위다 — 여기서 $script:ResultFile 을 비우면 -ViaTask 가 넘긴 경로가 지워져
+# 안쪽 실행이 다른 파일에 쓰고 바깥은 끝 표식을 영영 못 본다(2026-12-08 실기).
 
 if (-not ('GpvToken' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -65,7 +70,13 @@ public static class GpvToken {
 
 function Write-Fact([string]$Text) {
     Write-Host $Text
-    if ($script:ResultFile) { Add-Content -LiteralPath $script:ResultFile -Value $Text -Encoding ASCII }
+    if (-not $script:ResultFile) { return }
+    # -ViaTask 의 바깥쪽이 2초마다 이 파일을 읽는다 — 그 순간과 겹치면 쓰기가 "being used by another process" 로 실패해 단계가
+    # 통째로 끊긴다(2026-12-08 Server 2022, VM 넷을 같이 돌릴 때). 잠깐 기다렸다 다시 쓴다.
+    for ($try = 1; ; $try++) {
+        try { Add-Content -LiteralPath $script:ResultFile -Value $Text -Encoding ASCII -ErrorAction Stop; return }
+        catch [IO.IOException] { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
+    }
 }
 
 function Write-Verdict([bool]$Ok, [string]$Id, [string]$What, [string]$Evidence) {
@@ -322,7 +333,13 @@ function Invoke-StepTaskInfo {
     $isSid = $userId -match '^S-1-\d+(-\d+)+$'
     $display = $userId
     if ($isSid) { try { $display = (New-Object Security.Principal.SecurityIdentifier $userId).Translate([Security.Principal.NTAccount]).Value } catch { $display = '(unresolvable)' } }
-    Write-Verdict $isSid 'A9' 'COM Principal.UserId comes back as a SID (registrar compares it to the SID it registered)' "UserId=$userId account=$(ConvertTo-Ascii $display)"
+    # 판정이 아니라 사실로만 남긴다 — COM 은 주체를 계정 이름으로 돌려주고(2026-12-08 Win11 · 10 실기: "gpv") 등록기는 이제 이 값을
+    # 비교하지 않는다(설치할 때마다 다시 등록). 아래 ACE 비교는 SID 로 한다.
+    Write-Fact "INFO [A9] COM Principal.UserId=$userId isSid=$isSid account=$(ConvertTo-Ascii $display)"
+    $userSid = $userId
+    if (-not $isSid) { try { $userSid = (New-Object Security.Principal.NTAccount $userId).Translate([Security.Principal.SecurityIdentifier]).Value } catch { $userSid = '' } }
+    $xmlUserId = [string]([xml]$task.Xml).Task.Principals.Principal.UserId
+    Write-Verdict ($xmlUserId -eq $userSid -and $userSid) 'A9' 'IRegisteredTask.Xml keeps the principal as the SID' "xml UserId=$xmlUserId resolved=$userSid"
     Write-Fact "INFO principal: LogonType=$($def.Principal.LogonType) (3=InteractiveToken) RunLevel=$($def.Principal.RunLevel) (1=Highest)"
     Write-Verdict ($def.Principal.LogonType -eq 3 -and $def.Principal.RunLevel -eq 1) '5' 'principal is InteractiveToken + HighestAvailable' "LogonType=$($def.Principal.LogonType) RunLevel=$($def.Principal.RunLevel)"
 
@@ -332,11 +349,11 @@ function Invoke-StepTaskInfo {
     Write-Verdict ($sddl -match '^O:BA') 'A10' 'task owner is BUILTIN\Administrators (O:BA)' "sddl=$sddl"
     $raw = New-Object Security.AccessControl.RawSecurityDescriptor $sddl
     $writeBits = 0x2 -bor 0x4 -bor 0x10 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
-    $userAces = @($raw.DiscretionaryAcl | Where-Object { $_.SecurityIdentifier.Value -eq $userId })
+    $userAces = @($raw.DiscretionaryAcl | Where-Object { $_.SecurityIdentifier.Value -eq $userSid })
     $userMask = 0
     foreach ($a in $userAces) { $userMask = $userMask -bor $a.AccessMask }
     Write-Verdict ($userAces.Count -gt 0 -and ($userMask -band $writeBits) -eq 0) 'K11' 'the registering user has read/execute only on the task' ("userAces={0} mask=0x{1:X8}" -f $userAces.Count, $userMask)
-    $others = @($raw.DiscretionaryAcl | Where-Object { $_.SecurityIdentifier.Value -notin @($userId, 'S-1-5-32-544', 'S-1-5-18') })
+    $others = @($raw.DiscretionaryAcl | Where-Object { $_.SecurityIdentifier.Value -notin @($userSid, 'S-1-5-32-544', 'S-1-5-18') })
     Write-Verdict ($others.Count -eq 0) 'K11' 'no ACE for anyone other than Administrators, SYSTEM, the user' "others=$(($others | ForEach-Object { $_.SecurityIdentifier.Value }) -join ',')"
 
     [xml]$x = $task.Xml
@@ -544,7 +561,9 @@ function Invoke-StepSilentUpdate {
         $e = Get-ProcessElevation $relaunched.Id
         Write-Verdict (-not $e.Elevated) '2/A3' 'relaunched gitpervisor.exe runs with a non-elevated token' "pid=$($relaunched.Id) elevated=$([int]$e.Elevated) elevationType=$($e.Type) session=$($relaunched.SessionId)"
         $priority = [string]$relaunched.PriorityClass
-        Write-Verdict ($priority -eq 'Normal') '5' 'relaunched app priority class is Normal' "PriorityClass=$priority"
+        # 재는 것은 "작업의 낮은 우선순위를 물려받지 않았다"다. 앱은 뜬 뒤 스스로 AboveNormal 로 올린다(process_priority.rs) —
+        # 그 스윕이 먼저 돌면 AboveNormal 로 보인다(2026-12-08 Win11).
+        Write-Verdict ($priority -in 'Normal', 'AboveNormal') '5' 'relaunched app priority class is not below Normal (the app raises itself to AboveNormal)' "PriorityClass=$priority"
     } else {
         Write-Verdict $false '2/A3' 'NSIS /R relaunched gitpervisor.exe within 120s' 'no new process (explorer missing? see Env)'
     }
@@ -554,7 +573,7 @@ function Invoke-StepSilentUpdate {
         [xml]$x = $xmlAfter
         $command = [string]@($x.Task.Actions.Exec)[0].Command
         Write-Verdict ($command.Trim('"') -ieq $exe) '5' 'update task still registered after the update, action = install path' "command=$command"
-        Write-Fact "INFO [A8/A9] task XML $(if ($xmlAfter -eq $xmlBefore) { 'UNCHANGED (registrar saw the same content and skipped)' } else { 'CHANGED (registrar re-registered -- check A9 UserId format in TaskInfo)' })"
+        Write-Fact "INFO [A8] task XML after the update (the install hook registers it again every time): $(if ($xmlAfter -eq $xmlBefore) { 'same text' } else { 'text changed' })"
     } catch {
         Write-Verdict $false '5' 'update task still registered after the update' "hr=$(Get-HResult $_)"
     }
@@ -630,26 +649,274 @@ function Get-PeImports([string]$Path) {
 function Invoke-StepImports([string]$Exe = (Get-InstalledExe)) {
     $dir = Split-Path -Parent $Exe
     $system32 = [Environment]::SystemDirectory
-    $missing = @()
-    $imports = @(Get-PeImports $Exe)
-    foreach ($i in $imports) {
-        $where = if ($i.Name -match '^(api|ext)-ms-') { 'apiset (resolved by the loader)' }
-        elseif (Test-Path -LiteralPath (Join-Path $dir $i.Name)) { 'install-dir' }
-        elseif (Test-Path -LiteralPath (Join-Path $system32 $i.Name)) { 'system32' }
-        else { 'MISSING'; $missing += "$($i.Name) ($($i.Kind))" }
-        Write-Fact "INFO [SU11] $($i.Kind) $($i.Name): $where"
+    # 본체만 보지 않는다 — 원격 보조 exe 둘이 VCRUNTIME140.dll 을 요구해 깨끗한 Windows 에서 뜨지 못했다(2026-12-08).
+    foreach ($file in @(Get-ChildItem -LiteralPath $dir -Filter 'gitpervisor*.exe' | ForEach-Object FullName)) {
+        $missing = @()
+        $imports = @(Get-PeImports $file)
+        foreach ($i in $imports) {
+            $where = if ($i.Name -match '^(api|ext)-ms-') { 'apiset (resolved by the loader)' }
+            elseif (Test-Path -LiteralPath (Join-Path $dir $i.Name)) { 'install-dir' }
+            elseif (Test-Path -LiteralPath (Join-Path $system32 $i.Name)) { 'system32' }
+            else { 'MISSING'; $missing += "$($i.Name) ($($i.Kind))" }
+            Write-Fact "INFO [SU11] $(Split-Path -Leaf $file) $($i.Kind) $($i.Name): $where"
+        }
+        Write-Verdict ($missing.Count -eq 0) 'SU11/7' "every imported DLL of $file is in its folder or System32" "imports=$($imports.Count) missing=$(if ($missing) { $missing -join ', ' } else { 'none' })"
     }
-    Write-Verdict ($missing.Count -eq 0) 'SU11/7' "every imported DLL of $Exe is in its folder or System32" "imports=$($imports.Count) missing=$(if ($missing) { $missing -join ', ' } else { 'none' })"
+}
+
+# 앱 본창(Tauri 창 라벨 main)에서 JS 식(프라미스)을 평가한다 — WebView2 디버깅 포트(LaunchApp 이 켠다)에 CDP 로 붙는다.
+function Invoke-AppCdp([string]$Expression, [int]$TimeoutSec = 10) {
+    # PS 5.1 의 Invoke-RestMethod 는 JSON 배열을 객체 하나로 내보낸다 — 괄호로 받아 풀어야 요소별로 걸러진다.
+    $pages = @((Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json" -TimeoutSec 3) | ForEach-Object { $_ } | Where-Object { $_.type -eq 'page' })
+    foreach ($page in $pages) {
+        $ws = New-Object Net.WebSockets.ClientWebSocket
+        $ct = [Threading.CancellationToken]::None
+        try {
+            if (-not $ws.ConnectAsync([Uri]$page.webSocketDebuggerUrl, $ct).Wait(3000)) { continue }
+            # 풀 창(float-pool-N)도 같은 주소 · 제목이라 라벨로 가린다.
+            $wrapped = "(async () => { if (window.__TAURI_INTERNALS__.metadata.currentWindow.label !== 'main') return '__NOT_MAIN__'; return await ($Expression); })()"
+            $msg = @{ id = 1; method = 'Runtime.evaluate'; params = @{ expression = $wrapped; awaitPromise = $true; returnByValue = $true } } | ConvertTo-Json -Depth 5 -Compress
+            $bytes = [Text.Encoding]::UTF8.GetBytes($msg)
+            $ws.SendAsync((New-Object ArraySegment[byte] (, $bytes)), 'Text', $true, $ct).Wait()
+            $buf = New-Object byte[] 65536
+            $ms = New-Object IO.MemoryStream
+            $deadline = (Get-Date).AddSeconds($TimeoutSec)
+            while ($true) {
+                $t = $ws.ReceiveAsync((New-Object ArraySegment[byte] (, $buf)), $ct)
+                if (-not $t.Wait([int][Math]::Max(1, ($deadline - (Get-Date)).TotalMilliseconds))) { throw "no CDP answer within ${TimeoutSec}s" }
+                $ms.Write($buf, 0, $t.Result.Count)
+                if (-not $t.Result.EndOfMessage) { continue }
+                $o = [Text.Encoding]::UTF8.GetString($ms.ToArray()) | ConvertFrom-Json
+                $ms.SetLength(0)
+                if ($o.id -eq 1) { break }
+            }
+            if ($o.result.exceptionDetails) { throw "JS exception: $($o.result.exceptionDetails.exception.description)" }
+            $v = [string]$o.result.result.value
+            if ($v -ne '__NOT_MAIN__') { return $v }
+        } finally { $ws.Dispose() }
+    }
+    throw "main window not reachable on port $CdpPort"
+}
+
+function Invoke-StepLaunchApp {
+    if (-not (Test-UnelevatedContext 'LaunchApp')) { return }
+    $exe = Get-InstalledExe
+    foreach ($p in Get-AppProcesses) { Stop-Process -Id $p.Id -Force }
+    # 사용자 환경 변수로 켠다: setx 가 탐색기에 새 환경을 알리므로, 탐색기를 거쳐 뜨는 앱(지금 것 · 업데이트 뒤 NSIS 가
+    # 다시 켠 것) 모두에 디버깅 포트가 열린다. 프로세스 환경으로만 주면 다시 켜진 앱은 들여다볼 수 없다.
+    $null = Invoke-Native (Join-Path ([Environment]::SystemDirectory) 'setx.exe') "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS --remote-debugging-port=$CdpPort"
+    Start-Sleep -Seconds 2
+    Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList "`"$exe`""
+    $state = ''
+    $deadline = (Get-Date).AddSeconds(90)
+    while ((Get-Date) -lt $deadline) {
+        try { $state = Invoke-AppCdp 'Promise.resolve(document.readyState)' 3 } catch { $state = "not yet: $(ConvertTo-Ascii $_.Exception.Message 80)" }
+        if ($state -eq 'complete') { break }
+        Start-Sleep -Seconds 2
+    }
+    foreach ($p in Get-CimInstance Win32_Process -Filter "Name='gitpervisor.exe'") {
+        $parent = (Get-Process -Id $p.ParentProcessId -ErrorAction SilentlyContinue).ProcessName
+        Write-Fact "INFO app pid=$($p.ProcessId) session=$($p.SessionId) parent=$parent version=$(Get-ExeVersion $p.ExecutablePath)"
+    }
+    Write-Verdict ($state -eq 'complete') 'RB' "app started through explorer answers on the WebView2 debugging port $CdpPort" "readyState=$state"
+}
+
+# 화면 언어는 OS 를 따른다 — 영어 · 한국어 문구 둘 다 본다(src/i18n/text-settings.ts 의 installNow · silentNote, text-shell.ts 의 settingsTitle).
+# 시작 때의 자동 확인이 새 판을 찾을 때까지 기다리며 설정 › 업데이트를 연다.
+$UiOpenUpdates = @'
+(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const byText = (re) => [...document.querySelectorAll("button")].find((b) => re.test(b.innerText.trim()));
+  const install = /^(Update now and restart|지금 업데이트하고 재시작)$/;
+  const nav = /^(Updates|업데이트)$/;
+  for (let i = 0; i < 90 && !byText(install); i++) {
+    if (byText(nav)) byText(nav).click();
+    else {
+      const settings = [...document.querySelectorAll("button[title]")].find((b) => /^(Settings|설정)$/.test(b.title));
+      if (settings) settings.click();
+    }
+    await sleep(1000);
+  }
+  const lines = document.body.innerText.split("\n").map((l) => l.trim());
+  return JSON.stringify({
+    button: !!byText(install),
+    lang: document.documentElement.lang,
+    versions: lines.filter((l) => /^v\d+\.\d+\.\d+/.test(l)),
+    silentNote: lines.some((l) => /without a permission prompt|권한 창 없이/.test(l)),
+    uacNote: lines.some((l) => /\(UAC\)/.test(l)),
+  });
+})()
+'@
+$UiClickInstall = @'
+(async () => {
+  const b = [...document.querySelectorAll("button")].find((x) => /^(Update now and restart|지금 업데이트하고 재시작)$/.test(x.innerText.trim()));
+  if (!b) return "no button";
+  b.click();
+  return "clicked";
+})()
+'@
+$UiProgress = 'Promise.resolve(document.body.innerText.split("\n").map((l) => l.trim()).filter((l) => l.length < 60 && /\d+\s*%$|installer|설치 프로그램/.test(l) && !/RAM|CPU|GPU|SSD/.test(l)).slice(-1).join(""))'
+
+$UiRemoteStatus = 'window.__TAURI_INTERNALS__.invoke("remote_host_status").then((s) => JSON.stringify({ enabled: s.enabled, listening: s.listening, error: s.error, unavailable: s.unavailableReason })).catch((e) => JSON.stringify({ failed: JSON.stringify(e) }))'
+
+# 원격 수신 상태 — 앱이 답한 것과 호스트 net 자식 프로세스. 밖에서 실제로 접속해 보지는 않는다(뷰어가 없다): 수신 대기까지만 잰다.
+# $WaitSec: 켜지기를 그만큼 기다린다 — 호스트 net 이 뜬 뒤 릴레이에 붙어 listening 이 되기까지 몇 초가 걸리고 VM 여럿을 같이
+# 돌리면 더 걸린다(2026-12-08 Server 2025: 6초 뒤 enabled=True listening=False, 다음 단계에서는 True).
+function Get-RemoteReception([int]$WaitSec = 0) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $s = try { Invoke-AppCdp $UiRemoteStatus 30 | ConvertFrom-Json } catch { [pscustomobject]@{ failed = (ConvertTo-Ascii $_.Exception.Message 80) } }
+        $net = @(Get-Process -Name 'gitpervisor-remote-net' -ErrorAction SilentlyContinue).Count
+        $on = [bool]($s.enabled -and $s.listening -and $net -ge 1)
+        if (-not $on -and $sw.Elapsed.TotalSeconds -lt $WaitSec) { Start-Sleep -Seconds 2 }
+    } while (-not $on -and $sw.Elapsed.TotalSeconds -lt $WaitSec)
+    [pscustomobject]@{
+        On   = $on
+        Text = "enabled=$($s.enabled) listening=$($s.listening) netProcesses=$net after=$([int]$sw.Elapsed.TotalSeconds)s error=$(ConvertTo-Ascii ([string]$s.error) 100) unavailable=$(ConvertTo-Ascii ([string]$s.unavailable) 100) $($s.failed)"
+    }
+}
+
+# 원격 수신을 켠 채 업데이트한다(사고가 난 조건) — 호스트 net 자식이 도는 중에 설치가 그 exe 들을 바꾸고, 다시 켜진 앱이
+# 수신을 되살리는지 본다. 켜졌는지를 돌려준다.
+function Enable-RemoteReception {
+    $on = 'window.__TAURI_INTERNALS__.invoke("remote_host_config_set", { patch: { enabled: true } }).then(() => "ok").catch((e) => "refused " + JSON.stringify(e))'
+    Write-Fact "INFO remote host: turn on -> $(ConvertTo-Ascii (Invoke-AppCdp $on 30) 160)"
+    $r = Get-RemoteReception 45
+    Write-Verdict $r.On '2' 'remote reception turns on before the update (enabled, listening, host net child running)' $r.Text
+    return $r.On
+}
+
+# 작업이 없는 PC(설계 §4.2)에서 권한 창을 거절한다 — 사고가 난 자리다: 창이 떠 있는 동안에도, 거절한 뒤에도 앱과 원격 수신이
+# 그대로여야 한다. 거절 키(Esc)는 호스트가 VM 키보드로 보낸다(vm-run-all.ps1) — 보안 데스크톱의 창은 VM 안에서 누를 수 없다.
+function Invoke-StepUacDecline {
+    $exe = Get-InstalledExe
+    $before = Get-ExeVersion $exe
+    $oldPids = @(Get-AppProcesses | ForEach-Object { $_.Id })
+    if ($oldPids.Count -eq 0) { throw 'app is not running -- run -Step LaunchApp -ViaTask first' }
+    $ui = Invoke-AppCdp $UiOpenUpdates 120 | ConvertFrom-Json
+    Write-Verdict ($ui.button -and $ui.uacNote -and -not $ui.silentNote) '4' 'with the task deleted the app offers the update and says a UAC prompt will appear' "button=$($ui.button) silentNote=$($ui.silentNote) uacNote=$($ui.uacNote) lang=$($ui.lang)"
+    if (-not $ui.button) { return }
+    $remoteWasOn = Enable-RemoteReception
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Write-Fact "INFO click: $(Invoke-AppCdp $UiClickInstall)"
+    while ($sw.Elapsed.TotalSeconds -lt 120 -and -not (Get-Process -Name consent -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 300 }
+    $seen = [bool](Get-Process -Name consent -ErrorAction SilentlyContinue)
+    Write-Verdict $seen '4' 'UAC prompt appeared after the click (consent.exe)' ('after={0:N1}s' -f $sw.Elapsed.TotalSeconds)
+    if (-not $seen) { return }
+
+    $during = Get-RemoteReception
+    $alive = @(Get-AppProcesses | Where-Object { $_.Id -in $oldPids }).Count
+    Write-Verdict ($alive -eq $oldPids.Count -and (-not $remoteWasOn -or $during.On)) '4/U1' 'while the UAC prompt is up the app and remote reception keep running' "appAlive=$alive/$($oldPids.Count) remote: $($during.Text)"
+
+    while ($sw.Elapsed.TotalSeconds -lt 240 -and (Get-Process -Name consent -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 300 }
+    $gone = -not (Get-Process -Name consent -ErrorAction SilentlyContinue)
+    Write-Verdict $gone '4' 'UAC prompt was declined from the VM keyboard' ('gone after={0:N1}s' -f $sw.Elapsed.TotalSeconds)
+    if (-not $gone) { return }
+
+    $back = Invoke-AppCdp @'
+(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let toast = false;
+  let button = false;
+  for (let i = 0; i < 20 && !(button && toast); i++) {
+    const text = document.body.innerText;
+    toast = toast || /Update cancelled|업데이트가 취소됐습니다/.test(text);
+    button = [...document.querySelectorAll("button")].some((b) => /^(Update now and restart|지금 업데이트하고 재시작)$/.test(b.innerText.trim()));
+    await sleep(250);
+  }
+  return JSON.stringify({ toast, button });
+})()
+'@ 30 | ConvertFrom-Json
+    $alive = @(Get-AppProcesses | Where-Object { $_.Id -in $oldPids }).Count
+    $setup = @(Get-Process -Name 'Gitpervisor-update-setup' -ErrorAction SilentlyContinue).Count
+    Write-Verdict ($alive -eq $oldPids.Count -and (Get-ExeVersion $exe) -eq $before -and $setup -eq 0) '4/A5' 'after declining: same app process, installed exe unchanged, no installer running' "appAlive=$alive/$($oldPids.Count) version=$(Get-ExeVersion $exe) setup=$setup"
+    Write-Verdict ($back.button -and $back.toast) '4/A5' 'after declining the app says the update was cancelled and offers the button again' "button=$($back.button) cancelToast=$($back.toast)"
+    if ($remoteWasOn) {
+        $after = Get-RemoteReception
+        Write-Verdict $after.On '4' 'remote reception is still on after declining' $after.Text
+    }
+}
+
+function Invoke-StepRealButton([switch]$ExpectUac) {
+    $exe = Get-InstalledExe
+    $before = Get-ExeVersion $exe
+    $latest = Get-LatestRelease
+    if ($latest.Version -le $before) { throw "latest.json ($($latest.Version)) is not newer than installed ($before)" }
+    $oldPids = @(Get-AppProcesses | ForEach-Object { $_.Id })
+    if ($oldPids.Count -eq 0) { throw 'app is not running -- run -Step LaunchApp -ViaTask first' }
+    Write-Fact "INFO installed=$before latest.json=$($latest.Version) app pids=$($oldPids -join ',')"
+
+    $ui = Invoke-AppCdp $UiOpenUpdates 120 | ConvertFrom-Json
+    Write-Verdict $ui.button 'RB' 'settings > updates offers the install button for N+1' "lang=$($ui.lang) versions=$($ui.versions -join '>')"
+    if ($ExpectUac) {
+        Write-Verdict ($ui.uacNote -and -not $ui.silentNote) '4' 'the note under the button says a UAC prompt will appear (the task is missing)' "silentNote=$($ui.silentNote) uacNote=$($ui.uacNote)"
+    } else {
+        Write-Verdict ($ui.silentNote -and -not $ui.uacNote) 'RB' 'the note under the button says no permission prompt (silent path detected by the app)' "silentNote=$($ui.silentNote) uacNote=$($ui.uacNote)"
+    }
+    if (-not $ui.button) { return }
+    $remoteWasOn = Enable-RemoteReception
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Write-Fact "INFO click: $(Invoke-AppCdp $UiClickInstall)"
+    $last = ''
+    $consentSeen = $false
+    $newPid = $null
+    $stableSince = $null
+    $now = $before
+    while ($sw.Elapsed.TotalSeconds -lt 300) {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='gitpervisor.exe'")
+        $apps = @($procs | ForEach-Object { if ($_.CommandLine -match '--gpv-\S+') { "$($_.ProcessId)[$($Matches[0])]" } else { "$($_.ProcessId)" } })
+        $setup = @(Get-Process -Name 'Gitpervisor-update-setup' -ErrorAction SilentlyContinue).Count
+        $consent = @(Get-Process -Name consent -ErrorAction SilentlyContinue).Count
+        if ($consent) { $consentSeen = $true }
+        try { $now = Get-ExeVersion $exe } catch {
+            # NSIS 가 exe 를 덮어쓰는 동안은 버전을 못 읽는다 — 다음 회차에 다시 본다.
+        }
+        $task = try { (Get-UpdateTask).State } catch { 'err' }
+        $shown = try { Invoke-AppCdp $UiProgress 3 } catch { '(no page)' }
+        $line = "apps=$($apps -join ',') setup=$setup consent=$consent exe=$now task=$task ui=[$(ConvertTo-Ascii $shown 60)]"
+        if ($line -ne $last) { Write-Fact ('INFO {0,6:N1}s {1}' -f $sw.Elapsed.TotalSeconds, $line); $last = $line }
+        $fresh = @($procs | Where-Object { $_.ProcessId -notin $oldPids -and $_.CommandLine -notmatch '--gpv-' })
+        if ($fresh -and $now -eq $latest.Version -and $setup -eq 0) {
+            if (-not $stableSince) { $stableSince = $sw.Elapsed.TotalSeconds; $newPid = $fresh[0].ProcessId }
+            elseif ($sw.Elapsed.TotalSeconds - $stableSince -gt 12) { break }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Verdict ($now -eq $latest.Version) '1' 'installed gitpervisor.exe is now N+1 after the real button' "version=$now expected=$($latest.Version)"
+    if ($ExpectUac) {
+        Write-Verdict $consentSeen '4' 'UAC prompt appeared and was approved from the VM keyboard (consent.exe ran)' "consentSeen=$consentSeen"
+    } else {
+        Write-Verdict (-not $consentSeen) '1' 'no UAC prompt appeared (consent.exe never ran)' "consentSeen=$consentSeen"
+    }
+    if ($newPid) {
+        $e = Get-ProcessElevation $newPid
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$newPid"
+        Write-Verdict (-not $e.Elevated) '2/A3' 'relaunched gitpervisor.exe runs with a non-elevated token' ("pid=$newPid elevated=$([int]$e.Elevated) elevationType=$($e.Type) session=$($p.SessionId) after={0:N0}s" -f $stableSince)
+        $reported = try { Invoke-AppCdp 'window.__TAURI_INTERNALS__.invoke("plugin:app|version")' 30 } catch { "cdp: $(ConvertTo-Ascii $_.Exception.Message 80)" }
+        $reportedOk = $reported -match '^\d+\.\d+\.\d+$' -and (ConvertTo-Version4 $reported) -eq $latest.Version
+        Write-Verdict $reportedOk 'RB' 'relaunched app answers and reports the new version' "reported=$reported"
+        if ($remoteWasOn) {
+            $remoteAfter = Get-RemoteReception 60
+            Write-Verdict $remoteAfter.On '2' 'remote reception is back after the update (enabled, listening, host net child running)' $remoteAfter.Text
+        }
+    } else {
+        Write-Verdict $false '2/A3' 'app was relaunched within 300s' 'no new gitpervisor.exe process'
+    }
+    Write-Fact "INFO result.json: $(Get-Content -LiteralPath (Get-ResultPath) -ErrorAction SilentlyContinue)"
+    # 권한 창 경로에서 설치가 안 됐으면 작업이 없다(지우고 시작했다) — 그 사실을 줄로 남기고 끝낸다.
+    Write-Fact "INFO task: $(try { "state=$((Get-UpdateTask).State) lastResult=$((Get-UpdateTask).LastTaskResult)" } catch { "not registered ($(ConvertTo-Ascii $_.Exception.Message 80))" })"
 }
 
 # ─────────────────────────────── 진입 ───────────────────────────────
 
 # 점 소싱(`. .\vm-checks.ps1`)하면 함수만 올리고 끝난다 — 순수한 부분(PE 파싱 · 토큰 · 요청 쓰기)을 VM 밖에서 시험할 때 쓴다.
 if ($MyInvocation.InvocationName -eq '.') { return }
-if (-not $Step) { throw 'usage: vm-checks.ps1 -Step Env|TaskInfo|ProbeUnelevated|Forged|SilentUpdate|Imports [-ViaTask]' }
+if (-not $Step) { throw 'usage: vm-checks.ps1 -Step Env|TaskInfo|ProbeUnelevated|Forged|SilentUpdate|Imports|LaunchApp|RealButton|UacDecline|UacAccept [-ViaTask]' }
 # 작업을 고치려 들고 설치 프로그램을 띄우는 단계는 vm-create.ps1 이 만든 VM(컴퓨터 이름 GPV-*)에서만 돈다 —
 # 평소 쓰는 PC 에서 실수로 돌리면 그 PC 의 설치본과 예약 작업을 건드린다.
-if ($Step -in 'ProbeUnelevated', 'Forged', 'SilentUpdate' -and $env:COMPUTERNAME -notlike 'GPV-*') {
+if ($Step -in 'ProbeUnelevated', 'Forged', 'SilentUpdate', 'LaunchApp', 'RealButton', 'UacDecline', 'UacAccept' -and $env:COMPUTERNAME -notlike 'GPV-*') {
     throw "refusing -Step $Step on $env:COMPUTERNAME: this step only runs inside a test VM (computer name GPV-*)"
 }
 if ($ViaTask) { Invoke-ViaLimitedTask; return }
@@ -669,6 +936,10 @@ try {
         'Forged' { Invoke-StepForged }
         'SilentUpdate' { Invoke-StepSilentUpdate }
         'Imports' { Invoke-StepImports }
+        'LaunchApp' { Invoke-StepLaunchApp }
+        'RealButton' { Invoke-StepRealButton }
+        'UacDecline' { Invoke-StepUacDecline }
+        'UacAccept' { Invoke-StepRealButton -ExpectUac }
     }
 } catch {
     Write-Fact "ERROR [$Step] $(ConvertTo-Ascii $_.Exception.Message 400) at line $($_.InvocationInfo.ScriptLineNumber)"

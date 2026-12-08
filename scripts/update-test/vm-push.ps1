@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('win11', 'win10', 'srv2022', 'srv2025')]
     [string]$Os,
-    [string]$Www = 'F:\gpv-update-test\www'
+    [string]$Www = 'F:\gpv-update-test\www',
+    [string]$VmRoot = 'C:\gpv-vm'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,8 +52,21 @@ while ($listener.IsListening) {
 }
 '@
 
+# Copy-Item -ToSession 은 원본 파일의 대체 데이터 스트림을 훑는다 — 스트림이 없는 exFAT(F:)에서는 그 호출이
+# "The parameter is incorrect"(Win32Exception)로 실패한다(2026-12-08 실기). NTFS 에 한 번 내려놓고 거기서 보낸다.
+$stage = Join-Path $VmRoot "$Os\push"
+if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'www') | Out-Null
+Copy-Item -Path (Join-Path $Www '*') -Destination (Join-Path $stage 'www') -Recurse -Force
+Copy-Item -LiteralPath $checks -Destination $stage -Force
+
 $session = New-PSSession -VMName $vmName -Credential $cred
 try {
+    # OOBE 가 덜 끝났으면 대화형 사용자가 defaultuser0 다 — 조용한 경로는 gpv 의 대화형 세션이 있어야 돈다.
+    $interactive = Invoke-Command -Session $session -ScriptBlock { (Get-CimInstance Win32_ComputerSystem).UserName }
+    Write-Host "interactive user: $interactive"
+    if ($interactive -notlike '*\gpv') { Write-Warning "interactive user is not gpv -- look at the VM (vmconnect localhost $vmName) before running the checks" }
+
     Invoke-Command -Session $session -ScriptBlock {
         foreach ($d in 'C:\gpv-test', 'C:\gpv-test\www', 'C:\gpv-test\results') { New-Item -ItemType Directory -Force -Path $d | Out-Null }
         # -ViaTask 의 일반 권한 프로세스가 결과를 써야 한다.
@@ -61,8 +75,8 @@ try {
         Set-ExecutionPolicy -Scope LocalMachine -ExecutionPolicy RemoteSigned -Force
     }
     Write-Host "copying $Www -> ${vmName}:C:\gpv-test\www"
-    Copy-Item -ToSession $session -Path (Join-Path $Www '*') -Destination 'C:\gpv-test\www' -Recurse -Force
-    Copy-Item -ToSession $session -LiteralPath $checks -Destination 'C:\gpv-test\vm-checks.ps1' -Force
+    Copy-Item -ToSession $session -Path (Join-Path $stage 'www\*') -Destination 'C:\gpv-test\www' -Recurse -Force
+    Copy-Item -ToSession $session -LiteralPath (Join-Path $stage 'vm-checks.ps1') -Destination 'C:\gpv-test\vm-checks.ps1' -Force
 
     Invoke-Command -Session $session -ArgumentList $serverScript -ScriptBlock {
         param($serverScript)

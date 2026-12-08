@@ -1,7 +1,8 @@
 ﻿# 권한 창 없는 Windows 업데이트(DOCS/windows-silent-update-design.md §10 실기)를 격리된 Hyper-V VM 에서 재기 위한 VM 을 만든다.
 # 사용자가 평소 쓰는 PC 의 설치본에서는 재지 않는다(설계서 §10) — 이 스크립트는 VM 만 만들고 지운다.
 #
-# 전체 순서(호스트는 전부 "관리자" Windows PowerShell 5.1):
+# 전체 순서(호스트는 전부 Windows PowerShell 5.1 — 관리자 권한이거나 Hyper-V Administrators 그룹 계정.
+# 그룹은 관리자 PowerShell 에서 한 번: Add-LocalGroupMember -SID S-1-5-32-578 -Member $env:USERNAME → 로그아웃 뒤 다시 로그인):
 #   0) Hyper-V 켜기(한 번):  Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All   → 재부팅
 #   1) VM 만들기(무인 설치, 30~60분):
 #        powershell -ExecutionPolicy Bypass -File F:\gitpervisor\scripts\update-test\vm-create.ps1 -Os win11
@@ -51,7 +52,9 @@ function Get-VmComputerName([string]$Os) { "GPV-$($Os.ToUpperInvariant())" }
 # 인덱스 순서를 믿지 않고 실제 이름에서 고른다.
 function Select-InstallImageName([string]$Os, [string[]]$Names) {
     if ($Os -like 'srv*') {
-        $picked = @($Names | Where-Object { $_ -match 'Standard' -and $_ -match 'Desktop Experience' })
+        # WIM 의 NAME 은 "Windows Server 2022 SERVERSTANDARD"(데스크톱 포함) · "...SERVERSTANDARDCORE" 꼴이다 —
+        # "(Desktop Experience)" 는 DISPLAYNAME 에만 있고, 무인 설치의 /IMAGE/NAME 은 NAME 과 맞춘다.
+        $picked = @($Names | Where-Object { $_ -match 'SERVERSTANDARD$' })
     } elseif ($Names.Count -eq 1) {
         $picked = @($Names)
     } else {
@@ -78,8 +81,11 @@ function New-AutounattendXml([string]$Os, [string]$ImageName) {
     if ($isServer) {
         # Server 는 암호 복잡성 정책이 켜져 있고, 그 규칙은 "계정 이름(3자 이상)을 포함한 암호"를 거절한다 — gpv-test-1 은 gpv 를
         # 포함하므로 그대로면 oobeSystem 의 계정 만들기가 실패한다. 계정이 만들어지기 전(specialize)에 이 VM 에서만 끈다.
-        $commands += 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "secedit /export /cfg C:\Windows\Temp\gpv-sec.inf /areas SECURITYPOLICY; (Get-Content C:\Windows\Temp\gpv-sec.inf) -replace ''PasswordComplexity\s*=\s*1'',''PasswordComplexity = 0'' | Set-Content -Encoding Unicode C:\Windows\Temp\gpv-sec.inf; secedit /configure /db C:\Windows\Temp\gpv-sec.sdb /cfg C:\Windows\Temp\gpv-sec.inf /areas SECURITYPOLICY"'
+        $commands += 'powershell.exe -NoProfile -Command "cd C:\Windows\Temp; secedit /export /cfg s.inf; (gc s.inf) -replace ''Complexity\s*=\s*1'',''Complexity = 0'' | sc -Encoding Unicode s.inf; secedit /configure /db s.sdb /cfg s.inf /areas SECURITYPOLICY"'
     }
+    # RunSynchronousCommand 의 Path 는 259자까지다 — 넘으면 Setup 이 "answer file is invalid (specialize)" 창에서 멈춘다(2026-12-08 Server 2022).
+    $tooLong = @($commands | Where-Object { $_.Length -gt 259 })
+    if ($tooLong.Count) { throw "unattend command longer than 259 characters: $($tooLong[0])" }
     $deployment = ''
     if ($commands.Count -gt 0) {
         $items = for ($i = 0; $i -lt $commands.Count; $i++) {
@@ -224,15 +230,36 @@ public static class GpvIsoWriter {
     [GpvIsoWriter]::Save($result.ImageStream, $IsoPath)
 }
 
+# Get-WindowsImage(DISM)는 관리자 권한을 요구한다 — WIM 머리(오프셋 72: XML 크기 7바이트+플래그, 80: 위치)가 가리키는
+# 압축 안 된 UTF-16 XML 을 직접 읽으면 Hyper-V Administrators 그룹 계정만으로 끝까지 돈다.
+function Get-WimImageNames([string]$WimPath) {
+    $fs = [IO.File]::OpenRead($WimPath)
+    try {
+        $h = New-Object byte[] 96
+        if ($fs.Read($h, 0, 96) -ne 96 -or [Text.Encoding]::ASCII.GetString($h, 0, 5) -ne 'MSWIM') { throw "not a WIM file: $WimPath" }
+        $size = [BitConverter]::ToInt64($h, 72) -band 0x00FFFFFFFFFFFFFF
+        $buf = New-Object byte[] $size
+        $null = $fs.Seek([BitConverter]::ToInt64($h, 80), 'Begin')
+        $got = 0
+        while ($got -lt $size) {
+            $n = $fs.Read($buf, $got, $size - $got)
+            if ($n -le 0) { throw "truncated WIM XML in $WimPath" }
+            $got += $n
+        }
+    } finally { $fs.Dispose() }
+    $xml = [xml]([Text.Encoding]::Unicode.GetString($buf).TrimStart([char]0xFEFF))
+    @($xml.WIM.IMAGE | ForEach-Object { $_.NAME })
+}
+
 function Get-InstallImageNames([string]$IsoPath) {
     $mounted = Mount-DiskImage -ImagePath $IsoPath -PassThru
     try {
         $letter = ($mounted | Get-Volume).DriveLetter
         $wim = @("${letter}:\sources\install.wim", "${letter}:\sources\install.esd") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
         if (-not $wim) { throw "no sources\install.wim or install.esd in $IsoPath" }
-        $images = @(Get-WindowsImage -ImagePath $wim)
-        foreach ($i in $images) { Write-Host ("  image {0}: {1}" -f $i.ImageIndex, $i.ImageName) }
-        @($images | ForEach-Object { $_.ImageName })
+        $names = @(Get-WimImageNames $wim)
+        foreach ($n in $names) { Write-Host "  image: $n" }
+        $names
     } finally {
         Dismount-DiskImage -ImagePath $IsoPath | Out-Null
     }
@@ -255,10 +282,11 @@ function Send-EnterKeys([string]$VmName, [int]$Count) {
 
 function Invoke-Main {
     if (-not $Os) { throw 'usage: vm-create.ps1 -Os win11|win10|srv2022|srv2025 [-Remove]' }
-    $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-    if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'run this from an elevated (Administrator) PowerShell' }
     if (-not (Get-Command New-VM -ErrorAction SilentlyContinue)) {
         throw 'Hyper-V PowerShell module not found. Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All, then reboot.'
+    }
+    try { $null = Get-VMHost } catch {
+        throw "no Hyper-V access ($($_.Exception.Message)). Run elevated, or add this account to the Hyper-V Administrators group and sign in again."
     }
 
     $vmName = "gpv-$Os"
@@ -352,9 +380,10 @@ function Invoke-Main {
     $logonDeadline = (Get-Date).AddMinutes(10)
     while ($true) {
         $user = Invoke-Command -VMName $vmName -Credential $cred -ScriptBlock { (Get-CimInstance Win32_ComputerSystem).UserName }
-        if ($user) { Write-Host "interactive user: $user"; break }
-        if ((Get-Date) -gt $logonDeadline) { Write-Warning "no interactive logon after 10 minutes -- auto-logon may have failed; log on as $VmUser in vmconnect"; break }
-        Write-Host 'waiting for auto-logon'
+        # OOBE 가 도는 동안의 대화형 사용자는 defaultuser0 다(2026-12-08 Win11 실기) — 그걸 로그온으로 치면 OOBE 중간에 끝난다.
+        if ($user -like "*\$VmUser") { Write-Host "interactive user: $user"; break }
+        if ((Get-Date) -gt $logonDeadline) { Write-Warning "interactive user is '$user' after 10 minutes, not $VmUser -- OOBE or auto-logon is stuck; look at vmconnect localhost $vmName"; break }
+        Write-Host "waiting for auto-logon (interactive user: '$user')"
         Start-Sleep -Seconds 20
     }
 
