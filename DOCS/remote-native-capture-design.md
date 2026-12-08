@@ -83,6 +83,12 @@ ffmpeg 를 떼면 따라오는 것:
 후보 순서는 `[mf-hw, openh264]` — 지금의 `[nvenc|amf|qsv, x264]` 자리다. 어댑터 벤더로 거르는 표(`windows_capture_encoders_for_adapter`)는
 없어진다(MFT 열거가 어댑터 LUID 로 거른다).
 
+**GPU 가 없는 PC**(가상 머신 · 기본 디스플레이 어댑터로 도는 서버): `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` 를 단 11.x 장치를 만들지 못한다
+(`DXGI_ERROR_UNSUPPORTED`) — 접속하자마자 `captureFailed` 로 끝났다(2026-12-08 Hyper-V VM 실기). 그 플래그 없이 다시 만들면 소프트웨어
+렌더러 장치가 나오고 Desktop Duplication 은 그대로 된다. 그 장치에는 비디오 프로세서가 없으므로 인코더 ①은 바로 실패해 ②로 내려가고,
+축소는 CPU(`capture_frame_scale.rs` — X11 · macOS 가 쓰는 것)가 한다. 회전한 화면은 이 경로에서 열지 않는다(CPU 회전이 없다 — 그런
+PC 가 나오면 붙인다). 실측: Windows 11 VM 1024×768, OpenH264 로 세션이 붙고 화면이 나온다(뷰어에는 "인코더가 바뀌었습니다" 안내가 한 번 뜬다).
+
 Windows.Graphics.Capture(WGC)를 쓰지 않는 이유: 커서 합성을 OS 가 해 주지만 Windows 10 에서는 캡쳐 중 노란 테두리를 끌 수 없고,
 지금 잰 수치 · 보안 데스크톱 동작이 전부 Desktop Duplication 기준이다.
 

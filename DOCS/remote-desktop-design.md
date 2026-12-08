@@ -2305,6 +2305,11 @@ net이 패닉·OOM·서비스 재시작으로 죽으면 수식키는 눌린 채 
   (`bannerLost`, §5.4).
 - **M1b에는 세션 중 방지(도우미의 `PowerSetRequest`)가 없다**(→ 2026-11-30 들어갔다 — §13-Q39 ② · Q46) — Windows 호스트의 유휴 잠금 · 화면 보호기 잠금이 세션을 끊는다
   (§13-Q39).
+- **이미 꺼진 화면은 전원 요청으로 켜지지 않는다**(Windows) — `PowerRequestDisplayRequired` 는 켜진 화면이 꺼지지 않게 할 뿐이고, 화면이
+  꺼져 있는 동안 Desktop Duplication 은 프레임을 한 장도 주지 않는다(`AcquireNextFrame` 이 계속 시간 초과). 유휴로 화면이 꺼진 PC 에
+  접속하면 세션이 `captureFailed` 로 끝났다(2026-12-08 Hyper-V VM 실기: 화면 끄기 1분으로 재현, 키 하나를 누르면 바로 나왔다). 도우미가
+  전원 요청을 건 직후 마우스를 한 점 옮겼다 되돌려 화면을 켠다(`screen_saver_windows.rs` 의 `wake_sleeping_display` — 보기 전용 세션도
+  같다). 실물 모니터가 달린 PC · macOS · GNOME 은 재지 않았다.
 - 한계(배터리·덮개·전원 버튼·Modern Standby)는 설정 화면에 적는다.
 - 뷰어가 잠들었다 깨면 연결은 죽어 있다 → §11.1.
 

@@ -13,6 +13,7 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, EnumDesktopWindows, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, PostMessageW, SystemParametersInfoW, SPI_GETSCREENSAVERRUNNING, SPI_GETSCREENSAVESECURE, WM_CLOSE};
 
 const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
@@ -96,6 +97,18 @@ impl DisplayKeptOn {
             return Err(error);
         }
         Ok(Self(request))
+    }
+}
+
+/// 꺼진 화면을 켠다. 전원 요청(`DisplayKeptOn`)은 켜진 화면이 꺼지지 않게 할 뿐 이미 꺼진 화면을 켜지 않고, 화면이 꺼져 있는 동안
+/// Desktop Duplication 은 한 장도 주지 않는다 — 유휴로 화면이 꺼진 PC 에 접속하면 세션이 `captureFailed` 로 끝났다(2026-12-08
+/// Hyper-V VM 실기: 5분 유휴 뒤 `AcquireNextFrame` 이 계속 시간 초과, 키를 하나 누르자 바로 나왔다). 화면을 켜는 것은 입력뿐이라
+/// 마우스를 한 점 옮겼다 되돌린다 — 보기 전용 세션에서도 넣는다(커서는 제자리다).
+pub(crate) fn wake_sleeping_display() {
+    let nudge = |dx| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 } } };
+    let inputs = [nudge(1), nudge(-1)];
+    if unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) } != inputs.len() as u32 {
+        agent_log!("the display wake-up input was not sent: {}", io::Error::last_os_error());
     }
 }
 

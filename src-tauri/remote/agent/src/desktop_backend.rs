@@ -270,7 +270,11 @@ impl DesktopBackend {
                 crate::screen_saver_windows::close_unlocked_screen_saver();
                 if desktop.display_kept_on.is_none() {
                     match crate::screen_saver_windows::DisplayKeptOn::request() {
-                        Ok(kept) => desktop.display_kept_on = Some(kept),
+                        Ok(kept) => {
+                            desktop.display_kept_on = Some(kept);
+                            // 세션마다 한 번(요청을 건 직후) — 요청이 걸린 뒤에 켜야 켠 화면이 다시 꺼지지 않는다.
+                            crate::screen_saver_windows::wake_sleeping_display();
+                        }
                         // 다음 확인 때 다시 건다 — 그동안 화면 보호기가 뜨면 위에서 걷는다.
                         Err(error) => agent_log!("the display could not be kept on for the session: {error}"),
                     }

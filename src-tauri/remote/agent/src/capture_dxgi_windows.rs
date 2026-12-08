@@ -27,10 +27,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_SESSION_DISCONNECTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
 
+use crate::capture_frame_scale::BgraBoxScaler;
 use crate::native_capture::{
     CaptureBgraSource, NativeCaptureArgs, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED,
     CAPTURE_EXIT_SOURCE_OPEN_FAILED,
@@ -293,6 +294,8 @@ struct DxgiPointerState {
 struct DxgiDesktopDuplication {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    /// false = GPU 가 없는 PC 의 소프트웨어 렌더러 장치 — 비디오 프로세서가 없어 축소를 CPU 가 한다(`DxgiBgraSource`).
+    has_video_processor: bool,
     output: IDXGIOutput1,
     /// `DXGI_ERROR_ACCESS_LOST` 뒤 다시 복제하는 동안만 None — 같은 출력의 복제를 새로 만들려면 먼저 놓아야 한다.
     duplication: Option<IDXGIOutputDuplication>,
@@ -346,20 +349,32 @@ impl DxgiDesktopDuplication {
             return Err(CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
         }
         let (mut device, mut context) = (None, None);
-        unsafe {
+        let mut create_device = |flags| unsafe {
             D3D11CreateDevice(
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                flags,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut context),
             )
-        }
-        .map_err(|error| open_failed("D3D11CreateDevice", error))?;
+        };
+        // GPU 가 없는 Windows(가상 머신 · 서버의 기본 디스플레이 어댑터)는 VIDEO_SUPPORT 를 단 11.x 장치를 만들지 못한다 — 접속하자마자
+        // "화면 캡처 실패"로 끝났다(2026-12-08 Hyper-V VM 실기: DXGI_ERROR_UNSUPPORTED). 그 플래그를 빼면 소프트웨어 렌더러 장치가 나온다.
+        let has_video_processor = match create_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT) {
+            Err(error) if error.code() == DXGI_ERROR_UNSUPPORTED => {
+                agent_log!("capture: display adapter {adapter_index} gives no video-capable Direct3D device (no GPU?) — using a plain one and scaling on the CPU");
+                create_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT).map_err(|error| open_failed("D3D11CreateDevice without video support", error))?;
+                false
+            }
+            created => {
+                created.map_err(|error| open_failed("D3D11CreateDevice", error))?;
+                true
+            }
+        };
         let (Some(device), Some(context)) = (device, context) else {
             agent_log!("capture: D3D11CreateDevice returned no device");
             return Err(CAPTURE_EXIT_SOURCE_OPEN_FAILED);
@@ -383,6 +398,7 @@ impl DxgiDesktopDuplication {
         Ok(Self {
             device,
             context,
+            has_video_processor,
             output,
             duplication: Some(duplication),
             screen,
@@ -710,37 +726,56 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
 
 // ───────────────────────── 소프트웨어 경로: BGRA → CPU ─────────────────────────
 
-/// `--source dxgi:… --encoder openh264` 의 원본. GPU 가 내보낼 크기로 줄인 BGRA 를 스테이징으로 읽어 낸다 — CPU 축소 코드를 두지 않는다.
+/// `--source dxgi:… --encoder openh264` 의 원본. 내보낼 크기의 BGRA 를 스테이징으로 읽어 낸다 — 축소는 GPU 가 하고, 비디오
+/// 프로세서가 없는 장치(GPU 없는 PC)에서만 CPU 가 한다.
 pub(crate) struct DxgiBgraSource {
     duplication: DxgiDesktopDuplication,
-    /// 크기도 방향도 그대로면 None — `composed` 를 바로 스테이징에 복사한다.
-    scaler: Option<(DxgiVideoProcessor, ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    scaler: DxgiBgraScaler,
+    /// CPU 축소면 복제 표면 크기, 그 밖은 내보낼 크기.
     staging: ID3D11Texture2D,
-    output_size: (u32, u32),
-    bgra: Vec<u8>,
+    staging_size: (u32, u32),
+    /// 스테이징에서 읽은 화소(u32 하나 = 한 점 — CPU 축소기가 그 단위로 받는다).
+    staged: Vec<u32>,
+}
+
+enum DxgiBgraScaler {
+    /// 크기도 방향도 그대로 — `composed` 를 바로 스테이징에 복사한다.
+    None,
+    Gpu(DxgiVideoProcessor, ID3D11Texture2D, ID3D11VideoProcessorOutputView),
+    /// 축소기와 줄인 그림.
+    Cpu(BgraBoxScaler, Vec<u32>),
 }
 
 impl DxgiBgraSource {
     pub(crate) fn open(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs) -> Result<Self, i32> {
         let output_size = (request.width, request.height);
         let duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size)?;
-        let texture = |usage, bind, cpu_read, what: &str| {
-            create_dxgi_texture(&duplication.device, output_size, DXGI_FORMAT_B8G8R8A8_UNORM, usage, bind, cpu_read).map_err(|error| {
+        let texture = |size, usage, bind, cpu_read, what: &str| {
+            create_dxgi_texture(&duplication.device, size, DXGI_FORMAT_B8G8R8A8_UNORM, usage, bind, cpu_read).map_err(|error| {
                 log_dxgi_failure(what, &error);
                 CAPTURE_EXIT_SOURCE_OPEN_FAILED
             })
         };
-        let scaler = if output_size == duplication.surface && duplication.rotation == DxgiSurfaceRotation::Identity {
-            None
-        } else {
+        let unrotated = duplication.rotation == DxgiSurfaceRotation::Identity;
+        let scaler = if output_size == duplication.surface && unrotated {
+            DxgiBgraScaler::None
+        } else if duplication.has_video_processor {
             let processor = DxgiVideoProcessor::open(&duplication, output_size, request.fps, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-            let scaled = texture(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, false, "the scaled BGRA texture")?;
+            let scaled = texture(output_size, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, false, "the scaled BGRA texture")?;
             let view = processor.output_view(&scaled)?;
-            Some((processor, scaled, view))
+            DxgiBgraScaler::Gpu(processor, scaled, view)
+        } else if unrotated {
+            let (width, height) = duplication.surface;
+            DxgiBgraScaler::Cpu(BgraBoxScaler::new(width, height, output_size.0, output_size.1), vec![0; output_size.0 as usize * output_size.1 as usize])
+        } else {
+            // ponytail: CPU 경로는 돌리지 않는다 — GPU 없는 PC 에 세로로 돌린 모니터가 나오면 축소 앞에 회전을 넣는다.
+            agent_log!("capture: this output is rotated {:?} and the adapter has no video processor to turn it", duplication.rotation);
+            return Err(CAPTURE_EXIT_SOURCE_OPEN_FAILED);
         };
-        let staging = texture(D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), true, "the BGRA staging texture")?;
-        let bgra = vec![0; output_size.0 as usize * output_size.1 as usize * 4];
-        Ok(Self { duplication, scaler, staging, output_size, bgra })
+        let staging_size = if matches!(scaler, DxgiBgraScaler::Cpu(..)) { duplication.surface } else { output_size };
+        let staging = texture(staging_size, D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), true, "the BGRA staging texture")?;
+        let staged = vec![0; staging_size.0 as usize * staging_size.1 as usize];
+        Ok(Self { duplication, scaler, staging, staging_size, staged })
     }
 }
 
@@ -752,15 +787,25 @@ impl CaptureBgraSource for DxgiBgraSource {
         self.duplication.compose()?;
         let context = &self.duplication.context;
         match &self.scaler {
-            Some((processor, scaled, view)) => {
+            DxgiBgraScaler::Gpu(processor, scaled, view) => {
                 processor.convert(view)?;
                 unsafe { context.CopyResource(&self.staging, scaled) };
             }
-            None => unsafe { context.CopyResource(&self.staging, &self.duplication.composed) },
+            DxgiBgraScaler::None | DxgiBgraScaler::Cpu(..) => unsafe { context.CopyResource(&self.staging, &self.duplication.composed) },
         }
-        let row_bytes = self.output_size.0 as usize * 4;
-        unsafe { read_dxgi_staging_rows(context, &self.staging, row_bytes, self.output_size.1 as usize, &mut self.bgra)? };
-        Ok(Some(&self.bgra))
+        let (row_bytes, rows) = (self.staging_size.0 as usize * 4, self.staging_size.1 as usize);
+        // SAFETY: u32 화소 버퍼를 바이트로 채운다 — 길이는 화소 수 × 4 이고 u32 은 어느 바이트 배치든 유효하다.
+        let staged_bytes = unsafe { std::slice::from_raw_parts_mut(self.staged.as_mut_ptr().cast::<u8>(), self.staged.len() * 4) };
+        unsafe { read_dxgi_staging_rows(context, &self.staging, row_bytes, rows, staged_bytes)? };
+        let pixels: &[u32] = match &mut self.scaler {
+            DxgiBgraScaler::Cpu(scaler, scaled) => {
+                scaler.scale(&self.staged, scaled);
+                scaled
+            }
+            DxgiBgraScaler::None | DxgiBgraScaler::Gpu(..) => &self.staged,
+        };
+        // SAFETY: u32 화소를 바이트로 읽기만 한다 — 길이는 화소 수 × 4.
+        Ok(Some(unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) }))
     }
 }
 
