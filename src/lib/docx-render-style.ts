@@ -28,7 +28,8 @@ export function docxBorderCss(b: DocxBorder | undefined): string | undefined {
 /** `"fontName", "fontNameEa", sans-serif` — 라틴 글꼴에 없는 한글은 브라우저가 다음 글꼴로 넘긴다. */
 export function docxFontFamily(fontName: string | undefined, fontNameEa: string | undefined): string | undefined {
   const names = [fontName, fontNameEa]
-    .map((n) => n?.replace(/["\\]/g, "").trim())
+    // 큰따옴표를 \x22 로 적는 까닭: 정규식 안의 맨 큰따옴표를 e2e 66 의 주석 제거기(i18n-scan.mjs)가 문자열 시작으로 읽어 뒤 주석을 코드로 센다.
+    .map((n) => n?.replace(/[\x22\\]/g, "").trim())
     .filter((n): n is string => !!n);
   if (names.length === 0) return undefined;
   return [...new Set(names)].map((n) => `"${n}"`).join(", ") + ", sans-serif";

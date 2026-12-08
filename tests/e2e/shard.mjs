@@ -91,7 +91,7 @@ const PROD_TARGET = join(REPO, "src-tauri", "target", "e2e-prod");
 const PROD_EXE = join(PROD_TARGET, "debug", "gitpervisor.exe");
 const APP_EXE = PROD ? PROD_EXE : DEV_EXE;
 /** prod 모드에서 도는 스위트 — **훅 없이 도는 단언**(prod 블록)이 있는 것만. 나머지는 훅이 없어 통째로 skip 한다. */
-const PROD_SUITES = "61,72,74,75,76";
+const PROD_SUITES = "61,72,74,75,76,78";
 /** 원격 데스크톱 스위트(74)가 이 회차에 도는가 — 그럴 때만 원격 실행 파일 둘을 빌드한다(iroh 트리가 딸려 와 몇 분이고,
  *  원격 크레이트가 컴파일되지 않는 순간에도 다른 스위트의 좁힌 회차는 돌아야 한다). */
 const RUNS_REMOTE_SUITE = ((list) => !list.length || list.includes("74"))(

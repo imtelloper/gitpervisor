@@ -188,6 +188,7 @@ export function OfficeTextSaveButtons({ edit }: { edit: OfficeTextEditSession })
   return (
     <>
       <button
+        data-gpv="office-revert"
         onClick={edit.revert}
         disabled={edit.saving}
         title={tc.revertTitle}
@@ -196,6 +197,7 @@ export function OfficeTextSaveButtons({ edit }: { edit: OfficeTextEditSession })
         {tc.revert}
       </button>
       <button
+        data-gpv="office-save"
         onClick={edit.save}
         disabled={edit.saving || !edit.editable}
         title={tc.saveTitle(modLabel)}

@@ -413,7 +413,13 @@ export default function XlsxView({ projectId, path, rev }: { projectId: string; 
         : null;
 
   return (
-    <div ref={rootRef} tabIndex={-1} onKeyDown={onRootKeyDown} className="flex h-full min-w-0 flex-col bg-base outline-none">
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      onKeyDown={onRootKeyDown}
+      data-gpv="office-xlsx"
+      className="flex h-full min-w-0 flex-col bg-base outline-none"
+    >
       <div className={OFFICE_TOOLBAR_CLS}>
         {revToggle}
         <span className="w-16 shrink-0 truncate rounded border border-edge bg-base px-1.5 py-0.5 font-mono text-fg-muted">
@@ -447,6 +453,7 @@ export default function XlsxView({ projectId, path, rev }: { projectId: string; 
               {t.recalcNote}
             </span>
             <button
+              data-gpv="office-revert"
               onClick={revert}
               disabled={saving}
               title={tc.revertTitle}
@@ -455,6 +462,7 @@ export default function XlsxView({ projectId, path, rev }: { projectId: string; 
               {tc.revert}
             </button>
             <button
+              data-gpv="office-save"
               onClick={save}
               disabled={saving || !fileStamp}
               title={tc.saveTitle(modLabel)}

@@ -191,13 +191,14 @@ export async function run({ cdp, report: r, fix }) {
       /* cleanup이 픽스처 통째로 지운다 */
     }
 
-    // ── #9b Office 문서 라우팅 (확장자만 보므로 실제 파일이 없어도 된다) ──
-    // 회귀 대상: 예전엔 docx/xlsx/pptx가 "바이너리 파일"이라는 막다른 안내로 떨어져 열 방법이
-    // 없었다. 세 가족 모두 각자 이름의 카드 + 외부 앱 버튼이 나와야 한다.
+    // ── #9b 구형 Office 문서 라우팅 (확장자만 보므로 실제 파일이 없어도 된다) ──
+    // 회귀 대상: 예전엔 Office 문서가 "바이너리 파일"이라는 막다른 안내로 떨어져 열 방법이 없었다.
+    // docx/xlsx/pptx 는 이제 앱 안 보기로 간다(스위트 78 이 실제 파일로 잰다) — 여기서는 앱이 그리지 않는
+    // 구형 이진 형식(.doc · .xls · .ppt)이 각자 이름의 카드 + 외부 앱 버튼으로 가는지를 본다.
     for (const [file, want] of [
-      ["e2e.docx", "Word 문서"],
-      ["e2e.xlsx", "Excel 통합 문서"],
-      ["e2e.pptx", "PowerPoint 프레젠테이션"],
+      ["e2e.doc", "Word 문서"],
+      ["e2e.xls", "Excel 통합 문서"],
+      ["e2e.ppt", "PowerPoint 프레젠테이션"],
     ]) {
       await cdp.eval(
         `window.__gpv.ui.getState().selectDiff({ mode: "file", path: ${J(file)} })`,

@@ -592,6 +592,7 @@ export default function PptxView({ projectId, path, rev }: { projectId: string; 
     <div
       ref={rootRef}
       tabIndex={-1}
+      data-gpv="office-pptx"
       onKeyDown={(e) => {
         if (!edit.onSaveKey(e)) find.onRootKeyDown(e);
       }}
