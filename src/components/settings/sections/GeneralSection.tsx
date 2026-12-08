@@ -41,9 +41,10 @@ export function GeneralSection({ form, update, hl }: SectionProps) {
         </Field>
       </Hl>
 
-      {/* 즐겨찾기 폴더는 **타이틀바 [폴더] 드롭다운이 관리 UI**다(태스크 66) — 등록·삭제·이름
-          바꾸기가 거기 있다. 여기에 자리를 두는 이유는 두 가지다: 설정 검색으로 이 기능을 찾을 수
-          있어야 하고, `SETTINGS_INDEX` 완전성 가드(e2e 29 ⑤)가 모든 Settings 키에 항목을 요구한다. */}
+      {/* 즐겨찾기 폴더·URL 묶음·즐겨찾는 파일은 **관리 UI가 다른 곳**이다(폴더·URL 묶음은 타이틀바,
+          파일은 파일 트리 우클릭) — 등록·삭제·이름 바꾸기가 거기 있다. 여기에 자리를 두는 이유는 두
+          가지다: 설정 검색으로 이 기능을 찾을 수 있어야 하고, `SETTINGS_INDEX` 완전성 가드(e2e 29 ⑤)가
+          모든 Settings 키에 항목을 요구한다. 그래서 읽기 전용 목록만 둔다. */}
       <Hl id="favoriteFolders" hl={hl}>
         <Field
           label={msg.settings.general.favoriteFoldersLabel}
@@ -53,6 +54,32 @@ export function GeneralSection({ form, update, hl }: SectionProps) {
             {form.favoriteFolders?.length
               ? form.favoriteFolders.map((f) => f.name).join(" · ")
               : msg.settings.general.favoriteFoldersNone}
+          </div>
+        </Field>
+      </Hl>
+
+      <Hl id="urlGroups" hl={hl}>
+        <Field
+          label={msg.settings.general.urlGroupsLabel}
+          hint={msg.settings.general.urlGroupsHint}
+        >
+          <div className="text-fg-muted">
+            {form.urlGroups?.length
+              ? form.urlGroups.map((g) => g.name).join(" · ")
+              : msg.settings.general.urlGroupsNone}
+          </div>
+        </Field>
+      </Hl>
+
+      <Hl id="favoriteFiles" hl={hl}>
+        <Field
+          label={msg.settings.general.favoriteFilesLabel}
+          hint={msg.settings.general.favoriteFilesHint}
+        >
+          <div className="text-fg-muted">
+            {form.favoriteFiles?.length
+              ? form.favoriteFiles.map((f) => f.relPath.split(/[\\/]/).pop()).join(" · ")
+              : msg.settings.general.favoriteFilesNone}
           </div>
         </Field>
       </Hl>

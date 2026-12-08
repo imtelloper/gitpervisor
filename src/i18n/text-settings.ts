@@ -14,6 +14,14 @@ const ko = {
     favoriteFoldersHint:
       "타이틀바의 [폴더] 버튼에서 등록·삭제합니다. 등록한 폴더만 앱이 읽을 수 있습니다",
     favoriteFoldersNone: "등록된 폴더 없음",
+    urlGroupsLabel: "URL 묶음",
+    urlGroupsHint:
+      "타이틀바의 [전체 도구]에서 URL 묶음을 추가·고치기·지웁니다. 누르면 등록한 주소들을 크롬 새 창에 한꺼번에 엽니다",
+    urlGroupsNone: "등록된 URL 묶음 없음",
+    favoriteFilesLabel: "즐겨찾는 파일",
+    favoriteFilesHint:
+      "파일 트리에서 파일을 우클릭해 [즐겨찾기에 추가]로 등록합니다. 타이틀바의 [전체 도구]에서 실행합니다",
+    favoriteFilesNone: "등록된 파일 없음",
     confirmDiscard: "변경 되돌리기·파일 삭제 전 확인 다이얼로그",
     gitPathLabel: "git 실행 파일 경로",
     gitPathHint: "비우면 PATH에서 자동 탐색 (변경은 다음 git 작업부터 적용)",
@@ -398,6 +406,8 @@ const ko = {
       label: "즐겨찾기 폴더",
       keywords: ["즐겨찾기", "폴더", "스크린샷", "다운로드", "바탕화면"],
     },
+    urlGroups: { label: "URL 묶음", keywords: ["URL", "주소", "크롬", "링크", "묶음"] },
+    favoriteFiles: { label: "즐겨찾는 파일", keywords: ["즐겨찾기", "파일", "실행", "바로가기"] },
     captureAutoSave: { label: "캡쳐 자동 저장", keywords: ["캡쳐", "캡처", "스크린샷", "저장", "자동"] },
     captureSaveDir: { label: "캡쳐 저장 폴더", keywords: ["캡쳐", "캡처", "스크린샷", "폴더", "경로"] },
     recordSaveDir: { label: "녹화 저장 폴더", keywords: ["녹화", "동영상", "폴더", "경로"] },
@@ -496,6 +506,14 @@ export const settingsText = defineText(ko, {
       favoriteFoldersHint:
         "Add and remove them from the [Folders] button in the title bar. The app can only read registered folders",
       favoriteFoldersNone: "No folders registered",
+      urlGroupsLabel: "URL sets",
+      urlGroupsHint:
+        "Add, edit and delete URL sets from [All tools] in the title bar. Clicking one opens its saved addresses together in a new Chrome window",
+      urlGroupsNone: "No URL sets yet",
+      favoriteFilesLabel: "Favorite files",
+      favoriteFilesHint:
+        "Register a file by right-clicking it in the file tree and choosing [Add to favorites]. Run them from [All tools] in the title bar",
+      favoriteFilesNone: "No favorite files yet",
       confirmDiscard: "Confirm before discarding changes or deleting files",
       gitPathLabel: "git executable path",
       gitPathHint: "Leave empty to search PATH (changes apply from the next git operation)",
@@ -873,6 +891,8 @@ export const settingsText = defineText(ko, {
         label: "Favorite folders",
         keywords: ["favorite", "folder", "screenshot", "download", "desktop"],
       },
+      urlGroups: { label: "URL sets", keywords: ["url", "address", "chrome", "link", "group"] },
+      favoriteFiles: { label: "Favorite files", keywords: ["favorite", "file", "run", "shortcut"] },
       captureAutoSave: { label: "Auto-save captures", keywords: ["capture", "screenshot", "save", "auto"] },
       captureSaveDir: { label: "Capture folder", keywords: ["capture", "screenshot", "folder", "path"] },
       recordSaveDir: { label: "Recording folder", keywords: ["record", "video", "folder", "path"] },

@@ -78,6 +78,8 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { category: "general", key: "confirmDiscard" },
   { category: "general", key: "gitPath" },
   { category: "general", key: "favoriteFolders" },
+  { category: "general", key: "urlGroups" },
+  { category: "general", key: "favoriteFiles" },
   // 화면 캡쳐·녹화
   { category: "capture", key: "captureAutoSave" },
   { category: "capture", key: "captureSaveDir" },

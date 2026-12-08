@@ -95,6 +95,8 @@ export async function run({ cdp, report: r }) {
     await cdp.invoke("set_settings", { settings: { ...orig, uiLanguage: "en" } });
     const en = await until(async () => ((await cdp.eval(`document.documentElement.lang`)) === "en" ? true : null), 5000);
     r.check("영어로 전환(<html lang=en>)", en === true);
+    // 토스트는 만든 때의 언어로 굳은 글자라 순회 대상이 아니다 — 앞 스위트(78 저장 토스트)의 잔여분을 한 번만 닫는다.
+    await cdp.eval(`window.__gpv.ui.getState().toasts.forEach(t => window.__gpv.ui.getState().dismissToast(t.id))`);
 
     const SCREENS = [
       {
