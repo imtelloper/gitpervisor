@@ -2133,6 +2133,11 @@ AUMID(`lib.rs:1302`)·업데이터의 dev 가드(`App.tsx:130`)는 건드리지 
   `$INSTDIR\gitpervisor-remote-{net,agent}.exe`(트리플을 뗀 이름 — GUI가 찾는 메인 exe 옆)로 넣고 제거 때 지운다. 같은 날 호스트의 기본
   릴레이도 생겼다(`DEFAULT_HOST_RELAY_URLS` = use1 — host.json이 없을 때). 업데이트 중 실행 중인 net은 §11.4대로 stdin을 닫아 끝낸다.
   서명 · 백신(아래)은 그대로 남은 위험이다.
+  **→ 2026-12-08 수정**: Windows에서는 두 exe에 C 런타임을 정적으로 묶는다(`+crt-static`). 그 전 판(두 exe를 처음 실은 판부터 v0.23.0까지 — 기본 빌드 설정이 그렇다)은
+  `VCRUNTIME140.dll`을 요구했는데 그 DLL은 Windows에 들어 있지 않다 — VC++ 재배포 패키지가 없는 깨끗한 Windows 10 · 11에서는 net이
+  뜨지도 못해 원격 수신을 켜면 5초 뒤 시간 초과로 끝났다(로그: `host net closed its output before the version frame`). 본체 exe는
+  Tauri CLI가 묶어 줘서 멀쩡했다. 깨끗한 VM 실기에서 드러났고(`DOCS/windows-silent-update-design.md` §12), 스크립트가 굽고 난 exe에
+  그 이름이 남아 있으면 멈춘다. 그 전 판을 쓰는 PC의 우회: VC++ 2015-2022 재배포 패키지(x64) 설치.
 - **dev**: `tauri dev`는 두 원격 exe를 **빌드하지 않는다**(초안의 "`--bins`라 세 바이너리를 다 빌드한다`[확인 — M1a]`"는 틀렸다 —
   Tauri CLI가 빌드하는 것은 메인 패키지뿐이고 두 exe는 다른 패키지다). `npm run build:remote-bins`를 따로 돌려야 하고, 없으면 켜기 · 기기 추가
   같은 요청이 `ToolNotFound` + 그 명령 안내(`text_remote::remote_binary_not_built`)로 끝난다(조용히 실패 금지). 실행은 §9.7의

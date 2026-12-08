@@ -8,7 +8,7 @@
 //   node scripts/stage-remote-bins.mjs              # 이 머신의 기본 타깃
 //   node scripts/stage-remote-bins.mjs --universal  # macOS: aarch64 + x86_64 를 lipo 로 합친 universal-apple-darwin
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,8 +26,20 @@ const exe = (triple) => (triple.includes("windows") ? ".exe" : "");
 function build(triple) {
   const args = ["build", "--release", "--locked", "--manifest-path", manifest, "-p", "gpv-remote-bins"];
   if (triple) args.push("--target", triple);
+  // Windows(msvc)는 C 런타임을 exe 에 정적으로 묶는다. 기본 빌드는 VCRUNTIME140.dll 을 요구하는데 그 DLL 은 Windows 에 들어
+  // 있지 않다(다른 프로그램이 깐 재배포 패키지에 기대는 것) — 깨끗한 Windows 10 · 11 에서 두 exe 가 뜨지도 못해 원격 수신이
+  // 켜지지 않았다(2026-12-08 VM 실기: "host net closed its output before the version frame"). 본체 exe 는 Tauri CLI 가 묶는다.
+  const msvc = triple ?? hostTriple();
+  if (msvc.endsWith("-windows-msvc")) args.push("--config", `target.${msvc}.rustflags=["-C","target-feature=+crt-static"]`);
   run("cargo", args);
   return join(targetDir, ...(triple ? [triple] : []), "release");
+}
+
+// 위 설정이 빠지거나 RUSTFLAGS 환경 변수에 덮여도 조용히 나가지 않게 — 임포트할 DLL 이름은 exe 안에 ASCII 로 들어 있다.
+function assertNoVcRuntimeImport(file) {
+  if (readFileSync(file).toString("latin1").toUpperCase().includes("VCRUNTIME140")) {
+    throw new Error(`${file} imports VCRUNTIME140.dll — it will not start on a Windows without the VC++ redistributable`);
+  }
 }
 
 mkdirSync(outDir, { recursive: true });
@@ -49,6 +61,7 @@ if (universal) {
   for (const name of NAMES) {
     const out = join(outDir, `${name}-${triple}${exe(triple)}`);
     copyFileSync(join(dir, `${name}${exe(triple)}`), out);
+    if (triple.endsWith("-windows-msvc")) assertNoVcRuntimeImport(out);
     console.log(`staged ${out}`);
   }
 }
