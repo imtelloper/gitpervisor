@@ -343,7 +343,8 @@ function Invoke-Main {
     New-VM -Name $vmName -Generation 2 -MemoryStartupBytes 6GB -VHDPath $vhd -SwitchName $vmSwitch.Name -Path $vmDir | Out-Null
     Set-VMMemory -VMName $vmName -DynamicMemoryEnabled $false -StartupBytes 6GB
     Set-VMProcessor -VMName $vmName -Count 4
-    Set-VM -Name $vmName -AutomaticCheckpointsEnabled $false
+    # 기본값 Save 는 꺼진 VM 에도 메모리 크기(6GB)의 .VMRS 를 미리 잡아 둔다 — 4대면 C: 24GB(2026-12-08 디스크 보고서).
+    Set-VM -Name $vmName -AutomaticCheckpointsEnabled $false -AutomaticStopAction ShutDown
     Set-VMFirmware -VMName $vmName -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows
     if ($Os -eq 'win11') {
         Set-VMKeyProtector -VMName $vmName -NewLocalKeyProtector
@@ -387,8 +388,11 @@ function Invoke-Main {
         Start-Sleep -Seconds 20
     }
 
-    Remove-VMDvdDrive -VMName $vmName -ControllerNumber $unattendDvd.ControllerNumber -ControllerLocation $unattendDvd.ControllerLocation
     Set-VMFirmware -VMName $vmName -FirstBootDevice $disk
+    # 설치가 끝나면 두 DVD 모두 뗀다 — 붙은 채 체크포인트를 찍으면 되돌릴 때마다 ISO 가 있어야 해서 5GB 사본을 못 지운다.
+    Remove-VMDvdDrive -VMName $vmName -ControllerNumber $unattendDvd.ControllerNumber -ControllerLocation $unattendDvd.ControllerLocation
+    Remove-VMDvdDrive -VMName $vmName -ControllerNumber $installDvd.ControllerNumber -ControllerLocation $installDvd.ControllerLocation
+    Remove-Item -LiteralPath $iso, $unattendIso -Force
     Write-Host "done. next: vm-push.ps1 -Os $Os"
 }
 
