@@ -151,7 +151,8 @@ console.log("영상 — 끝낸 바이트 보고");
 {
   const done = [];
   const fatal = [];
-  const canvas = { width: 300, height: 150, getContext: () => ({ drawImage() {} }) };
+  // webgl2 는 null — WebGL 화가를 고르는 OS(맥 · Windows)에서 이 검사를 돌려도 2D 로 내려가 아래 "canvas 크기 = 영상 크기"가 선다.
+  const canvas = { width: 300, height: 150, getContext: (type) => (type === "2d" ? { drawImage() {} } : null) };
   const decoder = new video.RemoteVideoCanvasDecoder(
     canvas,
     { maxWidth: 1920, maxHeight: 1080 },
@@ -238,6 +239,7 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     };
     const calls = [];
     const failures = [];
+    const userInputs = [];
     const call = (command, events) =>
       new Promise((resolve, reject) => calls.push({ command, events, resolve, reject }));
     const detach = input.attachRemoteInputCapture(canvas, {
@@ -245,9 +247,11 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
       sendInputBatch: (events) => call("input", events),
       releaseAll: () => call("release_all", []),
       onSendFailure: (command) => failures.push(command),
+      onUserInput: (nowMs) => userInputs.push(nowMs),
     });
-    const key = (type, code) => listeners.get(type)({ type, code, repeat: false, preventDefault() {} });
-    return { calls, failures, detach, key, blur: () => listeners.get("blur")() };
+    const key = (type, code, repeat = false) => listeners.get(type)({ type, code, repeat, preventDefault() {} });
+    const move = (x, y) => windowListeners.get("mousemove")({ target: canvas, clientX: x, clientY: y });
+    return { calls, failures, userInputs, detach, key, move, blur: () => listeners.get("blur")() };
   };
   const busy = { code: "BUSY", message: "viewer net is not reading", stderr: null };
 
@@ -299,6 +303,91 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     await settle();
     check("접속이 없다는 답이면 그만둔다", timeouts.length === 0 && capture.calls.length === 3 && capture.failures.length === 3);
   }
+
+  console.log("입력 — 키 · 버튼은 다음 프레임을 기다리지 않는다");
+  {
+    frames.length = 0;
+    const capture = attach();
+    capture.key("keydown", "KeyA");
+    check("키는 rAF 가 돌기 전에 나간다", capture.calls.length === 1 && capture.calls[0].events[0]?.code === "KeyA", JSON.stringify(capture.calls.map((c) => c.events)));
+    capture.calls[0].resolve();
+    await settle();
+    runFrames();
+
+    capture.move(50, 50);
+    check("이동은 rAF 전에는 나가지 않는다", capture.calls.length === 1);
+    runFrames();
+    check("이동은 rAF 뒤에 나간다", capture.calls.length === 2 && capture.calls[1].events[0]?.t === "move", JSON.stringify(capture.calls[1]?.events));
+
+    // 이동 묶음이 날아가 있는 동안의 이동 · 키 — 키가 앞 묶음을 앞지르지 않고, 그 앞의 이동과 같은 묶음으로 순서대로 나간다.
+    capture.move(60, 60);
+    capture.key("keyup", "KeyA");
+    runFrames();
+    check("앞 묶음이 날아가 있으면 키도 그 응답을 기다린다", capture.calls.length === 2);
+    capture.calls[1].resolve();
+    await settle();
+    runFrames();
+    check(
+      "응답 뒤에 이동 · 키가 순서대로 한 묶음으로 나간다",
+      capture.calls.length === 3 && capture.calls[2].events.map((e) => e.t).join(",") === "move,key",
+      JSON.stringify(capture.calls[2]?.events),
+    );
+    capture.calls[2]?.resolve();
+    await settle();
+
+    capture.key("keydown", "KeyB", true);
+    check("입력 → 화면 지연의 시작점은 키 누름만(뗌 · 반복 · 이동은 아니다)", capture.userInputs.length === 1, String(capture.userInputs.length));
+    capture.calls.at(-1)?.resolve();
+    await settle();
+    capture.detach();
+  }
+}
+
+// ── 입력 → 화면 지연(RemoteInputEchoWindow) ─────────────────────────────────
+console.log("영상 — 입력 → 화면 지연");
+{
+  const STILL = video.REMOTE_INPUT_ECHO_STILL_MS;
+  const MAX = video.REMOTE_INPUT_ECHO_MAX_MS;
+  check("문턱은 150ms · 1000ms 다", STILL === 150 && MAX === 1000);
+
+  const echo = new video.RemoteInputEchoWindow();
+  echo.onInput(0);
+  echo.onDraw(10);
+  check("첫 장 전의 입력은 세지 않는다(첫 장은 반응이 아니다)", echo.take(10) === null);
+
+  echo.onInput(1000);
+  echo.onDraw(1060);
+  check("멈춘 화면에서 입력 → 60ms 뒤 그림 = 표본 60", JSON.stringify(echo.take(1060)) === JSON.stringify({ medianMs: 60, maxMs: 60, count: 1 }), JSON.stringify(echo.take(1060)));
+
+  echo.onDraw(1100);
+  echo.onInput(1200);
+  echo.onDraw(1210);
+  check("프레임이 계속 오는 중(마지막 그림이 150ms 안)의 입력은 세지 않는다", echo.take(1210)?.count === 1);
+
+  echo.onInput(2000);
+  echo.onInput(2050);
+  echo.onDraw(2100);
+  check("기다리는 동안의 다음 입력은 시작점을 바꾸지 않는다", echo.take(2100)?.maxMs === 100);
+
+  echo.onInput(3000);
+  echo.onInput(4100);
+  echo.onDraw(4140);
+  const restarted = echo.take(4140);
+  check("1초 넘게 반응 없던 입력은 버리고 다음 입력으로 다시 잰다", restarted?.count === 3 && restarted?.maxMs === 100, JSON.stringify(restarted));
+
+  echo.onInput(5000);
+  echo.onDraw(6200);
+  check("1초 넘게 걸린 그림은 표본에 넣지 않는다", echo.take(6200)?.count === 3);
+
+  echo.onInput(7000);
+  echo.onDraw(7300);
+  check(
+    "중앙값 · 최댓값 · 개수(60 · 100 · 40 · 300 → 80 · 300 · 4)",
+    JSON.stringify(echo.take(7300)) === JSON.stringify({ medianMs: 80, maxMs: 300, count: 4 }),
+    JSON.stringify(echo.take(7300)),
+  );
+  check("10초 지난 표본은 빠진다(1060 · 2100 의 표본)", JSON.stringify(echo.take(12_100)) === JSON.stringify({ medianMs: 170, maxMs: 300, count: 2 }), JSON.stringify(echo.take(12_100)));
+  check("전부 지나면 null", echo.take(17_300) === null);
 }
 
 // ── 뷰어 창의 호스트 알림(설계서 §7.5) ──────────────────────────────────────

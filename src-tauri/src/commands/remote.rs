@@ -427,15 +427,20 @@ pub fn remote_viewer_video_stats(
     lag_ms: Option<u32>,
     lag_avg_ms: Option<u32>,
     webgl: bool,
+    input_echo_ms: Option<u32>,
+    input_echo_max_ms: Option<u32>,
+    input_echo_count: u32,
 ) -> Result<(), IpcError> {
     let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
     log::info!(
-        "[remote-viewer] video stats ({}, session #{session_id}): {fps:.1} fps, {kbps} kbps, {width}x{height} via {}, decode {} ms, drawn lag avg +{} ms max +{} ms",
+        "[remote-viewer] video stats ({}, session #{session_id}): {fps:.1} fps, {kbps} kbps, {width}x{height} via {}, decode {} ms, drawn lag avg +{} ms max +{} ms, input echo median {} ms max {} ms ({input_echo_count} samples)",
         webview.label(),
         if webgl { "webgl" } else { "2d canvas" },
         or_dash(decode_ms.map(|ms| format!("{ms:.1}"))),
         or_dash(lag_avg_ms.map(|ms| ms.to_string())),
         or_dash(lag_ms.map(|ms| ms.to_string())),
+        or_dash(input_echo_ms.map(|ms| ms.to_string())),
+        or_dash(input_echo_max_ms.map(|ms| ms.to_string())),
     );
     Ok(())
 }

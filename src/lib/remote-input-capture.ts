@@ -132,6 +132,8 @@ export interface RemoteInputCaptureHooks {
   sendInputBatch(events: RemoteInputEvent[]): Promise<void>;
   releaseAll(): Promise<void>;
   onSendFailure(command: "input" | "release_all", error: unknown): void;
+  /** 키 누름(반복 제외) · 버튼 누름 · 휠 — 입력 → 화면 지연을 재는 시작점. DOM 이벤트를 받은 시각이라 rAF · 전송 대기도 지연에 든다. */
+  onUserInput(nowMs: number): void;
 }
 
 /**
@@ -214,6 +216,9 @@ export function attachRemoteInputCapture(
 
   const enqueue = (event: RemoteInputEvent) => {
     appendRemoteInputEvent(queue, event);
+    // 키 · 버튼은 다음 프레임을 기다리지 않는다 — 이동 · 휠과 달리 브라우저가 프레임에 맞춰 주지 않아 rAF 를 기다리면 0~16.7ms 를 그냥 버린다.
+    // 앞 묶음이 날아가 있으면 sendNext 가 물러나고 아래 rAF 경로가 이어 보낸다(그 앞에 쌓인 이동도 같은 묶음으로 순서대로 나간다).
+    if (event.t === "key" || event.t === "button") sendNext();
     scheduleSend();
   };
 
@@ -232,6 +237,7 @@ export function attachRemoteInputCapture(
     e.preventDefault();
     if (!remoteKeyCodeIsSendable(e.code)) return;
     const down = e.type === "keydown";
+    if (down && !e.repeat) hooks.onUserInput(performance.now());
     enqueue({ t: "key", code: e.code, down, repeat: down && e.repeat });
   };
 
@@ -242,6 +248,7 @@ export function attachRemoteInputCapture(
     const at = pointerAt(e);
     if (!at || !at.inside || e.button < 0 || e.button >= REMOTE_MOUSE_BUTTON_COUNT) return;
     heldButtons.add(e.button);
+    hooks.onUserInput(performance.now());
     enqueue({ t: "move", x: at.x, y: at.y });
     enqueue({ t: "button", n: e.button, down: true });
   };
@@ -270,7 +277,9 @@ export function attachRemoteInputCapture(
     if (!at || !at.inside) return;
     const wheel = accumulateRemoteWheel(wheelRemainder, e.deltaX, e.deltaY, e.deltaMode);
     wheelRemainder = wheel.remainder;
-    if (wheel.dx !== 0 || wheel.dy !== 0) enqueue({ t: "wheel", dx: wheel.dx, dy: wheel.dy });
+    if (wheel.dx === 0 && wheel.dy === 0) return;
+    hooks.onUserInput(performance.now());
+    enqueue({ t: "wheel", dx: wheel.dx, dy: wheel.dy });
   };
 
   // 포커스가 canvas 를 떠나면(창 blur · 최소화 · 툴바 클릭) 그 뒤의 keyup 은 여기로 오지 않는다 — 호스트에서 전부 뗀다.

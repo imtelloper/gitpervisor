@@ -164,6 +164,9 @@ export function RemoteViewerSession({
                 lagMs: stats.lagMs === null ? null : Math.round(stats.lagMs),
                 lagAvgMs: stats.lagAvgMs === null ? null : Math.round(stats.lagAvgMs),
                 webgl: stats.painter === "webgl",
+                inputEchoMs: stats.inputEchoMs === null ? null : Math.round(stats.inputEchoMs),
+                inputEchoMaxMs: stats.inputEchoMaxMs === null ? null : Math.round(stats.inputEchoMaxMs),
+                inputEchoCount: stats.inputEchoCount,
               })
               .catch((e: unknown) => warnRemoteViewerHotPathFailure("video_stats", e));
           }
@@ -254,6 +257,7 @@ export function RemoteViewerSession({
       sendInputBatch: (events) => ipc.remoteViewerInput(sessionId, events),
       releaseAll: () => ipc.remoteViewerReleaseAll(sessionId),
       onSendFailure: warnRemoteViewerHotPathFailure,
+      onUserInput: (nowMs) => decoderRef.current?.noteUserInput(nowMs),
     });
   }, [controlActive, attempt, sessionId]);
 

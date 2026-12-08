@@ -1,6 +1,6 @@
 // 원격 뷰어 창의 영상 경로(DOCS/remote-desktop-design.md §6.5) — Channel 메시지 → VideoHeader 로 디코더 설정 →
-// 프레임 디코드 → canvas. 그리기는 2D `drawImage` 가 기본이고 맥만 WebGL 이다(createRemoteVideoWebGlPainter 의 실측) — e2e 는
-// 이 canvas 를 작은 canvas 로 복사해 픽셀을 읽는다.
+// 프레임 디코드 → canvas. 맥 · Windows 는 WebGL(Lanczos 재표본)로, Linux 는 2D `drawImage` 로 그린다
+// (createRemoteVideoWebGlPainter 의 이유) — e2e 는 이 canvas 를 작은 canvas 로 복사해 픽셀을 읽는다.
 //
 // M0 실측(WebView2 158 · CSP 가 걸린 prod 창 — 결과는 설계서 §12.1 V4·V5)이 이 파일의 모양을 정했다:
 //  · error 콜백이 온 디코더는 이미 closed 다(reset() 은 InvalidStateError). 되살리지 않고 **새 캡쳐 run 을 청한다** —
@@ -13,7 +13,7 @@ import type {
   RemoteViewerLastDrawnFrame,
   ViewerNetToGuiMessage,
 } from "./ipc";
-import { isMac } from "./platform";
+import { isMac, isWindows } from "./platform.ts";
 
 /** Channel 메시지 첫 바이트 — Rust `LocalFrameKind`. */
 export const REMOTE_LINK_MESSAGE_JSON = 1;
@@ -189,8 +189,61 @@ export interface RemoteVideoStats {
   lagMs: number | null;
   /** 같은 밀림의 묶음 평균 — 최댓값만 크면 가끔 걸리는 것이고, 평균도 크면 내내 밀리는 것이다. */
   lagAvgMs: number | null;
-  /** 그리는 경로 — 맥은 WebGL 이어야 한다(2D 로 내려가 있으면 4K 에서 느리다). */
+  /** 그리는 경로 — 맥 · Windows 는 WebGL 이어야 한다(2D 로 내려가 있으면 맥은 4K 에서 느리고, 둘 다 배율이 1:1 이 아니면 글자가 뭉개진다). */
   painter: "webgl" | "2d" | null;
+  /** 입력 → 화면 지연(RemoteInputEchoWindow)의 최근 10초 중앙값(ms) — 표본이 없으면 null. */
+  inputEchoMs: number | null;
+  inputEchoMaxMs: number | null;
+  inputEchoCount: number;
+}
+
+/** 이만큼 새 장이 없던 화면에 들어간 입력만 잰다 — 프레임이 계속 오는 중이면 다음 장이 그 입력의 반응인지 알 수 없다. */
+export const REMOTE_INPUT_ECHO_STILL_MS = 150;
+/** 이보다 오래 반응이 없던 입력은 화면을 안 바꾸는 입력이었다고 보고 버린다. */
+export const REMOTE_INPUT_ECHO_MAX_MS = 1_000;
+const REMOTE_INPUT_ECHO_WINDOW_MS = 10_000;
+
+/**
+ * 입력 → 화면 지연의 순수 장부(2026-12-08 — 툴바의 "밀림"은 캡쳐부터만 본다). 호스트는 화면이 바뀔 때만 장을 보내므로 멈춘 화면에 들어간
+ * 입력 뒤의 첫 장이 곧 그 입력의 반응이다 — 프로토콜을 바꾸지 않고 뷰어에서만 잰다. 시각은 부르는 쪽이 넣는다(시험할 수 있게).
+ */
+export class RemoteInputEchoWindow {
+  private lastDrawAtMs: number | null = null;
+  private waitingSinceMs: number | null = null;
+  private readonly samples: { atMs: number; ms: number }[] = [];
+
+  onInput(nowMs: number): void {
+    if (this.waitingSinceMs !== null && nowMs - this.waitingSinceMs <= REMOTE_INPUT_ECHO_MAX_MS) return;
+    this.waitingSinceMs = null;
+    // 아직 한 장도 못 그렸으면 다음 장은 입력의 반응이 아니라 첫 화면이다.
+    if (this.lastDrawAtMs === null || nowMs - this.lastDrawAtMs <= REMOTE_INPUT_ECHO_STILL_MS) return;
+    this.waitingSinceMs = nowMs;
+  }
+
+  onDraw(nowMs: number): void {
+    this.lastDrawAtMs = nowMs;
+    const since = this.waitingSinceMs;
+    if (since === null) return;
+    this.waitingSinceMs = null;
+    if (nowMs - since <= REMOTE_INPUT_ECHO_MAX_MS) this.samples.push({ atMs: nowMs, ms: nowMs - since });
+  }
+
+  /**
+   * 최근 10초 표본의 중앙값 · 최댓값 · 개수. 평균이 아니라 중앙값인 이유: 커서 깜빡임처럼 입력과 무관한 장이 먼저 와 짧게 잡힌 표본과
+   * 화면을 안 바꾼 입력 뒤라 길게 잡힌 표본이 섞인다 — 양 끝 몇 개에 휘둘리지 않는다.
+   */
+  take(nowMs: number): { medianMs: number; maxMs: number; count: number } | null {
+    const fresh = this.samples.filter((sample) => nowMs - sample.atMs < REMOTE_INPUT_ECHO_WINDOW_MS);
+    this.samples.splice(0, this.samples.length, ...fresh);
+    if (fresh.length === 0) return null;
+    const sorted = fresh.map((sample) => sample.ms).sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    return {
+      medianMs: sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2,
+      maxMs: sorted[sorted.length - 1],
+      count: sorted.length,
+    };
+  }
 }
 
 /** `RemoteVideoStats` 를 모으는 순수 장부 — 시각은 부르는 쪽이 넣는다(시험할 수 있게). */
@@ -230,7 +283,12 @@ export class RemoteVideoStatsWindow {
     this.lagTotalMs += lag;
   }
 
-  take(nowMs: number, size: { width: number; height: number } | null, painter: "webgl" | "2d" | null): RemoteVideoStats {
+  take(
+    nowMs: number,
+    size: { width: number; height: number } | null,
+    painter: "webgl" | "2d" | null,
+    inputEcho: { medianMs: number; maxMs: number; count: number } | null,
+  ): RemoteVideoStats {
     const seconds = Math.max(nowMs - this.windowStartMs, 1) / 1000;
     const stats: RemoteVideoStats = {
       fps: this.drawn / seconds,
@@ -240,6 +298,9 @@ export class RemoteVideoStatsWindow {
       lagMs: this.lagMaxMs,
       lagAvgMs: this.drawn > 0 ? this.lagTotalMs / this.drawn : null,
       painter,
+      inputEchoMs: inputEcho?.medianMs ?? null,
+      inputEchoMaxMs: inputEcho?.maxMs ?? null,
+      inputEchoCount: inputEcho?.count ?? 0,
     };
     this.windowStartMs = nowMs;
     this.drawn = 0;
@@ -394,9 +455,12 @@ export function remoteVideoGlLayout(
 }
 
 /**
- * WebGL 로 그린다 — 맥(WKWebView) 전용. WebKit 의 2D canvas `drawImage(VideoFrame)` 는 GPU 프로세스가 장마다 CPU 로 색 변환 · 복사한다:
+ * WebGL 로 그린다 — 맥(WKWebView) · Windows(WebView2). Linux(WebKitGTK)는 여기서 WebGL2 를 재 본 적이 없어 2D 그대로다.
+ * 맥: WebKit 의 2D canvas `drawImage(VideoFrame)` 는 GPU 프로세스가 장마다 CPU 로 색 변환 · 복사한다:
  * 4K 60fps(ROG Strix 호스트)에서 GPU 프로세스가 CPU 112% · 3.2GB 를 쓰며 그리기가 평균 34~94ms 밀리고 55fps 로 떨어졌다(2026-12-03
- * 실측, 앱에 닿을 때의 밀림은 13~24ms 였다). 텍스처로 올리면 색 변환이 GPU 몫이다. 컨텍스트를 못 만들면 null — 2D 로 그린다.
+ * 실측, 앱에 닿을 때의 밀림은 13~24ms 였다). 텍스처로 올리면 색 변환이 GPU 몫이다.
+ * Windows: 2D 는 canvas 를 영상 크기로 두고 CSS 로 늘리므로, 창 크기 · 배율(125% · 150%)이 영상과 1:1 이 아니면 합성기가 bilinear 로
+ * 늘려 글자가 뭉개진다(2026-12-08). 장치 화소에 맞춘 canvas 에 Lanczos 로 직접 재표본한다. 컨텍스트를 못 만들면 null — 2D 로 그린다.
  * preserveDrawingBuffer: 화면이 멈춰 새 장이 없는 동안에도 마지막 그림이 남아야 하고, e2e 가 이 canvas 를 다른 canvas 로 복사해 읽는다.
  */
 function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFramePainter | null {
@@ -621,6 +685,7 @@ export class RemoteVideoCanvasDecoder {
   private videoSize: { width: number; height: number } | null = null;
   private stopped = false;
   private readonly stats = new RemoteVideoStatsWindow(performance.now());
+  private readonly inputEcho = new RemoteInputEchoWindow();
   private statsDueAtMs = performance.now() + REMOTE_VIDEO_STATS_INTERVAL_MS;
 
   constructor(
@@ -635,13 +700,19 @@ export class RemoteVideoCanvasDecoder {
     canvas.width = 0;
     canvas.height = 0;
     // 같은 canvas 를 접속마다 다시 쓴다 — 한 번 고른 컨텍스트 종류는 그 canvas 에서 바뀌지 않으므로 고르는 규칙이 늘 같아야 한다.
-    this.painter = (isMac ? createRemoteVideoWebGlPainter(canvas) : null) ?? createRemoteVideo2dPainter(canvas);
+    this.painter = (isMac || isWindows ? createRemoteVideoWebGlPainter(canvas) : null) ?? createRemoteVideo2dPainter(canvas);
     this.interval = window.setInterval(() => this.onInterval(), REMOTE_FRAMES_DONE_INTERVAL_MS);
   }
 
   /** 지금 canvas 에 그려져 있는 원격 화면의 크기 — 이 접속에서 아직 한 장도 못 그렸으면 null. */
   drawnVideoSize(): { width: number; height: number } | null {
     return this.videoSize;
+  }
+
+  /** 사용자가 키를 누르거나 · 버튼을 누르거나 · 휠을 굴렸다(입력 수집이 DOM 이벤트를 받은 시각). */
+  noteUserInput(nowMs: number): void {
+    if (this.stopped) return;
+    this.inputEcho.onInput(nowMs);
   }
 
   /** 새 캡쳐 run 의 머리 — 앞 run 의 디코더를 버리고 이 avcC 로 새로 만든다. */
@@ -746,6 +817,7 @@ export class RemoteVideoCanvasDecoder {
       if (this.runId !== null) this.lastDrawn = { runId: this.runId, tsMs };
       this.lastOutputAtMs = performance.now();
       this.stats.onDraw(this.lastOutputAtMs, tsMs, this.pending.submittedAtMsOf(frame.timestamp));
+      this.inputEcho.onDraw(this.lastOutputAtMs);
       this.doneBytes += this.pending.settleThrough(frame.timestamp);
     } finally {
       frame.close();
@@ -782,7 +854,7 @@ export class RemoteVideoCanvasDecoder {
     const nowMs = performance.now();
     if (nowMs >= this.statsDueAtMs) {
       this.statsDueAtMs = nowMs + REMOTE_VIDEO_STATS_INTERVAL_MS;
-      this.hooks.onStats(this.stats.take(nowMs, this.drawnVideoSize(), this.painter?.kind ?? null));
+      this.hooks.onStats(this.stats.take(nowMs, this.drawnVideoSize(), this.painter?.kind ?? null, this.inputEcho.take(nowMs)));
     }
     if (this.doneBytes > 0) {
       const bytes = this.doneBytes;

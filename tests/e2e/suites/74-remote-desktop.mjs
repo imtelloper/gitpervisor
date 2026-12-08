@@ -273,7 +273,8 @@ export async function run({ cdp: main, report: r, fix, port }) {
   const viewerState = () => dom(viewer, '[data-gpv="remote-viewer-root"]').then((d) => d?.data.state ?? null);
   const endReason = () => dom(viewer, '[data-gpv="remote-viewer-end-reason"]').then((d) => d?.data.reason ?? null);
   /** 프레임이 그려졌는가 — 시험 무늬(remote/agent/src/capture_test_pattern.rs)는 색 막대와 색상환 띠라 색 가짓수가 많고 채도가 높다. 빈 canvas 는 0×0 이다. */
-  const showsTestPattern = (s) => !!s && s.w === 1280 && s.h === 720 && s.colors >= 12 && s.saturated >= 200;
+  // canvas 크기는 영상 크기(1280×720)가 아닐 수 있다 — WebGL 화가(맥 · Windows)는 canvas 를 창의 장치 화소에 맞춘다. 비율만 본다.
+  const showsTestPattern = (s) => !!s && s.w > 0 && s.h > 0 && Math.abs(s.w / s.h - 1280 / 720) < 0.02 && s.colors >= 12 && s.saturated >= 200;
   const waitForPicture = () => poll(() => viewer.eval(SAMPLE_CANVAS).catch(() => null), showsTestPattern, 80, 250);
   const pictureDetail = (s) => (s ? `${s.w}×${s.h} · 색 ${s.colors}가지 · 채도 높은 점 ${s.saturated}/5184` : "canvas 를 읽지 못함");
   /** 그 뒤로도 **계속** 그려지는가 — 간격을 두고 세 번 읽어 전부 달라야 한다(시험 무늬는 매 프레임 움직인다). */
@@ -659,7 +660,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     );
     const pic1 = await waitForPicture();
     r.check(
-      `${prod ? "(prod · CSP 아래) " : ""}뷰어 canvas 에 시험 무늬가 그려진다 — 1280×720 이고 색이 여러 가지다(빈 canvas 는 0×0)`,
+      `${prod ? "(prod · CSP 아래) " : ""}뷰어 canvas 에 시험 무늬가 그려진다 — 1280×720 비율이고 색이 여러 가지다(빈 canvas 는 0×0)`,
       showsTestPattern(pic1) && pic1.invisible === false,
       pictureDetail(pic1),
     );

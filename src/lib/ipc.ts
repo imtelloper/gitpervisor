@@ -3633,7 +3633,19 @@ export const ipc = {
   // 로그에 한 줄만 남긴다 — 다시 불려도 해가 없지만 실패해도 다시 부를 것이 아니라 invoke 그대로.
   remoteViewerVideoStats: (
     sessionId: number,
-    stats: { fps: number; kbps: number; width: number; height: number; decodeMs: number | null; lagMs: number | null; lagAvgMs: number | null; webgl: boolean },
+    stats: {
+      fps: number;
+      kbps: number;
+      width: number;
+      height: number;
+      decodeMs: number | null;
+      lagMs: number | null;
+      lagAvgMs: number | null;
+      webgl: boolean;
+      inputEchoMs: number | null;
+      inputEchoMaxMs: number | null;
+      inputEchoCount: number;
+    },
   ) => invoke<void>("remote_viewer_video_stats", { sessionId, ...stats }),
   remoteViewerReleaseAll: (sessionId: number) => callMutating<void>("remote_viewer_release_all", { sessionId }),
   remoteViewerPause: (sessionId: number) => callMutating<void>("remote_viewer_pause", { sessionId }),

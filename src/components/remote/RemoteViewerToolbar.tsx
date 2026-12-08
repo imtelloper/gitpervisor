@@ -207,6 +207,15 @@ export function RemoteViewerSessionControls({
               {t.videoStatsLine(videoStats)}
             </span>
           )}
+          {videoStats && videoStats.inputEchoMs !== null && (
+            <span
+              data-gpv="remote-viewer-input-echo"
+              title={t.inputEchoTitle(videoStats.inputEchoMs, videoStats.inputEchoMaxMs ?? videoStats.inputEchoMs, videoStats.inputEchoCount)}
+              className="ml-2 shrink-0 font-mono text-[11px] tabular-nums text-fg-dim"
+            >
+              {t.inputEchoLine(videoStats.inputEchoMs)}
+            </span>
+          )}
           <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />
           {link.displays.length > 0 && (
             <label

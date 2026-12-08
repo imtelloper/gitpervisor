@@ -681,6 +681,9 @@ const ko = {
       }
     },
     videoStatsLine: (stats: RemoteVideoStats) => remoteVideoStatsLine(stats, "디코드", "밀림"),
+    inputEchoLine: (medianMs: number) => `입력 ${Math.round(medianMs)}ms`,
+    inputEchoTitle: (medianMs: number, maxMs: number, count: number) =>
+      `입력한 뒤 화면이 바뀌어 그려지기까지 — 최근 10초의 중앙값 / 최댓값: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (표본 ${fmtInt(count)}개)`,
     videoStatsTitle:
       "fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
     displayLabel: "모니터",
@@ -912,6 +915,9 @@ export const remoteText = defineText(ko, {
         }
       },
       videoStatsLine: (stats) => remoteVideoStatsLine(stats, "decode", "lag"),
+      inputEchoLine: (medianMs) => `input ${Math.round(medianMs)}ms`,
+      inputEchoTitle: (medianMs, maxMs, count) =>
+        `From input to the changed screen being drawn — median / maximum over the last 10 s: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (${fmtInt(count)} ${plural(count, "sample", "samples")})`,
       videoStatsTitle:
         "fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · video size (shrinks when the remote PC lowers its quality step) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
       displayLabel: "Monitor",
