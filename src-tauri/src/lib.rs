@@ -16,6 +16,7 @@ mod health;
 // UI 언어 — 설정 해석·OS 표시 언어 판정·사용자 노출 문구의 언어(DOCS/i18n-design.md).
 mod i18n;
 mod llm;
+mod log_queue;
 mod lsp;
 mod mac_shell_launcher;
 mod mcp;
@@ -93,6 +94,8 @@ fn install_panic_hook() {
         {
             let _ = f.write_all(body.as_bytes());
         }
+        // 위 log::error! 는 대기열에 넣기만 했다 — 기본 훅 뒤 abort 될 수 있으니 짧게 내려 보내고 간다.
+        log_queue::drain_log_queue(std::time::Duration::from_millis(500));
         default(info);
     }));
 }
@@ -1219,6 +1222,9 @@ pub(crate) fn shutdown_children(app: &tauri::AppHandle) {
         fmt_count(n_lsp),
         closed,
     );
+    // RunEvent::Exit 을 거치지 않고 바로 process::exit 하는 길(health 의 강제 종료·update_apply 의 설치 프로그램
+    // 넘김)도 여기를 지나간다 — 위 정리 로그가 대기열에 남은 채 프로세스가 끝나지 않게 비운다.
+    log_queue::drain_log_queue(std::time::Duration::from_secs(2));
 }
 
 /// 업데이터가 재실행하기 직전에 프론트가 await 하는 정리 커맨드(src/stores/updater.ts).
@@ -1342,11 +1348,24 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
-        // 파일 로그(앱 로그 폴더) + stdout. log::error!·패닉·프론트 미처리 에러까지 한 파일에 모인다.
-        // 무한 증가 방지: 10MB마다 회전하고 최신 8개 아카이브만 보존(= 활성 + 8 ≈ 최신 90MB).
-        // 플러그인이 회전·시작 시점마다 오래된 것부터 지워 항상 "최신 내용"만 남긴다(KeepAll은 무한 누적).
-        .plugin(
-            tauri_plugin_log::Builder::new()
+        .plugin(tauri_plugin_dialog::init())
+        // 등록만 되어 있고 이 앱 코드는 더 이상 쓰지 않는다(capabilities/default.json의
+        // "store:default" 때문에 남겨 둔다). **사용자 데이터 저장에 다시 쓰지 마라** —
+        // 이 플러그인의 save는 비원자적 fs::write라 정전 시 파일이 깨진다.
+        // 영속화는 state.rs의 load_json/save_json(tmp+rename)을 쓴다.
+        .plugin(tauri_plugin_store::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        // 폴더 창 썸네일 — `<img src>` 로 바로 받는다(IPC·base64 를 타지 않는다). 토큰·허용 루트 검사는
+        // 처리기가 한다(commands/thumb_protocol.rs). CSP img-src 에 이 스킴이 있어야 뜬다.
+        .register_asynchronous_uri_scheme_protocol(commands::THUMB_SCHEME, commands::thumb_scheme_handler)
+        .setup(|app| {
+            // 파일 로그(앱 로그 폴더) + stdout. log::error!·패닉·프론트 미처리 에러까지 한 파일에 모인다.
+            // 무한 증가 방지: 10MB마다 회전하고 최신 8개 아카이브만 보존(= 활성 + 8 ≈ 최신 90MB).
+            // 플러그인이 회전·시작 시점마다 오래된 것부터 지워 항상 "최신 내용"만 남긴다(KeepAll은 무한 누적).
+            // 플러그인이 전역 로거를 직접 걸지 않게 split 으로 받아 log_queue 로 감싼다 — 플러그인(fern)의 쓰기 뮤텍스에
+            // 메인 스레드까지 줄 섰던 2026-12-08 멈춤 때문이다(log_queue.rs 머리 주석). 그래서 setup 맨 처음이다.
+            let (log_plugin, log_max_level, plugin_logger) = tauri_plugin_log::Builder::new()
                 .level(log::LevelFilter::Info)
                 // 의존 크레이트의 연결/핸드셰이크 INFO 노이즈를 잘라낸다. 이게 없으면 알림 1건마다
                 // 6줄씩 쌓이는 zbus SASL 핸드셰이크가 로그를 채워 정작 앱 신호가 묻힌다
@@ -1361,20 +1380,11 @@ pub fn run() {
                 .level_for("notify_debouncer_full", log::LevelFilter::Warn)
                 .max_file_size(10_000_000)
                 .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(8))
-                .build(),
-        )
-        .plugin(tauri_plugin_dialog::init())
-        // 등록만 되어 있고 이 앱 코드는 더 이상 쓰지 않는다(capabilities/default.json의
-        // "store:default" 때문에 남겨 둔다). **사용자 데이터 저장에 다시 쓰지 마라** —
-        // 이 플러그인의 save는 비원자적 fs::write라 정전 시 파일이 깨진다.
-        // 영속화는 state.rs의 load_json/save_json(tmp+rename)을 쓴다.
-        .plugin(tauri_plugin_store::Builder::new().build())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
-        // 폴더 창 썸네일 — `<img src>` 로 바로 받는다(IPC·base64 를 타지 않는다). 토큰·허용 루트 검사는
-        // 처리기가 한다(commands/thumb_protocol.rs). CSP img-src 에 이 스킴이 있어야 뜬다.
-        .register_asynchronous_uri_scheme_protocol(commands::THUMB_SCHEME, commands::thumb_scheme_handler)
-        .setup(|app| {
+                // 줄 머리는 QueuedLogger 가 호출 시각으로 이미 붙였다 — 플러그인이 또 붙이면 두 번 찍히고 시각도 "쓴 시각"이 된다.
+                .format(|out, message, _record| out.finish(format_args!("{message}")))
+                .split(app.handle())?;
+            app.handle().plugin(log_plugin)?;
+            log_queue::install_queued_logger(plugin_logger, log_max_level)?;
             // 크래시 로그 경로 확정(패닉 훅이 여기에 남긴다) + 시작 로그.
             if let Ok(dir) = app.path().app_log_dir() {
                 let _ = std::fs::create_dir_all(&dir);
@@ -2057,6 +2067,7 @@ pub fn run() {
         Ok(app) => app.run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 shutdown_children(app);
+                log_queue::drain_log_queue(std::time::Duration::from_secs(2));
             }
         }),
         Err(e) => {
@@ -2064,6 +2075,7 @@ pub fn run() {
             log::error!("Tauri 런타임 실행 실패: {e:?}");
             append_crash_log(&format!("\n===== RUNTIME FAILURE @ {when} =====\n{e:?}\n"));
             eprintln!("error while running tauri application: {e:?}");
+            log_queue::drain_log_queue(std::time::Duration::from_secs(2));
             std::process::exit(1);
         }
     }
@@ -2550,6 +2562,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 로그 플러그인의 로거는 log_queue 를 거쳐야 한다. `.build()` 로 되돌리면 플러그인이 fern 로거를 전역에 직접 걸어
+    /// 모든 스레드가 다시 그 쓰기 뮤텍스에 줄 선다.
+    #[test]
+    fn log_plugin_logger_goes_through_log_queue() {
+        let src = include_str!("lib.rs");
+        // 테스트 모듈 앞까지만 본다 — 아래 검사 문자열이 이 테스트 안에서 스스로 참이 되지 않게.
+        let body = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("테스트 모듈 경계")];
+        let why = "2026-12-08 설치본이 하루 11번 11~35초 멈췄다 — 메인 스레드가 웹뷰 로그를 직접 파일에 쓰다 로거 뮤텍스 줄에 섰다(log_queue.rs 머리 주석)";
+        let builder = "tauri_plugin_log::Builder::new()";
+        assert_eq!(body.matches(builder).count(), 1, "로그 플러그인 빌더는 setup 의 한 곳에만 있어야 한다. {why}");
+        let start = body.find(builder).unwrap_or_default();
+        let chain = &body[start..start + body[start..].find("?;").expect("로그 플러그인 빌더 체인의 끝(`?;`)")];
+        assert!(
+            chain.contains(".split(") && !chain.contains(".build()"),
+            "로그 플러그인은 .split( 으로 만들어 로거를 손에 쥐어야 한다(.build() 는 전역 로거를 직접 건다). {why}"
+        );
+        assert!(body.contains("log_queue::install_queued_logger("), "split 으로 받은 로거를 install_queued_logger( 로 걸어야 한다. {why}");
     }
 
     /// 코드 내비게이션 커맨드는 git grep 실패를 빈 결과로 바꾸지 않는다 — 예전엔 `Err(_) => return Ok(빈것)`

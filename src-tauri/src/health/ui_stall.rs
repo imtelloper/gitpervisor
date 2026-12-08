@@ -22,8 +22,10 @@ const PROBE_EVERY: Duration = Duration::from_secs(1);
 /// 이만큼 응답이 없으면 멈춤으로 본다 — Windows 가 "응답 없음"을 띄우는 5초보다 길게 잡아, 잠깐 무거운 작업(큰 창
 /// 생성 등)으로는 덤프가 나오지 않게 한다.
 const STALL_AFTER: Duration = Duration::from_secs(10);
-/// 남겨 둘 덤프 수 — 오래된 것부터 지운다(dev 앱 실측 한 개 0.9MB).
-const KEEP_DUMPS: usize = 3;
+/// 남겨 둘 덤프 수 — 오래된 것부터 지운다. 2026-12-08 하루 11번 멈추자 3개로는 전날 덤프가 밀려 지워졌다. 한 개
+/// 약 1.4MB(설치본 실측)라 10개도 15MB 남짓이고, 덤프 폴더는 로그 폴더 총량 상한(`prune_logs`)이 세지 않는 하위
+/// 폴더라 여기 상한이 유일한 상한이다.
+const KEEP_DUMPS: usize = 10;
 const DUMP_PREFIX: &str = "ui-stall-";
 
 /// 메인 스레드에 예약한 확인 작업이 아직 안 돌았다.
@@ -81,11 +83,15 @@ pub fn spawn(app: AppHandle, dump_dir: PathBuf) {
                 match judge(posted_at.map(|p| p.elapsed()), stall_from.is_some()) {
                     Verdict::StallBegan => {
                         stall_from = posted_at;
-                        // 덤프 **전에** 남긴다 — 덤프가 이 스레드까지 붙잡아도(로더 락 등) 멈춤 사실은 남는다.
+                        // 2026-12-08: 이 log::warn! 이 로거 뮤텍스에 걸려 덤프가 멈춤이 풀린 뒤에야 찍혔다(남은 덤프 3개가
+                        // 전부 한가한 메인 스레드). 이제 warn 은 대기열에 넣기만 하고, 300ms 동안 그 줄이 디스크에 내려가기를
+                        // 기다린 뒤 덤프한다 — 평소엔 덤프가 이 스레드를 붙잡아도(로더 락 등) 멈춤 사실이 남고, 로그 쓰기가
+                        // 막혀 있으면 300ms 만에 넘어가 덤프에 **막힌 log-writer 스레드의 스택**이 찍힌다.
                         log::warn!(
                             "[ui-stall] 메인 스레드 {}초 무응답 — 덤프를 남긴다", // i18n-ok: 로그
                             STALL_AFTER.as_secs()
                         );
+                        crate::log_queue::drain_log_queue(Duration::from_millis(300));
                         match write_dump(&dump_dir) {
                             Ok(Some(path)) => log::warn!("[ui-stall] 덤프 {}", path.display()), // i18n-ok: 로그
                             Ok(None) => {}
