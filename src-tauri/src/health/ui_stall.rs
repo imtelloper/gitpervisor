@@ -154,6 +154,8 @@ fn write_dump(dir: &Path) -> Result<Option<PathBuf>, String> {
     let kind = MiniDumpWithThreadInfo | MiniDumpWithHandleData | MiniDumpWithUnloadedModules;
     // SAFETY: 핸들은 모두 이 함수 안에서 살아 있다(GetCurrentProcess 는 의사 핸들이라 닫지 않는다). 다른 스레드에서
     // 자기 프로세스를 덤프하는 것은 허용된다 — 덤프하는 동안 나머지 스레드는 dbghelp 가 잠시 세운다.
+    // ponytail: 세워진 스레드가 힙 락을 쥐고 있으면 dbghelp 가 그 락을 기다려 프로세스가 영영 선다(스레드 100개가 바쁜 테스트 러너에서
+    // 실측 2026-12-08). 앱은 바쁜 스레드가 적어 드물지만 0 은 아니다 — 없애려면 덤프를 별도 프로세스가 쓰게 한다.
     let ok = unsafe {
         MiniDumpWriteDump(
             GetCurrentProcess(),
@@ -214,9 +216,23 @@ mod tests {
     }
 
     /// 실제로 덤프가 써지는지 — 쓰고 나서 크기를 본다(빈 파일이면 dbghelp 호출이 실패한 것이다).
+    /// 이 테스트만 도는 자식 프로세스에서 쓴다: 병렬 러너 안에서 쓰면 dbghelp 가 세운 다른 테스트 스레드가 힙 락을 쥔 채라 러너가 통째로
+    /// 섰다(2026-12-08 `cargo test --lib` 가 10분 넘게 멈춤 — 스레드 108개 중 103개가 Suspended, 이 테스트 스레드만 깨어 기다리고 있었다).
     #[cfg(windows)]
     #[test]
     fn writes_a_real_minidump_of_this_process() {
+        const CHILD_MARK: &str = "GPV_TEST_UI_STALL_DUMP_CHILD";
+        if std::env::var_os(CHILD_MARK).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "health::ui_stall::tests::writes_a_real_minidump_of_this_process", "--test-threads=1"])
+                .env(CHILD_MARK, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            // "1 passed" 까지 본다 — 테스트 이름이 바뀌어 자식이 0개를 돌리고 성공으로 끝나는 것을 통과로 치지 않게.
+            assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("gpv-ui-stall-dump-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = write_dump(&dir).expect("덤프 성공").expect("Windows 는 경로를 준다");

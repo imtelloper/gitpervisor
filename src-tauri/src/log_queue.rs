@@ -284,10 +284,17 @@ mod tests {
 
         let got = lines(&got);
         let delivered = got.iter().filter(|l| l.contains("[t][INFO] line-")).count() as u64;
-        let report = got.iter().find(|l| l.contains("[log-queue]")).unwrap_or_else(|| panic!("버림 보고가 없다: {got:?}"));
+        // 버림 보고는 쓰기 스레드가 줄을 집을 때마다 그때까지의 수로 낸다 — 스레드가 보내는 도중에 깨면 보고가 둘로 갈린다
+        // (2026-12-08 병렬 실행에서 첫 보고만 보고 빨갰다). 합이 버린 줄 수와 맞아야 한다.
+        let reports: Vec<&String> = got.iter().filter(|l| l.contains("[log-queue] ") && l.contains("줄을 버렸다")).collect();
+        let reported: u64 = reports
+            .iter()
+            .map(|l| l.split("[log-queue] ").nth(1).and_then(|rest| rest.split('줄').next()).and_then(|n| n.parse::<u64>().ok()).unwrap_or_else(|| panic!("버림 보고의 줄 수를 못 읽었다: {l}")))
+            .sum();
         let dropped = 20 - delivered;
         assert!(dropped >= 15, "용량 4 + 쓰는 중 1 을 넘는 줄은 버려야 한다: {got:?}");
-        assert!(report.contains(&format!("[log-queue] {dropped}줄을 버렸다")) && report.contains("[WARN]"), "{report}");
+        assert!(!reports.is_empty() && reports.iter().all(|l| l.contains("[WARN]")), "버림 보고가 없거나 WARN 이 아니다: {got:?}");
+        assert_eq!(reported, dropped, "버림 보고의 합이 버린 줄 수와 다르다: {got:?}");
     }
 
     #[test]
