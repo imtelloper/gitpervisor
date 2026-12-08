@@ -95,8 +95,8 @@ export function RemoteViewerSession({
 
   const pathKind = view.path?.path ?? null;
   useEffect(() => {
-    onSummary(sessionId, { phase: link.phase, path: pathKind });
-  }, [onSummary, sessionId, link.phase, pathKind]);
+    onSummary(sessionId, { phase: link.phase, path: pathKind, files: filesAvailability });
+  }, [onSummary, sessionId, link.phase, pathKind, filesAvailability]);
 
   // 메인 창이 이 탭을 다시 가리켰다 — 끝난 접속이면 거기서 다시 접속한다(살아 있으면 보이기만 한다).
   const seenFocusCountRef = useRef(focusCount);

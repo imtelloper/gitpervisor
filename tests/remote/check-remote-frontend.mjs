@@ -432,8 +432,13 @@ console.log("뷰어 창 — 탭 목록");
   const paused = (userPaused, windowHidden, selected) => tabs.remoteViewerTabPaused({ userPaused, windowHidden, selected });
   check("보이는 탭만 영상을 받는다 — 숨은 탭은 일시정지", paused(false, false, true) === false && paused(false, false, false) === true);
   check("사용자 일시정지 · 창 최소화도 일시정지다", paused(true, false, true) && paused(false, true, true));
-  check("탭이 하나면 메뉴에 새 창으로 띄우기가 없다", tabs.remoteViewerTabMenuItems(1).join(",") === "close");
-  check("탭이 둘 이상이면 새 창으로 띄우기 · 탭 닫기", tabs.remoteViewerTabMenuItems(2).join(",") === "moveToNewWindow,close");
+  check("탭이 하나면 메뉴에 새 창으로 띄우기가 없다", tabs.remoteViewerTabMenuItems(1, null).join(",") === "close");
+  check("탭이 둘 이상이면 새 창으로 띄우기 · 탭 닫기", tabs.remoteViewerTabMenuItems(2, null).join(",") === "moveToNewWindow,close");
+  check("접속 중이 아닌 탭(files=null)은 메뉴에 파일이 없다", !tabs.remoteViewerTabMenuItems(2, null).includes("openFiles"));
+  for (const files of ["ready", "viewOnly", "unsupported"]) {
+    check(`files=${files} 이면 파일이 맨 앞(탭 하나)`, tabs.remoteViewerTabMenuItems(1, files).join(",") === "openFiles,close");
+    check(`files=${files} 이면 파일이 맨 앞(탭 둘 이상)`, tabs.remoteViewerTabMenuItems(2, files).join(",") === "openFiles,moveToNewWindow,close");
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -20,6 +20,8 @@ const remoteViewerDividerCls = "h-4 w-px shrink-0 bg-edge";
 export interface RemoteViewerTabSummary {
   phase: RemoteViewerLinkView["phase"];
   path: RemoteConnectionPath | null;
+  /** 탭 우클릭 메뉴의 [파일] — 접속 중이 아니면 null. */
+  files: RemoteViewerFilesAvailability | null;
 }
 
 function remoteViewerPathDotCls(path: RemoteConnectionPath | null): string {

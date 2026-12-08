@@ -917,6 +917,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     {
       const filesBtn = await poll(() => dom(viewer, '[data-gpv="remote-viewer-files"]'), (v) => !!v && !v.disabled, 20, 250);
       r.check("제어 세션: 툴바 [파일] 버튼이 켜져 있다(availability=ready)", filesBtn?.disabled === false && filesBtn.data.availability === "ready", J(filesBtn?.data));
+      // 탭 우클릭 메뉴에도 [파일] — 같은 권한 판정이라 제어 세션에선 켜져 있다. 메뉴는 Esc 로 닫는다.
+      await viewer.eval(`(() => { const t = document.querySelector('[data-gpv="remote-viewer-tab"]'); const r = t.getBoundingClientRect();
+        t.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: r.left + 10, clientY: r.bottom })); })()`).catch(() => null);
+      const menuFiles = await poll(() => dom(viewer, '[data-gpv="remote-viewer-tab-menu-openFiles"]'), (v) => !!v, 20, 250);
+      r.check("제어 세션: 탭 우클릭 메뉴에 [파일] 항목이 켜져 있다", menuFiles?.disabled === false, J(menuFiles));
+      await viewer.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`).catch(() => null);
       const sessionId = await viewerSessionId();
       const before = await docWindowsBefore(main);
       const clicked = await click(viewer, '[data-gpv="remote-viewer-files"]');

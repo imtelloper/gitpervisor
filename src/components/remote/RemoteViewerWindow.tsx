@@ -127,7 +127,9 @@ function RemoteViewerTabs({ bootstrap, initialTabs }: { bootstrap: RemoteViewerB
 
   const onSummary = useCallback((sessionId: number, summary: RemoteViewerTabSummary) => {
     setSummaries((all) =>
-      all[sessionId]?.phase === summary.phase && all[sessionId]?.path === summary.path ? all : { ...all, [sessionId]: summary },
+      all[sessionId]?.phase === summary.phase && all[sessionId]?.path === summary.path && all[sessionId]?.files === summary.files
+        ? all
+        : { ...all, [sessionId]: summary },
     );
   }, []);
 
@@ -172,6 +174,7 @@ function RemoteViewerTabs({ bootstrap, initialTabs }: { bootstrap: RemoteViewerB
     };
   }, [menu]);
 
+  const menuFiles = menu ? (summaries[menu.sessionId]?.files ?? null) : null;
   const selectedPhase = state.selected === null ? null : (summaries[state.selected]?.phase ?? "connecting");
 
   return (
@@ -215,22 +218,38 @@ function RemoteViewerTabs({ bootstrap, initialTabs }: { bootstrap: RemoteViewerB
           style={{ left: Math.min(menu.x, window.innerWidth - 200), top: menu.y }}
           className="fixed z-50 min-w-[180px] rounded-md border border-edge bg-panel py-1 text-[12px] text-fg shadow-lg"
         >
-          {remoteViewerTabMenuItems(state.tabs.length).map((item) => (
-            <button
-              key={item}
-              role="menuitem"
-              data-gpv={`remote-viewer-tab-menu-${item}`}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setMenu(null);
-                if (item === "moveToNewWindow") moveTabToNewWindow(menu.sessionId);
-                else closeTab(menu.sessionId);
-              }}
-              className="flex w-full items-center px-3 py-1.5 text-left hover:bg-raised"
-            >
-              {item === "moveToNewWindow" ? t.moveTabToNewWindow : t.closeTab}
-            </button>
-          ))}
+          {remoteViewerTabMenuItems(state.tabs.length, menuFiles).map((item) => {
+            const filesBlocked = item === "openFiles" && menuFiles !== "ready";
+            return (
+              <button
+                key={item}
+                role="menuitem"
+                data-gpv={`remote-viewer-tab-menu-${item}`}
+                disabled={filesBlocked}
+                title={item === "openFiles" && menuFiles ? t.filesTitle(menuFiles) : undefined}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setMenu(null);
+                  switch (item) {
+                    case "openFiles":
+                      void enqueueRemoteViewerCommand("open_files", () => ipc.remoteViewerOpenFiles(menu.sessionId));
+                      return;
+                    case "moveToNewWindow":
+                      moveTabToNewWindow(menu.sessionId);
+                      return;
+                    case "close":
+                      closeTab(menu.sessionId);
+                      return;
+                    default:
+                      void (item satisfies never);
+                  }
+                }}
+                className="flex w-full items-center px-3 py-1.5 text-left hover:bg-raised disabled:opacity-50 disabled:hover:bg-transparent"
+              >
+                {item === "openFiles" ? t.files : item === "moveToNewWindow" ? t.moveTabToNewWindow : t.closeTab}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

@@ -1,6 +1,7 @@
 // 원격 뷰어 창의 탭 목록(DOCS/remote-desktop-design.md §9.3 D-U5) — 접속 하나 = 탭 하나. 화면에 보이는 탭 하나만 입력을 보내고
 // 영상을 받는다(숨은 탭은 일시정지). DOM·IPC 를 모르는 순수 함수들.
 import type { RemoteViewerTab } from "./ipc";
+import type { RemoteViewerFilesAvailability } from "./remote-viewer-session";
 
 export interface RemoteViewerTabsState {
   /** 연 순서 그대로. */
@@ -52,7 +53,14 @@ export function remoteViewerTabPaused(tab: { userPaused: boolean; windowHidden: 
   return tab.userPaused || tab.windowHidden || !tab.selected;
 }
 
-/** 탭의 우클릭 메뉴 — 새 창으로 띄우기는 이 창에 탭이 둘 이상일 때만(하나뿐이면 창을 옮기는 것과 같다). */
-export function remoteViewerTabMenuItems(tabCount: number): ("moveToNewWindow" | "close")[] {
-  return tabCount > 1 ? ["moveToNewWindow", "close"] : ["close"];
+/**
+ * 탭의 우클릭 메뉴 — 새 창으로 띄우기는 이 창에 탭이 둘 이상일 때만(하나뿐이면 창을 옮기는 것과 같다).
+ * 파일은 그 탭이 접속 중일 때만(`files` 가 null 이 아님) — 보기 전용 · 미지원이면 항목은 있되 꺼진다.
+ */
+export function remoteViewerTabMenuItems(
+  tabCount: number,
+  files: RemoteViewerFilesAvailability | null,
+): ("openFiles" | "moveToNewWindow" | "close")[] {
+  const rest = tabCount > 1 ? (["moveToNewWindow", "close"] as const) : (["close"] as const);
+  return files === null ? [...rest] : ["openFiles", ...rest];
 }
