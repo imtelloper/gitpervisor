@@ -78,17 +78,13 @@ export function PaneTreeRoot({
           headers={headers}
         />
       );
-      // 1/3·1/2 확대 — 확대 칸은 제 쪽 가장자리에 세로 꽉 찬 한 열, 나머지 칸은 그 칸만 뺀 같은 분할 그대로 남은 폭에
-      // 둔다(모아보기의 나란히 확대와 같다). 저장된 분할 트리는 건드리지 않아 확대를 풀면 그대로 돌아간다.
+      // 1/3·1/2 확대 — 확대 칸은 늘 오른쪽 가장자리에 세로 꽉 찬 한 열, 나머지 칸은 그 칸만 뺀 같은 분할 그대로 남은
+      // 폭에 둔다(모아보기의 나란히 확대와 같다). 저장된 분할 트리는 건드리지 않아 확대를 풀면 그대로 돌아간다.
       const frac = zoomWidthFrac(zoomWidth);
       const rest = frac < 1 ? removePane(tab.layout, leaf.paneId) : null;
       if (!rest) return zoomed;
       return (
-        <div
-          className={`flex h-full w-full gap-px bg-edge ${
-            leafOnLeft(tab.layout, leaf.paneId) ? "" : "flex-row-reverse"
-          }`}
-        >
+        <div className="flex h-full w-full flex-row-reverse gap-px bg-edge">
           <div className="min-w-0 bg-base" style={{ flex: `${frac} 1 0` }}>
             {zoomed}
           </div>
@@ -121,14 +117,6 @@ export function PaneTreeRoot({
 function findLeaf(node: Pane, paneId: string): Extract<Pane, { kind: "leaf" }> | null {
   if (node.kind === "leaf") return node.paneId === paneId ? node : null;
   return findLeaf(node.a, paneId) ?? findLeaf(node.b, paneId);
-}
-
-/** 나란히 확대에서 확대 칸을 세울 쪽 — 원래 자리가 왼쪽이면 왼쪽(모아보기와 같은 규칙). 트리를 내려가다 처음 만나는
- *  좌우 분할에서 어느 쪽 가지인지로 정한다. 좌우 분할이 없으면(위아래로만 쌓임) 왼쪽. */
-function leafOnLeft(node: Pane, paneId: string): boolean {
-  if (node.kind === "leaf") return true;
-  const inA = findLeaf(node.a, paneId) !== null;
-  return node.dir === "row" ? inA : leafOnLeft(inA ? node.a : node.b, paneId);
 }
 
 // 순수 분기 — 훅 없음 (리프↔분할 전환 시 훅 개수 변동 방지)

@@ -191,27 +191,26 @@ function shapeFor(mode: AggregateLayout, n: number) {
   return { cols, rows, rowLens };
 }
 
-/** 1/3·1/2 확대 배치 — 확대 칸은 제 쪽 가장자리에 세로 꽉 찬 한 열, 나머지 칸은 남은 폭에 같은 모드로 균등하게
- *  다시 깐다(겹쳐 덮지 않는다). 값은 그리드 컨테이너 기준 CSS calc. 트랙 비율(aggregateTracks)은 건드리지 않아
- *  확대를 풀면 그대로 돌아간다. */
+/** 1/3·1/2 확대 배치 — 확대 칸은 늘 오른쪽 가장자리에 세로 꽉 찬 한 열, 나머지 칸은 남은 폭에 같은 모드로 균등하게
+ *  다시 깐다(겹쳐 덮지 않는다). 원래 자리 쪽에 세우면 칸마다 좌우가 바뀌어 눈이 따라다녀야 했다(2026-12-08 사용자 지적).
+ *  값은 그리드 컨테이너 기준 CSS calc. 트랙 비율(aggregateTracks)은 건드리지 않아 확대를 풀면 그대로 돌아간다. */
 function sideBySideLayout(
   rest: readonly string[],
   zoomed: string,
-  zoomOnLeft: boolean,
   frac: number,
   mode: AggregateLayout,
 ): Map<string, { top: string; left: string; width: string; height: string }> {
   const avail = `(100% - ${GAP * 3}px)`;
   const zoomW = `${frac} * ${avail}`;
   const restW = `${1 - frac} * ${avail}`;
-  const restLeft = zoomOnLeft ? `${GAP * 2}px + ${zoomW}` : `${GAP}px`;
+  const restLeft = `${GAP}px`;
   const out = new Map([
     [
       zoomed,
       {
         top: `${GAP}px`,
         height: `calc(100% - ${GAP * 2}px)`,
-        left: zoomOnLeft ? `${GAP}px` : `calc(${GAP * 2}px + ${restW})`,
+        left: `calc(${GAP * 2}px + ${restW})`,
         width: `calc(${zoomW})`,
       },
     ],
@@ -617,15 +616,13 @@ export function AggregateTerminals() {
   }, [zoomed, all, selected]);
   const n = shown.length;
   const { cols, rows, rowLens } = shapeFor(layout, n);
-  // 1/3·1/2 확대면 나란히 배치(전체 확대는 아래 렌더에서 그리드를 덮는다). 확대 칸은 원래 열이 왼쪽 절반이면 왼쪽에.
-  const zoomIdx = zoomedId ? shown.findIndex((t) => t.id === zoomedId) : -1;
+  // 1/3·1/2 확대면 나란히 배치(전체 확대는 아래 렌더에서 그리드를 덮는다).
   const zoomFrac = zoomWidthFrac(zoomWidth);
   const sideBySide =
     zoomedId && zoomFrac < 1
       ? sideBySideLayout(
           shown.filter((t) => t.id !== zoomedId).map((t) => t.id),
           zoomedId,
-          zoomIdx % cols < rowLens[Math.floor(zoomIdx / cols)] / 2,
           zoomFrac,
           layout,
         )
