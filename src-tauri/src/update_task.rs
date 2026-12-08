@@ -9,7 +9,7 @@ use std::path::Path;
 use windows::core::{Interface, BSTR};
 use windows::Win32::System::TaskScheduler::{
     IExecAction, IRegisteredTask, ITaskDefinition, ITaskFolder, TASK_ACTION_EXEC, TASK_ACTION_TYPE, TASK_CREATE_OR_UPDATE,
-    TASK_LOGON_INTERACTIVE_TOKEN, TASK_LOGON_TYPE, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE,
+    TASK_LOGON_INTERACTIVE_TOKEN,
 };
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR};
 
@@ -118,28 +118,6 @@ fn single_exec_action(def: &ITaskDefinition) -> windows::core::Result<Option<(St
         exec.Path(&mut path)?;
         exec.Arguments(&mut args)?;
         Ok(Some((path.to_string(), args.to_string())))
-    }
-}
-
-/// 이미 등록된 작업의 동작 · 주체가 지금 등록하려는 것과 같은가. 같으면 손대지 않는다 — 조용한 업데이트 중에는 이 작업이
-/// 실행 중인 채로 설치 프로그램이 등록 훅을 부른다(§5).
-fn registered_task_matches(task: &IRegisteredTask, user_sid: &str, exe: &str) -> windows::core::Result<bool> {
-    // SAFETY: 유효한 COM 인터페이스에 대한 조회 호출.
-    unsafe {
-        let def = task.Definition()?;
-        let principal = def.Principal()?;
-        let mut user = BSTR::new();
-        principal.UserId(&mut user)?;
-        let mut logon = TASK_LOGON_TYPE::default();
-        principal.LogonType(&mut logon)?;
-        let mut level = TASK_RUNLEVEL_TYPE::default();
-        principal.RunLevel(&mut level)?;
-        let Some((path, args)) = single_exec_action(&def)? else { return Ok(false) };
-        Ok(user.to_string().eq_ignore_ascii_case(user_sid)
-            && logon == TASK_LOGON_INTERACTIVE_TOKEN
-            && level == TASK_RUNLEVEL_HIGHEST
-            && same_path_ignoring_case(Path::new(strip_quotes(&path)), Path::new(exe))
-            && args == APPLY_UPDATE_FLAG)
     }
 }
 
@@ -276,12 +254,8 @@ fn register_update_task_as_admin() -> i32 {
         };
     };
     let Some(sid) = current_user_sid() else { return EXIT_USER_SID_UNREADABLE };
-    // 기존 작업을 읽지 못하면(손상 · 권한) 다시 등록해 덮는다 — 비교는 건너뛰기 위한 최적화일 뿐이다.
-    if let Ok(Some(task)) = get_update_task(&root) {
-        if registered_task_matches(&task, &sid, &exe).unwrap_or(false) {
-            return 0;
-        }
-    }
+    // 설치할 때마다 다시 등록한다. "내용이 같으면 건너뛰기"는 두지 않는다 — COM 은 주체를 SID 가 아니라 계정 이름으로
+    // 돌려줘 비교가 늘 어긋났고(A9), 조용한 업데이트 중 이 훅이 불릴 때 작업 인스턴스는 이미 끝나 있다(A8). 2026-12-08 Win11 실기.
     match register_update_task(&root, &sid, &exe) {
         Ok(()) => 0,
         Err(_) => EXIT_REGISTER_FAILED,
