@@ -1216,6 +1216,18 @@ avcC를 낸다(amf는 이 PC에서 인코더가 안 열려 미확인, videotoolb
 | **macOS** — 캡쳐 `avfoundation` · 인코드 VideoToolbox · 입력 `CGEventPost`(가상 키코드, 포인트 좌표) | 수식키 자리 바꿈(Alt → ⌘, Win → Option) — Win 조합은 뷰어 Windows가 먼저 먹어서 ⌘를 Win 자리에 두면 ⌘C·⌘V조차 못 보낸다. **입력 소스 전환**은 툴바(호스트가 API로 바꾼다 — §7.4) · **더블클릭·드래그·Caps Lock**(§7.4) | 기준. **Retina 좌표**(포인트 대 픽셀), Secure Input 중 주입`[입력 S9]`, 주입한 keydown의 자동 반복 | 위 둘의 합(자리 바꿈은 Alt → ⌘, Super → Option) |
 | **Ubuntu** — 캡쳐 포털+PipeWire+`gst-launch` · 인코드 x264enc/VA · 입력 포털 `NotifyKeyboardKeycode`(evdev)·`NotifyPointerMotionAbsolute`(스트림 좌표) | Win 키 → Super(둘 다 뷰어 OS가 먼저 먹는다 — 툴바). **ibus/fcitx에서 한/영 주입** · 키 반복은 호스트 쪽 클라이언트가 한다(뷰어의 repeat는 버린다) | 수식키 자리 바꿈(⌘ → Alt, Option → Super) | 기준. **`restore_token` 재사용**, 잠금 해제 뒤 포털 시작 지연 |
 
+**Ubuntu 24.04.5 Desktop 실기(2026-12-08 · Hyper-V VM · 상대는 Windows 10 VM)** — 표의 Ubuntu 줄은 설계이고, 구현된 호스트는 X11 뿐이다.
+
+- **뷰어(WebKitGTK 2.52)**: 기본 설치에는 GStreamer H.264 디코더가 없다(`gst-inspect-1.0` 에 h264 디코더 0개) — 접속이 "이 PC는 원격
+  화면(H.264)을 풀 수 없어…"로 끝난다. `gstreamer1.0-libav` 를 깔고 앱을 다시 띄우면 `avdec_h264` 로 풀린다: Windows 호스트의
+  1024×768 화면이 보이고(직접 연결, 디코드 4ms) 클릭 · 키 입력이 닿는다. 그래서 deb 에 `Recommends: gstreamer1.0-libav` 를 넣었고
+  (apt 는 권장 패키지를 같이 깐다), 종료 사유 문구가 패키지 이름을 말한다(AppImage · 다른 배포판 몫).
+- **호스트 · Xorg 세션**(로그인 화면의 "Ubuntu on Xorg", 또는 `/etc/gdm3/custom.conf` 의 `WaylandEnable=false`): 승인 창 →
+  `--source x11:0,0,1600x900 --encoder openh264` 로 캡처되고, Windows 뷰어의 클릭 · 키 입력이 우분투에 닿는다.
+- **호스트 · Wayland 세션(Ubuntu 기본값)**: **미구현**이다(포털 경로 없음 — 도우미가 `DesktopBackend::Unavailable`). net 은 접속을 받고
+  승인 창도 뜨는데, 뷰어에는 "켜진 디스플레이가 없습니다"만 보였다. 받기를 켠 쪽 상태 줄에 사유를 붙이고
+  (`remote_host_wayland_session_has_no_screen`), 설정의 "Linux: GNOME Wayland 에서만 받을 수 있고…"(실제와 반대)를 고쳤다.
+
 **OS가 달라 어긋나는 것을 와이어에서 통일하는 방법**
 
 | 어긋나는 것 | 와이어의 한 가지 표현 | 변환하는 곳 |

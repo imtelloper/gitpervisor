@@ -370,7 +370,7 @@ function koViewerEndReason(reason: RemoteViewerEndReason): string {
     case "connectionLost":
       return "네트워크 연결이 끊겼습니다.";
     case "decoderUnsupported":
-      return `이 PC는 원격 화면(H.264)을 풀 수 없어 뷰어로 쓸 수 없습니다. Linux 에서는 GStreamer H.264 디코더 패키지가 필요합니다. (${reason.detail})`;
+      return `이 PC는 원격 화면(H.264)을 풀 수 없어 뷰어로 쓸 수 없습니다. Linux 에서는 GStreamer H.264 디코더 패키지를 설치하고 Gitpervisor 를 다시 실행해야 합니다(Ubuntu · Debian: sudo apt install gstreamer1.0-libav). (${reason.detail})`;
     case "decoderFailed":
       return "원격 화면을 푸는 중 오류가 되풀이돼 접속을 끊었습니다.";
     case "pinUnsupported":
@@ -401,7 +401,7 @@ function enViewerEndReason(reason: RemoteViewerEndReason): string {
     case "connectionLost":
       return "The network connection was lost.";
     case "decoderUnsupported":
-      return `This PC cannot decode the remote screen (H.264), so it cannot be used as a viewer. On Linux, a GStreamer H.264 decoder package is required. (${reason.detail})`;
+      return `This PC cannot decode the remote screen (H.264), so it cannot be used as a viewer. On Linux, install a GStreamer H.264 decoder package and restart Gitpervisor (Ubuntu / Debian: sudo apt install gstreamer1.0-libav). (${reason.detail})`;
     case "decoderFailed":
       return "Decoding the remote screen kept failing, so the connection was closed.";
     case "pinUnsupported":
@@ -433,7 +433,7 @@ function koHostNotice(notice: RemoteHostNotice): string {
     case "locked":
       return "원격 PC가 잠겼습니다.";
     case "noDisplay":
-      return "원격 PC에 켜진 디스플레이가 없습니다 — 모니터를 켜거나 더미 HDMI 플러그를 꽂아야 합니다.";
+      return "원격 PC에 켜진 디스플레이가 없습니다 — 모니터를 켜거나 더미 HDMI 플러그를 꽂아야 합니다. 원격 PC가 Linux 의 Wayland 세션이어도 이렇게 보입니다(그쪽에서 Xorg 세션으로 로그인해야 합니다).";
     case "awaitingHostConfirm":
       return "원격 PC에서 확인을 기다리는 중입니다 — 그동안 입력이 전달되지 않습니다.";
     case "encoderFallback":
@@ -474,7 +474,7 @@ function enHostNotice(notice: RemoteHostNotice): string {
     case "locked":
       return "The remote PC is locked.";
     case "noDisplay":
-      return "The remote PC has no active display — turn on a monitor or plug in a dummy HDMI plug.";
+      return "The remote PC has no active display — turn on a monitor or plug in a dummy HDMI plug. A Linux PC in a Wayland session also shows up like this (log in to an Xorg session there).";
     case "awaitingHostConfirm":
       return "Waiting for confirmation on the remote PC — input is not delivered meanwhile.";
     case "encoderFallback":
@@ -605,7 +605,7 @@ const ko = {
       "Windows: 잠금 화면·로그온 화면·UAC 확인 창은 보이지도 조작되지도 않습니다. 관리자 권한으로 뜬 창은 보이지만 입력이 닿지 않습니다.",
     limitMac: "macOS: 처음 접속을 받을 때 화면 기록·손쉬운 사용 권한을 이 PC 앞에서 허용해야 합니다.",
     limitLinux:
-      "Linux: GNOME Wayland 에서만 받을 수 있고, 접속을 받을 때 뜨는 화면 공유 동의 창을 이 PC 앞에서 눌러야 합니다.",
+      "Linux: X11(Xorg) 세션에서만 받을 수 있습니다. Wayland 세션(Ubuntu 기본값)은 아직 지원하지 않습니다 — 로그인 화면의 톱니바퀴에서 \"Ubuntu on Xorg\" 를 고르세요.",
   },
   addDevice: {
     title: "기기 추가",
@@ -836,7 +836,7 @@ export const remoteText = defineText(ko, {
       limitMac:
         "macOS: the first time you receive a connection, Screen Recording and Accessibility permissions must be granted at this PC.",
       limitLinux:
-        "Linux: receiving works on GNOME Wayland only, and the screen sharing consent dialog must be accepted at this PC when a connection arrives.",
+        "Linux: receiving works in X11 (Xorg) sessions only. Wayland sessions (the Ubuntu default) are not supported yet — pick \"Ubuntu on Xorg\" from the gear on the login screen.",
     },
     addDevice: {
       title: "Add device",
