@@ -161,8 +161,10 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   const unpinned = available.filter((id) => !pins.includes(id));
   const gridVisible = open && draft === null;
   // 그리드 칸: 큰 아이콘 위 · 이름 아래, 배지(메모 수 · 원격 점 · 기한 지남)는 오른쪽 위 모서리로.
+  // 폭 84px = 가장 긴 한국어 이름("즐겨찾는 파일", 약 69px)이 한 줄에 드는 폭 — 76px 일 때 "일"만 떨어졌다.
+  // 그래도 넘치는 이름은 낱말 중간이 아니라 띄어쓰기에서 고르게 나눈다(break-keep · text-balance).
   const tileClass = gridVisible
-    ? "relative h-16 w-[76px] flex-col justify-center px-1 text-[11px] [&>svg]:mb-1 [&>svg]:h-5 [&>svg]:w-5 [&>span]:absolute [&>span]:right-1.5 [&>span]:top-1.5"
+    ? "relative h-16 w-[84px] flex-col justify-center px-1 text-[11px] leading-tight break-keep text-balance [&>svg]:mb-1 [&>svg]:h-5 [&>svg]:w-5 [&>span]:absolute [&>span]:right-1.5 [&>span]:top-1.5"
     : "hidden!";
 
   const toggleDraft = (id: TitleBarToolId) =>
@@ -199,7 +201,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
           // 안에 숨은 도구들의 fixed 팝오버 기준이 돼 팝오버가 엉뚱한 데 뜬다.
           className={
             open
-              ? "absolute left-1/2 top-7 z-50 -ml-[170px] w-[340px] cursor-auto rounded-lg border border-edge bg-panel p-3 text-fg shadow-xl"
+              ? "absolute left-1/2 top-7 z-50 -ml-[187px] w-[374px] cursor-auto rounded-lg border border-edge bg-panel p-3 text-fg shadow-xl"
               : "absolute right-0 top-7"
           }
         >
