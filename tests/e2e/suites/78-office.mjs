@@ -323,8 +323,29 @@ export async function run({ cdp, report: r, fix }) {
 
       const pt = await leafAt("xlsx", "42", true);
       if (!r.check("xlsx: B2(42) 칸 위치", !!pt)) return;
+      // 칸을 고르기만 한 상태의 포커스 — 입력할 수 없는 요소(격자)에 있으면 한글 입력기가 꺼져, 바로 친 첫 글자가 영문으로
+      // 들어간다(2026-12-08 사용자 보고: "ㅎ" 이 "g" 로). 실제 입력기는 모의할 수 없으니 그 원인을 잰다: 포커스가 입력 상자에
+      // 있고, keydown 없이 시작한 조합(CDP imeSetComposition 은 입력 가능한 요소에서만 먹는다)이 편집으로 이어진다.
+      await mouse(pt.x, pt.y, 1);
+      const cellEditor = () =>
+        cdp.eval(`(() => { const a = document.activeElement; return { input: a instanceof HTMLInputElement, gpv: a?.getAttribute("data-gpv") ?? null, label: a?.getAttribute("aria-label") ?? null, editing: a?.getAttribute("data-editing") ?? null, value: a?.value ?? null }; })()`);
+      const idle = await poll(cellEditor, (v) => v?.input === true && v.label === "B2", 20, 150);
+      r.check(
+        "xlsx: 칸을 고르기만 해도 포커스가 입력 상자에 있다(편집은 아직 아님) — 한글 입력기가 켜져 있을 조건",
+        idle?.input === true && idle.gpv === "office-cell-editor" && idle.label === "B2" && idle.editing === null && idle.value === "",
+        J(idle),
+      );
+      await send("Input.imeSetComposition", { text: "ㅎ", selectionStart: 1, selectionEnd: 1 });
+      await send("Input.imeSetComposition", { text: "한", selectionStart: 1, selectionEnd: 1 });
+      const composing = await poll(cellEditor, (v) => v?.editing === "true", 20, 150);
+      r.check("xlsx: 고른 칸에서 바로 시작한 한글 조합이 그 칸의 편집으로 이어진다(첫 글자부터 한글)", composing?.editing === "true" && composing.value === "한" && composing.label === "B2", J(composing));
+      await send("Input.insertText", { text: "한" });
+      await press("Escape");
+      const cancelled = await poll(cellEditor, (v) => v?.editing === null, 20, 150);
+      r.check("xlsx: Esc 로 그 편집을 버리면 미저장 표시가 없고 칸은 그대로 42", cancelled?.editing === null && (await pendingCount("xlsx")) === 0 && (await hasLeaf("xlsx", "42", true)), J(cancelled));
+
       await mouse(pt.x, pt.y, 2);
-      const ed = await poll(() => editorValue("xlsx", 'input[aria-label="B2"]'), (v) => v?.focused === true, 20, 150);
+      const ed = await poll(() => editorValue("xlsx", 'input[aria-label="B2"]'), (v) => v?.focused === true && v.value === "42", 20, 150);
       if (!r.check("xlsx: 더블클릭하면 B2 편집 상자가 원래 값으로 열리고 포커스를 받는다", ed?.value === "42" && ed.focused, J(ed))) return;
       await replaceText("123");
       await press("Enter");

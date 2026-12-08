@@ -816,7 +816,9 @@ function XlsxSheetGrid({
     const m = xlsxMergeAt(view.merges, r, c);
     return m ? { r: m.r1, c: m.c1 } : { r, c };
   };
-  const focusGrid = () => scrollRef.current?.focus({ preventScroll: true });
+  // 포커스는 격자가 아니라 선택 칸 위의 입력 상자에 둔다(쉬는 동안은 안 보인다) — 입력할 수 없는 요소에 포커스가 있으면
+  // 한글 입력기가 꺼져 있어, 칸을 고르기만 한 채 바로 친 첫 글자가 영문으로 들어갔다(2026-12-08 "ㅎ" → "g").
+  const focusGrid = () => (inputRef.current ?? scrollRef.current)?.focus({ preventScroll: true });
 
   // 편집 상자 — 선택 칸(병합이면 왼쪽 위 칸) 위에 뜬다. ref 는 blur · Enter · 저장이 같은 이벤트 안에서 겹쳐도
   // 한 번만 확정하게 하는 몫이다(state 는 다음 렌더에야 비워진다).
@@ -847,6 +849,10 @@ function XlsxSheetGrid({
     if (commit) onCommit(ed.r, ed.c, ed.text);
     setEditing(null);
   };
+  // 첫 선택처럼 입력 상자가 아직 없을 때 격자가 받은 포커스를, 상자가 그려지는 대로 넘긴다.
+  useLayoutEffect(() => {
+    if (document.activeElement === scrollRef.current) inputRef.current?.focus({ preventScroll: true });
+  });
   const moveSel = (from: CellPos, dr: -1 | 0 | 1, dc: -1 | 0 | 1) => {
     const to = xlsxStepSelection(from, dr, dc, view.merges, rowY, colX);
     onSelect(to);
@@ -855,6 +861,8 @@ function XlsxSheetGrid({
 
   const onMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+    // 편집 중 다른 칸을 누르면 확정한다 — 포커스가 같은 입력 상자에 남아 blur 가 오지 않는다.
+    finishEdit(true);
     onSelect(cellAt(e.clientX, e.clientY));
     // 글자 드래그 선택이 생기지 않게 막고, Ctrl+C 를 받도록 포커스는 직접 옮긴다(편집 중이면 blur 가 확정한다).
     e.preventDefault();
@@ -927,40 +935,46 @@ function XlsxSheetGrid({
     }
   };
 
+  // 입력 상자는 고칠 수 있는 칸을 고른 동안 늘 있다 — 쉬는 동안은 투명한 채 포커스만 쥐고, 타자가 시작되면 **같은 요소**가
+  // 편집 상자가 된다(요소를 갈아 끼우면 진행 중인 한글 조합이 끊긴다).
+  const idleBox = sel && canEditAt(sel.r) ? { r: sel.r, c: sel.c, text: "" } : null;
+  const box = editing ?? idleBox;
   let editorBox: ReactNode = null;
-  if (editing) {
-    const m = xlsxMergeAt(view.merges, editing.r, editing.c) ?? {
-      r1: editing.r,
-      c1: editing.c,
-      r2: editing.r,
-      c2: editing.c,
-    };
+  if (box) {
+    const m = xlsxMergeAt(view.merges, box.r, box.c) ?? { r1: box.r, c1: box.c, r2: box.r, c2: box.c };
     const rect = xlsxRect(colX, rowY, m);
-    const cell = xlsxFindCell(rowCells.get(editing.r), editing.c);
+    const cell = xlsxFindCell(rowCells.get(box.r), box.c);
     const st = cell?.s === undefined ? undefined : view.styles[cell.s];
     const font = sheetFontOf(st);
     // 긴 글자는 오른쪽으로 넓어진다(Excel 처럼). 시트 층이 overflow-hidden 이라 시트 끝에서 잘린다.
-    const w = Math.max(rect.w, sheetTextWidth(editing.text, font.css) + CELL_PAD_X * 2 + 8);
+    const w = Math.max(rect.w, sheetTextWidth(box.text, font.css) + CELL_PAD_X * 2 + 8);
     editorBox = (
       <input
         ref={inputRef}
-        value={editing.text}
-        aria-label={xlsxCellAddress(editing.r, editing.c)}
+        value={box.text}
+        aria-label={xlsxCellAddress(box.r, box.c)}
+        data-gpv="office-cell-editor"
+        data-editing={editing ? "true" : undefined}
+        tabIndex={-1}
         spellCheck={false}
         autoComplete="off"
         onChange={(e) => {
-          const cur = editingRef.current;
+          // 쉬는 중에 들어온 글자(붙여넣기처럼 keydown 이 편집을 열지 않은 입력)도 편집의 시작이다.
+          const cur = editingRef.current ?? idleBox;
           if (!cur) return;
           const next = { ...cur, text: e.target.value };
           editingRef.current = next;
           setEditing(next);
         }}
-        onKeyDown={onEditorKeyDown}
+        // 쉬는 동안의 키는 격자(onKeyDown)로 올라가 이동 · 복사 · 편집 시작을 한다.
+        onKeyDown={editing ? onEditorKeyDown : undefined}
         onBlur={() => finishEdit(true)}
         // 상자 안 클릭(커서 옮기기)이 시트 층의 mousedown(선택 · 포커스 빼앗기)으로 올라가지 않게.
         onMouseDown={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
-        className="absolute z-[3] border-2 border-accent px-[1px] outline-none"
+        className={`absolute z-[3] border-2 px-[1px] outline-none ${
+          editing ? "border-accent" : "pointer-events-none border-transparent opacity-0"
+        }`}
         style={{
           left: rect.x - 1,
           top: rect.y - 1,
@@ -1045,6 +1059,10 @@ function XlsxSheetGrid({
       tabIndex={0}
       onScroll={updateRange}
       onKeyDown={onKeyDown}
+      // 머리 줄 클릭 · Tab 으로 격자 자신이 포커스를 받으면 입력 상자로 넘긴다(focusGrid 주석).
+      onFocus={(e) => {
+        if (e.target === e.currentTarget) inputRef.current?.focus({ preventScroll: true });
+      }}
       className="relative isolate min-h-0 flex-1 overflow-auto outline-none"
     >
       {/* zoom 은 배치까지 키워 스크롤 막대 · sticky 머리가 그대로 맞는다(docx · pptx 와 같은 방식). */}
