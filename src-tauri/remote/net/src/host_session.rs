@@ -173,8 +173,10 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
     let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, conn_log };
-    let (reason, path, locked) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
-    conn_log.stage("end", &format!("reason={} path={} locked={locked}", conn_log_value(&reason), path.map_or("none", conn_path_name)));
+    let (reason, path, locked, denied) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
+    // 거절한 접속(이미 세션이 있음 등)은 거절 사유를 적는다 — 끝 사유(hostStopped)를 적으면 뷰어가 받은 `denied busy` 와 어긋나 보였다(0.95.7 VM 실기)
+    let ended = denied.map_or_else(|| format!("reason={}", conn_log_value(&reason)), |denied| format!("denied={}", conn_log_value(&denied)));
+    conn_log.stage("end", &format!("{ended} path={} locked={locked}", path.map_or("none", conn_path_name)));
     // 코어가 이미 끝났으면 받을 곳이 없다 — 프로세스가 내려가는 중이다
     let _core_gone = ctx.events.send(HostEvent::ConnectionFinished { conn_serial: ctx.conn_serial, reason, path, locked });
 }
@@ -186,7 +188,7 @@ async fn host_connection_after_hello(
     mut viewer_messages: mpsc::Receiver<ViewerToHostMessage>,
     mut commands: mpsc::UnboundedReceiver<HostConnCommand>,
     viewer: HostViewerHello,
-) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>, bool) {
+) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>, bool, Option<RemoteDeniedReason>) {
     // 승인 대기. 이 동안 온 입력은 route_viewer_message 가 버린다
     let mut input_rate = HostInputRateWindow::default();
     let (session, auto_approved) = loop {
@@ -199,11 +201,11 @@ async fn host_connection_after_hello(
                     } else {
                         close_connection_now(conn);
                     }
-                    return (RemoteSessionEndReason::HostStopped, None, false);
+                    return (RemoteSessionEndReason::HostStopped, None, false, Some(reason));
                 }
                 Some(HostConnCommand::CloseSilently | HostConnCommand::End(_)) | None => {
                     close_connection_now(conn);
-                    return (RemoteSessionEndReason::HostStopped, None, false);
+                    return (RemoteSessionEndReason::HostStopped, None, false, None);
                 }
                 // 낮출 세션이 아직 없다 — 승인 전에는 입력 · 파일이 이미 막혀 있다. 잠금은 코어가 Grant 뒤에만 보낸다
                 Some(HostConnCommand::DowngradeToView | HostConnCommand::LockOnEnd) => {}
@@ -213,12 +215,12 @@ async fn host_connection_after_hello(
                 match action {
                     None | Some(HostViewerMessageAction::ViewerLeft) => {
                         close_connection_now(conn);
-                        return (RemoteSessionEndReason::ViewerLeft, None, false);
+                        return (RemoteSessionEndReason::ViewerLeft, None, false, None);
                     }
                     Some(HostViewerMessageAction::ReplyPong { nonce }) => {
                         if write_control_message(&mut control_tx, &HostToViewerMessage::Pong { nonce }).await.is_err() {
                             close_connection_now(conn);
-                            return (RemoteSessionEndReason::ConnectionLost, None, false);
+                            return (RemoteSessionEndReason::ConnectionLost, None, false, None);
                         }
                     }
                     Some(_) => {}
@@ -226,7 +228,8 @@ async fn host_connection_after_hello(
             }
         }
     };
-    run_host_session(ctx, conn, control_tx, viewer_messages, commands, session, auto_approved, viewer).await
+    let (reason, path, locked) = run_host_session(ctx, conn, control_tx, viewer_messages, commands, session, auto_approved, viewer).await;
+    (reason, path, locked, None)
 }
 
 /// 영상 쓰기 태스크로 가는 것. 이미 와이어 모양으로 인코딩돼 있다.

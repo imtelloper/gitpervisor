@@ -39,6 +39,8 @@ const CAPTURE_RELAY_RETRY_MS: u64 = 100;
 /// 뒤 화면이 돌아오는 지연의 상한이다 — 재는 것은 입력 데스크톱 이름과 이벤트 하나라 거의 공짜다.
 #[cfg(windows)]
 const LOGON_CAPTURE_RECHECK_MS: u64 = 250;
+/// 꺼진 화면을 깨운 뒤 같은 후보를 다시 띄우기까지 — 모니터가 켜지는 동안(수백 ms ~ 수 초) 띄운 실행은 다시 첫 프레임 기한(2초)을 받는다.
+const CAPTURE_DISPLAY_WAKE_RETRY_MS: u64 = 1_000;
 
 fn next_desktop_retry_ms(previous: Option<u64>, next_run_through_relay: bool) -> u64 {
     let first = if next_run_through_relay { CAPTURE_RELAY_RETRY_MS } else { CAPTURE_DESKTOP_RETRY_MS };
@@ -55,6 +57,18 @@ fn relay_capture_is_available() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+/// 첫 프레임 없이 끝난 실행을 세기 전의 화면 깨우기 — `--logon-child` 에서만. 사용자 도우미는 세션 시작의 깨우기로 충분했고(2026-12-08 VM),
+/// `cargo test` 의 감독 루프가 지금 쓰고 있는 PC 에 입력을 넣지 않게 한다.
+fn display_wake_before_counting_failure() -> Option<fn()> {
+    #[cfg(windows)]
+    {
+        logon_child_captures_directly().then_some(crate::screen_saver_windows::wake_sleeping_display as fn())
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 /// 이 프로세스가 `--logon-child` 다 — 캡쳐 자식을 직접 SYSTEM 으로 띄운다(remote-logon-screen §4.2 · 검토 I5).
@@ -113,6 +127,11 @@ impl CaptureSupervisor {
     /// `on_gave_up(request_id)`: 마지막 후보까지 연속 실패해 그 요청의 캡쳐를 포기했다(§6.9).
     /// `desktop_is_elsewhere()`: 지금 입력 데스크톱이 사용자 것이 아니다(화면 보호기 · UAC · 잠금) — 그때 끝난 실행은 인코더 탓이 아니다.
     pub(crate) fn spawn_thread(net: NetFrameWriter, desktop_is_elsewhere: fn() -> bool, on_gave_up: impl Fn(u64) + Send + 'static) -> io::Result<Self> {
+        Self::spawn_thread_waking_display(net, desktop_is_elsewhere, display_wake_before_counting_failure(), on_gave_up)
+    }
+
+    /// `wake_display` = 첫 프레임 없이 끝난 실행을 인코더 탓으로 세기 전에 한 번(요청마다) 부를 화면 깨우기. 테스트는 실제 입력 대신 셈을 넘긴다.
+    fn spawn_thread_waking_display(net: NetFrameWriter, desktop_is_elsewhere: fn() -> bool, wake_display: Option<fn()>, on_gave_up: impl Fn(u64) + Send + 'static) -> io::Result<Self> {
         #[cfg(windows)]
         bind_child_processes_to_agent_lifetime();
         let (events, incoming) = mpsc::channel();
@@ -120,6 +139,7 @@ impl CaptureSupervisor {
             events: events.clone(),
             net,
             desktop_is_elsewhere,
+            wake_display,
             on_gave_up: Box::new(on_gave_up),
             next_run: 0,
             wanted: None,
@@ -159,6 +179,8 @@ struct WantedCapture {
     fallback: EncoderFallback,
     /// 입력 데스크톱이 돌아오기를 기다리는 중이면 지금의 재시도 간격. 기다리기 시작할 때 로그를 한 번만 남기고, 첫 프레임에서 비운다.
     desktop_retry_ms: Option<u64>,
+    /// 이 요청에서 화면 깨우기 재시도를 이미 썼다.
+    display_woken_for_retry: bool,
 }
 
 enum CapturePhase {
@@ -174,6 +196,7 @@ struct CaptureSupervision {
     events: mpsc::Sender<CaptureSupervisorEvent>,
     net: NetFrameWriter,
     desktop_is_elsewhere: fn() -> bool,
+    wake_display: Option<fn()>,
     on_gave_up: Box<dyn Fn(u64) + Send>,
     next_run: u64,
     wanted: Option<WantedCapture>,
@@ -248,7 +271,7 @@ impl CaptureSupervision {
                 Some(CaptureSupervisorEvent::Start { request_id, request }) => {
                     self.stop_running_child();
                     let fallback = EncoderFallback::new(request.candidates.len());
-                    self.wanted = Some(WantedCapture { request_id, request, fallback, desktop_retry_ms: None });
+                    self.wanted = Some(WantedCapture { request_id, request, fallback, desktop_retry_ms: None, display_woken_for_retry: false });
                     self.launch_current_candidate();
                 }
                 Some(CaptureSupervisorEvent::Stop { stopped }) => {
@@ -293,7 +316,8 @@ impl CaptureSupervision {
     fn finish_failed_run(&mut self, exit_grace: Duration, failure: fn(&mut EncoderFallback) -> EncoderFallbackStep) {
         let CapturePhase::Running { child, first_frame_deadline } = std::mem::replace(&mut self.phase, CapturePhase::Idle) else { return };
         // `--logon-child` 에는 "이 사용자로 띄우기"가 없다(그 사용자가 SYSTEM 이다) — 인코더 탓 규칙을 그대로 탄다
-        let relayed_without_a_frame = child.is_relayed() && first_frame_deadline.is_some() && !logon_child_captures_directly();
+        let ended_without_a_frame = first_frame_deadline.is_some();
+        let relayed_without_a_frame = child.is_relayed() && ended_without_a_frame && !logon_child_captures_directly();
         let code = child.reap(exit_grace);
         self.net.send_message(&AgentToNetMessage::CaptureExited { code });
         let Some(wanted) = &mut self.wanted else { return };
@@ -319,6 +343,15 @@ impl CaptureSupervision {
             agent_log!("the SYSTEM capture child ended (exit code {code:?}) without a frame for a reason other than the screen; the next try starts the capture child as this user");
             self.relay_choice.skip_once = true;
             return self.launch_current_candidate();
+        }
+        // 유휴로 화면이 꺼진 로그온 화면에서는 복제가 한 장도 못 내고(종료 코드도 원본 탓을 말하지 않는다) 후보를 다 태워 약 14초 뒤 세션이
+        // captureFailed 로 끝났다(0.95.7 VM 실기, 세 번 모두). 세기 전에 한 번 더 깨우고 같은 후보로 다시 띄운다.
+        if let Some(wake) = self.wake_display.filter(|_| ended_without_a_frame && !wanted.display_woken_for_retry) {
+            wanted.display_woken_for_retry = true;
+            agent_log!("capture ended (exit code {code:?}) without a frame; waking the display once and retrying the same encoder before counting it as a failure");
+            wake();
+            self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(CAPTURE_DISPLAY_WAKE_RETRY_MS) };
+            return;
         }
         match failure(&mut wanted.fallback) {
             EncoderFallbackStep::Retry { delay_ms } => self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(delay_ms) },
@@ -751,6 +784,29 @@ mod tests {
             &AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("second".to_string()) })
         );
         assert!(messages[2..].iter().all(|message| matches!(message, AgentToNetMessage::CaptureExited { code: Some(_) })), "{messages:?}");
+    }
+
+    static DISPLAY_WAKES_FOR_RETRY_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn a_capture_without_a_frame_wakes_the_display_once_and_retries_before_falling_back() {
+        use std::sync::atomic::Ordering;
+        let (net, written) = memory_net_writer();
+        let wake = || {
+            DISPLAY_WAKES_FOR_RETRY_TEST.fetch_add(1, Ordering::SeqCst);
+        };
+        let mut supervisor = CaptureSupervisor::spawn_thread_waking_display(net, || false, Some(wake), |_| {}).unwrap();
+        let program = Some(std::env::current_exe().unwrap());
+        supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("hardware", 7), stand_in_exiting_with("software", 7)] });
+        // 깨우기 재시도(1초) 뒤 둘째 실행도 끝나면 그때 후보를 넘긴다
+        std::thread::sleep(Duration::from_millis(2_500));
+        supervisor.stop_and_wait();
+
+        let written = written_net_frames(&written);
+        let messages = exited_frames(&written);
+        assert_eq!(DISPLAY_WAKES_FOR_RETRY_TEST.load(Ordering::SeqCst), 1, "{messages:?}");
+        assert!(matches!(messages[..], [AgentToNetMessage::CaptureExited { code: Some(7) }, AgentToNetMessage::CaptureExited { code: Some(7) }, AgentToNetMessage::Notice(_), ..]), "{messages:?}");
+        assert_eq!(messages[2], &AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("software".to_string()) }));
     }
 
     #[test]

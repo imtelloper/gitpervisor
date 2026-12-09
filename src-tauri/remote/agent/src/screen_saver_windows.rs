@@ -7,10 +7,11 @@
 
 use std::io;
 
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, TRUE};
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, GENERIC_ALL, HANDLE, HWND, LPARAM, TRUE};
 use windows_sys::Win32::System::Power::{PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest};
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, EnumDesktopWindows, GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK, UOI_NAME,
+    CloseDesktop, EnumDesktopWindows, GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, SetThreadDesktop, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
+    UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
@@ -135,11 +136,46 @@ impl DisplayKeptOn {
 /// Desktop Duplication 은 한 장도 주지 않는다 — 유휴로 화면이 꺼진 PC 에 접속하면 세션이 `captureFailed` 로 끝났다(2026-12-08
 /// Hyper-V VM 실기: 5분 유휴 뒤 `AcquireNextFrame` 이 계속 시간 초과, 키를 하나 누르자 바로 나왔다). 화면을 켜는 것은 입력뿐이라
 /// 마우스를 한 점 옮겼다 되돌린다 — 보기 전용 세션에서도 넣는다(커서는 제자리다).
+///
+/// 입력은 **입력 데스크톱에 붙은 새 스레드**가 보낸다. 다른 데스크톱에 붙은 스레드의 `SendInput` 은 접근 거부(오류 5)다 — 로그온 도우미(SYSTEM)의
+/// 스레드는 `winsta0\default` 에 붙어 있어, 유휴로 화면이 꺼진 로그온 화면(Winlogon)에 접속하면 매번 깨우기가 막히고 `captureFailed` 로
+/// 끝났다(0.95.7 VM 실기). 새 스레드인 것은 `SetThreadDesktop` 이 창 · 훅이 있는 스레드에서 실패하기 때문이고, 부르는 쪽(세션 루프 · 캡쳐
+/// 감독)이 어느 스레드든 상관없게 하려는 것이다.
 pub(crate) fn wake_sleeping_display() {
+    match std::thread::Builder::new().name("gpv-display-wake".into()).spawn(send_display_wake_on_input_desktop) {
+        Ok(thread) => {
+            if thread.join().is_err() {
+                agent_log!("the display wake-up thread panicked");
+            }
+        }
+        Err(error) => agent_log!("the display wake-up thread did not start: {error}"),
+    }
+}
+
+fn send_display_wake_on_input_desktop() {
+    // SAFETY: 입력 데스크톱을 연다 — 성공하면 아래에서 닫는다. 사용자 토큰으로 못 여는 데스크톱(Winlogon)이면 null 이다.
+    let desktop = unsafe { OpenInputDesktop(0, 0, GENERIC_ALL) };
+    // SAFETY: 이 스레드가 처음 붙은 데스크톱 — 닫지 않는 핸들이다(문서).
+    let original = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let attached = if desktop.is_null() {
+        Err(format!("the input desktop could not be opened: {}", io::Error::last_os_error()))
+    } else if unsafe { SetThreadDesktop(desktop) } == 0 {
+        Err(format!("this thread could not move to the input desktop: {}", io::Error::last_os_error()))
+    } else {
+        Ok(())
+    };
     let nudge = |dx| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 } } };
     let inputs = [nudge(1), nudge(-1)];
     if unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) } != inputs.len() as u32 {
-        agent_log!("the display wake-up input was not sent: {}", io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        agent_log!("the display wake-up input was not sent: {error} ({})", attached.as_ref().err().map_or("this thread was on the input desktop", String::as_str));
+    }
+    if attached.is_ok() {
+        // 붙은 데스크톱은 닫을 수 없다 — 처음 것으로 되돌린 뒤 닫는다. 되돌리기가 실패하면 닫기도 실패해 핸들 하나가 남는다(스레드는 곧 끝난다).
+        unsafe { SetThreadDesktop(original) };
+    }
+    if !desktop.is_null() {
+        unsafe { CloseDesktop(desktop) };
     }
 }
 

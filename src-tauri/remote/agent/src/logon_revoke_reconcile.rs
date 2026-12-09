@@ -13,7 +13,8 @@ use gpv_remote_core::logon_revoke_request::LogonRevokeRequest;
 /// 매 `Acquire` 에 GUI 가 싣는 것(§3.3 2 · §4.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogonAcquireSnapshot {
-    pub endpoint_id: String,
+    /// None · 빈 값 = GUI 가 이번 실행에 자기 키를 아직 모른다 — "모름"이지 "바뀜"이 아니다.
+    pub endpoint_id: Option<String>,
     /// 지금 `logonAccess` 가 켜진 기기의 뷰어 ID.
     pub logon_peers: Vec<String>,
     pub relay_urls_hash: String,
@@ -44,7 +45,9 @@ pub fn reconcile_logon_copy_with_snapshot(
     copy_peers: &[HostPeerRecord],
     snapshot: &LogonAcquireSnapshot,
 ) -> LogonCopyReconcileOutcome {
-    if copy_endpoint_id.trim() != snapshot.endpoint_id.trim() {
+    // 키를 모르는 스냅숏은 기기 집합만 줄인다 — 진짜 키 바뀜은 net 이 뜬 뒤 GUI 가 주소와 대조해 `Disable` 을 보낸다
+    let snapshot_endpoint = snapshot.endpoint_id.as_deref().map(str::trim).filter(|endpoint| !endpoint.is_empty());
+    if snapshot_endpoint.is_some_and(|endpoint| endpoint != copy_endpoint_id.trim()) {
         return LogonCopyReconcileOutcome::DisableAndDeleteCopy;
     }
     let (kept_peers, removed): (Vec<HostPeerRecord>, Vec<HostPeerRecord>) =
@@ -103,7 +106,7 @@ mod tests {
     }
 
     fn snapshot(peers: &[String]) -> LogonAcquireSnapshot {
-        LogonAcquireSnapshot { endpoint_id: "ENDPOINT".into(), logon_peers: peers.to_vec(), relay_urls_hash: "H1".into() }
+        LogonAcquireSnapshot { endpoint_id: Some("ENDPOINT".into()), logon_peers: peers.to_vec(), relay_urls_hash: "H1".into() }
     }
 
     #[test]
@@ -133,6 +136,24 @@ mod tests {
             reconcile_logon_copy_with_snapshot("ENDPOINT", "H2", &copy, &snapshot(&[viewer(1)])),
             LogonCopyReconcileOutcome::Reconciled { kept_peers: vec![record(1)], removed_viewer_ids: vec![], relay_mismatch: true }
         );
+    }
+
+    #[test]
+    fn unknown_endpoint_only_shrinks_and_keeps_the_copy() {
+        // GUI 재시작 직후 net 이 아직 주소를 알려 주지 않은 Acquire(0.95.7 VM: 빈 값으로 사본이 지워졌다)
+        let copy = [record(1), record(2)];
+        for endpoint_id in [None, Some(String::new()), Some("  ".into())] {
+            let unknown = LogonAcquireSnapshot { endpoint_id, ..snapshot(&[viewer(1)]) };
+            assert_eq!(
+                reconcile_logon_copy_with_snapshot("ENDPOINT", "H1", &copy, &unknown),
+                LogonCopyReconcileOutcome::Reconciled { kept_peers: vec![record(1)], removed_viewer_ids: vec![viewer(2)], relay_mismatch: false }
+            );
+        }
+        // 알려진 키가 다르면 여전히 지운다 — 앞뒤 공백은 표기 차이다
+        let changed = LogonAcquireSnapshot { endpoint_id: Some(" OTHER ".into()), ..snapshot(&[viewer(1)]) };
+        assert_eq!(reconcile_logon_copy_with_snapshot("ENDPOINT", "H1", &copy, &changed), LogonCopyReconcileOutcome::DisableAndDeleteCopy);
+        let same = LogonAcquireSnapshot { endpoint_id: Some(" ENDPOINT ".into()), ..snapshot(&[viewer(1), viewer(2)]) };
+        assert!(matches!(reconcile_logon_copy_with_snapshot("ENDPOINT", "H1", &copy, &same), LogonCopyReconcileOutcome::Reconciled { .. }));
     }
 
     #[test]

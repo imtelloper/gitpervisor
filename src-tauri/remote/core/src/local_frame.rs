@@ -412,7 +412,14 @@ pub const LOGON_LEASE_PIPE_NAME: &str = r"\\.\pipe\gitpervisor-remote-logon";
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum LogonLeaseRequest {
     /// 받기를 넘겨 달라. 실린 스냅숏으로 서비스는 사본을 줄이기만 한다(§3.3 2). `relay_urls_hash` = [`logon_relay_urls_hash`].
-    Acquire { endpoint_id: String, logon_peers: Vec<String>, relay_urls_hash: String },
+    /// `endpoint_id` 가 없으면(빈 값도) GUI 가 아직 자기 키를 모른다 — 서비스는 키 대조를 건너뛴다. GUI 재시작 직후 빈 값을 "키가 바뀜"으로
+    /// 읽어 사본을 지웠다(0.95.7 VM 실기).
+    Acquire {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_id: Option<String>,
+        logon_peers: Vec<String>,
+        relay_urls_hash: String,
+    },
     Status,
     RevokePeer { viewer_id: String },
     Disable,
@@ -715,11 +722,12 @@ mod tests {
 
     #[test]
     fn logon_lease_messages_keep_their_json_shape_and_relay_hash_ignores_order() {
-        let requests: [(LogonLeaseRequest, &str); 4] = [
+        let requests: [(LogonLeaseRequest, &str); 5] = [
             (
-                LogonLeaseRequest::Acquire { endpoint_id: "EP".into(), logon_peers: vec!["gpv-rv1:AA".into()], relay_urls_hash: "h".into() },
+                LogonLeaseRequest::Acquire { endpoint_id: Some("EP".into()), logon_peers: vec!["gpv-rv1:AA".into()], relay_urls_hash: "h".into() },
                 r#"{"type":"Acquire","endpointId":"EP","logonPeers":["gpv-rv1:AA"],"relayUrlsHash":"h"}"#,
             ),
+            (LogonLeaseRequest::Acquire { endpoint_id: None, logon_peers: vec![], relay_urls_hash: "h".into() }, r#"{"type":"Acquire","logonPeers":[],"relayUrlsHash":"h"}"#),
             (LogonLeaseRequest::Status, r#"{"type":"Status"}"#),
             (LogonLeaseRequest::RevokePeer { viewer_id: "gpv-rv1:AA".into() }, r#"{"type":"RevokePeer","viewerId":"gpv-rv1:AA"}"#),
             (LogonLeaseRequest::Disable, r#"{"type":"Disable"}"#),

@@ -81,14 +81,14 @@ pub(crate) fn logon_peer_ids(host: &HostConfigFile) -> Vec<String> {
     host.peers.iter().filter(|record| remote_logon_peer_qualifies(&record.peer)).map(|record| record.peer.viewer_id.clone()).collect()
 }
 
-/// `Acquire` 의 `endpointId`. 메인 exe 는 키에서 공개키를 계산하지 못한다 — 호스트 net 이 이번 실행에 알려 준 값이 먼저고, 없으면 서비스
-/// 사본의 값(그 사본은 승격 단계가 이 사용자의 키로 만들었다 — 키가 바뀐 것은 net 이 뜬 뒤 주소와 대조해 잡는다), 사본도 없으면 빈 값
-/// (서비스에 대조할 사본이 없다). 틀려도 서비스는 사본을 지울 뿐이다 — 줄이는 쪽으로만 틀린다.
-pub(crate) fn logon_acquire_endpoint_id(known: Option<&str>, copy: Option<&str>) -> String {
-    known.or(copy).unwrap_or_default().to_string()
+/// `Acquire` 의 `endpointId`. 메인 exe 는 키에서 공개키를 계산하지 못한다(ed25519 는 net 에만 있다) — 호스트 net 이 이번 실행에 알려 준 값이
+/// 먼저고, 없으면 서비스 사본의 값(그 사본은 승격 단계가 이 사용자의 키로 만들었다 — 키가 바뀐 것은 net 이 뜬 뒤 주소와 대조해 잡는다),
+/// 둘 다 없으면 None = 모름. 빈 값을 보내지 않는다 — 0.95.7 서비스는 빈 값을 "키가 바뀜"으로 읽어 사본을 지웠다.
+pub(crate) fn logon_acquire_endpoint_id(known: Option<&str>, copy: Option<&str>) -> Option<String> {
+    [known, copy].into_iter().flatten().map(str::trim).find(|endpoint| !endpoint.is_empty()).map(str::to_string)
 }
 
-pub(crate) fn logon_acquire_request(endpoint_id: String, host: &HostConfigFile) -> LogonLeaseRequest {
+pub(crate) fn logon_acquire_request(endpoint_id: Option<String>, host: &HostConfigFile) -> LogonLeaseRequest {
     LogonLeaseRequest::Acquire { endpoint_id, logon_peers: logon_peer_ids(host), relay_urls_hash: logon_relay_urls_hash(&host.relay_urls) }
 }
 
@@ -345,11 +345,12 @@ mod tests {
         let LogonLeaseRequest::Acquire { endpoint_id, logon_peers, relay_urls_hash } = logon_acquire_request(logon_acquire_endpoint_id(Some("KNOWN"), Some("COPY")), &host) else {
             panic!("Acquire 여야 한다")
         };
-        assert_eq!(endpoint_id, "KNOWN");
+        assert_eq!(endpoint_id.as_deref(), Some("KNOWN"));
         assert_eq!(logon_peers, [viewer(1)], "바로 접속 · 제어 허용이 풀린 기기는 logonAccess 가 남아 있어도 빠진다");
         assert_eq!(relay_urls_hash, logon_relay_urls_hash(&host.relay_urls));
-        assert_eq!(logon_acquire_endpoint_id(None, Some("COPY")), "COPY");
-        assert_eq!(logon_acquire_endpoint_id(None, None), "");
+        assert_eq!(logon_acquire_endpoint_id(None, Some("COPY")).as_deref(), Some("COPY"));
+        assert_eq!(logon_acquire_endpoint_id(None, None), None, "모르면 빈 값이 아니라 없음을 보낸다");
+        assert_eq!(logon_acquire_endpoint_id(Some(" "), None), None);
         let receiving_off = HostConfigFile { enabled: false, ..host };
         assert!(logon_peer_ids(&receiving_off).is_empty(), "받기를 끈 동안의 스냅숏은 사본을 비운다");
     }
