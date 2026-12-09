@@ -549,7 +549,8 @@ impl HostRuntime {
             HostControlRequest::ConfigSet { .. } | HostControlRequest::PeerAdd { .. } | HostControlRequest::PeerUpdate { .. } | HostControlRequest::PeerRemove { .. } => {
                 self.apply_config_request(&request, now_ms).await
             }
-            HostControlRequest::Unknown => Err(HostControlFailure { code: HostControlFailureCode::Unsupported, target: None }),
+            // 인계 종료는 net 의 로그온 모드와 같이 들어온다(remote-logon-screen §8.2 P3) — 그전까지는 이 요청 전의 net 과 같은 답이다
+            HostControlRequest::ExitForLogonHandover | HostControlRequest::Unknown => Err(HostControlFailure { code: HostControlFailureCode::Unsupported, target: None }),
         }
     }
 
@@ -690,7 +691,7 @@ mod tests {
     /// 기기 "desk" 하나가 등록된, 엔드포인트를 열지 않은 런타임. 같이 돌려주는 것은 GUI 링크의 반대쪽 끝 — 놓으면 GUI 가 떠난 것이 된다.
     async fn runtime_with_one_peer(label: &str) -> (HostRuntime, PathBuf, impl Sized) {
         let dir = scratch_state_dir(label);
-        let peer = RemoteHostPeer { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None, auto_approve: false };
+        let peer = RemoteHostPeer { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None, auto_approve: false, logon_access: false };
         HostStateDir::new(dir.clone()).save_config(&HostConfigFile { enabled: false, relay_urls: vec![], peers: vec![HostPeerRecord { peer, control_granted_before: false }], idle_disconnect_minutes: 0 }).unwrap();
         let (mut gui_to_net, net_reader) = tokio::io::duplex(64 * 1024);
         let (net_writer, mut net_to_gui) = tokio::io::duplex(64 * 1024);

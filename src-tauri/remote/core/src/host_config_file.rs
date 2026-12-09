@@ -52,7 +52,7 @@ mod tests {
             enabled: true,
             relay_urls: vec!["https://relay.example.com".into()],
             peers: vec![HostPeerRecord {
-                peer: RemoteHostPeer { viewer_id: encode_viewer_id(&key), name: "desk".into(), allow_control: true, added_at_ms: 5, last_connected_at_ms: None, auto_approve: false },
+                peer: RemoteHostPeer { viewer_id: encode_viewer_id(&key), name: "desk".into(), allow_control: true, added_at_ms: 5, last_connected_at_ms: None, auto_approve: false, logon_access: false },
                 control_granted_before: false,
             }],
             idle_disconnect_minutes: 15,

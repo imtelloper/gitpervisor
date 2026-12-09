@@ -9,6 +9,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::file_wire::{FileRpcOp, FileRpcReply, FileWireError};
+use crate::host_config_file::HostPeerRecord;
+use crate::host_control_messages::RemoteAuditEntry;
 use crate::redacted::Redacted;
 use crate::wire::{
     RemoteConnectionPath, RemoteCursorImage, RemoteDeniedReason, RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
@@ -341,6 +343,39 @@ pub enum FileTransferResult {
     Cancelled,
 }
 
+/// 로그온 화면 서비스 → 그 서비스가 띄운 net(`--logon-mode`, remote-logon-screen §4.1 ①). 같은 stdio 에 GUI ↔ net 계약
+/// (`GuiToHostNetMessage` — 서비스가 GUI 로 선다)이 섞여 흐르므로 type 이름이 그쪽과 겹치지 않게 `Logon` 을 붙였다. 판 확인은 다른 로컬
+/// 연결처럼 첫 프레임 `Version` 이 한다 — 서비스와 net 은 같은 exe 묶음이라 판이 다르면 띄운 net 을 쓰지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum LogonServiceToNetMessage {
+    /// `Version` 바로 뒤에 한 번. net 은 이것을 메모리에만 두고 디스크에 아무것도 쓰지 않는다. `peers` = 사본의 대상 기기를 서비스가
+    /// `auto_approve` · `allow_control` 을 켜서 담은 것 — 지금의 승인 경로가 그대로 `AutoGranted` 를 낸다(remote-logon-screen §4.1 4).
+    /// `host_secret_key` = 사용자 `host.key` 와 같은 표기(비밀키 32바이트의 base64url) — 같은 호스트 주소로 받는다.
+    LogonBootstrap { host_secret_key: Redacted<String>, relay_urls: Vec<String>, peers: Vec<HostPeerRecord> },
+    /// `LogonNetToServiceMessage::LogonLaunchAgent` 의 답. `pipe` = net 이 열 파이프 이름. None = 파이프를 만들지 못했거나 도우미 기동
+    /// 제한(remote-logon-screen §4.2)에 걸렸다.
+    LogonAgentPipe {
+        number: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipe: Option<String>,
+    },
+    /// 진행 중 세션에 이 사유의 `Bye` 를 보내고 받기를 멈춘 뒤 끝난다 — 인계(`hostHandover`) · 콘솔 사용자 바뀜 · 시스템 종료(`hostShutdown`).
+    LogonStopReceiving { reason: RemoteSessionEndReason },
+}
+
+/// 로그온 화면 net → 서비스. GUI ↔ net 계약(`HostNetToGuiMessage`)과 같은 stdout 에 섞여 흐른다 — 그쪽 독자는 이 type 을
+/// `Unknown` 으로 읽고 건너뛴다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum LogonNetToServiceMessage {
+    /// 세션마다 도우미를 청한다 — net 은 OS API 를 부르지 못해(unsafe 금지) DACL 을 붙인 파이프를 만들 수 없으므로 서비스가 서버다
+    /// (remote-logon-screen §4.1 ②). `number` = 이 net 실행 안에서 늘어나는 번호. 답은 `LogonAgentPipe` 로 같은 번호에 온다.
+    LogonLaunchAgent { number: u32 },
+    /// 로그온 모드의 net 은 `audit.log` 를 쓰지 않는다 — 서비스가 받아 자기 저장소의 `audit.log` 에 쓴다(remote-logon-screen §3.4).
+    LogonAuditLine { entry: RemoteAuditEntry },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +582,52 @@ mod tests {
             let frame = encode_local_json_frame(&message).unwrap();
             assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
             assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&frame[5..]), Ok(message));
+        }
+    }
+
+    #[test]
+    fn logon_service_link_messages_keep_their_json_shape_and_hide_the_host_key() {
+        use crate::host_control_messages::{GuiToHostNetMessage, HostNetToGuiMessage, RemoteAuditEvent, RemoteHostPeer};
+        let peer = HostPeerRecord {
+            peer: RemoteHostPeer { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None, auto_approve: true, logon_access: true },
+            control_granted_before: true,
+        };
+        let bootstrap = LogonServiceToNetMessage::LogonBootstrap { host_secret_key: Redacted::new("host-secret".into()), relay_urls: vec!["https://relay.example".into()], peers: vec![peer] };
+        assert!(!format!("{bootstrap:?}").contains("host-secret"));
+        let to_net: [(LogonServiceToNetMessage, &str); 4] = [
+            (
+                bootstrap,
+                concat!(
+                    r#"{"type":"LogonBootstrap","hostSecretKey":"host-secret","relayUrls":["https://relay.example"],"#,
+                    r#""peers":[{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1,"lastConnectedAtMs":null,"autoApprove":true,"logonAccess":true,"controlGrantedBefore":true}]}"#
+                ),
+            ),
+            (LogonServiceToNetMessage::LogonAgentPipe { number: 2, pipe: Some(r"\\.\pipe\gitpervisor-remote-logon-agent-40-2".into()) }, r#"{"type":"LogonAgentPipe","number":2,"pipe":"\\\\.\\pipe\\gitpervisor-remote-logon-agent-40-2"}"#),
+            (LogonServiceToNetMessage::LogonAgentPipe { number: 3, pipe: None }, r#"{"type":"LogonAgentPipe","number":3}"#),
+            (LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostHandover }, r#"{"type":"LogonStopReceiving","reason":"hostHandover"}"#),
+        ];
+        for (message, expected) in to_net {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<LogonServiceToNetMessage>(&frame[5..]), Ok(message));
+            // 같은 stdin 의 GUI 계약 독자(`{id, request}`)는 이것을 요청으로 잘못 읽지 않는다
+            assert!(decode_local_json_body::<GuiToHostNetMessage>(&frame[5..]).is_err());
+        }
+
+        let started = RemoteAuditEntry { at_ms: 5, event: RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: "gpv-rv1:AA".into(), permission: RemotePermission::Control, auto_approved: true, files: false } };
+        let to_service: [(LogonNetToServiceMessage, &str); 2] = [
+            (LogonNetToServiceMessage::LogonLaunchAgent { number: 1 }, r#"{"type":"LogonLaunchAgent","number":1}"#),
+            (
+                LogonNetToServiceMessage::LogonAuditLine { entry: started },
+                r#"{"type":"LogonAuditLine","entry":{"atMs":5,"kind":"sessionStarted","name":"desk","viewerId":"gpv-rv1:AA","permission":"control","autoApproved":true,"files":false}}"#,
+            ),
+        ];
+        for (message, expected) in to_service {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<LogonNetToServiceMessage>(&frame[5..]), Ok(message));
+            // 같은 stdout 의 GUI 계약 독자는 모르는 이벤트로 건너뛴다
+            assert_eq!(decode_local_json_body::<HostNetToGuiMessage>(&frame[5..]), Ok(HostNetToGuiMessage::Unknown));
         }
     }
 }

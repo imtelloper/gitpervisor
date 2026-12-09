@@ -96,6 +96,11 @@ pub enum RemoteSessionEndReason {
     PeerRemoved,
     HostDisabled,
     HostShutdown,
+    /// 로그온 화면 세션이 끝나고 로그온한 사용자의 앱이 이어받는다(remote-logon-screen §4.5) — 뷰어가 같은 주소로 스스로 다시 접속하는
+    /// 유일한 사유다. 옛 뷰어는 `Unknown` 으로 읽고 다시 접속하지 않는다.
+    HostHandover,
+    /// 원격 PC 의 콘솔에 주인 아닌 사용자가 로그온했거나 콘솔 세션이 바뀌어 로그온 화면 세션을 끝냈다(remote-logon-screen §4.3).
+    ConsoleUserChanged,
     /// PIN 을 통과한 무인 기기에 밀려남(§5.2).
     Preempted,
     /// 마지막 인코더 후보까지 연속 실패(§6.9).
@@ -135,6 +140,10 @@ pub enum RemoteHostNoticeKind {
     /// 뷰어가 고른 해상도로 바꾸지 못했다(원격 도입 설계서 §8-N) — 그 모니터의 모드 목록에 없거나, 모니터가 사라졌거나, OS 가 거절했다.
     /// 옛 뷰어는 `Unknown`.
     DisplayModeFailed,
+    /// 원격 PC 에 로그온한 사용자가 없어 로그온 화면을 보내고 있다(remote-logon-screen §4.5) — `HelloAck.notices` 로만 온다.
+    LogonScreen,
+    /// 로그온이 끝나 사용자 데스크톱으로 넘어가는 중이다 — 주인 확인 전이라 영상이 멈추고 입력이 버려진다(remote-logon-screen §4.2).
+    HandingOver,
     #[serde(other)]
     Unknown,
 }
@@ -942,5 +951,36 @@ mod tests {
         }
         let older: Vec<HostBeforeLockState> = serde_json::from_str(r#"[{"t":"lockState","caps":true,"num":false},{"t":"key","code":"KeyA","down":true}]"#).unwrap();
         assert_eq!(older, [HostBeforeLockState::Unknown, HostBeforeLockState::Key { code: "KeyA".into() }]);
+    }
+
+    #[test]
+    fn logon_screen_reasons_and_notices_round_trip_and_old_viewers_read_unknown() {
+        // 뷰어 창(TS)이 이 글자로 가른다
+        let byes = [(RemoteSessionEndReason::HostHandover, r#"{"type":"Bye","reason":"hostHandover"}"#), (RemoteSessionEndReason::ConsoleUserChanged, r#"{"type":"Bye","reason":"consoleUserChanged"}"#)];
+        for (reason, expected) in byes {
+            let bye = HostToViewerMessage::Bye { reason };
+            let frame = encode_control_frame(&bye).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[4..]).unwrap(), expected);
+            assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), bye);
+        }
+        let notices = [(RemoteHostNoticeKind::LogonScreen, r#"{"type":"HostNotice","kind":"logonScreen"}"#), (RemoteHostNoticeKind::HandingOver, r#"{"type":"HostNotice","kind":"handingOver"}"#)];
+        for (kind, expected) in notices {
+            let notice = HostToViewerMessage::HostNotice(RemoteHostNotice { kind, detail: None });
+            let frame = encode_control_frame(&notice).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[4..]).unwrap(), expected);
+            assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), notice);
+        }
+        // 이 값들 전의 뷰어(rename_all + Unknown 인 같은 모양)는 모르는 값으로 읽는다 — 세션은 "알 수 없는 사유"로 끝나고 다시 접속하지 않는다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum ViewerBeforeLogonScreen {
+            HostShutdown,
+            #[serde(other)]
+            Unknown,
+        }
+        for value in [r#""hostHandover""#, r#""consoleUserChanged""#, r#""logonScreen""#, r#""handingOver""#] {
+            assert_eq!(serde_json::from_str::<ViewerBeforeLogonScreen>(value).unwrap(), ViewerBeforeLogonScreen::Unknown, "{value}");
+        }
+        assert_eq!(serde_json::from_str::<ViewerBeforeLogonScreen>(r#""hostShutdown""#).unwrap(), ViewerBeforeLogonScreen::HostShutdown);
     }
 }

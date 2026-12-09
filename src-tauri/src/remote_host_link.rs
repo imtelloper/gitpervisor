@@ -646,6 +646,8 @@ fn host_reply_before_first_enable(request: &HostControlRequest) -> Option<HostCo
         HostControlRequest::Address => Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } }),
         HostControlRequest::Peers => Some(HostControlReply::Peers { peers: Vec::new() }),
         HostControlRequest::AuditTail { .. } => Some(HostControlReply::Audit { entries: Vec::new() }),
+        // 끝낼 net 이 없다 — 이것 때문에 net 을 띄우면 받기를 켠 적 없는 PC 에 net 이 섰다 사라진다
+        HostControlRequest::ExitForLogonHandover => Some(HostControlReply::Done),
         HostControlRequest::ConfigSet { .. }
         | HostControlRequest::PeerAdd { .. }
         | HostControlRequest::PeerUpdate { .. }

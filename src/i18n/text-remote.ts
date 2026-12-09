@@ -128,6 +128,10 @@ function koEndReason(reason: RemoteSessionEndReason): string {
       return "기기 삭제";
     case "hostDisabled":
       return "받기 끔";
+    case "hostHandover":
+      return "로그온 화면에서 로그온해 사용자 앱으로 넘김";
+    case "consoleUserChanged":
+      return "다른 사용자가 로그온해 끊음";
     case "hostShutdown":
       return "앱 종료";
     case "preempted":
@@ -159,6 +163,10 @@ function enEndReason(reason: RemoteSessionEndReason): string {
       return "device removed";
     case "hostDisabled":
       return "receiving turned off";
+    case "hostHandover":
+      return "signed in at the sign-in screen and handed over to the user's app";
+    case "consoleUserChanged":
+      return "another user signed in";
     case "hostShutdown":
       return "app closed";
     case "preempted":
@@ -326,6 +334,10 @@ function koViewerByeReason(reason: RemoteSessionEndReason): string {
       return "원격 PC에서 이 기기의 등록을 삭제했습니다.";
     case "hostDisabled":
       return "원격 PC에서 원격 접속 받기를 껐습니다.";
+    case "hostHandover":
+      return "원격 PC에 로그온해 사용자 앱으로 넘겨받는 중입니다 — 잠시 뒤 다시 이어집니다.";
+    case "consoleUserChanged":
+      return "원격 PC에 다른 사용자가 로그온해 연결을 끝냈습니다.";
     case "hostShutdown":
       return "원격 PC의 앱이 종료됐습니다.";
     case "preempted":
@@ -357,6 +369,10 @@ function enViewerByeReason(reason: RemoteSessionEndReason): string {
       return "This device was removed from the remote PC's device list.";
     case "hostDisabled":
       return "Receiving remote connections was turned off on the remote PC.";
+    case "hostHandover":
+      return "The remote PC was signed in and is handing the connection over to the user's app — it will reconnect shortly.";
+    case "consoleUserChanged":
+      return "Another user signed in on the remote PC, so the connection ended.";
     case "hostShutdown":
       return "The app on the remote PC was closed.";
     case "preempted":
@@ -474,6 +490,10 @@ function koHostNotice(notice: RemoteHostNotice): string {
       return "원격 PC의 모니터 구성이 바뀌어 보던 화면이 없어졌습니다 — 주 모니터를 보여 줍니다.";
     case "displayModeFailed":
       return "원격 PC 모니터의 해상도를 바꾸지 못했습니다 — 그 모니터가 지원하지 않거나, 방금 바꿨거나(3초에 한 번), 원격 PC가 거절했습니다.";
+    case "logonScreen":
+      return "원격 PC의 로그온 화면입니다 — 로그온한 사용자가 없습니다. 로그온하면 잠시 끊겼다가 다시 이어집니다.";
+    case "handingOver":
+      return "원격 PC가 사용자 데스크톱으로 넘겨받는 중입니다 — 그동안 화면이 멈추고 입력이 전달되지 않습니다.";
     case "unknown":
       return "원격 PC가 이 버전이 모르는 알림을 보냈습니다.";
     default: {
@@ -517,6 +537,10 @@ function enHostNotice(notice: RemoteHostNotice): string {
       return "The remote PC's monitor layout changed and the screen you were viewing is gone — showing the primary monitor.";
     case "displayModeFailed":
       return "Could not change the remote monitor's resolution — the monitor does not support it, it was just changed (once every 3 seconds), or the remote PC refused.";
+    case "logonScreen":
+      return "This is the remote PC's sign-in screen — no one is signed in. After signing in, the connection drops briefly and then resumes.";
+    case "handingOver":
+      return "The remote PC is handing over to the user's desktop — the screen is paused and input is not delivered meanwhile.";
     case "unknown":
       return "The remote PC sent a notice this version does not know.";
     default: {

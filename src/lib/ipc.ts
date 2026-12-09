@@ -4188,6 +4188,8 @@ export interface RemoteHostPeer {
   lastConnectedAtMs: number | null;
   /** 승인 없이 바로 접속 — allowControl 이 켜진 기기에서만 true 일 수 있다(§5.5 2026-12-01 결정). */
   autoApprove: boolean;
+  /** 로그아웃 상태 · 재부팅 직후의 로그온 화면에서도 접속(remote-logon-screen §3.3) — autoApprove 가 켜진 기기에서만 true 일 수 있다. */
+  logonAccess: boolean;
 }
 
 /** 이벤트 `remote://host-approval` 의 payload — 미결 요청이 사라지면(응답·시간 초과·상대가 끊음) null 이 온다. */
@@ -4210,6 +4212,10 @@ export type RemoteSessionEndReason =
   | "connectionLost"
   | "peerRemoved"
   | "hostDisabled"
+  /** 로그온 화면 세션이 끝나고 로그온한 사용자의 앱이 이어받음 — 뷰어가 같은 주소로 스스로 다시 접속하는 유일한 사유(remote-logon-screen §4.5). */
+  | "hostHandover"
+  /** 원격 PC 콘솔에 주인 아닌 사용자가 로그온했거나 콘솔 세션이 바뀌어 로그온 화면 세션을 끝냄(remote-logon-screen §4.3). */
+  | "consoleUserChanged"
   | "hostShutdown"
   /** PIN 을 통과한 무인 기기에 밀려남(§5.2). */
   | "preempted"
@@ -4251,6 +4257,10 @@ export type RemoteHostNoticeKind =
   | "displayMoved"
   /** 고른 해상도로 바꾸지 못했다(§8-N) — 메뉴에 없는 값 · 사라진 모니터 · OS 거절 · 3초 안의 거듭된 요청. */
   | "displayModeFailed"
+  /** 원격 PC 에 로그온한 사용자가 없어 로그온 화면을 보내고 있다(remote-logon-screen §4.5). */
+  | "logonScreen"
+  /** 로그온이 끝나 사용자 데스크톱으로 넘어가는 중 — 그동안 화면이 멈추고 입력이 전달되지 않는다(remote-logon-screen §4.2). */
+  | "handingOver"
   | "unknown";
 
 export interface RemoteHostNotice {

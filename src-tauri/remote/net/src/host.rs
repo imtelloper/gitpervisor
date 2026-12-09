@@ -8,8 +8,8 @@
 
 use gpv_remote_core::host_address::{decode_viewer_id, encode_viewer_id, validate_relay_url, validate_relay_urls, ENDPOINT_ID_BYTES};
 use gpv_remote_core::host_control_messages::{
-    HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, RemoteApprovalDecision, RemoteAuditEvent, RemoteHostApprovalRequest, RemoteHostPeer,
-    RemoteHostDisplayModeChange, RemoteHostSession, IDLE_DISCONNECT_MINUTES_MAX,
+    bind_logon_access_to_auto_approve, HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, RemoteApprovalDecision, RemoteAuditEvent,
+    RemoteHostApprovalRequest, RemoteHostPeer, RemoteHostDisplayModeChange, RemoteHostSession, IDLE_DISCONNECT_MINUTES_MAX,
 };
 use gpv_remote_core::peer_text::sanitize_peer_text;
 use gpv_remote_core::redacted::Redacted;
@@ -382,7 +382,7 @@ impl HostPolicy {
                 if config.peer_index_of_key(&key).is_some() {
                     return Err(host_control_failure(HostControlFailureCode::AlreadyExists, Some(&viewer_id)));
                 }
-                let peer = RemoteHostPeer { name: host_peer_name(name, &viewer_id), viewer_id, allow_control: *allow_control, added_at_ms: now_ms, last_connected_at_ms: None, auto_approve: false };
+                let peer = RemoteHostPeer { name: host_peer_name(name, &viewer_id), viewer_id, allow_control: *allow_control, added_at_ms: now_ms, last_connected_at_ms: None, auto_approve: false, logon_access: false };
                 config.peers.push(HostPeerRecord { peer: peer.clone(), control_granted_before: false });
                 let audit = vec![RemoteAuditEvent::PeerAdded { name: peer.name.clone(), viewer_id: peer.viewer_id.clone(), allow_control: peer.allow_control }];
                 Ok(change(config, audit, HostControlReply::Peer { peer }))
@@ -398,6 +398,7 @@ impl HostPolicy {
                 record.peer.allow_control = *allow_control;
                 // 끄는 것은 다음 접속부터다 — 진행 중인 세션은 승인받은 그대로 둔다
                 record.peer.auto_approve = auto_approve;
+                record.peer.logon_access = bind_logon_access_to_auto_approve(record.peer.logon_access, *allow_control, auto_approve);
                 let peer = record.peer.clone();
                 // 제어를 거둔 기기가 지금 제어 중이면 그 세션은 끊는다 — 다시 붙으면 보기만 승인할 수 있다
                 let in_control_session = self.session.as_ref().is_some_and(|live| live.info.viewer_id == peer.viewer_id && live.info.permission == RemotePermission::Control);
@@ -617,7 +618,7 @@ mod tests {
 
     fn record(key: &ViewerKey, name: &str, allow_control: bool) -> HostPeerRecord {
         HostPeerRecord {
-            peer: RemoteHostPeer { viewer_id: encode_viewer_id(key), name: name.into(), allow_control, added_at_ms: T0 - 1_000, last_connected_at_ms: None, auto_approve: false },
+            peer: RemoteHostPeer { viewer_id: encode_viewer_id(key), name: name.into(), allow_control, added_at_ms: T0 - 1_000, last_connected_at_ms: None, auto_approve: false, logon_access: false },
             control_granted_before: false,
         }
     }
@@ -1061,6 +1062,25 @@ mod tests {
         let request = ask(&mut policy, 3, &LAPTOP, RemotePermission::View, T0 + 6);
         assert_eq!(policy.pending_approval(), Some(&request));
         assert!(policy.session().is_none());
+    }
+
+    #[test]
+    fn turning_off_auto_approve_or_control_turns_off_logon_access() {
+        let logon_access_of = |policy: &HostPolicy| policy.config().peers[policy.config().peer_index_of_key(&DESK).unwrap()].peer.logon_access;
+        let mut policy = policy_with_two_peers();
+        set_desk_auto_approve(&mut policy, true, true, T0);
+        // 켜는 것은 승격 단계의 몫이라 요청이 없다 — host.json 에 켜진 상태에서 시작한다
+        let mut config = policy.config().clone();
+        config.peers[0].peer.logon_access = true;
+        policy.commit_config(config.clone());
+        // 둘 다 켠 채로 다시 저장하면 그대로다
+        set_desk_auto_approve(&mut policy, true, true, T0 + 1);
+        assert!(logon_access_of(&policy));
+        set_desk_auto_approve(&mut policy, true, false, T0 + 2);
+        assert!(!logon_access_of(&policy));
+        policy.commit_config(config);
+        set_desk_auto_approve(&mut policy, false, true, T0 + 3);
+        assert!(!logon_access_of(&policy));
     }
 
     #[test]

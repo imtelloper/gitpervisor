@@ -171,6 +171,16 @@ pub struct RemoteHostPeer {
     /// 기기 키만으로 세션이 서므로 PIN 무인 접속(M2)과는 별개다.
     #[serde(default)]
     pub auto_approve: bool,
+    /// 로그아웃 상태 · 재부팅 직후의 로그온 화면에서도 접속(remote-logon-screen §3.3) — 기기마다 따로 켠다. 실제 효력은 승격 단계가
+    /// 서비스의 사본에 넣은 뒤다. 저장할 때 `bind_logon_access_to_auto_approve` 를 거친다.
+    #[serde(default)]
+    pub logon_access: bool,
+}
+
+/// 로그온 화면에는 승인할 사람이 없고 로그온 뒤 사용자 net 이 승인 창 없이 이어받아야 하므로, 로그온 접속은 바로 접속(그리고 그 밑의
+/// 제어 허용) 위에서만 켤 수 있고 둘 중 하나가 꺼지면 같이 꺼진다(remote-logon-screen §3.3).
+pub fn bind_logon_access_to_auto_approve(logon_access: bool, allow_control: bool, auto_approve: bool) -> bool {
+    logon_access && auto_approve && allow_control
 }
 
 /// 접속 기록 한 줄. 디스크의 `audit.log` 형식이 아니라 GUI 로 올리는 모양이다(프런트 타입과 같게 `atMs` 가 평평하다).
@@ -261,6 +271,9 @@ pub enum HostControlRequest {
     /// 이미 보기 전용이면 아무것도 하지 않는다. 올리는 요청은 없다.
     SessionDowngrade { session_id: String },
     AuditTail { limit: u32 },
+    /// 이 PC 가 로그오프 · 종료되는 중이다(remote-logon-screen §4.5 (1)) — 진행 중 세션에 `Bye { hostHandover }` 를 보내고 끝난다.
+    /// 뷰어는 그 사유로만 스스로 다시 접속해 로그온 화면 서비스에 붙는다. 서비스에 임대를 쥔 GUI 만 보낸다.
+    ExitForLogonHandover,
     #[serde(other)]
     Unknown,
 }
@@ -344,7 +357,7 @@ mod tests {
     }
 
     fn desk_peer() -> RemoteHostPeer {
-        RemoteHostPeer { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, added_at_ms: 1_700_000_000_000, last_connected_at_ms: None, auto_approve: false }
+        RemoteHostPeer { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, added_at_ms: 1_700_000_000_000, last_connected_at_ms: None, auto_approve: false, logon_access: false }
     }
 
     fn desk_approval() -> RemoteHostApprovalRequest {
@@ -408,7 +421,7 @@ mod tests {
         assert_eq!(json_of(&resized_session), resized_json);
         assert_eq!(serde_json::from_str::<RemoteHostSession>(resized_json).unwrap(), resized_session);
 
-        assert_eq!(json_of(&desk_peer()), r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null,"autoApprove":false}"#);
+        assert_eq!(json_of(&desk_peer()), r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null,"autoApprove":false,"logonAccess":false}"#);
         // 옛 host.json · 옛 net 이 올린 항목에는 autoApprove 가 없다 — 꺼짐이다
         let old_peer: RemoteHostPeer = serde_json::from_str(r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#).unwrap();
         assert_eq!(old_peer, desk_peer());
@@ -523,6 +536,7 @@ mod tests {
             (HostControlRequest::SessionStop { session_id: "s1".into() }, "SessionStop"),
             (HostControlRequest::SessionDowngrade { session_id: "s1".into() }, "SessionDowngrade"),
             (HostControlRequest::AuditTail { limit: 50 }, "AuditTail"),
+            (HostControlRequest::ExitForLogonHandover, "ExitForLogonHandover"),
         ];
         for (id, (request, type_tag)) in requests.into_iter().enumerate() {
             let message = GuiToHostNetMessage { id: id as u32, request };
@@ -551,7 +565,7 @@ mod tests {
         let response_json = json_of(&response);
         assert_eq!(
             response_json,
-            r#"{"type":"Response","id":7,"result":{"Ok":{"type":"Peer","peer":{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null,"autoApprove":false}}}}"#
+            r#"{"type":"Response","id":7,"result":{"Ok":{"type":"Peer","peer":{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null,"autoApprove":false,"logonAccess":false}}}}"#
         );
         match serde_json::from_str::<HostNetToGuiMessage>(&response_json).unwrap() {
             HostNetToGuiMessage::Response { id, result } => {
@@ -579,6 +593,30 @@ mod tests {
             assert!(!json.contains(r#""id""#));
             assert_eq!(serde_json::from_str::<HostNetToGuiMessage>(&json).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn logon_access_rides_the_peer_and_needs_auto_approve_and_control() {
+        let logon_peer = RemoteHostPeer { auto_approve: true, logon_access: true, ..desk_peer() };
+        let json = json_of(&logon_peer);
+        assert!(json.ends_with(r#""autoApprove":true,"logonAccess":true}"#), "{json}");
+        assert_eq!(serde_json::from_str::<RemoteHostPeer>(&json).unwrap(), logon_peer);
+        assert!(bind_logon_access_to_auto_approve(true, true, true));
+        // 바로 접속이나 제어 허용 중 하나라도 끄면 같이 꺼진다
+        for (allow_control, auto_approve) in [(true, false), (false, true), (false, false)] {
+            assert!(!bind_logon_access_to_auto_approve(true, allow_control, auto_approve), "allow_control={allow_control} auto_approve={auto_approve}");
+        }
+        // 켜지 않은 것을 켜지는 않는다
+        assert!(!bind_logon_access_to_auto_approve(false, true, true));
+        // 이 요청 전의 net 은 모르는 요청으로 읽어 Unsupported 로 답한다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type")]
+        enum RequestBeforeHandover {
+            Status,
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(serde_json::from_str::<RequestBeforeHandover>(&json_of(&HostControlRequest::ExitForLogonHandover)).unwrap(), RequestBeforeHandover::Unknown);
     }
 
     #[test]
