@@ -71,6 +71,7 @@ pub(crate) fn plan_display_change<T: LayoutDisplayOutput>(offered: &[T], now: &[
 
 /// 한 모니터의 지금 해상도와 바꿀 수 있는 해상도(원격 도입 설계서 §8-N). `menu` 가 비면 바꿀 수 없다.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // 해상도 바꾸기는 아직 Windows 백엔드만 쓴다
 pub(crate) struct DisplayModeOptions {
     pub(crate) current: RemoteDisplayMode,
     pub(crate) menu: Vec<RemoteDisplayMode>,
@@ -78,6 +79,7 @@ pub(crate) struct DisplayModeOptions {
 
 /// OS 가 내놓은 모드(같은 크기가 주사율마다 여러 번 · 지금 해상도가 빠질 수 있다)를 뷰어에 보낼 목록으로: 중복을 지우고, 큰 것부터,
 /// `DISPLAY_MODES_MAX` 개까지, 지금 해상도는 언제나 넣는다(메뉴가 지금 값을 가리켜야 한다). 지금 해상도 하나뿐이면 비운다 — 고를 것이 없다.
+#[cfg_attr(not(windows), allow(dead_code))] // 해상도 바꾸기는 아직 Windows 백엔드만 쓴다
 pub(crate) fn display_mode_menu(raw: impl IntoIterator<Item = RemoteDisplayMode>, current: RemoteDisplayMode) -> Vec<RemoteDisplayMode> {
     let by_size_descending = |a: &RemoteDisplayMode, b: &RemoteDisplayMode| (u64::from(b.width) * u64::from(b.height), b.width).cmp(&(u64::from(a.width) * u64::from(a.height), a.width));
     let mut menu: Vec<RemoteDisplayMode> = raw.into_iter().filter(|mode| mode.is_sane()).collect();
@@ -98,6 +100,7 @@ pub(crate) fn display_mode_menu(raw: impl IntoIterator<Item = RemoteDisplayMode>
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // 해상도 바꾸기는 아직 Windows 백엔드만 쓴다
 pub(crate) enum DisplayModeRequestPlan {
     Apply,
     AlreadyCurrent,
@@ -106,6 +109,7 @@ pub(crate) enum DisplayModeRequestPlan {
 }
 
 /// 뷰어가 고른 해상도를 그 모니터에 걸어도 되는가. `options` 는 **방금 다시 센** 값이어야 한다 — 뷰어가 본 목록은 옛것일 수 있다.
+#[cfg_attr(not(windows), allow(dead_code))] // 해상도 바꾸기는 아직 Windows 백엔드만 쓴다
 pub(crate) fn plan_display_mode_request(options: &DisplayModeOptions, wanted: RemoteDisplayMode) -> DisplayModeRequestPlan {
     if !options.menu.contains(&wanted) {
         DisplayModeRequestPlan::NotOffered
@@ -118,6 +122,7 @@ pub(crate) fn plan_display_mode_request(options: &DisplayModeOptions, wanted: Re
 
 /// 되돌릴 모니터(복구 파일 · 세션이 적어 둔 처음 값) 중 실제로 되돌릴 것. 지금 없는 모니터, 이미 원래 해상도인 모니터, 원래 해상도가
 /// 지금 그 모니터의 목록에 없는 모니터(파일을 누가 고쳤거나 모니터가 바뀌었다)는 건너뛴다. `options_of` = 이름 → 지금 값(없으면 None).
+#[cfg_attr(not(windows), allow(dead_code))] // 해상도 바꾸기는 아직 Windows 백엔드만 쓴다
 pub(crate) fn display_modes_to_restore<'a>(entries: &'a [DisplayRestoreEntry], mut options_of: impl FnMut(&str) -> Option<DisplayModeOptions>) -> Vec<&'a DisplayRestoreEntry> {
     entries
         .iter()
