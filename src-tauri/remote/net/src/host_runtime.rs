@@ -31,7 +31,8 @@ use crate::host_display_restore::{restore_displays_from_leftover_file, HostDispl
 use crate::host_file_audit::HOST_FILE_AUDIT_FILE_NAME;
 use crate::host_files::{host_file_system_trash, HostFileTrash};
 use crate::host_instance_pid::HostInstancePid;
-use crate::host_peers::{HostConfigFile, HostStateDir, HOST_AUDIT_FILE_NAME, HOST_CONFIG_FILE_NAME, HOST_KEY_FILE_NAME, HOST_PID_FILE_NAME};
+use gpv_remote_core::host_config_file::HostConfigFile;
+use crate::host_peers::{HostStateDir, HOST_AUDIT_FILE_NAME, HOST_CONFIG_FILE_NAME, HOST_KEY_FILE_NAME, HOST_PID_FILE_NAME};
 use crate::host_session::{serve_host_connection, HostConnCommand, HostConnectionContext, HostEvent, LAST_MESSAGE_FLUSH_TIMEOUT_MS};
 use crate::net_endpoint::{bind_remote_endpoint, close_remote_endpoint, load_or_create_secret_key_file, relay_map_from_urls, secret_key_from_text, RelayCertificateTrust};
 use crate::remote_frame_io::LocalLinkOpenError;
@@ -678,7 +679,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_peers::{scratch_state_dir, HostPeerRecord};
+    use crate::host_peers::scratch_state_dir;
+    use gpv_remote_core::host_config_file::HostPeerRecord;
     use gpv_remote_core::host_address::encode_viewer_id;
     use gpv_remote_core::host_control_messages::{RemoteApprovalDecision, RemoteHostPeer};
     use gpv_remote_core::wire::RemotePermission;

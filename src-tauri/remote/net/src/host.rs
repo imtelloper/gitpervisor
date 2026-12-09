@@ -18,7 +18,7 @@ use gpv_remote_core::wire::{
     ViewerToHostMessage, APPROVAL_TIMEOUT_MS, INPUT_EVENTS_PER_SECOND_MAX,
 };
 
-use crate::host_peers::{HostConfigFile, HostPeerRecord};
+use gpv_remote_core::host_config_file::{HostConfigFile, HostPeerRecord};
 
 pub type ViewerKey = [u8; ENDPOINT_ID_BYTES];
 

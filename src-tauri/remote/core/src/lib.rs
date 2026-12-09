@@ -14,6 +14,7 @@ pub mod file_paths;
 pub mod file_wire;
 pub mod flv;
 pub mod host_address;
+pub mod host_config_file;
 pub mod host_control_messages;
 pub mod key_fixups;
 pub mod keymap;
