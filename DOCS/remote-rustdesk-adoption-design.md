@@ -32,6 +32,9 @@
 | input-1 커서 모양 채널(0 · 1단계) | 1c의 `capture_dxgi_windows.rs` |
 | session-2 autoApprove 자동 재접속 | 묶음 B(같은 `net/viewer.rs` · 스토어) |
 | session-7 세션 도중 보기 전용으로 낮추기 | 묶음 C(같은 `net/host_session.rs`) |
+| 원격 PC 모니터 해상도 바꾸기(2026-12-09 사용자 요청 — 비교 문서는 "도입 안 함"으로 뒀던 것) | 권한 입력 중계 세션의 `desktop_backend.rs` · 디스플레이 쪽 파일 |
+
+**원격 해상도 바꾸기 — 설계 때 지킬 것**(아직 설계 전): 쓰임새는 원본이 작게 고정된 VM · 모니터 없는 PC(예: 1024x768 → 1600x900). 뷰어 툴바에서 그 모니터가 지원하는 모드 목록 중 고른다(제어 세션만). 세션 중에만 바꾸고 **세션이 끝나면 원래대로** — 도우미가 죽거나 PC 가 꺼져도 남지 않게 원래 모드를 디스크에 적어 두고 호스트 앱이 다음 시작 때 복원을 확인한다. 세 OS 모두(Windows `ChangeDisplaySettingsEx` · X11 RandR · macOS `CGDisplaySetDisplayMode`, Wayland 는 포털에 길이 없으면 "지원하지 않음"으로 답한다), Windows 10 · 11 · Server. 해상도가 바뀌면 캡쳐 실행을 새로 시작하고 `Displays` 를 다시 보낸다. 현장 사용자의 창 배치가 흐트러지는 것은 피할 수 없으니 호스트 배너에 바뀐 사실을 보인다.
 
 ### 1.3 이번에 하지 않는다
 

@@ -536,7 +536,7 @@ P1 전부와, 노력 대비 효과가 큰 P2 몇 개다. 순서는 권장 착수
 - **consent.exe 감지용 1초 tasklist 폴링**: control_reach가 프로세스 생성 없이 판정한다(§7.5).
 - **show_my_cursor / whiteboard**: 여러 뷰어 동시 접속이 비목표(§1.2), 호스트 화면 오버레이는 T7 배너 감시와 겹친다.
 - **Ctrl↔Cmd 교환 옵션**: §13-Q19가 Alt↔⌘ 자리 바꿈으로 정했다. Ctrl↔⌘은 터미널 Ctrl+C의 뜻을 바꾸고 RustDesk 구현은 좌우 구분도 잃는다(RustDesk `src/ui_session_interface.rs:705-710`).
-- **원격 해상도를 뷰어 창에 맞춰 바꾸기**: 현장 사용자의 창 배치를 흐트러뜨리고 복원 실패 위험이 있다(RustDesk도 연결이 없어질 때만 복원 — `src/server/display_service.rs:576-608`). 크기 상자 축소(Q28/Q37)와 사다리가 같은 목적을 이룬다.
+- **원격 해상도를 뷰어 창에 맞춰 바꾸기**: 현장 사용자의 창 배치를 흐트러뜨리고 복원 실패 위험이 있다(RustDesk도 연결이 없어질 때만 복원 — `src/server/display_service.rs:576-608`). 크기 상자 축소(Q28/Q37)와 사다리가 같은 목적을 이룬다. **→ 2026-12-09 사용자 요청으로 대기 목록에 올렸다**(VM · 모니터 없는 PC 용, `remote-rustdesk-adoption-design.md` §1.2 — 세션이 끝나면 반드시 되돌리는 조건으로).
 - **RuntimeBroker 사본 + DLL 주입 프라이버시 창 · 가상 디스플레이로 물리 모니터 분리**: 무서명 배포에서 백신 오탐 위험(§10), 24H2 복원 실패(RustDesk `win_virtual_display.rs:395-397`). 화면 가리기를 한다면 input-10의 방식(효과는 VM 실기로 확인)으로 한다.
 - **성공만 돌려주는 `block_input`**(Linux · macOS): RustDesk는 `(true, "")`를 돌려줘 막혔다고 거짓 표시한다(RustDesk `src/platform/linux.rs:1955-1957`, `src/platform/macos.rs:955`). "실패를 삼키지 않는다" 규칙의 반면교사다.
 - **macOS 키마다 12ms busy-sleep**: launchctl 환경 특유의 우회(RustDesk `src/server/input_service.rs:860-875`), 타이핑 상한 약 83키/초. 같은 증상이 실측되기 전에는 넣지 않는다.
