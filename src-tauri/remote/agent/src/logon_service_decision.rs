@@ -262,9 +262,11 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
         // 이어 갈 세션도 잠글 책임도 없다 — 번호가 정해지면 쉼에서 다시 판정한다
         return stop_receiving(LogonServiceByeReason::ConsoleUserChanged, false, actions);
     };
-    if current_console != console_session && !in_handover && obs.console_user == (LogonConsoleUser::Owner { locked: false }) {
+    if current_console != console_session && !in_handover && matches!(obs.console_user, LogonConsoleUser::Owner { .. }) {
         // 끊긴 주인 세션으로 다시 로그온했다(§4.5 (5) — 콘솔 번호가 로그온 화면 세션에서 주인 세션으로 바뀐다). 같은 번호에서의 로그온과
-        // 같게 본다 — 세션을 이어 간 채 새 번호에서 다시 판정해 인계 대기로 간다(세션이 없으면 쉼)
+        // 같게 본다 — 세션을 이어 간 채 새 번호에서 다시 판정해 인계 대기로 간다(세션이 없으면 쉼).
+        // 잠김도 받는다: 다시 붙은 세션은 풀리기 전 0.07~0.14초 "주인 · 잠김"으로 보인다(0.95.10 실기 3/3) — 풀림만 받으면 옛 분기로
+        // 떨어져 세션을 끝내고, 이어진 "풀림" 판정의 인계가 그 끝을 만나 실패로 잠갔다
         return LogonServicePhase::Receiving { console_session: current_console };
     }
     if current_console != console_session {
@@ -673,6 +675,15 @@ mod tests {
                         assert_eq!((decision.next, decision.actions), expected, "{phase:?} × 세션 {viewer} × {user:?}");
                         continue;
                     }
+                    if !in_handover && user == OWNER_LOCKED {
+                        // 다시 붙은 주인 세션은 풀리기 전 잠깐 잠김으로 보인다 — 세션을 끝내지 않고 새 번호에서 이어 간다
+                        assert_eq!(
+                            (decision.next, decision.actions.as_slice()),
+                            (LogonServicePhase::Receiving { console_session: NEW }, &[][..]),
+                            "{phase:?} × 세션 {viewer} × {user:?}"
+                        );
+                        continue;
+                    }
                     let mut expected = Vec::new();
                     if viewer {
                         expected.push(A::EndViewerSession(R::ConsoleUserChanged));
@@ -772,6 +783,17 @@ mod tests {
                 ]
             )
         );
+
+        // 실제 순서: 다시 붙은 세션이 잠깐 "주인 · 잠김"으로 보인 뒤 풀린다(0.95.10 실기) — 세션을 끝내지 않고 이어 가다 인계 대기로
+        let locked_first = decide_logon_service(gap.next, &at(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 1_500));
+        assert_eq!(
+            (locked_first.next, locked_first.actions.as_slice()),
+            (LogonServicePhase::Receiving { console_session: OWNER_SESSION }, &[][..]),
+            "잠깐 잠김으로 보인 주인 세션에서 뷰어 세션을 끝내면 인계가 실패한다"
+        );
+        let unlocked = decide_logon_service(locked_first.next, &at(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 1_600));
+        let deadline_ms = T0 + 1_600 + LOGON_HANDOVER_DEADLINE_MS;
+        assert_eq!(unlocked.next, LogonServicePhase::HandoverPending { console_session: OWNER_SESSION, deadline_ms });
 
         // GUI 의 요청이 콘솔이 정해지는 판정과 같이 와 있어도 인계다(잠금 깃발 없는 임대로 풀린 데스크톱을 넘기지 않는다)
         let mut asked_early = at(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 1_500);
