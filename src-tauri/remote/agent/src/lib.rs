@@ -83,6 +83,7 @@ mod inject_x11;
 mod logon_child;
 #[cfg(windows)]
 mod logon_child_windows;
+mod logon_macos_console;
 mod logon_revoke_reconcile;
 mod logon_service_decision;
 mod logon_service_plan;

@@ -20,6 +20,8 @@ pub mod key_fixups;
 pub mod keymap;
 pub mod link_health;
 pub mod local_frame;
+pub mod logon_macos_launchd;
+pub mod logon_macos_store_check;
 pub mod logon_revoke_request;
 pub mod logon_store_check;
 pub mod logon_store_config;
