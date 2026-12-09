@@ -1,0 +1,44 @@
+# 개발기(Windows)에서 못 보는 OS 동작을 실제 러너에서 잰다 — 손으로만 돌린다(Actions › platform-probe › Run workflow).
+# 지금 재는 것: 리소스 모니터 [네트워크] 탭의 Linux(/proc/net · ss -tinH) · macOS(lsof · nettop) 경로 —
+# 테스트가 직접 연 루프백 연결이 내 PID · ESTABLISHED · 보낸 바이트와 함께 나오는가(net_live_own_loopback_has_owner_state_and_bytes).
+# macOS nettop 출력 형식은 개발기에서 본 적이 없어, 실패하면 로그에 찍힌 원문으로 파서(pc_care/net_traffic.rs)를 고친다.
+name: platform-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+
+      - uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: probe-${{ matrix.platform }}
+
+      - name: Install Ubuntu system dependencies
+        if: startsWith(matrix.platform, 'ubuntu-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential libxdo-dev nasm
+
+      - name: Install NASM (macOS)
+        if: matrix.platform == 'macos-latest'
+        run: brew install nasm
+
+      - name: Network tab live test
+        working-directory: src-tauri
+        run: cargo test --lib net_live -- --ignored --nocapture

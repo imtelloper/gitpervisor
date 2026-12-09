@@ -3002,6 +3002,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2 0.10.9",
+ "socket2",
  "sqlx",
  "sysinfo",
  "tar",

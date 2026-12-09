@@ -16,6 +16,7 @@ export type SysmonView =
   | "disk"
   | "startup"
   | "services"
+  | "net"
   | "programs"
   | "health"
   | "info";
@@ -25,6 +26,7 @@ const SYSMON_VIEWS: readonly SysmonView[] = [
   "disk",
   "startup",
   "services",
+  "net",
   "programs",
   "health",
   "info",
@@ -100,4 +102,28 @@ export function saveServiceTags(tags: ServiceTags): void {
 /** 타이틀바 SSD 클릭 → 디스크 분석 뷰 핸드오프(디스크 설계 §3.4). */
 export function writeSysmonView(view: SysmonView) {
   saveSysmonPrefs({ ...loadSysmonPrefs(), view });
+}
+
+/** 이미 떠 있는 리소스 모니터에 "이 탭으로" — 창은 부팅 때만 prefs 를 읽으므로 storage 이벤트로 따로 알린다.
+ *  storage 이벤트는 값이 바뀔 때만 오므로 시각을 붙인다. */
+const GOTO_KEY = "gp:sysmon-goto";
+
+export function requestSysmonView(view: SysmonView) {
+  writeSysmonView(view);
+  try {
+    localStorage.setItem(GOTO_KEY, JSON.stringify({ view, at: Date.now() }));
+  } catch {
+    // 저장 실패면 이미 떠 있는 창만 탭을 못 바꾼다 — 새로 뜨는 창은 위 prefs 로 간다.
+  }
+}
+
+/** storage 이벤트 → 요청된 탭. 다른 키·깨진 값은 null. */
+export function sysmonGotoFromStorage(e: StorageEvent): SysmonView | null {
+  if (e.key !== GOTO_KEY || !e.newValue) return null;
+  try {
+    const p = JSON.parse(e.newValue) as { view?: unknown };
+    return SYSMON_VIEWS.find((v) => v === p.view) ?? null;
+  } catch {
+    return null; // 다른 판이 쓴 깨진 값 — 탭 이동은 편의 기능이다.
+  }
 }

@@ -34,6 +34,7 @@ import { pccareStartupText } from "./text-pccare-startup";
 import { pccareServicesText } from "./text-pccare-services";
 import { pccareProgramsText } from "./text-pccare-programs";
 import { pccareToolsText } from "./text-pccare-tools";
+import { pccareNetworkText } from "./text-pccare-network";
 import { sessionsText } from "./text-sessions";
 import { remoteText } from "./text-remote";
 import { fileManagerText } from "./text-file-manager";
@@ -73,6 +74,7 @@ export function messagesFor(locale: Locale) {
     pccareServices: pccareServicesText[locale],
     pccarePrograms: pccareProgramsText[locale],
     pccareTools: pccareToolsText[locale],
+    pccareNetwork: pccareNetworkText[locale],
     sessions: sessionsText[locale],
     remote: remoteText[locale],
     ssh: sshText[locale],

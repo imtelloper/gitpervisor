@@ -22,6 +22,7 @@ pub mod text_pccare_startup;
 pub mod text_pccare_services;
 pub mod text_pccare_programs;
 pub mod text_pccare_tools;
+pub mod text_pccare_network;
 pub mod text_remote;
 pub mod text_ssh;
 pub mod text_file_manager;

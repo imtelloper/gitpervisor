@@ -78,6 +78,8 @@ russh-sftp = { version = "4", features = ["raw-string"] }
 # MCP `read_terminal` — 출력 꼬리를 읽을 때만 화면으로 다시 그린다(DOCS/mcp-server-design.md §5.1).
 vt100 = "0.16"
 sysinfo = "0.33"
+# 리소스 모니터 [네트워크] 탭 이름 풀기 — IpAddr → OS 소켓 주소(getnameinfo 인자). tokio 가 이미 같은 판을 트리에 둔다.
+socket2 = "0.6"
 mongodb = "3"
 keyring = { version = "3", features = ["windows-native"] }
 # SQL Server(TDS) 드라이버 — native-tls(Windows schannel)로 로그인 암호화
@@ -195,10 +197,13 @@ keyring = { version = "3", features = ["apple-native"] }
 # Win32_System_LibraryLoader: 번들 ConPTY 사이드로드(SetDllDirectoryW/GetModuleHandleW — lib.rs, 태스크 33).
 # Win32_System_Diagnostics_Debug(+_Kernel·_Memory — MiniDumpWriteDump 의 cfg 조건): UI 스레드 멈춤 때 자기 미니덤프(health/ui_stall.rs).
 # Win32_Globalization: GetACP — 인코딩 탐지의 마지막 폴백(한국어 Windows = CP949, text/encoding.rs).
-windows-sys = { version = "0.59", features = ["Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Globalization", "Win32_System_Services", "Win32_System_RestartManager", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry", "Wdk_Graphics_Direct3D", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Globalization", "Win32_System_Services", "Win32_System_RestartManager", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry", "Wdk_Graphics_Direct3D", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Diagnostics_Etw", "Win32_System_Time"] }
 # Win32_Security(+_Authorization) · Win32_System_Com(windows-sys): 업데이트 권한 도우미의 승격 확인 · 사용자 SID · 알려진 폴더 경로
 # (update_elevated_helper.rs · update_task.rs). minisign-verify: 그 도우미가 플러그인과 같은 절차로 설치 파일 서명을 스스로
 # 검증한다 — 플러그인의 의존성이라 잠금 파일에 있는 판(DOCS/windows-silent-update-design.md §6-5).
+# Win32_NetworkManagement_IpHelper · Win32_Networking_WinSock(windows-sys): 리소스 모니터 [네트워크] 탭의 연결 표 · 연결 끊기 · 이름 풀기(GetNameInfoW)
+# Win32_System_Diagnostics_Etw(+_Time — EVENT_TRACE_LOGFILEW 의 cfg 조건): 연결별 송수신 바이트의 커널 ETW 세션(pc_care/net_traffic.rs)
+# (pc_care/net_connections.rs — GetExtendedTcpTable · SetTcpEntry, AF_INET 상수).
 minisign-verify = "0.2.5"
 # 추출한 아이콘 BGRA→PNG 인코딩(리소스 모니터). tauri image-png가 같은 0.25를 트리에 가져 비용 미미.
 # jpeg: 화면 캡쳐 오버레이의 **표시용** 프레임. PNG는 같은 프레임에 667ms/9.75MB가 들어 예산을

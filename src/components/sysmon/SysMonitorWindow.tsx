@@ -16,11 +16,12 @@ import { FloatTitleBar } from "../FloatTitleBar";
 import { DiskUsageView } from "./DiskUsageView";
 import { FileLockButton } from "./FileLockButton";
 import { HealthView } from "./HealthView";
+import { NetworkView } from "./NetworkView";
 import { ProgramsView } from "./ProgramsView";
 import { ServicesView } from "./ServicesView";
 import { StartupView } from "./StartupView";
 import type { SysmonView } from "./prefs";
-import { loadSysmonPrefs, saveSysmonPrefs } from "./prefs";
+import { loadSysmonPrefs, saveSysmonPrefs, sysmonGotoFromStorage } from "./prefs";
 import { SystemInfoView } from "./SystemInfoView";
 import { TempLine, useProcTemps } from "./TempGauges";
 
@@ -247,6 +248,15 @@ export function SysMonitorWindow() {
   useEffect(() => {
     saveSysmonPrefs({ sortBy, groupByName, view });
   }, [sortBy, groupByName, view]);
+  // 이미 떠 있을 때 기능 모음 [네트워크 연결] 같은 바로가기가 탭을 바꾼다(prefs.ts requestSysmonView).
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      const next = sysmonGotoFromStorage(e);
+      if (next) setView(next);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   // 디스크 뷰에선 프로세스 스냅샷 폴링을 끈다(관측 비용 0 — 디스크 설계 §3.4).
   const { data, dataUpdatedAt } = useProcessSnapshot(
@@ -397,6 +407,7 @@ export function SysMonitorWindow() {
             ["disk", msg.sysmon.window.tabDisk],
             ["startup", msg.sysmon.window.tabStartup],
             ["services", msg.sysmon.window.tabServices],
+            ["net", msg.sysmon.window.tabNetwork],
             ["programs", msg.sysmon.window.tabPrograms],
             ["health", msg.sysmon.window.tabHealth],
             ["info", msg.sysmon.window.tabSystemInfo],
@@ -420,6 +431,7 @@ export function SysMonitorWindow() {
       {view === "disk" ? <DiskUsageView /> : null}
       {view === "startup" ? <StartupView /> : null}
       {view === "services" ? <ServicesView /> : null}
+      {view === "net" ? <NetworkView /> : null}
       {view === "programs" ? <ProgramsView /> : null}
       {view === "health" ? <HealthView /> : null}
       {view === "info" ? <SystemInfoView /> : null}

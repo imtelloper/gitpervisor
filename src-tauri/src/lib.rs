@@ -1270,6 +1270,15 @@ pub fn run() {
     if let Some(code) = disk_scan::mft::run_mft_scan_helper() {
         std::process::exit(code);
     }
+    // 리소스 모니터 [네트워크] 탭의 관리자 도우미 둘 — 송수신 바이트 ETW(pc_care/net_traffic.rs) · 연결 끊기(pc_care/net_connections.rs).
+    #[cfg(windows)]
+    if let Some(code) = pc_care::net_traffic::run_net_traffic_helper() {
+        std::process::exit(code);
+    }
+    #[cfg(windows)]
+    if let Some(code) = pc_care::net_connections::run_elevated_tcp_close_helper() {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     std::thread::spawn(disk_scan::mft::remove_stale_helper_results);
 
@@ -1766,6 +1775,12 @@ pub fn run() {
             pc_care::activex::activex_remove,
             // pc_care: tools
             pc_care::file_locks::file_lockers,
+            pc_care::net_connections::net_connections_list,
+            pc_care::net_connections::net_connection_close,
+            pc_care::net_names::net_resolve_hosts,
+            pc_care::net_names::net_whois,
+            pc_care::net_traffic::net_traffic_start,
+            pc_care::net_traffic::net_traffic_stop,
             pc_care::cleanup::cleanup_scan,
             pc_care::cleanup::cleanup_run,
             claude_usage::claude_usage,

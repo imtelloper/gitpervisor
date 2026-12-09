@@ -25,8 +25,18 @@ pub(crate) enum ElevatedProgram {
     /// 인자 형식은 disk_scan/mft.rs 의 HELPER_FLAG 절.
     #[cfg(windows)]
     MftScanHelper,
+    /// 이 앱 자신을 TCP 연결 끊기 도우미 모드로 — SetTcpEntry 는 관리자만 된다. 인자 형식은 pc_care/net_connections.rs.
+    #[cfg(windows)]
+    TcpCloseHelper,
+    /// 이 앱 자신을 커널 네트워크 추적(ETW) 도우미 모드로 — 커널 세션은 관리자만 연다. 끝나기를 기다리지 않는
+    /// [`spawn_elevated`] 로만 띄운다. 인자 형식은 pc_care/net_traffic.rs 의 HELPER_FLAG 절.
+    #[cfg(windows)]
+    NetTrafficHelper,
     #[cfg(target_os = "linux")]
     Systemctl,
+    /// `ss -K` — 소켓을 강제로 닫으려면 CAP_NET_ADMIN 이 필요하다(pc_care/net_connections.rs).
+    #[cfg(target_os = "linux")]
+    Ss,
     #[cfg(target_os = "macos")]
     Launchctl,
 }
@@ -42,7 +52,7 @@ impl ElevatedProgram {
             Self::Schtasks => "schtasks.exe",
             Self::Reg => "reg.exe",
             Self::Regsvr32 => "regsvr32.exe",
-            Self::ServiceBatchHelper | Self::MftScanHelper => "gitpervisor",
+            Self::ServiceBatchHelper | Self::MftScanHelper | Self::TcpCloseHelper | Self::NetTrafficHelper => "gitpervisor",
         }
     }
 
@@ -60,6 +70,7 @@ impl ElevatedProgram {
         match self {
             // usrmerge 배포판은 /bin 이 /usr/bin 링크라 /usr/bin 하나로 충분하다.
             Self::Systemctl => "/usr/bin/systemctl",
+            Self::Ss => "/usr/bin/ss",
         }
     }
 
@@ -77,6 +88,16 @@ pub(crate) async fn run_elevated(program: ElevatedProgram, args: &[String]) -> R
         validate_arg(a)?;
     }
     imp::run(program, args).await
+}
+
+/// 승격 실행하되 끝나기를 기다리지 않는다 — 앱이 켜져 있는 동안 도는 도우미용. 사용자가 권한 창을 거절하면 `Cancelled`.
+/// 띄운 직후(1.5초 안)에 끝나 버리면 그 끝 코드로 실패를 돌려준다(인자 오류 등).
+#[cfg(windows)]
+pub(crate) async fn spawn_elevated(program: ElevatedProgram, args: &[String]) -> Result<(), IpcError> {
+    for a in args {
+        validate_arg(a)?;
+    }
+    imp::spawn(program, args).await
 }
 
 fn validate_arg(arg: &str) -> Result<(), IpcError> {
@@ -113,7 +134,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -126,17 +147,25 @@ mod imp {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    pub(super) async fn run(program: ElevatedProgram, args: &[String]) -> Result<(), IpcError> {
+    fn exe_path(program: ElevatedProgram) -> Result<PathBuf, IpcError> {
         let name = program.exe_name();
-        let exe: PathBuf = match program {
-            ElevatedProgram::ServiceBatchHelper | ElevatedProgram::MftScanHelper => std::env::current_exe()
+        Ok(match program {
+            ElevatedProgram::ServiceBatchHelper
+            | ElevatedProgram::MftScanHelper
+            | ElevatedProgram::TcpCloseHelper
+            | ElevatedProgram::NetTrafficHelper => std::env::current_exe()
                 .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?,
             _ => {
                 // %SystemRoot%\System32 의 절대경로 — PATH 탐색에 맡기면 작업 폴더의 같은 이름 실행 파일이 이긴다.
                 let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
                 PathBuf::from(root).join("System32").join(name)
             }
-        };
+        })
+    }
+
+    pub(super) async fn run(program: ElevatedProgram, args: &[String]) -> Result<(), IpcError> {
+        let name = program.exe_name();
+        let exe = exe_path(program)?;
         let params = windows_command_line(args);
         let timeout = program.timeout_secs();
         tokio::task::spawn_blocking(move || run_blocking(&exe, &params, name, timeout))
@@ -144,7 +173,30 @@ mod imp {
             .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?
     }
 
-    fn run_blocking(exe: &std::path::Path, params: &str, name: &'static str, timeout_secs: u64) -> Result<(), IpcError> {
+    pub(super) async fn spawn(program: ElevatedProgram, args: &[String]) -> Result<(), IpcError> {
+        let name = program.exe_name();
+        let exe = exe_path(program)?;
+        let params = windows_command_line(args);
+        tokio::task::spawn_blocking(move || {
+            let process = shell_execute_runas(&exe, &params, name)?;
+            // SAFETY: process 는 유효 핸들이고 아래에서 한 번만 닫는다.
+            let waited = unsafe { WaitForSingleObject(process, 1500) };
+            let result = if waited == WAIT_OBJECT_0 {
+                let mut code: u32 = 0;
+                unsafe { GetExitCodeProcess(process, &mut code) };
+                Err(IpcError::new(ErrorCode::Io, text_pccare::elevate_exit_code(name, code as i64)))
+            } else {
+                Ok(()) // 아직 돈다 — 핸들만 닫고 도우미는 제 수명대로 둔다
+            };
+            unsafe { CloseHandle(process) };
+            result
+        })
+        .await
+        .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?
+    }
+
+    /// `runas` 로 띄워 프로세스 핸들을 돌려준다(호출자가 닫는다). 권한 창을 거절하면 `Cancelled`.
+    fn shell_execute_runas(exe: &std::path::Path, params: &str, name: &'static str) -> Result<HANDLE, IpcError> {
         let verb = wide("runas".as_ref());
         let file = wide(exe.as_os_str());
         let params = wide(params.as_ref());
@@ -167,11 +219,15 @@ mod imp {
                 text_pccare::elevate_spawn_failed(name, std::io::Error::from_raw_os_error(err as i32)),
             ));
         }
-        let process = info.hProcess;
-        if process.is_null() {
+        if info.hProcess.is_null() {
             // 다른 프로세스에 넘겨진 실행(DDE 등) — 시스템 콘솔 프로그램에선 생기지 않지만 결과를 알 수 없으니 실패로 둔다.
             return Err(IpcError::new(ErrorCode::Io, text_pccare::elevate_exit_code(name, -1)));
         }
+        Ok(info.hProcess)
+    }
+
+    fn run_blocking(exe: &std::path::Path, params: &str, name: &'static str, timeout_secs: u64) -> Result<(), IpcError> {
+        let process = shell_execute_runas(exe, params, name)?;
         // SAFETY: process 는 SEE_MASK_NOCLOSEPROCESS 로 받은 유효 핸들이고 아래에서 한 번만 닫는다.
         let waited = unsafe { WaitForSingleObject(process, (timeout_secs * 1000) as u32) };
         let result = if waited != WAIT_OBJECT_0 {

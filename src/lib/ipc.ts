@@ -1642,6 +1642,46 @@ export interface ActiveXList {
   unsupportedReason: string | null;
   controls: ActiveXControl[];
 }
+// ── pc_care types: network (pc_care/net_connections.rs) ──
+export type NetProtocol = "tcp" | "udp";
+export type NetTcpState =
+  | "closed" | "listen" | "synSent" | "synReceived" | "established" | "finWait1"
+  | "finWait2" | "closeWait" | "closing" | "lastAck" | "timeWait" | "deleteTcb";
+export interface NetConnection {
+  protocol: NetProtocol;
+  ipVersion: 4 | 6;
+  localAddr: string;
+  localPort: number;
+  remoteAddr: string | null; // UDP 는 대개 null
+  remotePort: number | null;
+  state: NetTcpState | null; // UDP 는 null
+  pid: number | null; // 권한이 없어 주인을 못 본 소켓(Linux · macOS 남의 프로세스)은 null
+  processName: string | null;
+  module: string | null; // Windows 소유 모듈 — svchost 면 서비스 이름
+  createdMs: number | null; // Windows 만
+  bytesSent: number | null; // 무엇부터 셌는지는 snapshot.traffic — 모르면 null
+  bytesRecv: number | null;
+}
+/** 바이트 열의 기준(pc_care/net_traffic.rs) — Windows 는 수집을 켠 뒤부터, Linux · macOS 는 연결이 생긴 뒤부터. */
+export type NetTraffic = "off" | "sinceCollectorStart" | "sinceConnectionStart";
+export interface NetConnectionsSnapshot {
+  connections: NetConnection[];
+  closeSupported: boolean; // macOS 는 false
+  note: string | null; // 목록이 일부일 때 이유
+  traffic: NetTraffic;
+  trafficStartable: boolean; // Windows 에서 수집이 꺼져 있을 때만 true
+  trafficError: string | null;
+}
+export interface NetHostName {
+  addr: string;
+  host: string | null; // 이름 없음(PTR 없음 · 조회 실패)
+  pending: boolean; // 3초 안에 못 풀었다 — 다음에 다시 물으면 캐시에서 온다
+}
+export interface NetWhois {
+  server: string; // 마지막으로 답한 서버
+  text: string;
+}
+
 // ── pc_care types: tools ──
 /** 파일 잠금 찾기 한 행(file_locks.rs FileLocker). reason 은 백엔드가 현재 언어로 만든 문장. */
 export interface FileLocker {
@@ -3198,6 +3238,21 @@ export const ipc = {
   /** 항상 승격 — 파일마다 UAC 창(60초씩)이 뜰 수 있어 길게 둔다. */
   activexRemove: (clsid: string) =>
     callMutating<void>("activex_remove", { clsid }, 600_000),
+  // ── pc_care: network ──
+  // 2초 폴링 — 재시도 없이 다음 회차를 기다린다. 표 4개 + 프로세스 이름이라 보통 수십 ms.
+  netConnectionsList: () =>
+    call<NetConnectionsSnapshot>("net_connections_list", {}, { lane: "background", attempts: 1, timeoutMs: 15_000 }),
+  /** 권한이 없으면 PERMISSION_DENIED — elevate=true 로 다시 부르면 UAC · pkexec 창이 뜬다. */
+  netConnectionClose: (localAddr: string, localPort: number, remoteAddr: string, remotePort: number, elevate: boolean) =>
+    callMutating<void>("net_connection_close", { localAddr, localPort, remoteAddr, remotePort, elevate }, 90_000),
+  /** 주소 최대 256개. 백엔드는 3초만 기다리고 못 푼 주소는 pending 으로 준다(계속 풀어 10분 캐시). */
+  netResolveHosts: (addrs: string[]) =>
+    call<NetHostName[]>("net_resolve_hosts", { addrs }, { lane: "background", attempts: 1, timeoutMs: 15_000 }),
+  /** IANA → 지역 등록 기관 두 번 묻는다(각 8초 상한). 공인 주소만. */
+  netWhois: (addr: string) => call<NetWhois>("net_whois", { addr }, { attempts: 1, timeoutMs: 30_000 }),
+  /** Windows 만 의미 있다 — 관리자 도우미가 커널 ETW 세션을 연다(UAC 창). 그 뒤 목록에 바이트가 붙는다. */
+  netTrafficStart: () => callMutating<void>("net_traffic_start", {}, 180_000),
+  netTrafficStop: () => callMutating<void>("net_traffic_stop", {}, 10_000),
   // ── pc_care: tools ──
   // 파일 잠금 찾기 — 조회 전용. 폴더는 Restart Manager 등록·프로세스 작업 폴더 조사가 수 초라 길게.
   fileLockers: (path: string) =>

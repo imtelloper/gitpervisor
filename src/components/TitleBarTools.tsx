@@ -7,6 +7,7 @@ import {
   LayoutGrid,
   Link2,
   Monitor,
+  Network,
   RotateCcw,
   ScreenShare,
   Server,
@@ -21,6 +22,7 @@ import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useOccludesWebview } from "../stores/occlusion";
 import { FavoriteFilesButton } from "./launcher/FavoriteFilesTool";
 import { HyperVButton, useHyperVAvailable } from "./launcher/HyperVTool";
+import { NetworkConnectionsButton } from "./launcher/NetworkConnectionsTool";
 import { UrlGroupsButton } from "./launcher/UrlGroupsTool";
 import { PmButton } from "./pm/PmButton";
 import {
@@ -46,6 +48,7 @@ const TITLEBAR_TOOL_IDS = [
   "urls",
   "files",
   "hyperv",
+  "network",
 ] as const;
 export type TitleBarToolId = (typeof TITLEBAR_TOOL_IDS)[number];
 
@@ -65,6 +68,7 @@ const TOOL_ICON: Record<TitleBarToolId, LucideIcon> = {
   urls: Link2,
   files: Star,
   hyperv: Monitor,
+  network: Network,
 };
 
 export function normalizeTitleBarPins(raw: unknown): TitleBarToolId[] {
@@ -143,6 +147,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
     urls: t.urlGroupsButton,
     files: t.favoriteFilesButton,
     hyperv: t.hypervButton,
+    network: t.networkButton,
   };
   const render = (id: TitleBarToolId, className?: string): ReactNode => {
     switch (id) {
@@ -157,6 +162,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
       case "urls": return <UrlGroupsButton className={className} />;
       case "files": return <FavoriteFilesButton className={className} />;
       case "hyperv": return <HyperVButton className={className} />;
+      case "network": return <NetworkConnectionsButton className={className} />;
       default: {
         const never: never = id;
         return never;
