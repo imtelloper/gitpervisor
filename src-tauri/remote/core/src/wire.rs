@@ -343,8 +343,57 @@ pub enum HostToViewerMessage {
     PermissionChanged {
         permission: RemotePermission,
     },
+    /// 호스트 커서의 모양이 바뀌었다(input-1 1단계) — 제어 세션에서만 보낸다. `id` = 내용 해시, `image` 는 그 세션에서 그 id 를
+    /// 처음 보낼 때만 싣는다(뷰어가 id 로 캐시한다). 이 메시지 전의 뷰어는 `Unknown` 으로 읽어 버린다.
+    CursorShape {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<RemoteCursorImage>,
+    },
     #[serde(other)]
     Unknown,
+}
+
+/// 브라우저가 이보다 큰 CSS 커서를 무시한다(Chromium 128px).
+pub const CURSOR_SHAPE_SIDE_MAX: u32 = 128;
+
+/// 커서 모양 하나가 보낼 만한가 — 크기 · 핫스팟 · RGBA 길이가 정확히 맞아야 한다. 뷰어 창에 닿는 픽셀은 호스트가 보낸 것이라
+/// 호스트 net(보내기 전) · 뷰어 net(받은 뒤)이 둘 다 이것으로 거른다.
+pub fn cursor_shape_fits(width: u32, height: u32, hot_x: u32, hot_y: u32, rgba_len: usize) -> bool {
+    (1..=CURSOR_SHAPE_SIDE_MAX).contains(&width)
+        && (1..=CURSOR_SHAPE_SIDE_MAX).contains(&height)
+        && hot_x < width
+        && hot_y < height
+        && rgba_len == (width * height * 4) as usize
+}
+
+/// 커서 모양의 픽셀 — RGBA(곱하지 않은 알파) 를 base64 로. 화면에서 나온 것이라 로그에 찍지 않는다(`Redacted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCursorImage {
+    pub w: u32,
+    pub h: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub rgba: Redacted<String>,
+}
+
+impl RemoteCursorImage {
+    /// `cursor_shape_fits` 를 지키지 않는 모양이면 None.
+    pub fn from_rgba(w: u32, h: u32, hot_x: u32, hot_y: u32, rgba: &[u8]) -> Option<Self> {
+        cursor_shape_fits(w, h, hot_x, hot_y, rgba.len())
+            .then(|| Self { w, h, hot_x, hot_y, rgba: Redacted::new(base64::engine::general_purpose::STANDARD.encode(rgba)) })
+    }
+
+    /// 크기 · 핫스팟 · base64 · 길이가 다 맞을 때만 픽셀을 낸다.
+    pub fn rgba_bytes(&self) -> Option<Vec<u8>> {
+        // 풀기 전에 길이로 거른다 — 128×128×4 를 base64 로 쓴 길이를 넘으면 맞을 수가 없다
+        if self.rgba.expose().len() > ((CURSOR_SHAPE_SIDE_MAX * CURSOR_SHAPE_SIDE_MAX * 4) as usize).div_ceil(3) * 4 {
+            return None;
+        }
+        let rgba = base64::engine::general_purpose::STANDARD.decode(self.rgba.expose()).ok()?;
+        cursor_shape_fits(self.w, self.h, self.hot_x, self.hot_y, rgba.len()).then_some(rgba)
+    }
 }
 
 /// 영상 스트림의 머리 — 인코더 실행 1회 = 스트림 1개 = 머리 1개(§8.1).
@@ -604,6 +653,54 @@ mod tests {
             Unknown,
         }
         assert_eq!(decode_control_frame_body::<ViewerBeforePermissionChange>(&frame[4..]).unwrap(), ViewerBeforePermissionChange::Unknown);
+    }
+
+    #[test]
+    fn a_cursor_shape_round_trips_and_old_viewers_drop_it() {
+        let image = RemoteCursorImage::from_rgba(1, 2, 0, 1, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let with_image = HostToViewerMessage::CursorShape { id: 7, image: Some(image.clone()) };
+        let frame = encode_control_frame(&with_image).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"CursorShape","id":7,"image":{"w":1,"h":2,"hotX":0,"hotY":1,"rgba":"AQIDBAUGBwg="}}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), with_image);
+        assert_eq!(image.rgba_bytes(), Some(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        // 이미 보낸 모양은 id 만 간다
+        let id_only = encode_control_frame(&HostToViewerMessage::CursorShape { id: 7, image: None }).unwrap();
+        assert_eq!(&id_only[4..], br#"{"type":"CursorShape","id":7}"#);
+        // 픽셀은 로그에 찍히지 않는다
+        assert!(!format!("{with_image:?}").contains("AQID"));
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type")]
+        enum ViewerBeforeCursorShape {
+            Ping {
+                nonce: u32,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(decode_control_frame_body::<ViewerBeforeCursorShape>(&frame[4..]).unwrap(), ViewerBeforeCursorShape::Unknown);
+    }
+
+    #[test]
+    fn cursor_images_outside_the_size_hotspot_length_or_base64_rules_are_refused() {
+        assert!(cursor_shape_fits(128, 128, 127, 127, 128 * 128 * 4));
+        assert!(cursor_shape_fits(1, 1, 0, 0, 4));
+        for (w, h, hot_x, hot_y, len) in [(0, 1, 0, 0, 0), (129, 1, 0, 0, 129 * 4), (1, 129, 0, 0, 129 * 4), (2, 2, 2, 0, 16), (2, 2, 0, 2, 16), (2, 2, 0, 0, 15), (2, 2, 0, 0, 17)] {
+            assert!(!cursor_shape_fits(w, h, hot_x, hot_y, len), "{w}x{h} hot {hot_x},{hot_y} len {len}");
+        }
+        assert!(RemoteCursorImage::from_rgba(2, 2, 0, 0, &[0; 15]).is_none());
+        let good = RemoteCursorImage::from_rgba(2, 1, 1, 0, &[9; 8]).unwrap();
+        // 와이어로 온 값이 서로 어긋나면 픽셀을 내지 않는다
+        let tampered = [
+            RemoteCursorImage { w: 3, ..good.clone() },
+            RemoteCursorImage { hot_x: 2, ..good.clone() },
+            RemoteCursorImage { w: 200, h: 1, ..good.clone() },
+            RemoteCursorImage { rgba: Redacted::new("not base64!".into()), ..good.clone() },
+            RemoteCursorImage { rgba: Redacted::new("CQkJCQkJCQkJ".into()), ..good.clone() },
+        ];
+        for image in tampered {
+            assert_eq!(image.rgba_bytes(), None, "{} x {} hot {}", image.w, image.h, image.hot_x);
+        }
+        assert_eq!(good.rgba_bytes(), Some(vec![9; 8]));
     }
 
     #[test]

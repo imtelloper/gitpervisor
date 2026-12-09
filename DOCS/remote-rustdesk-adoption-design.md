@@ -285,3 +285,14 @@ main c237756(권한 입력 중계 1 · 2단계) 위로 리베이스한 뒤 구�
 **실기로만 확인되는 것**: OS 잠금 경로 전부(Windows 11 · 10 · Server/RDP · Ubuntu Xorg · Wayland · macOS)와 2초 안 확인, 창 없는 도우미의 `GetKeyState` 토글 비트가 최신인지(묵으면 읽는 자리를 권한 중계 프로세스로), 권한 중계가 보안 데스크톱에 넣는 동안의 Lock 상태, WebView 별 `getModifierState` 값, 툴바 버튼 · 토글 모습.
 
 **Wayland 세션과 겹치는 자리**(그쪽 미커밋 — 먼저 올라가는 쪽 위로 다른 쪽이 올린다): `desktop_wayland.rs` 는 impl 끝에만 붙였다. `session_guard.rs` 의 `start_session` 에 `LockSupport` 송신 한 줄이 `displays()` 바로 **앞**에 있다(그쪽은 바로 뒤 4줄). agent `lib.rs` 에 `mod desktop_lock;` 과 match 갈래.
+
+### M 결과(2026-12-09) — 커서 모양 전송 1단계
+
+캡처 자식이 모양이 바뀔 때만 FLV script 태그(`gpvC`)로 싣고, net 이 꺼내 `HostToViewerMessage::CursorShape { id, image? }` 로 보낸다(제어 세션만 · 100ms 에 한 번 · 최신 것만 · 픽셀은 id 마다 처음 한 번 · id 64개). 뷰어 창은 RGBA 를 canvas 로 그려 blob URL 커서를 만든다(캐시 64개, 빠질 때 · 닫을 때 revoke). 커서 선택은 "원격 모양(기본) · 화살표 · 작은 점". 영상에 커서를 그려 넣는 합성은 바꾸지 않았다.
+
+- **검사는 세 곳**: 호스트 net(보내기 전) · 뷰어 net(받은 뒤) · 창(그리기 전) — 128×128 이하 · 길이 = w×h×4 · 핫스팟 < w,h.
+- **설계와 달라진 것**: 전부 투명한 모양은 보내지 않는다(숨은 커서 표현은 2단계). 바로 앞과 같은 id 는 다시 보내지 않는다. 핫스팟이 그림 밖이면 버리지 않고 안으로 당긴다. 시험 무늬 캡처가 첫 프레임에 4×4 시험 모양을 하나 낸다(e2e 74 는 canvas 픽셀만 봐서 영향 없다 — 돌려 보지는 않았다).
+- **검증**: core 98 · net 93 · agent 106(15 ignored), `relay_session` 41 · `remote_processes` 10, 메인 크레이트 대상 118, tsc 오류 0, 프런트 판정 231.
+- **변이 확인**: 호스트의 "제어 세션만" 조건을 빼면 `a_view_only_session_gets_no_cursor_shape_on_the_wire` 가 빨개진다(제품 뷰어 net 도 거르므로 날 전선을 직접 보는 테스트로 잰다).
+- **컴파일 미확인**: `capture_x11.rs` 의 XFixes → RGBA 변환과 그 테스트.
+- **실기로만**: Windows 의 I빔 · 크기 조절 · 큰 커서 · HiDPI 에서 크기와 핫스팟, X11 실제 모양, **릴리스 빌드의 CSP 아래에서 blob URL 커서가 먹는지**(막히면 화살표로 떨어진다 — prod 모드 e2e 대상), 100ms 한도의 체감.

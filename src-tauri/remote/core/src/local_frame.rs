@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::file_wire::{FileRpcOp, FileRpcReply, FileWireError};
 use crate::redacted::Redacted;
 use crate::wire::{
-    RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
+    RemoteConnectionPath, RemoteCursorImage, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
     RemoteVideoStreamHeader, VIDEO_FRAME_MAX_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
 };
 
@@ -305,6 +305,13 @@ pub enum ViewerNetToGuiMessage {
     /// 호스트가 세션 도중 보기 전용으로 낮췄다(`HostToViewerMessage::PermissionChanged` — 뷰어 net 은 낮추는 것만 넘긴다). 뷰어 net 은
     /// 이것을 보내기 전에 입력 · 클립보드 · 파일 요청을 이미 막았다.
     PermissionChanged { permission: RemotePermission },
+    /// 호스트 커서 모양(`HostToViewerMessage::CursorShape` 그대로). `image` 는 뷰어 net 이 크기 · 핫스팟 · 길이 · base64 를 검사한 뒤다 —
+    /// 틀린 것은 여기까지 오지 않는다. 제어 세션에서만 온다.
+    CursorShape {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<RemoteCursorImage>,
+    },
     /// `GuiToViewerNetMessage::FileRpc` 의 답. 호스트가 준 문구(`err.message`)와 이름은 뷰어 net 이 상한으로 거른 뒤다.
     FileRpcReply { id: u32, reply: FileRpcReply },
     /// 전송 하나당 초당 10건 이하.
@@ -445,6 +452,21 @@ mod tests {
         let shapes = [
             (ViewerNetToGuiMessage::LinkHealth { rtt_ms: Some(42), unstable: false }, r#"{"type":"LinkHealth","rttMs":42,"unstable":false}"#),
             (ViewerNetToGuiMessage::LinkHealth { rtt_ms: None, unstable: true }, r#"{"type":"LinkHealth","rttMs":null,"unstable":true}"#),
+        ];
+        for (message, expected) in shapes {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&frame[5..]), Ok(message));
+        }
+    }
+
+    #[test]
+    fn cursor_shape_keeps_its_json_shape() {
+        // `src/lib/ipc.ts` 의 ViewerNetToGuiMessage 가 이 모양을 읽는다
+        let image = RemoteCursorImage::from_rgba(1, 1, 0, 0, &[0, 0, 0, 255]).unwrap();
+        let shapes = [
+            (ViewerNetToGuiMessage::CursorShape { id: 3, image: Some(image) }, r#"{"type":"CursorShape","id":3,"image":{"w":1,"h":1,"hotX":0,"hotY":0,"rgba":"AAAA/w=="}}"#),
+            (ViewerNetToGuiMessage::CursorShape { id: u32::MAX, image: None }, r#"{"type":"CursorShape","id":4294967295}"#),
         ];
         for (message, expected) in shapes {
             let frame = encode_local_json_frame(&message).unwrap();

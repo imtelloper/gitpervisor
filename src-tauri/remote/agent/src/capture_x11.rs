@@ -94,6 +94,37 @@ struct X11VisibleCursor {
     /// 모양이 바뀔 때마다 서버가 올린다.
     serial: u32,
     argb: Vec<u32>,
+    /// 그림 왼쪽 위에서 핫스폿까지 — 모양 전송(`take_cursor_shape`)만 쓴다.
+    hot: (u16, u16),
+}
+
+/// XFixes 커서 그림(미리 곱한 ARGB) → 뷰어 포인터가 쓸 RGBA(곱하지 않은 알파). 128×128 을 넘으면 None — 브라우저가 무시한다.
+fn x11_cursor_shape(argb: &[u32], width: usize, height: usize, hot: (u16, u16)) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+    let side_max = gpv_remote_core::wire::CURSOR_SHAPE_SIDE_MAX as usize;
+    if width == 0 || height == 0 || width > side_max || height > side_max || argb.len() != width * height {
+        return None;
+    }
+    let rgba = argb
+        .iter()
+        .flat_map(|&pixel| {
+            let alpha = pixel >> 24;
+            let straight = |shift: u32| -> u8 {
+                if alpha == 0 {
+                    return 0;
+                }
+                ((((pixel >> shift) & 0xff) * 255 + alpha / 2) / alpha).min(255) as u8
+            };
+            [straight(16), straight(8), straight(0), alpha as u8]
+        })
+        .collect();
+    let shape = gpv_remote_core::flv::FlvCursorShape {
+        width: width as u16,
+        height: height as u16,
+        hot_x: hot.0.min(width as u16 - 1),
+        hot_y: hot.1.min(height as u16 - 1),
+        rgba,
+    };
+    Some(shape)
 }
 
 impl X11VisibleCursor {
@@ -128,6 +159,8 @@ pub(crate) struct X11CaptureSource {
     /// XFixes 가 없으면 커서를 그리지 않는다.
     draws_cursor: bool,
     cursor: Option<X11VisibleCursor>,
+    /// 마지막으로 모양을 내보낸 커서의 serial — 실행(이 프로세스)마다 처음 보이는 모양을 한 번 낸다.
+    sent_cursor_serial: Option<u32>,
     underlay: Option<CursorUnderlay>,
     /// `--size` 가 모니터 크기와 다를 때만.
     scaler: Option<(BgraBoxScaler, Vec<u32>)>,
@@ -211,6 +244,7 @@ impl X11CaptureSource {
             shown_once: false,
             draws_cursor,
             cursor: None,
+            sent_cursor_serial: None,
             underlay: None,
             scaler,
         })
@@ -240,7 +274,7 @@ impl X11CaptureSource {
                 let (left, top) = (i32::from(reply.x) - i32::from(reply.xhot) - i32::from(rect.left), i32::from(reply.y) - i32::from(reply.yhot) - i32::from(rect.top));
                 let (width, height) = (usize::from(reply.width), usize::from(reply.height));
                 let visible = reply.cursor_image.len() == width * height && cursor_rect_on_frame(self.frame_width, self.frame_height, width, height, left, top).is_some();
-                visible.then_some(X11VisibleCursor { left, top, width, height, serial: reply.cursor_serial, argb: reply.cursor_image })
+                visible.then_some(X11VisibleCursor { left, top, width, height, serial: reply.cursor_serial, argb: reply.cursor_image, hot: (reply.xhot, reply.yhot) })
             }
             Some(Err(ReplyError::X11Error(error))) => {
                 agent_log!("capture: the X server refused the cursor image ({:?}), so the cursor is no longer drawn", error.error_kind);
@@ -340,6 +374,16 @@ impl CaptureBgraSource for X11CaptureSource {
             std::thread::sleep(self.poll_interval);
         }
         Ok(Some(self.render()))
+    }
+
+    // 이 모니터에 걸친 커서만 본다 — 옆 모니터에 있는 동안 바뀐 모양은 돌아왔을 때 낸다.
+    fn take_cursor_shape(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+        let cursor = self.cursor.as_ref()?;
+        if self.sent_cursor_serial == Some(cursor.serial) {
+            return None;
+        }
+        self.sent_cursor_serial = Some(cursor.serial);
+        x11_cursor_shape(&cursor.argb, cursor.width, cursor.height, cursor.hot)
     }
 }
 
@@ -484,6 +528,20 @@ mod tests {
         let mut frame = grey_frame();
         blend_premultiplied_cursor_onto_bgra(&mut frame, 4, 3, &[ARROW; 4], 2, 2, 4, 0);
         assert_eq!(frame, grey_frame());
+    }
+
+    #[test]
+    fn a_premultiplied_cursor_becomes_straight_rgba_for_the_viewer() {
+        let shape = x11_cursor_shape(&[ARROW, HALF_WHITE, CLEAR, 0xff00_00ff], 2, 2, (1, 0)).unwrap();
+        assert!(shape.fits());
+        assert_eq!((shape.width, shape.height, shape.hot_x, shape.hot_y), (2, 2, 1, 0));
+        // 50% 흰색(미리 곱한 0x80)은 곱하지 않은 255 로 돌아간다. 파랑은 RGBA 순서로 셋째 바이트다
+        assert_eq!(shape.rgba, [0, 0, 0, 255, 255, 255, 255, 128, 0, 0, 0, 0, 0, 0, 255, 255]);
+        // 핫스폿이 그림 밖이면 안으로 당기고, 128 을 넘거나 길이가 틀리면 내지 않는다
+        let pulled = x11_cursor_shape(&[ARROW; 4], 2, 2, (9, 9)).unwrap();
+        assert_eq!((pulled.hot_x, pulled.hot_y), (1, 1));
+        assert!(x11_cursor_shape(&vec![ARROW; 129 * 2], 129, 2, (0, 0)).is_none());
+        assert!(x11_cursor_shape(&[ARROW; 3], 2, 2, (0, 0)).is_none());
     }
 
     /// 지금 쓰는 X 화면을 읽기만 해서(입력을 만들지 않고 프레임을 남기지 않는다) 긁기 · 커서 · 섞기 · 축소의 ms 를 잰다 —

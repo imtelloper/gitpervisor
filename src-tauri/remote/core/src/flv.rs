@@ -3,7 +3,7 @@
 //! FLV 를 고른 이유가 이 파서의 모양이다: 태그 머리에 길이가 적혀 있어 **다음 프레임을 기다리지 않고**
 //! 프레임 하나가 끝났음을 안다. 그래서 고정 오프셋만 읽는다 — H.264 비트스트림은 들여다보지 않는다.
 
-use crate::wire::VIDEO_FRAME_MAX_BYTES;
+use crate::wire::{cursor_shape_fits, VIDEO_FRAME_MAX_BYTES};
 
 const FLV_FILE_HEADER_BYTES: usize = 9;
 const FLV_PREVIOUS_TAG_SIZE_BYTES: usize = 4;
@@ -17,6 +17,9 @@ const FLV_CODEC_AVC: u8 = 7;
 const FLV_FRAME_TYPE_KEY: u8 = 1;
 const FLV_AVC_PACKET_CONFIG: u8 = 0;
 const FLV_AVC_PACKET_NALU: u8 = 1;
+/// 커서 모양을 싣는 script 태그의 표식(input-1 1단계). 본문은 AMF 가 아니다: 표식 · 폭 · 높이 · 핫스팟 x · y(u16 LE) · RGBA.
+const FLV_CURSOR_SHAPE_MARKER: &[u8; 4] = b"gpvC";
+const FLV_CURSOR_SHAPE_HEAD_BYTES: usize = 4 + 2 * 4;
 
 /// 태그 본문 상한 — 와이어의 프레임 상한과 같은 크기까지만 받는다.
 pub const FLV_TAG_DATA_MAX_BYTES: usize = VIDEO_FRAME_MAX_BYTES + FLV_AVC_VIDEO_HEAD_BYTES;
@@ -28,6 +31,8 @@ pub enum FlvVideoItem {
     AvcConfig(Vec<u8>),
     /// `data` 는 AVCC(길이 접두 NAL) 그대로다.
     Frame { keyframe: bool, ts_ms: u32, data: Vec<u8> },
+    /// `gpvC` script 태그 — 크기 · 핫스팟 · 길이가 맞는 것만 나온다(`cursor_shape_fits`).
+    CursorShape(FlvCursorShape),
 }
 
 impl std::fmt::Debug for FlvVideoItem {
@@ -35,7 +40,35 @@ impl std::fmt::Debug for FlvVideoItem {
         match self {
             Self::AvcConfig(avcc) => write!(f, "AvcConfig({} bytes)", avcc.len()),
             Self::Frame { keyframe, ts_ms, data } => write!(f, "Frame(keyframe={keyframe}, ts_ms={ts_ms}, {} bytes)", data.len()),
+            Self::CursorShape(shape) => write!(f, "CursorShape({shape:?})"),
         }
+    }
+}
+
+/// 호스트 커서 모양 — RGBA(곱하지 않은 알파). Debug 는 크기만 찍는다.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct FlvCursorShape {
+    pub width: u16,
+    pub height: u16,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
+impl FlvCursorShape {
+    pub fn fits(&self) -> bool {
+        cursor_shape_fits(self.width.into(), self.height.into(), self.hot_x.into(), self.hot_y.into(), self.rgba.len())
+    }
+
+    /// 보이는 픽셀이 하나도 없다 — 이런 모양으로 바꾸면 뷰어 포인터가 사라져 조작할 수 없다.
+    pub fn is_invisible(&self) -> bool {
+        self.rgba.chunks_exact(4).all(|pixel| pixel[3] == 0)
+    }
+}
+
+impl std::fmt::Debug for FlvCursorShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{} hot {},{} ({} bytes)", self.width, self.height, self.hot_x, self.hot_y, self.rgba.len())
     }
 }
 
@@ -124,10 +157,12 @@ impl FlvVideoParser {
             if self.pending.len() < tag_len {
                 return Ok(None);
             }
-            let item = if tag_type == FLV_TAG_VIDEO {
-                flv_video_item(&self.pending[FLV_TAG_HEADER_BYTES..FLV_TAG_HEADER_BYTES + data_len], ts_ms)?
-            } else {
-                None
+            let data = &self.pending[FLV_TAG_HEADER_BYTES..FLV_TAG_HEADER_BYTES + data_len];
+            let item = match tag_type {
+                FLV_TAG_VIDEO => flv_video_item(data, ts_ms)?,
+                // 다른 표식이거나 모양이 틀린 script 태그는 지금처럼 버린다 — 실행을 끊을 만한 일이 아니다
+                FLV_TAG_SCRIPT => flv_cursor_shape_from_script(data).map(FlvVideoItem::CursorShape),
+                _ => None,
             };
             self.pending.drain(..tag_len);
             if item.is_some() {
@@ -148,14 +183,43 @@ pub fn flv_file_header() -> Vec<u8> {
 /// 영상 태그 하나(머리 + 본문 + PreviousTagSize). 본문이 `FLV_TAG_DATA_MAX_BYTES` 를 넘으면 파서가 거절하므로
 /// 그 상한은 부르는 쪽이 지킨다.
 fn flv_avc_video_tag(frame_type: u8, avc_packet_type: u8, ts_ms: u32, body: &[u8]) -> Vec<u8> {
-    let data_len = (FLV_AVC_VIDEO_HEAD_BYTES + body.len()) as u32;
+    let mut data = vec![frame_type << 4 | FLV_CODEC_AVC, avc_packet_type, 0, 0, 0];
+    data.extend_from_slice(body);
+    flv_tag(FLV_TAG_VIDEO, ts_ms, &data)
+}
+
+fn flv_tag(tag_type: u8, ts_ms: u32, data: &[u8]) -> Vec<u8> {
+    let data_len = data.len() as u32;
     let (len, ts) = (data_len.to_be_bytes(), ts_ms.to_be_bytes());
     // 타임스탬프는 하위 24비트 뒤에 상위 8비트가 따로 간다 — 파서(`next_item`)의 짝
-    let mut tag = vec![FLV_TAG_VIDEO, len[1], len[2], len[3], ts[1], ts[2], ts[3], ts[0], 0, 0, 0];
-    tag.extend([frame_type << 4 | FLV_CODEC_AVC, avc_packet_type, 0, 0, 0]);
-    tag.extend_from_slice(body);
+    let mut tag = vec![tag_type, len[1], len[2], len[3], ts[1], ts[2], ts[3], ts[0], 0, 0, 0];
+    tag.extend_from_slice(data);
     tag.extend((FLV_TAG_HEADER_BYTES as u32 + data_len).to_be_bytes());
     tag
+}
+
+/// 커서 모양을 싣는 script 태그. 모양이 `cursor_shape_fits` 를 지키지 않으면 None — 쓰지 않는다.
+pub fn flv_cursor_shape_tag(shape: &FlvCursorShape, ts_ms: u32) -> Option<Vec<u8>> {
+    if !shape.fits() {
+        return None;
+    }
+    let mut data = Vec::with_capacity(FLV_CURSOR_SHAPE_HEAD_BYTES + shape.rgba.len());
+    data.extend_from_slice(FLV_CURSOR_SHAPE_MARKER);
+    for value in [shape.width, shape.height, shape.hot_x, shape.hot_y] {
+        data.extend(value.to_le_bytes());
+    }
+    data.extend_from_slice(&shape.rgba);
+    Some(flv_tag(FLV_TAG_SCRIPT, ts_ms, &data))
+}
+
+fn flv_cursor_shape_from_script(data: &[u8]) -> Option<FlvCursorShape> {
+    let head = data.get(..FLV_CURSOR_SHAPE_HEAD_BYTES)?;
+    if head[..4] != *FLV_CURSOR_SHAPE_MARKER {
+        return None;
+    }
+    let field = |index: usize| u16::from_le_bytes([head[4 + index * 2], head[5 + index * 2]]);
+    let shape = FlvCursorShape { width: field(0), height: field(1), hot_x: field(2), hot_y: field(3), rgba: data[FLV_CURSOR_SHAPE_HEAD_BYTES..].to_vec() };
+    shape.fits().then_some(shape)
 }
 
 /// avcC 를 싣는 첫 영상 태그. ts 는 0.
@@ -320,6 +384,77 @@ pub(crate) mod tests {
         for chunk_len in [7, 1, bytes.len()] {
             assert!(parse_flv_in_chunks(&bytes, chunk_len) == expected, "조각 {chunk_len}바이트");
         }
+    }
+
+    fn sample_cursor_shape() -> FlvCursorShape {
+        FlvCursorShape { width: 3, height: 2, hot_x: 1, hot_y: 1, rgba: (0..24).collect() }
+    }
+
+    fn script_tag(body: &[u8]) -> Vec<u8> {
+        flv_tag(FLV_TAG_SCRIPT, 0, body)
+    }
+
+    #[test]
+    fn cursor_shape_tags_parse_back_between_frames_in_any_chunking() {
+        let shape = sample_cursor_shape();
+        let mut bytes = flv_file_header();
+        bytes.extend(flv_avc_config_tag(&[1, 0x42, 0xc0, 0x28]));
+        bytes.extend(flv_cursor_shape_tag(&shape, 0).unwrap());
+        bytes.extend(flv_avc_frame_tag(true, 0, &[0, 0, 0, 1, 0x65]));
+        bytes.extend(flv_cursor_shape_tag(&FlvCursorShape { hot_x: 0, ..shape.clone() }, 40).unwrap());
+        let expected = vec![
+            FlvVideoItem::AvcConfig(vec![1, 0x42, 0xc0, 0x28]),
+            FlvVideoItem::CursorShape(shape.clone()),
+            FlvVideoItem::Frame { keyframe: true, ts_ms: 0, data: vec![0, 0, 0, 1, 0x65] },
+            FlvVideoItem::CursorShape(FlvCursorShape { hot_x: 0, ..shape }),
+        ];
+        for chunk_len in [1, 5, bytes.len()] {
+            assert!(parse_flv_in_chunks(&bytes, chunk_len) == expected, "조각 {chunk_len}바이트");
+        }
+        // 128×128 까지가 한도다 — 넘는 모양은 쓰지 않는다
+        let big = FlvCursorShape { width: 128, height: 128, hot_x: 127, hot_y: 127, rgba: vec![255; 128 * 128 * 4] };
+        assert!(flv_cursor_shape_tag(&big, 0).is_some());
+        assert!(flv_cursor_shape_tag(&FlvCursorShape { width: 129, height: 127, ..big.clone() }, 0).is_none());
+        assert!(flv_cursor_shape_tag(&FlvCursorShape { hot_x: 128, ..big.clone() }, 0).is_none());
+        assert!(flv_cursor_shape_tag(&FlvCursorShape { rgba: vec![0; 10], ..big }, 0).is_none());
+        assert!(!format!("{:?}", expected[1]).contains("[0, 1"), "픽셀은 Debug 에 찍지 않는다");
+    }
+
+    #[test]
+    fn script_tags_with_another_marker_or_a_wrong_cursor_body_are_dropped_and_the_run_goes_on() {
+        let shape = sample_cursor_shape();
+        let good_body = flv_cursor_shape_tag(&shape, 0).unwrap()[FLV_TAG_HEADER_BYTES..][..FLV_CURSOR_SHAPE_HEAD_BYTES + 24].to_vec();
+        let mut onmetadata = vec![2, 0, 10];
+        onmetadata.extend_from_slice(b"onMetaData");
+        let mut wrong_marker = good_body.clone();
+        wrong_marker[3] = b'X';
+        let mut short_pixels = good_body.clone();
+        short_pixels.pop();
+        let mut long_pixels = good_body.clone();
+        long_pixels.push(0);
+        let mut bad_hotspot = good_body.clone();
+        bad_hotspot[8] = 3;
+        let mut too_wide = good_body.clone();
+        too_wide[4..6].copy_from_slice(&200u16.to_le_bytes());
+
+        let mut parser = FlvVideoParser::new();
+        parser.feed(&flv_file_header());
+        for body in [&onmetadata[..], &wrong_marker, &short_pixels, &long_pixels, &bad_hotspot, &too_wide, b"gpv", &[]] {
+            parser.feed(&script_tag(body));
+        }
+        assert_eq!(parser.next_item(), Ok(None));
+        parser.feed(&script_tag(&good_body));
+        parser.feed(&flv_avc_frame_tag(false, 9, &[0, 0, 0, 1, 0x41]));
+        assert!(parser.next_item() == Ok(Some(FlvVideoItem::CursorShape(shape))));
+        assert!(matches!(parser.next_item(), Ok(Some(FlvVideoItem::Frame { ts_ms: 9, .. }))));
+    }
+
+    #[test]
+    fn a_shape_without_a_visible_pixel_counts_as_invisible() {
+        let mut shape = FlvCursorShape { width: 2, height: 1, hot_x: 0, hot_y: 0, rgba: vec![255, 255, 255, 0, 0, 0, 0, 0] };
+        assert!(shape.is_invisible());
+        shape.rgba[7] = 1;
+        assert!(!shape.is_invisible());
     }
 
     #[test]

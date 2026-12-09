@@ -17,7 +17,7 @@ use gpv_remote_core::local_frame::{encode_local_video_frame, GuiToViewerNetMessa
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    clipboard_text_is_sendable, decode_video_frame_meta, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission,
+    clipboard_text_is_sendable, decode_video_frame_meta, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteCursorImage, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission,
     RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, REMOTE_ALPN, REMOTE_WIRE_MINOR, VIDEO_ACK_INTERVAL_MS, VIDEO_FRAME_META_BYTES, WIRE_LEN_PREFIX_BYTES,
 };
 use iroh::endpoint::{ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, TransportErrorCode};
@@ -46,6 +46,8 @@ const VIEWER_HOST_TIMED_WINDOW_MS: u64 = 10_000;
 /// 창 하나에 받는 `HostNotice` · `PinRequired`. 알림은 호스트의 상태가 바뀔 때(승격 창 · 보안 데스크톱 · 인코더 교체) 한 건씩
 /// 온다 — 창을 빠르게 오가도 초당 몇 건이다.
 pub const VIEWER_HOST_NOTICES_PER_WINDOW_MAX: u32 = 50;
+/// 창 하나에 받는 `CursorShape`(input-1 1단계) — 알림과 따로 센다. 호스트는 초당 10건까지만 보낸다(창당 100건).
+pub const VIEWER_HOST_CURSOR_SHAPES_PER_WINDOW_MAX: u32 = 150;
 /// 창 하나에 받는 영상 실행(= 영상 머리). 실행은 호스트가 캡쳐 자식을 다시 띄울 때 시작한다: 인코더 재시도가 0.2~2초 백오프로
 /// 후보마다 2회 · 마지막 후보 5회, 품질 단 변경이 2초 간격, 뷰어가 청한 재개가 그 위에 얹힌다 — 겹쳐도 10초에 스물 남짓이다.
 const VIEWER_VIDEO_RUNS_PER_WINDOW_MAX: u32 = 30;
@@ -179,7 +181,26 @@ enum ViewerHostMessageAction {
     ApplyClipboard(Redacted<String>),
     /// 호스트가 제어 세션을 보기 전용으로 낮췄다(session-7).
     LowerToView,
+    /// 호스트 커서 모양을 창에 넘긴다 — 제어 세션 · 검사를 지난 픽셀만(`route_host_cursor_shape`).
+    ShowCursorShape { id: u32, image: Option<RemoteCursorImage> },
     Ignore,
+}
+
+/// 호스트의 `CursorShape` — 알림과 따로 센다(`VIEWER_HOST_CURSOR_SHAPES_PER_WINDOW_MAX`). 뷰어 창에 닿는 픽셀은 호스트가 보낸 것이라
+/// 크기 · 핫스팟 · 길이 · base64 가 하나라도 틀리면 넘기지 않는다. 제어 세션에서만 받는다(보기 전용은 뷰어 포인터를 쓰지 않는다).
+fn route_host_cursor_shape(granted: Option<RemotePermission>, id: u32, image: Option<RemoteCursorImage>, to_gui: &mut HostTimedGuiMessageWindow, now_ms: u64) -> ViewerHostMessageAction {
+    use ViewerHostMessageAction as Action;
+    if granted != Some(RemotePermission::Control) {
+        return Action::Ignore;
+    }
+    // 틀린 것도 센다 — 틀린 모양을 쏟아내는 호스트도 끊는다
+    if !to_gui.admit(now_ms) {
+        return Action::End(RemoteViewerDisconnectReason::ProtocolViolation);
+    }
+    if image.as_ref().is_some_and(|image| image.rgba_bytes().is_none()) {
+        return Action::Ignore;
+    }
+    Action::ShowCursorShape { id, image }
 }
 
 /// 호스트는 믿지 않는다 — 승인 전이든 세션 중이든 호스트의 제어 메시지는 이 함수를 지난다. `granted` = `HelloAck` 가 알린 권한(받기 전이면 None).
@@ -616,6 +637,7 @@ async fn viewer_session_on_connection(
     let mut path_poll = tokio::time::interval(Duration::from_millis(VIEWER_PATH_POLL_MS));
     let session_started = tokio::time::Instant::now();
     let mut host_timed_gui_messages = HostTimedGuiMessageWindow::new(VIEWER_HOST_NOTICES_PER_WINDOW_MAX);
+    let mut host_cursor_shapes = HostTimedGuiMessageWindow::new(VIEWER_HOST_CURSOR_SHAPES_PER_WINDOW_MAX);
     let mut files = ViewerFileSession::new(conn.clone(), sink.clone());
     let mut link_health = ViewerLinkHealthTracker::default();
     let mut frames_heard = 0u64;
@@ -637,10 +659,17 @@ async fn viewer_session_on_connection(
                 if let HostToViewerMessage::Granted { permission } = &message {
                     conn_log.stage("granted", &format!("permission={}", conn_log_value(permission)));
                 }
-                match route_host_message(granted, message, &mut host_timed_gui_messages, now_ms) {
+                let is_cursor_shape = matches!(message, HostToViewerMessage::CursorShape { .. });
+                let action = match message {
+                    HostToViewerMessage::CursorShape { id, image } => route_host_cursor_shape(granted, id, image, &mut host_cursor_shapes, now_ms),
+                    message => route_host_message(granted, message, &mut host_timed_gui_messages, now_ms),
+                };
+                match action {
                     ViewerHostMessageAction::AskPin { attempts_left } => (Ok(()), sink.state(RemoteViewerLinkState::PinRequired { attempts_left }).await),
                     ViewerHostMessageAction::End(reason) => {
-                        if reason == Reason::ProtocolViolation {
+                        if reason == Reason::ProtocolViolation && is_cursor_shape {
+                            eprintln!("remote-net: host broke the control protocol, disconnecting: more than {VIEWER_HOST_CURSOR_SHAPES_PER_WINDOW_MAX} cursor shapes within {VIEWER_HOST_TIMED_WINDOW_MS} ms");
+                        } else if reason == Reason::ProtocolViolation {
                             eprintln!("remote-net: host broke the control protocol, disconnecting: more than {VIEWER_HOST_NOTICES_PER_WINDOW_MAX} notices within {VIEWER_HOST_TIMED_WINDOW_MS} ms");
                         }
                         break reason;
@@ -680,6 +709,7 @@ async fn viewer_session_on_connection(
                         conn_log.stage("downgraded", "permission=view");
                         (Ok(()), sink.message(&ViewerNetToGuiMessage::PermissionChanged { permission: RemotePermission::View }).await)
                     }
+                    ViewerHostMessageAction::ShowCursorShape { id, image } => (Ok(()), sink.message(&ViewerNetToGuiMessage::CursorShape { id, image }).await),
                     ViewerHostMessageAction::Ignore => (Ok(()), Ok(())),
                 }
             },
@@ -1031,6 +1061,30 @@ mod tests {
         assert_eq!(route_host_message(Some(RemotePermission::Control), clipboard("x"), &mut to_gui, 0), Action::ApplyClipboard(Redacted::new("x".into())));
         assert_eq!(route_host_message(Some(RemotePermission::Control), clipboard("y"), &mut to_gui, 0), Action::ApplyClipboard(Redacted::new("y".into())));
         assert_eq!(route_host_message(Some(RemotePermission::Control), clipboard("z"), &mut to_gui, 0), Action::End(RemoteViewerDisconnectReason::ProtocolViolation));
+    }
+
+    #[test]
+    fn host_cursor_shapes_reach_the_gui_only_in_a_control_session_checked_and_on_their_own_count() {
+        use gpv_remote_core::wire::RemoteHostNoticeKind;
+        use ViewerHostMessageAction as Action;
+        let good = RemoteCursorImage::from_rgba(1, 1, 0, 0, &[0, 0, 0, 255]).unwrap();
+        let control = Some(RemotePermission::Control);
+        let mut shapes = HostTimedGuiMessageWindow::new(3);
+        // 연결 전 · 보기 전용 세션은 버린다 — 건수에도 치지 않는다
+        assert_eq!(route_host_cursor_shape(None, 1, Some(good.clone()), &mut shapes, 0), Action::Ignore);
+        assert_eq!(route_host_cursor_shape(Some(RemotePermission::View), 1, Some(good.clone()), &mut shapes, 0), Action::Ignore);
+        assert_eq!(route_host_cursor_shape(control, 1, Some(good.clone()), &mut shapes, 0), Action::ShowCursorShape { id: 1, image: Some(good.clone()) });
+        assert_eq!(route_host_cursor_shape(control, 1, None, &mut shapes, 0), Action::ShowCursorShape { id: 1, image: None });
+        // 길이가 틀린 픽셀은 창에 넘기지 않는다 — 그래도 건수에는 친다
+        let lying = RemoteCursorImage { w: 2, ..good.clone() };
+        assert_eq!(route_host_cursor_shape(control, 2, Some(lying), &mut shapes, 0), Action::Ignore);
+        assert_eq!(route_host_cursor_shape(control, 3, Some(good.clone()), &mut shapes, 0), Action::End(RemoteViewerDisconnectReason::ProtocolViolation));
+        // 알림의 건수와는 따로다: 모양이 창을 채워도 알림은 지나간다
+        let mut notices = HostTimedGuiMessageWindow::new(1);
+        let notice = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: None });
+        assert!(matches!(route_host_message(control, notice, &mut notices, 0), Action::ShowNotice(_)));
+        // 모양이 공용 경로로 잘못 들어와도 창으로 가지 않는다
+        assert_eq!(route_host_message(control, HostToViewerMessage::CursorShape { id: 1, image: None }, &mut notices, 0), Action::Ignore);
     }
 
     #[test]

@@ -607,6 +607,7 @@ mod tests {
             .map(|item| match item {
                 FlvVideoItem::Frame { data, .. } => data,
                 FlvVideoItem::AvcConfig(_) => panic!("avcC 가 둘이다"),
+                FlvVideoItem::CursorShape(_) => panic!("고정 파일에 커서 모양이 있다"),
             })
             .collect();
         (avcc, frames)

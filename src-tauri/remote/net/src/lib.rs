@@ -13,6 +13,7 @@ pub mod host;
 pub mod host_agent_link;
 pub mod host_audit;
 pub mod host_control;
+mod host_cursor_shape;
 pub mod host_file_audit;
 mod host_file_streams;
 mod host_file_zip;

@@ -250,6 +250,47 @@ fn blend_dxgi_cursor_into_region(region: &mut [u8], rect: DxgiSurfaceRect, surfa
     }
 }
 
+/// 커서 그림 → 뷰어 포인터가 쓸 RGBA(곱하지 않은 알파). 화면을 뒤집는 픽셀(I빔 같은 단색 · 마스크 컬러 커서)은 CSS 로 그릴 수 없어
+/// 검은 불투명으로 바꾸고, 그 둘레의 투명한 픽셀 1px 을 흰색으로 칠한다 — 어두운 화면 위에서도 보이게(설계서 §8 M).
+fn dxgi_cursor_rgba(image: &DxgiCursorImage) -> Vec<u8> {
+    let (width, height) = (image.width as usize, image.height as usize);
+    let inverts = |x: usize, y: usize| matches!(image.pixels[y * width + x], DxgiCursorPixel::AndXor { and: 0xFF, xor } if xor != [0; 3]);
+    let next_to_invert = |x: usize, y: usize| {
+        (y.saturating_sub(1)..(y + 2).min(height)).any(|ny| (x.saturating_sub(1)..(x + 2).min(width)).any(|nx| (nx, ny) != (x, y) && inverts(nx, ny)))
+    };
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            rgba.extend(match image.pixels[y * width + x] {
+                DxgiCursorPixel::Blend { bgr: [b, g, r], alpha } => [r, g, b, alpha],
+                // AND 0 = 그 색으로 바꾼다
+                DxgiCursorPixel::AndXor { and: 0, xor: [b, g, r] } => [r, g, b, 255],
+                _ if inverts(x, y) => [0, 0, 0, 255],
+                // 화면을 그대로 두는 픽셀(AND 0xFF · XOR 0)
+                _ if next_to_invert(x, y) => [255, 255, 255, 255],
+                _ => [0, 0, 0, 0],
+            });
+        }
+    }
+    rgba
+}
+
+/// 내보낼 커서 모양. 128×128 을 넘으면 None — 브라우저가 그보다 큰 CSS 커서를 무시한다. 핫스팟이 그림 밖이면 안으로 당긴다.
+fn dxgi_cursor_shape(image: &DxgiCursorImage, hot_spot: (i32, i32)) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+    use gpv_remote_core::wire::CURSOR_SHAPE_SIDE_MAX;
+    if image.width == 0 || image.height == 0 || image.width > CURSOR_SHAPE_SIDE_MAX || image.height > CURSOR_SHAPE_SIDE_MAX {
+        return None;
+    }
+    let clamp = |value: i32, side: u32| value.clamp(0, side as i32 - 1) as u16;
+    Some(gpv_remote_core::flv::FlvCursorShape {
+        width: image.width as u16,
+        height: image.height as u16,
+        hot_x: clamp(hot_spot.0, image.width),
+        hot_y: clamp(hot_spot.1, image.height),
+        rgba: dxgi_cursor_rgba(image),
+    })
+}
+
 // ───────────────────────── Desktop Duplication ─────────────────────────
 
 fn log_dxgi_failure(what: &str, error: &windows::core::Error) {
@@ -309,6 +350,10 @@ struct DxgiPointerState {
     at: (i32, i32),
     image: Option<DxgiCursorImage>,
     shape_buffer: Vec<u8>,
+    /// 지금 모양의 핫스팟(그림 왼쪽 위에서) — 영상 합성은 쓰지 않고 모양 전송(`take_cursor_shape`)만 쓴다.
+    hot_spot: (i32, i32),
+    /// 모양이 바뀐 뒤 아직 내보내지 않았다.
+    shape_unsent: bool,
 }
 
 /// 한 출력의 복제와 "커서를 섞은 지금 화면"(`composed`). 장치는 그 출력의 어댑터 것이다 — 하이브리드 GPU 에서 다른 어댑터의 장치로는
@@ -495,6 +540,8 @@ impl DxgiDesktopDuplication {
                 Ok(()) => match decode_dxgi_pointer_shape(shape.Type, shape.Width, shape.Height, shape.Pitch, buffer) {
                     Some(image) => {
                         self.pointer.image = Some(image);
+                        self.pointer.hot_spot = (shape.HotSpot.x, shape.HotSpot.y);
+                        self.pointer.shape_unsent = true;
                         changed |= self.pointer.visible;
                     }
                     // 지난 모양을 계속 그린다 — 커서가 잠깐 틀린 모양인 것이 화면이 멈추는 것보다 낫다.
@@ -524,6 +571,15 @@ impl DxgiDesktopDuplication {
         }
         // 첫 그림이 오기 전의 커서 갱신으로는 낼 그림이 없다.
         Ok(changed && self.has_picture)
+    }
+
+    /// 바뀐 뒤 아직 내보내지 않은 모양 — 커서가 이 출력에 보일 때만. 숨긴 커서는 보내지 않는다(뷰어 포인터가 사라지면 조작할 수 없다).
+    fn take_cursor_shape(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+        if !(self.pointer.shape_unsent && self.pointer.visible) {
+            return None;
+        }
+        self.pointer.shape_unsent = false;
+        dxgi_cursor_shape(self.pointer.image.as_ref()?, self.pointer.hot_spot)
     }
 
     fn duplicate_again(&mut self) -> Result<(), i32> {
@@ -754,6 +810,8 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
                 agent_log!("capture: {problem}");
                 CAPTURE_EXIT_ENCODER_OPEN_FAILED
             })?;
+    // 출력 태그는 인코더 이벤트 스레드가 쓴다 — 모양은 그쪽 writer 의 받는 칸에 넣어 다음 출력 앞에 실린다.
+    let cursor_shapes = encoder.cursor_shape_inbox();
     let frame_interval = Duration::from_secs(1) / request.fps;
     let started = Instant::now();
     let (mut due, mut last_ts_ms, mut next_slot) = (started, None::<u32>, 0);
@@ -805,6 +863,9 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
         }
         let capture_started = Instant::now();
         duplication.compose()?;
+        if let Some(shape) = duplication.take_cursor_shape() {
+            cursor_shapes.put(shape);
+        }
         let (texture, view) = &ring[next_slot];
         next_slot = (next_slot + 1) % ring.len();
         processor.convert(view)?;
@@ -898,6 +959,10 @@ impl CaptureBgraSource for DxgiBgraSource {
         };
         // SAFETY: u32 화소를 바이트로 읽기만 한다 — 길이는 화소 수 × 4.
         Ok(Some(unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) }))
+    }
+
+    fn take_cursor_shape(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+        self.duplication.take_cursor_shape()
     }
 }
 
@@ -1072,5 +1137,53 @@ mod tests {
         refine.on_output(20_000);
         assert_eq!(refine.remaining, left, "the refine frame's output does not refill");
         assert_eq!(left, DXGI_STILL_REFINE_FRAMES, "the refine frame put in before the heavy output arrived does not count against the new fill");
+    }
+
+    /// RGBA 를 한 줄에 한 글자씩: `#` 검은 불투명 · `o` 흰 불투명 · `.` 투명 · 그 밖은 `?`.
+    fn rgba_rows(rgba: &[u8], width: usize) -> Vec<String> {
+        let glyph = |pixel: &[u8]| match pixel {
+            [0, 0, 0, 255] => '#',
+            [255, 255, 255, 255] => 'o',
+            [_, _, _, 0] => '.',
+            _ => '?',
+        };
+        rgba.chunks(width * 4).map(|row| row.chunks(4).map(glyph).collect()).collect()
+    }
+
+    #[test]
+    fn an_inverting_i_beam_becomes_black_with_a_white_outline() {
+        // 5×5 단색 커서: AND 는 전부 1(화면 유지), XOR 는 가운데 세로줄과 위 · 아래 가로대 — 화면을 뒤집는 I빔이다.
+        // 버퍼는 위 절반 AND 다섯 줄, 아래 절반 XOR 다섯 줄(줄당 1바이트, 높이는 두 배인 10 으로 온다).
+        let mut mono = vec![0xFF; 5];
+        mono.extend([0x70, 0x20, 0x20, 0x20, 0x70]);
+        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32, 5, 10, 1, &mono).unwrap();
+        let shape = dxgi_cursor_shape(&image, (2, 2)).unwrap();
+        assert_eq!((shape.width, shape.height, shape.hot_x, shape.hot_y), (5, 5, 2, 2));
+        assert_eq!(rgba_rows(&shape.rgba, 5), ["o###o", "oo#oo", ".o#o.", "oo#oo", "o###o"]);
+    }
+
+    #[test]
+    fn plain_colours_and_screen_keeping_pixels_map_without_an_outline() {
+        // 단색 커서의 네 경우: AND 0 · XOR 0 = 검정, AND 0 · XOR 1 = 흰색, AND 1 · XOR 0 = 투명, AND 1 · XOR 1 = 뒤집기(둘레가 흰 테두리)
+        let mono = [0b0011_0000, 0b0101_0000];
+        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32, 4, 2, 1, &mono).unwrap();
+        assert_eq!(rgba_rows(&dxgi_cursor_rgba(&image), 4), ["#oo#"]);
+        // 컬러 커서는 곱하지 않은 알파 그대로 RGBA 로 순서만 바꾼다
+        let color = [10, 20, 30, 128, 0, 0, 0, 0];
+        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32, 2, 1, 8, &color).unwrap();
+        assert_eq!(dxgi_cursor_rgba(&image), [30, 20, 10, 128, 0, 0, 0, 0]);
+        // 마스크 컬러: 알파 0 = 그 색, 0xFF 에 색 0 = 화면 유지(투명)
+        let masked = [10, 20, 30, 0, 0, 0, 0, 0xFF];
+        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32, 2, 1, 8, &masked).unwrap();
+        assert_eq!(dxgi_cursor_rgba(&image), [30, 20, 10, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn shapes_over_128_are_not_sent_and_hotspots_are_pulled_inside() {
+        let image = |side: u32| DxgiCursorImage { width: side, height: side, pixels: vec![DxgiCursorPixel::Blend { bgr: [0; 3], alpha: 255 }; (side * side) as usize] };
+        assert!(dxgi_cursor_shape(&image(128), (0, 0)).is_some_and(|shape| shape.fits()));
+        assert!(dxgi_cursor_shape(&image(129), (0, 0)).is_none());
+        let pulled = dxgi_cursor_shape(&image(4), (-3, 9)).unwrap();
+        assert_eq!((pulled.hot_x, pulled.hot_y), (0, 3));
     }
 }

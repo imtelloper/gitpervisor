@@ -244,17 +244,43 @@ pub(crate) trait CaptureBgraSource {
     /// Ok(Some(bgra)) = 내보낼 크기(`--size`)의 BGRA 한 장(행 간격 = 폭 × 4), Ok(None) = 그때까지 화면이 바뀌지 않았다(아무것도 내지 않는다),
     /// Err(code) = 그 종료 코드로 캡쳐를 끝낸다.
     fn next_frame(&mut self, wait_until: std::time::Instant) -> Result<Option<&[u8]>, i32>;
+
+    /// 마지막으로 내지 않은 커서 모양(input-1 1단계) — 바뀌었고 보일 때만 Some. 모양을 모르는 원본은 늘 None.
+    fn take_cursor_shape(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+        None
+    }
+}
+
+/// 다음 프레임 태그 앞에 쓸 커서 모양 — 밀린 것은 버리고 최신 것 하나만 둔다. 하드웨어 경로는 인코더 이벤트 스레드가 쓰므로 나눠 쥔다.
+#[derive(Clone, Default)]
+pub(crate) struct CursorShapeInbox(std::sync::Arc<std::sync::Mutex<Option<gpv_remote_core::flv::FlvCursorShape>>>);
+
+impl CursorShapeInbox {
+    pub(crate) fn put(&self, shape: gpv_remote_core::flv::FlvCursorShape) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(shape);
+    }
+
+    fn take(&self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
 }
 
 /// 인코더가 낸 액세스 유닛(Annex B)을 FLV 로 쓴다 — 첫 SPS/PPS 로 파일 머리 + avcC 태그를 한 번, 그 뒤로는 프레임 태그만.
+/// 커서 모양은 script 태그로 프레임 태그 바로 앞, 같은 쓰기에 끼운다 — 새 실행의 첫 조각이 파일 머리로 시작한다는 계약(net 이 실행을
+/// 그것으로 가른다)을 깨지 않는다.
 pub(crate) struct FlvStreamWriter<W: std::io::Write> {
     output: W,
     wrote_config: bool,
+    cursor_shapes: CursorShapeInbox,
 }
 
 impl<W: std::io::Write> FlvStreamWriter<W> {
     pub(crate) fn new(output: W) -> Self {
-        Self { output, wrote_config: false }
+        Self { output, wrote_config: false, cursor_shapes: CursorShapeInbox::default() }
+    }
+
+    pub(crate) fn cursor_shape_inbox(&self) -> CursorShapeInbox {
+        self.cursor_shapes.clone()
     }
 
     /// 빈 유닛(건너뛴 장)은 아무것도 쓰지 않는다. Err(code) = 그 종료 코드로 끝낸다 — 파이프가 닫힌 것은 `CAPTURE_EXIT_OK`.
@@ -289,6 +315,12 @@ impl<W: std::io::Write> FlvStreamWriter<W> {
             return Err(CAPTURE_EXIT_ENCODE_FAILED);
         }
         if !unit.avcc_frame.is_empty() {
+            if let Some(shape) = self.cursor_shapes.take() {
+                match gpv_remote_core::flv::flv_cursor_shape_tag(&shape, ts_ms) {
+                    Some(tag) => chunk.extend(tag),
+                    None => agent_log!("capture: a cursor shape {shape:?} does not fit the tag limits; not sent"),
+                }
+            }
             chunk.extend(flv_avc_frame_tag(unit.keyframe, ts_ms, &unit.avcc_frame));
         }
         if chunk.is_empty() {
@@ -312,6 +344,7 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
         }
     };
     let mut writer = FlvStreamWriter::new(output);
+    let cursor_shapes = writer.cursor_shape_inbox();
     let frame_interval = Duration::from_secs(1) / request.fps;
     let started = Instant::now();
     let mut next_request = started;
@@ -372,6 +405,9 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
         };
         stats.on_frame(capture_took, encode_started.elapsed(), Some(annexb.len()));
         refine.on_real_frame(annexb.len());
+        if let Some(shape) = source.take_cursor_shape() {
+            cursor_shapes.put(shape);
+        }
         if let Err(code) = writer.write_access_unit(annexb, ts_ms) {
             return code;
         }
@@ -752,9 +788,12 @@ mod tests {
         let FlvVideoItem::AvcConfig(avcc) = &items[0] else { panic!("the first tag is not the avcC: {:?}", items[0]) };
         let shape = avc_stream_shape(avcc).unwrap();
         assert_eq!((shape.picture.width, shape.picture.height), (width, height));
-        let frames: Vec<_> = items[1..].iter().map(|item| match item {
+        // 커서 모양은 첫 프레임 바로 앞에 한 번만 온다
+        assert!(items[1] == FlvVideoItem::CursorShape(crate::capture_test_pattern::test_pattern_cursor_shape()), "{:?}", items[1]);
+        let frames: Vec<_> = items[2..].iter().map(|item| match item {
             FlvVideoItem::Frame { keyframe, ts_ms, data } => (*keyframe, *ts_ms, data),
             FlvVideoItem::AvcConfig(_) => panic!("a second avcC"),
+            FlvVideoItem::CursorShape(_) => panic!("a second cursor shape"),
         }).collect();
         assert!(frames.len() >= 9, "{} frames", frames.len());
         assert!(frames[0].0 && frames[1..].iter().all(|frame| !frame.0), "only the first frame is an IDR");
@@ -799,9 +838,42 @@ mod tests {
             match item {
                 FlvVideoItem::AvcConfig(_) => configs += 1,
                 FlvVideoItem::Frame { .. } => frames += 1,
+                FlvVideoItem::CursorShape(shape) => panic!("no shape was offered: {shape:?}"),
             }
         }
         assert_eq!((configs, frames), (1, 2), "avcC once, then one tag per non-empty unit");
         assert_eq!(FlvStreamWriter::new(BrokenOutput).write_access_unit(idr, 0), Err(CAPTURE_EXIT_OK));
+    }
+
+    #[test]
+    fn a_cursor_shape_waits_for_the_head_and_a_frame_and_only_the_latest_goes_out() {
+        use gpv_remote_core::flv::{flv_chunk_starts_new_file, FlvCursorShape, FlvVideoItem, FlvVideoParser};
+        let idr: &[u8] = &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0xda, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00];
+        let p_frame: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x04];
+        let shape = |hot_x: u16| FlvCursorShape { width: 2, height: 2, hot_x, hot_y: 0, rgba: vec![255; 16] };
+        let mut writer = FlvStreamWriter::new(Vec::new());
+        let inbox = writer.cursor_shape_inbox();
+        inbox.put(shape(0));
+        inbox.put(shape(1));
+        assert_eq!(writer.write_access_unit(&[], 0), Ok(()));
+        assert!(writer.output.is_empty(), "no shape tag before the file head");
+        assert_eq!(writer.write_access_unit(idr, 0), Ok(()));
+        // 새 실행의 첫 쓰기는 여전히 파일 머리로 시작한다 — net 이 실행을 그것으로 가른다
+        assert!(flv_chunk_starts_new_file(&writer.output));
+        assert_eq!(writer.write_access_unit(&[], 33), Ok(()));
+        // 틀린 모양은 쓰지 않고 다음 프레임은 그대로 나간다
+        inbox.put(FlvCursorShape { width: 200, ..shape(0) });
+        assert_eq!(writer.write_access_unit(p_frame, 33), Ok(()));
+        let mut parser = FlvVideoParser::new();
+        parser.feed(&writer.output);
+        let mut kinds = Vec::new();
+        while let Some(item) = parser.next_item().unwrap() {
+            kinds.push(match item {
+                FlvVideoItem::AvcConfig(_) => "avcC".to_string(),
+                FlvVideoItem::Frame { .. } => "frame".to_string(),
+                FlvVideoItem::CursorShape(got) => format!("shape hot {}", got.hot_x),
+            });
+        }
+        assert_eq!(kinds, ["avcC", "shape hot 1", "frame", "frame"]);
     }
 }

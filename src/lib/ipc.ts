@@ -4337,7 +4337,21 @@ export type ViewerNetToGuiMessage =
    */
   | { type: "Displays"; displays: RemoteDisplay[]; captureDisplayId?: number }
   /** 원격 PC 가 세션 도중 보기 전용으로 낮췄다 — 뷰어 net 은 낮추는 것만 넘긴다(입력 · 클립보드 · 파일은 이미 막혔다). */
-  | { type: "PermissionChanged"; permission: RemotePermission };
+  | { type: "PermissionChanged"; permission: RemotePermission }
+  /**
+   * 원격 커서 모양(제어 세션만) — `id` = 내용 해시, `image` 는 그 세션에서 처음 오는 id 에만 있다(창이 id 로 캐시한다).
+   * 뷰어 net 이 크기 · 핫스팟 · 길이 · base64 를 검사한 뒤지만 창도 다시 본다(`decodeRemoteCursorImage`).
+   */
+  | { type: "CursorShape"; id: number; image?: RemoteCursorImage };
+
+/** Rust `RemoteCursorImage` — RGBA(곱하지 않은 알파)를 base64 로, 128×128 까지. */
+export interface RemoteCursorImage {
+  w: number;
+  h: number;
+  hotX: number;
+  hotY: number;
+  rgba: string;
+}
 
 /** `remote_viewer_bootstrap` — 뷰어 창은 일반 커맨드를 못 부르므로 화면을 그리는 데 필요한 것을 전부 여기서 받는다. */
 export interface RemoteViewerBootstrap {

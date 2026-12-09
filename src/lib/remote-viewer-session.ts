@@ -200,6 +200,9 @@ export function applyRemoteViewerLinkMessage(
       if (view.link.phase !== "connected" || view.link.permission !== "control" || message.permission !== "view") return view;
       // [잠그기] · "끝나면 잠그기"도 내린다 — 원격 PC 가 이 세션의 잠그기를 버린다. 낮추기 전에 켠 "끝나면 잠그기"는 원격 PC 에 남는다.
       return { ...view, link: { ...view.link, permission: "view", files: false, autoApproved: false, canLock: false }, loweredToViewNotice: true };
+    case "CursorShape":
+      // 커서 모양은 화면 상태가 아니다 — 컴포넌트가 blob URL 캐시로 받는다(remote-viewer-cursor.ts)
+      return view;
     default:
       void (message satisfies never);
       return view;

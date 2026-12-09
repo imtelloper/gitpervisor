@@ -835,11 +835,52 @@ console.log("뷰어 창 — Displays 메시지 · 커서 모양");
   const after = parsed.kind === "json" ? session.applyRemoteViewerLinkMessage(connected, parsed.message) : connected;
   check("받은 Displays 가 모니터 목록을 갈아 끼운다", after.link.phase === "connected" && after.link.displays.length === 2);
 
-  check("커서 모양: 모르는 값은 화살표", cursor.parseRemoteViewerCursorShape("x") === "arrow" && cursor.parseRemoteViewerCursorShape(null) === "arrow");
-  check("커서 모양: 저장된 점을 알아본다", cursor.parseRemoteViewerCursorShape("dot") === "dot");
-  check("화살표는 브라우저 기본 커서(빈 값)", cursor.remoteViewerCursorCss("arrow") === "");
-  const dot = cursor.remoteViewerCursorCss("dot");
+  check("커서 모양: 모르는 값 · 저장된 것이 없으면 원격 모양", cursor.parseRemoteViewerCursorShape("x") === "remote" && cursor.parseRemoteViewerCursorShape(null) === "remote");
+  check("커서 모양: 저장된 화살표 · 점은 그대로", cursor.parseRemoteViewerCursorShape("dot") === "dot" && cursor.parseRemoteViewerCursorShape("arrow") === "arrow");
+  check("화살표는 브라우저 기본 커서(빈 값)", cursor.remoteViewerCursorCss("arrow", "url(\"blob:x\") 1 1, auto") === "");
+  const dot = cursor.remoteViewerCursorCss("dot", null);
   check("점은 data URL + 핫스팟 + 폴백", /^url\("data:image\/svg\+xml,[^"]+"\) \d+ \d+, crosshair$/.test(dot), dot);
+  check("원격 모양이 한 번도 안 왔으면 화살표(빈 값)", cursor.remoteViewerCursorCss("remote", null) === "");
+  const remoteCss = cursor.remoteCursorCss("blob:http://tauri.localhost/0b6c", 3, 7);
+  check("원격 모양은 blob URL + 핫스팟 + 기본 커서 폴백", remoteCss === 'url("blob:http://tauri.localhost/0b6c") 3 7, auto', remoteCss);
+  check("원격 모양이 오면 그 CSS", cursor.remoteViewerCursorCss("remote", remoteCss) === remoteCss);
+
+  // 커서 모양 메시지: 창이 모르는 type 으로 버리지 않고, 화면 상태는 바꾸지 않는다
+  const shapeMessage = video.parseRemoteViewerLinkMessage(jsonMessage({ type: "CursorShape", id: 7 }));
+  check("CursorShape 를 모르는 type 으로 버리지 않는다", shapeMessage.kind === "json" && shapeMessage.message.type === "CursorShape", JSON.stringify(shapeMessage));
+  check("CursorShape 는 화면 상태를 바꾸지 않는다", shapeMessage.kind === "json" && session.applyRemoteViewerLinkMessage(connected, shapeMessage.message) === connected);
+
+  // 호스트가 보낸 픽셀을 다시 검사한다 — 1×2, 핫스팟 (0,1)
+  const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+  const good = { w: 1, h: 2, hotX: 0, hotY: 1, rgba: b64([1, 2, 3, 4, 5, 6, 7, 8]) };
+  const decoded = cursor.decodeRemoteCursorImage(good);
+  check("맞는 모양은 RGBA 로 풀린다", decoded !== null && decoded.width === 1 && decoded.height === 2 && decoded.hotY === 1 && Array.from(decoded.rgba).join() === "1,2,3,4,5,6,7,8");
+  const refused = [
+    ["폭 0", { ...good, w: 0 }],
+    ["폭 129", { ...good, w: 129, rgba: b64(new Array(129 * 2 * 4).fill(0)) }],
+    ["소수 폭", { ...good, w: 1.5 }],
+    ["핫스팟이 그림 밖", { ...good, hotY: 2 }],
+    ["음수 핫스팟", { ...good, hotX: -1 }],
+    ["길이가 하나 모자람", { ...good, rgba: b64([1, 2, 3, 4, 5, 6, 7]) }],
+    ["길이가 하나 넘침", { ...good, rgba: b64([1, 2, 3, 4, 5, 6, 7, 8, 9]) }],
+    ["base64 가 아님", { ...good, rgba: "!!!!!!!!!!!!" }],
+    ["문자열이 아님", { ...good, rgba: 12 }],
+  ];
+  for (const [label, image] of refused) check(`틀린 모양은 버린다: ${label}`, cursor.decodeRemoteCursorImage(image) === null);
+
+  // id 캐시: 64개 · 오래 안 쓴 것부터 버리고 · 버리거나 닫을 때 blob URL 을 놓는다
+  const revoked = [];
+  const cache = new cursor.RemoteCursorCssCache((url) => revoked.push(url), 3);
+  for (const id of [1, 2, 3]) cache.put(id, `blob:${id}`, 0, 0);
+  check("넣은 모양은 id 로 꺼낸다", cache.use(1) === cursor.remoteCursorCss("blob:1", 0, 0));
+  cache.put(4, "blob:4", 1, 2);
+  check("넘치면 가장 오래 안 쓴 것(2)을 버리고 그 URL 을 놓는다", cache.use(2) === null && revoked.join() === "blob:2" && cache.use(1) !== null);
+  cache.put(4, "blob:4b", 1, 2);
+  check("같은 id 를 다시 넣으면 옛 URL 을 놓는다", revoked.join() === "blob:2,blob:4");
+  cache.dispose();
+  check("닫으면 남은 URL 을 전부 놓는다", ["blob:1", "blob:3", "blob:4b"].every((url) => revoked.includes(url)) && revoked.length === 5);
+  check("닫은 뒤에 끝난 인코딩의 URL 은 곧바로 놓고 CSS 를 내지 않는다", cache.put(9, "blob:9", 0, 0) === null && revoked.at(-1) === "blob:9");
+  check("캐시 크기는 호스트가 기억하는 id 수와 같다(64)", cursor.REMOTE_CURSOR_CACHE_MAX === 64);
 }
 
 // ── 바로 접속 기기 자동 재접속(remote-rustdesk-adoption-design.md §6 F · session-2) ─────

@@ -8,7 +8,7 @@ import { type Ref, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, type RemoteConnectionPath, type RemoteViewerTab } from "../../lib/ipc";
-import { REMOTE_VIEWER_CURSOR_SHAPES, type RemoteViewerCursorShape } from "../../lib/remote-viewer-cursor";
+import { parseRemoteViewerCursorShape, REMOTE_VIEWER_CURSOR_SHAPES, type RemoteViewerCursorShape } from "../../lib/remote-viewer-cursor";
 import { REMOTE_VIEWER_SCALE_PERCENTS, type RemoteVideoStats, type RemoteViewerScale } from "../../lib/remote-video-decoder";
 import type { RemoteViewerFilesAvailability, RemoteViewerLinkView, RemoteViewerSessionView } from "../../lib/remote-viewer-session";
 import { WindowControls } from "../WindowControls";
@@ -401,12 +401,12 @@ export function RemoteViewerSessionControls({
                 data-gpv="remote-viewer-cursor-select"
                 aria-label={t.cursorLabel}
                 value={cursor.value}
-                onChange={(e) => cursor.onChange(REMOTE_VIEWER_CURSOR_SHAPES.find((shape) => shape === e.target.value) ?? "arrow")}
+                onChange={(e) => cursor.onChange(parseRemoteViewerCursorShape(e.target.value))}
                 className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none"
               >
                 {REMOTE_VIEWER_CURSOR_SHAPES.map((shape) => (
                   <option key={shape} value={shape} className="bg-panel">
-                    {shape === "arrow" ? t.cursorArrow : t.cursorDot}
+                    {({ remote: t.cursorRemote, arrow: t.cursorArrow, dot: t.cursorDot } satisfies Record<RemoteViewerCursorShape, string>)[shape]}
                   </option>
                 ))}
               </select>

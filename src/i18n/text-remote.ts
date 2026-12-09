@@ -757,7 +757,9 @@ const ko = {
     snapshotSavedTitle: "원격 화면을 파일로 저장했습니다",
     snapshotSaveFailedTitle: "원격 화면을 저장하지 못했습니다",
     cursorLabel: "커서 모양",
-    cursorTitle: "원격 화면 위에서 보이는 내 마우스 커서 모양입니다 — 화살표: 기본 · 점: 작은 점(원격 화면의 커서가 가려지지 않습니다). 창을 닫으면 처음(화살표)으로 돌아갑니다",
+    cursorTitle:
+      "원격 화면 위에서 보이는 내 마우스 커서 모양입니다 — 원격 모양: 원격 PC 의 커서 모양을 따릅니다(I빔 · 손 등, 원격 PC 가 보내지 않으면 화살표) · 화살표 · 점: 작은 점(원격 화면의 커서가 가려지지 않습니다). 창을 닫으면 처음(원격 모양)으로 돌아갑니다",
+    cursorRemote: "원격 모양",
     cursorArrow: "화살표",
     cursorDot: "작은 점",
     fullscreenEnterTitle: "전체 화면으로 봅니다 — 탭 줄은 화면 위쪽 가장자리에 마우스를 잠깐 대면 나타납니다",
@@ -1050,7 +1052,9 @@ export const remoteText = defineText(ko, {
       snapshotSavedTitle: "Saved the remote screen to a file",
       snapshotSaveFailedTitle: "Could not save the remote screen",
       cursorLabel: "Cursor shape",
-      cursorTitle: "The shape of your mouse cursor over the remote screen — Arrow: default · Dot: a small dot (it does not hide the remote cursor). Closing the window returns it to the arrow",
+      cursorTitle:
+        "The shape of your mouse cursor over the remote screen — Remote shape: follows the remote PC's cursor (I-beam, hand and so on; the arrow if the remote PC does not send one) · Arrow · Dot: a small dot (it does not hide the remote cursor). Closing the window returns it to the remote shape",
+      cursorRemote: "Remote shape",
       cursorArrow: "Arrow",
       cursorDot: "Small dot",
       fullscreenEnterTitle: "View full screen — the tab bar appears when you rest the mouse on the top edge of the screen",

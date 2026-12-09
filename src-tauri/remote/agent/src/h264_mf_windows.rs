@@ -32,7 +32,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 
-use crate::native_capture::{FlvStreamWriter, CAPTURE_EXIT_ENCODE_FAILED};
+use crate::native_capture::{CursorShapeInbox, FlvStreamWriter, CAPTURE_EXIT_ENCODE_FAILED};
 
 /// MF 샘플 시각의 단위(100ns)로 1ms.
 const MF_TICKS_PER_MS: i64 = 10_000;
@@ -164,6 +164,8 @@ pub(crate) struct MfHardwareH264Encoder {
     mean_frame_bytes: usize,
     shutting_down: Arc<AtomicBool>,
     frame_duration_ticks: i64,
+    /// 이벤트 스레드의 writer 가 다음 출력 앞에 쓸 커서 모양을 받는 칸.
+    cursor_shapes: CursorShapeInbox,
 }
 
 fn join_com_multithreaded_apartment() -> Result<(), String> {
@@ -296,7 +298,9 @@ impl MfHardwareH264Encoder {
         agent_log!("capture: hardware H.264 encoder '{name}' opened at {}x{} {fps}fps, peak {max_kbps} kbps", size.0, size.1);
         let (event_sender, events) = mpsc::channel();
         let shutting_down = Arc::new(AtomicBool::new(false));
-        let pump = MfEventPump { transform: MfSendable(transform.clone()), provides_samples, output_buffer_bytes, writer: FlvStreamWriter::new(output), events: event_sender, shutting_down: Arc::clone(&shutting_down) };
+        let writer = FlvStreamWriter::new(output);
+        let cursor_shapes = writer.cursor_shape_inbox();
+        let pump = MfEventPump { transform: MfSendable(transform.clone()), provides_samples, output_buffer_bytes, writer, events: event_sender, shutting_down: Arc::clone(&shutting_down) };
         std::thread::Builder::new().name("gpv-capture-mf-events".into()).spawn(move || pump.run()).map_err(|error| format!("the encoder event thread did not start: {error}"))?;
         let encoder = Self {
             transform,
@@ -308,8 +312,13 @@ impl MfHardwareH264Encoder {
             mean_frame_bytes: (rate.mean_bps / fps.max(1) / 8) as usize,
             shutting_down,
             frame_duration_ticks: 10_000_000 / i64::from(fps.max(1)),
+            cursor_shapes,
         };
         Ok((encoder, refused))
+    }
+
+    pub(crate) fn cursor_shape_inbox(&self) -> CursorShapeInbox {
+        self.cursor_shapes.clone()
     }
 
     /// MFT 가 다음 입력을 청할 때까지 기다린다. Err(code) = 이벤트 스레드가 끝났다.

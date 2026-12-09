@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
+use gpv_remote_core::flv::{flv_cursor_shape_tag, FlvCursorShape, FlvVideoItem, FlvVideoParser};
 use gpv_remote_core::file_wire::{
     FileRpcOk, FileRpcOp, FileRpcReply, FileStreamOpen, FileUploadReply, FileWireEntryKind, FileWireError, FileWireErrorCode, FILE_LIST_PAGE_MAX_ENTRIES, FILE_STREAM_HEAD_MAX_BYTES,
 };
@@ -1143,6 +1143,65 @@ async fn a_host_that_floods_notices_is_disconnected_by_the_viewer() {
     assert!(reason == RemoteViewerDisconnectReason::ProtocolViolation);
     // 인사 없이 끊겼으므로 호스트에게는 끊긴 연결이다
     agent.finish_session(RemoteSessionEndReason::ConnectionLost).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 다음 제어 메시지 — 영상(머리 · 프레임) · 경로 · 연결 상태는 건너뛴다. 커서 모양은 제어 스트림, 프레임은 영상 스트림이라 둘의 순서는 섞인다.
+async fn next_viewer_message_amid_video(viewer: &mut ViewerGui) -> ViewerNetToGuiMessage {
+    loop {
+        match viewer.next().await {
+            ViewerOutput::Message(ViewerNetToGuiMessage::Path { .. } | ViewerNetToGuiMessage::LinkHealth { .. } | ViewerNetToGuiMessage::VideoHeader(_)) | ViewerOutput::Video { .. } => {}
+            ViewerOutput::Message(message) => return message,
+        }
+    }
+}
+
+fn cursor_shape_with(seed: u8) -> FlvCursorShape {
+    FlvCursorShape { width: 2, height: 2, hot_x: 1, hot_y: 0, rgba: [seed, 0, 0, 255].repeat(4) }
+}
+
+/// 캡쳐 자식이 지금 실행에 끼워 쓰는 커서 모양 태그(input-1 1단계) — 파일 머리가 아니므로 같은 실행이 이어진다.
+async fn send_cursor_shape(agent: &mut FakeAgent, shape: &FlvCursorShape) {
+    agent.send_capture_output(&flv_cursor_shape_tag(shape, 900).unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_session_gets_cursor_shapes_with_pixels_once_per_shape() {
+    let mut paired = PairedHost::start("cursor-shape", true).await;
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    agent.send_capture_output(FLV_FIXTURE).await;
+    // 모양 둘을 잇달아 — 첫째는 곧바로, 둘째는 초당 상한(100ms 간격)을 지나 간다
+    send_cursor_shape(&mut agent, &cursor_shape_with(1)).await;
+    send_cursor_shape(&mut agent, &cursor_shape_with(2)).await;
+    let mut ids = Vec::new();
+    for seed in [1, 2] {
+        let ViewerNetToGuiMessage::CursorShape { id, image: Some(image) } = next_viewer_message_amid_video(&mut viewer).await else { panic!("모양 {seed} 가 픽셀과 함께 오지 않았다") };
+        assert_eq!((image.w, image.h, image.hot_x, image.hot_y), (2, 2, 1, 0));
+        assert_eq!(image.rgba_bytes(), Some(cursor_shape_with(seed).rgba));
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    // 이미 보낸 모양으로 돌아가면 id 만 간다(뷰어가 캐시했다)
+    send_cursor_shape(&mut agent, &cursor_shape_with(1)).await;
+    assert!(next_viewer_message_amid_video(&mut viewer).await == ViewerNetToGuiMessage::CursorShape { id: ids[0], image: None });
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_only_session_gets_no_cursor_shape_on_the_wire() {
+    // 제품의 뷰어 net 도 보기 전용 세션의 모양을 버린다 — 호스트가 보내지 않는지는 와이어를 직접 읽어야 보인다
+    let mut paired = PairedHost::start("cursor-shape-view", true).await;
+    let mut raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::View, false).await;
+    raw.agent.send_capture_output(FLV_FIXTURE).await;
+    send_cursor_shape(&mut raw.agent, &cursor_shape_with(1)).await;
+    // 도우미 링크는 한 줄이라 호스트는 모양 태그를 이 알림보다 먼저 본다 — 모양을 보냈다면 알림보다 먼저 닿았다
+    let notice = RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None };
+    raw.agent.send(AgentToNetMessage::Notice(notice.clone())).await;
+    let message = raw.next_host_message("the notice after the cursor shape").await;
+    assert!(message == HostToViewerMessage::HostNotice(notice), "{message:?}");
+    raw.end().await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 

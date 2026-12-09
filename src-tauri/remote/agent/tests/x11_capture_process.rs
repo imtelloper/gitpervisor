@@ -153,7 +153,12 @@ mod x11 {
         assert_eq!((shape.picture.width, shape.picture.height), picture, "{label}");
         let (mut frames, mut last_ts_ms) = (0, None);
         for item in items {
-            let FlvVideoItem::Frame { keyframe, ts_ms, data } = item else { panic!("{label}: a second avcC in one run") };
+            let (keyframe, ts_ms, data) = match item {
+                FlvVideoItem::Frame { keyframe, ts_ms, data } => (keyframe, ts_ms, data),
+                // X11 은 커서 모양을 프레임 사이에 끼운다(input-1 1단계)
+                FlvVideoItem::CursorShape(_) => continue,
+                FlvVideoItem::AvcConfig(_) => panic!("{label}: a second avcC in one run"),
+            };
             assert_eq!(keyframe, frames == 0, "{label}: frame {frames} — only the first frame is an IDR");
             assert!(last_ts_ms.is_none_or(|last| ts_ms > last), "{label}: frame {frames} has timestamp {ts_ms} after {last_ts_ms:?}");
             check_avcc_frame_carries_no_parameter_sets(&data, shape.nal_length_bytes).unwrap_or_else(|error| panic!("{label}: the viewer would refuse frame {frames}: {error}"));

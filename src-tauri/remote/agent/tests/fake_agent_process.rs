@@ -325,6 +325,8 @@ impl AgentUnderTest {
                             assert!(keyframe || !frame_arrivals.is_empty(), "the first frame is not a keyframe");
                             frame_arrivals.push(Instant::now());
                         }
+                        // 시험 무늬는 첫 프레임 앞에 커서 모양을 한 번 끼운다
+                        FlvVideoItem::CursorShape(_) => assert!(frame_arrivals.is_empty(), "a cursor shape came after the first frame"),
                     }
                 }
             }

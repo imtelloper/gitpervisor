@@ -13,12 +13,20 @@ pub(crate) struct TestPatternSource {
     height: usize,
     frame_index: usize,
     bgra: Vec<u8>,
+    cursor_shape_sent: bool,
+}
+
+/// 첫 장 앞에 한 번 내는 커서 모양 — 실제 원본처럼 실행마다 지금 모양을 먼저 쓰는 동선을 relay_session · e2e 가 거친다.
+pub(crate) fn test_pattern_cursor_shape() -> gpv_remote_core::flv::FlvCursorShape {
+    // 4×4 의 검은 사각형에 흰 테두리, 핫스팟은 가운데쯤
+    let rgba = (0..16).flat_map(|at| if matches!(at, 5 | 6 | 9 | 10) { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+    gpv_remote_core::flv::FlvCursorShape { width: 4, height: 4, hot_x: 1, hot_y: 2, rgba }
 }
 
 impl TestPatternSource {
     pub(crate) fn new(width: u32, height: u32) -> Self {
         let (width, height) = (width as usize, height as usize);
-        Self { width, height, frame_index: 0, bgra: vec![0; width * height * 4] }
+        Self { width, height, frame_index: 0, bgra: vec![0; width * height * 4], cursor_shape_sent: false }
     }
 
     pub(crate) fn next_frame(&mut self) -> &[u8] {
@@ -33,6 +41,10 @@ impl TestPatternSource {
 impl crate::native_capture::CaptureBgraSource for TestPatternSource {
     fn next_frame(&mut self, _wait_until: std::time::Instant) -> Result<Option<&[u8]>, i32> {
         Ok(Some(TestPatternSource::next_frame(self)))
+    }
+
+    fn take_cursor_shape(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+        (!std::mem::replace(&mut self.cursor_shape_sent, true)).then(test_pattern_cursor_shape)
     }
 }
 

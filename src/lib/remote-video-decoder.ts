@@ -46,7 +46,7 @@ export type RemoteViewerLinkMessage =
   | { kind: "video"; keyframe: boolean; tsMs: number; avcc: Uint8Array }
   | { kind: "invalid"; why: string };
 
-const REMOTE_LINK_JSON_TYPES: ReadonlySet<string> = new Set(["State", "Path", "LinkHealth", "VideoHeader", "Notice", "Displays", "PermissionChanged"]);
+const REMOTE_LINK_JSON_TYPES: ReadonlySet<string> = new Set(["State", "Path", "LinkHealth", "VideoHeader", "Notice", "Displays", "PermissionChanged", "CursorShape"]);
 const remoteLinkUtf8 = new TextDecoder();
 
 /** Channel 메시지 하나 `[u8 종류][본문]` 을 푼다. 종류 1 = JSON(`ViewerNetToGuiMessage`), 2 = 영상 프레임. */

@@ -8,10 +8,13 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useMessages } from "../../i18n/ui-language";
-import { errorMessage, ipc, type RemoteHostNoticeKind, type RemoteViewerBootstrap, type RemoteViewerTab } from "../../lib/ipc";
+import { errorMessage, ipc, type RemoteCursorImage, type RemoteHostNoticeKind, type RemoteViewerBootstrap, type RemoteViewerTab } from "../../lib/ipc";
 import { attachRemoteInputCapture } from "../../lib/remote-input-capture";
 import {
+  decodeRemoteCursorImage,
   loadRemoteViewerCursorShape,
+  RemoteCursorCssCache,
+  remoteCursorBlobUrl,
   remoteViewerCursorCss,
   saveRemoteViewerCursorShape,
   type RemoteViewerCursorShape,
@@ -86,6 +89,8 @@ export function RemoteViewerSession({
   const [snapshotResult, setSnapshotResult] = useState<RemoteViewerSnapshotResult | null>(null);
   // 내 커서 모양 — 이 창의 웹 저장소에서 읽는다(창을 닫으면 사라진다, remote-viewer-cursor.ts). 제어 세션에서만 canvas 에 건다.
   const [cursorShape, setCursorShape] = useState<RemoteViewerCursorShape>(loadRemoteViewerCursorShape);
+  // 원격 PC 가 보낸 지금 커서 모양의 CSS — 접속 시도마다 비우고, 한 번도 안 왔으면 null(화살표)이다.
+  const [remoteCursorCss, setRemoteCursorCss] = useState<string | null>(null);
 
   const link = view.link;
   const connected = link.phase === "connected";
@@ -206,6 +211,32 @@ export function RemoteViewerSession({
     // 앱 로그에도 10초마다 한 줄 — 사용자가 "느리다"고 할 때 숫자를 로그로 본다(이 창에는 로그 플러그인 권한이 없어 전용 커맨드로).
     let statsLoggedAtMs = 0;
     pauseSentRef.current = false;
+    setRemoteCursorCss(null);
+    const cursorCss = new RemoteCursorCssCache((url) => URL.revokeObjectURL(url));
+    // 가장 나중에 온 커서 id — 늦게 끝난 인코딩이 그 뒤에 온 모양을 덮지 않게
+    let latestCursorId: number | null = null;
+    const showRemoteCursor = (id: number, image: RemoteCursorImage | undefined) => {
+      latestCursorId = id;
+      const cached = cursorCss.use(id);
+      if (cached !== null) {
+        setRemoteCursorCss(cached);
+        return;
+      }
+      // 캐시에 없는 id 만 온 것(창을 옮긴 뒤 등) — 지금 모양을 그대로 둔다
+      if (!image) return;
+      const decoded = decodeRemoteCursorImage(image);
+      if (!decoded) {
+        console.warn(`[remote-viewer] session #${sessionId}: dropped a cursor shape ${image.w}x${image.h} that does not check out`);
+        return;
+      }
+      remoteCursorBlobUrl(decoded).then(
+        (url) => {
+          const css = cursorCss.put(id, url, decoded.hotX, decoded.hotY);
+          if (css !== null && live && latestCursorId === id) setRemoteCursorCss(css);
+        },
+        (e: unknown) => console.warn(`[remote-viewer] session #${sessionId}: cursor shape not drawn: ${errorMessage(e)}`),
+      );
+    };
 
     const endSession = (reason: RemoteViewerEndReason, tellRust: boolean) => {
       if (!live) return;
@@ -289,6 +320,10 @@ export function RemoteViewerSession({
         return;
       }
       const message = parsed.message;
+      if (message.type === "CursorShape") {
+        showRemoteCursor(message.id, message.image);
+        return;
+      }
       if (message.type === "VideoHeader") decoder.startVideoRun(message);
       if (message.type === "State") {
         // PIN 입력 화면은 이 버전에 없다 — 호스트가 60초를 기다리게 두지 않고 바로 끊는다.
@@ -320,6 +355,8 @@ export function RemoteViewerSession({
     return () => {
       live = false;
       decoder.stop();
+      // 이 시도의 blob URL 을 놓는다 — 아직 인코딩 중인 것은 끝나는 대로 캐시가 놓는다
+      cursorCss.dispose();
       decoderRef.current = null;
       endSessionRef.current = null;
     };
@@ -393,12 +430,12 @@ export function RemoteViewerSession({
     );
   };
 
-  // 점 커서는 제어 세션에서만 건다 — 보기 전용 세션은 지금 그대로(브라우저 기본 커서). 화살표는 빈 값이라 기본으로 돌아간다.
+  // 커서는 제어 세션에서만 건다 — 보기 전용 세션은 지금 그대로(브라우저 기본 커서). 화살표 · 아직 안 온 원격 모양은 빈 값이라 기본으로 돌아간다.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.style.cursor = controlConnected ? remoteViewerCursorCss(cursorShape) : "";
-  }, [controlConnected, cursorShape]);
+    canvas.style.cursor = controlConnected ? remoteViewerCursorCss(cursorShape, remoteCursorCss) : "";
+  }, [controlConnected, cursorShape, remoteCursorCss]);
 
   // 입력 수집은 제어 권한 · 접속 중 · 일시정지 아님(= 보이는 탭)일 때만 건다 — 보기 전용 · 숨은 탭에서 입력이 나가지 않는 것은 이 조건 하나다.
   // 탭을 고르면 이 조건이 서면서 그 탭의 canvas 가 포커스를 받는다.

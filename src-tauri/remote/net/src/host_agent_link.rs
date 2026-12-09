@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpv_remote_core::flv::{flv_chunk_starts_new_file, FlvError, FlvVideoItem, FlvVideoParser};
+use gpv_remote_core::flv::{flv_chunk_starts_new_file, FlvCursorShape, FlvError, FlvVideoItem, FlvVideoParser};
 use gpv_remote_core::local_frame::{AgentToNetMessage, LocalFrameKind, NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, AGENT_EXIT_ELEVATED_TOKEN};
 use gpv_remote_core::wire::RemoteSessionEndReason;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -209,6 +209,8 @@ pub enum CaptureRunItem {
     /// 새 인코더 실행의 avcC — 새 영상 스트림의 머리가 된다.
     RunStarted { avcc: Vec<u8> },
     Frame { keyframe: bool, ts_ms: u32, data: Vec<u8> },
+    /// 캡쳐 자식이 끼운 커서 모양(input-1 1단계) — 영상 스트림으로는 가지 않는다(세션이 제어 스트림으로 보낸다).
+    CursorShape(FlvCursorShape),
     /// 이 실행의 FLV 가 깨졌다. 다시 맞출 경계가 없으므로 다음 실행까지 버린다.
     RunBroken(FlvError),
 }
@@ -253,6 +255,7 @@ impl CaptureRunSplitter {
                 // avcC 보다 먼저 온 프레임은 디코더가 풀 수 없다
                 Ok(Some(FlvVideoItem::Frame { keyframe, ts_ms, data })) if run.config_seen => items.push(CaptureRunItem::Frame { keyframe, ts_ms, data }),
                 Ok(Some(FlvVideoItem::Frame { .. })) => {}
+                Ok(Some(FlvVideoItem::CursorShape(shape))) => items.push(CaptureRunItem::CursorShape(shape)),
                 Err(e) => {
                     items.push(CaptureRunItem::RunBroken(e));
                     self.run = None;
@@ -316,6 +319,19 @@ mod tests {
         assert!(splitter.feed(&broken) == vec![CaptureRunItem::RunBroken(FlvError::UnknownTagType(0x7f))]);
         assert!(splitter.feed(&FLV_FIXTURE[13..]).is_empty());
         assert_eq!(feed_run(&mut splitter, 4096).len(), 9);
+    }
+
+    #[test]
+    fn a_cursor_shape_tag_comes_out_as_its_own_item_not_a_frame() {
+        use gpv_remote_core::flv::flv_cursor_shape_tag;
+        let shape = FlvCursorShape { width: 1, height: 1, hot_x: 0, hot_y: 0, rgba: vec![0, 0, 0, 255] };
+        let mut flv = FLV_FIXTURE.to_vec();
+        flv.extend(flv_cursor_shape_tag(&shape, 800).unwrap());
+        let mut splitter = CaptureRunSplitter::new();
+        let items: Vec<CaptureRunItem> = flv.chunks(4096).flat_map(|chunk| splitter.feed(chunk)).collect();
+        assert!(matches!(&items[0], CaptureRunItem::RunStarted { .. }));
+        assert_eq!((items.len(), frame_count(&items)), (10, 8));
+        assert!(items[9] == CaptureRunItem::CursorShape(shape));
     }
 
     #[test]

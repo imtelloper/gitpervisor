@@ -28,6 +28,7 @@ use crate::host_agent_link::{
     end_agent_session, send_to_agent, session_end_reason_reported_by_agent, spawn_agent_frame_reader, AgentLinkWriter, CaptureRunItem, CaptureRunSplitter, HostAgentEvent,
     HostAgentLauncher, HostAgentLink,
 };
+use crate::host_cursor_shape::HostCursorShapeGate;
 use crate::host_file_audit::HostFileAuditLog;
 use crate::host_file_streams::{reject_host_file_streams, serve_host_file_streams, HostFileStreamsContext};
 use crate::host_files::HostFileTrash;
@@ -308,6 +309,14 @@ fn primary_display_id(displays: &[RemoteDisplay]) -> u32 {
     displays.iter().find(|display| display.primary).or(displays.first()).map_or(0, |display| display.id)
 }
 
+/// 보낼 때가 된 커서 모양을 제어 스트림에 쓴다(없으면 아무것도 하지 않는다).
+async fn write_due_cursor_shape(gate: &mut HostCursorShapeGate, control_tx: &mut SendStream, now_ms: u64) -> std::io::Result<()> {
+    match gate.take_due(now_ms) {
+        Some(message) => write_control_message(control_tx, &message).await,
+        None => Ok(()),
+    }
+}
+
 /// 캡쳐 실행과 영상 스트림의 대응, 품질 사다리.
 struct HostVideoRelay {
     splitter: CaptureRunSplitter,
@@ -335,6 +344,8 @@ struct HostVideoRelay {
     last_frame_ms: u64,
     /// 사다리가 지금 실행보다 높은 품질을 원하기 시작한 세션 시각(올라가는 재시작을 멈춘 화면까지 미루는 동안).
     step_up_wanted_since_ms: Option<u64>,
+    /// 캡쳐 자식이 끼운 커서 모양 — 제어 세션만 여기에 넣는다(`relay_capture_chunk`).
+    cursor_shapes: HostCursorShapeGate,
 }
 
 /// 올라가는 재시작은 화면이 이만큼 멈췄을 때 한다 — 다시 띄우는 0.4~0.6초 끊김과 새 키프레임이 보이지 않게.
@@ -437,10 +448,17 @@ impl HostVideoRelay {
         Ok(())
     }
 
-    /// 돌려주는 값이 true 면 송신 대기가 찼다 — 부르는 쪽이 캡쳐를 다시 띄운다.
-    fn relay_capture_chunk(&mut self, chunk: &[u8]) -> bool {
+    /// 돌려주는 값이 true 면 송신 대기가 찼다 — 부르는 쪽이 캡쳐를 다시 띄운다. `forward_cursor_shapes` = 제어 세션이다 — 보기 전용
+    /// 세션에는 커서 모양을 보내지 않는다(뷰어 포인터를 쓰지 않는다).
+    fn relay_capture_chunk(&mut self, chunk: &[u8], forward_cursor_shapes: bool) -> bool {
         for item in self.splitter.feed(chunk) {
             let out = match item {
+                CaptureRunItem::CursorShape(shape) => {
+                    if forward_cursor_shapes {
+                        self.cursor_shapes.offer(shape);
+                    }
+                    continue;
+                }
                 CaptureRunItem::RunStarted { avcc } => {
                     let shape = match avc_stream_shape(&avcc) {
                         Ok(shape) => shape,
@@ -665,6 +683,7 @@ async fn run_host_session(
         sent_quality: None,
         last_frame_ms: 0,
         step_up_wanted_since_ms: None,
+        cursor_shapes: HostCursorShapeGate::default(),
     };
 
     let mut last_path = None;
@@ -712,6 +731,8 @@ async fn run_host_session(
         // 뷰어의 [잠그기]를 마지막으로 따른 세션 시각(3초 간격)
         let mut last_lock_ms: Option<u64> = None;
         loop {
+            // 초당 상한에 걸려 밀린 커서 모양이 있으면 간격이 차는 때에 깬다
+            let cursor_shape_wait = video.cursor_shapes.wait_ms(video.session_ms());
             // 도우미 링크에 쓰다 실패 = 도우미가 죽었다, 제어 스트림에 쓰다 실패 = 뷰어가 사라졌다
             let (agent_write, viewer_write): (std::io::Result<()>, std::io::Result<()>) = tokio::select! {
                 command = commands.recv() => match command {
@@ -722,6 +743,7 @@ async fn run_host_session(
                     // 도우미의 클립보드도 뷰어로 가지 않는다(도우미는 고치지 않고 net 이 양방향을 끊는다)
                     Some(HostConnCommand::DowngradeToView) if permission == RemotePermission::Control => {
                         permission = RemotePermission::View;
+                        video.cursor_shapes.forget_pending();
                         viewer.conn_log.stage("downgraded", "permission=view");
                         // 눌려 있던 키 · 버튼을 먼저 뗀다 — 이 뒤로는 뷰어의 ReleaseAll 도 도우미에 가지 않는다
                         let released = send_to_agent(&mut agent, &NetToAgentMessage::ReleaseAll).await;
@@ -786,12 +808,14 @@ async fn run_host_session(
                 event = agent_events.recv() => match event {
                     None => break 'session RemoteSessionEndReason::CaptureFailed,
                     Some(HostAgentEvent::Video(chunk)) => {
-                        if video.relay_capture_chunk(&chunk) {
+                        let agent_write = if video.relay_capture_chunk(&chunk, permission == RemotePermission::Control) {
                             eprintln!("remote-net: video send queue is full ({VIDEO_SEND_QUEUE_FRAMES} frames), restarting the capture run");
-                            (video.restart_capture(&mut agent).await, Ok(()))
+                            video.restart_capture(&mut agent).await
                         } else {
-                            (Ok(()), Ok(()))
-                        }
+                            Ok(())
+                        };
+                        let now = video.session_ms();
+                        (agent_write, write_due_cursor_shape(&mut video.cursor_shapes, &mut control_tx, now).await)
                     }
                     Some(HostAgentEvent::Message(AgentToNetMessage::Notice(notice))) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::HostNotice(notice)).await),
                     Some(HostAgentEvent::Message(AgentToNetMessage::ClipboardText { text })) => match host_clipboard_text_for_viewer(permission, text) {
@@ -823,6 +847,10 @@ async fn run_host_session(
                         (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Displays { displays, capture_display_id }).await)
                     }
                 },
+                _ = tokio::time::sleep(Duration::from_millis(cursor_shape_wait.unwrap_or(0))), if cursor_shape_wait.is_some() => {
+                    let now = video.session_ms();
+                    (Ok(()), write_due_cursor_shape(&mut video.cursor_shapes, &mut control_tx, now).await)
+                }
                 _ = path_poll.tick() => {
                     // 보기 전용 세션은 입력이 없는 것이 정상이다 — 제어 세션만 끊는다
                     let idle_minutes = *ctx.idle_disconnect_minutes.borrow();

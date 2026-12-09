@@ -1013,7 +1013,12 @@ mod tests {
         let shape = avc_stream_shape(&avcc).unwrap_or_else(|error| panic!("{adopted_encoder}: the viewer would refuse the avcC: {error}"));
         let (mut frames, mut last_ts_ms) = (0, None);
         for item in items {
-            let FlvVideoItem::Frame { keyframe, ts_ms, data } = item else { panic!("{adopted_encoder}: a second avcC in one run") };
+            let (keyframe, ts_ms, data) = match item {
+                FlvVideoItem::Frame { keyframe, ts_ms, data } => (keyframe, ts_ms, data),
+                // 실제 화면은 커서 모양을 프레임 사이에 끼운다(input-1 1단계)
+                FlvVideoItem::CursorShape(_) => continue,
+                FlvVideoItem::AvcConfig(_) => panic!("{adopted_encoder}: a second avcC in one run"),
+            };
             assert!(keyframe || frames > 0, "{adopted_encoder}: the run does not start with a keyframe");
             // 뷰어의 디코더는 프레임마다 다른 타임스탬프를 요구한다
             assert!(last_ts_ms.is_none_or(|last| ts_ms > last), "{adopted_encoder}: frame {frames} has timestamp {ts_ms} after {last_ts_ms:?}");
