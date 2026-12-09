@@ -5,11 +5,12 @@
 //! 버린다. 그래서 "전경 창이 승격됐는가"도 "도우미가 승격돼 떴는가"도 같은 값을 읽어 가린다.
 
 use std::io;
+use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 use windows_sys::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::control_reach::DesktopControlReach;
@@ -17,6 +18,7 @@ use crate::control_reach::DesktopControlReach;
 /// 무결성 수준 SID 의 마지막 값(`SECURITY_MANDATORY_*_RID`): Medium 0x2000 · High 0x3000(승격된 관리자) · System 0x4000.
 pub(crate) const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 const HIGH_INTEGRITY_RID: u32 = 0x3000;
+pub(crate) const SYSTEM_INTEGRITY_RID: u32 = 0x4000;
 
 fn integrity_rid_is_elevated(rid: u32) -> bool {
     rid >= HIGH_INTEGRITY_RID
@@ -86,6 +88,25 @@ fn integrity_rid_of_process_id(process_id: u32) -> io::Result<u32> {
     rid
 }
 
+/// 그 프로세스의 실행 파일 전체 경로(Win32 꼴). 권한 입력 중계가 파이프 상대를 확인하고, 승격 창 알림의 진단 로그가 쓴다.
+pub(crate) fn image_path_of_process_id(process_id: u32) -> io::Result<PathBuf> {
+    // SAFETY: 조회 권한만으로 연다 — 성공하면 아래에서 한 번 닫는다.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = buffer.len() as u32;
+    // SAFETY: 버퍼 길이를 같이 넘긴다. 성공하면 len 이 NUL 을 뺀 글자 수다.
+    let read = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len) };
+    let error = io::Error::last_os_error();
+    unsafe { CloseHandle(process) };
+    if read == 0 {
+        return Err(error);
+    }
+    String::from_utf16(&buffer[..len as usize]).map(PathBuf::from).map_err(io::Error::other)
+}
+
 fn foreground_window_process_id() -> Option<u32> {
     let window = unsafe { GetForegroundWindow() };
     if window.is_null() {
@@ -107,18 +128,48 @@ fn input_desktop_opens() -> bool {
     true
 }
 
-pub(crate) fn observe_windows_control_reach(own_integrity_rid: u32) -> DesktopControlReach {
-    if !input_desktop_opens() {
-        return DesktopControlReach::SecureDesktop;
-    }
-    // 전경 창이 없는 순간(창이 바뀌는 중)에는 입력을 막을 창도 없다.
-    let Some(process_id) = foreground_window_process_id() else { return DesktopControlReach::Reachable };
-    // 못 읽은 이유는 버린다 — 읽지 못했다는 것 자체가 판정이다(`foreground_window_refuses_input`).
-    if foreground_window_refuses_input(integrity_rid_of_process_id(process_id).ok(), own_integrity_rid) {
+/// 판정만 한다. 권한 입력 중계(SYSTEM)가 붙어 있으면 승격 창에도 입력이 닿으므로 전경 창은 읽지도 않는다(부록 D-6). 보안 데스크톱은
+/// 판 2 중계(입력 데스크톱을 따라가고 SYSTEM 캡쳐를 띄운다 — 부록 D-7)만 닿는다.
+fn judge_windows_control_reach(
+    input_desktop_opens: bool,
+    elevated_input_relay_connected: bool,
+    elevated_input_relay_follows_input_desktop: bool,
+    foreground_window_refuses: impl FnOnce() -> bool,
+) -> DesktopControlReach {
+    if !input_desktop_opens {
+        if elevated_input_relay_follows_input_desktop {
+            DesktopControlReach::Reachable
+        } else {
+            DesktopControlReach::SecureDesktop
+        }
+    } else if !elevated_input_relay_connected && foreground_window_refuses() {
         DesktopControlReach::ElevatedWindowInFront
     } else {
         DesktopControlReach::Reachable
     }
+}
+
+pub(crate) fn observe_windows_control_reach(own_integrity_rid: u32, elevated_input_relay_connected: bool, elevated_input_relay_follows_input_desktop: bool) -> DesktopControlReach {
+    judge_windows_control_reach(input_desktop_opens(), elevated_input_relay_connected, elevated_input_relay_follows_input_desktop, || {
+        // 전경 창이 없는 순간(창이 바뀌는 중)에는 입력을 막을 창도 없다.
+        let Some(process_id) = foreground_window_process_id() else { return false };
+        // 못 읽은 이유는 버린다 — 읽지 못했다는 것 자체가 판정이다(`foreground_window_refuses_input`).
+        foreground_window_refuses_input(integrity_rid_of_process_id(process_id).ok(), own_integrity_rid)
+    })
+}
+
+/// 승격 창 알림을 보낼 때 로그에 남기는 근거 — "관리자 창이 없는데 왜 뜨냐"에 답할 수 있게 전경 창 프로세스를 적는다.
+pub(crate) fn describe_foreground_window_process() -> String {
+    let Some(process_id) = foreground_window_process_id() else { return "no foreground window now".to_string() };
+    let image = match image_path_of_process_id(process_id) {
+        Ok(path) => path.file_name().unwrap_or(path.as_os_str()).display().to_string(),
+        Err(error) => format!("image unreadable: {error}"),
+    };
+    let integrity = match integrity_rid_of_process_id(process_id) {
+        Ok(rid) => format!("integrity level {rid:#06x}"),
+        Err(error) => format!("integrity level unreadable: {error}"),
+    };
+    format!("foreground window process {process_id} ({image}), {integrity}")
 }
 
 #[cfg(test)]
@@ -126,7 +177,6 @@ mod tests {
     use super::*;
 
     const LOW_INTEGRITY_RID: u32 = 0x1000;
-    const SYSTEM_INTEGRITY_RID: u32 = 0x4000;
     /// uiAccess 프로세스(화상 키보드 등)가 받는 "Medium 보다 조금 높은" 수준.
     const MEDIUM_PLUS_INTEGRITY_RID: u32 = 0x2010;
 
@@ -154,6 +204,30 @@ mod tests {
         assert!(foreground_window_refuses_input(None, MEDIUM_INTEGRITY_RID));
     }
 
+    #[test]
+    fn an_elevated_window_is_reachable_while_the_elevated_input_relay_is_connected() {
+        let refuses = || true;
+        let accepts = || false;
+        // 중계가 없으면 지금 판정 그대로
+        assert_eq!(judge_windows_control_reach(true, false, false, refuses), DesktopControlReach::ElevatedWindowInFront);
+        assert_eq!(judge_windows_control_reach(true, false, false, accepts), DesktopControlReach::Reachable);
+        // 중계가 붙어 있으면 전경 창을 읽지도 않는다
+        assert_eq!(judge_windows_control_reach(true, true, false, || panic!("the foreground window was read while the relay is connected")), DesktopControlReach::Reachable);
+        assert_eq!(judge_windows_control_reach(true, true, true, || panic!("the foreground window was read while the relay is connected")), DesktopControlReach::Reachable);
+        // 보안 데스크톱은 판 1 중계도 따라가지 않는다
+        assert_eq!(judge_windows_control_reach(false, true, false, refuses), DesktopControlReach::SecureDesktop);
+        assert_eq!(judge_windows_control_reach(false, false, false, accepts), DesktopControlReach::SecureDesktop);
+    }
+
+    #[test]
+    fn the_secure_desktop_is_reachable_only_through_a_relay_that_follows_the_input_desktop() {
+        // 판 2 중계: UAC 확인 창 · 암호 입력(Winlogon)에도 입력과 SYSTEM 캡쳐가 닿는다
+        assert_eq!(judge_windows_control_reach(false, true, true, || panic!("the foreground window is not read on the secure desktop")), DesktopControlReach::Reachable);
+        // 판 1 이거나 중계가 없으면 그대로 알린다
+        assert_eq!(judge_windows_control_reach(false, true, false, || true), DesktopControlReach::SecureDesktop);
+        assert_eq!(judge_windows_control_reach(false, false, false, || true), DesktopControlReach::SecureDesktop);
+    }
+
     /// 실제 OS 를 읽는다(읽기만 한다).
     #[test]
     fn integrity_levels_are_read_from_real_processes() {
@@ -169,6 +243,10 @@ mod tests {
             assert!(foreground_window_refuses_input(system_process.ok(), own));
         }
         assert!(integrity_rid_of_process_id(u32::MAX).is_err());
+        // 같은 프로세스를 여는 길로 실행 파일 경로를 읽는다
+        assert_eq!(image_path_of_process_id(std::process::id()).unwrap(), std::env::current_exe().unwrap());
+        assert!(image_path_of_process_id(u32::MAX).is_err());
+        println!("  {}", describe_foreground_window_process());
     }
 
     /// 지금 이 데스크톱의 상태를 한 번 잰다 — 값은 그때그때 다르다(잠긴 PC 에서는 SecureDesktop). 조회가 서로 어긋나지 않는지만 본다.
@@ -177,7 +255,7 @@ mod tests {
         let own = this_process_integrity_rid().unwrap();
         let started = std::time::Instant::now();
         let input_desktop_was_open = input_desktop_opens();
-        let reach = observe_windows_control_reach(own);
+        let reach = observe_windows_control_reach(own, false, false);
         // 세션 동안 주 스레드가 1초마다 부른다 — 얼마나 드는지 남긴다
         println!("  control reach now: {reach:?} (input desktop opens: {input_desktop_was_open}), probed in {:?}", started.elapsed());
         if input_desktop_was_open && input_desktop_opens() {

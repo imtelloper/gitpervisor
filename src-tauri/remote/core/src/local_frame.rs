@@ -123,6 +123,14 @@ pub const AGENT_EXIT_ELEVATED_TOKEN: i32 = 7;
 /// 호스트 net 이 같은 이유로 시작을 거부했다 — GUI 가 종료 코드로 사유를 가른다.
 pub const REMOTE_NET_EXIT_ELEVATED_TOKEN: i32 = 4;
 
+/// Windows 의 권한 입력 중계(설계서 부록 D-6): 설치 훅이 등록하는 SYSTEM 예약 작업의 이름. 메인 크레이트가 등록하고 도우미가
+/// `schtasks /Run` 으로 실행을 요청한다 — 두 쪽이 같은 이름을 읽어야 한다.
+pub const REMOTE_INPUT_TASK_NAME: &str = "Gitpervisor Remote Input";
+/// 그 작업의 동작 인자(이 인자 하나만): 세션 0 의 SYSTEM 런처가 기다리는 도우미를 찾아 그 세션에 중계를 띄운다.
+pub const AGENT_INPUT_RELAY_LAUNCHER_ARG: &str = "--input-relay-launcher";
+/// 런처가 띄우는 중계의 인자: `--input-relay <상속한 파이프 핸들의 10진수>`.
+pub const AGENT_INPUT_RELAY_ARG: &str = "--input-relay";
+
 fn capture_box_width_default() -> u32 {
     VIEWER_MAX_WIDTH_DEFAULT
 }

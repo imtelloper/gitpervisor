@@ -291,6 +291,17 @@ pub(crate) fn dxgi_screen_is_unavailable() -> bool {
     crate::screen_saver_windows::input_desktop_is_elsewhere() || windows_session_is_locked()
 }
 
+/// SYSTEM 캡쳐 자식(권한 입력 중계가 지금의 입력 데스크톱에 띄운 것, 부록 D-7)이 붙은 데스크톱이 더는 입력 데스크톱이 아니다.
+/// 다른 데스크톱으로 넘어간 뒤의 복제는 프레임을 주지 않으므로 끝내고 감독 루프가 새 데스크톱에서 다시 띄운다.
+fn system_capture_desktop_was_left() -> bool {
+    use crate::screen_saver_windows::{input_desktop_name, this_thread_desktop_name, InputDesktopName};
+    match (input_desktop_name(), this_thread_desktop_name()) {
+        (InputDesktopName::Named(input), Some(own)) => !input.eq_ignore_ascii_case(&own),
+        // 못 재면 그대로 둔다 — 그때는 ACCESS_LOST 와 첫 프레임 기한이 받는다.
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct DxgiPointerState {
     visible: bool,
@@ -315,6 +326,8 @@ struct DxgiDesktopDuplication {
     surface: (u32, u32),
     rotation: DxgiSurfaceRotation,
     adapter_luid: LUID,
+    /// 권한 입력 중계가 띄운 SYSTEM 캡쳐 자식이다 — 보안 데스크톱 · 잠금 화면에서도 미리 끝내지 않는다(부록 D-7).
+    runs_as_system: bool,
     has_picture: bool,
     pointer: DxgiPointerState,
     cursor_staging: Option<((u32, u32), ID3D11Texture2D)>,
@@ -353,8 +366,10 @@ impl DxgiDesktopDuplication {
             .and_then(|output| output.cast())
             .map_err(|error| open_failed(&format!("output {output_index} of display adapter {adapter_index}"), error))?;
         // 잠긴 동안에도 복제는 열리지만 프레임이 한 장도 오지 않는다(2026-12-01 이 개발기 실측: AcquireNextFrame 이 늘 시간 초과) —
-        // 첫 프레임 기한까지 기다리지 않고 원본이 거부된 것으로 끝낸다.
-        if dxgi_screen_is_unavailable() {
+        // 첫 프레임 기한까지 기다리지 않고 원본이 거부된 것으로 끝낸다. 중간 무결성 토큰에서 잰 일이다: SYSTEM 캡쳐 자식은 중계가 지금의
+        // 입력 데스크톱에 띄웠고, 잠긴 세션의 Default 데스크톱도 SYSTEM 이면 복제된다고 보고 열어 본다(부록 D-7 의 가정 — 실기 확인 대상).
+        let runs_as_system = crate::input_relay_windows::this_process_runs_as_system();
+        if !runs_as_system && dxgi_screen_is_unavailable() {
             agent_log!("capture: the screen is not available (lock screen, UAC or screen saver)");
             return Err(CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
         }
@@ -416,6 +431,7 @@ impl DxgiDesktopDuplication {
             surface,
             rotation,
             adapter_luid,
+            runs_as_system,
             has_picture: false,
             pointer: DxgiPointerState::default(),
             cursor_staging: None,
@@ -433,7 +449,11 @@ impl DxgiDesktopDuplication {
             return match error.code() {
                 // 열려 있던 복제도 잠긴 동안에는 갱신이 끊긴다 — 그대로 두면 풀린 뒤에도 그 복제가 다시 프레임을 줄지 재지 못했다.
                 // 끝내고 감독 루프가 데스크톱이 돌아오면 다시 띄운다(ffmpeg 때와 같은 동선).
-                DXGI_ERROR_WAIT_TIMEOUT if dxgi_screen_is_unavailable() => {
+                DXGI_ERROR_WAIT_TIMEOUT if self.runs_as_system && system_capture_desktop_was_left() => {
+                    agent_log!("capture: the input desktop moved away from the one this SYSTEM capture runs on");
+                    Err(CAPTURE_EXIT_SOURCE_CHANGED)
+                }
+                DXGI_ERROR_WAIT_TIMEOUT if !self.runs_as_system && dxgi_screen_is_unavailable() => {
                     agent_log!("capture: the screen became unavailable (lock screen, UAC or screen saver)");
                     Err(CAPTURE_EXIT_SOURCE_ACCESS_DENIED)
                 }

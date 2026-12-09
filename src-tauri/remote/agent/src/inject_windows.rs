@@ -1,12 +1,13 @@
 //! 원격 입력을 Windows 에 넣는다(설계서 §7.2~§7.4): `RemoteInputEvent` → `SendInput` 의 INPUT.
 //!
-//! 변환은 순수 함수(`windows_inputs_for_events`)이고 OS 를 부르는 곳은 `send_inputs_to_windows` 하나다. 테스트는 변환 결과를
+//! 변환은 순수 함수(`windows_inputs_for_events`)이고 OS 를 부르는 곳은 `send_win32_inputs_to_windows` 하나다. 테스트는 변환 결과를
 //! 모으는 싱크로 돈다 — 실제 주입은 지금 누가 쓰고 있는 PC 의 키보드와 마우스를 움직인다.
 //!
 //! 승격 창이 앞에 있으면 넣은 입력이 그 창에 닿지 않는데, `SendInput` 은 그것을 반환값으로도 `GetLastError` 로도 알려 주지
 //! 않는다(MSDN SendInput: "neither GetLastError nor the return value will indicate the failure was caused by UIPI blocking").
 //! 그래서 그 상태는 반환값이 아니라 전경 창의 무결성 수준으로 따로 잰다(`control_reach_windows`). 반환값이 모자란 것은 세어서
-//! 로그에 남기기만 한다 — 왜 모자랐는지는 여기서 알 수 없다.
+//! 로그에 남기기만 한다 — 왜 모자랐는지는 여기서 알 수 없다. 권한 입력 중계(`input_relay_windows`, SYSTEM)가 붙어 있는 동안에는
+//! 이 프로세스 대신 그쪽이 넣는다 — 승격 창에도 닿는다.
 
 use std::time::{Duration, Instant};
 
@@ -195,30 +196,29 @@ fn win32_input(input: &WindowsInjectedInput) -> INPUT {
 #[cfg(test)]
 static REAL_INPUT_ALLOWED_IN_THIS_TEST_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct WindowsSendInputOutcome {
-    inserted: usize,
+pub(crate) struct WindowsSendInputOutcome {
+    pub(crate) inserted: usize,
     /// 모자랐을 때의 `GetLastError`.
-    os_error: Option<u32>,
+    pub(crate) os_error: Option<u32>,
 }
 
-/// 한 묶음을 한 번에 넣는다 — 나눠 부르면 사용자의 실제 입력이나 다른 주입이 사이에 낄 수 있다.
-fn send_inputs_to_windows(inputs: &[WindowsInjectedInput]) -> WindowsSendInputOutcome {
+/// 한 묶음을 한 번에 넣는다 — 나눠 부르면 사용자의 실제 입력이나 다른 주입이 사이에 낄 수 있다. 권한 입력 중계도 이것으로 넣는다.
+pub(crate) fn send_win32_inputs_to_windows(win32_inputs: &[INPUT]) -> WindowsSendInputOutcome {
     #[cfg(test)]
     assert!(
         REAL_INPUT_ALLOWED_IN_THIS_TEST_PROCESS.load(std::sync::atomic::Ordering::SeqCst),
         "a test reached the real SendInput path — tests use WindowsInputInjector::recording"
     );
-    if inputs.is_empty() {
+    if win32_inputs.is_empty() {
         return WindowsSendInputOutcome { inserted: 0, os_error: None };
     }
-    let win32_inputs: Vec<INPUT> = inputs.iter().map(win32_input).collect();
     // 반환값과 오류 코드를 같이 믿으려면 부르기 전에 지워야 한다(M0 W3-가).
     let (inserted, os_error) = unsafe {
         SetLastError(0);
         let inserted = SendInput(win32_inputs.len() as u32, win32_inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) as usize;
         (inserted, GetLastError())
     };
-    WindowsSendInputOutcome { inserted, os_error: (inserted < inputs.len()).then_some(os_error) }
+    WindowsSendInputOutcome { inserted, os_error: (inserted < win32_inputs.len()).then_some(os_error) }
 }
 
 enum WindowsInputSink {
@@ -230,9 +230,9 @@ enum WindowsInputSink {
 /// 버린 입력을 로그에 적는 간격. 입력은 초당 수백 건이라 건마다 적으면 도우미 로그(= 앱 로그)가 그것으로 찬다.
 const INJECTION_DROP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-/// 버린 입력은 내용 없이 수만 센다(§11.6).
+/// 버린 입력은 내용 없이 수만 센다(§11.6). 권한 입력 중계도 같은 규칙으로 도우미에 되쓴다.
 #[derive(Default)]
-struct InjectionDropLog {
+pub(crate) struct InjectionDropLog {
     not_converted: u64,
     not_inserted: u64,
     last_os_error: u32,
@@ -241,7 +241,7 @@ struct InjectionDropLog {
 
 impl InjectionDropLog {
     /// 돌려주는 것은 지금 로그에 적을 줄 — 처음 버린 때 바로, 그 뒤로는 간격마다 그동안의 합계를.
-    fn count(&mut self, not_converted: usize, not_inserted: usize, os_error: Option<u32>, now: Instant) -> Option<String> {
+    pub(crate) fn count(&mut self, not_converted: usize, not_inserted: usize, os_error: Option<u32>, now: Instant) -> Option<String> {
         self.not_converted += not_converted as u64;
         self.not_inserted += not_inserted as u64;
         if let Some(os_error) = os_error {
@@ -266,17 +266,33 @@ pub(crate) struct WindowsInputInjector {
     /// 마지막 `CaptureStart` 가 고른 디스플레이. 없으면 이동 이벤트를 환산할 기준이 없다 — 화면을 보내기 전에 온 이동은 버린다.
     pointer: Option<WindowsPointerTarget>,
     dropped: InjectionDropLog,
+    /// 제어 세션 동안의 권한 입력 중계. 붙어 있으면 OS 로 보내는 입력을 그쪽이 넣는다.
+    elevated_relay: Option<crate::input_relay_windows::ElevatedInputRelayLink>,
 }
 
 impl WindowsInputInjector {
     pub(crate) fn sending_to_os() -> Self {
-        Self { sink: WindowsInputSink::SendInput, pointer: None, dropped: InjectionDropLog::default() }
+        Self { sink: WindowsInputSink::SendInput, pointer: None, dropped: InjectionDropLog::default(), elevated_relay: None }
     }
 
-    /// 변환 결과를 `recorded` 에 모으기만 한다.
+    /// 변환 결과를 `recorded` 에 모으기만 한다 — 중계도 타지 않는다.
     #[cfg(test)]
     pub(crate) fn recording(recorded: std::sync::Arc<std::sync::Mutex<Vec<WindowsInjectedInput>>>) -> Self {
-        Self { sink: WindowsInputSink::Recorded(recorded), pointer: None, dropped: InjectionDropLog::default() }
+        Self { sink: WindowsInputSink::Recorded(recorded), pointer: None, dropped: InjectionDropLog::default(), elevated_relay: None }
+    }
+
+    /// 세션 시작에 걸고 세션 정리에서 None 으로 내려놓는다(파이프가 닫히며 SYSTEM 중계가 끝난다).
+    pub(crate) fn attach_elevated_relay(&mut self, relay: Option<crate::input_relay_windows::ElevatedInputRelayLink>) {
+        self.elevated_relay = relay;
+    }
+
+    pub(crate) fn elevated_relay_connected(&self) -> bool {
+        self.elevated_relay.as_ref().is_some_and(|relay| relay.is_connected())
+    }
+
+    /// 판 2 중계 — 보안 데스크톱(UAC · 암호 입력)에도 입력이 닿는다(부록 D-7).
+    pub(crate) fn elevated_relay_follows_input_desktop(&self) -> bool {
+        self.elevated_relay.as_ref().is_some_and(|relay| relay.follows_input_desktop())
     }
 
     pub(crate) fn aim_pointer_at(&mut self, pointer: Option<WindowsPointerTarget>) {
@@ -291,7 +307,15 @@ impl WindowsInputInjector {
         };
         let (inputs, not_converted) = windows_inputs_for_events(events, self.pointer.as_ref(), primary_button_is_right);
         let outcome = match &self.sink {
-            WindowsInputSink::SendInput => send_inputs_to_windows(&inputs),
+            WindowsInputSink::SendInput => {
+                let win32_inputs: Vec<INPUT> = inputs.iter().map(win32_input).collect();
+                // 중계가 받지 못한 묶음은 직접 넣는다 — 승격 창에는 닿지 않아도 묶음을 잃지는 않는다.
+                if self.elevated_relay.as_ref().is_some_and(|relay| relay.send(&win32_inputs)) {
+                    WindowsSendInputOutcome { inserted: inputs.len(), os_error: None }
+                } else {
+                    send_win32_inputs_to_windows(&win32_inputs)
+                }
+            }
             #[cfg(test)]
             WindowsInputSink::Recorded(recorded) => {
                 recorded.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&inputs);

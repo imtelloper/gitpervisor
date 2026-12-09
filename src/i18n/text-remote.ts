@@ -419,9 +419,9 @@ function enViewerEndReason(reason: RemoteViewerEndReason): string {
 function koHostNotice(notice: RemoteHostNotice): string {
   switch (notice.kind) {
     case "elevatedWindow":
-      return "원격 PC에서 관리자 권한 창이 앞에 있습니다 — 그 창은 조작할 수 없습니다.";
+      return "원격 PC에서 관리자 권한 창이 앞에 있습니다 — 그 창은 조작할 수 없습니다(원격 PC의 Gitpervisor를 최신 설치본으로 올리면 조작됩니다).";
     case "secureDesktop":
-      return "원격 PC가 보안 화면(UAC 확인 · 잠금 화면)에 있습니다 — 그 화면은 보이지 않고 조작할 수 없습니다.";
+      return "원격 PC가 보안 화면(UAC 확인 · 잠금 화면)에 있습니다 — 그 화면은 보이지 않고 조작할 수 없습니다(원격 PC의 Gitpervisor를 최신 설치본으로 올리면 보이고 조작됩니다).";
     case "controlRestored":
       return "원격 PC를 다시 조작할 수 있습니다.";
     case "permissionNeeded":
@@ -460,9 +460,9 @@ function koHostNotice(notice: RemoteHostNotice): string {
 function enHostNotice(notice: RemoteHostNotice): string {
   switch (notice.kind) {
     case "elevatedWindow":
-      return "A window running as administrator is in front on the remote PC — it cannot be controlled.";
+      return "A window running as administrator is in front on the remote PC — it cannot be controlled (it can once the remote PC runs the latest installed version of Gitpervisor).";
     case "secureDesktop":
-      return "The remote PC is showing a secure screen (UAC prompt or lock screen) — it is neither shown nor controllable.";
+      return "The remote PC is showing a secure screen (UAC prompt or lock screen) — it is neither shown nor controllable (it is once the remote PC runs the latest installed version of Gitpervisor).";
     case "controlRestored":
       return "The remote PC can be controlled again.";
     case "permissionNeeded":
@@ -602,7 +602,7 @@ const ko = {
     limitCommon:
       "한 번에 한 기기만 접속하고 모니터 하나만 보입니다. 연결이 끊기면 다시 승인해야 합니다. 이 PC가 절전 중이거나 릴레이가 없으면 접속되지 않습니다.",
     limitWindows:
-      "Windows: 잠금 화면·로그온 화면·UAC 확인 창은 보이지도 조작되지도 않습니다. 관리자 권한으로 뜬 창은 보이지만 입력이 닿지 않습니다.",
+      "Windows: 관리자 권한으로 뜬 창·UAC 확인 창·잠금 화면도 보이고 조작됩니다(설치본에서만). 로그아웃한 뒤의 로그온 화면과 Ctrl+Alt+Del은 아직 안 됩니다.",
     limitMac: "macOS: 처음 접속을 받을 때 화면 기록·손쉬운 사용 권한을 이 PC 앞에서 허용해야 합니다.",
     limitLinux:
       "Linux: Wayland 세션(GNOME — Ubuntu 기본값)은 처음 접속을 받을 때 이 PC 화면에 뜨는 화면 공유 동의 창에서 원격 조작 허용을 켜고 [공유]를 눌러야 합니다(선택은 기억됩니다). X11(Xorg) 세션은 그 창 없이 받습니다.",
@@ -835,7 +835,7 @@ export const remoteText = defineText(ko, {
       limitCommon:
         "Only one device connects at a time and only one monitor is shown. After a disconnect, approval is needed again. This PC cannot be reached while asleep or without a relay.",
       limitWindows:
-        "Windows: the lock screen, logon screen and UAC prompts are neither shown nor controllable. Windows running as administrator are shown, but input does not reach them.",
+        "Windows: windows running as administrator, UAC prompts and the lock screen are shown and controllable (installed version only). The sign-in screen after signing out and Ctrl+Alt+Del are not supported yet.",
       limitMac:
         "macOS: the first time you receive a connection, Screen Recording and Accessibility permissions must be granted at this PC.",
       limitLinux:

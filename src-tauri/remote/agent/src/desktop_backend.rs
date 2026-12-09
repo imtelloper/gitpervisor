@@ -234,13 +234,25 @@ impl DesktopBackend {
         }
     }
 
-    /// 세션이 열렸다. 실제 백엔드에는 할 일이 없다(화면 유지는 `keep_screen_awake` 가 건다) — 가짜만 기록에 남긴다.
-    /// 짝은 세션 종료 정리의 `finish_desktop_session` 이다.
+    /// 세션이 열렸다. Windows 의 제어 세션은 권한 입력 중계를 부른다(부록 D-6). 화면 유지는 `keep_screen_awake` 가 건다.
+    /// 가짜는 기록에 남긴다. 짝은 세션 종료 정리의 `finish_desktop_session` 이다.
     pub(crate) fn start_desktop_session(&mut self, label: &str, permission: RemotePermission, unattended: bool) {
         match self {
             Self::Unavailable => {}
+            // 테스트 백엔드(`wakes_the_screen` 이 false)는 예약 작업을 부르지도 파이프를 만들지도 않는다.
             #[cfg(windows)]
-            Self::Windows(_) => {}
+            Self::Windows(desktop) => {
+                if permission == RemotePermission::Control && desktop.wakes_the_screen {
+                    let relay = match crate::input_relay_windows::this_process_session_id() {
+                        Ok(session_id) => crate::input_relay_windows::ElevatedInputRelayLink::request(session_id),
+                        Err(error) => {
+                            agent_log!("the elevated input relay was not requested: this process's Windows session could not be read: {error}");
+                            None
+                        }
+                    };
+                    desktop.input.attach_elevated_relay(relay);
+                }
+            }
             #[cfg(target_os = "linux")]
             Self::X11(_) => {}
             #[cfg(target_os = "linux")]
@@ -373,7 +385,11 @@ impl DesktopBackend {
         match self {
             Self::Unavailable => DesktopControlReach::Reachable,
             #[cfg(windows)]
-            Self::Windows(desktop) => crate::control_reach_windows::observe_windows_control_reach(desktop.own_integrity_rid),
+            Self::Windows(desktop) => crate::control_reach_windows::observe_windows_control_reach(
+                desktop.own_integrity_rid,
+                desktop.input.elevated_relay_connected(),
+                desktop.input.elevated_relay_follows_input_desktop(),
+            ),
             // X 서버에는 승격 창(UIPI)도 보안 데스크톱도 없다 — XTEST 입력은 어느 창에나 닿는다. 화면 보호기 · 잠금 화면은 그 프로그램이
             // 키보드 · 포인터를 잡은(grab) 창일 뿐이라 입력이 그 창으로 가는데, 그것을 "닿지 않음"으로 가를 표준 질의가 없다.
             #[cfg(target_os = "linux")]
@@ -391,13 +407,26 @@ impl DesktopBackend {
         }
     }
 
-    /// 세션 종료 정리의 한 단계(캡쳐가 멎은 뒤).
+    /// 승격 창 알림을 뷰어에 보내는 순간 로그에 남길 근거(전경 창 프로세스). 그 알림을 내는 백엔드만 Some.
+    pub(crate) fn elevated_window_evidence(&self) -> Option<String> {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(_) => Some(crate::control_reach_windows::describe_foreground_window_process()),
+            _ => None,
+        }
+    }
+
+    /// 세션 종료 정리의 한 단계(눌린 키 해제 · 캡쳐 정지 뒤).
     pub(crate) fn finish_desktop_session(&mut self, reason: RemoteSessionEndReason) {
         match self {
             Self::Unavailable => {}
-            // 화면 유지 요청은 세션과 수명이 같다 — 세션 정리에서 언제나 도는 이 단계에서 놓는다.
+            // 화면 유지 요청과 권한 입력 중계는 세션과 수명이 같다 — 세션 정리에서 언제나 도는 이 단계에서 놓는다. 눌린 키 해제는
+            // 앞 단계(`release_inputs`)에서 아직 붙어 있는 중계로 나갔다 — 승격 창에 눌린 키도 떼어진다.
             #[cfg(windows)]
-            Self::Windows(desktop) => desktop.display_kept_on = None,
+            Self::Windows(desktop) => {
+                desktop.display_kept_on = None;
+                desktop.input.attach_elevated_relay(None);
+            }
             // X 서버의 화면 보호기는 1초마다 유휴 시간을 되돌릴 뿐이라 놓을 것이 없다.
             #[cfg(target_os = "linux")]
             Self::X11(_) => {}

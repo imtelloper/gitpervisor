@@ -9,7 +9,7 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,9 +32,25 @@ const CAPTURE_DESKTOP_RETRY_MS: u64 = 1_000;
 /// 잴 수 없는 이유(자식의 종료 코드로만 아는 접근 거부)로 계속 끝나면 간격을 이만큼까지 늘린다. 2026-12-04 설치본에서는 잠금 화면
 /// 48분 동안 1초마다 다시 띄워 캡쳐 자식이 약 2,400번 떴다.
 const CAPTURE_DESKTOP_RETRY_MAX_MS: u64 = 8_000;
+/// 다음 실행을 권한 입력 중계가 SYSTEM 으로 지금의 입력 데스크톱에 띄울 수 있을 때의 첫 간격(부록 D-7) — 데스크톱 전환(UAC 확인 창이
+/// 뜨고 닫힘 · 잠금)에서 1초 안에 화면을 되찾으려는 것이다. 그래도 계속 끝나면(SYSTEM 이면 된다는 가정이 틀린 PC) 위 상한까지 늘어난다.
+const CAPTURE_RELAY_RETRY_MS: u64 = 100;
 
-fn next_desktop_retry_ms(previous: Option<u64>) -> u64 {
-    previous.map_or(CAPTURE_DESKTOP_RETRY_MS, |ms| ms.saturating_mul(2).min(CAPTURE_DESKTOP_RETRY_MAX_MS))
+fn next_desktop_retry_ms(previous: Option<u64>, next_run_through_relay: bool) -> u64 {
+    let first = if next_run_through_relay { CAPTURE_RELAY_RETRY_MS } else { CAPTURE_DESKTOP_RETRY_MS };
+    previous.map_or(first, |ms| ms.saturating_mul(2).min(CAPTURE_DESKTOP_RETRY_MAX_MS))
+}
+
+/// 다음 실행을 권한 입력 중계(판 2)가 띄울 수 있다 — 그러면 입력 데스크톱이 어디든(UAC · 잠금 화면) 기다리지 않고 띄운다.
+fn relay_capture_is_available() -> bool {
+    #[cfg(windows)]
+    {
+        crate::input_relay_windows::elevated_relay_can_start_capture()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 /// `stop_and_wait` 의 기한 — 감독 스레드가 막혀도 세션 종료 정리(화면 유지 해제 · 잠금)는 이어져야 한다. net 이 그 정리를 기다리는
 /// 3초(`AGENT_SESSION_END_TIMEOUT_MS`)보다 짧아야 한다: 길면 정리의 남은 단계가 돌기 전에 net 이 도우미를 끝낸다.
@@ -92,6 +108,7 @@ impl CaptureSupervisor {
             next_run: 0,
             wanted: None,
             phase: CapturePhase::Idle,
+            relay_choice: RelayCaptureChoice::default(),
         };
         std::thread::Builder::new().name("gpv-capture-supervisor".into()).spawn(move || supervision.run(&incoming))?;
         Ok(Self { events, next_request_id: 0 })
@@ -145,6 +162,51 @@ struct CaptureSupervision {
     next_run: u64,
     wanted: Option<WantedCapture>,
     phase: CapturePhase,
+    relay_choice: RelayCaptureChoice,
+}
+
+/// 실행마다 캡쳐 자식을 어디서 띄울지 — 판 2 권한 입력 중계가 붙어 있으면 중계가 SYSTEM 으로, 아니면 이 도우미가(부록 D-7).
+/// "중계가 붙으면 돌던 캡쳐를 갈아 끼우기"는 하지 않는다: 보안 데스크톱으로 넘어가 이 사용자의 캡쳐가 끊기는 순간 다음 실행이 중계로 간다.
+#[derive(Default)]
+struct RelayCaptureChoice {
+    /// 바로 앞 실행도 중계로 띄우지 못했다 — 연속 실패는 처음 한 번만 적는다.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    failing: bool,
+    /// 다음 한 번은 중계를 건너뛰고 이 사용자로 띄운다.
+    skip_once: bool,
+}
+
+impl RelayCaptureChoice {
+    /// None = 이 도우미가 직접 띄운다(중계가 없거나 · 건너뛰거나 · 중계가 띄우지 못했다).
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn start(&mut self, spec: &CaptureChildSpec, run: u64, net: &NetFrameWriter, events: &mpsc::Sender<CaptureSupervisorEvent>) -> Option<RunningCaptureChild> {
+        if std::mem::take(&mut self.skip_once) || !relay_capture_is_available() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            // 실행 번호는 파이프 이름과 답을 짝짓는 데만 쓴다 — 40억 번째에 돌아도 같은 번호가 동시에 살아 있지 않다.
+            match crate::input_relay_windows::start_capture_child_through_relay(run as u32, &spec.args) {
+                Ok(relayed) => {
+                    self.failing = false;
+                    agent_log!("capture child spawned pid={} encoder={} (SYSTEM on the input desktop, through the elevated input relay)", relayed.process.id(), spec.encoder_name);
+                    let crate::input_relay_windows::RelayedCaptureChild { process, stdout, stderr } = relayed;
+                    log_system_capture_child_stderr(stderr);
+                    match RunningCaptureChild::watch(CaptureChildProcess::Relayed(process), Some(stdout), run, net.clone(), events.clone()) {
+                        Ok(running) => return Some(running),
+                        Err(error) => agent_log!("the SYSTEM capture child's output is not read ({error}); starting the capture child as this user this time"),
+                    }
+                }
+                Err(problem) => {
+                    if !self.failing {
+                        agent_log!("the capture child was not started through the elevated input relay ({problem}); starting it as this user this time");
+                    }
+                    self.failing = true;
+                }
+            }
+        }
+        None
+    }
 }
 
 impl CaptureSupervision {
@@ -213,7 +275,8 @@ impl CaptureSupervision {
     }
 
     fn finish_failed_run(&mut self, exit_grace: Duration, failure: fn(&mut EncoderFallback) -> EncoderFallbackStep) {
-        let CapturePhase::Running { child, .. } = std::mem::replace(&mut self.phase, CapturePhase::Idle) else { return };
+        let CapturePhase::Running { child, first_frame_deadline } = std::mem::replace(&mut self.phase, CapturePhase::Idle) else { return };
+        let relayed_without_a_frame = child.is_relayed() && first_frame_deadline.is_some();
         let code = child.reap(exit_grace);
         self.net.send_message(&AgentToNetMessage::CaptureExited { code });
         let Some(wanted) = &mut self.wanted else { return };
@@ -227,12 +290,19 @@ impl CaptureSupervision {
                     "capture stopped (exit code {code:?}) because the screen is not available (screen saver, UAC, lock or a mode change); retrying the same encoder until it returns"
                 );
             }
-            let delay_ms = next_desktop_retry_ms(wanted.desktop_retry_ms);
+            let delay_ms = next_desktop_retry_ms(wanted.desktop_retry_ms, relay_capture_is_available());
             wanted.desktop_retry_ms = Some(delay_ms);
             self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(delay_ms) };
             return;
         }
         wanted.desktop_retry_ms = None;
+        if relayed_without_a_frame {
+            // 화면 탓이 아닌데 SYSTEM 캡쳐가 한 장도 못 냈다 — 이 PC 에서는 SYSTEM 이 복제 · 인코딩을 못 하는 것일 수 있다(부록 D-7 의 가정).
+            // 인코더 탓으로 세면 하드웨어 인코더를 버리거나 세션을 끊는다 — 세지 않고 다음 한 번은 이 사용자로 띄운다.
+            agent_log!("the SYSTEM capture child ended (exit code {code:?}) without a frame for a reason other than the screen; the next try starts the capture child as this user");
+            self.relay_choice.skip_once = true;
+            return self.launch_current_candidate();
+        }
         match failure(&mut wanted.fallback) {
             EncoderFallbackStep::Retry { delay_ms } => self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(delay_ms) },
             EncoderFallbackStep::NextCandidate { candidate } => {
@@ -244,10 +314,11 @@ impl CaptureSupervision {
         }
     }
 
-    /// 데스크톱을 기다리던 중이면 먼저 잰다 — 아직 딴 데 있으면 띄워 봐야 곧바로 끝난다.
+    /// 데스크톱을 기다리던 중이면 먼저 잰다 — 아직 딴 데 있으면 띄워 봐야 곧바로 끝난다. 판 2 중계가 붙어 있으면 재지 않고 띄운다:
+    /// 중계는 SYSTEM 캡쳐를 지금의 입력 데스크톱(UAC · 잠금 화면)에 띄운다(부록 D-7).
     fn retry_once_the_desktop_is_back(&mut self) {
         let waiting_for_desktop = self.wanted.as_ref().is_some_and(|wanted| wanted.desktop_retry_ms.is_some());
-        if waiting_for_desktop && (self.desktop_is_elsewhere)() {
+        if waiting_for_desktop && !relay_capture_is_available() && (self.desktop_is_elsewhere)() {
             self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(CAPTURE_DESKTOP_RETRY_MS) };
             return;
         }
@@ -269,7 +340,10 @@ impl CaptureSupervision {
         let run = self.next_run;
         self.next_run += 1;
         let spawned = match &wanted.request.program {
-            Some(program) => RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display())),
+            Some(program) => match self.relay_choice.start(spec, run, &self.net, &self.events) {
+                Some(relayed) => Ok(relayed),
+                None => RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display())),
+            },
             None => Err("this agent's own path could not be read at startup, so it cannot start its capture child".to_string()),
         };
         match spawned {
@@ -287,18 +361,60 @@ impl CaptureSupervision {
     }
 }
 
+/// 캡쳐 자식 하나 — 이 도우미가 띄운 것이거나, 권한 입력 중계가 지금의 입력 데스크톱에 SYSTEM 으로 띄운 것(부록 D-7).
+enum CaptureChildProcess {
+    Local(Child),
+    #[cfg(windows)]
+    Relayed(crate::input_relay_windows::RelayedCaptureProcess),
+}
+
+impl CaptureChildProcess {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Local(child) => child.id(),
+            #[cfg(windows)]
+            Self::Relayed(process) => process.id(),
+        }
+    }
+
+    /// Ok(Some(code)) = 끝났다. code 가 None 이면 신호로 끝났다(Unix).
+    fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
+        match self {
+            Self::Local(child) => child.try_wait().map(|status| status.map(|status| status.code())),
+            #[cfg(windows)]
+            Self::Relayed(process) => process.try_exit_code().map(|code| code.map(Some)),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Local(child) => child.kill(),
+            #[cfg(windows)]
+            Self::Relayed(process) => process.kill(),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        match self {
+            Self::Local(child) => child.wait().map(drop),
+            #[cfg(windows)]
+            Self::Relayed(process) => process.wait(),
+        }
+    }
+}
+
 struct RunningCaptureChild {
     run: u64,
-    child: Child,
+    child: CaptureChildProcess,
     output_pump: Option<JoinHandle<()>>,
 }
 
 impl RunningCaptureChild {
     fn spawn(program: &Path, spec: &CaptureChildSpec, run: u64, net: NetFrameWriter, events: mpsc::Sender<CaptureSupervisorEvent>) -> io::Result<Self> {
         #[cfg(not(target_os = "linux"))]
-        let child = capture_child_command(program, &spec.args).spawn()?;
+        let mut child = capture_child_command(program, &spec.args).spawn()?;
         #[cfg(target_os = "linux")]
-        let child = match &spec.source_fd {
+        let mut child = match &spec.source_fd {
             None => capture_child_command(program, &spec.args).spawn()?,
             Some(open_source) => {
                 use std::os::fd::AsRawFd;
@@ -314,12 +430,25 @@ impl RunningCaptureChild {
         agent_log!("capture child spawned pid={} encoder={}", child.id(), spec.encoder_name);
         #[cfg(test)]
         LAST_SPAWNED_CAPTURE_CHILD_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
-        // 여기부터는 실패해도 drop 이 자식을 거둔다.
+        let stdout = child.stdout.take();
+        Self::watch(CaptureChildProcess::Local(child), stdout, run, net, events)
+    }
+
+    /// 자식의 출력을 net 으로 옮기기 시작한다. 실패해도 drop 이 자식을 거둔다.
+    fn watch(child: CaptureChildProcess, stdout: Option<impl Read + Send + 'static>, run: u64, net: NetFrameWriter, events: mpsc::Sender<CaptureSupervisorEvent>) -> io::Result<Self> {
         let mut running = Self { run, child, output_pump: None };
-        let stdout = running.child.stdout.take().ok_or_else(|| io::Error::other("the capture child has no stdout pipe"))?;
+        let stdout = stdout.ok_or_else(|| io::Error::other("the capture child has no stdout pipe"))?;
         let pump = std::thread::Builder::new().name("gpv-capture-output".into()).spawn(move || pump_capture_output(stdout, run, &net, &events))?;
         running.output_pump = Some(pump);
         Ok(running)
+    }
+
+    fn is_relayed(&self) -> bool {
+        match self.child {
+            CaptureChildProcess::Local(_) => false,
+            #[cfg(windows)]
+            CaptureChildProcess::Relayed(_) => true,
+        }
     }
 
     /// 자식을 거두고 출력 읽기 스레드를 합류시킨다 — 돌아온 뒤에는 이 실행의 Video 프레임이 더 나가지 않는다.
@@ -328,7 +457,7 @@ impl RunningCaptureChild {
         let give_up_at = Instant::now() + exit_grace;
         let exited_by_itself = loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => break Some(status),
+                Ok(Some(code)) => break Some(code),
                 Ok(None) if Instant::now() < give_up_at => std::thread::sleep(Duration::from_millis(10)),
                 Ok(None) => break None,
                 Err(error) => {
@@ -343,7 +472,7 @@ impl RunningCaptureChild {
                 agent_log!("the capture output thread panicked");
             }
         }
-        exited_by_itself.and_then(|status| status.code())
+        exited_by_itself.flatten()
     }
 
     /// 이미 끝난 자식에는 둘 다 아무 일도 하지 않는다.
@@ -440,34 +569,64 @@ fn bind_child_processes_to_agent_lifetime() {
 
 #[cfg(windows)]
 fn join_kill_on_close_job() -> io::Result<windows_sys::Win32::Foundation::HANDLE> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
+    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return Err(io::Error::last_os_error());
+    let job = create_kill_on_close_job()?;
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
+        // 이 프로세스가 잡에 들어가지 못했으므로 닫아도(job 이 내려가며) 아무도 죽지 않는다.
+        return Err(io::Error::last_os_error());
+    }
+    Ok(job.into_raw_handle())
+}
+
+/// 마지막 핸들이 닫히면 안의 프로세스를 전부 죽이는 잡. 권한 입력 중계도 자기가 띄운 SYSTEM 캡쳐 자식을 여기에 넣는다(부록 D-7).
+#[cfg(windows)]
+pub(crate) fn create_kill_on_close_job() -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 방금 만든 핸들 — 이제 OwnedHandle 이 닫는다.
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let limits_len = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    if unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation, std::ptr::addr_of!(limits).cast(), limits_len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(job)
+}
+
+/// SYSTEM 캡쳐 자식의 stderr(사유 줄)를 도우미 로그로 옮긴다 — 이 도우미가 띄운 자식은 stderr 를 물려받아 같은 곳에 쓴다. 보안 데스크톱에서
+/// 왜 끝났는지가 로그에 남아야 실기에서 원인을 본다. 스레드는 자식이 끝나 파이프가 닫히면 끝난다.
+#[cfg(windows)]
+fn log_system_capture_child_stderr(stderr: std::fs::File) {
+    let spawned = std::thread::Builder::new().name("gpv-capture-system-log".into()).spawn(move || {
+        use std::io::BufRead;
+        for line in io::BufReader::new(stderr).split(b'\n') {
+            match line {
+                Ok(line) => agent_log!("capture (SYSTEM): {}", String::from_utf8_lossy(&line).trim_end()),
+                Err(error) => {
+                    agent_log!("reading the SYSTEM capture child's log failed: {error}");
+                    break;
+                }
+            }
         }
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let limits_len = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-        let joined = SetInformationJobObject(job, JobObjectExtendedLimitInformation, std::ptr::addr_of!(limits).cast(), limits_len) != 0
-            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
-        if !joined {
-            let error = io::Error::last_os_error();
-            // 이 프로세스가 잡에 들어가지 못했으므로 닫아도 아무도 죽지 않는다.
-            CloseHandle(job);
-            return Err(error);
-        }
-        Ok(job)
+    });
+    if let Err(error) = spawned {
+        // 읽는 쪽이 없으면 파이프가 닫혀 자식의 로그 쓰기는 실패할 뿐이다(자식은 로그 쓰기 실패를 버린다).
+        agent_log!("the SYSTEM capture child's log is not read: its thread did not start: {error}");
     }
 }
 
-fn pump_capture_output(mut stdout: ChildStdout, run: u64, net: &NetFrameWriter, events: &mpsc::Sender<CaptureSupervisorEvent>) {
+fn pump_capture_output(mut stdout: impl Read, run: u64, net: &NetFrameWriter, events: &mpsc::Sender<CaptureSupervisorEvent>) {
     // 첫 프레임을 볼 때까지만 FLV 를 들여다본다 — 그 뒤로는 바이트를 옮기기만 한다(가르는 것은 net 이다).
     let mut awaiting_first_frame = Some(FlvVideoParser::new());
     let mut chunk = vec![0u8; CAPTURE_OUTPUT_CHUNK_BYTES];
@@ -604,14 +763,39 @@ mod tests {
 
     #[test]
     fn desktop_retry_interval_doubles_up_to_its_cap() {
-        let mut delays = Vec::new();
-        let mut previous = None;
-        for _ in 0..6 {
-            let next = next_desktop_retry_ms(previous);
-            delays.push(next);
-            previous = Some(next);
-        }
-        assert_eq!(delays, [1_000, 2_000, 4_000, 8_000, 8_000, 8_000]);
+        let delays = |through_relay, count| {
+            let mut delays = Vec::new();
+            let mut previous = None;
+            for _ in 0..count {
+                let next = next_desktop_retry_ms(previous, through_relay);
+                delays.push(next);
+                previous = Some(next);
+            }
+            delays
+        };
+        assert_eq!(delays(false, 6), [1_000, 2_000, 4_000, 8_000, 8_000, 8_000]);
+        // SYSTEM 캡쳐는 새 데스크톱에서 곧바로 다시 띄운다 — 그래도 계속 끝나면 같은 상한까지 늘어난다(옛 사고: 1초마다 2,400번)
+        assert_eq!(delays(true, 9), [100, 200, 400, 800, 1_600, 3_200, 6_400, 8_000, 8_000]);
+        // 이 사용자로 기다리던 중에 중계가 붙어도 간격은 이어서 늘어난다
+        assert_eq!(next_desktop_retry_ms(Some(1_000), true), 2_000);
+    }
+
+    #[test]
+    fn without_an_elevated_relay_every_capture_child_is_started_by_this_agent() {
+        // 테스트 프로세스에는 중계가 없다 — 감독 루프의 다른 시험이 이 사용자로 띄우는 길을 잰다는 전제
+        assert!(!relay_capture_is_available());
+        let mut choice = RelayCaptureChoice { failing: false, skip_once: true };
+        let (net, _) = memory_net_writer();
+        let (events, _) = mpsc::channel();
+        let only = CaptureChildSpec {
+            encoder_name: "only",
+            args: Vec::new(),
+            #[cfg(target_os = "linux")]
+            source_fd: None,
+        };
+        assert!(choice.start(&only, 0, &net, &events).is_none());
+        // 건너뛰기는 한 번만이다
+        assert!(!choice.skip_once);
     }
 
     /// 이 테스트 바이너리를 캡쳐 자식으로 띄우면(`stand_in_exiting_with`) 이 시험 하나만 돌고, 인자에 실린 `STAND_IN_EXIT_PREFIX<N>` 의

@@ -10,9 +10,9 @@ use std::io;
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, TRUE};
 use windows_sys::Win32::System::Power::{PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest};
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, EnumDesktopWindows, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, UOI_NAME,
+    CloseDesktop, EnumDesktopWindows, GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK, UOI_NAME,
 };
-use windows_sys::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, PostMessageW, SystemParametersInfoW, SPI_GETSCREENSAVERRUNNING, SPI_GETSCREENSAVESECURE, WM_CLOSE};
 
@@ -59,20 +59,51 @@ pub(crate) fn close_unlocked_screen_saver() -> bool {
 /// 지금 입력 데스크톱이 사용자의 기본 데스크톱이 아니다(화면 보호기 · UAC 확인 창 · 잠금 화면의 암호 단계). 그동안 캡쳐 자식은
 /// 인코더와 상관없이 바로 끝난다 — 감독 루프는 이것을 인코더 실패로 세지 않는다(§13-Q46).
 pub(crate) fn input_desktop_is_elsewhere() -> bool {
-    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
-    // 사용자 토큰으로 못 여는 데스크톱(Winlogon)이다.
-    if desktop.is_null() {
-        return true;
+    match input_desktop_name() {
+        // 사용자 토큰으로 못 여는 데스크톱(Winlogon)이다.
+        InputDesktopName::Unopenable => true,
+        InputDesktopName::Unnamed => false,
+        InputDesktopName::Named(name) => !name.eq_ignore_ascii_case("Default"),
     }
+}
+
+/// 데스크톱 객체의 이름(`UOI_NAME` — "Default" · "Winlogon" · "Screen-saver"). 못 읽으면 None.
+pub(crate) fn desktop_object_name(desktop: HDESK) -> Option<String> {
     let mut name = [0u16; 64];
     let mut needed = 0u32;
     let ok = unsafe { GetUserObjectInformationW(desktop as HANDLE, UOI_NAME, name.as_mut_ptr().cast(), std::mem::size_of_val(&name) as u32, &mut needed) };
-    unsafe { CloseDesktop(desktop) };
     if ok == 0 {
-        return false;
+        return None;
     }
     let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    !String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default")
+    Some(String::from_utf16_lossy(&name[..len]))
+}
+
+pub(crate) enum InputDesktopName {
+    /// 이 토큰으로는 입력 데스크톱을 열 수 없다(사용자 토큰에서 Winlogon).
+    Unopenable,
+    /// 열었지만 이름을 못 읽었다.
+    Unnamed,
+    Named(String),
+}
+
+pub(crate) fn input_desktop_name() -> InputDesktopName {
+    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if desktop.is_null() {
+        return InputDesktopName::Unopenable;
+    }
+    let name = desktop_object_name(desktop);
+    unsafe { CloseDesktop(desktop) };
+    name.map_or(InputDesktopName::Unnamed, InputDesktopName::Named)
+}
+
+/// 이 스레드가 붙은 데스크톱의 이름. `GetThreadDesktop` 의 핸들은 닫지 않는다(문서).
+pub(crate) fn this_thread_desktop_name() -> Option<String> {
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    if desktop.is_null() {
+        return None;
+    }
+    desktop_object_name(desktop)
 }
 
 /// 세션 동안 화면이 꺼지거나 화면 보호기 · 유휴 잠금으로 넘어가지 않게 거는 전원 요청(§11.2). 놓으면 풀린다.

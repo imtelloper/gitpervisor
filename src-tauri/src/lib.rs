@@ -58,6 +58,9 @@ mod update_apply;
 mod update_elevated_helper;
 #[cfg(windows)]
 mod update_task;
+// 원격 데스크톱의 권한 입력 중계를 띄우는 SYSTEM 예약 작업의 등록(DOCS/remote-desktop-design.md 부록 D-6).
+#[cfg(windows)]
+mod remote_input_task;
 mod watcher;
 mod webview_guard;
 
@@ -1251,6 +1254,10 @@ pub fn run() {
     }
     #[cfg(windows)]
     if let Some(code) = update_task::run_update_task_registrar() {
+        std::process::exit(code);
+    }
+    #[cfg(windows)]
+    if let Some(code) = remote_input_task::run_remote_input_task_registrar() {
         std::process::exit(code);
     }
     // 서비스 일괄 제어의 관리자 권한 도우미로 띄워진 경우 — 창·플러그인·로그 없이 일만 하고 끝낸다(pc_care/services.rs).

@@ -9,7 +9,7 @@ use std::path::Path;
 use windows::core::{Interface, BSTR};
 use windows::Win32::System::TaskScheduler::{
     IExecAction, IRegisteredTask, ITaskDefinition, ITaskFolder, TASK_ACTION_EXEC, TASK_ACTION_TYPE, TASK_CREATE_OR_UPDATE,
-    TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_LOGON_INTERACTIVE_TOKEN, TASK_LOGON_TYPE,
 };
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR};
 
@@ -28,7 +28,7 @@ const EXIT_USER_SID_UNREADABLE: i32 = 41;
 const EXIT_REGISTER_FAILED: i32 = 42;
 const EXIT_DELETE_FAILED: i32 = 43;
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -45,7 +45,7 @@ fn xml_escape(s: &str) -> String {
 
 /// 작업 동작으로 쓸 수 있는 exe 경로인가. 작업 스케줄러는 Command 의 `%변수%` 를 실행하는 사용자의 환경으로 펼친다 —
 /// 사용자가 그 변수를 바꿔 엉뚱한 exe 를 관리자 권한으로 띄우게 하는 알려진 구멍이라 `%` 가 든 경로는 등록하지 않는다(§5).
-fn exe_path_is_task_safe(exe: &str) -> bool {
+pub(crate) fn exe_path_is_task_safe(exe: &str) -> bool {
     !exe.is_empty() && !exe.contains(['%', '"']) && !exe.chars().any(char::is_control)
 }
 
@@ -126,7 +126,7 @@ fn is_not_found(e: &windows::core::Error) -> bool {
     matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0003)
 }
 
-fn root_folder() -> windows::core::Result<ITaskFolder> {
+pub(crate) fn root_folder() -> windows::core::Result<ITaskFolder> {
     let svc = connect()?;
     // SAFETY: 연결된 서비스에 대한 조회 호출.
     unsafe { svc.GetFolder(&BSTR::from("\\")) }
@@ -142,9 +142,10 @@ fn get_update_task(root: &ITaskFolder) -> windows::core::Result<Option<IRegister
     }
 }
 
-fn delete_update_task(root: &ITaskFolder) -> windows::core::Result<()> {
+/// 작업이 이미 없으면 Ok.
+pub(crate) fn delete_scheduled_task(root: &ITaskFolder, name: &str) -> windows::core::Result<()> {
     // SAFETY: 유효한 폴더 인터페이스, BSTR 은 호출 동안 산다.
-    match unsafe { root.DeleteTask(&BSTR::from(UPDATE_TASK_NAME), 0) } {
+    match unsafe { root.DeleteTask(&BSTR::from(name), 0) } {
         Err(e) if !is_not_found(&e) => Err(e),
         _ => Ok(()),
     }
@@ -177,22 +178,12 @@ impl Drop for BstrVariant {
     }
 }
 
-fn register_update_task(root: &ITaskFolder, user_sid: &str, exe: &str) -> windows::core::Result<()> {
-    let sddl = BstrVariant::new(&update_task_sddl(user_sid));
+/// 매번 덮어쓴다(TASK_CREATE_OR_UPDATE) — 사용자 · 암호는 비워 XML 의 주체를 쓴다.
+pub(crate) fn register_scheduled_task(root: &ITaskFolder, name: &str, xml: &str, logon_type: TASK_LOGON_TYPE, sddl: &str) -> windows::core::Result<()> {
+    let sddl = BstrVariant::new(sddl);
     let empty = VARIANT::default();
-    // SAFETY: 유효한 폴더 인터페이스, 인자 BSTR · VARIANT 는 호출 동안 산다. 사용자 · 암호는 비워 XML 의 주체를 쓴다.
-    unsafe {
-        root.RegisterTask(
-            &BSTR::from(UPDATE_TASK_NAME),
-            &BSTR::from(update_task_xml(user_sid, exe)),
-            TASK_CREATE_OR_UPDATE.0,
-            &empty,
-            &empty,
-            TASK_LOGON_INTERACTIVE_TOKEN,
-            &sddl.0,
-        )
-    }
-    .map(|_| ())
+    // SAFETY: 유효한 폴더 인터페이스, 인자 BSTR · VARIANT 는 호출 동안 산다.
+    unsafe { root.RegisterTask(&BSTR::from(name), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &empty, &empty, logon_type, &sddl.0) }.map(|_| ())
 }
 
 fn current_user_sid() -> Option<String> {
@@ -248,7 +239,7 @@ fn register_update_task_as_admin() -> i32 {
         .filter(|p| exe_path_is_task_safe(p));
     let Some(exe) = exe else {
         // K10: 사용자가 쓸 수 있는 곳의 exe 를 관리자 권한으로 띄우는 작업은 두지 않는다 — 옛 등록이 남아 있으면 지운다.
-        return match delete_update_task(&root) {
+        return match delete_scheduled_task(&root, UPDATE_TASK_NAME) {
             Ok(()) => 0,
             Err(_) => EXIT_DELETE_FAILED,
         };
@@ -256,7 +247,7 @@ fn register_update_task_as_admin() -> i32 {
     let Some(sid) = current_user_sid() else { return EXIT_USER_SID_UNREADABLE };
     // 설치할 때마다 다시 등록한다. "내용이 같으면 건너뛰기"는 두지 않는다 — COM 은 주체를 SID 가 아니라 계정 이름으로
     // 돌려줘 비교가 늘 어긋났고(A9), 조용한 업데이트 중 이 훅이 불릴 때 작업 인스턴스는 이미 끝나 있다(A8). 2026-12-08 Win11 실기.
-    match register_update_task(&root, &sid, &exe) {
+    match register_scheduled_task(&root, UPDATE_TASK_NAME, &update_task_xml(&sid, &exe), TASK_LOGON_INTERACTIVE_TOKEN, &update_task_sddl(&sid)) {
         Ok(()) => 0,
         Err(_) => EXIT_REGISTER_FAILED,
     }

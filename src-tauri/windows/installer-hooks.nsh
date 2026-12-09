@@ -41,6 +41,10 @@
   ; 실패해도 설치는 계속한다 — 등록이 안 되면 업데이트가 권한 창 경로로 갈 뿐이다.
   nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --gpv-register-update-task'
   Pop $0
+  ; 원격 데스크톱의 권한 입력 중계(SYSTEM 예약 작업 "Gitpervisor Remote Input", DOCS/remote-desktop-design.md 부록 D-6)를 등록한다.
+  ; 매번 덮어쓴다. 실패해도 설치는 계속한다 — 등록이 안 되면 원격 조작이 승격 창에 닿지 않을 뿐이다.
+  nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --gpv-register-remote-input-task'
+  Pop $0
 !macroend
 
 ; 설치 폴더를 지우기 전(템플릿의 Section Uninstall 맨 앞)에 예약 작업과 그 사본 폴더를 거둔다 — 제거 프로그램의 RMDir "$INSTDIR" 는
@@ -49,6 +53,8 @@
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
     nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "Gitpervisor Update" /F'
+    Pop $0
+    nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "Gitpervisor Remote Input" /F'
     Pop $0
     RMDir /r "$INSTDIR\update-staging"
   ${EndIf}

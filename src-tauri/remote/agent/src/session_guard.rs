@@ -292,6 +292,11 @@ impl SessionGuard {
     fn note_control_reach(&mut self, observed: DesktopControlReach) {
         let Some(session) = &mut self.active else { return };
         if let Some(kind) = session.control_reach.observe(observed, session.permission) {
+            if kind == RemoteHostNoticeKind::ElevatedWindow {
+                if let Some(evidence) = self.backend.elevated_window_evidence() {
+                    agent_log!("telling the viewer an elevated window is in front: {evidence}");
+                }
+            }
             self.send_notice(kind);
         }
     }
