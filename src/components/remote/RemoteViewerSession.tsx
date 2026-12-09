@@ -94,6 +94,7 @@ export function RemoteViewerSession({
   const controlConnected = link.phase === "connected" && link.permission === "control";
   const clipboardVisible = selected && !windowHidden;
   const filesAvailability = remoteViewerFilesAvailability(link);
+  const canLock = controlConnected && link.canLock;
 
   const linkPhaseRef = useRef(link.phase);
   useEffect(() => {
@@ -468,6 +469,26 @@ export function RemoteViewerSession({
                 ? {
                     availability: filesAvailability,
                     onOpen: () => void enqueueRemoteViewerCommand("open_files", () => ipc.remoteViewerOpenFiles(sessionId)),
+                  }
+                : undefined
+            }
+            lock={
+              canLock
+                ? {
+                    lockOnEnd: view.lockOnEnd,
+                    onLockNow: () => void enqueueRemoteViewerCommand("lock_host", () => ipc.remoteViewerLockHost(sessionId)),
+                    onToggleLockOnEnd: () => {
+                      const on = !view.lockOnEnd;
+                      // 먼저 그린다. 켜기를 보내지 못하면 끈다 — 켜졌다고 보이는데 원격 PC 는 모르는 일이 없게. 끄기가 실패하면 원격 PC 가
+                      // 그래도 잠근다(더 안전한 쪽)라 두고, 그 사이 다시 접속했어도 새 상태를 켜 버리지 않는다
+                      setView((v) => ({ ...v, lockOnEnd: on }));
+                      void enqueueRemoteViewerCommand("lock_on_end", () =>
+                        ipc.remoteViewerLockOnEnd(sessionId, on).catch((e: unknown) => {
+                          if (on) setView((v) => ({ ...v, lockOnEnd: false }));
+                          throw e;
+                        }),
+                      );
+                    },
                   }
                 : undefined
             }

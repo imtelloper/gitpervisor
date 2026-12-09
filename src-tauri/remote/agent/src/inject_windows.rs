@@ -11,14 +11,14 @@
 
 use std::time::{Duration, Instant};
 
-use gpv_remote_core::keymap::{host_injects_key_repeat, windows_scancode_for_key_code};
+use gpv_remote_core::keymap::{host_injects_key_repeat, input_batch_has_lock_state, lock_keys_to_toggle, windows_scancode_for_key_code, LockKeyStates};
 use gpv_remote_core::pointer::{windows_absolute_from_normalized, DesktopPixelRect};
 use gpv_remote_core::wire::{RemoteInputEvent, RemoteOs};
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+    GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_HANGUL, VK_PAUSE, VK_RCONTROL,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CAPITAL, VK_HANGUL, VK_NUMLOCK, VK_PAUSE, VK_RCONTROL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON, XBUTTON1, XBUTTON2};
 
@@ -84,12 +84,22 @@ fn windows_mouse_button_flags(button: u8, down: bool, primary_button_is_right: b
     })
 }
 
-/// 이벤트 하나를 INPUT 0~2개로 바꿔 `inputs` 에 잇는다. false = 바꿀 수 없어 버렸다(표에 없는 키 · 모르는 버튼 · 모르는 종류 ·
-/// 기준 디스플레이가 없는 이동).
-fn push_windows_inputs_for_event(event: &RemoteInputEvent, pointer: Option<&WindowsPointerTarget>, primary_button_is_right: bool, inputs: &mut Vec<WindowsInjectedInput>) -> bool {
+/// 이벤트 하나를 INPUT 0~4개로 바꿔 `inputs` 에 잇는다. false = 바꿀 수 없어 버렸다(표에 없는 키 · 모르는 버튼 · 모르는 종류 ·
+/// 기준 디스플레이가 없는 이동). `host_locks` = 묶음 앞에서 읽은 호스트의 Lock 켜짐(묶음에 `LockState` 가 있을 때만) — 이 묶음에서
+/// 넣은 Lock 키 누름을 따라 고친다.
+fn push_windows_inputs_for_event(
+    event: &RemoteInputEvent,
+    pointer: Option<&WindowsPointerTarget>,
+    primary_button_is_right: bool,
+    host_locks: &mut Option<LockKeyStates>,
+    inputs: &mut Vec<WindowsInjectedInput>,
+) -> bool {
     let mouse = |flags, mouse_data| WindowsInjectedInput::Mouse { dx: 0, dy: 0, mouse_data, flags };
     match event {
         RemoteInputEvent::Key { code, down, repeat } => {
+            if let Some(locks) = host_locks {
+                locks.note_injected_key(code, *down, *repeat);
+            }
             // Pause 는 가상 키로 넣는다 — 실제 키는 E1 1D 45 를 내는데 `SendInput` 의 스캔코드로는 E1 접두를 못 실어서 core 는
             // 스캔코드를 주지 않는다(`windows_scancode_for_key_code`). 반복은 다른 키와 같이 그대로 넣는다(Windows 는 넣은 키가
             // 스스로 반복되지 않는다). Ctrl+Pause 는 실제 키보드처럼 VK_CANCEL 이 되지 않고 Ctrl + VK_PAUSE 로 간다(설계서 Q41).
@@ -148,9 +158,27 @@ fn push_windows_inputs_for_event(event: &RemoteInputEvent, pointer: Option<&Wind
             inputs.push(WindowsInjectedInput::VirtualKey { virtual_key: VK_HANGUL, scancode, extended, up: false });
             inputs.push(WindowsInjectedInput::VirtualKey { virtual_key: VK_HANGUL, scancode, extended, up: true });
         }
+        RemoteInputEvent::LockState { caps, num } => {
+            let Some(host) = *host_locks else { return false };
+            // 다른 키와 같은 스캔코드 경로로 누르고 뗀다 — 권한 입력 중계가 붙어 있으면 그 묶음째 중계가 넣는다. 누름 · 뗌이 한 묶음에
+            // 들어가 눌린 키 장부에 남을 것이 없다.
+            for code in lock_keys_to_toggle(host, LockKeyStates { caps: *caps, num: *num }) {
+                for down in [true, false] {
+                    push_windows_inputs_for_event(&RemoteInputEvent::Key { code: code.into(), down, repeat: false }, pointer, primary_button_is_right, host_locks, inputs);
+                }
+            }
+        }
         RemoteInputEvent::Unknown => return false,
     }
     true
+}
+
+/// 지금 호스트의 Caps Lock · Num Lock 켜짐(토글 비트). **실기 미실측**: 창 없는 도우미 스레드에서 이 값이 최신인지 — `GetKeyState` 는
+/// 스레드가 읽은 키 메시지만큼의 상태라고 문서가 말한다. 묵은 값이면 읽는 자리를 주입하는 프로세스(권한 중계)로 옮긴다(설계서 §8 L).
+fn windows_host_lock_keys() -> LockKeyStates {
+    // SAFETY: 인자 하나짜리 질의다.
+    let toggled = |virtual_key: u16| (unsafe { GetKeyState(i32::from(virtual_key)) } & 1) != 0;
+    LockKeyStates { caps: Some(toggled(VK_CAPITAL)), num: Some(toggled(VK_NUMLOCK)) }
 }
 
 /// 호스트 배열에서 그 가상 키를 내는 (스캔코드, E0 여부). 배열에 없거나 E0 로 실을 수 없는 스캔코드면 (0, false).
@@ -170,11 +198,15 @@ fn windows_scancode_of_prefixed(prefixed: u32) -> (u16, bool) {
 }
 
 /// (넣을 INPUT 들, 바꾸지 못해 버린 이벤트 수). 묶음 크기와 권한은 세션 가드가 먼저 걸렀다(`SessionGuard::inject`).
-fn windows_inputs_for_events(events: &[RemoteInputEvent], pointer: Option<&WindowsPointerTarget>, primary_button_is_right: bool) -> (Vec<WindowsInjectedInput>, usize) {
+fn windows_inputs_for_events(events: &[RemoteInputEvent], pointer: Option<&WindowsPointerTarget>, primary_button_is_right: bool, mut host_locks: Option<LockKeyStates>) -> (Vec<WindowsInjectedInput>, usize) {
     let mut inputs = Vec::with_capacity(events.len());
-    let not_converted = events.iter().filter(|event| !push_windows_inputs_for_event(event, pointer, primary_button_is_right, &mut inputs)).count();
+    let not_converted = events.iter().filter(|event| !push_windows_inputs_for_event(event, pointer, primary_button_is_right, &mut host_locks, &mut inputs)).count();
     (inputs, not_converted)
 }
+
+/// 기록 싱크에는 키보드가 없다 — 흔한 상태(Caps 꺼짐 · Num 켜짐)로 친다.
+#[cfg(test)]
+const RECORDED_SINK_HOST_LOCK_KEYS: LockKeyStates = LockKeyStates { caps: Some(false), num: Some(true) };
 
 fn win32_input(input: &WindowsInjectedInput) -> INPUT {
     match *input {
@@ -305,7 +337,12 @@ impl WindowsInputInjector {
             #[cfg(test)]
             WindowsInputSink::Recorded(_) => false,
         };
-        let (inputs, not_converted) = windows_inputs_for_events(events, self.pointer.as_ref(), primary_button_is_right);
+        let host_locks = input_batch_has_lock_state(events).then(|| match &self.sink {
+            WindowsInputSink::SendInput => windows_host_lock_keys(),
+            #[cfg(test)]
+            WindowsInputSink::Recorded(_) => RECORDED_SINK_HOST_LOCK_KEYS,
+        });
+        let (inputs, not_converted) = windows_inputs_for_events(events, self.pointer.as_ref(), primary_button_is_right, host_locks);
         let outcome = match &self.sink {
             WindowsInputSink::SendInput => {
                 let win32_inputs: Vec<INPUT> = inputs.iter().map(win32_input).collect();
@@ -347,7 +384,7 @@ mod tests {
     }
 
     fn convert(events: &[RemoteInputEvent], pointer: Option<&WindowsPointerTarget>) -> (Vec<WindowsInjectedInput>, usize) {
-        windows_inputs_for_events(events, pointer, false)
+        windows_inputs_for_events(events, pointer, false, None)
     }
 
     fn moved_to(x: u16, y: u16, pointer: &WindowsPointerTarget) -> (i32, i32) {
@@ -406,6 +443,42 @@ mod tests {
         let release = unsafe { win32_input(&WindowsInjectedInput::VirtualKey { virtual_key: 0x15, scancode: 0x38, extended: true, up: true }).Anonymous.ki };
         // SCANCODE 플래그가 붙으면 wVk 를 무시하고 배열이 스캔코드로 고른 키(한국어가 아닌 배열이면 오른쪽 Alt)가 눌린다
         assert_eq!((release.wVk, release.wScan, release.dwFlags), (0x15, 0x38, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
+    }
+
+    fn scancode_press(scancode: u16) -> [WindowsInjectedInput; 2] {
+        [WindowsInjectedInput::Key { scancode, flags: KEYEVENTF_SCANCODE }, WindowsInjectedInput::Key { scancode, flags: KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP }]
+    }
+
+    #[test]
+    fn lock_state_presses_only_the_lock_keys_that_differ_from_the_host() {
+        const CAPS_LOCK: u16 = 0x3a;
+        const NUM_LOCK: u16 = 0x45;
+        let lock = |caps, num| RemoteInputEvent::LockState { caps, num };
+        let host = |caps, num| Some(LockKeyStates { caps: Some(caps), num: Some(num) });
+        let convert_with = |events: &[RemoteInputEvent], host_locks| windows_inputs_for_events(events, None, false, host_locks);
+        // 같으면 누르지 않는다 — 버린 것도 아니다
+        assert_eq!(convert_with(&[lock(Some(false), Some(true))], host(false, true)), (Vec::new(), 0));
+        assert_eq!(convert_with(&[lock(Some(true), Some(true))], host(false, true)), (scancode_press(CAPS_LOCK).to_vec(), 0));
+        assert_eq!(convert_with(&[lock(Some(true), Some(false))], host(false, true)), ([scancode_press(CAPS_LOCK), scancode_press(NUM_LOCK)].concat(), 0));
+        // 지운 칸(None)은 맞추지 않는다
+        assert_eq!(convert_with(&[lock(None, Some(true))], host(true, true)), (Vec::new(), 0));
+        // 같은 묶음에서 앞서 넣은 Caps Lock 누름이 읽은 값을 뒤집는다 — 맞추기가 한 번 더 누르지 않는다
+        let (inputs, _) = convert_with(&[key("CapsLock", true), key("CapsLock", false), lock(Some(true), Some(true)), lock(Some(false), Some(true))], host(false, true));
+        assert_eq!(inputs, [scancode_press(CAPS_LOCK), scancode_press(CAPS_LOCK)].concat(), "the second LockState flips it back once");
+        // 호스트 상태를 읽지 않은 묶음(있을 수 없지만)은 버리고 센다
+        assert_eq!(convert_with(&[lock(Some(true), Some(true))], None), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn the_injector_reads_the_host_lock_keys_and_aligns_them_before_the_key() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let take_recorded = || std::mem::take(&mut *recorded.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut injector = WindowsInputInjector::recording(Arc::clone(&recorded));
+        // 기록 싱크의 호스트는 Caps 꺼짐 · Num 켜짐이다
+        injector.inject(&[RemoteInputEvent::LockState { caps: Some(true), num: Some(true) }, key("KeyA", true)]);
+        assert_eq!(take_recorded(), [scancode_press(0x3a).as_slice(), &[WindowsInjectedInput::Key { scancode: 0x1e, flags: KEYEVENTF_SCANCODE }]].concat());
+        injector.inject(&[RemoteInputEvent::LockState { caps: Some(false), num: Some(true) }, key("KeyA", false)]);
+        assert_eq!(take_recorded(), [WindowsInjectedInput::Key { scancode: 0x1e, flags: KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP }]);
     }
 
     #[test]
@@ -487,7 +560,7 @@ mod tests {
 
     #[test]
     fn dom_buttons_map_to_the_five_windows_buttons() {
-        let button = |n, down, primary_button_is_right| match windows_inputs_for_events(&[RemoteInputEvent::Button { n, down }], None, primary_button_is_right).0[..] {
+        let button = |n, down, primary_button_is_right| match windows_inputs_for_events(&[RemoteInputEvent::Button { n, down }], None, primary_button_is_right, None).0[..] {
             [WindowsInjectedInput::Mouse { dx: 0, dy: 0, mouse_data, flags }] => Some((flags, mouse_data)),
             [] => None,
             ref other => panic!("button {n} became {other:?}"),

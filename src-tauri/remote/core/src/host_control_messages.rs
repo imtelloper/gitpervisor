@@ -204,6 +204,10 @@ pub enum RemoteAuditEvent {
         duration_ms: u64,
         reason: RemoteSessionEndReason,
         path: Option<RemoteConnectionPath>,
+        /// 세션 끝 정리에서 도우미가 데스크톱을 잠갔고 잠긴 것을 확인했다("끝나면 잠그기", session-6). false 면 싣지 않는다 — 이 필드 전의 줄도
+        /// false 로 읽힌다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        locked: bool,
     },
     /// 호스트가 세션 도중 보기 전용으로 낮췄다(session-7). 이 뒤의 `SessionEnded.permission` 은 `View` 다.
     SessionDowngraded { name: String, viewer_id: String },
@@ -423,8 +427,22 @@ mod tests {
                     duration_ms: 61_000,
                     reason: RemoteSessionEndReason::CaptureFailed,
                     path: None,
+                    locked: false,
                 },
                 r#"{"atMs":5,"kind":"sessionEnded","name":"desk","viewerId":"gpv-rv1:AA","permission":"view","durationMs":61000,"reason":"captureFailed","path":null}"#,
+            ),
+            // 끝날 때 잠갔으면 싣는다(session-6) — 이 필드 전의 줄은 위처럼 없어서 false 로 읽힌다
+            (
+                RemoteAuditEvent::SessionEnded {
+                    name: "desk".into(),
+                    viewer_id: "gpv-rv1:AA".into(),
+                    permission: RemotePermission::Control,
+                    duration_ms: 1_000,
+                    reason: RemoteSessionEndReason::ConnectionLost,
+                    path: None,
+                    locked: true,
+                },
+                r#"{"atMs":5,"kind":"sessionEnded","name":"desk","viewerId":"gpv-rv1:AA","permission":"control","durationMs":1000,"reason":"connectionLost","path":null,"locked":true}"#,
             ),
             (
                 RemoteAuditEvent::SessionDowngraded { name: "desk".into(), viewer_id: "gpv-rv1:AA".into() },

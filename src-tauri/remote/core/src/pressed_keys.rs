@@ -33,8 +33,8 @@ impl PressedKeyLedger {
                     self.mouse_buttons.push(*n);
                 }
             }
-            // HangulToggle 은 누름과 뗌을 한 번에 넣는다 — 눌린 채 남을 것이 없다
-            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::HangulToggle | RemoteInputEvent::Unknown => {}
+            // HangulToggle · LockState 는 도우미가 누름과 뗌을 한 묶음에 넣는다 — 눌린 채 남을 것이 없다
+            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::HangulToggle | RemoteInputEvent::LockState { .. } | RemoteInputEvent::Unknown => {}
         }
     }
 
@@ -63,6 +63,8 @@ mod tests {
         ledger.observe(&key("KeyA", false));
         ledger.observe(&RemoteInputEvent::Button { n: 0, down: true });
         ledger.observe(&RemoteInputEvent::Move { x: 10, y: 10 });
+        // Lock 맞추기의 누름 · 뗌은 도우미가 한 묶음으로 넣는다 — 세션 끝에 뗄 것으로 남지 않는다
+        ledger.observe(&RemoteInputEvent::LockState { caps: Some(true), num: Some(true) });
         let released = ledger.release_all();
         assert!(released == [RemoteInputEvent::Button { n: 0, down: false }, key("ShiftLeft", false), key("ControlLeft", false)]);
         // 한 번 뗀 것은 다시 떼지 않는다(세션 종료와 링크 끊김이 겹쳐 두 번 불려도)

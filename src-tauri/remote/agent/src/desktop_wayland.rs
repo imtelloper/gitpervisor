@@ -223,6 +223,20 @@ impl WaylandDesktop {
     pub(crate) fn host_stopped_sharing(&self) -> bool {
         self.refused_by_host || self.session.as_ref().is_some_and(|session| session.is_closed())
     }
+
+    /// 뷰어의 [잠그기] · "끝나면 잠그기"(설계서 §8-K) — 포털에는 잠그는 길이 없어 X11 과 같이 logind 로 잠근다. 테스트 백엔드는 잠그지 않는다.
+    pub(crate) fn lock_desktop(&mut self) {
+        if self.opens_portal {
+            crate::desktop_lock::lock_linux_session();
+        } else {
+            agent_log!("the desktop was not locked: the test backend never locks this session");
+        }
+    }
+
+    pub(crate) fn desktop_is_locked(&mut self) -> bool {
+        self.opens_portal
+            && crate::desktop_lock::desktop_locked_within(crate::desktop_lock::DESKTOP_LOCK_CONFIRM_TIMEOUT, crate::desktop_lock::linux_session_is_locked, std::thread::sleep)
+    }
 }
 
 #[cfg(test)]

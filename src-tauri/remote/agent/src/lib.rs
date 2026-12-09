@@ -49,6 +49,7 @@ mod control_reach;
 #[cfg(windows)]
 mod control_reach_windows;
 mod desktop_backend;
+mod desktop_lock;
 #[cfg(target_os = "macos")]
 mod desktop_macos;
 #[cfg(target_os = "linux")]
@@ -319,7 +320,8 @@ struct NetInputBacklog {
 }
 
 /// 세션의 끝이 대기열 뒤에 와 있으면 하지 않고 넘기는 일인가. 끝나는 세션의 화면을 다시 잡거나 입력을 더 넣을 이유가 없고,
-/// 눌린 키와 돌던 캡쳐는 종료 정리가 거둔다. `SessionStart` 는 넘기지 않는다 — 끝 뒤에 올 다음 세션의 것이다.
+/// 눌린 키와 돌던 캡쳐는 종료 정리가 거둔다. `SessionStart` 는 넘기지 않는다 — 끝 뒤에 올 다음 세션의 것이다. 잠그기 둘도 넘기지
+/// 않는다 — 뷰어가 청한 잠금이 바로 뒤의 끝(망 끊김 · net 죽음 포함)에 밀려 사라지면 자리를 비운 PC 가 열린 채 남는다.
 fn net_message_yields_to_session_end(message: &NetToAgentMessage) -> bool {
     match message {
         NetToAgentMessage::CaptureStart { .. }
@@ -328,7 +330,7 @@ fn net_message_yields_to_session_end(message: &NetToAgentMessage) -> bool {
         | NetToAgentMessage::ReleaseAll
         | NetToAgentMessage::Unlock
         | NetToAgentMessage::ClipboardText { .. } => true,
-        NetToAgentMessage::SessionStart { .. } | NetToAgentMessage::SessionEnd { .. } => false,
+        NetToAgentMessage::SessionStart { .. } | NetToAgentMessage::SessionEnd { .. } | NetToAgentMessage::LockDesktop | NetToAgentMessage::LockOnEnd { .. } => false,
     }
 }
 
@@ -752,6 +754,8 @@ mod tests {
         assert_eq!(
             written,
             [
+                // 잠글 길이 없는 백엔드 — 뷰어는 [잠그기]를 그리지 않는다
+                WrittenNetFrame::Message(AgentToNetMessage::LockSupport { can_lock: false }),
                 WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: Vec::new(), capture_display_id: None }),
                 notice(RemoteHostNoticeKind::NoDisplay),
                 notice(RemoteHostNoticeKind::NoDisplay),
@@ -808,6 +812,7 @@ mod tests {
         assert_eq!(
             written,
             [
+                WrittenNetFrame::Message(AgentToNetMessage::LockSupport { can_lock: true }),
                 WrittenNetFrame::Message(AgentToNetMessage::Displays {
                     displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }],
                     capture_display_id: None,
@@ -922,8 +927,43 @@ mod tests {
         );
         let displays = || WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }], capture_display_id: None });
         let ended = |reason| WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason });
+        let lock_support = || WrittenNetFrame::Message(AgentToNetMessage::LockSupport { can_lock: true });
         // CaptureStart 가 돌았으면 CaptureExited 가 끼어 있다
-        assert_eq!(written_net_frames(&written), [displays(), ended(RemoteSessionEndReason::ViewerLeft), displays(), ended(RemoteSessionEndReason::ConnectionLost)]);
+        assert_eq!(
+            written_net_frames(&written),
+            [lock_support(), displays(), ended(RemoteSessionEndReason::ViewerLeft), lock_support(), displays(), ended(RemoteSessionEndReason::ConnectionLost)]
+        );
+    }
+
+    /// "끝나면 잠그기"와 [잠그기]는 대기열 뒤의 끝에 밀려 사라지지 않는다 — 망이 끊겨 net 이 닫은 링크(대기열 전체가 비키는 경우)여도 잠근다.
+    #[cfg(feature = "fake-agent")]
+    #[test]
+    fn lock_requests_queued_ahead_of_a_session_end_are_not_skipped() {
+        use serde_json::json;
+        let input_log = TempFakeInputLog::new("lock-overtakes-nothing");
+        let (net, written) = memory_net_writer();
+        let capture = CaptureSupervisor::spawn_thread(net.clone(), || false, |_| {}).unwrap();
+        let mut guard = SessionGuard::new(fake_backend(&input_log), capture, None, net);
+        guard.on_net_message(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false });
+        let (events, incoming) = mpsc::channel();
+        for message in [NetToAgentMessage::LockDesktop, NetToAgentMessage::LockOnEnd { on: true }, NetToAgentMessage::Inject { events: Redacted::new(vec![key("KeyA", true)]) }] {
+            events.send(AgentLoopEvent::FromNet(message)).unwrap();
+        }
+        events.send(AgentLoopEvent::NetLinkClosed(NetLinkClose::Eof)).unwrap();
+        // 읽기 스레드가 링크 닫힘을 봤다 — 대기열의 일은 전부 세션 정리 앞에서 비킨다(잠그기 둘만 빼고)
+        let backlog = NetInputBacklog::default();
+        backlog.last_session_end_at.store(usize::MAX, Ordering::SeqCst);
+        assert_eq!(run_agent_event_loop(&mut guard, &incoming, &backlog), AGENT_EXIT_OK);
+        assert_eq!(
+            input_log.lines()[1..],
+            [
+                json!({ "marker": "lockRequested" }),
+                json!({ "marker": "releaseAll", "released": [] }),
+                json!({ "marker": "sessionEnd", "reason": "connectionLost" }),
+                json!({ "marker": "lockRequested" }),
+            ]
+        );
+        assert_eq!(written_net_frames(&written).last(), Some(&WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::ConnectionLost })));
     }
 
     /// 주 루프가 세션 동안 스스로 깨어나 입력이 닿는지 잰다 — 이벤트가 없을 때도, 입력이 끊이지 않고 올 때도.

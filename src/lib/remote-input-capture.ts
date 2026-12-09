@@ -156,6 +156,28 @@ export function remoteKeyCodeIsSendable(code: string): boolean {
   return code !== "" && code !== "Unidentified";
 }
 
+/** 뷰어 키보드의 Lock 켜짐 — `KeyboardEvent.getModifierState`. */
+export interface RemoteLockState {
+  caps: boolean;
+  num: boolean;
+}
+
+/**
+ * 이 키 이벤트 **앞에** `lockState` 로 보낼 켜짐(설계서 rustdesk-adoption §8 L) — 보낼 것이 없으면 null. Lock 키가 아닌 키의 keydown
+ * 에서만 읽고, 마지막에 보낸 값과 다를 때만 보낸다(`lastSent` null = 이 수집에서 아직 보낸 적 없음). Lock 키 자신의 이벤트에서는
+ * 읽지 않는다 — 그 키는 그대로 건너가 원격을 뒤집으므로 켜짐까지 같이 보내면 두 번 뒤집힌다. 원격의 지금 상태와 맞는지는 호스트가 본다.
+ */
+export function remoteLockStateBeforeKey(
+  code: string,
+  down: boolean,
+  now: RemoteLockState,
+  lastSent: RemoteLockState | null,
+): RemoteLockState | null {
+  if (!down || code === "CapsLock" || code === "NumLock") return null;
+  if (lastSent && lastSent.caps === now.caps && lastSent.num === now.num) return null;
+  return now;
+}
+
 /** 대기열에 더한다. 연달아 온 이동은 마지막 것만 남긴다 — 버튼·키 사이의 순서는 그대로다. */
 export function appendRemoteInputEvent(queue: RemoteInputEvent[], event: RemoteInputEvent): void {
   if (event.t === "move" && queue.length > 0 && queue[queue.length - 1].t === "move") {
@@ -199,6 +221,9 @@ export function attachRemoteInputCapture(
   // 이 창이 누름을 보내고 아직 뗌을 보내지 않은 수식키(remoteModifierWrap 이 본다).
   const heldModifierCodes = new Set<string>();
   let wheelRemainder: RemoteWheelRemainder = { x: 0, y: 0 };
+  // 마지막으로 보낸 Lock 켜짐(remoteLockStateBeforeKey). 수집을 다시 걸면(재접속 · 화면 재개) 새 값으로 시작하고, blur · 보내기 실패
+  // (dropUnsentAndRelease)에서도 지운다 — 포커스가 없는 동안 원격 사용자가 Lock 키를 눌렀을 수 있다.
+  let lastSentLock: RemoteLockState | null = null;
   let releasePending = false;
   let frameRequest = 0;
   // 앞 묶음이 끝난 뒤에 다음 것을 보낸다 — Rust 의 async 커맨드는 호출 순서대로 돈다는 보장이 없어서,
@@ -214,6 +239,8 @@ export function attachRemoteInputCapture(
     heldButtons.clear();
     heldModifierCodes.clear();
     wheelRemainder = { x: 0, y: 0 };
+    // 버린 묶음에 lockState 가 들었을 수 있다 — 다음 키에서 다시 보낸다.
+    lastSentLock = null;
     releasePending = true;
   };
 
@@ -303,6 +330,17 @@ export function attachRemoteInputCapture(
       else heldModifierCodes.delete(e.code);
     }
     if (down && !e.repeat) hooks.onUserInput(performance.now());
+    const lock = remoteLockStateBeforeKey(
+      e.code,
+      down,
+      { caps: e.getModifierState("CapsLock"), num: e.getModifierState("NumLock") },
+      lastSentLock,
+    );
+    if (lock) {
+      lastSentLock = lock;
+      // 키와 같은 묶음으로 나가게 대기열에만 넣는다 — 아래 enqueue 가 보낸다.
+      appendRemoteInputEvent(queue, { t: "lockState", caps: lock.caps, num: lock.num });
+    }
     enqueue({ t: "key", code: e.code, down, repeat: down && e.repeat });
   };
 

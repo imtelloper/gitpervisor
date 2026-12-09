@@ -37,6 +37,8 @@ export type RemoteViewerLinkView =
       files: boolean;
       /** 승인 창 없이 선 세션 — 망 단절 뒤 스스로 다시 접속하는 근거(`remote-viewer-reconnect.ts`). */
       autoApproved: boolean;
+      /** 원격 PC 를 잠글 수 있는 제어 세션 — [잠그기] · "끝나면 잠그기"를 그린다(원격 도입 설계서 §8-K). */
+      canLock: boolean;
     }
   | { phase: "disconnected"; reason: RemoteViewerEndReason };
 
@@ -55,6 +57,8 @@ export interface RemoteViewerSessionView {
   displayId: number | null;
   /** 원격 PC 가 세션 도중 보기 전용으로 낮췄다는 알림 줄 — 닫으면 false(권한은 그대로 보기다). */
   loweredToViewNotice: boolean;
+  /** "끝나면 잠그기" — 접속 한 번짜리(기본 끔, 저장하지 않는다). 다시 접속하면 새 상태로 꺼진 채 시작한다 — 원격 PC 도 새 세션은 꺼져 있다. */
+  lockOnEnd: boolean;
 }
 
 export const REMOTE_VIEWER_SESSION_START: RemoteViewerSessionView = {
@@ -66,6 +70,7 @@ export const REMOTE_VIEWER_SESSION_START: RemoteViewerSessionView = {
   notices: [],
   displayId: null,
   loweredToViewNotice: false,
+  lockOnEnd: false,
 };
 
 /** 호스트의 "입력이 닿는가" 상태 하나를 나타내는 종류들 — 새것이 오면 옛것은 이미 지난 상태다. */
@@ -145,6 +150,8 @@ export function applyRemoteViewerLinkMessage(
               files: state.files === true,
               // 옛 호스트 · 옛 뷰어 net 은 싣지 않는다 — 없으면 자동 재접속 없음(지금 동작)
               autoApproved: state.autoApproved === true,
+              // 옛 호스트 · 잠글 길이 없는 원격 PC · 보기 전용 세션은 false(뷰어 net 이 이미 걸렀다) — 버튼을 그리지 않는다
+              canLock: state.canLock === true,
             },
             notices: state.notices.reduce(upsertRemoteHostNotice, view.notices),
             encoderFallback: remoteEncoderFallbackOf(state.notices, view.encoderFallback),
@@ -191,7 +198,8 @@ export function applyRemoteViewerLinkMessage(
       // 낮추는 것만 받는다(올리는 길은 없다). 파일 버튼이 꺼지고 입력 수집이 풀린다 — 막는 것은 호스트 · 뷰어 net 이 이미 했다.
       // 자동 재접속도 끈다: 바로 접속 기기가 끊긴 뒤 다시 붙으면 호스트가 제어로 다시 승인해 낮춘 것이 되돌아간다.
       if (view.link.phase !== "connected" || view.link.permission !== "control" || message.permission !== "view") return view;
-      return { ...view, link: { ...view.link, permission: "view", files: false, autoApproved: false }, loweredToViewNotice: true };
+      // [잠그기] · "끝나면 잠그기"도 내린다 — 원격 PC 가 이 세션의 잠그기를 버린다. 낮추기 전에 켠 "끝나면 잠그기"는 원격 PC 에 남는다.
+      return { ...view, link: { ...view.link, permission: "view", files: false, autoApproved: false, canLock: false }, loweredToViewNotice: true };
     default:
       void (message satisfies never);
       return view;

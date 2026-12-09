@@ -3,7 +3,7 @@
 // 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
 // 최대화 · 전체 화면뿐이다(capabilities/remote-viewer.json).
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Languages, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Unplug, X, ZoomIn } from "lucide-react";
+import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Languages, Lock, LockOpen, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Unplug, X, ZoomIn } from "lucide-react";
 import { type Ref, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -241,6 +241,7 @@ export function RemoteViewerSessionControls({
   cursor,
   clipboardSync,
   files,
+  lock,
   onSelectDisplay,
   onDisconnect,
 }: {
@@ -261,6 +262,8 @@ export function RemoteViewerSessionControls({
   clipboardSync?: { enabled: boolean; onToggle: () => void };
   /** 파일 창 열기 — 접속해 있을 때만 준다. `ready` 가 아니면 이유를 툴팁에 단 비활성 버튼이다. */
   files?: { availability: RemoteViewerFilesAvailability; onOpen: () => void };
+  /** [잠그기] · "끝나면 잠그기" — 원격 PC 를 잠글 수 있는 제어 세션에만 준다(§8-K). */
+  lock?: { lockOnEnd: boolean; onLockNow: () => void; onToggleLockOnEnd: () => void };
   onSelectDisplay: (displayId: number) => void;
   onDisconnect: () => void;
 }) {
@@ -489,6 +492,32 @@ export function RemoteViewerSessionControls({
               <FolderOpen size={12} aria-hidden />
               {t.files}
             </button>
+          )}
+          {lock && (
+            <>
+              <button
+                data-gpv="remote-viewer-lock-now"
+                title={t.lockNowTitle}
+                // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={lock.onLockNow}
+                className={remoteViewerToolBtnCls}
+              >
+                <Lock size={12} aria-hidden />
+                {t.lockNow}
+              </button>
+              <button
+                data-gpv="remote-viewer-lock-on-end"
+                aria-pressed={lock.lockOnEnd}
+                title={lock.lockOnEnd ? t.lockOnEndOnTitle : t.lockOnEndOffTitle}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={lock.onToggleLockOnEnd}
+                className={lock.lockOnEnd ? `${remoteViewerToolBtnBaseCls} bg-accent/15 text-accent hover:bg-accent/25` : remoteViewerToolBtnCls}
+              >
+                {lock.lockOnEnd ? <Lock size={12} aria-hidden /> : <LockOpen size={12} aria-hidden />}
+                {t.lockOnEnd}
+              </button>
+            </>
           )}
           {onToggleHangul && (
             <button

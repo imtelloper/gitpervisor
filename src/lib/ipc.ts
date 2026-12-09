@@ -3709,6 +3709,10 @@ export const ipc = {
   remoteViewerResume: (sessionId: number) => callMutating<void>("remote_viewer_resume", { sessionId }),
   remoteViewerSelectDisplay: (sessionId: number, displayId: number) =>
     callMutating<void>("remote_viewer_select_display", { sessionId, displayId }),
+  /** 그 탭의 원격 PC 를 지금 잠근다(§8-K) — 제어 세션만 지나간다. */
+  remoteViewerLockHost: (sessionId: number) => callMutating<void>("remote_viewer_lock_host", { sessionId }),
+  /** "끝나면 잠그기" — 켜 두면 세션이 어떻게 끝나든 원격 PC 가 잠긴다. */
+  remoteViewerLockOnEnd: (sessionId: number, on: boolean) => callMutating<void>("remote_viewer_lock_on_end", { sessionId, on }),
   // 그 탭의 접속만 끊는다(탭은 남는다). 접속이 없어도 오류가 아니다(이미 끊긴 뒤의 정리 호출).
   remoteViewerDisconnect: (sessionId: number) => callMutating<void>("remote_viewer_disconnect", { sessionId }),
   // 탭 닫기 = 그 접속 끊기.
@@ -4264,7 +4268,9 @@ export type RemoteInputEvent =
   /** 휠 한 칸 = 120, 부호는 DOM `WheelEvent` 와 같다(dy > 0 = 아래로). */
   | { t: "wheel"; dx: number; dy: number }
   /** 툴바의 [한/영] — 키 위치가 아니라 "호스트의 한/영을 바꿔라"(Windows 호스트는 VK_HANGUL). 옛 호스트는 버린다. */
-  | { t: "hangulToggle" };
+  | { t: "hangulToggle" }
+  /** 뷰어의 Caps Lock · Num Lock 켜짐 — Lock 키가 아닌 키의 keydown 앞에 넣는다(remote-input-capture.ts). 옛 호스트는 버린다. */
+  | { t: "lockState"; caps: boolean | null; num: boolean | null };
 
 /** 캡쳐 run 하나의 머리 — 인코더 실행 1회 = run 1개. `avcc` 는 base64. */
 export interface RemoteVideoStreamHeader {
@@ -4306,6 +4312,8 @@ export type RemoteViewerLinkState =
       files: boolean;
       /** 승인 창 없이 선 세션(호스트의 `HelloAck.autoApproved`) — 망 단절 뒤 이 창이 스스로 다시 접속하는 근거(session-2). 옛 호스트는 false. */
       autoApproved: boolean;
+      /** 원격 PC 를 잠글 수 있다(호스트의 `HelloAck.canLock` — 제어 세션만, §8-K). 옛 호스트 · 옛 뷰어 net 은 싣지 않는다. */
+      canLock?: boolean;
     }
   | { phase: "disconnected"; reason: RemoteViewerDisconnectReason };
 
@@ -4391,6 +4399,8 @@ export type RemoteAuditEntry = { atMs: number } & (
       durationMs: number;
       reason: RemoteSessionEndReason;
       path: RemoteConnectionPath | null;
+      /** 세션 끝 정리에서 이 PC 를 잠갔고 잠긴 것을 확인했다("끝나면 잠그기"). 잠그지 않았으면 싣지 않는다. */
+      locked?: boolean;
     }
   /** 세션 도중 보기 전용으로 낮췄다 — 뒤따르는 sessionEnded 의 permission 은 view 다. */
   | { kind: "sessionDowngraded"; name: string; viewerId: string }

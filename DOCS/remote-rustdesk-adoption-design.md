@@ -266,3 +266,22 @@ F · G · H · J 를 구현했다. 전부 워크트리 `remote-adopt` 에 미커
 ### 구현 순서와 분배
 
 커밋 뒤 리베이스 → K · L 을 나란히(opus 둘 — 도우미 쪽 파일이 다르다: `desktop_backend.rs` 대 `inject_*.rs`) → M(opus) → N(opus). 넷 다 `wire.rs` · `host.rs` · `host_session.rs` · `remote_viewer_link.rs` · 툴바를 같이 고치므로 M · N 은 앞 것이 끝난 뒤에 시작한다. 각 묶음은 자동 검사까지, 실기 항목은 사용자 확인을 받아 VM 에서(시험 VM 은 다른 세션과 같이 쓴다 — 쓰기 전에 묻는다).
+
+## 9. 3차 결과(2026-12-09) — K · L
+
+main c237756(권한 입력 중계 1 · 2단계) 위로 리베이스한 뒤 구현했다. 앱 화면 · 실기 · e2e 는 하지 않았다. **이 PC 를 실제로 잠그거나 Lock 키를 누르는 코드는 한 번도 실행하지 않았다.**
+
+| 묶음 | 결과 | 설계와 달라진 것 |
+|---|---|---|
+| K 잠그기 | 뷰어 툴바 [잠그기] · "끝나면 잠그기"(제어 세션 · `HelloAck.canLock`). 도우미 `desktop_lock.rs`(Windows `LockWorkStation` · Linux `loginctl` → `xdg-screensaver` · macOS `SACLockScreenImmediate`), 확인은 2초까지. 감사 기록 `SessionEnded.locked`. 허용 커맨드 17 → 19 | **`SessionEnd { lock }` 대신 `NetToAgentMessage::LockOnEnd { on }`** — 도우미가 스스로 끝내는 세션(캡처 실패 · 종료 신호 · 패닉 · net 이 죽음)에는 `SessionEnd` 가 오지 않아 끝 신호에 실으면 그 길들에서 안 잠긴다. 토글이 바뀔 때마다 도우미로 넘기고, 모든 끝이 지나는 `end_session` 하나가 잠근다. 잠글 수 있는지는 `AgentToNetMessage::LockSupport`. 낮춘(G) 뒤에도 이미 켠 "끝나면 잠그기"는 남는다 |
+| L Lock 키 | `RemoteInputEvent::LockState { caps, num }`. 뷰어는 Lock 키가 아닌 keydown 앞에만 넣고, 호스트는 다를 때만 누른다(`lock_keys_to_toggle`). Wayland 는 무시 | **같은 묶음 안의 이중 뒤집기 보정**(`note_injected_key` — [CapsLock 누름, LockState] 가 한 묶음으로 오면 두 번 뒤집힌다). X11 읽기는 `XkbGetState` 대신 `QueryPointer.mask` + `GetModifierMapping`(x11rb 의 xkb 기능을 새로 켜지 않는다). macOS 뷰어의 `num` 은 뷰어 net 이 지운다 |
+
+**검증**(전용 빌드 폴더): gpv-remote-core 92 · net 86 · agent 102(15 ignored), 통합 `relay_session` 39(1 ignored) · `remote_processes` 10, 메인 크레이트 대상 118, tsc 오류 0, `check-remote-frontend.mjs` 210.
+
+**변이 확인(K)**: 망이 끊긴 세션만 잠그지 않게 하면 `a_lock_on_end_session_is_locked_even_when_the_link_drops` 가 빨개진다(가짜 도우미 기록에 마지막 `lockRequested` 가 없다).
+
+**컴파일 미확인**: `#[cfg]` 뒤의 Linux · macOS 코드 전부(K 의 `desktop_lock.rs` linux_* · `desktop_x11/wayland/macos.rs` 잠금 함수 · `macos_sys.rs` 선언, L 의 `inject_x11.rs` · `inject_macos.rs`). Linux 교차 `cargo check` 는 openh264-sys2 의 C 빌드에서 막혔다 → Ubuntu VM 에서 빌드해야 한다.
+
+**실기로만 확인되는 것**: OS 잠금 경로 전부(Windows 11 · 10 · Server/RDP · Ubuntu Xorg · Wayland · macOS)와 2초 안 확인, 창 없는 도우미의 `GetKeyState` 토글 비트가 최신인지(묵으면 읽는 자리를 권한 중계 프로세스로), 권한 중계가 보안 데스크톱에 넣는 동안의 Lock 상태, WebView 별 `getModifierState` 값, 툴바 버튼 · 토글 모습.
+
+**Wayland 세션과 겹치는 자리**(그쪽 미커밋 — 먼저 올라가는 쪽 위로 다른 쪽이 올린다): `desktop_wayland.rs` 는 impl 끝에만 붙였다. `session_guard.rs` 의 `start_session` 에 `LockSupport` 송신 한 줄이 `displays()` 바로 **앞**에 있다(그쪽은 바로 뒤 4줄). agent `lib.rs` 에 `mod desktop_lock;` 과 match 갈래.

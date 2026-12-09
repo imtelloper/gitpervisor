@@ -208,6 +208,7 @@ function koAuditLine(entry: RemoteAuditEntry): string {
         koDuration(entry.durationMs),
         koEndReason(entry.reason),
         ...(entry.path ? [koPath(entry.path)] : []),
+        ...(entry.locked ? ["이 PC 잠금"] : []),
       ].join(" · ");
     case "sessionDowngraded":
       return `보기 전용으로 낮춤: ${entry.name}`;
@@ -245,6 +246,7 @@ function enAuditLine(entry: RemoteAuditEntry): string {
         enDuration(entry.durationMs),
         enEndReason(entry.reason),
         ...(entry.path ? [enPath(entry.path)] : []),
+        ...(entry.locked ? ["this PC locked"] : []),
       ].join(" · ");
     case "sessionDowngraded":
       return `Lowered to view only: ${entry.name}`;
@@ -764,6 +766,11 @@ const ko = {
     clipboardSyncOnTitle:
       "클립보드 공유 켜짐 — 이 창을 보고 있는 동안 복사한 텍스트가 원격 PC와 서로 오갑니다. 누르면 이 탭의 공유를 끕니다",
     clipboardSyncOffTitle: "클립보드 공유 꺼짐 — 누르면 이 탭에서 복사한 텍스트를 원격 PC와 주고받습니다",
+    lockNow: "잠그기",
+    lockNowTitle: "원격 PC를 지금 잠급니다 — 다시 쓰려면 그 PC의 암호를 입력해야 합니다",
+    lockOnEnd: "끝나면 잠그기",
+    lockOnEndOnTitle: "끝나면 잠그기 켜짐 — 이 접속이 어떻게 끝나든(망 끊김 포함) 원격 PC를 잠급니다. 누르면 끕니다",
+    lockOnEndOffTitle: "끝나면 잠그기 꺼짐 — 누르면 이 접속이 끝날 때 원격 PC를 잠급니다(이번 접속에만)",
     files: "파일",
     filesTitle: (availability: RemoteViewerFilesAvailability) => {
       switch (availability) {
@@ -1052,6 +1059,11 @@ export const remoteText = defineText(ko, {
       clipboardSyncOnTitle:
         "Clipboard sharing on — text you copy while this window is in front goes both ways with the remote PC. Click to turn it off for this tab",
       clipboardSyncOffTitle: "Clipboard sharing off — click to exchange copied text with the remote PC in this tab",
+      lockNow: "Lock",
+      lockNowTitle: "Lock the remote PC now — its password is needed to use it again",
+      lockOnEnd: "Lock when done",
+      lockOnEndOnTitle: "Lock when done is on — the remote PC is locked however this connection ends (even if the network drops). Click to turn it off",
+      lockOnEndOffTitle: "Lock when done is off — click to lock the remote PC when this connection ends (this connection only)",
       files: "Files",
       filesTitle: (availability) => {
         switch (availability) {

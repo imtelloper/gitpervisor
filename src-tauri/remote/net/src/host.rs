@@ -462,6 +462,18 @@ pub enum HostViewerMessageAction {
     ApplyClipboard { text: Redacted<String> },
     /// 받지 않은 클립보드 텍스트 — 내용 대신 길이만 센다(§11.6).
     ClipboardDiscarded { bytes: usize },
+    /// 뷰어의 [잠그기](원격 도입 설계서 §8-K) — 제어 세션의 것. 3초 간격은 세션 루프가 본다(`host_lock_request_due`).
+    LockHost,
+    /// 뷰어의 "끝나면 잠그기" 토글 — 제어 세션의 것.
+    LockOnEnd { on: bool },
+}
+
+/// 뷰어의 [잠그기]를 따르는 최소 간격 — 그 사이의 것은 버린다(잠그기를 폭주시켜 잠금 해제 화면을 계속 덮지 못하게).
+pub const HOST_LOCK_MIN_INTERVAL_MS: u64 = 3_000;
+
+/// 이 [잠그기]를 따를 때인가. `last_lock_ms` = 이 세션에서 마지막으로 따른 세션 시각(없으면 None).
+pub fn host_lock_request_due(last_lock_ms: Option<u64>, now_ms: u64) -> bool {
+    last_lock_ms.is_none_or(|last| now_ms.saturating_sub(last) >= HOST_LOCK_MIN_INTERVAL_MS)
 }
 
 /// 초당 이벤트 상한(§7.6). 넘는 것은 버리고 센다 — 폭주 중에도 [끊기]와 `ReleaseAll` 은 먹어야 한다.
@@ -547,7 +559,10 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
                 HostViewerMessageAction::ClipboardDiscarded { bytes: text.expose().len() }
             }
         }
-        // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 모르는 type
+        // 보기 전용 세션(보기 전용으로 낮춘 세션 포함)의 뷰어가 남의 PC 를 잠그지 못한다 — 승인 전 · 보기 전용이면 아래 Ignore 로 간다
+        ViewerToHostMessage::LockHost if may_control => HostViewerMessageAction::LockHost,
+        ViewerToHostMessage::LockOnEnd { on } if may_control => HostViewerMessageAction::LockOnEnd { on },
+        // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 보기 전용 세션의 잠그기 · 모르는 type
         _ => HostViewerMessageAction::Ignore,
     }
 }
@@ -1162,6 +1177,25 @@ mod tests {
             assert_eq!(route_viewer_message(stage, ViewerToHostMessage::SelectDisplay { display_id: 1 }, &mut rate, T0), HostViewerMessageAction::SelectDisplay { display_id: 1 });
         }
         assert_eq!(route_viewer_message(HostConnectionStage::AwaitingApproval, ViewerToHostMessage::SelectDisplay { display_id: 1 }, &mut rate, T0), HostViewerMessageAction::Ignore);
+    }
+
+    #[test]
+    fn only_a_control_session_can_lock_the_host_and_lock_now_is_throttled() {
+        let mut rate = HostInputRateWindow::default();
+        let control = HostConnectionStage::InSession { permission: RemotePermission::Control };
+        let view = HostConnectionStage::InSession { permission: RemotePermission::View };
+        assert_eq!(route_viewer_message(control, ViewerToHostMessage::LockHost, &mut rate, T0), HostViewerMessageAction::LockHost);
+        assert_eq!(route_viewer_message(control, ViewerToHostMessage::LockOnEnd { on: true }, &mut rate, T0), HostViewerMessageAction::LockOnEnd { on: true });
+        assert_eq!(route_viewer_message(control, ViewerToHostMessage::LockOnEnd { on: false }, &mut rate, T0), HostViewerMessageAction::LockOnEnd { on: false });
+        // 보기 전용 세션(낮춘 세션은 이 단계로 온다) · 승인 전에는 둘 다 버린다
+        for stage in [view, HostConnectionStage::AwaitingApproval] {
+            assert_eq!(route_viewer_message(stage, ViewerToHostMessage::LockHost, &mut rate, T0), HostViewerMessageAction::Ignore);
+            assert_eq!(route_viewer_message(stage, ViewerToHostMessage::LockOnEnd { on: true }, &mut rate, T0), HostViewerMessageAction::Ignore);
+        }
+        // 지금 잠그기는 3초에 한 번
+        assert!(host_lock_request_due(None, 0));
+        assert!(!host_lock_request_due(Some(1_000), 1_000 + HOST_LOCK_MIN_INTERVAL_MS - 1));
+        assert!(host_lock_request_due(Some(1_000), 1_000 + HOST_LOCK_MIN_INTERVAL_MS));
     }
 
     #[test]

@@ -64,6 +64,7 @@ fn clipboard_text_crosses_a_fake_control_session() {
     fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(&input_log.0).env(gpv_remote_agent::FAKE_AGENT_HOST_CLIPBOARD_ENV, "copied on the host 한글");
     let mut agent = AgentUnderTest::spawn(&mut fake_agent);
     agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: false });
+    assert_eq!(agent.next_message(), AgentToNetMessage::LockSupport { can_lock: true });
     assert!(matches!(agent.next_message(), AgentToNetMessage::Displays { .. }));
     assert_eq!(agent.next_message(), AgentToNetMessage::ClipboardText { text: Redacted::new("copied on the host 한글".into()) });
 
@@ -95,7 +96,8 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
     agent.send(&NetToAgentMessage::SessionStart { label: "M1b automated test".into(), permission: RemotePermission::View, unattended: false });
     // 실제 백엔드는 세션 동안 1초마다 이 PC 의 데스크톱을 잰다 — 시험 도중 화면이 잠기면(또는 느린 회차라 1초를 넘기면) 그 알림이 낀다
     let mut agent = SkippingControlReachNotices(agent);
-    let AgentToNetMessage::Displays { displays, .. } = agent.next_message() else { panic!("the first message of a session is not Displays") };
+    assert!(matches!(agent.next_message(), AgentToNetMessage::LockSupport { .. }), "the first message of a session is not LockSupport");
+    let AgentToNetMessage::Displays { displays, .. } = agent.next_message() else { panic!("the second message of a session is not Displays") };
     println!("  real-backend: {} displays {displays:?}", displays.len());
     let no_display = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None });
     match displays.iter().find(|display| display.primary) {
@@ -467,6 +469,7 @@ fn closing_the_link_stops_capture_then_ends_the_session() {
     let mut agent = AgentUnderTest::start_session(CaptureChild::TestPattern, &input_log.0);
     assert!(matches!(agent.next_output(), AgentOutput::Version(version) if version == TEST_APP_VERSION));
     let expected_displays = vec![RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }];
+    assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::LockSupport { can_lock: true })));
     assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::Displays { displays, .. }) if displays == expected_displays));
     let capture_child = WatchedProcess::open(agent.capture_child_pid());
 

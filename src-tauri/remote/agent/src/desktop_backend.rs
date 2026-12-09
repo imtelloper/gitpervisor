@@ -1,9 +1,9 @@
 //! 도우미가 OS 에 하는 일(디스플레이 열거 · 입력 주입 · 화면 유지 · 잠금)의 호출 지점.
 //!
 //! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나(Linux 는 X11 · Wayland 둘)이고 한 빌드에 사는 것은 실제 + 가짜다. 실제 백엔드는
-//! Windows · Linux X11 · Linux Wayland(포털) · macOS 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 화면 유지. 잠금은 무인 접속(M2)의
-//! 몫이라 그 분기는 하지 않은 일을 로그에 말하기만 한다(M1 의 세션은 전부 유인이고 유인 세션의 정리는 잠그지 않는다 — 설계서 §9.1 의
-//! `session_lock.rs`). 그 밖(X 서버에 붙지 못한 X11 세션의 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈
+//! Windows · Linux X11 · Linux Wayland(포털) · macOS 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 화면 유지 · 잠그기(뷰어의 [잠그기] ·
+//! "끝나면 잠그기" — 원격 도입 설계서 §8-K, OS 호출은 `desktop_lock.rs`). M1 의 세션은 전부 유인이라 끝날 때 잠그는 것은 뷰어가 토글을
+//! 켰을 때뿐이다. 그 밖(X 서버에 붙지 못한 X11 세션의 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈
 //! 디스플레이 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
 
 use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
@@ -441,18 +441,41 @@ impl DesktopBackend {
         }
     }
 
+    /// 이 백엔드가 데스크톱을 잠글 수 있는가(설계서 §8-K) — 세션 시작에 net 으로 가 `HelloAck.can_lock` 이 된다. false 면 뷰어가
+    /// [잠그기] · "끝나면 잠그기"를 그리지 않는다.
+    pub(crate) fn can_lock(&self) -> bool {
+        match self {
+            Self::Unavailable => false,
+            #[cfg(windows)]
+            Self::Windows(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::X11(_) | Self::Wayland(_) => crate::desktop_lock::linux_can_lock(),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.can_lock(),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(_) => true,
+        }
+    }
+
+    /// 세션 끝 정리(무인 세션 · "끝나면 잠그기")와 뷰어의 [잠그기]가 부른다. 테스트 백엔드(`recording_inputs`)는 OS 를 부르지 않는다 —
+    /// `cargo test` 가 이 PC 를 잠그지 않게.
     pub(crate) fn lock_desktop(&mut self) {
         match self {
             Self::Unavailable => agent_log!("the desktop was not locked: this build has no way to lock it"),
-            // 잠금은 무인 접속(M2)과 같이 들어온다. M1 의 net 은 유인 세션만 열고, 유인 세션의 정리는 여기까지 오지 않는다.
             #[cfg(windows)]
-            Self::Windows(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
+            Self::Windows(desktop) => {
+                if desktop.wakes_the_screen {
+                    crate::desktop_lock::lock_windows_workstation();
+                } else {
+                    agent_log!("the desktop was not locked: the test backend never locks this PC");
+                }
+            }
             #[cfg(target_os = "linux")]
-            Self::X11(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
+            Self::X11(desktop) => desktop.lock_desktop(),
             #[cfg(target_os = "linux")]
-            Self::Wayland(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
+            Self::Wayland(desktop) => desktop.lock_desktop(),
             #[cfg(target_os = "macos")]
-            Self::MacOs(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
+            Self::MacOs(desktop) => desktop.lock_desktop(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => {
                 fake.lock_requested = true;
@@ -461,19 +484,21 @@ impl DesktopBackend {
         }
     }
 
-    /// 잠근 뒤 실제로 잠겼는지(§5.5) — `SessionEnded { locked }` 에 실린다.
+    /// 잠근 뒤 실제로 잠겼는지(§5.5) — `SessionEnded { locked }` 에 실린다. 잠금은 비동기라 `DESKTOP_LOCK_CONFIRM_TIMEOUT`(2초)까지 본다.
     pub(crate) fn desktop_is_locked(&mut self) -> bool {
         match self {
             Self::Unavailable => false,
-            // 잠그지 않았으니 잠겼다고 하지 않는다.
             #[cfg(windows)]
-            Self::Windows(_) => false,
+            Self::Windows(desktop) => {
+                desktop.wakes_the_screen
+                    && crate::desktop_lock::desktop_locked_within(crate::desktop_lock::DESKTOP_LOCK_CONFIRM_TIMEOUT, crate::capture_dxgi_windows::windows_session_is_locked, std::thread::sleep)
+            }
             #[cfg(target_os = "linux")]
-            Self::X11(_) => false,
+            Self::X11(desktop) => desktop.desktop_is_locked(),
             #[cfg(target_os = "linux")]
-            Self::Wayland(_) => false,
+            Self::Wayland(desktop) => desktop.desktop_is_locked(),
             #[cfg(target_os = "macos")]
-            Self::MacOs(_) => false,
+            Self::MacOs(desktop) => desktop.desktop_is_locked(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.lock_requested,
         }
@@ -487,7 +512,8 @@ pub(crate) struct WindowsDesktop {
     /// 전경 창의 무결성 수준과 견줄 이 프로세스의 값(§7.5).
     own_integrity_rid: u32,
     /// 세션 동안 화면 보호기를 걷고 화면 유지를 요청하는가(`keep_screen_awake`). 출하 경로(`new`)는 언제나 true, 테스트의
-    /// `recording_inputs` 만 false 다 — `cargo test` 가 지금 쓰고 있는 PC 의 화면 보호기 · 전원 요청을 건드리지 않게 한다.
+    /// `recording_inputs` 만 false 다 — `cargo test` 가 지금 쓰고 있는 PC 의 화면 보호기 · 전원 요청 · 클립보드를 건드리지 않고
+    /// **이 PC 를 잠그지 않게** 한다(`lock_desktop`).
     wakes_the_screen: bool,
     /// 뷰어(net)에 마지막으로 알린 목록 — net 이 쓰는 디스플레이 번호는 이 목록의 자리다(§11.3).
     offered: Vec<crate::displays_windows::DxgiDisplayOutput>,

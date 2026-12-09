@@ -249,11 +249,14 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
       onSendFailure: (command) => failures.push(command),
       onUserInput: (nowMs) => userInputs.push(nowMs),
     });
-    const key = (type, code, repeat = false) => listeners.get(type)({ type, code, repeat, preventDefault() {} });
+    // 뷰어 키보드의 Lock 켜짐 — 검사가 바꾼다.
+    const locks = { CapsLock: false, NumLock: false };
+    const key = (type, code, repeat = false) =>
+      listeners.get(type)({ type, code, repeat, getModifierState: (name) => locks[name] ?? false, preventDefault() {} });
     const move = (x, y) => windowListeners.get("mousemove")({ target: canvas, clientX: x, clientY: y });
     const fire = (type, init) =>
       listeners.get(type)({ ctrlKey: false, shiftKey: false, altKey: false, clientX: 50, clientY: 50, preventDefault() {}, ...init });
-    return { calls, failures, userInputs, detach, key, move, fire, blur: () => listeners.get("blur")() };
+    return { calls, failures, userInputs, detach, key, move, fire, locks, blur: () => listeners.get("blur")() };
   };
   const busy = { code: "BUSY", message: "viewer net is not reading", stderr: null };
 
@@ -261,7 +264,8 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     const capture = attach();
     capture.key("keydown", "ShiftLeft");
     runFrames();
-    check("첫 묶음이 나간다", capture.calls.length === 1 && capture.calls[0].command === "input" && capture.calls[0].events.length === 1);
+    // 수집의 첫 keydown 앞에는 Lock 켜짐이 붙는다(아래 "Lock 켜짐" 검사)
+    check("첫 묶음이 나간다", capture.calls.length === 1 && capture.calls[0].command === "input" && capture.calls[0].events.length === 2);
     capture.key("keydown", "KeyA");
     capture.calls[0].reject(busy);
     await settle();
@@ -311,7 +315,7 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     frames.length = 0;
     const capture = attach();
     capture.key("keydown", "KeyA");
-    check("키는 rAF 가 돌기 전에 나간다", capture.calls.length === 1 && capture.calls[0].events[0]?.code === "KeyA", JSON.stringify(capture.calls.map((c) => c.events)));
+    check("키는 rAF 가 돌기 전에 나간다", capture.calls.length === 1 && capture.calls[0].events.at(-1)?.code === "KeyA", JSON.stringify(capture.calls.map((c) => c.events)));
     capture.calls[0].resolve();
     await settle();
     runFrames();
@@ -425,6 +429,66 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     capture.calls.at(-1)?.resolve();
     await settle();
     capture.detach();
+  }
+
+  console.log("입력 — Caps Lock · Num Lock 켜짐(input-4)");
+  {
+    const on = (caps, num) => ({ caps, num });
+    const before = input.remoteLockStateBeforeKey;
+    check("수집의 첫 keydown 은 켜짐을 보낸다", JSON.stringify(before("KeyA", true, on(true, false), null)) === JSON.stringify(on(true, false)));
+    check("보낸 값과 같으면 보내지 않는다", before("KeyA", true, on(true, false), on(true, false)) === null);
+    check("한쪽만 달라도 둘 다 보낸다", JSON.stringify(before("Digit1", true, on(true, true), on(true, false))) === JSON.stringify(on(true, true)));
+    check(
+      "Lock 키 자신의 이벤트 · keyup 에서는 읽지 않는다",
+      before("CapsLock", true, on(true, false), on(false, false)) === null &&
+        before("NumLock", true, on(false, true), null) === null &&
+        before("KeyA", false, on(true, false), on(false, false)) === null,
+    );
+
+    frames.length = 0;
+    const capture = attach();
+    const lockEvent = (caps, num) => ({ t: "lockState", caps, num });
+    const sent = () => capture.calls.at(-1)?.events ?? [];
+    const answer = async () => {
+      capture.calls.at(-1)?.resolve();
+      await settle();
+    };
+    capture.locks.NumLock = true;
+    capture.key("keydown", "KeyA");
+    check(
+      "첫 keydown 앞에 켜짐이 같은 묶음으로 간다",
+      JSON.stringify(sent()) === JSON.stringify([lockEvent(false, true), { t: "key", code: "KeyA", down: true, repeat: false }]),
+      JSON.stringify(sent()),
+    );
+    await answer();
+    capture.key("keyup", "KeyA");
+    await answer();
+    capture.key("keydown", "KeyB");
+    check("켜짐이 그대로면 키만 간다", sent().length === 1 && sent()[0].code === "KeyB", JSON.stringify(sent()));
+    await answer();
+    // Caps Lock 을 누르면 그 키만 건너가 원격을 뒤집는다 — 켜짐은 다음 키에서 보낸다(호스트는 이미 맞으면 누르지 않는다)
+    capture.locks.CapsLock = true;
+    capture.key("keydown", "CapsLock");
+    check("Lock 키 누름에는 켜짐을 붙이지 않는다", sent().length === 1 && sent()[0].code === "CapsLock", JSON.stringify(sent()));
+    await answer();
+    capture.key("keydown", "KeyC");
+    check("다음 키 앞에 바뀐 켜짐을 보낸다", JSON.stringify(sent()[0]) === JSON.stringify(lockEvent(true, true)), JSON.stringify(sent()));
+    await answer();
+    capture.blur();
+    await answer();
+    capture.key("keydown", "KeyD");
+    check("blur 뒤의 첫 keydown 은 같은 켜짐이어도 다시 보낸다", JSON.stringify(sent()[0]) === JSON.stringify(lockEvent(true, true)), JSON.stringify(sent()));
+    await answer();
+    capture.detach();
+
+    const again = attach();
+    again.locks.CapsLock = true;
+    again.locks.NumLock = true;
+    again.key("keydown", "KeyE");
+    check("수집을 다시 걸면 처음부터 보낸다", JSON.stringify(again.calls.at(-1)?.events[0]) === JSON.stringify(lockEvent(true, true)), JSON.stringify(again.calls.at(-1)?.events));
+    again.calls.at(-1)?.resolve();
+    await settle();
+    again.detach();
   }
 }
 
@@ -846,6 +910,26 @@ console.log("뷰어 창 — 원격 PC 가 보기 전용으로 낮춤");
   check("올리는 변경은 받지 않는다", raised.link.phase === "connected" && raised.link.permission === "view" && raised.loweredToViewNotice === false);
   const early = session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, { type: "PermissionChanged", permission: "view" });
   check("연결 전에 온 것은 버린다", early.link.phase === "connecting" && early.loweredToViewNotice === false);
+}
+
+// ── 원격 PC 잠그기(remote-rustdesk-adoption-design.md §8-K · input-7 · session-6) ─────
+console.log("뷰어 창 — 원격 PC 잠그기");
+{
+  const session = await load("remote-viewer-session.ts");
+  const connectedWith = (canLock) => {
+    const state = { phase: "connected", minor: 0, permission: "control", hostOs: "windows", displays: [], notices: [], files: true, autoApproved: false };
+    if (canLock !== undefined) state.canLock = canLock;
+    return session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, { type: "State", state });
+  };
+  check("잠글 수 있는 제어 세션이면 canLock 이 선다", connectedWith(true).link.canLock === true);
+  check("필드가 없으면(옛 호스트 · 옛 뷰어 net) 버튼이 없다", connectedWith(undefined).link.canLock === false && connectedWith(false).link.canLock === false);
+  check("끝나면 잠그기는 접속마다 꺼진 채 시작한다", session.REMOTE_VIEWER_SESSION_START.lockOnEnd === false && connectedWith(true).lockOnEnd === false);
+  const lowered = session.applyRemoteViewerLinkMessage({ ...connectedWith(true), lockOnEnd: true }, { type: "PermissionChanged", permission: "view" });
+  check(
+    "보기 전용으로 낮추면 [잠그기] · 토글을 내린다",
+    lowered.link.phase === "connected" && lowered.link.canLock === false,
+    JSON.stringify(lowered.link),
+  );
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

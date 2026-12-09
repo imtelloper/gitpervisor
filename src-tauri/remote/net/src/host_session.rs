@@ -21,7 +21,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::host::{
-    host_clipboard_text_for_viewer, host_session_allows_files, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
+    host_clipboard_text_for_viewer, host_lock_request_due, host_session_allows_files, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
     HostViewerMessageAction, ViewerKey,
 };
 use crate::host_agent_link::{
@@ -51,8 +51,9 @@ pub(crate) enum HostEvent {
     /// 뷰어의 `Hello`. 답(거절 · 승인 · 종료)은 `commands` 로 간다.
     Hello { conn_serial: u64, viewer: ViewerKey, want: RemotePermission, want_files: bool, commands: mpsc::UnboundedSender<HostConnCommand> },
     PathChanged { conn_serial: u64, path: RemoteConnectionPath },
-    /// `Hello` 를 보낸 연결은 끝날 때 반드시 이것을 보낸다.
-    ConnectionFinished { conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath> },
+    /// `Hello` 를 보낸 연결은 끝날 때 반드시 이것을 보낸다. `locked` = 세션 끝 정리에서 도우미가 데스크톱을 잠갔고 잠긴 것을 확인했다
+    /// ("끝나면 잠그기", session-6 — 감사 기록의 `SessionEnded.locked`).
+    ConnectionFinished { conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath>, locked: bool },
     ApprovalExpired { request_id: String },
 }
 
@@ -152,10 +153,10 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
     let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, conn_log };
-    let (reason, path) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
-    conn_log.stage("end", &format!("reason={} path={}", conn_log_value(&reason), path.map_or("none", conn_path_name)));
+    let (reason, path, locked) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
+    conn_log.stage("end", &format!("reason={} path={} locked={locked}", conn_log_value(&reason), path.map_or("none", conn_path_name)));
     // 코어가 이미 끝났으면 받을 곳이 없다 — 프로세스가 내려가는 중이다
-    let _core_gone = ctx.events.send(HostEvent::ConnectionFinished { conn_serial: ctx.conn_serial, reason, path });
+    let _core_gone = ctx.events.send(HostEvent::ConnectionFinished { conn_serial: ctx.conn_serial, reason, path, locked });
 }
 
 async fn host_connection_after_hello(
@@ -165,7 +166,7 @@ async fn host_connection_after_hello(
     mut viewer_messages: mpsc::Receiver<ViewerToHostMessage>,
     mut commands: mpsc::UnboundedReceiver<HostConnCommand>,
     viewer: HostViewerHello,
-) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>) {
+) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>, bool) {
     // 승인 대기. 이 동안 온 입력은 route_viewer_message 가 버린다
     let mut input_rate = HostInputRateWindow::default();
     let (session, auto_approved) = loop {
@@ -178,11 +179,11 @@ async fn host_connection_after_hello(
                     } else {
                         close_connection_now(conn);
                     }
-                    return (RemoteSessionEndReason::HostStopped, None);
+                    return (RemoteSessionEndReason::HostStopped, None, false);
                 }
                 Some(HostConnCommand::CloseSilently | HostConnCommand::End(_)) | None => {
                     close_connection_now(conn);
-                    return (RemoteSessionEndReason::HostStopped, None);
+                    return (RemoteSessionEndReason::HostStopped, None, false);
                 }
                 // 낮출 세션이 아직 없다 — 승인 전에는 입력 · 파일이 이미 막혀 있다
                 Some(HostConnCommand::DowngradeToView) => {}
@@ -192,12 +193,12 @@ async fn host_connection_after_hello(
                 match action {
                     None | Some(HostViewerMessageAction::ViewerLeft) => {
                         close_connection_now(conn);
-                        return (RemoteSessionEndReason::ViewerLeft, None);
+                        return (RemoteSessionEndReason::ViewerLeft, None, false);
                     }
                     Some(HostViewerMessageAction::ReplyPong { nonce }) => {
                         if write_control_message(&mut control_tx, &HostToViewerMessage::Pong { nonce }).await.is_err() {
                             close_connection_now(conn);
-                            return (RemoteSessionEndReason::ConnectionLost, None);
+                            return (RemoteSessionEndReason::ConnectionLost, None, false);
                         }
                     }
                     Some(_) => {}
@@ -555,13 +556,13 @@ async fn run_host_session(
     session: RemoteHostSession,
     auto_approved: bool,
     viewer: HostViewerHello,
-) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>) {
+) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>, bool) {
     // 이 세션의 권한 — 입력 · 클립보드(양방향) · 파일 · 유휴 끊김은 전부 이 값 하나를 본다. 세션 도중에는 낮아지기만 한다
     // (`DowngradeToView`, session-7). 아래에서 `session.permission` 을 다시 읽지 않는다(구조 테스트가 잡는다)
     let mut permission = session.permission;
     if write_control_message(&mut control_tx, &HostToViewerMessage::Granted { permission }).await.is_err() {
         close_connection_now(conn);
-        return (RemoteSessionEndReason::ConnectionLost, None);
+        return (RemoteSessionEndReason::ConnectionLost, None, false);
     }
     viewer.conn_log.stage("granted", &format!("permission={}", conn_log_value(&permission)));
 
@@ -600,7 +601,7 @@ async fn run_host_session(
             } else {
                 close_connection_now(conn);
             }
-            return (RemoteSessionEndReason::CaptureFailed, None);
+            return (RemoteSessionEndReason::CaptureFailed, None, false);
         }
     };
     let mut agent_events = spawn_agent_frame_reader(agent_reader);
@@ -611,6 +612,10 @@ async fn run_host_session(
     let mut agent_alive = true;
     // 도우미가 스스로 세션을 끝내며 보고한 사유 — 있으면 그것이 이 세션의 종료 사유이고, 끝낼 때 다시 묻지 않는다
     let mut agent_own_end_reason = None;
+    // 그때 함께 보고한 잠금 여부 — 끝낼 때 다시 묻지 않으므로 여기서 받아 둔다(감사 기록)
+    let mut agent_own_end_locked = None;
+    // 도우미의 백엔드가 데스크톱을 잠글 수 있는가(세션 시작의 `LockSupport` — 목록보다 먼저 온다)
+    let mut agent_can_lock = false;
     let ready_deadline = tokio::time::Instant::now() + ready_wait;
     loop {
         match tokio::time::timeout_at(ready_deadline, agent_events.recv()).await {
@@ -619,8 +624,10 @@ async fn run_host_session(
                 break;
             }
             Ok(Some(HostAgentEvent::Message(AgentToNetMessage::Notice(notice)))) => notices.push(notice),
-            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::SessionEnded { reason, .. }))) => {
+            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::LockSupport { can_lock }))) => agent_can_lock = can_lock,
+            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::SessionEnded { reason, locked }))) => {
                 agent_own_end_reason = Some(session_end_reason_reported_by_agent(reason));
+                agent_own_end_locked = Some(locked);
                 break;
             }
             Ok(None) => {
@@ -665,6 +672,9 @@ async fn run_host_session(
     let mut file_streams: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> = None;
     // 보기 전용으로 낮춘 뒤 뷰어가 더 여는 파일 스트림을 거두는 태스크
     let mut file_stream_rejecter: Option<tokio::task::JoinHandle<()>> = None;
+    // 뷰어의 "끝나면 잠그기"(session-6). 잠그는 것은 도우미가 이 값의 사본(`LockOnEnd`)으로 정리 때 한다 — 여기는 확인 못 한 끝을 알리는 데만 쓴다.
+    // 보기 전용으로 낮춘 뒤에는 바뀌지 않는다(route_viewer_message 가 버린다) — 낮추기 전에 켠 값은 남는다
+    let mut lock_on_end = false;
     let reason = 'session: {
         if let Some(reason) = agent_own_end_reason {
             break 'session reason;
@@ -680,8 +690,10 @@ async fn run_host_session(
             let (stop_tx, stop_rx) = oneshot::channel();
             file_streams = Some((stop_tx, tokio::spawn(serve_host_file_streams(conn.clone(), file_ctx, stop_rx))));
         }
-        let hello_ack_detail = format!("displays={} notices={} files={files} auto={auto_approved}", displays.len(), notices.len());
-        let hello_ack = HostToViewerMessage::HelloAck { minor: viewer.minor.min(REMOTE_WIRE_MINOR), permission, host_os: RemoteOs::current(), displays, notices, files, auto_approved };
+        // 잠그기는 제어 세션만(§8-K) — 보기 전용 뷰어에는 버튼을 그리게 하지 않는다. 보내 와도 route_viewer_message 가 버린다
+        let can_lock = agent_can_lock && permission == RemotePermission::Control;
+        let hello_ack_detail = format!("displays={} notices={} files={files} auto={auto_approved} lock={can_lock}", displays.len(), notices.len());
+        let hello_ack = HostToViewerMessage::HelloAck { minor: viewer.minor.min(REMOTE_WIRE_MINOR), permission, host_os: RemoteOs::current(), displays, notices, files, auto_approved, can_lock };
         if write_control_message(&mut control_tx, &hello_ack).await.is_err() {
             break 'session RemoteSessionEndReason::ConnectionLost;
         }
@@ -697,6 +709,8 @@ async fn run_host_session(
         // 유휴 끊김의 기준 — 세션 시각(ms). 입력이 한 번도 없었으면 세션이 선 때부터 센다
         let mut last_input_ms = 0u64;
         let mut stats_logged_at_ms = 0u64;
+        // 뷰어의 [잠그기]를 마지막으로 따른 세션 시각(3초 간격)
+        let mut last_lock_ms: Option<u64> = None;
         loop {
             // 도우미 링크에 쓰다 실패 = 도우미가 죽었다, 제어 스트림에 쓰다 실패 = 뷰어가 사라졌다
             let (agent_write, viewer_write): (std::io::Result<()>, std::io::Result<()>) = tokio::select! {
@@ -749,6 +763,23 @@ async fn run_host_session(
                             eprintln!("remote-net: dropped a {bytes}-byte clipboard text from the viewer (view-only session, empty or over the limit)");
                             (Ok(()), Ok(()))
                         }
+                        HostViewerMessageAction::LockHost => {
+                            let now = video.session_ms();
+                            if host_lock_request_due(last_lock_ms, now) {
+                                last_lock_ms = Some(now);
+                                eprintln!("remote-net: session {} asked to lock the host desktop", session.session_id);
+                                (send_to_agent(&mut agent, &NetToAgentMessage::LockDesktop).await, Ok(()))
+                            } else {
+                                eprintln!("remote-net: dropped a lock request of session {} within {HOST_LOCK_MIN_INTERVAL_MS}ms of the last one", session.session_id);
+                                (Ok(()), Ok(()))
+                            }
+                        }
+                        // 끝날 때 잠글지는 도우미가 정한다 — 도우미가 스스로 끝내는 세션(net 이 죽은 경우 포함)도 잠가야 해서 바뀔 때마다 넘긴다
+                        HostViewerMessageAction::LockOnEnd { on } => {
+                            lock_on_end = on;
+                            eprintln!("remote-net: session {} lock at end: {on}", session.session_id);
+                            (send_to_agent(&mut agent, &NetToAgentMessage::LockOnEnd { on }).await, Ok(()))
+                        }
                         HostViewerMessageAction::InputDiscarded { .. } | HostViewerMessageAction::Ignore => (Ok(()), Ok(())),
                     }
                 },
@@ -777,11 +808,14 @@ async fn run_host_session(
                     }
                     // 청하지 않은 SessionEnded = 도우미가 스스로 세션을 끝냈다(마지막 인코더 후보까지 실패 · 종료 신호 · 패닉).
                     // 사유는 도우미가 실어 보낸다 — 여기서 추정하지 않는다
-                    Some(HostAgentEvent::Message(AgentToNetMessage::SessionEnded { reason, .. })) => {
+                    Some(HostAgentEvent::Message(AgentToNetMessage::SessionEnded { reason, locked })) => {
                         let reason = session_end_reason_reported_by_agent(reason);
                         agent_own_end_reason = Some(reason);
+                        agent_own_end_locked = Some(locked);
                         break 'session reason;
                     }
+                    // 세션 시작에 한 번 오는 것이다(HelloAck 전에 받았다)
+                    Some(HostAgentEvent::Message(AgentToNetMessage::LockSupport { .. })) => (Ok(()), Ok(())),
                     // 모니터 구성이 바뀌었다(§11.3). 캡쳐를 다시 띄우는 것은 도우미다 — 여기는 번호를 따라가고 뷰어에 목록을 넘긴다
                     Some(HostAgentEvent::Message(AgentToNetMessage::Displays { displays, capture_display_id })) => {
                         video.display_id = capture_display_id.unwrap_or_else(|| primary_display_id(&displays));
@@ -841,13 +875,18 @@ async fn run_host_session(
             close_connection_now(conn);
         }
     };
-    let (_, _locked) = tokio::join!(farewell, end_agent_session(agent, &mut agent_events, agent_child, agent_own_end_reason.is_none().then_some(reason)));
+    let (_, end_locked) = tokio::join!(farewell, end_agent_session(agent, &mut agent_events, agent_child, agent_own_end_reason.is_none().then_some(reason)));
+    // 보고가 없으면(도우미가 답 없이 죽음) 잠겼다고 적지 않는다 — 확인한 것만 감사 기록에 남긴다
+    let locked = end_locked.or(agent_own_end_locked).unwrap_or(false);
+    if lock_on_end && !locked {
+        eprintln!("remote-net: session {} asked to lock the host at its end, but the agent did not confirm a locked desktop", session.session_id);
+    }
     note_agent_pid(ctx, None);
     drop(video);
     if let Err(e) = video_writer.await {
         eprintln!("remote-net: video writer task of session {} ended abnormally: {e}", session.session_id);
     }
-    (reason, last_path)
+    (reason, last_path, locked)
 }
 
 #[cfg(test)]

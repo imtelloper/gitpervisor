@@ -1948,6 +1948,8 @@ pub fn run() {
             commands::remote_viewer_pause,
             commands::remote_viewer_resume,
             commands::remote_viewer_select_display,
+            commands::remote_viewer_lock_host,
+            commands::remote_viewer_lock_on_end,
             commands::remote_viewer_disconnect,
             commands::remote_viewer_close_tab,
             commands::remote_viewer_move_tab_to_new_window,

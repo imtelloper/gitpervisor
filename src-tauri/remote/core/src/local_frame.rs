@@ -139,7 +139,8 @@ fn capture_box_height_default() -> u32 {
     VIEWER_MAX_HEIGHT_DEFAULT
 }
 
-/// 호스트 net → 도우미. **이 여덟뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1).
+/// 호스트 net → 도우미. **이 열뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1). 잠그는 쪽(`LockDesktop` · `LockOnEnd { on: true }`)만
+/// 있고, `LockOnEnd { on: false }` 는 뷰어가 켰던 토글을 되돌릴 뿐 무인 세션의 잠금(`unattended`)은 끄지 못한다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum NetToAgentMessage {
@@ -166,6 +167,11 @@ pub enum NetToAgentMessage {
     SessionEnd { reason: RemoteSessionEndReason },
     /// 뷰어의 클립보드 텍스트(§7.7) — net 이 제어 세션 · 상한을 본 것. 도우미는 제어 세션 동안만 호스트 클립보드에 넣는다.
     ClipboardText { text: Redacted<String> },
+    /// 데스크톱을 지금 잠근다(뷰어의 [잠그기], input-7) — net 이 제어 세션 · 3초 간격을 본 것.
+    LockDesktop,
+    /// 이 세션이 끝나면 잠근다(뷰어의 "끝나면 잠그기", session-6) — net 이 제어 세션을 본 것. `SessionEnd` 에 싣지 않고 바뀔 때마다 넘긴다:
+    /// 도우미가 스스로 끝내는 세션(캡쳐 포기 · 종료 신호 · 패닉 · net 죽음)은 `SessionEnd` 를 받지 않는데 그때도 잠가야 한다.
+    LockOnEnd { on: bool },
 }
 
 /// 도우미 → 호스트 net. 영상은 여기에 없다 — `LocalFrameKind::Video` 프레임으로 간다.
@@ -188,6 +194,8 @@ pub enum AgentToNetMessage {
     SessionEnded { locked: bool, reason: RemoteSessionEndReason },
     /// 제어 세션 동안 호스트의 클립보드 텍스트가 바뀌었다(§7.7). 도우미가 넣은 것이 되돌아온 것은 보내지 않는다.
     ClipboardText { text: Redacted<String> },
+    /// 이 백엔드가 데스크톱을 잠글 수 있는가 — 세션 시작에 `Displays` 보다 먼저 한 번. net 이 `HelloAck.can_lock` 에 싣는다.
+    LockSupport { can_lock: bool },
 }
 
 /// GUI → 뷰어 net.
@@ -227,6 +235,10 @@ pub enum GuiToViewerNetMessage {
     /// 전송 하나로 센다: 진행 · 끝 · 취소가 받기 · 보내기와 같은 메시지로 오가고, 그 앞에 `FileZipStarted` 가 한 번 온다.
     FileZip { transfer_id: u32, remote_dir: String, names: Vec<String>, zip_name: String },
     FileTransferCancel { transfer_id: u32 },
+    /// 원격 PC 를 지금 잠근다(`ViewerToHostMessage::LockHost`). 제어 세션이 아니면 뷰어 net 이 보내지 않는다.
+    LockHost,
+    /// "끝나면 잠그기" 토글(`ViewerToHostMessage::LockOnEnd`).
+    LockOnEnd { on: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +259,9 @@ pub enum RemoteViewerLinkState {
         /// `HelloAck.auto_approved` — 창이 망 단절 뒤 스스로 다시 접속할지의 근거(session-2).
         #[serde(default)]
         auto_approved: bool,
+        /// `HelloAck.can_lock` — 툴바가 [잠그기] · "끝나면 잠그기"를 그린다.
+        #[serde(default)]
+        can_lock: bool,
     },
     Disconnected { reason: RemoteViewerDisconnectReason },
 }
@@ -385,18 +400,43 @@ mod tests {
         assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&encode_local_json_frame(&to_gui).unwrap()[5..]), Ok(to_gui));
         let exited = AgentToNetMessage::CaptureExited { code: None };
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&encode_local_json_frame(&exited).unwrap()[5..]), Ok(exited));
-        let connected = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: true, auto_approved: true } };
+        let connected = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: true, auto_approved: true, can_lock: true } };
         let json = String::from_utf8(encode_local_json_frame(&connected).unwrap()[5..].to_vec()).unwrap();
-        assert_eq!(json, r#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[],"files":true,"autoApproved":true}}"#);
+        assert_eq!(json, r#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[],"files":true,"autoApproved":true,"canLock":true}}"#);
         // 파일 · 바로 접속 필드 전의 뷰어 net
         assert!(matches!(
             decode_local_json_body::<ViewerNetToGuiMessage>(br#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[]}}"#),
-            Ok(ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { files: false, auto_approved: false, .. } })
+            Ok(ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { files: false, auto_approved: false, can_lock: false, .. } })
         ));
         let ended = AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::CaptureFailed };
         let frame = encode_local_json_frame(&ended).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"SessionEnded","locked":true,"reason":"captureFailed"}"#);
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(ended));
+    }
+
+    #[test]
+    fn lock_link_messages_keep_their_json_shape() {
+        let to_agent: [(NetToAgentMessage, &str); 3] = [
+            (NetToAgentMessage::LockDesktop, r#"{"type":"LockDesktop"}"#),
+            (NetToAgentMessage::LockOnEnd { on: true }, r#"{"type":"LockOnEnd","on":true}"#),
+            (NetToAgentMessage::LockOnEnd { on: false }, r#"{"type":"LockOnEnd","on":false}"#),
+        ];
+        for (message, expected) in to_agent {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(message));
+        }
+        let support = AgentToNetMessage::LockSupport { can_lock: true };
+        let frame = encode_local_json_frame(&support).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"LockSupport","canLock":true}"#);
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(support));
+        // `src/lib/ipc.ts` 가 이 모양으로 보낸다
+        let from_gui: [(GuiToViewerNetMessage, &str); 2] = [(GuiToViewerNetMessage::LockHost, r#"{"type":"LockHost"}"#), (GuiToViewerNetMessage::LockOnEnd { on: true }, r#"{"type":"LockOnEnd","on":true}"#)];
+        for (message, expected) in from_gui {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(message));
+        }
     }
 
     #[test]

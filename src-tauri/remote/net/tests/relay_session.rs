@@ -417,7 +417,12 @@ impl PairedHost {
 
     /// 세션이 섰다는 이벤트부터 → 도우미가 떠서 디스플레이를 알리고 → 뷰어가 Connected 를 받고 → 캡쳐가 시작되기까지.
     /// `auto_approved` = 승인 창 없이 선 세션이라 뷰어가 받을 `Connected.auto_approved`.
-    async fn session_comes_up(&mut self, mut viewer: ViewerGui, auto_approved: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
+    async fn session_comes_up(&mut self, viewer: ViewerGui, auto_approved: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
+        self.session_comes_up_locking(viewer, auto_approved, false).await
+    }
+
+    /// `agent_can_lock` = 도우미가 세션 시작에 "잠글 수 있다"(`LockSupport`)고 알린다 — 뷰어의 `Connected.can_lock` 은 제어 세션일 때만 선다.
+    async fn session_comes_up_locking(&mut self, mut viewer: ViewerGui, auto_approved: bool, agent_can_lock: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
         let session = self.host.event("the session to start", |event| match event {
             HostNetToGuiMessage::SessionChanged { session: Some(session) } => Some(session.clone()),
             _ => None,
@@ -429,12 +434,16 @@ impl PairedHost {
         // 캡쳐는 HelloAck 뒤에만 시작한다: 디스플레이 목록을 보내기 전에는 CaptureStart 가 오지 않는다
         let displays = vec![RemoteDisplay { id: 3, width: 1280, height: 1024, primary: false }, RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true }];
         agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264\u{202E}".into()) })).await;
+        if agent_can_lock {
+            agent.send(AgentToNetMessage::LockSupport { can_lock: true }).await;
+        }
         agent.send(AgentToNetMessage::Displays { displays: displays.clone(), capture_display_id: None }).await;
         let connected = viewer.next_state().await;
         let expected_notices = vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }];
         // 제품의 뷰어 net 은 늘 파일을 청한다 — 되는지는 권한이 정한다
         let files = session.permission == RemotePermission::Control;
-        assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices, files, auto_approved });
+        let can_lock = agent_can_lock && session.permission == RemotePermission::Control;
+        assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices, files, auto_approved, can_lock });
         assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
         (viewer, agent, session)
     }
@@ -1718,6 +1727,62 @@ async fn lowering_a_session_to_view_only_cuts_input_clipboard_and_files_at_once(
     // 제어로 시작한 세션이다 — 낮췄어도 권한을 올리는 변경의 10분 잠금은 남는다
     let other_viewer = viewer_id_of_key_file(&paired.dir.0.join("other-viewer.key"));
     assert_eq!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Busy);
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// [잠그기](원격 도입 설계서 §8-K): 제품의 뷰어 net → 호스트 net → 도우미. 3초 안에 거듭 누른 것은 호스트 net 이 버린다. "끝나면 잠그기"는
+/// 켜고 끌 때마다 도우미로 간다 — 끄면 그 세션은 끝날 때 잠기지 않는다(도우미가 정한다 — 끝 신호에는 잠금이 실리지 않는다).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_viewer_locks_the_host_now_at_most_every_three_seconds_and_turns_lock_on_end_on_and_off() {
+    let mut paired = PairedHost::start("lock-now", true).await;
+    let mut viewer = ViewerGui::connect(&paired.viewer_key_file, &paired.host_address, RemotePermission::Control).await;
+    assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
+    let request = paired.approval_request().await;
+    paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::Control, remember: false }).await.unwrap();
+    // 잠글 수 있는 도우미의 제어 세션 — 뷰어가 canLock 을 받는다
+    let (mut viewer, mut agent, _session) = paired.session_comes_up_locking(viewer, false, true).await;
+
+    viewer.send(GuiToViewerNetMessage::LockHost).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::LockDesktop));
+    // 곧바로 한 번 더 — 버린다. 뒤따른 토글이 먼저 닿는다
+    viewer.send(GuiToViewerNetMessage::LockHost).await;
+    viewer.send(GuiToViewerNetMessage::LockOnEnd { on: true }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::LockOnEnd { on: true }));
+    viewer.send(GuiToViewerNetMessage::LockOnEnd { on: false }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::LockOnEnd { on: false }));
+
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
+    let audit = paired.host.audit().await;
+    assert!(matches!(&audit[0], RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::ViewerLeft, locked: false, .. }), "{:?}", audit[0]);
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 망이 끊겨 끝난 세션도 잠근다(§8-K) — 자리를 비운 PC 가 바로 그 경우다. 끝 신호 앞에 "끝나면 잠그기"가 도우미에 가 있고, 도우미가 잠갔다고
+/// 답한 것이 감사 기록에 남는다. 승인 창에 뜨지 않는 보기 전용 뷰어는 잠그지 못한다(아래 둘째 세션).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_on_end_session_that_loses_its_viewer_is_locked_and_a_view_only_viewer_cannot_lock() {
+    let mut paired = PairedHost::start("lock-on-end", true).await;
+    let mut raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, false).await;
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::LockOnEnd { on: true }).await.unwrap();
+    assert_eq!(raw.agent.next().await, Some(NetToAgentMessage::LockOnEnd { on: true }));
+    // Bye 없이 사라진다
+    raw.endpoint.close().await;
+    assert_eq!(raw.agent.next().await, Some(NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ConnectionLost }));
+    raw.agent.send(AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::ConnectionLost }).await;
+    assert_eq!(raw.agent.next().await, None);
+    paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
+    let audit = paired.host.audit().await;
+    assert!(matches!(&audit[0], RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::ConnectionLost, locked: true, .. }), "{:?}", audit[0]);
+
+    // 보기 전용 세션: 규약을 어기고 보내도 도우미에 닿지 않는다 — 같은 스트림으로 뒤따른 Pause 가 먼저 닿는다
+    let mut raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::View, false).await;
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::LockHost).await.unwrap();
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::LockOnEnd { on: true }).await.unwrap();
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::Pause).await.unwrap();
+    assert_eq!(raw.agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    raw.end().await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 

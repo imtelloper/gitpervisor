@@ -62,22 +62,24 @@ pub(crate) enum SessionTeardownStep {
     ConfirmDesktopLocked,
 }
 
-/// §11.1 의 정리 순서. 캡쳐가 멎은 뒤에 데스크톱 쪽 세션을 닫는다(세션 동안의 화면 유지 요청을 놓는다). 유인 세션은 잠그지
-/// 않는다 — 사람이 앞에 앉아 쓰고 있는 PC 다.
-pub(crate) fn session_teardown_steps(unattended: bool) -> &'static [SessionTeardownStep] {
+/// §11.1 의 정리 순서. 캡쳐가 멎은 뒤에 데스크톱 쪽 세션을 닫는다(세션 동안의 화면 유지 요청을 놓는다). `lock` = 무인 세션이거나
+/// 뷰어가 "끝나면 잠그기"를 켰다(`ActiveSession` 의 `unattended || lock_on_end`). 그 밖의 유인 세션은 잠그지 않는다 — 사람이 앞에 앉아 쓰고 있는 PC 다.
+pub(crate) fn session_teardown_steps(lock: bool) -> &'static [SessionTeardownStep] {
     use SessionTeardownStep::{ConfirmDesktopLocked, FinishDesktopSession, LockDesktop, ReleaseHeldInputs, StopCapture};
-    const UNATTENDED: &[SessionTeardownStep] = &[ReleaseHeldInputs, StopCapture, FinishDesktopSession, LockDesktop, ConfirmDesktopLocked];
+    const LOCKING: &[SessionTeardownStep] = &[ReleaseHeldInputs, StopCapture, FinishDesktopSession, LockDesktop, ConfirmDesktopLocked];
     const STEPS_BEFORE_LOCKING: usize = 3;
-    if unattended {
-        UNATTENDED
+    if lock {
+        LOCKING
     } else {
-        &UNATTENDED[..STEPS_BEFORE_LOCKING]
+        &LOCKING[..STEPS_BEFORE_LOCKING]
     }
 }
 
 struct ActiveSession {
     permission: RemotePermission,
     unattended: bool,
+    /// 뷰어가 "끝나면 잠그기"를 켰다(net 의 `LockOnEnd`, session-6). 끝나는 계기와 상관없이 정리가 이 값을 본다 — net 이 죽어도 잠근다.
+    lock_on_end: bool,
     pressed: PressedKeyLedger,
     /// 돌고 있는 캡쳐(`CaptureStop` 이 비운다). 요청 번호는 감독 루프의 포기 통보가 옛 것인지 가르고, 단 · 상자는 모니터 구성이
     /// 바뀌어 도우미가 스스로 다시 띄울 때(§11.3) 그대로 쓴다.
@@ -128,6 +130,27 @@ impl SessionGuard {
             NetToAgentMessage::Unlock => agent_log!("Unlock was ignored: this build cannot unlock the desktop"),
             NetToAgentMessage::SessionEnd { reason } => self.end_session(SessionEndTrigger::NetRequested(reason)),
             NetToAgentMessage::ClipboardText { text } => self.apply_clipboard_text(text.into_inner()),
+            NetToAgentMessage::LockDesktop => self.lock_now(),
+            NetToAgentMessage::LockOnEnd { on } => self.set_lock_on_end(on),
+        }
+    }
+
+    /// net 이 이미 걸렀지만 한 번 더 본다(입력과 같은 이유) — 보기 전용 세션의 뷰어가 남의 PC 를 잠그지 못한다. 잠긴 것을 기다리지 않는다
+    /// (주 루프를 붙잡지 않는다) — 잠긴 화면은 뷰어가 영상으로 본다.
+    fn lock_now(&mut self) {
+        match &self.active {
+            Some(session) if session.permission == RemotePermission::Control => self.backend.lock_desktop(),
+            _ => agent_log!("LockDesktop outside a control session was dropped"),
+        }
+    }
+
+    fn set_lock_on_end(&mut self, on: bool) {
+        match &mut self.active {
+            Some(session) if session.permission == RemotePermission::Control => {
+                agent_log!("lock at the end of this session: {on}");
+                session.lock_on_end = on;
+            }
+            _ => agent_log!("LockOnEnd outside a control session was dropped"),
         }
     }
 
@@ -158,6 +181,7 @@ impl SessionGuard {
         self.active = Some(ActiveSession {
             permission,
             unattended,
+            lock_on_end: false,
             pressed: PressedKeyLedger::new(),
             capture: None,
             control_reach: ControlReachNotices::new(),
@@ -171,6 +195,8 @@ impl SessionGuard {
         if self.backend.awaiting_local_consent() {
             self.send_notice(RemoteHostNoticeKind::NeedsLocalConsent);
         }
+        // 목록보다 먼저 — net 은 목록을 받으면 곧바로 HelloAck 를 보낸다
+        self.net.send_message(&AgentToNetMessage::LockSupport { can_lock: self.backend.can_lock() });
         let displays = self.backend.displays();
         let no_display = displays.is_empty();
         self.net.send_message(&AgentToNetMessage::Displays { displays, capture_display_id: None });
@@ -315,7 +341,7 @@ impl SessionGuard {
         drop(session.clipboard.take());
         let reason = trigger.session_end_reason();
         let mut locked = false;
-        for step in session_teardown_steps(session.unattended).iter().copied() {
+        for step in session_teardown_steps(session.unattended || session.lock_on_end).iter().copied() {
             // 한 단계가 패닉해도 다음 단계로 간다 — 앞 단계의 버그가 잠금을 건너뛰게 두지 않는다.
             let ran = catch_unwind(AssertUnwindSafe(|| match step {
                 SessionTeardownStep::ReleaseHeldInputs => self.backend.release_inputs(&session.pressed.release_all()),
@@ -466,6 +492,68 @@ mod tests {
         guard.end_session(SessionEndTrigger::NetLinkLost);
         assert_eq!(markers(&input_log), ["sessionStart", "releaseAll", "sessionEnd"]);
         assert_eq!(written_net_frames(&written).last(), Some(&WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ConnectionLost })));
+    }
+
+    #[test]
+    fn lock_on_end_locks_an_attended_control_session_however_it_ends() {
+        let triggers = [
+            SessionEndTrigger::NetRequested(RemoteSessionEndReason::Idle),
+            SessionEndTrigger::NetRequested(RemoteSessionEndReason::HostStopped),
+            SessionEndTrigger::NetLinkLost,
+            SessionEndTrigger::TerminationSignal,
+            SessionEndTrigger::Panic,
+            SessionEndTrigger::CaptureGaveUp,
+            SessionEndTrigger::HostStoppedSharing,
+            SessionEndTrigger::ReplacedByNewSession,
+        ];
+        for (index, trigger) in triggers.into_iter().enumerate() {
+            let input_log = TempFakeInputLog::new(&format!("lock-on-end-{index}"));
+            let (mut guard, written) = fake_guard(&input_log, None);
+            guard.on_net_message(session_start(RemotePermission::Control, false));
+            guard.on_net_message(NetToAgentMessage::LockOnEnd { on: true });
+            guard.end_session(trigger);
+            assert_eq!(markers(&input_log), ["sessionStart", "releaseAll", "sessionEnd", "lockRequested"], "{trigger:?}");
+            assert!(matches!(written_net_frames(&written).last(), Some(WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: true, .. }))), "{trigger:?}");
+        }
+    }
+
+    #[test]
+    fn lock_on_end_turned_back_off_does_not_lock_and_view_only_sessions_cannot_lock() {
+        let input_log = TempFakeInputLog::new("lock-on-end-off");
+        let (mut guard, written) = fake_guard(&input_log, None);
+        guard.on_net_message(session_start(RemotePermission::Control, false));
+        guard.on_net_message(NetToAgentMessage::LockOnEnd { on: true });
+        guard.on_net_message(NetToAgentMessage::LockOnEnd { on: false });
+        guard.end_session(SessionEndTrigger::NetLinkLost);
+        assert_eq!(markers(&input_log), ["sessionStart", "releaseAll", "sessionEnd"]);
+        assert_eq!(written_net_frames(&written).last(), Some(&WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ConnectionLost })));
+
+        // 보기 전용 세션 · 세션 밖: net 이 걸렀어야 하는 것 — 도우미가 한 번 더 건다
+        guard.on_net_message(NetToAgentMessage::LockDesktop);
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(NetToAgentMessage::LockDesktop);
+        guard.on_net_message(NetToAgentMessage::LockOnEnd { on: true });
+        guard.end_session(SessionEndTrigger::NetLinkLost);
+        assert_eq!(markers(&input_log)[3..], ["sessionStart", "releaseAll", "sessionEnd"]);
+
+        // 제어 세션의 [잠그기]는 곧바로 잠그고 세션은 그대로다 — 끝날 때는 토글을 켜지 않았으니 다시 잠그지 않는다
+        guard.on_net_message(session_start(RemotePermission::Control, false));
+        guard.on_net_message(NetToAgentMessage::LockDesktop);
+        assert!(guard.active.is_some());
+        guard.end_session(SessionEndTrigger::NetLinkLost);
+        assert_eq!(markers(&input_log)[6..], ["sessionStart", "lockRequested", "releaseAll", "sessionEnd"]);
+    }
+
+    #[test]
+    fn the_lock_support_is_announced_before_the_display_list() {
+        let input_log = TempFakeInputLog::new("lock-support");
+        let (mut guard, written) = fake_guard(&input_log, None);
+        guard.on_net_message(session_start(RemotePermission::Control, false));
+        let frames = written_net_frames(&written);
+        assert_eq!(frames[0], WrittenNetFrame::Message(AgentToNetMessage::LockSupport { can_lock: true }));
+        assert!(matches!(frames[1], WrittenNetFrame::Message(AgentToNetMessage::Displays { .. })));
+        // 잠글 길이 없는 백엔드는 false 를 알린다 — 뷰어가 버튼을 그리지 않는다
+        assert!(!DesktopBackend::Unavailable.can_lock());
     }
 
     #[test]
@@ -722,7 +810,8 @@ mod control_reach_tests {
 }
 
 /// Windows 백엔드로 도는 세션. 넣을 입력은 기록으로만 간다 — 실제 키보드 · 마우스를 건드리지 않는다.
-/// **세션은 전부 유인(unattended: false)으로 둔다**: 무인 세션의 정리는 데스크톱을 잠근다(잠금이 구현되면 이 PC 가 실제로 잠긴다).
+/// **세션은 전부 유인(unattended: false)으로 두고 `LockOnEnd` · `LockDesktop` 을 보내지 않는다**: 테스트 백엔드(`recording_inputs`)는
+/// `LockWorkStation` 을 부르지 않지만, 그 가드가 깨지면 이 PC 가 실제로 잠긴다.
 #[cfg(all(test, windows))]
 mod windows_backend_tests {
     use super::*;

@@ -73,6 +73,16 @@ impl ViewerKeyFixups {
         let caps_lock_is_hangul = self.viewer_os == RemoteOs::Macos && self.host_os != RemoteOs::Macos;
         let mut fixed = Vec::with_capacity(events.len());
         for event in events {
+            if let RemoteInputEvent::LockState { caps, num } = event {
+                // Caps Lock 이 한/영인 조합에서는 뷰어의 Caps Lock 켜짐이 뜻이 없다(그 키는 HangulToggle 로 갔다) — 맞추면 호스트가
+                // 대문자가 된다. Mac 키보드에는 Num Lock 이 없어 WebKit 이 주는 값은 뜻이 없다.
+                let caps = if caps_lock_is_hangul { None } else { caps };
+                let num = if self.viewer_os == RemoteOs::Macos { None } else { num };
+                if caps.is_some() || num.is_some() {
+                    fixed.push(RemoteInputEvent::LockState { caps, num });
+                }
+                continue;
+            }
             let RemoteInputEvent::Key { code, down, repeat } = event else {
                 fixed.push(event);
                 continue;
@@ -159,7 +169,7 @@ impl HostTimedGuiMessageWindow {
 enum ViewerHostMessageAction {
     AskPin { attempts_left: u8 },
     End(RemoteViewerDisconnectReason),
-    Connect { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice>, files: bool, auto_approved: bool },
+    Connect { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice>, files: bool, auto_approved: bool, can_lock: bool },
     ShowNotice(RemoteHostNotice),
     ShowDisplays { displays: Vec<RemoteDisplay>, capture_display_id: Option<u32> },
     ReplyPong { nonce: u32 },
@@ -182,7 +192,7 @@ fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMe
         HostToViewerMessage::Denied { reason } => Action::End(RemoteViewerDisconnectReason::Denied { reason }),
         HostToViewerMessage::Bye { reason } => Action::End(RemoteViewerDisconnectReason::Bye { reason }),
         // 보기 전용 세션에 files 를 실어 온 호스트는 규약을 어긴 것이다 — 그 값을 믿지 않는다(GUI 의 파일 버튼이 켜지지 않게)
-        HostToViewerMessage::HelloAck { minor, permission, host_os, displays, notices, files, auto_approved } if !connected => Action::Connect {
+        HostToViewerMessage::HelloAck { minor, permission, host_os, displays, notices, files, auto_approved, can_lock } if !connected => Action::Connect {
             minor,
             permission,
             host_os,
@@ -190,6 +200,8 @@ fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMe
             notices: notices.into_iter().map(sanitized_host_notice).collect(),
             files: files && permission == RemotePermission::Control,
             auto_approved,
+            // 잠그기도 제어 세션만(§8-K) — 보기 전용 세션에 [잠그기]를 그리지 않는다
+            can_lock: can_lock && permission == RemotePermission::Control,
         },
         // 연결 전의 알림은 버린다 — 아직 승인하지도 받지도 않은 세션의 상태를 화면에 올릴 이유가 없다
         HostToViewerMessage::HostNotice(notice) if connected => within_limit(Action::ShowNotice(sanitized_host_notice(notice))),
@@ -633,12 +645,12 @@ async fn viewer_session_on_connection(
                         }
                         break reason;
                     }
-                    ViewerHostMessageAction::Connect { minor, permission, host_os, displays, notices, files: files_allowed, auto_approved } => {
+                    ViewerHostMessageAction::Connect { minor, permission, host_os, displays, notices, files: files_allowed, auto_approved, can_lock } => {
                         key_fixups = Some(ViewerKeyFixups::new(RemoteOs::current(), host_os));
                         granted = Some(permission);
                         files.set_allowed(files_allowed);
-                        conn_log.stage("hello-ack", &format!("permission={} files={files_allowed} auto={auto_approved} minor={minor}", conn_log_value(&permission)));
-                        let connected = sink.state(RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files: files_allowed, auto_approved }).await;
+                        conn_log.stage("hello-ack", &format!("permission={} files={files_allowed} auto={auto_approved} lock={can_lock} minor={minor}", conn_log_value(&permission)));
+                        let connected = sink.state(RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files: files_allowed, auto_approved, can_lock }).await;
                         let (conn, sink, progress, video_end_tx) = (conn.clone(), sink.clone(), progress.clone(), video_end_tx.clone());
                         let (max_width, max_height) = (start.max_width, start.max_height);
                         video_task = Some(tokio::spawn(async move {
@@ -702,6 +714,9 @@ async fn viewer_session_on_connection(
                             Ok(())
                         }
                     }
+                    // 잠그기(§8-K) — 제어 세션만. 보기 전용으로 낮춘 뒤에는 보내지 않는다(호스트도 버린다)
+                    Some(GuiToViewerNetMessage::LockHost) if granted == Some(RemotePermission::Control) => write_control_message(&mut control_tx, &ViewerToHostMessage::LockHost).await,
+                    Some(GuiToViewerNetMessage::LockOnEnd { on }) if granted == Some(RemotePermission::Control) => write_control_message(&mut control_tx, &ViewerToHostMessage::LockOnEnd { on }).await,
                     // 파일 요청 — 이 세션에서 파일이 안 되면 `filesNotAllowed` 로 답한다. 답 · 진행 · 끝은 파일 쪽이 GUI 로 직접 보낸다
                     Some(GuiToViewerNetMessage::FileRpc { id, request }) => {
                         files.rpc(id, request).await;
@@ -727,13 +742,15 @@ async fn viewer_session_on_connection(
                         drawn = Some((run_id, ts_ms, decode_queue));
                         Ok(())
                     }
-                    // 세션은 하나만 한다 — 두 번째 Start 는 새 프로세스의 몫이다. 보기 전용 세션 · 연결 전의 클립보드는 보낼 곳이 없다
+                    // 세션은 하나만 한다 — 두 번째 Start 는 새 프로세스의 몫이다. 보기 전용 세션 · 연결 전의 클립보드 · 잠그기는 보낼 곳이 없다
                     Some(
                         GuiToViewerNetMessage::Start { .. }
                         | GuiToViewerNetMessage::Pause
                         | GuiToViewerNetMessage::Resume
                         | GuiToViewerNetMessage::SelectDisplay { .. }
-                        | GuiToViewerNetMessage::ClipboardText { .. },
+                        | GuiToViewerNetMessage::ClipboardText { .. }
+                        | GuiToViewerNetMessage::LockHost
+                        | GuiToViewerNetMessage::LockOnEnd { .. },
                     ) => Ok(()),
                 };
                 (to_host, Ok(()))
@@ -897,6 +914,23 @@ mod tests {
     }
 
     #[test]
+    fn lock_state_drops_caps_where_caps_lock_is_hangul_and_num_from_a_mac_viewer() {
+        let lock = |caps, num| RemoteInputEvent::LockState { caps, num };
+        // 같은 계열끼리는 그대로
+        let mut windows_to_linux = ViewerKeyFixups::new(RemoteOs::Windows, RemoteOs::Linux);
+        assert!(windows_to_linux.apply(vec![lock(Some(true), Some(false)), key("KeyA", true)]) == vec![lock(Some(true), Some(false)), key("KeyA", true)]);
+        // macOS 뷰어 → 다른 OS: Caps Lock 은 한/영이라 지우고, Num Lock 은 Mac 에 없어 지운다 — 남는 것이 없으면 보내지 않는다
+        let mut mac_to_windows = ViewerKeyFixups::new(RemoteOs::Macos, RemoteOs::Windows);
+        assert!(mac_to_windows.apply(vec![lock(Some(true), Some(false)), key("KeyA", true)]) == vec![key("KeyA", true)]);
+        // macOS 끼리: Caps Lock 은 진짜 잠금이라 맞춘다
+        let mut mac_to_mac = ViewerKeyFixups::new(RemoteOs::Macos, RemoteOs::Macos);
+        assert!(mac_to_mac.apply(vec![lock(Some(true), Some(false))]) == vec![lock(Some(true), None)]);
+        // 다른 OS → macOS 호스트: 지우지 않는다(호스트가 모르는 Num Lock 은 호스트가 건너뛴다)
+        let mut windows_to_mac = ViewerKeyFixups::new(RemoteOs::Windows, RemoteOs::Macos);
+        assert!(windows_to_mac.apply(vec![lock(Some(false), Some(true))]) == vec![lock(Some(false), Some(true))]);
+    }
+
+    #[test]
     fn host_notice_text_is_cleaned_before_it_reaches_the_gui() {
         use gpv_remote_core::wire::RemoteHostNoticeKind;
         let notice = sanitized_host_notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some(format!("libx264\u{202E}\r\n{}", "x".repeat(500))) });
@@ -947,6 +981,7 @@ mod tests {
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264\u{0}".into()) }],
             files: true,
             auto_approved: true,
+            can_lock: true,
         };
         let connect = Action::Connect {
             minor: 0,
@@ -958,8 +993,12 @@ mod tests {
             files: false,
             // 자동 재접속의 근거일 뿐 권한이 아니다 — 그대로 넘긴다
             auto_approved: true,
+            // 보기 전용 세션에 실려 온 canLock 도 믿지 않는다 — [잠그기]를 그리지 않는다
+            can_lock: false,
         };
         assert_eq!(route_host_message(None, hello_ack(), &mut to_gui, 0), connect);
+        let control_ack = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: Vec::new(), notices: Vec::new(), files: false, auto_approved: false, can_lock: true };
+        assert!(matches!(route_host_message(None, control_ack, &mut to_gui, 0), Action::Connect { can_lock: true, .. }));
         // 세션 도중의 디스플레이 목록은 연결 뒤에만, 알림과 같은 건수 안에서 넘긴다
         let displays = || HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) };
         let mut limited = HostTimedGuiMessageWindow::new(1);

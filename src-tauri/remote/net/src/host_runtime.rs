@@ -266,7 +266,7 @@ impl HostRuntime {
         for live in self.policy.live_connections() {
             let (HostLiveConnection::AwaitingApproval { conn_serial } | HostLiveConnection::InSession { conn_serial }) = live;
             eprintln!("remote-net: connection {conn_serial} did not finish its cleanup in time and was aborted");
-            self.finish_connection(conn_serial, reason, None, now_ms);
+            self.finish_connection(conn_serial, reason, None, false, now_ms);
         }
         self.live_commands.clear();
         self.viewer_wants_files.clear();
@@ -291,7 +291,8 @@ impl HostRuntime {
         }
     }
 
-    fn finish_connection(&mut self, conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath>, now_ms: u64) {
+    /// `locked` = 세션 끝 정리에서 도우미가 잠근 것을 확인했다(연결 태스크가 끝맺지 못한 경로는 false — 확인한 것이 없다).
+    fn finish_connection(&mut self, conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath>, locked: bool, now_ms: u64) {
         self.live_commands.remove(&conn_serial);
         self.viewer_wants_files.remove(&conn_serial);
         match self.policy.on_connection_gone(conn_serial, now_ms) {
@@ -307,6 +308,7 @@ impl HostRuntime {
                         duration_ms: now_ms.saturating_sub(session.started_at_ms),
                         reason,
                         path: path.or(session.path),
+                        locked,
                     },
                 );
                 self.gui.send(HostNetToGuiMessage::SessionChanged { session: None });
@@ -367,7 +369,7 @@ impl HostRuntime {
             eprintln!("remote-net: a connection task ended abnormally: {e}");
             // 그 태스크는 ConnectionFinished 를 보내지 못했다 — 쥐고 있던 승인 요청·세션을 여기서 치운다
             if let Some((_, conn_serial)) = open {
-                self.finish_connection(conn_serial, RemoteSessionEndReason::ConnectionLost, None, epoch_ms_now());
+                self.finish_connection(conn_serial, RemoteSessionEndReason::ConnectionLost, None, false, epoch_ms_now());
             }
         }
     }
@@ -417,7 +419,7 @@ impl HostRuntime {
                     self.gui.send(HostNetToGuiMessage::SessionChanged { session: Some(session) });
                 }
             }
-            HostEvent::ConnectionFinished { conn_serial, reason, path } => self.finish_connection(conn_serial, reason, path, now_ms),
+            HostEvent::ConnectionFinished { conn_serial, reason, path, locked } => self.finish_connection(conn_serial, reason, path, locked, now_ms),
             HostEvent::ApprovalExpired { request_id } => {
                 if let Some(conn_serial) = self.policy.on_approval_expired(&request_id, now_ms) {
                     self.command_connection(conn_serial, HostConnCommand::Deny(RemoteDeniedReason::Timeout));
@@ -725,7 +727,7 @@ mod tests {
         assert!(audit.iter().any(|entry| matches!(&entry.event, RemoteAuditEvent::SessionStarted { auto_approved: true, permission: RemotePermission::Control, files: true, .. })), "{audit:?}");
         // 마지막 접속 시각이 디스크에도 남는다
         assert!(HostStateDir::new(dir.clone()).load_config().unwrap().peers[0].peer.last_connected_at_ms.is_some());
-        runtime.finish_connection(3, RemoteSessionEndReason::ViewerLeft, None, epoch_ms_now());
+        runtime.finish_connection(3, RemoteSessionEndReason::ViewerLeft, None, false, epoch_ms_now());
 
         // 바로 접속을 끈 뒤 승인 창으로 선 세션은 auto_approved = false — 뷰어가 다음 끊김부터 다시 붙지 않는다
         let turn_off = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: false };
@@ -736,7 +738,7 @@ mod tests {
         let decide = HostControlRequest::SessionDecide { request_id, decision: RemoteApprovalDecision::Control, remember: false };
         runtime.answer_gui_request(decide).await.unwrap();
         assert!(matches!(receiver.try_recv(), Ok(HostConnCommand::Grant { auto_approved: false, .. })));
-        runtime.finish_connection(4, RemoteSessionEndReason::ViewerLeft, None, epoch_ms_now());
+        runtime.finish_connection(4, RemoteSessionEndReason::ViewerLeft, None, false, epoch_ms_now());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

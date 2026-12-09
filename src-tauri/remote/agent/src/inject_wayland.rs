@@ -100,6 +100,8 @@ fn push_wayland_inputs_for_event(event: &RemoteInputEvent, stream_size: Option<(
             inputs.push(WaylandInjectedInput::Keysym { keysym: XK_HANGUL, press: true });
             inputs.push(WaylandInjectedInput::Keysym { keysym: XK_HANGUL, press: false });
         }
+        // 포털에는 지금 Lock 켜짐을 읽는 길이 없다 — 모르는 채 누르면 맞던 것이 어긋난다. 맞추지 않을 뿐 버린 입력으로 세지 않는다.
+        RemoteInputEvent::LockState { .. } => {}
         RemoteInputEvent::Unknown => return false,
     }
     true

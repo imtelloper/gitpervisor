@@ -267,8 +267,9 @@ fn dxgi_exit_code_for(error: HRESULT, otherwise: i32) -> i32 {
 }
 
 /// 잠금 화면(LockApp)은 입력 데스크톱을 바꾸지 않는다 — 잠긴 동안에도 OpenInputDesktop 은 "Default" 를 준다(2026-12-01 실측). 그래서
-/// 세션의 잠김 표시를 따로 본다. 못 재면 잠기지 않은 것으로 둔다 — 그때는 감독 루프의 첫 프레임 기한이 받는다.
-fn windows_session_is_locked() -> bool {
+/// 세션의 잠김 표시를 따로 본다. 못 재면 잠기지 않은 것으로 둔다 — 그때는 감독 루프의 첫 프레임 기한이 받는다. 세션 끝 잠금의 확인
+/// (`DesktopBackend::desktop_is_locked`)도 이것을 본다.
+pub(crate) fn windows_session_is_locked() -> bool {
     use windows_sys::Win32::System::RemoteDesktop::{
         WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
     };

@@ -173,6 +173,15 @@ pub enum RemoteInputEvent {
     /// 호스트 배열이 맞는 키가 PC 마다 달라서, 물리 키 경로와 따로 둔다. Windows 호스트는 VK_HANGUL 을 넣는다.
     /// 옛 호스트는 `Unknown` 으로 읽어 버린다.
     HangulToggle,
+    /// 뷰어의 Caps Lock · Num Lock 켜짐(설계서 rustdesk-adoption §8 L) — 뷰어가 Lock 키가 아닌 키의 keydown 앞에 넣는다. 호스트는 지금
+    /// 켜짐과 다른 것만 그 키를 눌렀다 떼어 맞춘다(`keymap::lock_keys_to_toggle`). None = 맞추지 않는다(macOS 뷰어의 Num Lock ·
+    /// Caps Lock 이 한/영인 조합의 Caps Lock). 옛 호스트는 `Unknown` 으로 읽어 버린다.
+    LockState {
+        #[serde(default)]
+        caps: Option<bool>,
+        #[serde(default)]
+        num: Option<bool>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -185,6 +194,7 @@ impl std::fmt::Debug for RemoteInputEvent {
             Self::Button { .. } => "Button(<redacted>)",
             Self::Wheel { .. } => "Wheel(<redacted>)",
             Self::HangulToggle => "HangulToggle",
+            Self::LockState { .. } => "LockState",
             Self::Unknown => "Unknown",
         })
     }
@@ -200,7 +210,7 @@ pub fn retain_injectable_input_events(events: Vec<RemoteInputEvent>) -> (Vec<Rem
         .filter(|event| match event {
             RemoteInputEvent::Key { code, .. } => key_code_is_known(code),
             RemoteInputEvent::Button { n, .. } => *n < MOUSE_BUTTON_COUNT,
-            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::HangulToggle => true,
+            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::HangulToggle | RemoteInputEvent::LockState { .. } => true,
             RemoteInputEvent::Unknown => false,
         })
         .collect();
@@ -262,6 +272,13 @@ pub enum ViewerToHostMessage {
     ClipboardText {
         text: Redacted<String>,
     },
+    /// 원격 PC 를 지금 잠근다(input-7) — 제어 세션에서만 받고, 호스트는 3초에 한 번만 따른다. 잠그기는 내리는 변경이라 호스트 설정 없이
+    /// 받는다(§0-4). 이 메시지 전의 호스트는 `Unknown` 으로 버린다 — 그 호스트는 `HelloAck.can_lock` 을 싣지 않아 뷰어가 버튼을 그리지 않는다.
+    LockHost,
+    /// 이 세션이 끝나면(어떤 사유로든) 원격 PC 를 잠근다(session-6) — 세션 한 번짜리 토글. 제어 세션에서만 받는다.
+    LockOnEnd {
+        on: bool,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -293,6 +310,10 @@ pub enum HostToViewerMessage {
         /// (session-2). 이 필드 전의 호스트는 싣지 않는다 — false = 자동 재접속 없음. false 면 싣지 않는다.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         auto_approved: bool,
+        /// 이 호스트가 데스크톱을 잠글 수 있고 세션이 제어 권한이다 — 뷰어가 [잠그기] · "끝나면 잠그기"를 그리는 근거(input-7 · session-6).
+        /// 이 필드 전의 호스트 · 잠글 길이 없는 백엔드는 false(싣지 않는다).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_lock: bool,
     },
     HostNotice(RemoteHostNotice),
     /// 세션 도중 호스트의 모니터 구성이 바뀌었다(§11.3) — `HelloAck.displays` 를 갈아 끼운다. 이 메시지 전의 뷰어는 `Unknown` 으로
@@ -506,6 +527,7 @@ mod tests {
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: Some("3".into()) }],
             files: true,
             auto_approved: false,
+            can_lock: false,
         };
         let json = String::from_utf8(encode_control_frame(&ack).unwrap()[4..].to_vec()).unwrap();
         assert_eq!(
@@ -585,6 +607,36 @@ mod tests {
     }
 
     #[test]
+    fn lock_requests_round_trip_and_old_peers_ignore_them() {
+        let shapes = [
+            (ViewerToHostMessage::LockHost, r#"{"type":"LockHost"}"#),
+            (ViewerToHostMessage::LockOnEnd { on: true }, r#"{"type":"LockOnEnd","on":true}"#),
+            (ViewerToHostMessage::LockOnEnd { on: false }, r#"{"type":"LockOnEnd","on":false}"#),
+        ];
+        // 이 메시지 전의 호스트(tag = "type" + Unknown 인 같은 모양)는 모르는 값으로 버린다 — 세션은 그대로다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type")]
+        enum HostBeforeLock {
+            Pause,
+            #[serde(other)]
+            Unknown,
+        }
+        for (message, expected) in shapes {
+            let frame = encode_control_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[4..]).unwrap(), expected);
+            assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), message);
+            assert_eq!(decode_control_frame_body::<HostBeforeLock>(&frame[4..]).unwrap(), HostBeforeLock::Unknown);
+        }
+        // canLock 은 잠글 수 있을 때만 싣는다 — 이 필드 전의 호스트가 보낸 HelloAck 는 false(버튼 없음)로 읽힌다
+        let ack = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: false, auto_approved: false, can_lock: true };
+        let frame = encode_control_frame(&ack).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[],"files":false,"canLock":true}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), ack);
+        let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[]}"#).unwrap();
+        assert!(matches!(old_ack, HostToViewerMessage::HelloAck { can_lock: false, .. }));
+    }
+
+    #[test]
     fn clipboard_text_must_be_non_empty_within_the_limit_and_fit_a_control_frame_once_escaped() {
         assert!(clipboard_text_is_sendable("a"));
         assert!(!clipboard_text_is_sendable(""));
@@ -607,7 +659,7 @@ mod tests {
         let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[]}"#).unwrap();
         assert!(matches!(old_ack, HostToViewerMessage::HelloAck { files: false, auto_approved: false, .. }));
         // 바로 접속 세션만 싣는다 — 실은 값은 그대로 돌아온다
-        let auto = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: true };
+        let auto = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: true, can_lock: false };
         let frame = encode_control_frame(&auto).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[],"files":true,"autoApproved":true}"#);
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), auto);
@@ -676,5 +728,29 @@ mod tests {
         events.resize(INPUT_EVENTS_PER_BATCH_MAX + 10, RemoteInputEvent::Move { x: 1, y: 1 });
         let (kept, dropped) = retain_injectable_input_events(events);
         assert_eq!((kept.len(), dropped), (INPUT_EVENTS_PER_BATCH_MAX - 3, 13));
+    }
+
+    #[test]
+    fn lock_state_rides_the_input_batch_and_an_older_host_drops_only_it() {
+        let lock: RemoteInputEvent = serde_json::from_str(r#"{"t":"lockState","caps":true,"num":false}"#).unwrap();
+        assert_eq!(lock, RemoteInputEvent::LockState { caps: Some(true), num: Some(false) });
+        // 빠진 칸 · null = 맞추지 않는다
+        assert_eq!(serde_json::from_str::<RemoteInputEvent>(r#"{"t":"lockState","caps":null}"#).unwrap(), RemoteInputEvent::LockState { caps: None, num: None });
+        assert_eq!(serde_json::from_str::<RemoteInputEvent>(&serde_json::to_string(&lock).unwrap()).unwrap(), lock);
+        assert_eq!(format!("{lock:?}"), "LockState");
+        // 호스트 net · 도우미의 거르기를 지난다 — 속도 상한에서는 이벤트 한 건이다
+        let key = RemoteInputEvent::Key { code: "KeyA".into(), down: true, repeat: false };
+        assert_eq!(retain_injectable_input_events(vec![lock.clone(), key.clone()]), (vec![lock, key], 0));
+
+        // 이 변형 전의 호스트(tag = "t" + Unknown 인 같은 모양)는 그것만 모르는 값으로 버리고 뒤의 키는 그대로 읽는다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "t", rename_all = "camelCase")]
+        enum HostBeforeLockState {
+            Key { code: String },
+            #[serde(other)]
+            Unknown,
+        }
+        let older: Vec<HostBeforeLockState> = serde_json::from_str(r#"[{"t":"lockState","caps":true,"num":false},{"t":"key","code":"KeyA","down":true}]"#).unwrap();
+        assert_eq!(older, [HostBeforeLockState::Unknown, HostBeforeLockState::Key { code: "KeyA".into() }]);
     }
 }

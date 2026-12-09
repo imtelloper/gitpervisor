@@ -12,7 +12,7 @@
 //!   규칙 밖에서 뺀 것은 `Power` 하나 — 무인 호스트가 꺼지면 사람이 가야 한다.
 //! 값을 손으로 고치지 마라. 표를 바꾸려면 원본을 다시 받아 같은 규칙으로 뽑는다.
 
-use crate::wire::RemoteOs;
+use crate::wire::{RemoteInputEvent, RemoteOs};
 
 /// (code, Windows 스캔코드 — 상위 바이트 0xe0 = 확장 키, macOS 가상 키코드 — 0xffff = 없음, Linux evdev)
 const KEYMAP_ROWS: &[(&str, u16, u16, u16)] = &[
@@ -215,10 +215,80 @@ pub fn host_injects_key_repeat(host_os: RemoteOs) -> bool {
     }
 }
 
+/// Caps Lock · Num Lock 의 켜짐(설계서 rustdesk-adoption §8 L). None = 모른다 · 맞추지 않는다 — 와이어의 `LockState` 와 호스트가 읽은
+/// 상태(macOS 호스트에는 Num Lock 이 없다)를 같은 모양으로 담는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LockKeyStates {
+    pub caps: Option<bool>,
+    pub num: Option<bool>,
+}
+
+impl LockKeyStates {
+    /// 같은 묶음에서 앞서 넣은 Lock 키 누름을 반영한다. 호스트는 묶음을 넣기 **전에** 한 번 읽는데, [CapsLock 누름 · 뗌, LockState]
+    /// 가 한 묶음으로 오면 읽은 값에는 그 누름이 없어 맞추기가 한 번 더 뒤집는다. 반복 keydown 은 켜짐을 바꾸지 않는다(OS 는 뗀 키의
+    /// 새 누름에서만 뒤집는다). macOS 는 키 이벤트로 뒤집히지 않아 이것을 쓰지 않는다.
+    pub fn note_injected_key(&mut self, code: &str, down: bool, repeat: bool) {
+        if !down || repeat {
+            return;
+        }
+        let flip = |state: &mut Option<bool>| *state = state.map(|on| !on);
+        match code {
+            "CapsLock" => flip(&mut self.caps),
+            "NumLock" => flip(&mut self.num),
+            _ => {}
+        }
+    }
+}
+
+/// 뷰어가 원하는 켜짐(`wanted`)에 맞추려고 호스트가 눌렀다 뗄 Lock 키 `code` 들. 둘 다 아는 것만, 다를 때만 — 같은데 누르면 맞던 것이
+/// 어긋난다. 세션이 끝날 때 되돌리지 않는다(원격 사용자가 친 결과다).
+pub fn lock_keys_to_toggle(host: LockKeyStates, wanted: LockKeyStates) -> Vec<&'static str> {
+    let differs = |host: Option<bool>, wanted: Option<bool>| matches!((host, wanted), (Some(host), Some(wanted)) if host != wanted);
+    let mut codes = Vec::new();
+    if differs(host.caps, wanted.caps) {
+        codes.push("CapsLock");
+    }
+    if differs(host.num, wanted.num) {
+        codes.push("NumLock");
+    }
+    codes
+}
+
+/// 호스트의 Lock 켜짐을 읽어야 하는 묶음인가 — 읽기는 OS 를 부르므로 `LockState` 가 든 묶음에서만 한다.
+pub fn input_batch_has_lock_state(events: &[RemoteInputEvent]) -> bool {
+    events.iter().any(|event| matches!(event, RemoteInputEvent::LockState { .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn only_lock_keys_whose_state_differs_on_both_known_sides_are_toggled() {
+        let state = |caps, num| LockKeyStates { caps, num };
+        assert!(lock_keys_to_toggle(state(Some(false), Some(true)), state(Some(false), Some(true))).is_empty());
+        assert_eq!(lock_keys_to_toggle(state(Some(false), Some(true)), state(Some(true), Some(true))), ["CapsLock"]);
+        assert_eq!(lock_keys_to_toggle(state(Some(true), Some(true)), state(Some(false), Some(false))), ["CapsLock", "NumLock"]);
+        // 모르는 쪽(macOS 호스트의 Num Lock · 지운 Caps Lock)은 누르지 않는다
+        assert!(lock_keys_to_toggle(state(Some(false), None), state(Some(false), Some(true))).is_empty());
+        assert!(lock_keys_to_toggle(state(Some(false), Some(false)), state(None, None)).is_empty());
+        // 맞추기에 쓰는 두 키는 표에 있다(Windows 스캔코드 · X11 키코드가 나온다)
+        assert!(["CapsLock", "NumLock"].iter().all(|code| key_code_is_known(code) && windows_scancode_for_key_code(code).is_some()));
+    }
+
+    #[test]
+    fn a_fresh_lock_key_press_earlier_in_the_batch_flips_the_state_read_before_it() {
+        let mut host = LockKeyStates { caps: Some(false), num: None };
+        host.note_injected_key("CapsLock", true, false);
+        assert_eq!(host, LockKeyStates { caps: Some(true), num: None });
+        // 뗌 · 반복 · 다른 키 · 모르는 켜짐은 그대로다
+        host.note_injected_key("CapsLock", false, false);
+        host.note_injected_key("CapsLock", true, true);
+        host.note_injected_key("KeyA", true, false);
+        host.note_injected_key("NumLock", true, false);
+        assert_eq!(host, LockKeyStates { caps: Some(true), num: None });
+    }
 
     #[test]
     fn three_os_tables_cover_the_same_code_set() {

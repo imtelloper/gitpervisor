@@ -56,7 +56,7 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 17] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 19] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
@@ -67,6 +67,9 @@ pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 17] = [
     "remote_viewer_pause",
     "remote_viewer_resume",
     "remote_viewer_select_display",
+    // 그 탭이 연결한 원격 PC 를 잠근다 · 끝날 때 잠글지 정한다(원격 도입 설계서 §8-K) — 제어 세션만 지나간다(뷰어 net · 호스트 net 이 거른다)
+    "remote_viewer_lock_host",
+    "remote_viewer_lock_on_end",
     "remote_viewer_disconnect",
     "remote_viewer_close_tab",
     "remote_viewer_move_tab_to_new_window",
@@ -827,8 +830,8 @@ fn viewer_net_message_for_window(message: ViewerNetToGuiMessage) -> ViewerNetToG
     let cleaned = |notice: RemoteHostNotice| RemoteHostNotice { kind: notice.kind, detail: notice.detail.map(|detail| sanitize_peer_text(&detail, PEER_TEXT_MAX_CHARS)) };
     match message {
         ViewerNetToGuiMessage::Notice(notice) => ViewerNetToGuiMessage::Notice(cleaned(notice)),
-        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files, auto_approved } } => ViewerNetToGuiMessage::State {
-            state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices: notices.into_iter().map(cleaned).collect(), files, auto_approved },
+        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files, auto_approved, can_lock } } => ViewerNetToGuiMessage::State {
+            state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices: notices.into_iter().map(cleaned).collect(), files, auto_approved, can_lock },
         },
         other => other,
     }
@@ -1586,7 +1589,7 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_seventeen_viewer_commands() {
+    fn viewer_window_reaches_only_the_nineteen_viewer_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
@@ -1597,6 +1600,8 @@ mod tests {
             "remote_viewer_disconnect",
             "remote_viewer_frames_done",
             "remote_viewer_input",
+            "remote_viewer_lock_host",
+            "remote_viewer_lock_on_end",
             "remote_viewer_move_tab_to_new_window",
             "remote_viewer_open_files",
             "remote_viewer_pause",
@@ -1890,12 +1895,13 @@ mod tests {
                 notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: dirty() }, RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None }],
                 files: true,
                 auto_approved: true,
+                can_lock: true,
             },
         };
-        let ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, displays, notices, files, auto_approved, .. } } = viewer_net_message_for_window(connected) else {
+        let ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, displays, notices, files, auto_approved, can_lock, .. } } = viewer_net_message_for_window(connected) else {
             panic!("a connected State must stay one");
         };
-        assert_eq!((permission, displays.len(), notices.len(), files, auto_approved), (RemotePermission::Control, 1, 2, true, true));
+        assert_eq!((permission, displays.len(), notices.len(), files, auto_approved, can_lock), (RemotePermission::Control, 1, 2, true, true, true));
         assert_eq!(notices[0].detail.as_ref().map(|detail| detail.chars().count()), Some(PEER_TEXT_MAX_CHARS));
         assert_eq!(notices[1].detail, None);
         // 그 밖의 메시지는 그대로 지나간다
@@ -1948,7 +1954,7 @@ mod tests {
     fn viewer_net_output_reaches_the_window_in_order_and_an_unexplained_end_becomes_connection_lost() {
         let json = |message: &ViewerNetToGuiMessage| encode_local_json_frame(message).unwrap();
         let state = |state| ViewerNetToGuiMessage::State { state };
-        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: false, auto_approved: false });
+        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: false, auto_approved: false, can_lock: false });
         let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, boost: false, avcc: "AQ==".into() });
         let denied = state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: gpv_remote_core::wire::RemoteDeniedReason::Rejected } });
         let lost = viewer_window_json_message(&state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::ConnectionLost })).unwrap();
@@ -2243,7 +2249,7 @@ mod tests {
         let (old_sent, new_sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (session, from_gui) = test_session(u64::MAX - 41, recording_sink("remote-viewer-test-old", true, old_sent.clone(), Arc::default()));
         let state = |phase: RemoteViewerLinkState| viewer_window_json_message(&ViewerNetToGuiMessage::State { state: phase }).unwrap();
-        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: false });
+        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: false, can_lock: false });
         let displays = |n: u32| {
             let displays = (0..n).map(|id| RemoteDisplay { id, width: 1920, height: 1080, primary: id == 0 }).collect();
             viewer_window_json_message(&ViewerNetToGuiMessage::Displays { displays, capture_display_id: None }).unwrap()

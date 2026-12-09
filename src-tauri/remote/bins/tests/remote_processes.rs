@@ -716,6 +716,39 @@ fn a_killed_host_net_still_gets_keys_released_and_leaves_no_process() {
     assert_eq!(restarted.close_link_and_exit_code(), 0);
 }
 
+/// [잠그기] · "끝나면 잠그기"(원격 도입 설계서 §8-K): 뷰어의 잠그기가 도우미까지 가고, 켜 둔 세션은 망이 끊겨 끝나도(여기서는 호스트 net 이
+/// 죽어 도우미가 스스로 끝낸다 — 끝을 알려 줄 net 이 없는 가장 나쁜 경우) 도우미가 잠근다. 가짜 도우미는 OS 를 잠그지 않고 표지만 남긴다.
+#[test]
+fn a_lock_on_end_session_is_locked_even_when_the_link_drops() {
+    let _one_at_a_time = ONE_SCENARIO_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = LiveRemoteSession::start("lock-on-end", RemoteApprovalDecision::Control);
+    session.viewer.send(&GuiToViewerNetMessage::LockHost);
+    wait_for_fake_agent_log(&session.fake_agent_log, "the lock now", |lines| has_marker(lines, "lockRequested"));
+    session.viewer.send(&GuiToViewerNetMessage::LockOnEnd { on: true });
+    // 같은 제어 스트림 · 같은 도우미 링크로 뒤따른 키가 기록됐으면 그 앞의 "끝나면 잠그기"도 도우미에 닿았다
+    session.viewer.send_input(vec![control_left_down()]);
+    wait_for_fake_agent_log(&session.fake_agent_log, "the held key", |lines| lines.len() >= 3);
+    session.watch_capture_children_spawned_so_far();
+
+    let killed_at = Instant::now();
+    session.host.net.process.kill().unwrap();
+    session.host.net.process.wait().unwrap();
+    let recorded = wait_for_fake_agent_log(&session.fake_agent_log, "the lock at the end", |lines| lines.iter().filter(|line| line["marker"] == "lockRequested").count() >= 2);
+    assert_eq!(
+        recorded,
+        [
+            json!({ "marker": "sessionStart", "label": PEER_NAME, "permission": "control", "unattended": false }),
+            json!({ "marker": "lockRequested" }),
+            json!({ "t": "key", "code": "ControlLeft", "down": true, "repeat": false }),
+            control_left_released_marker(),
+            json!({ "marker": "sessionEnd", "reason": "connectionLost" }),
+            json!({ "marker": "lockRequested" }),
+        ]
+    );
+    session.assert_agent_and_capture_children_are_gone(killed_at);
+    session.viewer.net.to_net = None;
+}
+
 #[test]
 fn closing_the_gui_link_ends_the_session_and_the_host_net_exits_cleanly() {
     let _one_at_a_time = ONE_SCENARIO_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

@@ -470,6 +470,19 @@ pub fn remote_viewer_select_display(webview: tauri::Webview, session_id: u64, di
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::SelectDisplay { display_id })
 }
 
+/// 그 탭의 원격 PC 를 지금 잠근다(원격 도입 설계서 §8-K). 제어 세션이 아니면 뷰어 net 이 보내지 않고 호스트 net 도 버린다. 3초 안의
+/// 거듭된 요청은 호스트 net 이 버린다.
+#[tauri::command(async)]
+pub fn remote_viewer_lock_host(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::LockHost)
+}
+
+/// "끝나면 잠그기" — 켜 두면 이 세션이 어떻게 끝나든(망 끊김 · 유휴 끊김 · 긴급 중지 포함) 원격 PC 의 도우미가 잠근다.
+#[tauri::command(async)]
+pub fn remote_viewer_lock_on_end(webview: tauri::Webview, session_id: u64, on: bool) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::LockOnEnd { on })
+}
+
 /// 그 탭의 접속만 끊는다(탭은 남는다 — 끊김 화면 · 다시 접속). 접속이 없어도 성공이다. 돌아온 시점에는 뷰어 net 이 사라져 있다 —
 /// 바로 이어지는 connect 가 깨끗이 시작한다.
 #[tauri::command(async)]

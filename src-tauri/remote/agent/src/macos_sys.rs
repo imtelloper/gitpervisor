@@ -4,7 +4,7 @@
 //! `CGDisplayCreateImage` 는 macOS 14 에서 폐기 예정으로 표시됐지만 macOS 27.2 에서도 실행 중에 동작한다(2026-12-02 실측 — Retina
 //! 3024×1964 한 장 약 26ms). 대체(ScreenCaptureKit)는 비동기 콜백 · 새 크레이트가 들어 `capture_macos.rs` 하나를 바꾸면 되게 가둬 둔다.
 
-#![allow(non_upper_case_globals, non_snake_case)]
+#![allow(non_upper_case_globals, non_snake_case, non_camel_case_types)]
 
 use std::ffi::c_void;
 
@@ -20,6 +20,8 @@ pub(crate) type CGDisplayModeRef = *const c_void;
 pub(crate) type CGEventRef = *mut c_void;
 pub(crate) type CGEventSourceRef = *mut c_void;
 pub(crate) type IOPMAssertionID = u32;
+/// mach 포트 이름 — `io_object_t` · `io_connect_t` · `task_t` 가 다 이것이다.
+pub(crate) type mach_port_t = u32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +72,7 @@ pub(crate) const kCGEventFlagMaskShift: u64 = 0x0002_0000;
 pub(crate) const kCGEventFlagMaskControl: u64 = 0x0004_0000;
 pub(crate) const kCGEventFlagMaskAlternate: u64 = 0x0008_0000;
 pub(crate) const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
+pub(crate) const kCGEventFlagMaskAlphaShift: u64 = 0x0001_0000;
 
 // CGEventField
 pub(crate) const kCGMouseEventClickState: u32 = 1;
@@ -82,6 +85,11 @@ pub(crate) const kCGScrollEventUnitLine: u32 = 1;
 pub(crate) const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 pub(crate) const kIOPMAssertionLevelOn: u32 = 255;
 pub(crate) const kIOReturnSuccess: i32 = 0;
+/// `kIOMainPortDefault`(옛 이름 kIOMasterPortDefault) = MACH_PORT_NULL.
+pub(crate) const kIOMainPortDefault: mach_port_t = 0;
+// IOKit/hidsystem/IOHIDShared.h · IOHIDLib 의 값
+pub(crate) const kIOHIDParamConnectType: u32 = 1;
+pub(crate) const kIOHIDCapsLockState: i32 = 0x0000_0001;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -108,6 +116,7 @@ extern "C" {
     pub(crate) fn CGRequestScreenCaptureAccess() -> bool;
 
     pub(crate) fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
+    pub(crate) fn CGEventSourceFlagsState(state: i32) -> u64;
     pub(crate) fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub(crate) fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     pub(crate) fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, keycode: u16, key_down: bool) -> CGEventRef;
@@ -131,6 +140,19 @@ extern "C" {
     pub(crate) fn IOPMAssertionCreateWithName(assertion_type: CFStringRef, level: u32, name: CFStringRef, id: *mut IOPMAssertionID) -> i32;
     pub(crate) fn IOPMAssertionRelease(id: IOPMAssertionID) -> i32;
     pub(crate) fn IOPMAssertionDeclareUserActivity(name: CFStringRef, user_type: u32, id: *mut IOPMAssertionID) -> i32;
+
+    /// 돌려주는 사전은 `IOServiceGetMatchingService` 가 가져간다(놓지 않는다).
+    pub(crate) fn IOServiceMatching(name: *const std::ffi::c_char) -> CFDictionaryRef;
+    pub(crate) fn IOServiceGetMatchingService(main_port: mach_port_t, matching: CFDictionaryRef) -> mach_port_t;
+    pub(crate) fn IOServiceOpen(service: mach_port_t, owning_task: mach_port_t, connect_type: u32, connect: *mut mach_port_t) -> i32;
+    pub(crate) fn IOServiceClose(connect: mach_port_t) -> i32;
+    pub(crate) fn IOObjectRelease(object: mach_port_t) -> i32;
+    pub(crate) fn IOHIDSetModifierLockState(handle: mach_port_t, selector: i32, state: bool) -> i32;
+}
+
+// libSystem(기본 링크) — C 의 `mach_task_self()` 매크로가 읽는 전역이다.
+extern "C" {
+    pub(crate) static mach_task_self_: mach_port_t;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -146,6 +168,16 @@ extern "C" {
     pub(crate) static kCFTypeDictionaryKeyCallBacks: c_void;
     pub(crate) static kCFTypeDictionaryValueCallBacks: c_void;
     pub(crate) fn CFDictionaryCreate(alloc: *const c_void, keys: *const CFTypeRef, values: *const CFTypeRef, count: isize, key_callbacks: *const c_void, value_callbacks: *const c_void) -> CFDictionaryRef;
+    pub(crate) fn CFDictionaryGetValue(dictionary: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+    pub(crate) fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
+    pub(crate) fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    pub(crate) fn CFBooleanGetTypeID() -> usize;
+}
+
+// 세션 끝 잠금의 확인(desktop_macos.rs) — 이 세션의 화면이 잠겼는가(`CGSSessionScreenIsLocked`).
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    pub(crate) fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
 }
 
 /// `CFStringCreateWithCString` 으로 만든 문자열 — 놓을 때 `CFRelease`. None = 만들지 못했다.

@@ -51,6 +51,45 @@ fn declare_user_activity() {
     }
 }
 
+/// `login.framework` 의 `SACLockScreenImmediate` — 공개 API 에는 화면을 곧바로 잠그는 길이 없다(설계서 §8-K).
+type SacLockScreenImmediate = unsafe extern "C" fn() -> i32;
+
+/// 비공개 API 라 판마다 없을 수 있다 — 찾지 못하면 조용히 None 이고 뷰어는 [잠그기]를 그리지 않는다(`can_lock`).
+fn resolve_sac_lock_screen_immediate() -> Option<SacLockScreenImmediate> {
+    const LOGIN_FRAMEWORK: &std::ffi::CStr = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+    // SAFETY: NUL 로 끝나는 경로 · 이름을 넘긴다. 핸들은 놓지 않는다 — 받은 함수 포인터가 프로세스가 끝날 때까지 살아야 한다.
+    // 기호는 인자 없이 int 를 돌려주는 C 함수다.
+    unsafe {
+        let handle = libc::dlopen(LOGIN_FRAMEWORK.as_ptr(), libc::RTLD_LAZY);
+        if handle.is_null() {
+            agent_log!("login.framework could not be opened; this Mac cannot be locked remotely");
+            return None;
+        }
+        let symbol = libc::dlsym(handle, c"SACLockScreenImmediate".as_ptr());
+        if symbol.is_null() {
+            agent_log!("SACLockScreenImmediate was not found; this Mac cannot be locked remotely");
+            return None;
+        }
+        Some(std::mem::transmute::<*mut libc::c_void, SacLockScreenImmediate>(symbol))
+    }
+}
+
+/// 이 로그인 세션의 화면이 잠겼는가(`CGSSessionScreenIsLocked` — 잠기지 않았으면 키가 없다).
+fn mac_session_screen_is_locked() -> bool {
+    let Some(key) = OwnedCFString::new(c"CGSSessionScreenIsLocked") else { return false };
+    // SAFETY: Copy 규칙의 사전을 받아 다 쓰고 놓는다. 값은 사전이 쥔 것(Get 규칙)이라 놓지 않고, 불린인지 확인하고 읽는다.
+    unsafe {
+        let session = CGSessionCopyCurrentDictionary();
+        if session.is_null() {
+            return false;
+        }
+        let value = CFDictionaryGetValue(session, key.0);
+        let locked = !value.is_null() && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value);
+        CFRelease(session);
+        locked
+    }
+}
+
 pub(crate) struct MacDesktop {
     input: MacInputInjector,
     /// 세션 동안 화면을 깨우는가. 출하 경로(`new`)는 언제나 true, 테스트의 `recording_inputs` 만 false 다.
@@ -58,16 +97,45 @@ pub(crate) struct MacDesktop {
     offered: Vec<MacDisplay>,
     captured: Option<MacDisplay>,
     display_kept_awake: Option<DisplayKeptAwake>,
+    /// 잠그는 함수. 테스트 백엔드는 찾지도 않는다 — 이 Mac 을 잠그지 않는다.
+    lock_screen: Option<SacLockScreenImmediate>,
 }
 
 impl MacDesktop {
     pub(crate) fn new() -> Self {
-        Self { input: MacInputInjector::posting_to_os(), wakes_the_screen: true, offered: Vec::new(), captured: None, display_kept_awake: None }
+        Self {
+            input: MacInputInjector::posting_to_os(),
+            wakes_the_screen: true,
+            offered: Vec::new(),
+            captured: None,
+            display_kept_awake: None,
+            lock_screen: resolve_sac_lock_screen_immediate(),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn recording_inputs(recorded: std::sync::Arc<std::sync::Mutex<Vec<crate::inject_macos::MacInjectedInput>>>) -> Self {
-        Self { input: MacInputInjector::recording(recorded), wakes_the_screen: false, offered: Vec::new(), captured: None, display_kept_awake: None }
+        Self { input: MacInputInjector::recording(recorded), wakes_the_screen: false, offered: Vec::new(), captured: None, display_kept_awake: None, lock_screen: None }
+    }
+
+    pub(crate) fn can_lock(&self) -> bool {
+        self.lock_screen.is_some()
+    }
+
+    /// 뷰어의 [잠그기] · "끝나면 잠그기"(설계서 §8-K).
+    pub(crate) fn lock_desktop(&mut self) {
+        match self.lock_screen {
+            // SAFETY: `resolve_sac_lock_screen_immediate` 가 찾은 인자 없는 함수다.
+            Some(lock) => {
+                let result = unsafe { lock() };
+                agent_log!("the desktop lock was requested (SACLockScreenImmediate returned {result})");
+            }
+            None => agent_log!("the desktop was not locked: this Mac has no way to lock it (or this is the test backend)"),
+        }
+    }
+
+    pub(crate) fn desktop_is_locked(&mut self) -> bool {
+        self.lock_screen.is_some() && crate::desktop_lock::desktop_locked_within(crate::desktop_lock::DESKTOP_LOCK_CONFIRM_TIMEOUT, mac_session_screen_is_locked, std::thread::sleep)
     }
 
     pub(crate) fn displays(&mut self) -> Vec<RemoteDisplay> {

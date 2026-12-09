@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpv_remote_core::keymap::{host_injects_key_repeat, macos_keycode_for_key_code};
+use gpv_remote_core::keymap::{host_injects_key_repeat, input_batch_has_lock_state, lock_keys_to_toggle, macos_keycode_for_key_code, LockKeyStates};
 use gpv_remote_core::pointer::{macos_point_from_normalized, WheelStepAccumulator};
 use gpv_remote_core::wire::{RemoteInputEvent, RemoteOs};
 
@@ -34,6 +34,8 @@ pub(crate) enum MacInjectedInput {
     Mouse { event_type: u32, x: f64, y: f64, button: u32, clicks: i64, flags: u64 },
     /// 줄 단위. 양수 = 위 · 왼쪽(CGEvent 의 부호 — DOM 과 반대다).
     Scroll { lines_y: i32, lines_x: i32 },
+    /// HID 시스템의 Caps Lock 잠금을 이 값으로 둔다 — 키 이벤트(kVK_CapsLock)로는 잠금이 뒤집히지 않는다.
+    CapsLock { on: bool },
 }
 
 /// 수식키 `code` → 그 키가 켜는 플래그. 왼쪽 · 오른쪽을 따로 세어 한쪽만 떼도 다른 쪽 플래그가 남는다.
@@ -102,7 +104,8 @@ impl MacInputState {
 
     /// 이벤트 하나를 `inputs` 에 잇는다. false = 바꿀 수 없어 버렸다(표에 없는 키 · 화면을 고르기 전의 이동 · 모르는 버튼 · 이 호스트가
     /// 아직 못 하는 [한/영] · 모르는 종류). `here` = 아직 움직인 적이 없을 때 버튼을 누를 자리(지금 커서 자리).
-    fn push(&mut self, event: &RemoteInputEvent, now: Instant, here: (f64, f64), inputs: &mut Vec<MacInjectedInput>) -> bool {
+    /// `host_locks` = 묶음 앞에서 읽은 호스트의 Lock 켜짐(묶음에 `LockState` 가 있을 때만).
+    fn push(&mut self, event: &RemoteInputEvent, now: Instant, here: (f64, f64), host_locks: &mut Option<LockKeyStates>, inputs: &mut Vec<MacInjectedInput>) -> bool {
         match event {
             RemoteInputEvent::Key { code, down, repeat } => {
                 let Some(keycode) = macos_keycode_for_key_code(code) else { return false };
@@ -147,6 +150,16 @@ impl MacInputState {
                     inputs.push(MacInjectedInput::Scroll { lines_y: -steps_y, lines_x: -steps_x });
                 }
             }
+            RemoteInputEvent::LockState { caps, num } => {
+                let Some(host) = host_locks.as_mut() else { return false };
+                // Mac 에는 Num Lock 이 없다(읽은 값이 None 이라 맞추지 않는다). Caps Lock 은 키를 누르는 대신 잠금 값을 직접 둔다.
+                let wanted = LockKeyStates { caps: *caps, num: *num };
+                if lock_keys_to_toggle(*host, wanted).contains(&"CapsLock") {
+                    let on = wanted.caps == Some(true);
+                    inputs.push(MacInjectedInput::CapsLock { on });
+                    host.caps = Some(on);
+                }
+            }
             // 입력 소스 전환(TIS)은 다음 단계다 — 그동안은 물리 키(Caps Lock · ⌃Space)로 바꾼다.
             RemoteInputEvent::HangulToggle | RemoteInputEvent::Unknown => return false,
         }
@@ -155,9 +168,44 @@ impl MacInputState {
 
     /// (넣을 입력들, 바꾸지 못해 버린 이벤트 수).
     pub(crate) fn convert(&mut self, events: &[RemoteInputEvent], now: Instant, here: (f64, f64)) -> (Vec<MacInjectedInput>, usize) {
+        self.convert_with_host_locks(events, now, here, None)
+    }
+
+    fn convert_with_host_locks(&mut self, events: &[RemoteInputEvent], now: Instant, here: (f64, f64), mut host_locks: Option<LockKeyStates>) -> (Vec<MacInjectedInput>, usize) {
         let mut inputs = Vec::with_capacity(events.len());
-        let not_converted = events.iter().filter(|event| !self.push(event, now, here, &mut inputs)).count();
+        let not_converted = events.iter().filter(|event| !self.push(event, now, here, &mut host_locks, &mut inputs)).count();
         (inputs, not_converted)
+    }
+}
+
+/// 지금 호스트의 Caps Lock 잠금(HID 시스템 상태의 AlphaShift). Mac 키보드에는 Num Lock 이 없다.
+fn macos_host_lock_keys() -> LockKeyStates {
+    // SAFETY: 인자 하나짜리 질의다.
+    let flags = unsafe { CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) };
+    LockKeyStates { caps: Some(flags & kCGEventFlagMaskAlphaShift != 0), num: None }
+}
+
+/// HID 시스템의 Caps Lock 잠금을 켜거나 끈다. false = HID 시스템을 열지 못했거나 거절했다.
+fn set_macos_caps_lock(on: bool) -> bool {
+    // SAFETY: IOHIDSystem 서비스를 찾아 열고, 잠금 하나를 바꾸고, 연 것을 닫고 놓는다. 찾기용 사전은 찾기 호출이 가져간다.
+    unsafe {
+        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+        if matching.is_null() {
+            return false;
+        }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+        if service == 0 {
+            return false;
+        }
+        let mut connect: mach_port_t = 0;
+        let opened = IOServiceOpen(service, mach_task_self_, kIOHIDParamConnectType, &mut connect);
+        IOObjectRelease(service);
+        if opened != kIOReturnSuccess {
+            return false;
+        }
+        let set = IOHIDSetModifierLockState(connect, kIOHIDCapsLockState, on);
+        IOServiceClose(connect);
+        set == kIOReturnSuccess
     }
 }
 
@@ -201,6 +249,12 @@ fn post_macos_inputs(source: CGEventSourceRef, inputs: &[MacInjectedInput]) -> u
                     event
                 }
                 MacInjectedInput::Scroll { lines_y, lines_x } => CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitLine, 2, lines_y, lines_x),
+                MacInjectedInput::CapsLock { on } => {
+                    if !set_macos_caps_lock(on) {
+                        not_posted += 1;
+                    }
+                    continue;
+                }
             };
             if event.is_null() {
                 not_posted += 1;
@@ -255,7 +309,13 @@ impl MacInputInjector {
             _ => (0.0, 0.0),
         };
         let now = Instant::now();
-        let (inputs, not_converted) = self.state.convert(events, now, here);
+        let host_locks = input_batch_has_lock_state(events).then(|| match &self.sink {
+            MacInputSink::Post(_) => macos_host_lock_keys(),
+            // 기록 싱크에는 키보드가 없다 — Caps 꺼짐으로 친다
+            #[cfg(test)]
+            MacInputSink::Recorded(_) => LockKeyStates { caps: Some(false), num: None },
+        });
+        let (inputs, not_converted) = self.state.convert_with_host_locks(events, now, here, host_locks);
         let not_posted = match &self.sink {
             MacInputSink::Post(source) => post_macos_inputs(*source, &inputs),
             #[cfg(test)]
@@ -383,6 +443,18 @@ mod tests {
         // 트랙패드의 작은 값은 한 칸이 찰 때까지 넣지 않는다
         assert!(state.convert(&[RemoteInputEvent::Wheel { dx: 0, dy: -60 }], now, (0.0, 0.0)).0.is_empty());
         assert_eq!(state.convert(&[RemoteInputEvent::Wheel { dx: 0, dy: -60 }], now, (0.0, 0.0)).0, [MacInjectedInput::Scroll { lines_y: 1, lines_x: 0 }]);
+    }
+
+    #[test]
+    fn lock_state_sets_the_caps_lock_lock_directly_and_never_num_lock() {
+        let mut state = MacInputState::new();
+        let now = Instant::now();
+        let lock = |caps, num| RemoteInputEvent::LockState { caps, num };
+        let host = Some(LockKeyStates { caps: Some(false), num: None });
+        assert_eq!(state.convert_with_host_locks(&[lock(Some(false), Some(true))], now, (0.0, 0.0), host), (Vec::new(), 0));
+        assert_eq!(state.convert_with_host_locks(&[lock(Some(true), Some(false)), lock(Some(true), Some(false))], now, (0.0, 0.0), host), (vec![MacInjectedInput::CapsLock { on: true }], 0));
+        // 읽지 않은 묶음은 맞추지 않고 센다
+        assert_eq!(state.convert(&[lock(Some(true), None)], now, (0.0, 0.0)).1, 1);
     }
 
     #[test]

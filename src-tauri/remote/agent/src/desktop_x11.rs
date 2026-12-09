@@ -120,6 +120,20 @@ impl X11Desktop {
             agent_log!("the X screen saver could not be reset: {error}");
         }
     }
+
+    /// 뷰어의 [잠그기] · "끝나면 잠그기"(설계서 §8-K) — logind 로 세션을 잠근다. 테스트 백엔드는 지금 쓰고 있는 화면을 잠그지 않는다.
+    pub(crate) fn lock_desktop(&mut self) {
+        if self.wakes_the_screen {
+            crate::desktop_lock::lock_linux_session();
+        } else {
+            agent_log!("the desktop was not locked: the test backend never locks this session");
+        }
+    }
+
+    pub(crate) fn desktop_is_locked(&mut self) -> bool {
+        self.wakes_the_screen
+            && crate::desktop_lock::desktop_locked_within(crate::desktop_lock::DESKTOP_LOCK_CONFIRM_TIMEOUT, crate::desktop_lock::linux_session_is_locked, std::thread::sleep)
+    }
 }
 
 /// 테스트만의 X 서버: Xvfb 를 띄워 그 위에서 열거 · 캡쳐 · 입력을 잰다 — 지금 누가 쓰고 있을 수 있는 화면(`$DISPLAY`)을

@@ -7,12 +7,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpv_remote_core::keymap::{evdev_keycode_for_key_code, host_injects_key_repeat};
+use gpv_remote_core::keymap::{evdev_keycode_for_key_code, host_injects_key_repeat, input_batch_has_lock_state, lock_keys_to_toggle, LockKeyStates};
 use gpv_remote_core::pointer::{display_pixel_from_normalized, DesktopPixelRect, WheelStepAccumulator};
 use gpv_remote_core::wire::{RemoteInputEvent, RemoteOs};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
-use x11rb::protocol::xproto::{ConnectionExt as _, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT};
+use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT};
 use x11rb::protocol::xtest::ConnectionExt as _;
 
 use crate::displays_x11::X11DisplayConnection;
@@ -65,10 +65,21 @@ fn push_x11_click(inputs: &mut Vec<X11InjectedInput>, button: u8, clicks: i32) {
 
 /// 이벤트 하나를 `inputs` 에 잇는다. false = 바꿀 수 없어 버렸다(표에 없는 키 · X 키코드 범위 밖 · 모르는 버튼 · 모르는 종류 ·
 /// 기준 모니터가 없는 이동 · 호스트 배치에 한/영 키가 없는 [한/영]).
-fn push_x11_inputs_for_event(event: &RemoteInputEvent, pointer: Option<DesktopPixelRect>, wheel: &mut WheelStepAccumulator, hangul_keycode: Option<u8>, inputs: &mut Vec<X11InjectedInput>) -> bool {
+/// `host_locks` = 묶음 앞에서 읽은 호스트의 Lock 켜짐(묶음에 `LockState` 가 있을 때만) — 이 묶음에서 넣은 Lock 키 누름을 따라 고친다.
+fn push_x11_inputs_for_event(
+    event: &RemoteInputEvent,
+    pointer: Option<DesktopPixelRect>,
+    wheel: &mut WheelStepAccumulator,
+    hangul_keycode: Option<u8>,
+    host_locks: &mut Option<LockKeyStates>,
+    inputs: &mut Vec<X11InjectedInput>,
+) -> bool {
     match event {
         RemoteInputEvent::Key { code, down, repeat } => {
             let Some(keycode) = x11_keycode_for_key_code(code) else { return false };
+            if let Some(locks) = host_locks {
+                locks.note_injected_key(code, *down, *repeat);
+            }
             // 포커스를 가진 클라이언트가 눌린 키를 스스로 반복한다 — 뷰어의 반복까지 넣으면 두 배가 된다. 버린 것으로 세지 않는다.
             if *repeat && !host_injects_key_repeat(RemoteOs::Linux) {
                 return true;
@@ -100,16 +111,56 @@ fn push_x11_inputs_for_event(event: &RemoteInputEvent, pointer: Option<DesktopPi
             inputs.push(X11InjectedInput::Key { keycode, press: true });
             inputs.push(X11InjectedInput::Key { keycode, press: false });
         }
+        RemoteInputEvent::LockState { caps, num } => {
+            // 읽지 못한 묶음(X 서버가 답하지 않았다)은 맞추지 않는다 — 모르는 채 누르면 맞던 것이 어긋난다
+            let Some(host) = *host_locks else { return false };
+            for code in lock_keys_to_toggle(host, LockKeyStates { caps: *caps, num: *num }) {
+                for down in [true, false] {
+                    push_x11_inputs_for_event(&RemoteInputEvent::Key { code: code.into(), down, repeat: false }, pointer, wheel, hangul_keycode, host_locks, inputs);
+                }
+            }
+        }
         RemoteInputEvent::Unknown => return false,
     }
     true
 }
 
 /// (넣을 입력들, 바꾸지 못해 버린 이벤트 수). 묶음 크기와 권한은 세션 가드가 먼저 걸렀다(`SessionGuard::inject`).
-fn x11_inputs_for_events(events: &[RemoteInputEvent], pointer: Option<DesktopPixelRect>, wheel: &mut WheelStepAccumulator, hangul_keycode: Option<u8>) -> (Vec<X11InjectedInput>, usize) {
+fn x11_inputs_for_events(
+    events: &[RemoteInputEvent],
+    pointer: Option<DesktopPixelRect>,
+    wheel: &mut WheelStepAccumulator,
+    hangul_keycode: Option<u8>,
+    mut host_locks: Option<LockKeyStates>,
+) -> (Vec<X11InjectedInput>, usize) {
     let mut inputs = Vec::with_capacity(events.len());
-    let not_converted = events.iter().filter(|event| !push_x11_inputs_for_event(event, pointer, wheel, hangul_keycode, &mut inputs)).count();
+    let not_converted = events.iter().filter(|event| !push_x11_inputs_for_event(event, pointer, wheel, hangul_keycode, &mut host_locks, &mut inputs)).count();
     (inputs, not_converted)
+}
+
+/// 수식키 표(`GetModifierMapping`)에서 그 키코드가 걸린 수식키의 마스크. Num Lock 이 어느 수식키(대개 Mod2)인지는 배치가 정한다.
+fn x11_modifier_mask_of_keycode(keycodes_per_modifier: u8, keycodes: &[u8], keycode: u8) -> Option<u16> {
+    let per_modifier = usize::from(keycodes_per_modifier).max(1);
+    let index = keycodes.iter().position(|held| *held == keycode)?;
+    u16::try_from(index / per_modifier).ok().filter(|modifier| *modifier < 8).map(|modifier| 1 << modifier)
+}
+
+/// 지금 호스트의 Caps Lock · Num Lock 켜짐 — 코어 프로토콜의 포인터 질의가 주는 수식키 상태(잠긴 수식키 포함)에서 읽는다. XKB 확장
+/// (`XkbGetState`)은 x11rb 의 그 기능을 새로 켜야 해서 쓰지 않는다. None = X 서버가 답하지 않았다.
+fn x11_host_lock_keys(x: &X11DisplayConnection) -> Option<LockKeyStates> {
+    let pointer = x.conn.query_pointer(x.root).map_err(ReplyError::from).and_then(|cookie| cookie.reply());
+    let modifiers = x.conn.get_modifier_mapping().map_err(ReplyError::from).and_then(|cookie| cookie.reply());
+    match (pointer, modifiers) {
+        (Ok(pointer), Ok(modifiers)) => {
+            let state = u16::from(pointer.mask);
+            let num_mask = x11_keycode_for_key_code("NumLock").and_then(|keycode| x11_modifier_mask_of_keycode(modifiers.keycodes_per_modifier(), &modifiers.keycodes, keycode));
+            Some(LockKeyStates { caps: Some(state & u16::from(KeyButMask::LOCK) != 0), num: num_mask.map(|mask| state & mask != 0) })
+        }
+        (Err(error), _) | (_, Err(error)) => {
+            agent_log!("the lock key state of the X display {} was not read, so Caps Lock and Num Lock are not aligned: {error}", x.display_name);
+            None
+        }
+    }
 }
 
 /// `GetKeyboardMapping` 의 답에서 그 keysym 을 내는 첫 키코드(어느 칸이든 — Shift · 그룹 칸 포함).
@@ -236,7 +287,14 @@ impl X11InputInjector {
             #[cfg(test)]
             X11InputSink::Recorded(_) => Some(130),
         };
-        let (inputs, not_converted) = x11_inputs_for_events(events, self.pointer, &mut self.wheel, hangul_keycode);
+        let host_locks = match &self.sink {
+            X11InputSink::Xtest(x) if input_batch_has_lock_state(events) => x11_host_lock_keys(x),
+            X11InputSink::Xtest(_) => None,
+            // 기록 싱크에는 키보드가 없다 — 흔한 상태(Caps 꺼짐 · Num 켜짐)로 친다
+            #[cfg(test)]
+            X11InputSink::Recorded(_) => Some(LockKeyStates { caps: Some(false), num: Some(true) }),
+        };
+        let (inputs, not_converted) = x11_inputs_for_events(events, self.pointer, &mut self.wheel, hangul_keycode, host_locks);
         let (not_inserted, error) = match &self.sink {
             X11InputSink::Xtest(x) => send_inputs_to_x11(x, &inputs),
             #[cfg(test)]
@@ -260,7 +318,7 @@ pub(crate) mod tests {
     }
 
     fn convert(events: &[RemoteInputEvent], pointer: Option<DesktopPixelRect>, hangul_keycode: Option<u8>) -> (Vec<X11InjectedInput>, usize) {
-        x11_inputs_for_events(events, pointer, &mut WheelStepAccumulator::new(), hangul_keycode)
+        x11_inputs_for_events(events, pointer, &mut WheelStepAccumulator::new(), hangul_keycode, None)
     }
 
     fn press(keycode: u8) -> X11InjectedInput {
@@ -295,7 +353,7 @@ pub(crate) mod tests {
     #[test]
     fn the_wheel_clicks_buttons_four_to_seven_and_keeps_the_remainder() {
         let mut wheel = WheelStepAccumulator::new();
-        let mut turn = |dx, dy| x11_inputs_for_events(&[RemoteInputEvent::Wheel { dx, dy }], None, &mut wheel, None);
+        let mut turn = |dx, dy| x11_inputs_for_events(&[RemoteInputEvent::Wheel { dx, dy }], None, &mut wheel, None, None);
         // DOM 의 아래로(+) = 버튼 5, 위로 = 4, 오른쪽(+) = 7, 왼쪽 = 6
         assert_eq!(turn(0, 120), (click(5).to_vec(), 0));
         assert_eq!(turn(0, -240), ([click(4), click(4)].concat(), 0));
@@ -326,6 +384,24 @@ pub(crate) mod tests {
     fn the_toolbar_hangul_toggle_presses_the_hangul_key_or_is_dropped_without_one() {
         assert_eq!(convert(&[RemoteInputEvent::HangulToggle], None, Some(130)), (vec![press(130), X11InjectedInput::Key { keycode: 130, press: false }], 0));
         assert_eq!(convert(&[RemoteInputEvent::HangulToggle], None, None), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn lock_state_presses_only_the_lock_keys_that_differ_from_the_host() {
+        // Caps Lock = evdev 58 + 8, Num Lock = evdev 69 + 8
+        let pressed = |keycode| [press(keycode), X11InjectedInput::Key { keycode, press: false }];
+        let lock = |caps, num| RemoteInputEvent::LockState { caps, num };
+        let host = Some(LockKeyStates { caps: Some(false), num: Some(true) });
+        let convert_with = |events: &[RemoteInputEvent], host_locks| x11_inputs_for_events(events, None, &mut WheelStepAccumulator::new(), None, host_locks);
+        assert_eq!(convert_with(&[lock(Some(false), Some(true))], host), (Vec::new(), 0));
+        assert_eq!(convert_with(&[lock(Some(true), Some(false))], host), ([pressed(66), pressed(77)].concat(), 0));
+        // 같은 묶음에서 앞서 넣은 Caps Lock 누름을 따른다
+        assert_eq!(convert_with(&[key("CapsLock", true), key("CapsLock", false), lock(Some(true), Some(true))], host), (pressed(66).to_vec(), 0));
+        // X 서버가 답하지 않은 묶음은 맞추지 않고 센다
+        assert_eq!(convert_with(&[lock(Some(true), Some(true))], None), (Vec::new(), 1));
+        // Num Lock 이 걸린 수식키의 마스크 — 줄은 Shift · Lock · Control · Mod1 · Mod2 순, 여기서는 다섯째 줄(Mod2)
+        assert_eq!(x11_modifier_mask_of_keycode(2, &[50, 62, 66, 0, 37, 105, 64, 108, 77, 0], 77), Some(1 << 4));
+        assert_eq!(x11_modifier_mask_of_keycode(2, &[50, 62, 66, 0], 77), None);
     }
 
     #[test]
