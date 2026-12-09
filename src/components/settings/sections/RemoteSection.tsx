@@ -201,6 +201,7 @@ export function RemoteSection() {
                   stopLabel={t.sessionStop}
                   sessionId={s.session.sessionId}
                   permission={s.session.permission}
+                  displayMode={s.session.displayMode}
                 />
               )}
             </>

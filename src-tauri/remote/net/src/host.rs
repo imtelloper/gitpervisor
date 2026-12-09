@@ -9,7 +9,7 @@
 use gpv_remote_core::host_address::{decode_viewer_id, encode_viewer_id, validate_relay_url, validate_relay_urls, ENDPOINT_ID_BYTES};
 use gpv_remote_core::host_control_messages::{
     HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, RemoteApprovalDecision, RemoteAuditEvent, RemoteHostApprovalRequest, RemoteHostPeer,
-    RemoteHostSession, IDLE_DISCONNECT_MINUTES_MAX,
+    RemoteHostDisplayModeChange, RemoteHostSession, IDLE_DISCONNECT_MINUTES_MAX,
 };
 use gpv_remote_core::peer_text::sanitize_peer_text;
 use gpv_remote_core::redacted::Redacted;
@@ -250,7 +250,7 @@ impl HostPolicy {
         record.control_granted_before |= permission == RemotePermission::Control;
         let (viewer_id, name) = (record.peer.viewer_id.clone(), record.peer.name.clone());
         self.approval_cooldowns.retain(|cooldown| cooldown.viewer_id != viewer_id);
-        let session = RemoteHostSession { session_id: self.next_id('s'), viewer_id, name, permission, started_at_ms: now_ms, path: None };
+        let session = RemoteHostSession { session_id: self.next_id('s'), viewer_id, name, permission, started_at_ms: now_ms, path: None, display_mode: None };
         self.session = Some(HostLiveSession { conn_serial, info: session.clone(), started_with_control: permission == RemotePermission::Control });
         session
     }
@@ -314,6 +314,13 @@ impl HostPolicy {
     pub fn note_session_path(&mut self, conn_serial: u64, path: RemoteConnectionPath) -> Option<RemoteHostSession> {
         let live = self.session.as_mut().filter(|live| live.conn_serial == conn_serial && live.info.path != Some(path))?;
         live.info.path = Some(path);
+        Some(live.info.clone())
+    }
+
+    /// 세션이 해상도를 바꿨다(§8-N) — 호스트 패널의 "해상도 바뀜" 줄. 그 연결의 세션이 아니면 None.
+    pub fn note_session_display_mode(&mut self, conn_serial: u64, change: RemoteHostDisplayModeChange) -> Option<RemoteHostSession> {
+        let live = self.session.as_mut().filter(|live| live.conn_serial == conn_serial)?;
+        live.info.display_mode = Some(change);
         Some(live.info.clone())
     }
 
@@ -466,6 +473,16 @@ pub enum HostViewerMessageAction {
     LockHost,
     /// 뷰어의 "끝나면 잠그기" 토글 — 제어 세션의 것.
     LockOnEnd { on: bool },
+    /// 뷰어가 고른 해상도(원격 도입 설계서 §8-N) — 제어 세션의 것. 3초 간격 · 목록에 있는 번호인지는 세션 루프가, 그 모니터의 모드
+    /// 목록에 있는 값인지는 도우미가 본다.
+    SetDisplayMode { display_id: u32, width: u32, height: u32 },
+}
+
+/// 뷰어의 해상도 바꾸기를 따르는 최소 간격 — 모니터가 깜빡이며 모드를 오가는 것을 뷰어가 폭주시키지 못하게.
+pub const HOST_DISPLAY_MODE_MIN_INTERVAL_MS: u64 = 3_000;
+
+pub fn host_display_mode_request_due(last_change_ms: Option<u64>, now_ms: u64) -> bool {
+    last_change_ms.is_none_or(|last| now_ms.saturating_sub(last) >= HOST_DISPLAY_MODE_MIN_INTERVAL_MS)
 }
 
 /// 뷰어의 [잠그기]를 따르는 최소 간격 — 그 사이의 것은 버린다(잠그기를 폭주시켜 잠금 해제 화면을 계속 덮지 못하게).
@@ -562,6 +579,8 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
         // 보기 전용 세션(보기 전용으로 낮춘 세션 포함)의 뷰어가 남의 PC 를 잠그지 못한다 — 승인 전 · 보기 전용이면 아래 Ignore 로 간다
         ViewerToHostMessage::LockHost if may_control => HostViewerMessageAction::LockHost,
         ViewerToHostMessage::LockOnEnd { on } if may_control => HostViewerMessageAction::LockOnEnd { on },
+        // 해상도도 같다 — 낮춘 세션은 바꾸지 못한다(이미 바꾼 것은 세션이 끝날 때 도우미가 되돌린다)
+        ViewerToHostMessage::SetDisplayMode { display_id, width, height } if may_control => HostViewerMessageAction::SetDisplayMode { display_id, width, height },
         // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 보기 전용 세션의 잠그기 · 모르는 type
         _ => HostViewerMessageAction::Ignore,
     }
@@ -1196,6 +1215,20 @@ mod tests {
         assert!(host_lock_request_due(None, 0));
         assert!(!host_lock_request_due(Some(1_000), 1_000 + HOST_LOCK_MIN_INTERVAL_MS - 1));
         assert!(host_lock_request_due(Some(1_000), 1_000 + HOST_LOCK_MIN_INTERVAL_MS));
+    }
+
+    #[test]
+    fn only_a_control_session_can_change_the_display_mode_and_only_every_three_seconds() {
+        let mut rate = HostInputRateWindow::default();
+        let request = || ViewerToHostMessage::SetDisplayMode { display_id: 1, width: 1600, height: 900 };
+        let control = HostConnectionStage::InSession { permission: RemotePermission::Control };
+        assert_eq!(route_viewer_message(control, request(), &mut rate, T0), HostViewerMessageAction::SetDisplayMode { display_id: 1, width: 1600, height: 900 });
+        for stage in [HostConnectionStage::InSession { permission: RemotePermission::View }, HostConnectionStage::AwaitingApproval] {
+            assert_eq!(route_viewer_message(stage, request(), &mut rate, T0), HostViewerMessageAction::Ignore);
+        }
+        assert!(host_display_mode_request_due(None, 0));
+        assert!(!host_display_mode_request_due(Some(1_000), 1_000 + HOST_DISPLAY_MODE_MIN_INTERVAL_MS - 1));
+        assert!(host_display_mode_request_due(Some(1_000), 1_000 + HOST_DISPLAY_MODE_MIN_INTERVAL_MS));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! 디스플레이 목록의 번호 · 주 모니터 · 세션 도중 구성 변경의 판정(설계서 §11.3). OS 를 부르지 않는 순수 함수만 둔다 —
 //! Windows(DXGI 출력, `displays_windows`)와 X11(RandR 모니터, `displays_x11`)이 같은 규칙을 쓴다.
 
-use gpv_remote_core::wire::RemoteDisplay;
+use gpv_remote_core::display_restore_file::DisplayRestoreEntry;
+use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, DISPLAY_MODES_MAX};
 
 use crate::desktop_backend::{DisplayChange, DisplayChangeCapture};
 
@@ -25,7 +26,7 @@ pub(crate) fn remote_displays_from_outputs<T: LayoutDisplayOutput>(outputs: &[T]
         .enumerate()
         .map(|(id, output)| {
             let (width, height) = output.size();
-            RemoteDisplay { id: id as u32, width, height, primary: output.is_primary() }
+            RemoteDisplay { id: id as u32, width, height, primary: output.is_primary(), modes: Vec::new() }
         })
         .collect()
 }
@@ -66,4 +67,117 @@ pub(crate) fn plan_display_change<T: LayoutDisplayOutput>(offered: &[T], now: &[
         },
     };
     Some(DisplayChange { displays: remote_displays_from_outputs(now), capture })
+}
+
+/// 한 모니터의 지금 해상도와 바꿀 수 있는 해상도(원격 도입 설계서 §8-N). `menu` 가 비면 바꿀 수 없다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DisplayModeOptions {
+    pub(crate) current: RemoteDisplayMode,
+    pub(crate) menu: Vec<RemoteDisplayMode>,
+}
+
+/// OS 가 내놓은 모드(같은 크기가 주사율마다 여러 번 · 지금 해상도가 빠질 수 있다)를 뷰어에 보낼 목록으로: 중복을 지우고, 큰 것부터,
+/// `DISPLAY_MODES_MAX` 개까지, 지금 해상도는 언제나 넣는다(메뉴가 지금 값을 가리켜야 한다). 지금 해상도 하나뿐이면 비운다 — 고를 것이 없다.
+pub(crate) fn display_mode_menu(raw: impl IntoIterator<Item = RemoteDisplayMode>, current: RemoteDisplayMode) -> Vec<RemoteDisplayMode> {
+    let by_size_descending = |a: &RemoteDisplayMode, b: &RemoteDisplayMode| (u64::from(b.width) * u64::from(b.height), b.width).cmp(&(u64::from(a.width) * u64::from(a.height), a.width));
+    let mut menu: Vec<RemoteDisplayMode> = raw.into_iter().filter(|mode| mode.is_sane()).collect();
+    menu.sort_by(by_size_descending);
+    menu.dedup();
+    menu.truncate(DISPLAY_MODES_MAX);
+    if current.is_sane() && !menu.contains(&current) {
+        if menu.len() == DISPLAY_MODES_MAX {
+            menu.pop();
+        }
+        menu.push(current);
+        menu.sort_by(by_size_descending);
+    }
+    if menu.len() < 2 {
+        menu.clear();
+    }
+    menu
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayModeRequestPlan {
+    Apply,
+    AlreadyCurrent,
+    /// 방금 다시 센 목록에 없다 — 뷰어가 지어낸 값이거나 그 사이 모니터가 바뀌었다.
+    NotOffered,
+}
+
+/// 뷰어가 고른 해상도를 그 모니터에 걸어도 되는가. `options` 는 **방금 다시 센** 값이어야 한다 — 뷰어가 본 목록은 옛것일 수 있다.
+pub(crate) fn plan_display_mode_request(options: &DisplayModeOptions, wanted: RemoteDisplayMode) -> DisplayModeRequestPlan {
+    if !options.menu.contains(&wanted) {
+        DisplayModeRequestPlan::NotOffered
+    } else if wanted == options.current {
+        DisplayModeRequestPlan::AlreadyCurrent
+    } else {
+        DisplayModeRequestPlan::Apply
+    }
+}
+
+/// 되돌릴 모니터(복구 파일 · 세션이 적어 둔 처음 값) 중 실제로 되돌릴 것. 지금 없는 모니터, 이미 원래 해상도인 모니터, 원래 해상도가
+/// 지금 그 모니터의 목록에 없는 모니터(파일을 누가 고쳤거나 모니터가 바뀌었다)는 건너뛴다. `options_of` = 이름 → 지금 값(없으면 None).
+pub(crate) fn display_modes_to_restore<'a>(entries: &'a [DisplayRestoreEntry], mut options_of: impl FnMut(&str) -> Option<DisplayModeOptions>) -> Vec<&'a DisplayRestoreEntry> {
+    entries
+        .iter()
+        .filter(|entry| match options_of(&entry.device) {
+            Some(options) => plan_display_mode_request(&options, entry.mode()) == DisplayModeRequestPlan::Apply,
+            None => {
+                agent_log!("display {} is gone, so its mode was not restored", entry.device);
+                false
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(width: u32, height: u32) -> RemoteDisplayMode {
+        RemoteDisplayMode { width, height }
+    }
+
+    #[test]
+    fn the_mode_menu_is_deduplicated_largest_first_and_always_holds_the_current_mode() {
+        // 주사율마다 같은 크기가 거듭 나온다
+        let raw = [mode(1024, 768), mode(1600, 900), mode(1024, 768), mode(800, 600), mode(1600, 900), mode(0, 600)];
+        assert_eq!(display_mode_menu(raw, mode(1024, 768)), [mode(1600, 900), mode(1024, 768), mode(800, 600)]);
+        // 지금 해상도가 OS 목록에 없다(스케일링 · 드라이버 사정) — 넣는다
+        assert_eq!(display_mode_menu([mode(800, 600)], mode(1280, 720)), [mode(1280, 720), mode(800, 600)]);
+        // 고를 것이 없으면 비운다 — 뷰어가 메뉴를 그리지 않는다
+        assert!(display_mode_menu([mode(1024, 768), mode(1024, 768)], mode(1024, 768)).is_empty());
+        assert!(display_mode_menu([], mode(1024, 768)).is_empty());
+        // 상한에서 자르되 지금 해상도는 남긴다
+        let many: Vec<_> = (0..50).map(|n| mode(2000 + n, 1000)).collect();
+        let menu = display_mode_menu(many, mode(640, 480));
+        assert_eq!(menu.len(), DISPLAY_MODES_MAX);
+        assert_eq!(menu.last(), Some(&mode(640, 480)));
+        assert_eq!(menu[0], mode(2049, 1000));
+    }
+
+    #[test]
+    fn only_a_mode_from_the_fresh_menu_other_than_the_current_one_is_applied() {
+        let options = DisplayModeOptions { current: mode(1024, 768), menu: vec![mode(1600, 900), mode(1024, 768)] };
+        assert_eq!(plan_display_mode_request(&options, mode(1600, 900)), DisplayModeRequestPlan::Apply);
+        assert_eq!(plan_display_mode_request(&options, mode(1024, 768)), DisplayModeRequestPlan::AlreadyCurrent);
+        assert_eq!(plan_display_mode_request(&options, mode(7680, 4320)), DisplayModeRequestPlan::NotOffered);
+        // 바꿀 수 없는 모니터(빈 메뉴)는 지금 값도 거절한다
+        assert_eq!(plan_display_mode_request(&DisplayModeOptions { current: mode(1024, 768), menu: vec![] }, mode(1024, 768)), DisplayModeRequestPlan::NotOffered);
+    }
+
+    #[test]
+    fn restoring_skips_gone_displays_displays_already_back_and_modes_no_longer_offered() {
+        let entry = |device: &str, width, height| DisplayRestoreEntry { device: device.into(), width, height };
+        let entries = [entry("A", 1024, 768), entry("B", 1920, 1080), entry("C", 1280, 720), entry("D", 3000, 2000)];
+        let menu = vec![mode(1920, 1080), mode(1600, 900), mode(1280, 720), mode(1024, 768)];
+        let restored = display_modes_to_restore(&entries, |device| match device {
+            "A" => Some(DisplayModeOptions { current: mode(1600, 900), menu: menu.clone() }),
+            "B" => Some(DisplayModeOptions { current: mode(1920, 1080), menu: menu.clone() }),
+            "D" => Some(DisplayModeOptions { current: mode(1600, 900), menu: menu.clone() }),
+            _ => None,
+        });
+        assert_eq!(restored, [&entries[0]]);
+    }
 }

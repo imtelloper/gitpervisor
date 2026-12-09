@@ -17,6 +17,7 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpv_remote_core::avc::avc_stream_shape;
+use gpv_remote_core::display_restore_file::DISPLAY_RESTORE_FILE_NAME;
 use gpv_remote_core::host_address::{decode_host_address, decode_viewer_id};
 use gpv_remote_core::host_control_messages::{
     GuiToHostNetMessage, HostControlFailure, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteApprovalDecision, RemoteAuditEvent, RemoteHostConfigPatch,
@@ -28,7 +29,7 @@ use gpv_remote_core::local_frame::{
 };
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    decode_video_frame_meta, RemoteDisplay, RemoteInputEvent, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT,
+    decode_video_frame_meta, RemoteDisplay, RemoteDisplayMode, RemoteInputEvent, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT,
     VIEWER_MAX_WIDTH_DEFAULT,
 };
 use serde_json::json;
@@ -118,20 +119,25 @@ impl WatchedProcess {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+
+    /// 정리할 틈 없이 끝낸다(강제 종료).
+    fn kill(&self) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(self.handle, 1);
+        }
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
 }
 
 impl Drop for WatchedProcess {
     fn drop(&mut self) {
         if !self.exits_within(Duration::ZERO) {
             eprintln!("process {} outlived its scenario — terminating it", self.pid);
-            #[cfg(windows)]
-            unsafe {
-                windows_sys::Win32::System::Threading::TerminateProcess(self.handle, 1);
-            }
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
-            }
+            self.kill();
         }
         #[cfg(windows)]
         unsafe {
@@ -533,7 +539,9 @@ impl LiveRemoteSession {
         let connected = viewer.next_state("the connected state");
         let RemoteViewerLinkState::Connected { permission, displays, .. } = &connected else { panic!("viewer went to {connected:?} after the approval") };
         // 가짜 도우미의 디스플레이 하나가 HelloAck 에 실려 온다
-        assert_eq!((*permission, displays.as_slice()), (granted, &[RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }][..]));
+        // 해상도 메뉴(§8-N)는 제어 세션이든 아니든 실려 온다 — 메뉴를 그릴지는 창이 권한으로 정한다
+        let fake_modes = vec![RemoteDisplayMode { width: 1280, height: 720 }, RemoteDisplayMode { width: 640, height: 360 }];
+        assert_eq!((*permission, displays.as_slice()), (granted, &[RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: fake_modes }][..]));
         println!("  {scenario}: viewer connected {:?} after Start", connecting_since.elapsed());
 
         let agent = WatchedProcess::open(agent_pid_in_host_pid_file(&state_dir, host.net.process.id()));
@@ -747,6 +755,82 @@ fn a_lock_on_end_session_is_locked_even_when_the_link_drops() {
     );
     session.assert_agent_and_capture_children_are_gone(killed_at);
     session.viewer.net.to_net = None;
+}
+
+/// 원격 모니터 해상도 바꾸기(원격 도입 설계서 §8-N): 뷰어가 640×360 을 고르면 도우미가 바꾸고, 바뀐 목록이 뷰어에 가고, 캡쳐가 새 실행으로
+/// 다시 뜬다(가짜의 시험 무늬는 크기가 그대로라 새 실행이 뜬 것까지만 잰다). 호스트 패널의 세션 줄에는 바뀐 값이 선다.
+fn change_the_fake_display_to_640x360(session: &mut LiveRemoteSession) {
+    session.viewer.send(&GuiToViewerNetMessage::SetDisplayMode { display_id: 0, width: 640, height: 360 });
+    wait_for_fake_agent_log(&session.fake_agent_log, "the display mode change", |lines| has_marker(lines, "displayModeSet"));
+    loop {
+        if let ViewerOutput::Message(ViewerNetToGuiMessage::Displays { displays, capture_display_id }) = session.viewer.next("the changed display list") {
+            assert_eq!((displays[0].width, displays[0].height, capture_display_id), (640, 360, Some(0)));
+            break;
+        }
+    }
+    session.viewer.video_run_after(session.first_run.run_id, 3);
+    let shown = session.host.event("the session line to show the new mode", |message| match message {
+        HostNetToGuiMessage::SessionChanged { session: Some(session) } => session.display_mode,
+        _ => None,
+    });
+    assert_eq!((shown.from, shown.to), (RemoteDisplayMode { width: 1280, height: 720 }, RemoteDisplayMode { width: 640, height: 360 }));
+    assert!(session.state_dir().join(DISPLAY_RESTORE_FILE_NAME).exists(), "the host net records the first mode before the session can end");
+}
+
+fn fake_display_restored_marker() -> serde_json::Value {
+    json!({ "marker": "displaysRestored", "displays": [{ "device": "FAKE-DISPLAY-0", "width": 1280, "height": 720 }] })
+}
+
+/// 망이 끊겨 끝난 세션도 되돌린다 — 끝을 알려 줄 호스트 net 이 죽은 가장 나쁜 경우에도 도우미가 끝 정리에서 처음 해상도로 돌린다.
+#[test]
+fn a_changed_display_mode_is_restored_even_when_the_link_drops() {
+    let _one_at_a_time = ONE_SCENARIO_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = LiveRemoteSession::start("display-mode-link-drop", RemoteApprovalDecision::Control);
+    change_the_fake_display_to_640x360(&mut session);
+    session.watch_capture_children_spawned_so_far();
+
+    let killed_at = Instant::now();
+    session.host.net.process.kill().unwrap();
+    session.host.net.process.wait().unwrap();
+    let recorded = wait_for_fake_agent_log(&session.fake_agent_log, "the session end", |lines| has_marker(lines, "sessionEnd"));
+    assert_eq!(
+        recorded,
+        [
+            json!({ "marker": "sessionStart", "label": PEER_NAME, "permission": "control", "unattended": false }),
+            json!({ "marker": "displayModeSet", "width": 640, "height": 360 }),
+            json!({ "marker": "releaseAll", "released": [] }),
+            fake_display_restored_marker(),
+            json!({ "marker": "sessionEnd", "reason": "connectionLost" }),
+        ]
+    );
+    session.assert_agent_and_capture_children_are_gone(killed_at);
+    session.viewer.net.to_net = None;
+}
+
+/// 도우미가 답 없이 죽으면 복구를 돌린다 — 끝 정리가 돌지 않았으니 호스트 net 이 복구 파일을 들고 도우미 exe 를 `--restore-displays` 로 한 번 띄운다.
+#[test]
+fn the_host_net_runs_the_display_restore_when_the_agent_dies_without_answering() {
+    let _one_at_a_time = ONE_SCENARIO_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = LiveRemoteSession::start("display-mode-agent-killed", RemoteApprovalDecision::Control);
+    change_the_fake_display_to_640x360(&mut session);
+    session.watch_capture_children_spawned_so_far();
+
+    let killed_at = Instant::now();
+    session.agent.kill();
+    session.host.event("the session to end", |message| matches!(message, HostNetToGuiMessage::SessionChanged { session: None }).then_some(()));
+    let recorded = wait_for_fake_agent_log(&session.fake_agent_log, "the display restore by the host net", |lines| has_marker(lines, "displaysRestored"));
+    assert_eq!(
+        recorded,
+        [
+            json!({ "marker": "sessionStart", "label": PEER_NAME, "permission": "control", "unattended": false }),
+            json!({ "marker": "displayModeSet", "width": 640, "height": 360 }),
+            fake_display_restored_marker(),
+        ]
+    );
+    assert!(!session.state_dir().join(DISPLAY_RESTORE_FILE_NAME).exists(), "the restore file is removed once it was used");
+    session.assert_agent_and_capture_children_are_gone(killed_at);
+    assert_eq!(session.viewer.disconnect_reason(), RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::CaptureFailed });
+    assert_eq!(session.host.close_link_and_exit_code(), 0);
 }
 
 #[test]

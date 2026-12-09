@@ -8,20 +8,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpv_remote_core::avc::avc_stream_shape;
-use gpv_remote_core::host_control_messages::RemoteHostSession;
+use gpv_remote_core::display_restore_file::{with_first_display_mode, DisplayRestoreEntry};
+use gpv_remote_core::host_control_messages::{RemoteHostDisplayModeChange, RemoteHostSession};
 use gpv_remote_core::local_frame::{AgentToNetMessage, NetToAgentMessage};
 use gpv_remote_core::quality_ladder::{QualityAckSample, QualityLadder, QualityLadderDecision};
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    encode_control_frame, encode_video_frame_len, encode_video_frame_meta, HostToViewerMessage, RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteOs, RemotePermission,
-    RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, HELLO_TIMEOUT_MS, REMOTE_WIRE_MINOR, VIDEO_HEIGHT_HARD_MAX, VIDEO_WIDTH_HARD_MAX,
+    encode_control_frame, encode_video_frame_len, encode_video_frame_meta, HostToViewerMessage, RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice,
+    RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, HELLO_TIMEOUT_MS, REMOTE_WIRE_MINOR, VIDEO_HEIGHT_HARD_MAX, VIDEO_WIDTH_HARD_MAX,
 };
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::host::{
-    host_clipboard_text_for_viewer, host_lock_request_due, host_session_allows_files, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
+    host_clipboard_text_for_viewer, host_display_mode_request_due, host_lock_request_due, host_session_allows_files, HOST_DISPLAY_MODE_MIN_INTERVAL_MS, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
     HostViewerMessageAction, ViewerKey,
 };
 use crate::host_agent_link::{
@@ -29,6 +30,7 @@ use crate::host_agent_link::{
     HostAgentLauncher, HostAgentLink,
 };
 use crate::host_cursor_shape::HostCursorShapeGate;
+use crate::host_display_restore::{record_display_mode_original, remove_display_restore_file, restore_displays_from_leftover_file, HostDisplayRestorer};
 use crate::host_file_audit::HostFileAuditLog;
 use crate::host_file_streams::{reject_host_file_streams, serve_host_file_streams, HostFileStreamsContext};
 use crate::host_files::HostFileTrash;
@@ -52,6 +54,8 @@ pub(crate) enum HostEvent {
     /// 뷰어의 `Hello`. 답(거절 · 승인 · 종료)은 `commands` 로 간다.
     Hello { conn_serial: u64, viewer: ViewerKey, want: RemotePermission, want_files: bool, commands: mpsc::UnboundedSender<HostConnCommand> },
     PathChanged { conn_serial: u64, path: RemoteConnectionPath },
+    /// 세션이 모니터 해상도를 바꿨다(원격 도입 설계서 §8-N) — `change.from` 은 그 모니터의 세션 전 해상도다.
+    DisplayModeChanged { conn_serial: u64, change: RemoteHostDisplayModeChange },
     /// `Hello` 를 보낸 연결은 끝날 때 반드시 이것을 보낸다. `locked` = 세션 끝 정리에서 도우미가 데스크톱을 잠갔고 잠긴 것을 확인했다
     /// ("끝나면 잠그기", session-6 — 감사 기록의 `SessionEnded.locked`).
     ConnectionFinished { conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath>, locked: bool },
@@ -89,6 +93,9 @@ pub(crate) struct HostConnectionContext {
     pub file_trash: HostFileTrash,
     /// 제어 세션 유휴 끊김(분, 0 = 끔) — 세션 도중 설정을 바꾸면 이 값도 바뀐다.
     pub idle_disconnect_minutes: watch::Receiver<u32>,
+    /// 해상도 복구 파일(`display-restore.json`)과, 도우미가 되돌렸다고 답하지 않고 끝난 세션에 쓰는 되돌리기(§8-N).
+    pub display_restore_path: PathBuf,
+    pub display_restorer: HostDisplayRestorer,
 }
 
 fn close_connection_now(conn: &Connection) {
@@ -307,6 +314,10 @@ async fn write_host_video_runs(conn: Connection, mut queue: mpsc::Receiver<HostV
 /// 세션이 처음 잡는 디스플레이 — 주 모니터, 없으면 첫 것.
 fn primary_display_id(displays: &[RemoteDisplay]) -> u32 {
     displays.iter().find(|display| display.primary).or(displays.first()).map_or(0, |display| display.id)
+}
+
+async fn write_display_mode_failed(control_tx: &mut SendStream) -> std::io::Result<()> {
+    write_control_message(control_tx, &HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayModeFailed, detail: None })).await
 }
 
 /// 보낼 때가 된 커서 모양을 제어 스트림에 쓴다(없으면 아무것도 하지 않는다).
@@ -652,8 +663,10 @@ async fn run_host_session(
                 agent_alive = false;
                 break;
             }
-            // 클립보드는 HelloAck 전에 넘기지 않는다 — 뷰어가 아직 세션을 받지 않았다
-            Ok(Some(HostAgentEvent::Message(AgentToNetMessage::CaptureExited { .. } | AgentToNetMessage::ClipboardText { .. }) | HostAgentEvent::Video(_))) => {}
+            // 클립보드는 HelloAck 전에 넘기지 않는다 — 뷰어가 아직 세션을 받지 않았다. 해상도는 아직 청한 적이 없어 바뀌었다는 보고가 올 수 없다
+            Ok(Some(
+                HostAgentEvent::Message(AgentToNetMessage::CaptureExited { .. } | AgentToNetMessage::ClipboardText { .. } | AgentToNetMessage::DisplayModeChanged { .. }) | HostAgentEvent::Video(_),
+            )) => {}
             Err(_) => {
                 eprintln!("remote-net: agent sent no display list within {AGENT_READY_TIMEOUT_MS}ms, continuing without one");
                 break;
@@ -694,6 +707,8 @@ async fn run_host_session(
     // 뷰어의 "끝나면 잠그기"(session-6). 잠그는 것은 도우미가 이 값의 사본(`LockOnEnd`)으로 정리 때 한다 — 여기는 확인 못 한 끝을 알리는 데만 쓴다.
     // 보기 전용으로 낮춘 뒤에는 바뀌지 않는다(route_viewer_message 가 버린다) — 낮추기 전에 켠 값은 남는다
     let mut lock_on_end = false;
+    // 이 세션이 해상도를 바꾼 모니터와 그 처음 해상도(§8-N) — 패널의 "A → B" 의 A, 그리고 끝에 도우미 답이 없을 때 되돌릴 것이 있는지
+    let mut display_originals: Vec<DisplayRestoreEntry> = Vec::new();
     let reason = 'session: {
         if let Some(reason) = agent_own_end_reason {
             break 'session reason;
@@ -730,6 +745,8 @@ async fn run_host_session(
         let mut stats_logged_at_ms = 0u64;
         // 뷰어의 [잠그기]를 마지막으로 따른 세션 시각(3초 간격)
         let mut last_lock_ms: Option<u64> = None;
+        // 뷰어의 해상도 바꾸기를 마지막으로 따른 세션 시각(3초 간격)
+        let mut last_display_mode_ms: Option<u64> = None;
         loop {
             // 초당 상한에 걸려 밀린 커서 모양이 있으면 간격이 차는 때에 깬다
             let cursor_shape_wait = video.cursor_shapes.wait_ms(video.session_ms());
@@ -802,6 +819,21 @@ async fn run_host_session(
                             eprintln!("remote-net: session {} lock at end: {on}", session.session_id);
                             (send_to_agent(&mut agent, &NetToAgentMessage::LockOnEnd { on }).await, Ok(()))
                         }
+                        // 알린 적 없는 번호 · 3초 안의 거듭된 요청은 도우미에 보내지 않고 실패로 알린다(뷰어의 메뉴가 지금 값으로 돌아간다)
+                        HostViewerMessageAction::SetDisplayMode { display_id, width, height } => {
+                            let now = video.session_ms();
+                            if !video.known_display_ids.contains(&display_id) {
+                                eprintln!("remote-net: session {} asked to change display {display_id}, which was never offered", session.session_id);
+                                (Ok(()), write_display_mode_failed(&mut control_tx).await)
+                            } else if !host_display_mode_request_due(last_display_mode_ms, now) {
+                                eprintln!("remote-net: dropped a display mode request of session {} within {HOST_DISPLAY_MODE_MIN_INTERVAL_MS}ms of the last one", session.session_id);
+                                (Ok(()), write_display_mode_failed(&mut control_tx).await)
+                            } else {
+                                last_display_mode_ms = Some(now);
+                                eprintln!("remote-net: session {} asked to change display {display_id} to {width}x{height}", session.session_id);
+                                (send_to_agent(&mut agent, &NetToAgentMessage::SetDisplayMode { display_id, width, height }).await, Ok(()))
+                            }
+                        }
                         HostViewerMessageAction::InputDiscarded { .. } | HostViewerMessageAction::Ignore => (Ok(()), Ok(())),
                     }
                 },
@@ -840,6 +872,19 @@ async fn run_host_session(
                     }
                     // 세션 시작에 한 번 오는 것이다(HelloAck 전에 받았다)
                     Some(HostAgentEvent::Message(AgentToNetMessage::LockSupport { .. })) => (Ok(()), Ok(())),
+                    // 도우미가 해상도를 바꿨다(§8-N) — 도우미 답 없이 끝나도 되돌릴 수 있게 처음 값을 디스크에 먼저 적는다. 뷰어에 가는 새 목록은
+                    // 이 뒤의 `Displays`(1초 감시와 같은 길)다
+                    Some(HostAgentEvent::Message(AgentToNetMessage::DisplayModeChanged { display_id, device, from, to })) => {
+                        if let Err(e) = record_display_mode_original(&ctx.display_restore_path, &device, from) {
+                            eprintln!("remote-net: {} was not updated, display {device} is restored only by the agent: {e}", ctx.display_restore_path.display());
+                        }
+                        // 쓸 수 없는 이름이면 파일에도 여기에도 남지 않는다 — 그 모니터는 도우미의 끝 정리만 되돌린다
+                        with_first_display_mode(&mut display_originals, &device, from);
+                        let first = display_originals.iter().find(|entry| entry.device == device).map_or(from, DisplayRestoreEntry::mode);
+                        eprintln!("remote-net: session {} changed display {display_id} ({device}) to {}x{}", session.session_id, to.width, to.height);
+                        let _core_gone = ctx.events.send(HostEvent::DisplayModeChanged { conn_serial: ctx.conn_serial, change: RemoteHostDisplayModeChange { from: first, to } });
+                        (Ok(()), Ok(()))
+                    }
                     // 모니터 구성이 바뀌었다(§11.3). 캡쳐를 다시 띄우는 것은 도우미다 — 여기는 번호를 따라가고 뷰어에 목록을 넘긴다
                     Some(HostAgentEvent::Message(AgentToNetMessage::Displays { displays, capture_display_id })) => {
                         video.display_id = capture_display_id.unwrap_or_else(|| primary_display_id(&displays));
@@ -908,6 +953,15 @@ async fn run_host_session(
     let locked = end_locked.or(agent_own_end_locked).unwrap_or(false);
     if lock_on_end && !locked {
         eprintln!("remote-net: session {} asked to lock the host at its end, but the agent did not confirm a locked desktop", session.session_id);
+    }
+    // 해상도(§8-N): 도우미가 `SessionEnded` 로 답했으면 끝 정리(`RestoreDisplayModes`)가 돌았다 — 파일만 지운다. 답 없이 죽었으면 파일로 되돌린다
+    if !display_originals.is_empty() {
+        if end_locked.is_some() || agent_own_end_locked.is_some() {
+            remove_display_restore_file(&ctx.display_restore_path);
+        } else {
+            eprintln!("remote-net: session {} changed display modes and its agent ended without restoring them, restoring from {}", session.session_id, ctx.display_restore_path.display());
+            restore_displays_from_leftover_file(ctx.display_restore_path.clone(), ctx.display_restorer.clone()).await;
+        }
     }
     note_agent_pid(ctx, None);
     drop(video);

@@ -17,7 +17,7 @@ use gpv_remote_core::local_frame::{
     NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, LOCAL_FRAME_PREFIX_BYTES,
 };
 use gpv_remote_core::redacted::Redacted;
-use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 use serde_json::json;
 
 const TEST_APP_VERSION: &str = "0.0.0-test";
@@ -470,7 +470,8 @@ fn closing_the_link_stops_capture_then_ends_the_session() {
     let input_log = HarnessInputLog::new("link-closed");
     let mut agent = AgentUnderTest::start_session(CaptureChild::TestPattern, &input_log.0);
     assert!(matches!(agent.next_output(), AgentOutput::Version(version) if version == TEST_APP_VERSION));
-    let expected_displays = vec![RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }];
+    // 가짜 모니터는 해상도 메뉴(1280×720 · 640×360)를 싣는다
+    let expected_displays = vec![RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: vec![RemoteDisplayMode { width: 1280, height: 720 }, RemoteDisplayMode { width: 640, height: 360 }] }];
     assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::LockSupport { can_lock: true })));
     assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::Displays { displays, .. }) if displays == expected_displays));
     let capture_child = WatchedProcess::open(agent.capture_child_pid());

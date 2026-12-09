@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod avc;
+pub mod display_restore_file;
 pub mod encoder_fallback;
 pub mod file_audit_lines;
 pub mod file_paths;

@@ -3,14 +3,14 @@
 // 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
 // 최대화 · 전체 화면뿐이다(capabilities/remote-viewer.json).
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Languages, Lock, LockOpen, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Unplug, X, ZoomIn } from "lucide-react";
+import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Languages, Lock, LockOpen, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Proportions, Unplug, X, ZoomIn } from "lucide-react";
 import { type Ref, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, type RemoteConnectionPath, type RemoteViewerTab } from "../../lib/ipc";
 import { parseRemoteViewerCursorShape, REMOTE_VIEWER_CURSOR_SHAPES, type RemoteViewerCursorShape } from "../../lib/remote-viewer-cursor";
 import { REMOTE_VIEWER_SCALE_PERCENTS, type RemoteVideoStats, type RemoteViewerScale } from "../../lib/remote-video-decoder";
-import type { RemoteViewerFilesAvailability, RemoteViewerLinkView, RemoteViewerSessionView } from "../../lib/remote-viewer-session";
+import type { RemoteViewerDisplayModeChoice, RemoteViewerFilesAvailability, RemoteViewerLinkView, RemoteViewerSessionView } from "../../lib/remote-viewer-session";
 import { WindowControls } from "../WindowControls";
 
 const remoteViewerFocusCls = "outline-none focus-visible:ring-1 focus-visible:ring-accent";
@@ -242,6 +242,7 @@ export function RemoteViewerSessionControls({
   clipboardSync,
   files,
   lock,
+  displayMode,
   onSelectDisplay,
   onDisconnect,
 }: {
@@ -264,6 +265,8 @@ export function RemoteViewerSessionControls({
   files?: { availability: RemoteViewerFilesAvailability; onOpen: () => void };
   /** [잠그기] · "끝나면 잠그기" — 원격 PC 를 잠글 수 있는 제어 세션에만 준다(§8-K). */
   lock?: { lockOnEnd: boolean; onLockNow: () => void; onToggleLockOnEnd: () => void };
+  /** 지금 보는 모니터의 해상도 메뉴 — 제어 세션이고 고를 것이 둘 이상일 때만 준다(§8-N). */
+  displayMode?: { choice: RemoteViewerDisplayModeChoice; onChange: (displayId: number, width: number, height: number) => void };
   onSelectDisplay: (displayId: number) => void;
   onDisconnect: () => void;
 }) {
@@ -364,6 +367,35 @@ export function RemoteViewerSessionControls({
                 ))}
               </select>
               {link.displays.length > 1 && <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />}
+            </label>
+          )}
+          {displayMode && (
+            <label
+              className="relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent hover:border-fg-dim"
+              title={`${t.displayModeLabel} — ${t.displayModeHint}`}
+            >
+              <Proportions size={12} className="pointer-events-none absolute left-2" aria-hidden />
+              <select
+                data-gpv="remote-viewer-display-mode-select"
+                aria-label={t.displayModeLabel}
+                aria-description={t.displayModeHint}
+                value={displayMode.choice.current}
+                onChange={(e) => {
+                  const mode = displayMode.choice.modes.find((m) => m.value === e.target.value);
+                  if (mode) displayMode.onChange(displayMode.choice.displayId, mode.width, mode.height);
+                }}
+                className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none"
+              >
+                {/* 메뉴를 펼치면 맨 위에 보이는 한 줄 — 바꾼 해상도는 이 접속 동안만이다 */}
+                <optgroup label={t.displayModeHint} className="bg-panel">
+                  {displayMode.choice.modes.map((mode) => (
+                    <option key={mode.value} value={mode.value} className="bg-panel">
+                      {mode.width}×{mode.height}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+              <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />
             </label>
           )}
           {scale && (

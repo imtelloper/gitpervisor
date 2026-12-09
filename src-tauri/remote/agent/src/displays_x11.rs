@@ -145,7 +145,7 @@ pub(crate) mod tests {
         let mirrored = x11_monitors_from_randr(&[randr_monitor(501, true, 0, 0, 1920, 1080), randr_monitor(502, false, 0, 0, 1920, 1080)]);
         assert_eq!(
             remote_displays_from_outputs(&mirrored),
-            [RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }, RemoteDisplay { id: 1, width: 1920, height: 1080, primary: false }]
+            [RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }, RemoteDisplay { id: 1, width: 1920, height: 1080, primary: false, modes: Vec::new() }]
         );
         // 지정된 주 모니터가 없다 → 첫 모니터. 둘 이상 → 첫째만
         let unnamed = x11_monitors_from_randr(&[randr_monitor(7, false, 1920, 0, 2560, 1440), randr_monitor(8, false, 0, 0, 1920, 1080)]);

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gpv_remote_core::display_restore_file::{parse_display_restore_file, DISPLAY_RESTORE_FILE_NAME};
 use gpv_remote_core::flv::{flv_cursor_shape_tag, FlvCursorShape, FlvVideoItem, FlvVideoParser};
 use gpv_remote_core::file_wire::{
     FileRpcOk, FileRpcOp, FileRpcReply, FileStreamOpen, FileUploadReply, FileWireEntryKind, FileWireError, FileWireErrorCode, FILE_LIST_PAGE_MAX_ENTRIES, FILE_STREAM_HEAD_MAX_BYTES,
@@ -16,7 +17,7 @@ use gpv_remote_core::file_wire::{
 use gpv_remote_core::host_address::encode_viewer_id;
 use gpv_remote_core::host_control_messages::{
     GuiToHostNetMessage, HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteApprovalDecision, RemoteAuditEvent,
-    RemoteHostApprovalRequest, RemoteHostConfigPatch, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
+    RemoteHostApprovalRequest, RemoteHostConfigPatch, RemoteHostDisplayModeChange, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
 };
 use gpv_remote_core::local_frame::{
     encode_local_version_frame, encode_local_video_frame, AgentToNetMessage, FileTransferResult, GuiToViewerNetMessage, LocalFrameKind, NetToAgentMessage, RemoteViewerDisconnectReason,
@@ -24,12 +25,13 @@ use gpv_remote_core::local_frame::{
 };
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    decode_video_frame_meta, HostToViewerMessage, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemoteOs, RemotePermission,
+    decode_video_frame_meta, HostToViewerMessage, RemoteDeniedReason, RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemoteOs, RemotePermission,
     RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, CLIPBOARD_TEXT_MAX_BYTES, REMOTE_ALPN, REMOTE_WIRE_MINOR,
 };
 use gpv_remote_net::host::HOST_CONNECTIONS_PER_DEVICE_MAX;
 use gpv_remote_net::host_agent_link::{HostAgentLauncher, HostAgentLink};
 use gpv_remote_net::host_audit::AUDIT_KIND_CONNECTION_LIMIT_REFUSED;
+use gpv_remote_net::host_display_restore::HostDisplayRestorer;
 use gpv_remote_net::host_file_audit::HOST_FILE_AUDIT_FILE_NAME;
 use gpv_remote_net::host_files::HostFileTrash;
 use gpv_remote_net::host_peers::{HOST_CONFIG_FILE_NAME, HOST_KEY_FILE_NAME, HOST_PID_FILE_NAME};
@@ -166,6 +168,13 @@ struct HostGui {
     net: JoinHandle<i32>,
     /// 호스트가 휴지통으로 보낸 경로 — 가짜 휴지통이 적는다(이 PC 의 휴지통은 건드리지 않는다).
     trashed: Arc<Mutex<Vec<PathBuf>>>,
+    /// 호스트가 해상도 복구(§8-N)를 돌린 때마다 그 순간의 복구 파일 내용 — 가짜 되돌리기가 적는다(이 PC 의 화면은 건드리지 않는다).
+    display_restores: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+/// 해상도 복구 파일의 이름 · 해상도.
+fn display_restore_entries(bytes: &[u8]) -> Vec<(String, u32, u32)> {
+    parse_display_restore_file(bytes).unwrap().into_iter().map(|entry| (entry.device, entry.width, entry.height)).collect()
 }
 
 impl HostGui {
@@ -178,10 +187,21 @@ impl HostGui {
             recorder.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(paths);
             Ok(())
         });
-        let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: state_dir.to_path_buf(), agent_launcher, relay_override: Some(relay), file_trash_override: Some(fake_trash) };
+        let display_restores = Arc::new(Mutex::new(Vec::new()));
+        let restores = display_restores.clone();
+        let display_restorer: HostDisplayRestorer = Arc::new(move |path: &Path| {
+            restores.lock().unwrap_or_else(|e| e.into_inner()).push(std::fs::read(path)?);
+            Ok(())
+        });
+        let options =
+            HostNetOptions { app_version: APP_VERSION.into(), state_dir: state_dir.to_path_buf(), agent_launcher, display_restorer, relay_override: Some(relay), file_trash_override: Some(fake_trash) };
         let net = tokio::spawn(run_host_net(options, net_reader, net_writer));
         within("the host GUI link version exchange", open_local_link(&mut from_net, &mut to_net, APP_VERSION)).await.unwrap();
-        Self { to_net: Some(to_net), from_net, next_id: 0, events: VecDeque::new(), net, trashed }
+        Self { to_net: Some(to_net), from_net, next_id: 0, events: VecDeque::new(), net, trashed, display_restores }
+    }
+
+    fn display_restores(&self) -> Vec<Vec<u8>> {
+        self.display_restores.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     async fn read(&mut self) -> HostNetToGuiMessage {
@@ -432,7 +452,7 @@ impl PairedHost {
         let mut agent = FakeAgent::launched(&mut self.agents).await;
         assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionStart { label: "desk".into(), permission: session.permission, unattended: false }));
         // 캡쳐는 HelloAck 뒤에만 시작한다: 디스플레이 목록을 보내기 전에는 CaptureStart 가 오지 않는다
-        let displays = vec![RemoteDisplay { id: 3, width: 1280, height: 1024, primary: false }, RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true }];
+        let displays = vec![RemoteDisplay { id: 3, width: 1280, height: 1024, primary: false, modes: Vec::new() }, RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
         agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264\u{202E}".into()) })).await;
         if agent_can_lock {
             agent.send(AgentToNetMessage::LockSupport { can_lock: true }).await;
@@ -669,7 +689,7 @@ async fn the_host_drops_clipboard_text_a_view_only_viewer_sends_on_the_wire() {
     paired.host.request(HostControlRequest::SessionDecide { request_id: approval.request_id, decision: RemoteApprovalDecision::View, remember: false }).await.unwrap();
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
     assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { permission: RemotePermission::View, .. })));
-    agent.send(AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 320, height: 240, primary: true }], capture_display_id: None }).await;
+    agent.send(AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 320, height: 240, primary: true, modes: Vec::new() }], capture_display_id: None }).await;
     // CaptureStart 는 HelloAck 뒤에 온다 — 여기부터 호스트는 세션 루프에서 뷰어 메시지를 읽는다
     assert!(matches!(agent.next().await, Some(NetToAgentMessage::CaptureStart { .. })));
 
@@ -851,7 +871,7 @@ async fn a_monitor_change_reaches_the_viewer_and_the_next_runs_carry_the_new_dis
     assert_eq!(viewer.video_run(8).await.0.display_id, FAKE_DISPLAY_ID);
 
     // 도우미가 본 것: 출력이 줄어 잡던 디스플레이가 0번이 됐다. 목록을 알리고 캡쳐를 스스로 다시 띄운다(§11.3)
-    let fewer = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }];
+    let fewer = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
     agent.send(AgentToNetMessage::Displays { displays: fewer.clone(), capture_display_id: Some(0) }).await;
     agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayMoved, detail: None })).await;
     // 제어와 영상은 다른 QUIC 스트림이라 둘 사이의 순서는 없다 — 새 캡쳐 출력은 제어 메시지를 다 읽은 뒤에 보낸다
@@ -907,6 +927,104 @@ async fn a_session_whose_agent_gives_up_or_dies_ends_as_capture_failed() {
     let audit = paired.host.audit().await;
     assert!(matches!(&audit[0], RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::CaptureFailed, .. }), "{:?}", audit[0]);
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+// ── 원격 모니터 해상도 바꾸기(원격 도입 설계서 §8-N) ─────────────────────────────────────────────────────────────────────────────
+
+const FAKE_DISPLAY_DEVICE: &str = "DISPLAY-7";
+
+fn display_mode(width: u32, height: u32) -> RemoteDisplayMode {
+    RemoteDisplayMode { width, height }
+}
+
+/// 뷰어가 1600×900 을 고르고 → 도우미가 바꿨다고 알리고 → 호스트 패널에 "1920×1080 → 1600×900" 이 서고 → 복구 파일에 처음 값이 적히기까지.
+async fn change_the_fake_display_mode(paired: &mut PairedHost, viewer: &mut ViewerGui, agent: &mut FakeAgent) {
+    viewer.send(GuiToViewerNetMessage::SetDisplayMode { display_id: FAKE_DISPLAY_ID, width: 1600, height: 900 }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::SetDisplayMode { display_id: FAKE_DISPLAY_ID, width: 1600, height: 900 }));
+    agent.send(AgentToNetMessage::DisplayModeChanged { display_id: FAKE_DISPLAY_ID, device: FAKE_DISPLAY_DEVICE.into(), from: display_mode(1920, 1080), to: display_mode(1600, 900) }).await;
+    let shown = paired
+        .host
+        .event("the session line to show the new mode", |event| match event {
+            HostNetToGuiMessage::SessionChanged { session: Some(session) } => session.display_mode,
+            _ => None,
+        })
+        .await;
+    assert_eq!(shown, RemoteHostDisplayModeChange { from: display_mode(1920, 1080), to: display_mode(1600, 900) });
+    let file = paired.dir.0.join("remote-host").join(DISPLAY_RESTORE_FILE_NAME);
+    assert_eq!(display_restore_entries(&std::fs::read(&file).unwrap()), [(FAKE_DISPLAY_DEVICE.to_string(), 1920, 1080)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_display_mode_change_is_shown_audited_and_left_to_the_agent_that_restores_it() {
+    let mut paired = PairedHost::start("display-mode", true).await;
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    change_the_fake_display_mode(&mut paired, &mut viewer, &mut agent).await;
+    let failed = ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayModeFailed, detail: None });
+    // 알린 적 없는 모니터 · 3초 안의 거듭된 요청은 도우미에 가지 않고 실패로 돌아온다
+    viewer.send(GuiToViewerNetMessage::SetDisplayMode { display_id: 99, width: 1600, height: 900 }).await;
+    assert_eq!(next_viewer_message(&mut viewer).await, failed);
+    viewer.send(GuiToViewerNetMessage::SetDisplayMode { display_id: FAKE_DISPLAY_ID, width: 1280, height: 1024 }).await;
+    assert_eq!(next_viewer_message(&mut viewer).await, failed);
+    let audit = paired.host.audit().await;
+    assert!(
+        matches!(&audit[0], RemoteAuditEvent::DisplayModeChanged { name, from, to, .. } if name == "desk" && *from == display_mode(1920, 1080) && *to == display_mode(1600, 900)),
+        "{:?}",
+        audit[0]
+    );
+
+    // 도우미가 끝 정리를 마쳤다고 답했다 = 정리가 되돌렸다 — net 은 파일만 지우고 되돌리기를 돌리지 않는다. 위의 두 요청이 도우미에 갔다면
+    // finish_session 이 SessionEnd 대신 그것을 받아 빨개진다
+    end_product_session(&mut paired, viewer, agent).await;
+    assert!(!paired.dir.0.join("remote-host").join(DISPLAY_RESTORE_FILE_NAME).exists());
+    assert!(paired.host.display_restores().is_empty());
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_restores_display_modes_when_the_agent_dies_without_answering() {
+    let mut paired = PairedHost::start("display-mode-agent-died", true).await;
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    change_the_fake_display_mode(&mut paired, &mut viewer, &mut agent).await;
+    // 도우미가 SessionEnded 없이 죽었다(강제 종료) — 끝 정리가 돌지 않았으니 net 이 복구 파일로 되돌린다
+    drop(agent);
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::CaptureFailed });
+    paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
+    let restores = paired.host.display_restores();
+    assert_eq!(restores.len(), 1, "the display restore ran {} times", restores.len());
+    assert_eq!(display_restore_entries(&restores[0]), [(FAKE_DISPLAY_DEVICE.to_string(), 1920, 1080)]);
+    assert!(!paired.dir.0.join("remote-host").join(DISPLAY_RESTORE_FILE_NAME).exists());
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_only_session_cannot_change_the_display_mode() {
+    let mut paired = PairedHost::start("display-mode-view", true).await;
+    let (mut viewer, mut agent, session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::View).await;
+    assert_eq!(session.permission, RemotePermission::View);
+    // 뷰어 net 이 보내지 않는다 — 뒤따른 Pause 가 도우미에 먼저 닿는다
+    viewer.send(GuiToViewerNetMessage::SetDisplayMode { display_id: FAKE_DISPLAY_ID, width: 1600, height: 900 }).await;
+    viewer.send(GuiToViewerNetMessage::Pause).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    end_product_session(&mut paired, viewer, agent).await;
+    assert!(paired.host.display_restores().is_empty());
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_display_restore_file_left_by_a_dead_host_is_restored_when_the_host_starts_again() {
+    let dir = ScratchDir::new("display-restore-leftover");
+    let state_dir = dir.0.join("remote-host");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let leftover = br#"{"displays":[{"device":"DISPLAY-7","width":1920,"height":1080}]}"#;
+    std::fs::write(state_dir.join(DISPLAY_RESTORE_FILE_NAME), leftover).unwrap();
+    let relay = TestRelay::start().await;
+    let (launcher, _agents) = fake_agent_launcher();
+    let mut host = HostGui::start(&state_dir, relay.host_override(), launcher).await;
+    // 남은 파일은 GUI 요청을 받기 전에 되돌린다 — 첫 답이 오면 끝나 있다
+    host.status().await;
+    assert_eq!(host.display_restores(), [leftover.to_vec()]);
+    assert!(!state_dir.join(DISPLAY_RESTORE_FILE_NAME).exists());
+    assert_eq!(host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
 /// FLV 한 벌: 파일 머리 + avcC 태그 + 프레임 태그들.
@@ -1299,7 +1417,14 @@ async fn local_links_with_another_app_version_are_not_served() {
     let (launcher, _agents) = fake_agent_launcher();
     let (mut to_net, net_reader) = pipe();
     let (net_writer, _from_net) = pipe();
-    let options = HostNetOptions { app_version: APP_VERSION.into(), state_dir: dir.0.join("remote-host"), agent_launcher: launcher, relay_override: Some(relay.host_override()), file_trash_override: None };
+    let options = HostNetOptions {
+        app_version: APP_VERSION.into(),
+        state_dir: dir.0.join("remote-host"),
+        agent_launcher: launcher,
+        display_restorer: Arc::new(|_: &Path| Ok(())),
+        relay_override: Some(relay.host_override()),
+        file_trash_override: None,
+    };
     let host = tokio::spawn(run_host_net(options, net_reader, net_writer));
     write_frame_bytes(&mut to_net, &encode_local_version_frame("0.0.1-other").unwrap()).await.unwrap();
     assert_eq!(within("the host net to exit", host).await.unwrap(), REMOTE_NET_EXIT_VERSION_MISMATCH);
@@ -1430,7 +1555,7 @@ impl RawSession {
         paired.host.request(HostControlRequest::SessionDecide { request_id: approval.request_id, decision, remember: false }).await.unwrap();
         let mut agent = FakeAgent::launched(&mut paired.agents).await;
         assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { .. })));
-        agent.send(AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 320, height: 240, primary: true }], capture_display_id: None }).await;
+        agent.send(AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 320, height: 240, primary: true, modes: Vec::new() }], capture_display_id: None }).await;
         let files = within("the HelloAck", async {
             loop {
                 match read_control_message::<_, HostToViewerMessage>(&mut control_rx).await.unwrap().expect("the host closed the control stream") {

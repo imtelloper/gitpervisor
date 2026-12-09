@@ -14,6 +14,7 @@ pub mod host_agent_link;
 pub mod host_audit;
 pub mod host_control;
 mod host_cursor_shape;
+pub mod host_display_restore;
 pub mod host_file_audit;
 mod host_file_streams;
 mod host_file_zip;
@@ -219,15 +220,18 @@ async fn run_remote_net_command(app_version: String, command: RemoteNetCommand) 
             } else {
                 None
             };
-            let agent_launcher = child_agent_launcher(HostAgentCommandLine {
+            let agent_command_line = HostAgentCommandLine {
                 agent_exe,
                 #[cfg(feature = "local-test-relay")]
                 fake_input_log: dev_fake_agent_log,
-            });
+            };
+            let display_restorer = crate::host_display_restore::agent_display_restorer(agent_command_line.clone());
+            let agent_launcher = child_agent_launcher(agent_command_line);
             let options = HostNetOptions {
                 app_version,
                 state_dir,
                 agent_launcher,
+                display_restorer,
                 #[cfg(feature = "local-test-relay")]
                 relay_override,
                 #[cfg(feature = "local-test-relay")]

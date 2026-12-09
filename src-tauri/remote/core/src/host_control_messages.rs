@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::wire::{RemoteConnectionPath, RemotePermission, RemoteSessionEndReason};
+use crate::wire::{RemoteConnectionPath, RemoteDisplayMode, RemotePermission, RemoteSessionEndReason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +42,16 @@ pub struct RemoteHostSession {
     pub started_at_ms: u64,
     /// 직접/중계 판정 전이면 None.
     pub path: Option<RemoteConnectionPath>,
+    /// 이 세션이 모니터 해상도를 바꿨다(원격 도입 설계서 §8-N) — 호스트 패널의 "해상도 바뀜: A → B". `from` 은 세션 전의 해상도라 두 번
+    /// 바꿔도 처음 값이다. 바꾸지 않았으면 싣지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<RemoteHostDisplayModeChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteHostDisplayModeChange {
+    pub from: RemoteDisplayMode,
+    pub to: RemoteDisplayMode,
 }
 
 /// 미결 승인 요청(§5.4).
@@ -211,6 +221,8 @@ pub enum RemoteAuditEvent {
     },
     /// 호스트가 세션 도중 보기 전용으로 낮췄다(session-7). 이 뒤의 `SessionEnded.permission` 은 `View` 다.
     SessionDowngraded { name: String, viewer_id: String },
+    /// 세션이 모니터 해상도를 바꿨다(§8-N). 끝에 되돌리는 것은 따로 적지 않는다 — 세션 끝 정리의 몫이다.
+    DisplayModeChanged { name: String, viewer_id: String, from: RemoteDisplayMode, to: RemoteDisplayMode },
     HostEnabled,
     HostDisabled,
     RelayChanged { relay_urls: Vec<String> },
@@ -369,6 +381,7 @@ mod tests {
             permission: RemotePermission::View,
             started_at_ms: 1_700_000_000_000,
             path: Some(RemoteConnectionPath::Direct),
+            display_mode: None,
         };
         let status = RemoteHostStatus { listening: true, relay: RemoteRelayState::Connected, session: Some(session), pending_approval: Some(desk_approval()), error: None, ..idle_status() };
         let status_json = concat!(
@@ -388,6 +401,12 @@ mod tests {
         // GUI 가 코드를 문구로 바꾸면 프런트의 `error: string | null` 이 된다
         let for_ui = idle_status().with_error_text(|failure| format!("text for {failure:?}"));
         assert!(json_of(&for_ui).ends_with(r#""pendingApproval":null,"error":"text for RelayRefused"}"#));
+
+        let resized = RemoteHostDisplayModeChange { from: RemoteDisplayMode { width: 1024, height: 768 }, to: RemoteDisplayMode { width: 1600, height: 900 } };
+        let resized_session = RemoteHostSession { session_id: "s1".into(), viewer_id: "v".into(), name: "desk".into(), permission: RemotePermission::Control, started_at_ms: 1, path: None, display_mode: Some(resized) };
+        let resized_json = r#"{"sessionId":"s1","viewerId":"v","name":"desk","permission":"control","startedAtMs":1,"path":null,"displayMode":{"from":{"width":1024,"height":768},"to":{"width":1600,"height":900}}}"#;
+        assert_eq!(json_of(&resized_session), resized_json);
+        assert_eq!(serde_json::from_str::<RemoteHostSession>(resized_json).unwrap(), resized_session);
 
         assert_eq!(json_of(&desk_peer()), r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null,"autoApprove":false}"#);
         // 옛 host.json · 옛 net 이 올린 항목에는 autoApprove 가 없다 — 꺼짐이다
@@ -447,6 +466,15 @@ mod tests {
             (
                 RemoteAuditEvent::SessionDowngraded { name: "desk".into(), viewer_id: "gpv-rv1:AA".into() },
                 r#"{"atMs":5,"kind":"sessionDowngraded","name":"desk","viewerId":"gpv-rv1:AA"}"#,
+            ),
+            (
+                RemoteAuditEvent::DisplayModeChanged {
+                    name: "desk".into(),
+                    viewer_id: "gpv-rv1:AA".into(),
+                    from: RemoteDisplayMode { width: 1024, height: 768 },
+                    to: RemoteDisplayMode { width: 1600, height: 900 },
+                },
+                r#"{"atMs":5,"kind":"displayModeChanged","name":"desk","viewerId":"gpv-rv1:AA","from":{"width":1024,"height":768},"to":{"width":1600,"height":900}}"#,
             ),
             (RemoteAuditEvent::HostEnabled, r#"{"atMs":5,"kind":"hostEnabled"}"#),
             (RemoteAuditEvent::HostDisabled, r#"{"atMs":5,"kind":"hostDisabled"}"#),

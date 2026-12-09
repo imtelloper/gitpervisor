@@ -17,7 +17,7 @@ use gpv_remote_core::local_frame::{encode_local_video_frame, GuiToViewerNetMessa
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    clipboard_text_is_sendable, decode_video_frame_meta, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteCursorImage, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission,
+    clipboard_text_is_sendable, decode_video_frame_meta, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteCursorImage, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, retain_sane_display_modes,
     RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, REMOTE_ALPN, REMOTE_WIRE_MINOR, VIDEO_ACK_INTERVAL_MS, VIDEO_FRAME_META_BYTES, WIRE_LEN_PREFIX_BYTES,
 };
 use iroh::endpoint::{ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, TransportErrorCode};
@@ -208,6 +208,11 @@ fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMe
     use ViewerHostMessageAction as Action;
     let connected = granted.is_some();
     let mut within_limit = |shown: Action| if to_gui.admit(now_ms) { shown } else { Action::End(RemoteViewerDisconnectReason::ProtocolViolation) };
+    // 해상도 메뉴(§8-N)는 창에 그대로 그려진다 — 지어낸 크기 · 끝없는 목록을 넘기지 않는다
+    let sane_displays = |mut displays: Vec<RemoteDisplay>| {
+        retain_sane_display_modes(&mut displays);
+        displays
+    };
     match message {
         HostToViewerMessage::PinRequired { attempts_left } => within_limit(Action::AskPin { attempts_left }),
         HostToViewerMessage::Denied { reason } => Action::End(RemoteViewerDisconnectReason::Denied { reason }),
@@ -217,7 +222,7 @@ fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMe
             minor,
             permission,
             host_os,
-            displays,
+            displays: sane_displays(displays),
             notices: notices.into_iter().map(sanitized_host_notice).collect(),
             files: files && permission == RemotePermission::Control,
             auto_approved,
@@ -227,7 +232,7 @@ fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMe
         // 연결 전의 알림은 버린다 — 아직 승인하지도 받지도 않은 세션의 상태를 화면에 올릴 이유가 없다
         HostToViewerMessage::HostNotice(notice) if connected => within_limit(Action::ShowNotice(sanitized_host_notice(notice))),
         // 모니터 구성 변경(§11.3)도 호스트가 고른 때에 오는 것이라 알림과 같은 건수에 친다
-        HostToViewerMessage::Displays { displays, capture_display_id } if connected => within_limit(Action::ShowDisplays { displays, capture_display_id }),
+        HostToViewerMessage::Displays { displays, capture_display_id } if connected => within_limit(Action::ShowDisplays { displays: sane_displays(displays), capture_display_id }),
         HostToViewerMessage::Ping { nonce } => Action::ReplyPong { nonce },
         HostToViewerMessage::Pong { nonce } => Action::HeardPong { nonce },
         // 호스트가 고른 때에 오는 것이라 알림과 같은 건수에 친다. 보기 전용 세션 · 상한 밖은 버린다(호스트가 보내지 말았어야 한다)
@@ -747,6 +752,10 @@ async fn viewer_session_on_connection(
                     // 잠그기(§8-K) — 제어 세션만. 보기 전용으로 낮춘 뒤에는 보내지 않는다(호스트도 버린다)
                     Some(GuiToViewerNetMessage::LockHost) if granted == Some(RemotePermission::Control) => write_control_message(&mut control_tx, &ViewerToHostMessage::LockHost).await,
                     Some(GuiToViewerNetMessage::LockOnEnd { on }) if granted == Some(RemotePermission::Control) => write_control_message(&mut control_tx, &ViewerToHostMessage::LockOnEnd { on }).await,
+                    // 해상도 바꾸기(§8-N)도 제어 세션만
+                    Some(GuiToViewerNetMessage::SetDisplayMode { display_id, width, height }) if granted == Some(RemotePermission::Control) => {
+                        write_control_message(&mut control_tx, &ViewerToHostMessage::SetDisplayMode { display_id, width, height }).await
+                    }
                     // 파일 요청 — 이 세션에서 파일이 안 되면 `filesNotAllowed` 로 답한다. 답 · 진행 · 끝은 파일 쪽이 GUI 로 직접 보낸다
                     Some(GuiToViewerNetMessage::FileRpc { id, request }) => {
                         files.rpc(id, request).await;
@@ -780,7 +789,8 @@ async fn viewer_session_on_connection(
                         | GuiToViewerNetMessage::SelectDisplay { .. }
                         | GuiToViewerNetMessage::ClipboardText { .. }
                         | GuiToViewerNetMessage::LockHost
-                        | GuiToViewerNetMessage::LockOnEnd { .. },
+                        | GuiToViewerNetMessage::LockOnEnd { .. }
+                        | GuiToViewerNetMessage::SetDisplayMode { .. },
                     ) => Ok(()),
                 };
                 (to_host, Ok(()))
@@ -1030,14 +1040,21 @@ mod tests {
         let control_ack = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: Vec::new(), notices: Vec::new(), files: false, auto_approved: false, can_lock: true };
         assert!(matches!(route_host_message(None, control_ack, &mut to_gui, 0), Action::Connect { can_lock: true, .. }));
         // 세션 도중의 디스플레이 목록은 연결 뒤에만, 알림과 같은 건수 안에서 넘긴다
-        let displays = || HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) };
+        let displays = || HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }], capture_display_id: Some(0) };
         let mut limited = HostTimedGuiMessageWindow::new(1);
         assert_eq!(route_host_message(None, displays(), &mut limited, 0), Action::Ignore);
         assert_eq!(
             route_host_message(Some(RemotePermission::Control), displays(), &mut limited, 0),
-            Action::ShowDisplays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) }
+            Action::ShowDisplays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }], capture_display_id: Some(0) }
         );
         assert_eq!(route_host_message(Some(RemotePermission::Control), displays(), &mut limited, 0), violation);
+        // 해상도 메뉴(§8-N)의 지어낸 크기는 창으로 넘기지 않는다
+        let mode = |width, height| gpv_remote_core::wire::RemoteDisplayMode { width, height };
+        let with_modes = HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1024, height: 768, primary: true, modes: vec![mode(0, 0), mode(1600, 900), mode(99_999, 900)] }], capture_display_id: None };
+        assert!(matches!(
+            route_host_message(Some(RemotePermission::Control), with_modes, &mut HostTimedGuiMessageWindow::new(1), 0),
+            Action::ShowDisplays { displays, .. } if displays[0].modes == [mode(1600, 900)]
+        ));
         // 두 번째 HelloAck · Granted · 모르는 type
         for ignored in [hello_ack(), HostToViewerMessage::Granted { permission: RemotePermission::Control }, HostToViewerMessage::Unknown] {
             assert_eq!(route_host_message(Some(RemotePermission::Control), ignored, &mut to_gui, 0), Action::Ignore);

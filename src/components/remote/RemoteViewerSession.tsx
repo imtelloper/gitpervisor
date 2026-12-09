@@ -33,6 +33,7 @@ import {
   dismissRemoteHostNotice,
   endRemoteViewerSession,
   REMOTE_VIEWER_SESSION_START,
+  remoteViewerDisplayModeChoice,
   remoteViewerEndReasonCode,
   remoteViewerFilesAvailability,
   type RemoteViewerEndReason,
@@ -100,6 +101,7 @@ export function RemoteViewerSession({
   const clipboardVisible = selected && !windowHidden;
   const filesAvailability = remoteViewerFilesAvailability(link);
   const canLock = controlConnected && link.canLock;
+  const displayModeChoice = remoteViewerDisplayModeChoice(link, view.displayId);
 
   const linkPhaseRef = useRef(link.phase);
   useEffect(() => {
@@ -526,6 +528,18 @@ export function RemoteViewerSession({
                         }),
                       );
                     },
+                  }
+                : undefined
+            }
+            displayMode={
+              displayModeChoice
+                ? {
+                    choice: displayModeChoice,
+                    // 메뉴는 바뀐 목록(Displays)이 와야 새 값을 보인다 — 실패하면 displayModeFailed 알림이 오고 메뉴는 지금 값 그대로다
+                    onChange: (displayId, width, height) =>
+                      void enqueueRemoteViewerCommand("set_display_mode", () =>
+                        ipc.remoteViewerSetDisplayMode(sessionId, displayId, width, height),
+                      ),
                   }
                 : undefined
             }

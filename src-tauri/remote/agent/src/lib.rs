@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
+use gpv_remote_core::display_restore_file::{parse_display_restore_file, AGENT_RESTORE_DISPLAYS_ARG, DISPLAY_RESTORE_FILE_MAX_BYTES};
 use gpv_remote_core::local_frame::{
     check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, encode_local_video_frame, parse_local_frame_prefix,
     AgentToNetMessage, LocalFrameError, LocalFrameKind, NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, AGENT_EXIT_ELEVATED_TOKEN, LOCAL_FRAME_PREFIX_BYTES,
@@ -144,6 +145,9 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     if let Some(mode) = input_relay_windows::input_relay_mode_of_args(&args) {
         return input_relay_windows::run_input_relay_mode(mode);
     }
+    if args.first().map(String::as_str) == Some(AGENT_RESTORE_DISPLAYS_ARG) {
+        return run_display_restore_mode(&args[1..]);
+    }
     // 토큰 검사는 그 인자 하나일 때만의 모드다 — 자식 모드의 인자와 섞이면 모르는 인자로 끝난다.
     let token_check_only = args.len() == 1 && args[0] == AGENT_ELEVATED_TOKEN_CHECK_ARG;
     let options = if token_check_only {
@@ -192,6 +196,52 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
         .inspect_err(|error| agent_log!("this agent's own path could not be read, so `--capture` children cannot start: {error}"))
         .ok();
     serve_net_link(app_version, io::stdin(), NetFrameWriter::new(Box::new(io::stdout())), backend, capture_program, events, incoming, backlog)
+}
+
+/// `--restore-displays <파일>`(가짜 빌드는 뒤에 `--fake --fake-input-log <기록>` 을 더 받는다): 세션이 바꾼 해상도를 복구 파일대로 되돌리고
+/// 끝난다(원격 도입 설계서 §8-N) — 도우미가 세션 끝 정리 없이 죽었거나 net 까지 죽었을 때 호스트 net 이 부른다. 파일은 믿지 않는다:
+/// 크기 · 형식을 보고(`parse_display_restore_file`), 되돌릴 해상도도 지금 그 모니터의 목록에 있을 때만 건다. 승격 토큰 거부를 하지 않는
+/// 것은 이 모드가 입력을 넣지도 화면을 잡지도 않아서다.
+fn run_display_restore_mode(args: &[String]) -> i32 {
+    let (path, fake_input_log) = match args {
+        [path] => (PathBuf::from(path), None),
+        #[cfg(feature = "fake-agent")]
+        [path, fake, flag, log] if fake == "--fake" && flag == "--fake-input-log" => (PathBuf::from(path), Some(PathBuf::from(log))),
+        _ => {
+            agent_log!("{AGENT_RESTORE_DISPLAYS_ARG} takes exactly one file path");
+            return AGENT_EXIT_BAD_ARGS;
+        }
+    };
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(&path).and_then(|file| file.take(DISPLAY_RESTORE_FILE_MAX_BYTES as u64 + 1).read_to_end(&mut bytes));
+    if let Err(error) = read {
+        agent_log!("display restore file {} could not be read: {error}", path.display());
+        return AGENT_EXIT_STARTUP_FAILED;
+    }
+    let entries = match parse_display_restore_file(&bytes) {
+        Ok(entries) => entries,
+        Err(problem) => {
+            agent_log!("display restore file {} was not used: {problem}", path.display());
+            return AGENT_EXIT_STARTUP_FAILED;
+        }
+    };
+    #[cfg(feature = "fake-agent")]
+    if let Some(input_log) = fake_input_log {
+        return match desktop_backend::FakeDesktop::open(&input_log) {
+            Ok(mut fake) => {
+                fake.restore_display_modes(&entries);
+                AGENT_EXIT_OK
+            }
+            Err(error) => {
+                agent_log!("fake input log {} could not be opened: {error}", input_log.display());
+                AGENT_EXIT_STARTUP_FAILED
+            }
+        };
+    }
+    #[cfg(not(feature = "fake-agent"))]
+    let _: Option<PathBuf> = fake_input_log;
+    desktop_backend::restore_display_modes_on_this_os(&entries);
+    AGENT_EXIT_OK
 }
 
 #[derive(Debug)]
@@ -329,7 +379,9 @@ fn net_message_yields_to_session_end(message: &NetToAgentMessage) -> bool {
         | NetToAgentMessage::Inject { .. }
         | NetToAgentMessage::ReleaseAll
         | NetToAgentMessage::Unlock
-        | NetToAgentMessage::ClipboardText { .. } => true,
+        | NetToAgentMessage::ClipboardText { .. }
+        // 끝 정리가 어차피 되돌린다
+        | NetToAgentMessage::SetDisplayMode { .. } => true,
         NetToAgentMessage::SessionStart { .. } | NetToAgentMessage::SessionEnd { .. } | NetToAgentMessage::LockDesktop | NetToAgentMessage::LockOnEnd { .. } => false,
     }
 }
@@ -814,7 +866,7 @@ mod tests {
             [
                 WrittenNetFrame::Message(AgentToNetMessage::LockSupport { can_lock: true }),
                 WrittenNetFrame::Message(AgentToNetMessage::Displays {
-                    displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }],
+                    displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: desktop_backend::FAKE_DISPLAY_MODES.to_vec() }],
                     capture_display_id: None,
                 }),
                 // 띄울 실행 파일(도우미 자신)을 주지 않았다 — 캡쳐 감독이 포기한다(이 시험의 포기 통보는 버린다), 알림은 없다
@@ -925,7 +977,7 @@ mod tests {
                 json!({ "marker": "sessionEnd", "reason": "connectionLost" }),
             ]
         );
-        let displays = || WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }], capture_display_id: None });
+        let displays = || WrittenNetFrame::Message(AgentToNetMessage::Displays { displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: desktop_backend::FAKE_DISPLAY_MODES.to_vec() }], capture_display_id: None });
         let ended = |reason| WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason });
         let lock_support = || WrittenNetFrame::Message(AgentToNetMessage::LockSupport { can_lock: true });
         // CaptureStart 가 돌았으면 CaptureExited 가 끼어 있다

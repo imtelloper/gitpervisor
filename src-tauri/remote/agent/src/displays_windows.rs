@@ -96,6 +96,99 @@ pub(crate) fn enumerate_dxgi_display_outputs() -> Vec<DxgiDisplayOutput> {
     outputs
 }
 
+/// `\\.\DISPLAY4` — 복구 파일 · `DisplayModeChanged.device` 에 적는 이름.
+pub(crate) fn display_device_name_text(device_name: &[u16; 32]) -> String {
+    let len = device_name.iter().position(|&unit| unit == 0).unwrap_or(device_name.len());
+    // 장치 이름은 ASCII 다 — 깨진 값이면 복구 파일의 이름 검사가 아니라 아래 열거에서 "없는 모니터"로 걸러진다
+    String::from_utf16_lossy(&device_name[..len])
+}
+
+fn wide_device_name(device: &str) -> Vec<u16> {
+    device.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn blank_devmode() -> windows_sys::Win32::Graphics::Gdi::DEVMODEW {
+    // DEVMODEW 는 정수 · 배열 · 정수 union 뿐이라 0 이 올바른 값이다
+    let mut mode: windows_sys::Win32::Graphics::Gdi::DEVMODEW = unsafe { std::mem::zeroed() };
+    mode.dmSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+    mode
+}
+
+/// 그 모니터의 지금 해상도와 바꿀 수 있는 해상도(원격 도입 설계서 §8-N) — `EnumDisplaySettingsW` 로 **읽기만** 한다. None = 모니터를 못 읽었다.
+/// 지금 색 깊이의 모드만 센다(주사율은 가르지 않는다 — 바꿀 때 OS 가 고른다). 회전된 모니터는 메뉴를 비운다: 모드 목록은 회전 전
+/// 방향의 크기라 지금 크기와 견줄 수 없다.
+pub(crate) fn windows_display_mode_options(device: &str) -> Option<crate::display_layout::DisplayModeOptions> {
+    use gpv_remote_core::wire::RemoteDisplayMode;
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DMDO_DEFAULT, ENUM_CURRENT_SETTINGS};
+    // 드라이버가 끝없이 답하는 경우의 안전판 — 실제 목록은 수십~수백 개다
+    const MODE_INDEX_MAX: u32 = 4096;
+    let name = wide_device_name(device);
+    let mut current = blank_devmode();
+    if unsafe { EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut current) } == 0 {
+        agent_log!("the current mode of display {device} could not be read");
+        return None;
+    }
+    let current_mode = RemoteDisplayMode { width: current.dmPelsWidth, height: current.dmPelsHeight };
+    if unsafe { current.Anonymous1.Anonymous2.dmDisplayOrientation } != DMDO_DEFAULT {
+        return Some(crate::display_layout::DisplayModeOptions { current: current_mode, menu: Vec::new() });
+    }
+    let mut raw = Vec::new();
+    for index in 0..MODE_INDEX_MAX {
+        let mut mode = blank_devmode();
+        if unsafe { EnumDisplaySettingsW(name.as_ptr(), index, &mut mode) } == 0 {
+            break;
+        }
+        if mode.dmBitsPerPel == current.dmBitsPerPel {
+            raw.push(RemoteDisplayMode { width: mode.dmPelsWidth, height: mode.dmPelsHeight });
+        }
+    }
+    Some(crate::display_layout::DisplayModeOptions { current: current_mode, menu: crate::display_layout::display_mode_menu(raw, current_mode) })
+}
+
+/// 그 모니터를 그 해상도로 바꾼다 — **이 PC 의 화면을 바꾸는 유일한 곳이다. 테스트에서 부르지 않는다.** `CDS_UPDATEREGISTRY` 없이(임시 변경)
+/// 걸어 레지스트리의 값이 그대로 남는다 — 되돌리기(`restore_windows_display_mode_from_registry`)가 그 값으로 간다. 먼저 `CDS_TEST` 로 묻는다.
+pub(crate) fn change_windows_display_mode(device: &str, mode: gpv_remote_core::wire::RemoteDisplayMode) -> Result<(), String> {
+    use windows_sys::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, CDS_TEST, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH};
+    let name = wide_device_name(device);
+    let mut wanted = blank_devmode();
+    wanted.dmPelsWidth = mode.width;
+    wanted.dmPelsHeight = mode.height;
+    wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    let tested = unsafe { ChangeDisplaySettingsExW(name.as_ptr(), &wanted, std::ptr::null_mut(), CDS_TEST, std::ptr::null()) };
+    if tested != DISP_CHANGE_SUCCESSFUL {
+        return Err(format!("display {device} refused {}x{} in CDS_TEST (DISP_CHANGE {tested})", mode.width, mode.height));
+    }
+    let applied = unsafe { ChangeDisplaySettingsExW(name.as_ptr(), &wanted, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if applied != DISP_CHANGE_SUCCESSFUL {
+        return Err(format!("display {device} did not change to {}x{} (DISP_CHANGE {applied})", mode.width, mode.height));
+    }
+    Ok(())
+}
+
+/// 그 모니터를 레지스트리에 저장된 해상도(세션 전의 값 — 세션은 레지스트리를 바꾸지 않는다)로 되돌린다(`lpDevMode = NULL`).
+pub(crate) fn restore_windows_display_mode_from_registry(device: &str) -> Result<(), String> {
+    use windows_sys::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, DISP_CHANGE_SUCCESSFUL};
+    let name = wide_device_name(device);
+    let restored = unsafe { ChangeDisplaySettingsExW(name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null()) };
+    if restored != DISP_CHANGE_SUCCESSFUL {
+        return Err(format!("display {device} was not restored from the registry (DISP_CHANGE {restored})"));
+    }
+    Ok(())
+}
+
+/// 세션 끝 정리 · `--restore-displays` 가 부른다. 되돌릴 것만 고르는 판정은 `display_layout::display_modes_to_restore`.
+pub(crate) fn restore_windows_display_modes(entries: &[gpv_remote_core::display_restore_file::DisplayRestoreEntry]) {
+    for entry in crate::display_layout::display_modes_to_restore(entries, windows_display_mode_options) {
+        match restore_windows_display_mode_from_registry(&entry.device) {
+            Ok(()) => {
+                let now = windows_display_mode_options(&entry.device).map(|options| options.current);
+                agent_log!("display {} was restored from the registry: now {now:?}, before the session {}x{}", entry.device, entry.width, entry.height);
+            }
+            Err(problem) => agent_log!("{problem}"),
+        }
+    }
+}
+
 /// 이 프로세스가 좌표를 물리 픽셀로 받게 한다. 선언하지 않으면 배율 150% 인 4K 모니터가 2560×1440 으로 보고돼 뷰어에 보낸
 /// 크기 · 캡쳐한 크기(Desktop Duplication 은 언제나 물리 픽셀이다) · 입력 좌표가 서로 어긋난다. 창이나 좌표를 다루는 API 보다
 /// 먼저 불러야 한다 — 한 번 정해진 뒤에는 바꾸지 못한다.
@@ -129,9 +222,9 @@ mod tests {
         assert_eq!(
             remote_displays_from_outputs(&outputs),
             [
-                RemoteDisplay { id: 0, width: 2560, height: 1600, primary: false },
-                RemoteDisplay { id: 1, width: 3840, height: 2160, primary: true },
-                RemoteDisplay { id: 2, width: 3840, height: 2160, primary: false },
+                RemoteDisplay { id: 0, width: 2560, height: 1600, primary: false, modes: Vec::new() },
+                RemoteDisplay { id: 1, width: 3840, height: 2160, primary: true, modes: Vec::new() },
+                RemoteDisplay { id: 2, width: 3840, height: 2160, primary: false, modes: Vec::new() },
             ]
         );
         assert!(remote_displays_from_outputs::<DxgiDisplayOutput>(&[]).is_empty());
@@ -245,6 +338,24 @@ mod tests {
         assert_eq!(outputs.iter().filter(|output| output.is_primary()).count(), 1, "{outputs:?}");
         let mut seen = std::collections::HashSet::new();
         assert!(outputs.iter().all(|output| seen.insert((output.adapter_index, output.output_index))), "{outputs:?}");
+    }
+
+    /// 실제 모드 목록을 센다 — `EnumDisplaySettingsW` 로 읽기만 한다(해상도를 바꾸는 함수는 테스트에서 부르지 않는다).
+    #[test]
+    fn the_real_displays_offer_their_current_mode_in_their_mode_menu() {
+        declare_per_monitor_dpi_awareness();
+        for output in enumerate_dxgi_display_outputs() {
+            let device = display_device_name_text(&output.device_name);
+            let options = windows_display_mode_options(&device).unwrap_or_else(|| panic!("display {device} has no readable current mode"));
+            println!("    {device}: now {:?}, {} modes {:?}", options.current, options.menu.len(), options.menu.first());
+            if options.menu.is_empty() {
+                continue;
+            }
+            assert!(options.menu.contains(&options.current), "{device}: {options:?}");
+            // DXGI(물리 픽셀)와 디스플레이 설정이 같은 크기를 말해야 뷰어의 메뉴가 지금 값을 가리킨다
+            assert_eq!((options.current.width, options.current.height), output.size(), "{device}");
+        }
+        assert!(windows_display_mode_options(r"\\.\NO-SUCH-DISPLAY").is_none());
     }
 
     #[test]

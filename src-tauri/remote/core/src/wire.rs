@@ -132,6 +132,9 @@ pub enum RemoteHostNoticeKind {
     PinFailuresSinceLastSession,
     /// 세션 도중 모니터 구성이 바뀌어 잡던 디스플레이가 사라졌고 도우미가 주 모니터로 옮겨 잡았다(§11.3). 옛 뷰어는 `Unknown`.
     DisplayMoved,
+    /// 뷰어가 고른 해상도로 바꾸지 못했다(원격 도입 설계서 §8-N) — 그 모니터의 모드 목록에 없거나, 모니터가 사라졌거나, OS 가 거절했다.
+    /// 옛 뷰어는 `Unknown`.
+    DisplayModeFailed,
     #[serde(other)]
     Unknown,
 }
@@ -150,6 +153,38 @@ pub struct RemoteDisplay {
     pub width: u32,
     pub height: u32,
     pub primary: bool,
+    /// 이 모니터를 바꿀 수 있는 해상도(원격 도입 설계서 §8-N) — 큰 것부터, 지금 주사율 · 색 깊이에서 되는 것만, 지금 해상도 포함,
+    /// `DISPLAY_MODES_MAX` 개까지. 바꿀 길이 없는 백엔드(Wayland · 아직 구현하지 않은 OS)와 이 필드 전의 호스트는 비운다(싣지 않는다) —
+    /// 뷰어는 둘 이상일 때만 해상도 메뉴를 그린다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<RemoteDisplayMode>,
+}
+
+/// 모니터 해상도 하나(물리 픽셀).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RemoteDisplayMode {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// `RemoteDisplay.modes` 의 상한.
+pub const DISPLAY_MODES_MAX: usize = 32;
+/// 해상도 한 변의 상한 — 이보다 큰 값은 상대가 지어낸 것이다(Windows `DEVMODE` 도 16384 를 넘지 않는다).
+pub const DISPLAY_MODE_SIDE_MAX: u32 = 16_384;
+
+impl RemoteDisplayMode {
+    pub fn is_sane(self) -> bool {
+        (1..=DISPLAY_MODE_SIDE_MAX).contains(&self.width) && (1..=DISPLAY_MODE_SIDE_MAX).contains(&self.height)
+    }
+}
+
+/// 상대가 보낸 모드 목록에서 쓸 만한 것만 남긴다 — 0 · 상한을 넘는 크기를 버리고 `DISPLAY_MODES_MAX` 개에서 자른다. 뷰어 net 이
+/// 호스트의 `HelloAck` · `Displays` 를 받을 때 거른다(창에는 이 목록이 메뉴로 그려진다).
+pub fn retain_sane_display_modes(displays: &mut [RemoteDisplay]) {
+    for display in displays {
+        display.modes.retain(|mode| mode.is_sane());
+        display.modes.truncate(DISPLAY_MODES_MAX);
+    }
 }
 
 /// 입력 이벤트 하나. Debug 가 종류만 찍는다 — 키 `code` 도 좌표도 로그에 남기지 않는다(§11.6).
@@ -278,6 +313,14 @@ pub enum ViewerToHostMessage {
     /// 이 세션이 끝나면(어떤 사유로든) 원격 PC 를 잠근다(session-6) — 세션 한 번짜리 토글. 제어 세션에서만 받는다.
     LockOnEnd {
         on: bool,
+    },
+    /// 그 모니터의 해상도를 바꾼다(원격 도입 설계서 §8-N) — 제어 세션에서만 받고, 호스트는 3초에 한 번만 따른다. 값은 그 모니터의
+    /// `RemoteDisplay.modes` 중 하나여야 한다(도우미가 다시 센 목록과 대조한다). 세션이 끝나면 원래 해상도로 돌아간다. 이 메시지 전의
+    /// 호스트는 `Unknown` 으로 버린다 — 그 호스트는 `modes` 를 싣지 않아 뷰어가 메뉴를 그리지 않는다.
+    SetDisplayMode {
+        display_id: u32,
+        width: u32,
+        height: u32,
     },
     #[serde(other)]
     Unknown,
@@ -572,7 +615,7 @@ mod tests {
             minor: REMOTE_WIRE_MINOR,
             permission: RemotePermission::Control,
             host_os: RemoteOs::Macos,
-            displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true }],
+            displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true, modes: Vec::new() }],
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: Some("3".into()) }],
             files: true,
             auto_approved: false,
@@ -588,7 +631,7 @@ mod tests {
         // 뷰어 창(TS)이 이 글자로 가른다 — 승격 창 · 보안 화면의 표시를 내리는 신호다
         let restored = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::ControlRestored, detail: None });
         assert_eq!(&encode_control_frame(&restored).unwrap()[4..], br#"{"type":"HostNotice","kind":"controlRestored"}"#);
-        let displays = HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) };
+        let displays = HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }], capture_display_id: Some(0) };
         let frame = encode_control_frame(&displays).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Displays","displays":[{"id":0,"width":1920,"height":1080,"primary":true}],"captureDisplayId":0}"#);
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), displays);
@@ -731,6 +774,50 @@ mod tests {
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), ack);
         let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[]}"#).unwrap();
         assert!(matches!(old_ack, HostToViewerMessage::HelloAck { can_lock: false, .. }));
+    }
+
+    #[test]
+    fn display_modes_ride_the_display_list_and_old_peers_ignore_the_mode_request() {
+        // 모드가 있으면 싣고, 없으면(바꿀 길이 없는 백엔드 · 이 필드 전의 호스트) 싣지 않는다 — 옛 JSON 은 빈 목록으로 읽힌다
+        let modes = vec![RemoteDisplayMode { width: 1600, height: 900 }, RemoteDisplayMode { width: 1024, height: 768 }];
+        let displays = HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1024, height: 768, primary: true, modes }], capture_display_id: None };
+        let frame = encode_control_frame(&displays).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"Displays","displays":[{"id":0,"width":1024,"height":768,"primary":true,"modes":[{"width":1600,"height":900},{"width":1024,"height":768}]}]}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), displays);
+        let old: HostToViewerMessage = decode_control_frame_body(br#"{"type":"Displays","displays":[{"id":0,"width":1024,"height":768,"primary":true}]}"#).unwrap();
+        assert!(matches!(old, HostToViewerMessage::Displays { displays, .. } if displays[0].modes.is_empty()));
+
+        let request = ViewerToHostMessage::SetDisplayMode { display_id: 1, width: 1600, height: 900 };
+        let frame = encode_control_frame(&request).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"SetDisplayMode","displayId":1,"width":1600,"height":900}"#);
+        assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), request);
+        // 이 메시지 전의 호스트(tag = "type" + Unknown 인 같은 모양)는 모르는 값으로 버린다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type")]
+        enum HostBeforeDisplayModes {
+            Pause,
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(decode_control_frame_body::<HostBeforeDisplayModes>(&frame[4..]).unwrap(), HostBeforeDisplayModes::Unknown);
+        // 실패 알림 — 뷰어 창(TS)이 이 글자로 가른다
+        let failed = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayModeFailed, detail: None });
+        assert_eq!(&encode_control_frame(&failed).unwrap()[4..], br#"{"type":"HostNotice","kind":"displayModeFailed"}"#);
+    }
+
+    #[test]
+    fn the_viewer_keeps_only_sane_display_modes_from_the_host() {
+        let mode = |width, height| RemoteDisplayMode { width, height };
+        let mut displays = vec![RemoteDisplay {
+            id: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            modes: [mode(0, 768), mode(1920, 1080), mode(DISPLAY_MODE_SIDE_MAX + 1, 900), mode(1280, 0), mode(1280, 720)].into_iter().chain((0..40).map(|n| mode(800 + n, 600))).collect(),
+        }];
+        retain_sane_display_modes(&mut displays);
+        assert_eq!(displays[0].modes.len(), DISPLAY_MODES_MAX);
+        assert_eq!(displays[0].modes[..3], [mode(1920, 1080), mode(1280, 720), mode(800, 600)]);
     }
 
     #[test]

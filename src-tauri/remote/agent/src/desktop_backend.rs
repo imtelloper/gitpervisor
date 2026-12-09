@@ -6,7 +6,8 @@
 //! 켰을 때뿐이다. 그 밖(X 서버에 붙지 못한 X11 세션의 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈
 //! 디스플레이 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
 
-use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+use gpv_remote_core::display_restore_file::DisplayRestoreEntry;
+use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 
 use crate::capture_supervisor::CaptureChildSpec;
 use crate::control_reach::DesktopControlReach;
@@ -64,6 +65,40 @@ impl DisplayChangeCapture {
             Self::Restart { display_id } | Self::Move { display_id } => Some(display_id),
         }
     }
+}
+
+/// `set_display_mode` 가 바꾼 것 — net 이 복구 파일에 `device` 의 `from` 을 적는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DisplayModeSet {
+    pub(crate) device: String,
+    pub(crate) from: RemoteDisplayMode,
+    pub(crate) to: RemoteDisplayMode,
+}
+
+/// 가짜 모니터의 해상도 메뉴 — 처음 해상도가 첫 값이다.
+#[cfg(feature = "fake-agent")]
+pub(crate) const FAKE_DISPLAY_MODES: [RemoteDisplayMode; 2] =
+    [RemoteDisplayMode { width: crate::capture_args::FAKE_CAPTURE_WIDTH, height: crate::capture_args::FAKE_CAPTURE_HEIGHT }, RemoteDisplayMode { width: 640, height: 360 }];
+#[cfg(feature = "fake-agent")]
+pub(crate) const FAKE_DISPLAY_DEVICE: &str = "FAKE-DISPLAY-0";
+
+/// 출력마다 해상도 메뉴를 붙인다(Windows 의 `displays` · `display_change`). 읽지 못한 모니터는 메뉴 없이 간다.
+#[cfg(windows)]
+fn with_windows_display_modes(mut displays: Vec<RemoteDisplay>, outputs: &[crate::displays_windows::DxgiDisplayOutput]) -> Vec<RemoteDisplay> {
+    for (display, output) in displays.iter_mut().zip(outputs) {
+        let device = crate::displays_windows::display_device_name_text(&output.device_name);
+        display.modes = crate::displays_windows::windows_display_mode_options(&device).map(|options| options.menu).unwrap_or_default();
+    }
+    displays
+}
+
+/// `--restore-displays <파일>` 모드가 부른다 — 세션 백엔드를 만들지 않는다(입력 · 화면 유지를 건드릴 일이 없다).
+pub(crate) fn restore_display_modes_on_this_os(entries: &[DisplayRestoreEntry]) {
+    #[cfg(windows)]
+    crate::displays_windows::restore_windows_display_modes(entries);
+    // 해상도를 바꾸는 백엔드가 Windows 뿐이라(X11 · macOS 는 메뉴를 비운다, Wayland 는 하지 않는다) 되돌릴 것도 없다.
+    #[cfg(not(windows))]
+    agent_log!("{} display modes were not restored: this OS never changes them", entries.len());
 }
 
 pub(crate) enum DesktopBackend {
@@ -163,7 +198,7 @@ impl DesktopBackend {
             Self::Windows(desktop) => {
                 desktop.offered = crate::displays_windows::enumerate_dxgi_display_outputs();
                 desktop.captured = None;
-                crate::display_layout::remote_displays_from_outputs(&desktop.offered)
+                with_windows_display_modes(crate::display_layout::remote_displays_from_outputs(&desktop.offered), &desktop.offered)
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.displays(),
@@ -172,9 +207,7 @@ impl DesktopBackend {
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.displays(),
             #[cfg(feature = "fake-agent")]
-            Self::Fake(_) => {
-                vec![RemoteDisplay { id: 0, width: crate::capture_args::FAKE_CAPTURE_WIDTH, height: crate::capture_args::FAKE_CAPTURE_HEIGHT, primary: true }]
-            }
+            Self::Fake(fake) => fake.displays(),
         }
     }
 
@@ -216,10 +249,11 @@ impl DesktopBackend {
             #[cfg(windows)]
             Self::Windows(desktop) => {
                 let outputs = crate::displays_windows::enumerate_dxgi_display_outputs();
-                let change = crate::display_layout::plan_display_change(&desktop.offered, &outputs, desktop.captured.as_ref())?;
+                let mut change = crate::display_layout::plan_display_change(&desktop.offered, &outputs, desktop.captured.as_ref())?;
                 let display_id = change.capture.display_id();
                 desktop.input.aim_pointer_at(display_id.and_then(|id| crate::inject_windows::windows_pointer_target(&outputs, id)));
                 desktop.captured = display_id.and_then(|id| outputs.get(id as usize).copied());
+                change.displays = with_windows_display_modes(change.displays, &outputs);
                 desktop.offered = outputs;
                 Some(change)
             }
@@ -441,6 +475,57 @@ impl DesktopBackend {
         }
     }
 
+    /// 뷰어가 고른 해상도로 바꾼다(원격 도입 설계서 §8-N). `display_id` = 마지막으로 알린 목록의 번호 — 알린 적 없는 번호 · 그 사이
+    /// 사라진 모니터는 거절한다(주 모니터로 돌리지 않는다). 값은 방금 다시 센 그 모니터의 목록에 있어야 한다. 바꿀 길이 없는 백엔드는
+    /// 언제나 Err — 그 백엔드는 메뉴를 싣지 않아 뷰어가 청하지도 않는다.
+    pub(crate) fn set_display_mode(&mut self, display_id: u32, wanted: RemoteDisplayMode) -> Result<DisplayModeSet, String> {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(desktop) => {
+                use crate::display_layout::{plan_display_mode_request, DisplayModeRequestPlan, LayoutDisplayOutput};
+                let offered = desktop.offered.get(display_id as usize).ok_or_else(|| format!("display {display_id} was never offered"))?;
+                let outputs = crate::displays_windows::enumerate_dxgi_display_outputs();
+                let output = outputs.iter().find(|output| output.is_same_display(offered)).ok_or_else(|| format!("display {display_id} is gone"))?;
+                let device = crate::displays_windows::display_device_name_text(&output.device_name);
+                let options = crate::displays_windows::windows_display_mode_options(&device).ok_or_else(|| format!("display {device} has no readable mode"))?;
+                match plan_display_mode_request(&options, wanted) {
+                    DisplayModeRequestPlan::Apply => {}
+                    DisplayModeRequestPlan::AlreadyCurrent => return Err(format!("display {device} already runs at {}x{}", wanted.width, wanted.height)),
+                    DisplayModeRequestPlan::NotOffered => return Err(format!("display {device} does not offer {}x{}", wanted.width, wanted.height)),
+                }
+                if !desktop.wakes_the_screen {
+                    return Err("the test backend never changes this PC's display mode".to_string());
+                }
+                crate::displays_windows::change_windows_display_mode(&device, wanted)?;
+                Ok(DisplayModeSet { device, from: options.current, to: wanted })
+            }
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => fake.set_display_mode(display_id, wanted),
+            _ => Err("this desktop backend cannot change display modes".to_string()),
+        }
+    }
+
+    /// 세션이 바꾼 해상도를 되돌린다 — 세션 끝 정리의 한 단계(`RestoreDisplayModes`). 바꾼 것이 없으면 아무것도 하지 않는다.
+    /// 테스트 백엔드(`recording_inputs`)는 OS 를 부르지 않는다.
+    pub(crate) fn restore_display_modes(&mut self, entries: &[DisplayRestoreEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        match self {
+            #[cfg(windows)]
+            Self::Windows(desktop) => {
+                if desktop.wakes_the_screen {
+                    restore_display_modes_on_this_os(entries);
+                } else {
+                    agent_log!("display modes were not restored: the test backend never changes this PC's display mode");
+                }
+            }
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => fake.restore_display_modes(entries),
+            _ => restore_display_modes_on_this_os(entries),
+        }
+    }
+
     /// 이 백엔드가 데스크톱을 잠글 수 있는가(설계서 §8-K) — 세션 시작에 net 으로 가 `HelloAck.can_lock` 이 된다. false 면 뷰어가
     /// [잠그기] · "끝나면 잠그기"를 그리지 않는다.
     pub(crate) fn can_lock(&self) -> bool {
@@ -576,6 +661,8 @@ pub(crate) struct FakeDesktop {
     pub(crate) awaiting_local_consent: bool,
     /// `host_stopped_sharing` 의 답. 세션 가드의 배선을 재는 테스트만 켠다.
     pub(crate) host_stopped_sharing: bool,
+    /// 가짜 모니터의 지금 해상도(`FAKE_DISPLAY_MODES` 중 하나). 캡쳐(시험 무늬)는 이 값과 상관없이 같은 크기다.
+    display_mode: RemoteDisplayMode,
 }
 
 #[cfg(feature = "fake-agent")]
@@ -592,7 +679,35 @@ impl FakeDesktop {
             host_clipboard_copy: std::env::var(crate::FAKE_AGENT_HOST_CLIPBOARD_ENV).ok(),
             awaiting_local_consent: false,
             host_stopped_sharing: false,
+            display_mode: FAKE_DISPLAY_MODES[0],
         })
+    }
+
+    fn displays(&self) -> Vec<RemoteDisplay> {
+        vec![RemoteDisplay { id: 0, width: self.display_mode.width, height: self.display_mode.height, primary: true, modes: FAKE_DISPLAY_MODES.to_vec() }]
+    }
+
+    /// 가짜는 화면을 바꾸지 않고 기록만 한다 — 바뀐 구성은 실제처럼 `display_change` 로 나간다(캡쳐를 다시 띄운다).
+    fn set_display_mode(&mut self, display_id: u32, wanted: RemoteDisplayMode) -> Result<DisplayModeSet, String> {
+        if display_id != 0 {
+            return Err(format!("display {display_id} was never offered"));
+        }
+        if !FAKE_DISPLAY_MODES.contains(&wanted) || wanted == self.display_mode {
+            return Err(format!("the fake display does not change to {}x{}", wanted.width, wanted.height));
+        }
+        let from = std::mem::replace(&mut self.display_mode, wanted);
+        self.append_line(serde_json::json!({ "marker": "displayModeSet", "width": wanted.width, "height": wanted.height }).to_string());
+        self.display_change = Some(DisplayChange { displays: self.displays(), capture: DisplayChangeCapture::Restart { display_id: 0 } });
+        Ok(DisplayModeSet { device: FAKE_DISPLAY_DEVICE.to_string(), from, to: wanted })
+    }
+
+    /// 실제 백엔드의 "지금 값 · 메뉴와 견주기"(`display_modes_to_restore`)는 하지 않는다 — `--restore-displays` 로 새로 뜬 가짜는 지금 값을
+    /// 모른다. 받은 항목을 그대로 적는다.
+    pub(crate) fn restore_display_modes(&mut self, entries: &[DisplayRestoreEntry]) {
+        if let Some(entry) = entries.iter().find(|entry| entry.device == FAKE_DISPLAY_DEVICE) {
+            self.display_mode = entry.mode();
+        }
+        self.append_line(serde_json::json!({ "marker": "displaysRestored", "displays": entries }).to_string());
     }
 
     /// 한 줄 = write 한 번. `File` 에는 사용자 공간 버퍼가 없어 이것이 곧 flush 다 — e2e 가 줄이 적히는 즉시 읽는다.
@@ -635,5 +750,21 @@ mod windows_tests {
         // 사라진 번호는 주 모니터(원점의 출력)로 돌아간다
         assert_eq!(names_and_source(9), names_and_source(1));
         assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX).is_empty());
+    }
+
+    /// 해상도 바꾸기(§8-N)는 새 길을 내지 않는다 — 1초 감시(`display_change`)가 같은 모니터의 크기 변화를 보고 캡쳐를 새 크기로 다시 띄운다.
+    #[test]
+    fn a_resolution_change_restarts_the_capture_at_the_new_size() {
+        use crate::display_layout::plan_display_change;
+        let output = |width, height| DxgiDisplayOutput { adapter_index: 0, output_index: 0, desktop_rect: DesktopPixelRect { left: 0, top: 0, width, height }, device_name: [7; 32] };
+        let (before, after) = ([output(1024, 768)], [output(1600, 900)]);
+        let change = plan_display_change(&before, &after, Some(&before[0])).unwrap();
+        assert_eq!(change.capture, DisplayChangeCapture::Restart { display_id: 0 });
+        assert_eq!((change.displays[0].width, change.displays[0].height), (1600, 900));
+        let sizes = |outputs: &[DxgiDisplayOutput]| -> Vec<String> {
+            windows_capture_child_specs(outputs, 0, 0, DEFAULT_BOX).into_iter().map(|spec| spec.args.windows(2).find(|pair| pair[0] == "--size").map(|pair| pair[1].clone()).unwrap_or_default()).collect()
+        };
+        assert_eq!(sizes(&before), ["1024x768", "1024x768"]);
+        assert_eq!(sizes(&after), ["1600x900", "1600x900"]);
     }
 }

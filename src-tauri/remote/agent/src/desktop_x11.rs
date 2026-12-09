@@ -234,7 +234,7 @@ mod tests {
         let Some(xvfb) = XvfbForTest::start("a_virtual_x_server_offers_its_screen_and_the_capture_aims_input_at_it", 1280, 720) else { return };
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let mut desktop = X11Desktop::recording_inputs(&xvfb.display_name, Arc::clone(&recorded)).unwrap();
-        assert_eq!(desktop.displays(), [RemoteDisplay { id: 0, width: 1280, height: 720, primary: true }]);
+        assert_eq!(desktop.displays(), [RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: Vec::new() }]);
         // 캡쳐 전의 이동은 버려진다
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert!(recorded.lock().unwrap_or_else(|e| e.into_inner()).is_empty());

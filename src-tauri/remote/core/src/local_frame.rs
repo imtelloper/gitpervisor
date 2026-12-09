@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::file_wire::{FileRpcOp, FileRpcReply, FileWireError};
 use crate::redacted::Redacted;
 use crate::wire::{
-    RemoteConnectionPath, RemoteCursorImage, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
+    RemoteConnectionPath, RemoteCursorImage, RemoteDeniedReason, RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
     RemoteVideoStreamHeader, VIDEO_FRAME_MAX_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
 };
 
@@ -139,7 +139,7 @@ fn capture_box_height_default() -> u32 {
     VIEWER_MAX_HEIGHT_DEFAULT
 }
 
-/// 호스트 net → 도우미. **이 열뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1). 잠그는 쪽(`LockDesktop` · `LockOnEnd { on: true }`)만
+/// 호스트 net → 도우미. **이 열하나뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1). 잠그는 쪽(`LockDesktop` · `LockOnEnd { on: true }`)만
 /// 있고, `LockOnEnd { on: false }` 는 뷰어가 켰던 토글을 되돌릴 뿐 무인 세션의 잠금(`unattended`)은 끄지 못한다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
@@ -172,6 +172,9 @@ pub enum NetToAgentMessage {
     /// 이 세션이 끝나면 잠근다(뷰어의 "끝나면 잠그기", session-6) — net 이 제어 세션을 본 것. `SessionEnd` 에 싣지 않고 바뀔 때마다 넘긴다:
     /// 도우미가 스스로 끝내는 세션(캡쳐 포기 · 종료 신호 · 패닉 · net 죽음)은 `SessionEnd` 를 받지 않는데 그때도 잠가야 한다.
     LockOnEnd { on: bool },
+    /// 그 디스플레이(마지막으로 알린 목록의 번호)를 이 해상도로 바꾼다(원격 도입 설계서 §8-N) — net 이 제어 세션 · 3초 간격을 본 것.
+    /// 도우미는 방금 다시 센 그 모니터의 모드 목록에 있을 때만 바꾸고, 바꾼 것은 세션 끝 정리에서 되돌린다.
+    SetDisplayMode { display_id: u32, width: u32, height: u32 },
 }
 
 /// 도우미 → 호스트 net. 영상은 여기에 없다 — `LocalFrameKind::Video` 프레임으로 간다.
@@ -196,6 +199,9 @@ pub enum AgentToNetMessage {
     ClipboardText { text: Redacted<String> },
     /// 이 백엔드가 데스크톱을 잠글 수 있는가 — 세션 시작에 `Displays` 보다 먼저 한 번. net 이 `HelloAck.can_lock` 에 싣는다.
     LockSupport { can_lock: bool },
+    /// `SetDisplayMode` 로 해상도를 바꿨다. `device` = 다음에 같은 모니터를 찾는 이름(Windows `\\.\DISPLAY1`) — net 이 복구 파일
+    /// (`display_restore_file`)에 모니터마다 처음 `from` 만 적는다. 바꾸지 못했으면 이것 대신 `Notice { displayModeFailed }` 가 간다.
+    DisplayModeChanged { display_id: u32, device: String, from: RemoteDisplayMode, to: RemoteDisplayMode },
 }
 
 /// GUI → 뷰어 net.
@@ -239,6 +245,8 @@ pub enum GuiToViewerNetMessage {
     LockHost,
     /// "끝나면 잠그기" 토글(`ViewerToHostMessage::LockOnEnd`).
     LockOnEnd { on: bool },
+    /// 그 모니터의 해상도를 바꾼다(`ViewerToHostMessage::SetDisplayMode`). 제어 세션이 아니면 뷰어 net 이 보내지 않는다.
+    SetDisplayMode { display_id: u32, width: u32, height: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,7 +395,7 @@ mod tests {
         let json = String::from_utf8(encode_local_json_frame(&pin_required).unwrap()[5..].to_vec()).unwrap();
         assert_eq!(json, r#"{"type":"State","state":{"phase":"pinRequired","attemptsLeft":4}}"#);
         assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(json.as_bytes()), Ok(pin_required));
-        let moved = AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }], capture_display_id: Some(0) };
+        let moved = AgentToNetMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }], capture_display_id: Some(0) };
         let frame = encode_local_json_frame(&moved).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"Displays","displays":[{"id":0,"width":1920,"height":1080,"primary":true}],"captureDisplayId":0}"#);
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(moved));
@@ -444,6 +452,28 @@ mod tests {
             assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
             assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(message));
         }
+    }
+
+    #[test]
+    fn display_mode_link_messages_keep_their_json_shape() {
+        let to_agent = NetToAgentMessage::SetDisplayMode { display_id: 1, width: 1600, height: 900 };
+        let frame = encode_local_json_frame(&to_agent).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"SetDisplayMode","displayId":1,"width":1600,"height":900}"#);
+        assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(to_agent));
+        let changed = AgentToNetMessage::DisplayModeChanged {
+            display_id: 1,
+            device: r"\\.\DISPLAY1".into(),
+            from: RemoteDisplayMode { width: 1024, height: 768 },
+            to: RemoteDisplayMode { width: 1600, height: 900 },
+        };
+        let frame = encode_local_json_frame(&changed).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"DisplayModeChanged","displayId":1,"device":"\\\\.\\DISPLAY1","from":{"width":1024,"height":768},"to":{"width":1600,"height":900}}"#);
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(changed));
+        // `src/lib/ipc.ts` 가 이 모양으로 보낸다
+        let from_gui = GuiToViewerNetMessage::SetDisplayMode { display_id: 0, width: 1280, height: 720 };
+        let frame = encode_local_json_frame(&from_gui).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"SetDisplayMode","displayId":0,"width":1280,"height":720}"#);
+        assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(from_gui));
     }
 
     #[test]

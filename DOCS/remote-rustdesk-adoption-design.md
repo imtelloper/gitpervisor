@@ -296,3 +296,15 @@ main c237756(권한 입력 중계 1 · 2단계) 위로 리베이스한 뒤 구�
 - **변이 확인**: 호스트의 "제어 세션만" 조건을 빼면 `a_view_only_session_gets_no_cursor_shape_on_the_wire` 가 빨개진다(제품 뷰어 net 도 거르므로 날 전선을 직접 보는 테스트로 잰다).
 - **컴파일 미확인**: `capture_x11.rs` 의 XFixes → RGBA 변환과 그 테스트.
 - **실기로만**: Windows 의 I빔 · 크기 조절 · 큰 커서 · HiDPI 에서 크기와 핫스팟, X11 실제 모양, **릴리스 빌드의 CSP 아래에서 blob URL 커서가 먹는지**(막히면 화살표로 떨어진다 — prod 모드 e2e 대상), 100ms 한도의 체감.
+
+### N 결과(2026-12-09) — 원격 모니터 해상도 바꾸기
+
+제어 세션의 뷰어가 툴바(모니터 선택 옆)에서 해상도를 고른다(`RemoteDisplay.modes` · `ViewerToHostMessage::SetDisplayMode` · 허용 커맨드 19 → 20). 도우미가 방금 다시 센 목록과 대조해 바꾸고, 곧바로 `display_change()` 길로 `Displays` 재전송과 캡처 재시작을 한다. 세션이 끝나면 처음 값으로 되돌린다. 호스트 패널의 접속 중 줄에 "해상도 바뀜: A → B", 감사 한 줄.
+
+- **되돌리기 세 겹**: ① 도우미의 끝 정리 단계 `RestoreDisplayModes`(캡처 중지 뒤 · `FinishDesktopSession` 앞 — 모든 끝이 지난다) ② 도우미가 답 없이 죽으면 net 이 `display-restore.json`(모니터별 처음 값만, 임시 파일 + rename)을 보고 도우미 exe 를 `--restore-displays` 로 한 번 돌린다 ③ net 까지 죽었으면 다음 호스트 net 시작 때(접속을 받기 전) 남은 파일로 되돌린다. Windows 는 레지스트리에 안 남는 임시 변경이라 재부팅만으로도 돌아온다.
+- **Windows 만 넣었다.** X11(RandR) · macOS 는 이 PC 에서 컴파일조차 확인할 수 없는 화면 설정 API 라 넣지 않았다 — `modes` 가 비어 뷰어에 메뉴가 없다. Wayland 는 설계대로 없다. **세 OS 지원은 남은 일이다**(Ubuntu VM · Mac 에서 빌드하며 넣는다).
+- **설계와 달라진 것**: 되돌리기는 별도 단계(`RestoreDisplayModes`)로. 메뉴는 지금 색 깊이만 · 주사율은 OS 에 맡김 · 회전된 모니터는 빈 메뉴. 모르는 id · 3초 안의 거듭된 요청은 net 이 바로 `DisplayModeFailed` 를 돌려준다(뷰어 메뉴가 지금 값으로 돌아오게). 남은 복구 파일은 한 번 시도한 뒤 실패해도 지운다. `desktop_wayland.rs` 의 `RemoteDisplay` 리터럴 3곳에 `modes: Vec::new()` 를 넣었다(필드가 늘어 피할 수 없었다 — Wayland 세션의 미커밋 변경과 겹칠 수 있다).
+- **알려진 틈**: OS 호출은 성공했는데 그 결과를 net 에 보내기 전에 도우미가 죽으면 그 변경은 복구 파일에 남지 않는다(재부팅으로는 돌아온다).
+- **검증**: core 104 · net 96 · agent 111(15 ignored), `relay_session` 45 · `remote_processes` 12, 메인 크레이트 대상 118, tsc 오류 0, 프런트 판정 238.
+- **변이 확인**: 도우미의 되돌리기 단계를 비우면 3개(망 끊김 · 세션 가드 · 도우미 강제 종료), net 의 답 없는 끝 복구를 막으면 2개가 빨개진다.
+- **이 PC 의 실제 해상도는 한 번도 바꾸지 않았다**(모드 열거만 불렀다). 실기 필수: gpv-win11 · gpv-win10 · Server 의 Hyper-V 기본 세션에서 1024×768 → 1600×900 → 세션 끝 복귀, 도우미 · net 을 강제로 죽였을 때 복귀, RDP 세션에서 메뉴가 숨는지, 바꾼 뒤 캡처가 새 크기로 뜨는지.

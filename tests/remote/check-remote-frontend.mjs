@@ -973,5 +973,44 @@ console.log("뷰어 창 — 원격 PC 잠그기");
   );
 }
 
+// ── 원격 모니터 해상도 바꾸기(remote-rustdesk-adoption-design.md §8-N) ─────
+console.log("뷰어 창 — 원격 모니터 해상도 메뉴");
+{
+  const session = await load("remote-viewer-session.ts");
+  const modes = [
+    { width: 1920, height: 1080 },
+    { width: 1600, height: 900 },
+    { width: 1024, height: 768 },
+  ];
+  const displays = [
+    { id: 0, width: 1024, height: 768, primary: true, modes },
+    { id: 1, width: 1280, height: 1024, primary: false, modes: [{ width: 1280, height: 1024 }] },
+  ];
+  const connectedAs = (permission, shown = displays) =>
+    session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, {
+      type: "State",
+      state: { phase: "connected", minor: 0, permission, hostOs: "windows", displays: shown, notices: [], files: true, autoApproved: false, canLock: false },
+    });
+  const choice = session.remoteViewerDisplayModeChoice(connectedAs("control").link, null);
+  check(
+    "제어 세션 · 첫 머리 전에는 주 모니터의 메뉴(지금 값 표시)",
+    choice?.displayId === 0 && choice.current === "1024x768" && choice.modes.map((m) => m.value).join(",") === "1920x1080,1600x900,1024x768",
+    JSON.stringify(choice),
+  );
+  check("보기 전용 세션에는 메뉴가 없다", session.remoteViewerDisplayModeChoice(connectedAs("view").link, null) === null);
+  check("고를 것이 하나뿐인 모니터를 보고 있으면 메뉴가 없다", session.remoteViewerDisplayModeChoice(connectedAs("control").link, 1) === null);
+  const oldHost = displays.map(({ modes: _modes, ...rest }) => rest);
+  check("modes 가 없는 옛 호스트에는 메뉴가 없다", session.remoteViewerDisplayModeChoice(connectedAs("control", oldHost).link, 0) === null);
+  check("연결 전에는 메뉴가 없다", session.remoteViewerDisplayModeChoice(session.REMOTE_VIEWER_SESSION_START.link, 0) === null);
+  const changed = session.applyRemoteViewerLinkMessage(connectedAs("control"), {
+    type: "Displays",
+    displays: [{ ...displays[0], width: 1600, height: 900 }, displays[1]],
+    captureDisplayId: 0,
+  });
+  check("바뀐 목록이 오면 메뉴가 새 값을 보인다", session.remoteViewerDisplayModeChoice(changed.link, 0)?.current === "1600x900");
+  const lowered = session.applyRemoteViewerLinkMessage(changed, { type: "PermissionChanged", permission: "view" });
+  check("보기 전용으로 낮추면 메뉴를 내린다", session.remoteViewerDisplayModeChoice(lowered.link, 0) === null);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

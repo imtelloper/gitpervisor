@@ -106,6 +106,31 @@ export function remoteViewerFilesAvailability(link: RemoteViewerLinkView): Remot
   return link.files ? "ready" : "unsupported";
 }
 
+/** 툴바 해상도 메뉴(원격 도입 설계서 §8-N) — 지금 보는 모니터 하나의 것. `current` 는 지금 해상도의 `"<폭>x<높이>"`(메뉴 값과 같은 꼴). */
+export interface RemoteViewerDisplayModeChoice {
+  displayId: number;
+  modes: { value: string; width: number; height: number }[];
+  current: string;
+}
+
+export function remoteDisplayModeValue(width: number, height: number): string {
+  return `${width}x${height}`;
+}
+
+/** 제어 세션이고, 지금 보는 모니터에 고를 해상도가 둘 이상일 때만 메뉴가 있다(보기 전용 · 옛 호스트 · 못 바꾸는 모니터는 null). */
+export function remoteViewerDisplayModeChoice(link: RemoteViewerLinkView, displayId: number | null): RemoteViewerDisplayModeChoice | null {
+  if (link.phase !== "connected" || link.permission !== "control") return null;
+  // 모니터 메뉴와 같은 고르기 — 첫 VideoHeader 전에는 주 모니터
+  const display = link.displays.find((d) => d.id === displayId) ?? link.displays.find((d) => d.primary) ?? link.displays[0];
+  const modes = display?.modes ?? [];
+  if (!display || modes.length < 2) return null;
+  return {
+    displayId: display.id,
+    modes: modes.map((mode) => ({ value: remoteDisplayModeValue(mode.width, mode.height), width: mode.width, height: mode.height })),
+    current: remoteDisplayModeValue(display.width, display.height),
+  };
+}
+
 export function endRemoteViewerSession(
   view: RemoteViewerSessionView,
   reason: RemoteViewerEndReason,

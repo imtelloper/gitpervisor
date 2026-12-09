@@ -3713,6 +3713,9 @@ export const ipc = {
   remoteViewerLockHost: (sessionId: number) => callMutating<void>("remote_viewer_lock_host", { sessionId }),
   /** "끝나면 잠그기" — 켜 두면 세션이 어떻게 끝나든 원격 PC 가 잠긴다. */
   remoteViewerLockOnEnd: (sessionId: number, on: boolean) => callMutating<void>("remote_viewer_lock_on_end", { sessionId, on }),
+  /** 원격 PC 모니터의 해상도를 바꾼다(§8-N) — 제어 세션만 지나가고, 못 바꾸면 `displayModeFailed` 알림이 온다. 세션이 끝나면 되돌아간다. */
+  remoteViewerSetDisplayMode: (sessionId: number, displayId: number, width: number, height: number) =>
+    callMutating<void>("remote_viewer_set_display_mode", { sessionId, displayId, width, height }),
   // 그 탭의 접속만 끊는다(탭은 남는다). 접속이 없어도 오류가 아니다(이미 끊긴 뒤의 정리 호출).
   remoteViewerDisconnect: (sessionId: number) => callMutating<void>("remote_viewer_disconnect", { sessionId }),
   // 탭 닫기 = 그 접속 끊기.
@@ -4126,6 +4129,8 @@ export interface RemoteHostSession {
   startedAtMs: number;
   /** 아직 판정 전이면 null. */
   path: RemoteConnectionPath | null;
+  /** 이 세션이 모니터 해상도를 바꿨다(§8-N) — from 은 처음 값. 바꾸지 않았으면 없다. */
+  displayMode?: { from: RemoteDisplayMode; to: RemoteDisplayMode };
 }
 
 /** `remote_host_status` · 이벤트 `remote://host-status` — 저장된 값이 아니라 **지금 실제 상태**. */
@@ -4244,6 +4249,8 @@ export type RemoteHostNoticeKind =
   | "pinFailuresSinceLastSession"
   /** 모니터 구성이 바뀌어 보던 디스플레이가 사라졌고 원격 PC 가 주 모니터로 옮겨 보여 준다. */
   | "displayMoved"
+  /** 고른 해상도로 바꾸지 못했다(§8-N) — 메뉴에 없는 값 · 사라진 모니터 · OS 거절 · 3초 안의 거듭된 요청. */
+  | "displayModeFailed"
   | "unknown";
 
 export interface RemoteHostNotice {
@@ -4252,11 +4259,18 @@ export interface RemoteHostNotice {
   detail?: string;
 }
 
+export interface RemoteDisplayMode {
+  width: number;
+  height: number;
+}
+
 export interface RemoteDisplay {
   id: number;
   width: number;
   height: number;
   primary: boolean;
+  /** 바꿀 수 있는 해상도(§8-N, 큰 것부터 · 지금 값 포함). 못 바꾸는 모니터 · 옛 호스트는 없거나 비어 있다. */
+  modes?: RemoteDisplayMode[];
 }
 
 /** Rust `RemoteInputEvent`(태그 `t`). `code` 는 W3C `KeyboardEvent.code`, x·y 는 지금 보이는 원격 화면 기준 0~65535. */
@@ -4418,6 +4432,8 @@ export type RemoteAuditEntry = { atMs: number } & (
     }
   /** 세션 도중 보기 전용으로 낮췄다 — 뒤따르는 sessionEnded 의 permission 은 view 다. */
   | { kind: "sessionDowngraded"; name: string; viewerId: string }
+  /** 세션이 모니터 해상도를 바꿨다(§8-N). 끝에 되돌린 것은 따로 적지 않는다. */
+  | { kind: "displayModeChanged"; name: string; viewerId: string; from: RemoteDisplayMode; to: RemoteDisplayMode }
   | { kind: "hostEnabled" }
   | { kind: "hostDisabled" }
   | { kind: "relayChanged"; relayUrls: string[] }

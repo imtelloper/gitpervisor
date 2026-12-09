@@ -10,6 +10,7 @@ import type {
   RemoteConnectionPath,
   RemoteDeniedReason,
   RemoteDisplay,
+  RemoteDisplayMode,
   RemoteFileAuditOp,
   RemoteHostNotice,
   RemotePermission,
@@ -189,6 +190,10 @@ function enDuration(ms: number): string {
   return minutes > 0 ? `${fmtInt(minutes)}m ${total % 60}s` : `${total}s`;
 }
 
+function modeText(mode: RemoteDisplayMode): string {
+  return `${mode.width}×${mode.height}`;
+}
+
 function koAuditLine(entry: RemoteAuditEntry): string {
   switch (entry.kind) {
     case "peerAdded":
@@ -212,6 +217,8 @@ function koAuditLine(entry: RemoteAuditEntry): string {
       ].join(" · ");
     case "sessionDowngraded":
       return `보기 전용으로 낮춤: ${entry.name}`;
+    case "displayModeChanged":
+      return `해상도 바꿈: ${entry.name} · ${modeText(entry.from)} → ${modeText(entry.to)}`;
     case "hostEnabled":
       return "원격 접속 받기 켬";
     case "hostDisabled":
@@ -250,6 +257,8 @@ function enAuditLine(entry: RemoteAuditEntry): string {
       ].join(" · ");
     case "sessionDowngraded":
       return `Lowered to view only: ${entry.name}`;
+    case "displayModeChanged":
+      return `Resolution changed: ${entry.name} · ${modeText(entry.from)} → ${modeText(entry.to)}`;
     case "hostEnabled":
       return "Receiving turned on";
     case "hostDisabled":
@@ -463,6 +472,8 @@ function koHostNotice(notice: RemoteHostNotice): string {
         : "지난 접속 이후 PIN 입력 실패가 있었습니다.";
     case "displayMoved":
       return "원격 PC의 모니터 구성이 바뀌어 보던 화면이 없어졌습니다 — 주 모니터를 보여 줍니다.";
+    case "displayModeFailed":
+      return "원격 PC 모니터의 해상도를 바꾸지 못했습니다 — 그 모니터가 지원하지 않거나, 방금 바꿨거나(3초에 한 번), 원격 PC가 거절했습니다.";
     case "unknown":
       return "원격 PC가 이 버전이 모르는 알림을 보냈습니다.";
     default: {
@@ -504,6 +515,8 @@ function enHostNotice(notice: RemoteHostNotice): string {
         : "PIN entry failed since the last connection.";
     case "displayMoved":
       return "The remote PC's monitor layout changed and the screen you were viewing is gone — showing the primary monitor.";
+    case "displayModeFailed":
+      return "Could not change the remote monitor's resolution — the monitor does not support it, it was just changed (once every 3 seconds), or the remote PC refused.";
     case "unknown":
       return "The remote PC sent a notice this version does not know.";
     default: {
@@ -531,6 +544,9 @@ const ko = {
   // 접속 중 줄의 [보기만] — 제어 세션에만 보인다. 되돌리는 버튼은 없다(session-7).
   sessionDowngrade: "보기만",
   sessionDowngradeTitle: "이 접속을 보기 전용으로 바꿉니다 — 상대의 조작 · 클립보드 · 파일이 바로 막힙니다. 다시 제어하려면 끊고 새로 승인해야 합니다",
+  // 접속 중 줄 아래 — 이 접속이 이 PC 모니터의 해상도를 바꿨다(§8-N). 접속이 끝나면 되돌아간다.
+  sessionDisplayModeChanged: (from: RemoteDisplayMode, to: RemoteDisplayMode) =>
+    `해상도 바뀜: ${modeText(from)} → ${modeText(to)}`,
   // 메인 창 닫기 확인 — 터미널 문구(text-windows)와 같이 보일 수 있다.
   closeConfirmHostingTitle: "원격 접속이 진행 중입니다",
   closeConfirmHosting: (n: number) => `원격으로 접속 중인 기기가 ${n}대 있습니다. 닫으면 연결이 끊깁니다.`,
@@ -773,6 +789,8 @@ const ko = {
     lockOnEnd: "끝나면 잠그기",
     lockOnEndOnTitle: "끝나면 잠그기 켜짐 — 이 접속이 어떻게 끝나든(망 끊김 포함) 원격 PC를 잠급니다. 누르면 끕니다",
     lockOnEndOffTitle: "끝나면 잠그기 꺼짐 — 누르면 이 접속이 끝날 때 원격 PC를 잠급니다(이번 접속에만)",
+    displayModeLabel: "해상도",
+    displayModeHint: "세션이 끝나면 원래 해상도로 돌아갑니다",
     files: "파일",
     filesTitle: (availability: RemoteViewerFilesAvailability) => {
       switch (availability) {
@@ -828,6 +846,7 @@ export const remoteText = defineText(ko, {
     sessionDowngrade: "View only",
     sessionDowngradeTitle:
       "Switch this connection to view only — the other side's control, clipboard and files are blocked at once. To control again, disconnect and approve a new connection",
+    sessionDisplayModeChanged: (from, to) => `Resolution changed: ${modeText(from)} → ${modeText(to)}`,
     closeConfirmHostingTitle: "A remote session is active",
     closeConfirmHosting: (n) =>
       `${n} ${plural(n, "device is", "devices are")} connected to this PC remotely. Closing ends the connection.`,
@@ -1068,6 +1087,8 @@ export const remoteText = defineText(ko, {
       lockOnEnd: "Lock when done",
       lockOnEndOnTitle: "Lock when done is on — the remote PC is locked however this connection ends (even if the network drops). Click to turn it off",
       lockOnEndOffTitle: "Lock when done is off — click to lock the remote PC when this connection ends (this connection only)",
+      displayModeLabel: "Resolution",
+      displayModeHint: "The original resolution comes back when the session ends",
       files: "Files",
       filesTitle: (availability) => {
         switch (availability) {

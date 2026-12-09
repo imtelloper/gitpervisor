@@ -233,6 +233,7 @@ export function RemotePanel({
                     stopLabel={t.sessionStop}
                     sessionId={hostStatus.session.sessionId}
                     permission={hostStatus.session.permission}
+                    displayMode={hostStatus.session.displayMode}
                   />
                 )}
               </>

@@ -56,7 +56,7 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 19] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 20] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
@@ -70,6 +70,8 @@ pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 19] = [
     // 그 탭이 연결한 원격 PC 를 잠근다 · 끝날 때 잠글지 정한다(원격 도입 설계서 §8-K) — 제어 세션만 지나간다(뷰어 net · 호스트 net 이 거른다)
     "remote_viewer_lock_host",
     "remote_viewer_lock_on_end",
+    // 그 탭이 연결한 원격 PC 모니터의 해상도를 바꾼다(§8-N) — 제어 세션만 지나간다(뷰어 net · 호스트 net 이 거른다)
+    "remote_viewer_set_display_mode",
     "remote_viewer_disconnect",
     "remote_viewer_close_tab",
     "remote_viewer_move_tab_to_new_window",
@@ -1589,7 +1591,7 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_nineteen_viewer_commands() {
+    fn viewer_window_reaches_only_the_twenty_viewer_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
@@ -1609,6 +1611,7 @@ mod tests {
             "remote_viewer_resume",
             "remote_viewer_save_snapshot",
             "remote_viewer_select_display",
+            "remote_viewer_set_display_mode",
             "remote_viewer_video_stats",
             "remote_viewer_window_attach",
         ];
@@ -1891,7 +1894,7 @@ mod tests {
                 minor: 0,
                 permission: RemotePermission::Control,
                 host_os: RemoteOs::Windows,
-                displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true }],
+                displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true, modes: Vec::new() }],
                 notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: dirty() }, RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None }],
                 files: true,
                 auto_approved: true,
@@ -2251,7 +2254,7 @@ mod tests {
         let state = |phase: RemoteViewerLinkState| viewer_window_json_message(&ViewerNetToGuiMessage::State { state: phase }).unwrap();
         let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: false, can_lock: false });
         let displays = |n: u32| {
-            let displays = (0..n).map(|id| RemoteDisplay { id, width: 1920, height: 1080, primary: id == 0 }).collect();
+            let displays = (0..n).map(|id| RemoteDisplay { id, width: 1920, height: 1080, primary: id == 0, modes: Vec::new() }).collect();
             viewer_window_json_message(&ViewerNetToGuiMessage::Displays { displays, capture_display_id: None }).unwrap()
         };
         {

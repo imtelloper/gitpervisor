@@ -4,7 +4,7 @@ import { useState, type ReactNode } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { copyText } from "../../lib/clipboard";
-import { errorMessage, ipc, type RemotePermission } from "../../lib/ipc";
+import { errorMessage, ipc, type RemoteHostSession, type RemotePermission } from "../../lib/ipc";
 import { fetchRemoteHostStatus, REMOTE_QUERY_KEYS } from "../../stores/remote";
 
 /** 패널·설정의 구획 제목 — 설정 다른 범주의 소제목과 같은 모양. */
@@ -96,11 +96,14 @@ export function RemoteHostSessionLine({
   stopLabel,
   sessionId,
   permission,
+  displayMode,
 }: {
   text: string;
   stopLabel: string;
   sessionId: string;
   permission: RemotePermission;
+  /** 이 접속이 이 PC 모니터의 해상도를 바꿨다(§8-N) — 호스트 배너가 없어 여기서 알린다. */
+  displayMode?: RemoteHostSession["displayMode"];
 }) {
   const msg = useMessages();
   const stop = useRemoteAction();
@@ -132,6 +135,11 @@ export function RemoteHostSessionLine({
           {stopLabel}
         </button>
       </div>
+      {displayMode && (
+        <div data-gpv="remote-host-display-mode" className="text-[11px] text-warn">
+          {msg.remote.sessionDisplayModeChanged(displayMode.from, displayMode.to)}
+        </div>
+      )}
       {/* 긴급 끊기 단축키는 릴리스 빌드에만 등록된다(dev 앱과 설치본이 같은 조합을 두고 다툰다 — remote_host_panic_stop.rs). */}
       {!import.meta.env.DEV && (
         <div data-gpv="remote-panic-stop-hint" className="text-[11px] text-fg-dim">

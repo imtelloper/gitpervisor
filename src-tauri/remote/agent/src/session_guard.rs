@@ -9,11 +9,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use gpv_remote_core::display_restore_file::{with_first_display_mode, DisplayRestoreEntry};
 use gpv_remote_core::local_frame::{AgentToNetMessage, NetToAgentMessage};
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::pressed_keys::PressedKeyLedger;
 use gpv_remote_core::wire::{
-    clipboard_text_is_sendable, retain_injectable_input_events, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason,
+    clipboard_text_is_sendable, retain_injectable_input_events, RemoteDisplayMode, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission,
+    RemoteSessionEndReason,
 };
 
 use crate::capture_args::capture_spec_with_peak_boost;
@@ -57,17 +59,20 @@ impl SessionEndTrigger {
 pub(crate) enum SessionTeardownStep {
     ReleaseHeldInputs,
     StopCapture,
+    /// 세션이 바꾼 모니터 해상도를 되돌린다(원격 도입 설계서 §8-N). 바꾼 것이 없으면 아무것도 하지 않는다.
+    RestoreDisplayModes,
     FinishDesktopSession,
     LockDesktop,
     ConfirmDesktopLocked,
 }
 
-/// §11.1 의 정리 순서. 캡쳐가 멎은 뒤에 데스크톱 쪽 세션을 닫는다(세션 동안의 화면 유지 요청을 놓는다). `lock` = 무인 세션이거나
-/// 뷰어가 "끝나면 잠그기"를 켰다(`ActiveSession` 의 `unattended || lock_on_end`). 그 밖의 유인 세션은 잠그지 않는다 — 사람이 앞에 앉아 쓰고 있는 PC 다.
+/// §11.1 의 정리 순서. 캡쳐가 멎은 뒤에 해상도를 되돌리고(돌던 캡쳐가 크기 변화에 걸려 다시 뜨지 않게) 데스크톱 쪽 세션을 닫는다
+/// (세션 동안의 화면 유지 요청을 놓는다). `lock` = 무인 세션이거나 뷰어가 "끝나면 잠그기"를 켰다(`ActiveSession` 의 `unattended || lock_on_end`).
+/// 그 밖의 유인 세션은 잠그지 않는다 — 사람이 앞에 앉아 쓰고 있는 PC 다.
 pub(crate) fn session_teardown_steps(lock: bool) -> &'static [SessionTeardownStep] {
-    use SessionTeardownStep::{ConfirmDesktopLocked, FinishDesktopSession, LockDesktop, ReleaseHeldInputs, StopCapture};
-    const LOCKING: &[SessionTeardownStep] = &[ReleaseHeldInputs, StopCapture, FinishDesktopSession, LockDesktop, ConfirmDesktopLocked];
-    const STEPS_BEFORE_LOCKING: usize = 3;
+    use SessionTeardownStep::{ConfirmDesktopLocked, FinishDesktopSession, LockDesktop, ReleaseHeldInputs, RestoreDisplayModes, StopCapture};
+    const LOCKING: &[SessionTeardownStep] = &[ReleaseHeldInputs, StopCapture, RestoreDisplayModes, FinishDesktopSession, LockDesktop, ConfirmDesktopLocked];
+    const STEPS_BEFORE_LOCKING: usize = 4;
     if lock {
         LOCKING
     } else {
@@ -90,6 +95,8 @@ struct ActiveSession {
     next_desktop_probe: Instant,
     /// 제어 세션에만 있다(§7.7) — 보기 전용 세션은 호스트 클립보드를 읽지도 쓰지도 않는다.
     clipboard: Option<HostClipboardSync>,
+    /// 이 세션이 해상도를 바꾼 모니터와 그 **처음** 해상도(§8-N) — 끝 정리가 되돌린다. 보기 전용으로 낮춰진 뒤에도 남는다.
+    display_originals: Vec<DisplayRestoreEntry>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +139,36 @@ impl SessionGuard {
             NetToAgentMessage::ClipboardText { text } => self.apply_clipboard_text(text.into_inner()),
             NetToAgentMessage::LockDesktop => self.lock_now(),
             NetToAgentMessage::LockOnEnd { on } => self.set_lock_on_end(on),
+            NetToAgentMessage::SetDisplayMode { display_id, width, height } => self.set_display_mode(display_id, RemoteDisplayMode { width, height }),
+        }
+    }
+
+    /// net 이 이미 걸렀지만 한 번 더 본다 — 보기 전용 세션의 뷰어가 남의 화면 해상도를 바꾸지 못한다. 바꾼 뒤의 목록 · 캡쳐 재시작은
+    /// 1초 감시와 같은 길(`display_change`)로 곧바로 한 번 돈다.
+    fn set_display_mode(&mut self, display_id: u32, wanted: RemoteDisplayMode) {
+        let Some(session) = &mut self.active else {
+            agent_log!("SetDisplayMode without a session was dropped");
+            return;
+        };
+        if session.permission != RemotePermission::Control {
+            agent_log!("SetDisplayMode outside a control session was dropped");
+            return;
+        }
+        match self.backend.set_display_mode(display_id, wanted) {
+            Ok(set) => {
+                agent_log!("display {} changed from {}x{} to {}x{}", set.device, set.from.width, set.from.height, set.to.width, set.to.height);
+                if !with_first_display_mode(&mut session.display_originals, &set.device, set.from) {
+                    agent_log!("display {} cannot be restored at the end of the session: its name or mode is unusable", set.device);
+                }
+                self.net.send_message(&AgentToNetMessage::DisplayModeChanged { display_id, device: set.device, from: set.from, to: set.to });
+                if let Some(change) = self.backend.display_change() {
+                    self.follow_display_change(change);
+                }
+            }
+            Err(problem) => {
+                agent_log!("the display mode was not changed: {problem}");
+                self.send_notice(RemoteHostNoticeKind::DisplayModeFailed);
+            }
         }
     }
 
@@ -187,6 +224,7 @@ impl SessionGuard {
             control_reach: ControlReachNotices::new(),
             next_desktop_probe: Instant::now() + Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS),
             clipboard,
+            display_originals: Vec::new(),
         });
         // 캡쳐가 뜨기 전에 — 화면 보호기 위에서는 첫 실행이 바로 끝난다.
         self.backend.keep_screen_awake();
@@ -346,6 +384,7 @@ impl SessionGuard {
             let ran = catch_unwind(AssertUnwindSafe(|| match step {
                 SessionTeardownStep::ReleaseHeldInputs => self.backend.release_inputs(&session.pressed.release_all()),
                 SessionTeardownStep::StopCapture => self.capture.stop_and_wait(),
+                SessionTeardownStep::RestoreDisplayModes => self.backend.restore_display_modes(&session.display_originals),
                 SessionTeardownStep::FinishDesktopSession => self.backend.finish_desktop_session(reason),
                 SessionTeardownStep::LockDesktop => self.backend.lock_desktop(),
                 SessionTeardownStep::ConfirmDesktopLocked => locked = self.backend.desktop_is_locked(),
@@ -392,9 +431,9 @@ mod tests {
 
     #[test]
     fn teardown_steps_keep_the_design_order_and_only_unattended_sessions_lock() {
-        use SessionTeardownStep::{ConfirmDesktopLocked, FinishDesktopSession, LockDesktop, ReleaseHeldInputs, StopCapture};
-        assert_eq!(session_teardown_steps(true), [ReleaseHeldInputs, StopCapture, FinishDesktopSession, LockDesktop, ConfirmDesktopLocked]);
-        assert_eq!(session_teardown_steps(false), [ReleaseHeldInputs, StopCapture, FinishDesktopSession]);
+        use SessionTeardownStep::{ConfirmDesktopLocked, FinishDesktopSession, LockDesktop, ReleaseHeldInputs, RestoreDisplayModes, StopCapture};
+        assert_eq!(session_teardown_steps(true), [ReleaseHeldInputs, StopCapture, RestoreDisplayModes, FinishDesktopSession, LockDesktop, ConfirmDesktopLocked]);
+        assert_eq!(session_teardown_steps(false), [ReleaseHeldInputs, StopCapture, RestoreDisplayModes, FinishDesktopSession]);
     }
 
     #[test]
@@ -682,7 +721,7 @@ mod tests {
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
         guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false });
-        let one_display = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true }];
+        let one_display = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
         let mut due = guard.desktop_probe_due_at().expect("a session schedules a probe");
         let mut probe_with = |guard: &mut SessionGuard, capture| {
             let DesktopBackend::Fake(fake) = &mut guard.backend else { panic!("these tests run on the fake backend") };
@@ -736,6 +775,71 @@ mod tests {
         // 세션은 그대로다
         assert!(guard.active.is_some());
         assert_eq!(markers(&input_log), ["sessionStart"]);
+    }
+
+    fn set_display_mode(display_id: u32, width: u32, height: u32) -> NetToAgentMessage {
+        NetToAgentMessage::SetDisplayMode { display_id, width, height }
+    }
+
+    #[test]
+    fn a_changed_display_mode_is_restored_to_the_first_mode_however_the_session_ends() {
+        use crate::desktop_backend::FAKE_DISPLAY_DEVICE;
+        use gpv_remote_core::wire::RemoteDisplayMode;
+        let triggers = [
+            SessionEndTrigger::NetRequested(RemoteSessionEndReason::ViewerLeft),
+            SessionEndTrigger::NetRequested(RemoteSessionEndReason::Idle),
+            SessionEndTrigger::NetLinkLost,
+            SessionEndTrigger::TerminationSignal,
+            SessionEndTrigger::Panic,
+            SessionEndTrigger::CaptureGaveUp,
+            SessionEndTrigger::HostStoppedSharing,
+            SessionEndTrigger::ReplacedByNewSession,
+        ];
+        for (index, trigger) in triggers.into_iter().enumerate() {
+            let input_log = TempFakeInputLog::new(&format!("display-mode-{index}"));
+            let (mut guard, written) = fake_guard(&input_log, None);
+            guard.on_net_message(session_start(RemotePermission::Control, false));
+            // 두 번 바꿔도 되돌릴 곳은 세션 전의 해상도다
+            guard.on_net_message(set_display_mode(0, 640, 360));
+            guard.on_net_message(set_display_mode(0, 1280, 720));
+            guard.on_net_message(set_display_mode(0, 640, 360));
+            guard.end_session(trigger);
+            assert_eq!(markers(&input_log)[..7], ["sessionStart", "displayModeSet", "displayModeSet", "displayModeSet", "releaseAll", "displaysRestored", "sessionEnd"], "{trigger:?}");
+            assert_eq!(input_log.lines()[5]["displays"], json!([{ "device": FAKE_DISPLAY_DEVICE, "width": 1280, "height": 720 }]), "{trigger:?}");
+            let frames = written_net_frames(&written);
+            let changed: Vec<_> = frames.iter().filter_map(|frame| match frame {
+                WrittenNetFrame::Message(AgentToNetMessage::DisplayModeChanged { display_id: 0, device, from, to }) if device == FAKE_DISPLAY_DEVICE => Some((*from, *to)),
+                _ => None,
+            }).collect();
+            let mode = |width, height| RemoteDisplayMode { width, height };
+            assert_eq!(changed, [(mode(1280, 720), mode(640, 360)), (mode(640, 360), mode(1280, 720)), (mode(1280, 720), mode(640, 360))]);
+            // 바꾼 뒤의 목록은 1초 감시와 같은 길로 곧바로 나간다
+            assert!(frames.iter().any(|frame| matches!(frame, WrittenNetFrame::Message(AgentToNetMessage::Displays { displays, capture_display_id: Some(0) }) if displays[0].width == 640)));
+        }
+    }
+
+    #[test]
+    fn a_display_mode_changes_only_in_a_control_session_and_only_to_an_offered_mode() {
+        let input_log = TempFakeInputLog::new("display-mode-refused");
+        let (mut guard, written) = fake_guard(&input_log, None);
+        let failures = |written: &Mutex<Vec<u8>>| {
+            written_net_frames(written).iter().filter(|frame| matches!(frame, WrittenNetFrame::Message(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayModeFailed, .. })))).count()
+        };
+        // 세션 밖 · 보기 전용 세션: net 이 걸렀어야 하는 것 — 알리지도 않고 버린다
+        guard.on_net_message(set_display_mode(0, 640, 360));
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(set_display_mode(0, 640, 360));
+        guard.end_session(SessionEndTrigger::NetLinkLost);
+        assert_eq!(failures(&written), 0);
+        // 제어 세션이라도 목록에 없는 값 · 모르는 모니터 · 지금 값은 실패로 알린다
+        guard.on_net_message(session_start(RemotePermission::Control, false));
+        guard.on_net_message(set_display_mode(0, 1600, 900));
+        guard.on_net_message(set_display_mode(4, 640, 360));
+        guard.on_net_message(set_display_mode(0, 1280, 720));
+        assert_eq!(failures(&written), 3);
+        guard.end_session(SessionEndTrigger::NetLinkLost);
+        // 바꾼 것이 없으니 되돌릴 것도 없다
+        assert_eq!(markers(&input_log), ["sessionStart", "releaseAll", "sessionEnd", "sessionStart", "releaseAll", "sessionEnd"]);
     }
 }
 

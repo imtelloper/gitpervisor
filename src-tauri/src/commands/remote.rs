@@ -483,6 +483,13 @@ pub fn remote_viewer_lock_on_end(webview: tauri::Webview, session_id: u64, on: b
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::LockOnEnd { on })
 }
 
+/// 그 탭의 원격 PC 모니터 해상도를 바꾼다(원격 도입 설계서 §8-N). 제어 세션이 아니면 뷰어 net 이 보내지 않고, 3초 안의 거듭된 요청 ·
+/// 그 모니터 메뉴에 없는 값은 호스트가 거절해 실패 알림으로 돌아온다. 세션이 끝나면 원래 해상도로 돌아간다.
+#[tauri::command(async)]
+pub fn remote_viewer_set_display_mode(webview: tauri::Webview, session_id: u64, display_id: u32, width: u32, height: u32) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::SetDisplayMode { display_id, width, height })
+}
+
 /// 그 탭의 접속만 끊는다(탭은 남는다 — 끊김 화면 · 다시 접속). 접속이 없어도 성공이다. 돌아온 시점에는 뷰어 net 이 사라져 있다 —
 /// 바로 이어지는 connect 가 깨끗이 시작한다.
 #[tauri::command(async)]

@@ -115,7 +115,7 @@ impl WaylandDesktop {
     pub(crate) fn displays(&mut self) -> Vec<RemoteDisplay> {
         self.refused_by_host = false;
         if !self.opens_portal {
-            return self.input.stream_size().map(|(width, height)| vec![RemoteDisplay { id: 0, width, height, primary: true }]).unwrap_or_default();
+            return self.input.stream_size().map(|(width, height)| vec![RemoteDisplay { id: 0, width, height, primary: true, modes: Vec::new() }]).unwrap_or_default();
         }
         if self.session.as_ref().is_some_and(|session| session.is_closed()) {
             self.drop_session();
@@ -124,7 +124,7 @@ impl WaylandDesktop {
             self.finish_opening();
         }
         match &self.session {
-            Some(session) => vec![RemoteDisplay { id: 0, width: session.stream_size.0, height: session.stream_size.1, primary: true }],
+            Some(session) => vec![RemoteDisplay { id: 0, width: session.stream_size.0, height: session.stream_size.1, primary: true, modes: Vec::new() }],
             None => Vec::new(),
         }
     }
@@ -268,7 +268,7 @@ mod tests {
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let mut desktop = WaylandDesktop::recording_inputs((1600, 900), Arc::clone(&recorded));
         assert!(!desktop.awaiting_local_consent(), "the test backend never opens a portal");
-        assert_eq!(desktop.displays(), [RemoteDisplay { id: 0, width: 1600, height: 900, primary: true }]);
+        assert_eq!(desktop.displays(), [RemoteDisplay { id: 0, width: 1600, height: 900, primary: true, modes: Vec::new() }]);
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 0 }, RemoteInputEvent::Key { code: "KeyA".into(), down: true, repeat: false }]);
         desktop.release_inputs(&[RemoteInputEvent::Key { code: "KeyA".into(), down: false, repeat: false }]);
         assert_eq!(

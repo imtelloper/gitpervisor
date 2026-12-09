@@ -27,6 +27,7 @@ use crate::host::{
 use crate::host_agent_link::{HostAgentLauncher, AGENT_EXIT_AFTER_LINK_CLOSE_TIMEOUT_MS, AGENT_SESSION_END_TIMEOUT_MS};
 use crate::host_audit::HostAuditLog;
 use crate::host_control::{open_host_gui_link, HostGuiSender};
+use crate::host_display_restore::{restore_displays_from_leftover_file, HostDisplayRestorer, HOST_DISPLAY_RESTORE_FILE_NAME};
 use crate::host_file_audit::HOST_FILE_AUDIT_FILE_NAME;
 use crate::host_files::{host_file_system_trash, HostFileTrash};
 use crate::host_instance_pid::HostInstancePid;
@@ -58,6 +59,8 @@ pub struct HostNetOptions {
     pub app_version: String,
     pub state_dir: PathBuf,
     pub agent_launcher: HostAgentLauncher,
+    /// 세션이 바꾼 해상도를 복구 파일로 되돌리는 것(§8-N) — 제품은 `host_display_restore::agent_display_restorer`.
+    pub display_restorer: HostDisplayRestorer,
     #[cfg(feature = "local-test-relay")]
     pub relay_override: Option<HostRelayOverride>,
     /// 실제 휴지통 대신 쓰는 것(통합 테스트) — 테스트가 이 PC 의 휴지통에 파일을 넣지 않게.
@@ -338,6 +341,8 @@ impl HostRuntime {
                     file_audit_path: self.store.file(HOST_FILE_AUDIT_FILE_NAME),
                     file_trash: self.file_trash(),
                     idle_disconnect_minutes: self.idle_disconnect_minutes.subscribe(),
+                    display_restore_path: self.store.file(HOST_DISPLAY_RESTORE_FILE_NAME),
+                    display_restorer: self.options.display_restorer.clone(),
                 };
                 let task = self.connections.spawn(serve_host_connection(ctx, incoming));
                 self.open_connections.insert(task.id(), (device, self.next_conn_serial));
@@ -416,6 +421,12 @@ impl HostRuntime {
             },
             HostEvent::PathChanged { conn_serial, path } => {
                 if let Some(session) = self.policy.note_session_path(conn_serial, path) {
+                    self.gui.send(HostNetToGuiMessage::SessionChanged { session: Some(session) });
+                }
+            }
+            HostEvent::DisplayModeChanged { conn_serial, change } => {
+                if let Some(session) = self.policy.note_session_display_mode(conn_serial, change) {
+                    self.record_audit(now_ms, RemoteAuditEvent::DisplayModeChanged { name: session.name.clone(), viewer_id: session.viewer_id.clone(), from: change.from, to: change.to });
                     self.gui.send(HostNetToGuiMessage::SessionChanged { session: Some(session) });
                 }
             }
@@ -589,6 +600,8 @@ impl HostRuntime {
     }
 
     async fn serve(&mut self, mut gui_requests: mpsc::Receiver<GuiToHostNetMessage>) {
+        // 지난 실행이 세션 도중에 죽어(net 까지) 되돌리지 못한 해상도(§8-N) — 접속을 받기 전에 되돌린다. 켜져 있지 않아도 한다
+        restore_displays_from_leftover_file(self.store.file(HOST_DISPLAY_RESTORE_FILE_NAME), self.options.display_restorer.clone()).await;
         if self.policy.config().enabled && !self.state_store_unusable {
             self.open_endpoint().await;
         }
@@ -685,6 +698,7 @@ mod tests {
             app_version: "test".into(),
             state_dir: dir.clone(),
             agent_launcher: Arc::new(|| Err(std::io::Error::other("no agent in this test"))),
+            display_restorer: Arc::new(|_| Err(std::io::Error::other("no agent in this test"))),
             #[cfg(feature = "local-test-relay")]
             relay_override: None,
             #[cfg(feature = "local-test-relay")]
