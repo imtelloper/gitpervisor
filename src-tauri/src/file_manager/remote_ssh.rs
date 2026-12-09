@@ -3,7 +3,6 @@
 //!
 //! 경로는 원격 표기(`FmPathStyle`)로 받고 SFTP 선 위로는 `fm_native_to_wire` 로 바꿔 보낸다(transfer_plan.rs 머리 주석).
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,7 +14,7 @@ use tauri::ipc::Channel;
 use tauri::AppHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::transfer_plan::{fm_native_to_wire, fm_path_style_from_wire_home, fm_remote_join, fm_remote_name, fm_remote_parent, fm_wire_to_native, FmWalkKind, FM_WALK_MAX_ENTRIES};
+use super::transfer_plan::{fm_native_to_wire, fm_path_style_from_wire_home, fm_remote_join, fm_remote_name, fm_remote_parent, fm_wire_to_native, FmDestStat, FmWalkKind, FM_WALK_MAX_ENTRIES};
 use super::{FileManagerRemote, FmEntry, FmEntryKind, FmPathStyle, FmRemoteInfo};
 use crate::commands::validate_new_name;
 use crate::error::{ErrorCode, IpcError};
@@ -349,12 +348,17 @@ impl FmSshRemote {
         Ok(out)
     }
 
-    pub(crate) async fn fm_ssh_names_in(&self, dir: &str) -> Result<HashSet<String>, SftpError> {
+    /// 받는 폴더의 항목 `(이름, 종류 · 크기 · 수정 시각)` — 올리기의 충돌 확인(transfer_run.rs `fm_dest_dir`). 링크는 따라가지 않는다.
+    pub(crate) async fn fm_ssh_dest_listing(&self, dir: &str) -> Result<Vec<(String, FmDestStat)>, SftpError> {
         Ok(self
             .sftp
             .read_dir(self.wire(dir))
             .await?
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .map(|e| {
+                let meta = e.metadata();
+                let stat = FmDestStat { is_file: fm_sftp_kind(&meta) == FmEntryKind::File, bytes: meta.len(), mtime_secs: meta.mtime.map(i64::from) };
+                (e.file_name().to_string_lossy().into_owned(), stat)
+            })
             .collect())
     }
 

@@ -32,6 +32,8 @@ mod proc_icons;
 mod process_priority;
 // 원격 데스크톱 — 호스트 net 을 자식으로 띄우고 stdio 프레임으로 말한다(DOCS/remote-desktop-design.md §3.2).
 mod remote_host_link;
+// 원격 접속 긴급 끊기 전역 단축키(§5.4) — 릴리스 빌드에만 등록한다.
+mod remote_host_panic_stop;
 // macOS: 받기를 켤 때 앱이 직접 화면 기록 · 손쉬운 사용 허용 창을 띄운다(도우미가 청하면 OS 가 띄우지 않는다).
 #[cfg(target_os = "macos")]
 mod remote_host_permissions_macos;
@@ -39,6 +41,8 @@ mod remote_host_permissions_macos;
 mod remote_viewer_clipboard;
 // 뷰어 net 링크와, 뷰어 창이 부를 수 있는 커맨드를 좁히는 가드(§9.3).
 mod remote_viewer_link;
+// 뷰어 창의 스냅샷 파일 저장 — 저장 대화상자 · 쓰기는 이 프로세스가 한다(창에는 권한이 없다).
+mod remote_viewer_snapshot;
 // macOS: 뷰어 창이 앞에 있는 동안 단축키 없는 앱 메뉴 — ⌘Q 가 이 앱을 끄지 않고 원격 PC 로 가게(§7.2).
 #[cfg(target_os = "macos")]
 mod remote_viewer_menu;
@@ -1354,15 +1358,17 @@ pub fn run() {
     }));
     let result = builder
         .plugin(tauri_plugin_process::init())
-        // 화면 캡쳐(Ctrl+Shift+X)·녹화(Ctrl+Shift+Alt+X) 전역 단축키. 등록은 setup에서 하고, 여기선 눌림만 받는다.
+        // 화면 캡쳐(Ctrl+Shift+X)·녹화(Ctrl+Shift+Alt+X)·원격 긴급 끊기(Ctrl+Alt+Shift+F12) 전역 단축키. 등록은 setup에서 하고, 여기선 눌림만 받는다.
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                        if shortcut.mods.contains(tauri_plugin_global_shortcut::Modifiers::ALT) {
-                            commands::record_hotkey(app);
-                        } else {
-                            commands::run_capture(app, commands::CaptureMode::Capture);
+                        use remote_host_panic_stop::GlobalHotkeyAction;
+                        match remote_host_panic_stop::global_hotkey_action(shortcut.key, shortcut.mods) {
+                            Some(GlobalHotkeyAction::Capture) => commands::run_capture(app, commands::CaptureMode::Capture),
+                            Some(GlobalHotkeyAction::Record) => commands::record_hotkey(app),
+                            Some(GlobalHotkeyAction::RemoteHostPanicStop) => remote_host_panic_stop::stop_remote_host_sessions_now(app),
+                            None => log::warn!("[capture] global shortcut {shortcut:?} has no action"),
                         }
                     }
                 })
@@ -1541,6 +1547,9 @@ pub fn run() {
             // 샤드 테스트 앱이 Ctrl+Shift+X 를 쥐면 회차 중 재시작한 설치본이 단축키를 잃는다.
             if !is_e2e_shard_instance() {
                 register_capture_hotkey(app.handle());
+                // 디버그 빌드는 등록하지 않는다 — dev 앱과 설치본이 같은 조합을 두고 늘 한쪽이 실패한다(§5.4)
+                #[cfg(not(debug_assertions))]
+                remote_host_panic_stop::register_remote_host_panic_stop(app.handle());
             }
             Ok(())
         })
@@ -1923,7 +1932,9 @@ pub fn run() {
             commands::remote_host_peer_remove,
             commands::remote_host_session_decide,
             commands::remote_host_session_stop,
+            remote_host_link::remote_host_session_downgrade,
             commands::remote_host_audit_tail,
+            remote_host_link::remote_host_file_audit_tail,
             // 뷰어 창(탭)을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 15개가 곧
             // remote_viewer_link::REMOTE_VIEWER_WINDOW_COMMANDS 다(구조 테스트가 둘을 맞춰 본다).
             commands::open_remote_viewer_window,
@@ -1943,6 +1954,7 @@ pub fn run() {
             commands::remote_viewer_close_window,
             commands::remote_viewer_clipboard_sync,
             commands::remote_viewer_open_files,
+            remote_viewer_snapshot::remote_viewer_save_snapshot,
             commands::fm_local_home,
             commands::fm_local_roots,
             commands::fm_local_list,
@@ -2006,14 +2018,16 @@ pub fn run() {
                         .unwrap_or_else(|e| e.into_inner())
                         .len()
                 });
-                if live == 0 {
+                // 이 PC 로 들어온 원격 세션(동시에 하나) — 닫으면 끊기고 앱을 다시 켤 때까지 원격으로는 못 들어온다
+                let remote_hosting = usize::from(remote_host_link::remote_host_session_now().is_some());
+                if live == 0 && remote_hosting == 0 {
                     // 물어보지 않았으므로 표식을 되돌린다(다음 X도 정상 판정되게).
                     CLOSE_ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
                 api.prevent_close();
-                // 메인 창에만 보낸다 — 플로팅/모아보기 창은 확인 UI(ConfirmHost)가 없다.
-                let _ = window.emit_to("main", "app://close-requested", live);
+                // 메인 창에만 보낸다 — 플로팅/모아보기 창은 확인 UI(ConfirmHost)가 없다. 모양은 App.tsx 의 `AppCloseRequest`.
+                let _ = window.emit_to("main", "app://close-requested", serde_json::json!({ "terminals": live, "remoteHosting": remote_hosting }));
                 return;
             }
             if let tauri::WindowEvent::Destroyed = event {

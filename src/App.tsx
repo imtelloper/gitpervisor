@@ -142,16 +142,21 @@ export default function App() {
     };
   }, []);
 
-  // 메인 창 닫기 확인 — 백엔드가 살아있는 PTY 세션이 있을 때만 닫기를 막고 이 이벤트를 보낸다.
+  // 메인 창 닫기 확인 — 백엔드가 살아있는 PTY 세션이나 이 PC 로 들어온 원격 세션이 있을 때만 닫기를 막고 이 이벤트를 보낸다.
   // 확인하면 destroy()로 곧장 닫는다(CloseRequested를 다시 타지 않는다). 취소하면 백엔드 표식을
   // 되돌려 다음 X에서 다시 묻는다 — 안 되돌리면 그다음 오클릭이 확인 없이 통과한다.
   useEffect(() => {
-    const un = listen<number>("app://close-requested", (e) => {
-      const n = e.payload;
-      const t = currentMessages().windows.app;
+    // 모양의 정본은 lib.rs 의 CloseRequested 처리(`app://close-requested` emit)다.
+    const un = listen<{ terminals: number; remoteHosting: number }>("app://close-requested", (e) => {
+      const { terminals, remoteHosting } = e.payload;
+      const msg = currentMessages();
+      const t = msg.windows.app;
       useUi.getState().askConfirm({
-        title: t.closeConfirmTitle,
-        message: t.closeConfirmMessage(n),
+        title: terminals > 0 ? t.closeConfirmTitle : msg.remote.closeConfirmHostingTitle,
+        message: [
+          ...(terminals > 0 ? [t.closeConfirmMessage(terminals)] : []),
+          ...(remoteHosting > 0 ? [msg.remote.closeConfirmHosting(remoteHosting)] : []),
+        ].join(" "),
         confirmLabel: t.closeConfirmLabel,
         danger: true,
         onConfirm: () => void getCurrentWindow().destroy(),

@@ -4,7 +4,7 @@ import { useState, type ReactNode } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { copyText } from "../../lib/clipboard";
-import { errorMessage, ipc } from "../../lib/ipc";
+import { errorMessage, ipc, type RemotePermission } from "../../lib/ipc";
 import { fetchRemoteHostStatus, REMOTE_QUERY_KEYS } from "../../stores/remote";
 
 /** 패널·설정의 구획 제목 — 설정 다른 범주의 소제목과 같은 모양. */
@@ -95,10 +95,12 @@ export function RemoteHostSessionLine({
   text,
   stopLabel,
   sessionId,
+  permission,
 }: {
   text: string;
   stopLabel: string;
   sessionId: string;
+  permission: RemotePermission;
 }) {
   const msg = useMessages();
   const stop = useRemoteAction();
@@ -109,6 +111,18 @@ export function RemoteHostSessionLine({
         className="flex items-center gap-2 rounded border border-danger/40 bg-danger/10 px-2 py-1 text-[12px] text-danger"
       >
         <span className="min-w-0 flex-1 truncate">{text}</span>
+        {/* 낮추기만 있다 — 다시 제어로 올리려면 끊고 새로 승인한다(session-7). 화면 갱신은 끊기와 같은 이벤트가 한다 */}
+        {permission === "control" && (
+          <button
+            data-gpv="remote-session-downgrade"
+            title={msg.remote.sessionDowngradeTitle}
+            disabled={stop.busy}
+            onClick={() => void stop.run(() => ipc.remoteHostSessionDowngrade(sessionId))}
+            className="shrink-0 rounded border border-danger/40 px-1.5 py-0.5 text-[11px] hover:bg-danger/20 disabled:opacity-50"
+          >
+            {msg.remote.sessionDowngrade}
+          </button>
+        )}
         <button
           data-gpv="remote-session-stop"
           disabled={stop.busy}
@@ -118,6 +132,12 @@ export function RemoteHostSessionLine({
           {stopLabel}
         </button>
       </div>
+      {/* 긴급 끊기 단축키는 릴리스 빌드에만 등록된다(dev 앱과 설치본이 같은 조합을 두고 다툰다 — remote_host_panic_stop.rs). */}
+      {!import.meta.env.DEV && (
+        <div data-gpv="remote-panic-stop-hint" className="text-[11px] text-fg-dim">
+          {msg.remote.panicStopHint}
+        </div>
+      )}
       {stop.error && <RemoteErrorLine text={msg.remote.actionFailed(stop.error)} />}
     </>
   );

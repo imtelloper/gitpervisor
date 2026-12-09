@@ -59,6 +59,12 @@ impl OpenH264ScreenEncoder {
             return Err(format!("a {}x{} frame needs {} BGRA bytes, got {}", self.width, self.height, self.width * self.height * 4, bgra.len()));
         }
         self.yuv.read_bgra8(BgraSliceU8::new(bgra, (self.width, self.height)));
+        self.encode_last_picture(ts_ms)
+    }
+
+    /// 마지막으로 `encode_bgra` 에 넣은 그림을 다시 인코딩한다(정지 직후 화질 보정 장). 변환한 YUV 를 그대로 쓴다 — BGRA 를 장마다
+    /// 따로 보관하면 1440p 에서 14.7MB 를 매 장 복사해야 한다. 첫 `encode_bgra` 전에는 검은 그림이다.
+    pub(crate) fn encode_last_picture(&mut self, ts_ms: u32) -> Result<&[u8], String> {
         let encoded = self.encoder.encode_at(&self.yuv, Timestamp::from_millis(u64::from(ts_ms))).map_err(|error| format!("OpenH264 did not encode a frame: {error}"))?;
         self.annexb.clear();
         encoded.write_vec(&mut self.annexb);
@@ -228,6 +234,332 @@ mod still_picture_tests {
                 yuv.read_bgra8(BgraSliceU8::new(&bgra_of(index), (width, height)));
                 yuv.y().to_vec()
             });
+        }
+    }
+
+    const SCROLL_LINE_HEIGHT: usize = 18;
+    const SCROLL_CELL_WIDTH: usize = 9;
+
+    fn scroll_mix(mut x: u64) -> u64 {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ (x >> 33)
+    }
+
+    /// 하드웨어 측정(§8 표 1 · 7)과 같은 글자 문서 — 어두운 바탕(30)에 밝은(220) 글자 줄, 줄 높이 18 · 글자 칸 9 마다 무작위 5×9 점
+    /// 무늬. `h264_mf_windows` 의 `ScrollDocument` 는 Windows 에서만 컴파일돼(X11 · macOS 가 이 인코더의 주 사용처다) 같은 해시로 옮겨 둔다.
+    pub(crate) struct OpenH264ScrollDocument {
+        size: (usize, usize),
+        luma: Vec<u8>,
+    }
+
+    impl OpenH264ScrollDocument {
+        pub(crate) fn new(size: (usize, usize), rows: usize) -> Self {
+            let width = size.0;
+            let luma = (0..width * rows)
+                .map(|at| {
+                    let (x, y) = (at % width, at / width);
+                    let (line, row, cell, column) = (y / SCROLL_LINE_HEIGHT, y % SCROLL_LINE_HEIGHT, x / SCROLL_CELL_WIDTH, x % SCROLL_CELL_WIDTH);
+                    if !(4..13).contains(&row) || !(2..7).contains(&column) {
+                        return 30;
+                    }
+                    let line_hash = scroll_mix(line as u64 ^ 0x5eed);
+                    if line_hash % 7 == 0 || cell as u64 >= 20 + line_hash % 194 {
+                        return 30;
+                    }
+                    let glyph = scroll_mix(((line as u64) << 20) ^ cell as u64 ^ 0x9e37_79b9);
+                    let bit = 8 + (row - 4) * 5 + (column - 2);
+                    if glyph % 6 != 0 && (glyph >> bit) & 1 == 1 { 220 } else { 30 }
+                })
+                .collect();
+            Self { size, luma }
+        }
+
+        /// 문서의 `top` 줄부터 한 화면.
+        pub(crate) fn view(&self, top: usize) -> &[u8] {
+            let (width, height) = self.size;
+            &self.luma[top * width..(top + height) * width]
+        }
+
+        /// `top` 화면 가운데쯤 글자 사이에 커서(2×16 밝은 막대)를 그린 것 — 깜빡이는 커서 장.
+        pub(crate) fn with_cursor(&self, top: usize) -> Self {
+            let width = self.size.0;
+            let mut luma = self.luma.clone();
+            for row in top + 501..top + 517 {
+                luma[row * width + 961..row * width + 963].fill(235);
+            }
+            Self { size: self.size, luma }
+        }
+    }
+
+    /// 회색 BGRA(v, v, v) 가 `read_bgra8` 뒤 되는 Y — 측정 그림은 회색뿐이라 원본 Y 를 화면마다 변환하지 않고 표로 바꾼다.
+    fn gray_to_luma_table() -> [u8; 256] {
+        let mut table = [0u8; 256];
+        for (value, luma) in table.iter_mut().enumerate() {
+            let v = value as u8;
+            let mut yuv = YUVBuffer::new(2, 2);
+            yuv.read_bgra8(BgraSliceU8::new(&[v, v, v, 255].repeat(4), (2, 2)));
+            *luma = yuv.y()[0];
+        }
+        table
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct OpenH264ScrollFrame {
+        pub(crate) top: usize,
+        /// 커서를 그린 문서에서 보여 준다.
+        pub(crate) cursor: bool,
+        /// 이 장 앞에 `force_intra_frame` — IDR 로 낸다.
+        pub(crate) force_intra: bool,
+        /// 캡쳐 루프의 보정 규칙이 넣은 장 — 표에 가르기만 한다.
+        pub(crate) refine: bool,
+    }
+
+    impl OpenH264ScrollFrame {
+        pub(crate) fn at(top: usize) -> Self {
+            Self { top, cursor: false, force_intra: false, refine: false }
+        }
+    }
+
+    pub(crate) struct OpenH264ScrollRun {
+        pub(crate) frames: Vec<OpenH264ScrollFrame>,
+        /// 넣은 장마다 출력 바이트(0 = 레이트 컨트롤이 건너뛰었다).
+        pub(crate) bytes: Vec<usize>,
+        /// 넣은 장마다 그때 화면에 있는 그림의 PSNR(Y) — 건너뛴 장이면 앞서 나온 장이 그대로 보인다.
+        pub(crate) psnr: Vec<f64>,
+        /// 장마다 encode_bgra 걸린 시간(ms).
+        pub(crate) encode_ms: Vec<f64>,
+    }
+
+    /// 장을 하나씩 정해 넣는다 — `next_frame(지금까지의 출력 바이트)` 가 None 이면 끝. 캡쳐 루프처럼 앞 장의 크기를 보고 다음을 정할 수 있다.
+    /// 타임스탬프는 장 번호 × 1/fps(루프의 눈금과 같다).
+    pub(crate) fn run_openh264_scroll(
+        size: (usize, usize),
+        fps: u32,
+        max_kbps: u32,
+        documents: [&OpenH264ScrollDocument; 2],
+        mut next_frame: impl FnMut(&[usize]) -> Option<OpenH264ScrollFrame>,
+        name: &str,
+    ) -> OpenH264ScrollRun {
+        use std::io::Read;
+        let (width, height) = size;
+        let luma_of = gray_to_luma_table();
+        let mut encoder = OpenH264ScreenEncoder::open(width as u32, height as u32, fps, max_kbps).unwrap();
+        let (mut frames, mut bytes, mut encode_ms, mut stream) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut bgra, mut shown) = (Vec::new(), None);
+        while let Some(frame) = next_frame(&bytes) {
+            if shown != Some((frame.top, frame.cursor)) {
+                bgra = documents[usize::from(frame.cursor)].view(frame.top).iter().flat_map(|&v| [v, v, v, 255]).collect();
+                shown = Some((frame.top, frame.cursor));
+            }
+            if frame.force_intra {
+                encoder.encoder.force_intra_frame();
+            }
+            let started = std::time::Instant::now();
+            let annexb = encoder.encode_bgra(&bgra, (frames.len() as u64 * 1000 / u64::from(fps)) as u32).unwrap();
+            encode_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            bytes.push(annexb.len());
+            stream.extend_from_slice(annexb);
+            frames.push(frame);
+        }
+        let path = measure_file(&format!("gpv-scroll-openh264-{name}.h264"));
+        std::fs::write(&path, &stream).unwrap();
+        let mut child = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("ffmpeg on PATH");
+        let mut stdout = child.stdout.take().unwrap();
+        // 나온 장만 풀린다 — n 번째로 풀린 장은 n 번째로 바이트가 있었던 입력이다.
+        let produced: Vec<usize> = bytes.iter().enumerate().filter(|&(_, &b)| b > 0).map(|(index, _)| index).collect();
+        let (mut decoded, mut psnr_of_output) = (vec![0u8; width * height * 3 / 2], Vec::new());
+        loop {
+            match stdout.read_exact(&mut decoded) {
+                Ok(()) => {
+                    let frame = frames[produced[psnr_of_output.len()]];
+                    let reference: Vec<u8> = documents[usize::from(frame.cursor)].view(frame.top).iter().map(|&v| luma_of[usize::from(v)]).collect();
+                    psnr_of_output.push(psnr_y(&decoded[..width * height], &reference));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => panic!("reading ffmpeg's output: {error}"),
+            }
+        }
+        assert!(child.wait().unwrap().success(), "ffmpeg could not decode {}", path.display());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(psnr_of_output.len(), produced.len(), "{name}: every encoded frame decodes");
+        // 건너뛴 장의 화면 = 앞서 나온 장. 그 장이 보여 줘야 할 그림(이 장의 그림)과 견준다.
+        let mut psnr = Vec::with_capacity(frames.len());
+        let mut last_output = None;
+        for (index, frame) in frames.iter().enumerate() {
+            if bytes[index] > 0 {
+                last_output = Some(produced.iter().position(|&p| p == index).unwrap());
+            }
+            let output = last_output.expect("the first frame is an IDR");
+            // 나온 장의 PSNR 은 그 장의 그림 기준이다 — 건너뛴 장이 다른 그림이면 다시 잰다.
+            let same_picture = |other: &OpenH264ScrollFrame| other.top == frame.top && other.cursor == frame.cursor;
+            if same_picture(&frames[produced[output]]) {
+                psnr.push(psnr_of_output[output]);
+            } else {
+                psnr.push(f64::NAN);
+            }
+        }
+        OpenH264ScrollRun { frames, bytes, psnr, encode_ms }
+    }
+
+    /// 1초(fps 장) 창의 최대 출력 kbps — 보정 장이 상한을 넘겨 쓰는지 본다. 첫 장(IDR)은 뺀다.
+    pub(crate) fn peak_one_second_kbps(bytes: &[usize], fps: usize) -> f64 {
+        bytes[1..].windows(fps.min(bytes.len() - 1)).map(|window| window.iter().sum::<usize>()).max().unwrap_or(0) as f64 * 8.0 / 1000.0
+    }
+
+    fn print_openh264_scroll_table(label: &str, moving: usize, fps: usize, run: &OpenH264ScrollRun) {
+        let moving_bytes = &run.bytes[1..moving];
+        let moving_psnr: Vec<f64> = run.psnr[1..moving].iter().copied().filter(|p| !p.is_nan()).collect();
+        let mut sorted: Vec<usize> = moving_bytes.iter().copied().filter(|&b| b > 0).collect();
+        sorted.sort_unstable();
+        let last = moving - 1;
+        println!(
+            "  {label}: moving {:.0} kbps, {} of {} skipped, frame bytes median {} max {}, PSNR(Y) avg {:.2} (of shown frames); IDR {} B; last moving {} B {:.2} dB; encode avg {:.1} ms; peak 1s window {:.0} kbps (moving) / {:.0} kbps (whole run)",
+            moving_bytes.iter().sum::<usize>() as f64 * 8.0 / ((moving - 1) as f64 / fps as f64) / 1000.0,
+            moving_bytes.iter().filter(|&&b| b == 0).count(),
+            moving - 1,
+            sorted.get(sorted.len() / 2).copied().unwrap_or(0),
+            sorted.last().copied().unwrap_or(0),
+            moving_psnr.iter().sum::<f64>() / moving_psnr.len().max(1) as f64,
+            run.bytes[0],
+            run.bytes[last],
+            run.psnr[last],
+            run.encode_ms[1..].iter().sum::<f64>() / (run.encode_ms.len() - 1) as f64,
+            peak_one_second_kbps(&run.bytes[..moving], fps),
+            peak_one_second_kbps(&run.bytes, fps),
+        );
+        // 움직임 마지막 장이 건너뛰어졌으면 그 화면은 앞 그림이다 — 정지 장의 기준은 "정지 그림을 처음 제대로 보인 장".
+        let base = run.psnr[last..].iter().copied().find(|p| !p.is_nan()).unwrap_or(f64::NAN);
+        let (mut cumulative, mut empty) = (0, 0);
+        for offset in 1..=run.bytes.len() - moving {
+            let index = moving + offset - 1;
+            cumulative += run.bytes[index];
+            empty += usize::from(run.bytes[index] == 0);
+            if [1, 2, 4, 8, 16, 30, 45, 60, 90].contains(&offset) {
+                println!("    still +{offset:<3} {:>6} B  cumulative {:>7} B  empty so far {empty:>3}  PSNR(Y) {:.2} dB ({:+.2})", run.bytes[index], cumulative, run.psnr[index], run.psnr[index] - base);
+            }
+        }
+        println!("    still frame bytes: {:?}", &run.bytes[moving..]);
+    }
+
+    /// 소프트웨어 경로의 정지 직후 화질 보정 근거(video-13, 2026-12-09): 하드웨어 표 1 과 같은 글자 문서를 2초 스크롤한 뒤 같은 그림을
+    /// 3초 더 넣는다. 사다리 단의 소프트웨어 값(단 0 30fps 8000k · 직결 boost 16000k, 단 1 30fps 4000k, 단 2 15fps 1500k) × 1080p · 1440p
+    /// × 장마다 54 · 18px. 마지막에 다른 후보(정지 첫 장을 IDR 로)도 한 줄.
+    /// `cargo test -p gpv-remote-agent --lib openh264_refines_a_scrolled_page -- --ignored --nocapture` (ffmpeg 이 PATH 에)
+    #[test]
+    #[ignore = "measures how OpenH264 treats a repeated picture after a scroll — run by hand (needs ffmpeg)"]
+    fn openh264_refines_a_scrolled_page() {
+        for size in [(1920, 1080), (2560, 1440)] {
+            let document = OpenH264ScrollDocument::new(size, size.1 + 2 * 30 * 3 * SCROLL_LINE_HEIGHT);
+            for step in [3 * SCROLL_LINE_HEIGHT, SCROLL_LINE_HEIGHT] {
+                println!("OpenH264 {}x{} · scroll {step} px per frame", size.0, size.1);
+                for (fps, max_kbps) in [(30u32, 8_000u32), (30, 16_000), (30, 4_000), (15, 1_500)] {
+                    let moving = 2 * fps as usize;
+                    let total = moving + 3 * fps as usize;
+                    let run = run_openh264_scroll(size, fps, max_kbps, [&document; 2], |done| (done.len() < total).then(|| OpenH264ScrollFrame::at(done.len().min(moving - 1) * step)), &format!("{fps}-{max_kbps}"));
+                    print_openh264_scroll_table(&format!("{fps}fps cap {max_kbps}k"), moving, fps as usize, &run);
+                }
+                // 다른 후보: 정지 첫 장을 IDR 로 — 상한 안의 IDR 이 움직임 마지막 장보다 선명한가.
+                let (fps, max_kbps) = (30u32, 8_000u32);
+                let moving = 2 * fps as usize;
+                let total = moving + 3 * fps as usize;
+                let run = run_openh264_scroll(
+                    size,
+                    fps,
+                    max_kbps,
+                    [&document; 2],
+                    |done| (done.len() < total).then(|| OpenH264ScrollFrame { force_intra: done.len() == moving, ..OpenH264ScrollFrame::at(done.len().min(moving - 1) * step) }),
+                    "intra",
+                );
+                print_openh264_scroll_table(&format!("{fps}fps cap {max_kbps}k, still +1 forced IDR"), moving, fps as usize, &run);
+            }
+        }
+    }
+
+    /// 캡쳐 루프의 보정 규칙(`native_capture::OpenH264StillRefine`)을 이 인코더에 그대로 걸어 본다(하드웨어 §8 표 4 와 같은 순서): 스크롤
+    /// 2초 → 규칙이 정한 보정 장 → 커서 켬 → 끔 → 켬, 사이마다 규칙대로. 루프는 원본(X11 · DXGI)에 묶여 통째로 돌리지 못해 규칙만 뗐다.
+    /// `cargo test -p gpv-remote-agent --lib openh264_loop_refine_rule_on_a_scrolled_page -- --ignored --nocapture` (ffmpeg 이 PATH 에)
+    #[test]
+    #[ignore = "measures the software loop's refine rule on OpenH264 — run by hand (needs ffmpeg)"]
+    fn openh264_loop_refine_rule_on_a_scrolled_page() {
+        use crate::native_capture::OpenH264StillRefine;
+        for size in [(1920, 1080), (2560, 1440)] {
+            let document = OpenH264ScrollDocument::new(size, size.1 + 2 * 30 * 3 * SCROLL_LINE_HEIGHT);
+            for step in [3 * SCROLL_LINE_HEIGHT, SCROLL_LINE_HEIGHT] {
+                println!("OpenH264 {}x{} · scroll {step} px per frame · loop refine rule", size.0, size.1);
+                for (fps, max_kbps) in [(30u32, 8_000u32), (30, 4_000), (15, 1_500)] {
+                    let moving = 2 * fps as usize;
+                    let still_top = (moving - 1) * step;
+                    let cursor_document = document.with_cursor(still_top);
+                    let mut refine = OpenH264StillRefine::new(fps, max_kbps);
+                    // 커서 켬 → 끔 → 켬. 앞 장의 출력 크기를 규칙에 먹인 뒤 다음 장을 정한다.
+                    let (mut blinks, mut last_kind) = (0usize, None::<OpenH264ScrollFrame>);
+                    let run = run_openh264_scroll(
+                        size,
+                        fps,
+                        max_kbps,
+                        [&document, &cursor_document],
+                        |done| {
+                            if let (Some(kind), Some(&bytes)) = (last_kind, done.last()) {
+                                if kind.refine {
+                                    refine.on_refine_frame();
+                                } else {
+                                    refine.on_real_frame(bytes);
+                                }
+                            }
+                            let frame = if done.len() < moving {
+                                OpenH264ScrollFrame::at(done.len() * step)
+                            } else if refine.wants_refine() {
+                                OpenH264ScrollFrame { refine: true, ..last_kind.unwrap() }
+                            } else if blinks < 3 {
+                                blinks += 1;
+                                OpenH264ScrollFrame { cursor: blinks % 2 == 1, ..OpenH264ScrollFrame::at(still_top) }
+                            } else {
+                                return None;
+                            };
+                            last_kind = Some(frame);
+                            Some(frame)
+                        },
+                        &format!("rule-{fps}-{max_kbps}"),
+                    );
+                    print_openh264_rule_run(&format!("{fps}fps cap {max_kbps}k"), moving, fps as usize, &run);
+                }
+            }
+        }
+    }
+
+    fn print_openh264_rule_run(label: &str, moving: usize, fps: usize, run: &OpenH264ScrollRun) {
+        fn average(values: impl Iterator<Item = f64>) -> f64 {
+            let (sum, count) = values.fold((0.0, 0usize), |(sum, count), value| (sum + value, count + 1));
+            sum / count.max(1) as f64
+        }
+        let refine_ms = average(run.frames.iter().zip(&run.encode_ms).filter(|(frame, _)| frame.refine).map(|(_, &ms)| ms));
+        let real_ms = average(run.frames.iter().zip(&run.encode_ms).skip(1).filter(|(frame, _)| !frame.refine).map(|(_, &ms)| ms));
+        let after = &run.bytes[moving..];
+        let window = fps.min(after.len()).max(1);
+        let peak_after = after.windows(window).map(|w| w.iter().sum::<usize>()).max().unwrap_or(0) as f64 * 8.0 / 1000.0 * fps as f64 / window as f64;
+        println!("  {label}: encode avg real {real_ms:.1} ms · refine {refine_ms:.1} ms; peak 1s window after the scroll {peak_after:.0} kbps");
+        // 마디 = 실제 장 하나 + 그 뒤를 따른 보정 장. 스크롤 마디는 움직임 마지막 장부터.
+        let reals: Vec<usize> = (moving - 1..run.frames.len()).filter(|&index| !run.frames[index].refine).collect();
+        for (at, &real) in reals.iter().enumerate() {
+            let end = reals.get(at + 1).copied().unwrap_or(run.frames.len());
+            let what = if real == moving - 1 { "last scroll" } else if run.frames[real].cursor { "cursor on" } else { "cursor off" };
+            let refines = end - real - 1;
+            let cumulative: usize = run.bytes[real + 1..end].iter().sum();
+            println!(
+                "    {what:<11} {:>6} B {:>6.2} dB -> {refines} refine frames, {cumulative} B, then {:.2} dB",
+                run.bytes[real],
+                run.psnr[real],
+                run.psnr[end - 1]
+            );
         }
     }
 }

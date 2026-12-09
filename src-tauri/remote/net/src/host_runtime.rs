@@ -18,7 +18,7 @@ use gpv_remote_core::wire::{RemoteConnectionPath, RemoteDeniedReason, RemoteSess
 use iroh::endpoint::{Incoming, IncomingAddr};
 use iroh::{Endpoint, RelayMap, Watcher as _};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::host::{
@@ -122,6 +122,8 @@ struct HostRuntime {
     next_conn_serial: u64,
     last_status: Option<RemoteHostStatus>,
     instance_pid: Arc<Mutex<Option<HostInstancePid>>>,
+    /// `host.json` 의 유휴 끊김(분) — 진행 중인 세션도 이 값을 따라간다(줄이면 그 세션에 곧바로 걸린다).
+    idle_disconnect_minutes: watch::Sender<u32>,
 }
 
 impl HostRuntime {
@@ -148,7 +150,9 @@ impl HostRuntime {
         // 켠 적이 있으면 키가 있다 — 꺼져 있어도 이 PC 의 주소는 답할 수 있다
         let host_endpoint_id = std::fs::read_to_string(store.file(HOST_KEY_FILE_NAME)).ok().and_then(|text| secret_key_from_text(&text)).map(|key| *key.public().as_bytes());
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (idle_disconnect_minutes, _) = watch::channel(config.idle_disconnect_minutes);
         Self {
+            idle_disconnect_minutes,
             audit: HostAuditLog::new(store.file(HOST_AUDIT_FILE_NAME)),
             policy: HostPolicy::new(config, true, now_ms),
             options,
@@ -331,6 +335,7 @@ impl HostRuntime {
                     instance_pid: self.instance_pid.clone(),
                     file_audit_path: self.store.file(HOST_FILE_AUDIT_FILE_NAME),
                     file_trash: self.file_trash(),
+                    idle_disconnect_minutes: self.idle_disconnect_minutes.subscribe(),
                 };
                 let task = self.connections.spawn(serve_host_connection(ctx, incoming));
                 self.open_connections.insert(task.id(), (device, self.next_conn_serial));
@@ -481,7 +486,7 @@ impl HostRuntime {
         let now_ms = epoch_ms_now();
         match request {
             HostControlRequest::Status => Ok(HostControlReply::Status { status: self.status_now() }),
-            HostControlRequest::ConfigGet => Ok(HostControlReply::Config { config: RemoteHostConfig { relay_urls: self.policy.config().relay_urls.clone() } }),
+            HostControlRequest::ConfigGet => Ok(HostControlReply::Config { config: RemoteHostConfig { relay_urls: self.policy.config().relay_urls.clone(), idle_disconnect_minutes: self.policy.config().idle_disconnect_minutes } }),
             HostControlRequest::Address => Ok(HostControlReply::Address { address: self.host_address() }),
             HostControlRequest::Peers => Ok(HostControlReply::Peers { peers: self.policy.peers() }),
             HostControlRequest::AuditTail { limit } => match self.audit.tail(limit as usize, now_ms) {
@@ -518,6 +523,15 @@ impl HostRuntime {
                 }
                 Ok(HostControlReply::Done)
             }
+            // 내리는 변경이라 잠금을 보지 않는다(§5.7). GUI 의 세션 줄은 곧바로 보기로 바뀌고, 입력 · 클립보드 · 파일은 연결 태스크가 막는다
+            HostControlRequest::SessionDowngrade { session_id } => {
+                if let Some((conn_serial, session)) = self.policy.downgrade_session(&session_id) {
+                    self.record_audit(now_ms, RemoteAuditEvent::SessionDowngraded { name: session.name.clone(), viewer_id: session.viewer_id.clone() });
+                    self.command_connection(conn_serial, HostConnCommand::DowngradeToView);
+                    self.gui.send(HostNetToGuiMessage::SessionChanged { session: Some(session) });
+                }
+                Ok(HostControlReply::Done)
+            }
             HostControlRequest::ConfigSet { .. } | HostControlRequest::PeerAdd { .. } | HostControlRequest::PeerUpdate { .. } | HostControlRequest::PeerRemove { .. } => {
                 self.apply_config_request(&request, now_ms).await
             }
@@ -534,7 +548,7 @@ impl HostRuntime {
         let files = host_session_allows_files(session.permission, self.viewer_wants_files.get(&conn_serial).copied().unwrap_or(false));
         let event = RemoteAuditEvent::SessionStarted { name: session.name.clone(), viewer_id: session.viewer_id.clone(), permission: session.permission, auto_approved, files };
         self.record_audit(now_ms, event);
-        self.command_connection(conn_serial, HostConnCommand::Grant(session.clone()));
+        self.command_connection(conn_serial, HostConnCommand::Grant { session: session.clone(), auto_approved });
         self.gui.send(HostNetToGuiMessage::SessionChanged { session: Some(session) });
     }
 
@@ -549,6 +563,7 @@ impl HostRuntime {
             return Err(host_io_failure(HOST_CONFIG_FILE_NAME));
         }
         self.policy.commit_config(plan.config);
+        self.idle_disconnect_minutes.send_replace(self.policy.config().idle_disconnect_minutes);
         for event in plan.audit {
             self.record_audit(now_ms, event);
         }
@@ -650,7 +665,7 @@ mod tests {
     use super::*;
     use crate::host_peers::{scratch_state_dir, HostPeerRecord};
     use gpv_remote_core::host_address::encode_viewer_id;
-    use gpv_remote_core::host_control_messages::RemoteHostPeer;
+    use gpv_remote_core::host_control_messages::{RemoteApprovalDecision, RemoteHostPeer};
     use gpv_remote_core::wire::RemotePermission;
 
     const DESK: [u8; ENDPOINT_ID_BYTES] = [1u8; ENDPOINT_ID_BYTES];
@@ -659,7 +674,7 @@ mod tests {
     async fn runtime_with_one_peer(label: &str) -> (HostRuntime, PathBuf, impl Sized) {
         let dir = scratch_state_dir(label);
         let peer = RemoteHostPeer { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None, auto_approve: false };
-        HostStateDir::new(dir.clone()).save_config(&HostConfigFile { enabled: false, relay_urls: vec![], peers: vec![HostPeerRecord { peer, control_granted_before: false }] }).unwrap();
+        HostStateDir::new(dir.clone()).save_config(&HostConfigFile { enabled: false, relay_urls: vec![], peers: vec![HostPeerRecord { peer, control_granted_before: false }], idle_disconnect_minutes: 0 }).unwrap();
         let (mut gui_to_net, net_reader) = tokio::io::duplex(64 * 1024);
         let (net_writer, mut net_to_gui) = tokio::io::duplex(64 * 1024);
         let (gui_link, gui_side) = tokio::join!(open_host_gui_link(net_reader, net_writer, "test"), crate::remote_frame_io::open_local_link(&mut net_to_gui, &mut gui_to_net, "test"));
@@ -702,7 +717,8 @@ mod tests {
         runtime.on_host_event(HostEvent::Hello { conn_serial: 3, viewer: DESK, want: RemotePermission::Control, want_files: true, commands });
         assert!(runtime.policy.pending_approval().is_none());
         match receiver.try_recv() {
-            Ok(HostConnCommand::Grant(session)) => assert_eq!(session.permission, RemotePermission::Control),
+            // 연결 태스크가 HelloAck.auto_approved 로 뷰어에 알린다(자동 재접속의 근거)
+            Ok(HostConnCommand::Grant { session, auto_approved }) => assert!(session.permission == RemotePermission::Control && auto_approved),
             _ => panic!("바로 접속 기기의 연결은 곧바로 Grant 를 받아야 한다"),
         }
         let audit = runtime.audit.tail(10, epoch_ms_now()).unwrap();
@@ -710,6 +726,17 @@ mod tests {
         // 마지막 접속 시각이 디스크에도 남는다
         assert!(HostStateDir::new(dir.clone()).load_config().unwrap().peers[0].peer.last_connected_at_ms.is_some());
         runtime.finish_connection(3, RemoteSessionEndReason::ViewerLeft, None, epoch_ms_now());
+
+        // 바로 접속을 끈 뒤 승인 창으로 선 세션은 auto_approved = false — 뷰어가 다음 끊김부터 다시 붙지 않는다
+        let turn_off = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: false };
+        runtime.apply_config_request(&turn_off, epoch_ms_now()).await.unwrap();
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 4, viewer: DESK, want: RemotePermission::Control, want_files: true, commands });
+        let request_id = runtime.policy.pending_approval().expect("바로 접속을 끄면 승인 요청이 떠야 한다").request_id.clone();
+        let decide = HostControlRequest::SessionDecide { request_id, decision: RemoteApprovalDecision::Control, remember: false };
+        runtime.answer_gui_request(decide).await.unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(HostConnCommand::Grant { auto_approved: false, .. })));
+        runtime.finish_connection(4, RemoteSessionEndReason::ViewerLeft, None, epoch_ms_now());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

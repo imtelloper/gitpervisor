@@ -8,6 +8,7 @@
 
 pub mod avc;
 pub mod encoder_fallback;
+pub mod file_audit_lines;
 pub mod file_paths;
 pub mod file_wire;
 pub mod flv;
@@ -15,6 +16,7 @@ pub mod host_address;
 pub mod host_control_messages;
 pub mod key_fixups;
 pub mod keymap;
+pub mod link_health;
 pub mod local_frame;
 pub mod peer_text;
 pub mod pointer;

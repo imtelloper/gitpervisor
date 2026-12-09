@@ -10,6 +10,7 @@ import type {
   RemoteConnectionPath,
   RemoteDeniedReason,
   RemoteDisplay,
+  RemoteFileAuditOp,
   RemoteHostNotice,
   RemotePermission,
   RemoteRelayState,
@@ -134,6 +135,8 @@ function koEndReason(reason: RemoteSessionEndReason): string {
       return "화면 캡쳐 실패";
     case "bannerLost":
       return "접속 표시를 띄워 둘 수 없어 끊김(화면 잠금 · 표시 가려짐)";
+    case "idle":
+      return "입력이 없어 끊음";
     case "unknown":
       return "알 수 없는 사유";
     default: {
@@ -163,6 +166,8 @@ function enEndReason(reason: RemoteSessionEndReason): string {
       return "screen capture failed";
     case "bannerLost":
       return "session indicator could not stay on screen (screen locked or indicator covered)";
+    case "idle":
+      return "ended after no input";
     case "unknown":
       return "unknown reason";
     default: {
@@ -204,6 +209,8 @@ function koAuditLine(entry: RemoteAuditEntry): string {
         koEndReason(entry.reason),
         ...(entry.path ? [koPath(entry.path)] : []),
       ].join(" · ");
+    case "sessionDowngraded":
+      return `보기 전용으로 낮춤: ${entry.name}`;
     case "hostEnabled":
       return "원격 접속 받기 켬";
     case "hostDisabled":
@@ -239,6 +246,8 @@ function enAuditLine(entry: RemoteAuditEntry): string {
         enEndReason(entry.reason),
         ...(entry.path ? [enPath(entry.path)] : []),
       ].join(" · ");
+    case "sessionDowngraded":
+      return `Lowered to view only: ${entry.name}`;
     case "hostEnabled":
       return "Receiving turned on";
     case "hostDisabled":
@@ -314,6 +323,8 @@ function koViewerByeReason(reason: RemoteSessionEndReason): string {
       return "원격 PC에서 화면 캡쳐에 실패했습니다.";
     case "bannerLost":
       return "원격 PC가 접속 표시를 화면에 띄워 둘 수 없어 접속을 끊었습니다(화면이 잠겼거나 표시가 가려졌습니다).";
+    case "idle":
+      return "입력이 없어 호스트가 연결을 끊었습니다.";
     case "unknown":
       return "원격 PC가 접속을 끝냈습니다(이 버전이 모르는 사유).";
     default: {
@@ -343,6 +354,8 @@ function enViewerByeReason(reason: RemoteSessionEndReason): string {
       return "Screen capture failed on the remote PC.";
     case "bannerLost":
       return "The remote PC could not keep its session indicator on screen and ended the connection (its screen was locked or the indicator was covered).";
+    case "idle":
+      return "The host ended the connection because there was no input.";
     case "unknown":
       return "The remote PC ended the connection (for a reason this version does not know).";
     default: {
@@ -511,6 +524,14 @@ const ko = {
   actionFailed: (error: string) => `처리하지 못했습니다 — ${error}`,
   neverConnected: "접속한 적 없음",
   lastConnected: (when: string) => `마지막 접속 ${when}`,
+  // 접속 중 줄(패널 · 설정 공용) 아래 — 릴리스 빌드에만 등록된다(remote_host_panic_stop.rs).
+  panicStopHint: "Ctrl+Alt+Shift+F12 를 누르면 어디서든 바로 끊깁니다",
+  // 접속 중 줄의 [보기만] — 제어 세션에만 보인다. 되돌리는 버튼은 없다(session-7).
+  sessionDowngrade: "보기만",
+  sessionDowngradeTitle: "이 접속을 보기 전용으로 바꿉니다 — 상대의 조작 · 클립보드 · 파일이 바로 막힙니다. 다시 제어하려면 끊고 새로 승인해야 합니다",
+  // 메인 창 닫기 확인 — 터미널 문구(text-windows)와 같이 보일 수 있다.
+  closeConfirmHostingTitle: "원격 접속이 진행 중입니다",
+  closeConfirmHosting: (n: number) => `원격으로 접속 중인 기기가 ${n}대 있습니다. 닫으면 연결이 끊깁니다.`,
   // 승인 창과 설정 화면이 같은 문장을 그대로 보인다(설계 §5.4 · §10).
   controlWeight:
     "제어 허용 = 이 계정의 전체 권한. 상대는 이 PC에 계속 들어올 수 있는 수단을 심을 수 있습니다. 내 기기일 때만 허용하세요.",
@@ -551,6 +572,21 @@ const ko = {
     viewerIdHint: "접속할 PC의 설정 › 원격 › 기기 추가에 넣는 값입니다. 비밀이 아닙니다.",
     viewerIdTail: (tail: string) => `끝 12자: ${tail}`,
     openSettings: "원격 설정",
+    fileAuditHeading: "파일 기록",
+    fileAuditShow: "최근 파일 기록 보기",
+    fileAuditHide: "접기",
+    fileAuditHint: "다른 PC가 원격 파일 창으로 이 PC의 파일을 가져가거나 넣거나 바꾼 기록입니다(최근 것부터).",
+    fileAuditEmpty: "기록이 없습니다",
+    fileAuditFailed: "실패",
+    fileAuditOps: {
+      download: "가져감",
+      upload: "넣음",
+      mkdir: "새 폴더",
+      rename: "이름 바꿈",
+      trash: "휴지통으로",
+      zip: "zip 압축",
+      unknown: "기타",
+    } satisfies Record<RemoteFileAuditOp, string>,
   },
   settings: {
     heading: "원격 접속 받기",
@@ -572,6 +608,10 @@ const ko = {
       "다른 PC가 이 PC를 찾아오는 데 쓰는 릴레이 서버 주소입니다. 처음에는 공개 릴레이(n0)가 들어 있고, 내 릴레이 서버가 있으면 바꿔 넣으세요(https://…, 보통 1개 · 서버를 옮기는 동안만 2개를 공백으로 구분). 비워 두면 이 PC는 원격에서 접속되지 않습니다.",
     relayInvalid: "https:// 로 시작하는 주소를 2개까지 넣으세요",
     relayApply: "적용",
+    idleLabel: "입력이 없으면 끊기(분)",
+    idleHint:
+      "제어 세션에 키보드 · 마우스 입력이 이만큼 없으면 이 PC가 연결을 끊습니다. 0 = 끄기. 보기 전용 세션은 끊지 않습니다. 원격 세션 중이거나 제어 세션이 끝난 뒤 10분 동안은 늘리거나 끌 수 없습니다(줄이기는 언제나 됩니다).",
+    idleInvalid: (max: number) => `0~${max} 사이의 정수를 넣으세요`,
     addressLabel: "이 PC의 호스트 주소",
     addressHint: "이 PC에 접속할 기기의 원격 패널에 붙여 넣는 값입니다. 비밀이 아닙니다.",
     addressMissing: "릴레이 URL을 넣고 받기를 켜면 만들어집니다",
@@ -680,12 +720,20 @@ const ko = {
         }
       }
     },
+    appRttTitle: (rttMs: number) => `원격 PC 앱까지의 응답 왕복: ${fmtInt(rttMs)}ms`,
+    linkUnstable: "연결 불안정",
+    linkUnstableTitle:
+      "원격 PC에서 2.5초 넘게 아무 응답이 없습니다. 연결은 끊지 않고 기다립니다 — 망이 돌아오면 이 표시가 사라지고, 30초 동안 응답이 없으면 연결이 끊깁니다.",
     videoStatsLine: (stats: RemoteVideoStats) => remoteVideoStatsLine(stats, "디코드", "밀림"),
     inputEchoLine: (medianMs: number) => `입력 ${Math.round(medianMs)}ms`,
     inputEchoTitle: (medianMs: number, maxMs: number, count: number) =>
       `입력한 뒤 화면이 바뀌어 그려지기까지 — 최근 10초의 중앙값 / 최댓값: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (표본 ${fmtInt(count)}개)`,
     videoStatsTitle:
       "fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
+    qualityLine: (rung: number, boost: boolean, encoderFallback: string | null) =>
+      `단 ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
+    qualityTitle:
+      "단: 원격 PC가 고른 화질 단(0이 가장 높고, 망이 밀리면 숫자가 커집니다) · +: 직접 연결이라 최고 비트레이트를 두 배로 쓰는 중 · 인코더 이름은 원격 PC가 다른 인코더로 내려갔을 때만 보입니다",
     displayLabel: "모니터",
     displayOption: (index: number, display: RemoteDisplay) =>
       `모니터 ${index} · ${display.width}×${display.height}${display.primary ? " (주 모니터)" : ""}`,
@@ -695,6 +743,23 @@ const ko = {
     resumeTitle: "화면을 다시 받습니다",
     hangulToggle: "한/영",
     hangulToggleTitle: "원격 PC의 한/영 입력을 바꿉니다 — 내 키보드의 한/영 키가 원격 PC에서 안 먹을 때 씁니다",
+    scaleLabel: "화면 배율",
+    scaleTitle:
+      "창에 맞춤: 창 크기에 맞춰 줄이거나 늘립니다 · 100%: 받은 영상의 화소 하나를 이 화면의 화소 하나로 그립니다(원격 PC가 화질 단을 내리면 받은 영상도 작아집니다) · 창보다 크면 스크롤바로 옮겨 봅니다",
+    scaleFit: "창에 맞춤",
+    scalePercent: (percent: number) => (percent === 100 ? "100% (원본)" : `${percent}%`),
+    snapshotTitle: "지금 보이는 원격 화면을 이미지로 클립보드에 복사합니다",
+    snapshotCopiedTitle: "원격 화면을 이미지로 복사했습니다",
+    snapshotFailedTitle: "원격 화면을 복사하지 못했습니다",
+    snapshotSaveTitle: "지금 보이는 원격 화면을 PNG 파일로 저장합니다",
+    snapshotSavedTitle: "원격 화면을 파일로 저장했습니다",
+    snapshotSaveFailedTitle: "원격 화면을 저장하지 못했습니다",
+    cursorLabel: "커서 모양",
+    cursorTitle: "원격 화면 위에서 보이는 내 마우스 커서 모양입니다 — 화살표: 기본 · 점: 작은 점(원격 화면의 커서가 가려지지 않습니다). 창을 닫으면 처음(화살표)으로 돌아갑니다",
+    cursorArrow: "화살표",
+    cursorDot: "작은 점",
+    fullscreenEnterTitle: "전체 화면으로 봅니다 — 탭 줄은 화면 위쪽 가장자리에 마우스를 잠깐 대면 나타납니다",
+    fullscreenExitTitle: "전체 화면을 끝냅니다",
     clipboardSync: "클립보드",
     clipboardSyncOnTitle:
       "클립보드 공유 켜짐 — 이 창을 보고 있는 동안 복사한 텍스트가 원격 PC와 서로 오갑니다. 누르면 이 탭의 공유를 끕니다",
@@ -720,10 +785,14 @@ const ko = {
     disconnect: "끊기",
     hostNotice: koHostNotice,
     noticeDismiss: "알림 닫기",
+    loweredToView: "원격 PC가 이 연결을 보기 전용으로 바꿨습니다 — 화면만 보이고 조작 · 클립보드 · 파일은 막힙니다",
     endedTitle: "원격 접속이 끊겼습니다",
     endReason: koViewerEndReason,
     reconnect: "다시 접속",
     reconnectHint: "다시 접속하면 원격 PC에서 승인을 다시 받아야 합니다.",
+    autoReconnectIn: (seconds: number, attempt: number) => `연결이 끊겼습니다 — ${seconds}초 뒤 다시 접속합니다 (${attempt}번째)`,
+    autoReconnectNow: (attempt: number) => `다시 접속하는 중… (${attempt}번째)`,
+    autoReconnectCancel: "취소",
     close: "닫기",
     tabsLabel: "원격 접속 탭",
     closeTab: "탭 닫기",
@@ -746,6 +815,13 @@ export const remoteText = defineText(ko, {
     actionFailed: (error) => `Could not complete — ${error}`,
     neverConnected: "Never connected",
     lastConnected: (when) => `Last connected ${when}`,
+    panicStopHint: "Press Ctrl+Alt+Shift+F12 anywhere to disconnect at once",
+    sessionDowngrade: "View only",
+    sessionDowngradeTitle:
+      "Switch this connection to view only — the other side's control, clipboard and files are blocked at once. To control again, disconnect and approve a new connection",
+    closeConfirmHostingTitle: "A remote session is active",
+    closeConfirmHosting: (n) =>
+      `${n} ${plural(n, "device is", "devices are")} connected to this PC remotely. Closing ends the connection.`,
     controlWeight:
       "Allowing control = full access to this account. The other side can plant a way to keep getting into this PC. Allow it only for your own devices.",
     auditLine: enAuditLine,
@@ -784,6 +860,21 @@ export const remoteText = defineText(ko, {
       viewerIdHint: "Enter this under Settings › Remote desktop › Add device on the PC you want to connect to. It is not a secret.",
       viewerIdTail: (tail) => `Last 12 characters: ${tail}`,
       openSettings: "Remote settings",
+      fileAuditHeading: "File history",
+      fileAuditShow: "Show recent file history",
+      fileAuditHide: "Hide",
+      fileAuditHint: "Files other PCs took from, put on, or changed on this PC through the remote file window (newest first).",
+      fileAuditEmpty: "No history",
+      fileAuditFailed: "failed",
+      fileAuditOps: {
+        download: "Taken",
+        upload: "Put",
+        mkdir: "New folder",
+        rename: "Renamed",
+        trash: "To trash",
+        zip: "Zipped",
+        unknown: "Other",
+      },
     },
     settings: {
       heading: "Receive remote connections",
@@ -805,6 +896,10 @@ export const remoteText = defineText(ko, {
         "The relay server address other PCs use to find this PC. It starts with a public relay (n0); replace it if you run your own relay (https://…, usually 1 · 2 separated by a space only while moving servers). If empty, this PC cannot be reached remotely.",
       relayInvalid: "Enter up to 2 addresses starting with https://",
       relayApply: "Apply",
+      idleLabel: "Disconnect after no input (minutes)",
+      idleHint:
+        "This PC ends a control session after this many minutes without keyboard or mouse input. 0 = off. View-only sessions are never ended. During a remote session, and for 10 minutes after a control session ends, it can only be lowered, not raised or turned off.",
+      idleInvalid: (max) => `Enter a whole number from 0 to ${max}`,
       addressLabel: "This PC's host address",
       addressHint: "Paste this into the Remote panel of the device that will connect to this PC. It is not a secret.",
       addressMissing: "Created once you set a relay URL and turn on receiving",
@@ -914,12 +1009,19 @@ export const remoteText = defineText(ko, {
           }
         }
       },
+      appRttTitle: (rttMs) => `Round trip to the app on the remote PC: ${fmtInt(rttMs)} ms`,
+      linkUnstable: "Unstable connection",
+      linkUnstableTitle:
+        "Nothing has come from the remote PC for over 2.5 s. The connection is kept while waiting — this goes away when the network comes back, and the connection ends after 30 s without a reply.",
       videoStatsLine: (stats) => remoteVideoStatsLine(stats, "decode", "lag"),
       inputEchoLine: (medianMs) => `input ${Math.round(medianMs)}ms`,
       inputEchoTitle: (medianMs, maxMs, count) =>
         `From input to the changed screen being drawn — median / maximum over the last 10 s: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (${fmtInt(count)} ${plural(count, "sample", "samples")})`,
       videoStatsTitle:
         "fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · video size (shrinks when the remote PC lowers its quality step) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
+      qualityLine: (rung, boost, encoderFallback) => `step ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
+      qualityTitle:
+        "step: the quality step the remote PC chose (0 is the highest; the number grows when the network backs up) · +: direct connection, using double the top bitrate · the encoder name shows only when the remote PC fell back to another encoder",
       displayLabel: "Monitor",
       displayOption: (index, display) =>
         `Monitor ${index} · ${display.width}×${display.height}${display.primary ? " (primary)" : ""}`,
@@ -929,6 +1031,23 @@ export const remoteText = defineText(ko, {
       resumeTitle: "Receive the screen again",
       hangulToggle: "Han/Eng",
       hangulToggleTitle: "Switch Korean/English input on the remote PC — use this when your keyboard's Han/Eng key does not work there",
+      scaleLabel: "Screen scale",
+      scaleTitle:
+        "Fit to window: shrink or enlarge to the window size · 100%: draw each pixel of the received video as one pixel of this screen (the received video gets smaller when the remote PC lowers its quality step) · when larger than the window, use the scroll bars",
+      scaleFit: "Fit to window",
+      scalePercent: (percent) => (percent === 100 ? "100% (original)" : `${percent}%`),
+      snapshotTitle: "Copy the remote screen as shown now to the clipboard as an image",
+      snapshotCopiedTitle: "Copied the remote screen as an image",
+      snapshotFailedTitle: "Could not copy the remote screen",
+      snapshotSaveTitle: "Save the remote screen as shown now to a PNG file",
+      snapshotSavedTitle: "Saved the remote screen to a file",
+      snapshotSaveFailedTitle: "Could not save the remote screen",
+      cursorLabel: "Cursor shape",
+      cursorTitle: "The shape of your mouse cursor over the remote screen — Arrow: default · Dot: a small dot (it does not hide the remote cursor). Closing the window returns it to the arrow",
+      cursorArrow: "Arrow",
+      cursorDot: "Small dot",
+      fullscreenEnterTitle: "View full screen — the tab bar appears when you rest the mouse on the top edge of the screen",
+      fullscreenExitTitle: "Leave full screen",
       clipboardSync: "Clipboard",
       clipboardSyncOnTitle:
         "Clipboard sharing on — text you copy while this window is in front goes both ways with the remote PC. Click to turn it off for this tab",
@@ -954,10 +1073,14 @@ export const remoteText = defineText(ko, {
       disconnect: "Disconnect",
       hostNotice: enHostNotice,
       noticeDismiss: "Dismiss notice",
+      loweredToView: "The remote PC switched this connection to view only — you can see the screen, but control, clipboard and files are blocked",
       endedTitle: "The remote connection ended",
       endReason: enViewerEndReason,
       reconnect: "Reconnect",
       reconnectHint: "Reconnecting requires approval on the remote PC again.",
+      autoReconnectIn: (seconds, attempt) => `Connection lost — reconnecting in ${seconds}s (attempt ${attempt})`,
+      autoReconnectNow: (attempt) => `Reconnecting… (attempt ${attempt})`,
+      autoReconnectCancel: "Cancel",
       close: "Close",
       tabsLabel: "Remote sessions",
       closeTab: "Close tab",

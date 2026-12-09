@@ -28,6 +28,13 @@ const REMOTE_FRAMES_DONE_INTERVAL_MS = 250;
 export const REMOTE_VIDEO_DECODER_STALL_MS = 3_000;
 /** 마지막으로 그린 프레임이 넣은 가장 새 프레임보다 영상 시간으로 이만큼 넘게 뒤에 있다. */
 export const REMOTE_VIDEO_DECODER_BEHIND_MS = 1_000;
+// 느린 진행 판정(remoteVideoDecoderNeedsCatchUp, B-4 video-2). [가정 — 실측 없음]
+/** 그린 프레임이 넣은 가장 새 프레임보다 영상 시간으로 이만큼 넘게 뒤에 있으면 밀리는 중이다. */
+export const REMOTE_VIDEO_SLOW_BEHIND_MS = 300;
+/** 밀림이 이만큼 이어지면 쌓인 대기열을 버리고 새 run 으로 따라잡는다. */
+export const REMOTE_VIDEO_SLOW_FOR_MS = 2_000;
+/** 마지막 출력이 이 안이면 디코더가 "느리지만 돌고 있다" — 멎은 디코더는 remoteVideoDecoderIsStalled 의 몫이다. */
+const REMOTE_VIDEO_SLOW_OUTPUT_FRESH_MS = 500;
 /** 이 시간 안에 새 run 을 이만큼 청하고도 또 실패하면 접속을 그만둔다. [가정 — 실측 없음] */
 export const REMOTE_VIDEO_RECOVERY_WINDOW_MS = 30_000;
 export const REMOTE_VIDEO_RECOVERY_MAX = 5;
@@ -39,7 +46,7 @@ export type RemoteViewerLinkMessage =
   | { kind: "video"; keyframe: boolean; tsMs: number; avcc: Uint8Array }
   | { kind: "invalid"; why: string };
 
-const REMOTE_LINK_JSON_TYPES: ReadonlySet<string> = new Set(["State", "Path", "VideoHeader", "Notice"]);
+const REMOTE_LINK_JSON_TYPES: ReadonlySet<string> = new Set(["State", "Path", "LinkHealth", "VideoHeader", "Notice", "Displays", "PermissionChanged"]);
 const remoteLinkUtf8 = new TextDecoder();
 
 /** Channel 메시지 하나 `[u8 종류][본문]` 을 푼다. 종류 1 = JSON(`ViewerNetToGuiMessage`), 2 = 영상 프레임. */
@@ -116,6 +123,27 @@ export function remoteVideoDecoderIsStalled(progress: RemoteVideoDecoderProgress
   if (newestSubmittedTsMs === null || lastDrawnTsMs === null || oldestPendingSubmittedAtMs === null) return false;
   if (newestSubmittedTsMs - lastDrawnTsMs <= REMOTE_VIDEO_DECODER_BEHIND_MS) return false;
   return nowMs - Math.max(oldestPendingSubmittedAtMs, lastOutputAtMs) > REMOTE_VIDEO_DECODER_STALL_MS;
+}
+
+/**
+ * 느린 디코더 따라잡기 판정 — 출력은 나오는데 그린 프레임이 넣은 가장 새 프레임보다 `REMOTE_VIDEO_SLOW_BEHIND_MS` 넘게 뒤인 채로
+ * `REMOTE_VIDEO_SLOW_FOR_MS` 가 이어졌다. 대기열이 쌓인 디코더는 그 순서대로 다 풀기 때문에 화면이 계속 그만큼 늦다 — 버리고 새
+ * 키프레임부터 그리는 편이 낫다. 돌려준 `behindSinceMs` 를 다음 호출에 다시 넣는다(밀림이 시작된 시각, 밀리지 않으면 null).
+ */
+export function remoteVideoDecoderNeedsCatchUp(progress: {
+  newestSubmittedTsMs: number | null;
+  lastDrawnTsMs: number | null;
+  behindSinceMs: number | null;
+  lastOutputAtMs: number;
+  nowMs: number;
+}): { behindSinceMs: number | null; catchUp: boolean } {
+  const { newestSubmittedTsMs, lastDrawnTsMs, behindSinceMs, lastOutputAtMs, nowMs } = progress;
+  if (newestSubmittedTsMs === null || lastDrawnTsMs === null || newestSubmittedTsMs - lastDrawnTsMs <= REMOTE_VIDEO_SLOW_BEHIND_MS) {
+    return { behindSinceMs: null, catchUp: false };
+  }
+  const since = behindSinceMs ?? nowMs;
+  const outputFlowing = nowMs - lastOutputAtMs <= REMOTE_VIDEO_SLOW_OUTPUT_FRESH_MS;
+  return { behindSinceMs: since, catchUp: outputFlowing && nowMs - since >= REMOTE_VIDEO_SLOW_FOR_MS };
 }
 
 /**
@@ -359,8 +387,11 @@ export async function probeRemoteVideoDecoder(): Promise<string | null> {
 export interface RemoteVideoCanvasDecoderHooks {
   /** 250ms 묶음 — 끝낸 Channel 메시지(그렸거나 버린 영상 프레임 · 받은 JSON)의 바이트 합과 마지막으로 그린 프레임. */
   onFramesDone(bytes: number, lastDrawn: RemoteViewerLastDrawnFrame | null, decodeQueue: number): void;
-  /** 디코더가 죽었거나 멎었다 — 새 캡쳐 run(pause → resume)이 와야 다시 그린다. */
-  onNeedsNewRun(why: string): void;
+  /**
+   * 디코더가 죽었거나 멎었다 — 새 캡쳐 run(pause → resume)이 와야 다시 그린다. `catchUp` = 오류가 아니라 느린 디코더의 대기열을
+   * 버린 것이다(횟수 한도는 디코더 안에서 이미 지켰다 — "디코더 오류 되풀이"로 세지 않는다).
+   */
+  onNeedsNewRun(why: string, catchUp?: boolean): void;
   /** 이 접속은 계속할 수 없다. */
   onFatal(reason: "decoderUnsupported" | "protocolViolation", detail: string): void;
   /** 1초마다 툴바 측정 한 줄. */
@@ -371,8 +402,14 @@ export interface RemoteVideoCanvasDecoderHooks {
 interface RemoteVideoFramePainter {
   readonly kind: "webgl" | "2d";
   paint(frame: VideoFrame, width: number, height: number): void;
+  /** null = 창에 맞춤, 수 = 영상 화소 하나를 장치 화소 몇 개로 그릴지(1 = 원본 1:1). 새 장을 기다리지 않고 다시 놓는다. */
+  setScale(scale: number | null): void;
   dispose(): void;
 }
+
+/** 툴바의 배율 — "fit" = 창에 맞춤, 수 = %(100 = 받은 영상의 화소를 화면 화소에 하나씩). */
+export const REMOTE_VIEWER_SCALE_PERCENTS = [50, 75, 100, 125, 150, 200] as const;
+export type RemoteViewerScale = "fit" | (typeof REMOTE_VIEWER_SCALE_PERCENTS)[number];
 
 // 화면을 덮는 삼각형 하나. 텍스처 · 중간 버퍼는 첫 행이 그림의 맨 위다 — canvas 에 낼 때만 세로를 뒤집는다(flipY = 1).
 const REMOTE_VIDEO_GL_VERTEX_SHADER = `#version 300 es
@@ -426,6 +463,8 @@ const REMOTE_VIDEO_GL_MAX_STRETCH = 2;
  * WebGL 화가의 배치 계산(순수) — 상자(부모 요소, CSS px)에 영상을 비율 그대로 넣었을 때 canvas 의 장치 화소 크기와 자리, 그리고
  * 재표본의 원본으로 쓸 밉맵 단. canvas 를 화면 화소와 1:1 로 맞춰야 한다 — 안 맞추면 브라우저 합성기가 bilinear 로 한 번 더 줄여
  * 직접 한 재표본이 소용없다. 상자가 없으면(숨은 탭) null.
+ * `fixedScale`(장치 화소 / 영상 화소)을 주면 상자에 맞추지 않고 그 배율로 놓는다 — 상자보다 크면 left · top 이 0 이고 넘친 만큼은
+ * 부모의 스크롤바로 본다. 1 이면 Lanczos 의 탭이 원본 화소 중심에 정확히 놓여 그대로 옮겨진다(재표본 없음과 같다).
  */
 export function remoteVideoGlLayout(
   boxCssWidth: number,
@@ -433,21 +472,23 @@ export function remoteVideoGlLayout(
   devicePixelRatio: number,
   videoWidth: number,
   videoHeight: number,
+  fixedScale: number | null = null,
 ): { width: number; height: number; left: number; top: number; lod: number; sourceWidth: number; sourceHeight: number } | null {
   const boxWidth = Math.round(boxCssWidth * devicePixelRatio);
   const boxHeight = Math.round(boxCssHeight * devicePixelRatio);
   if (boxWidth < 1 || boxHeight < 1 || videoWidth < 1 || videoHeight < 1) return null;
-  const scale = Math.min(boxWidth / videoWidth, boxHeight / videoHeight);
-  const width = Math.min(boxWidth, Math.max(1, Math.round(videoWidth * scale)));
-  const height = Math.min(boxHeight, Math.max(1, Math.round(videoHeight * scale)));
+  if (fixedScale !== null && !(fixedScale > 0)) return null;
+  const scale = fixedScale ?? Math.min(boxWidth / videoWidth, boxHeight / videoHeight);
+  const width = fixedScale === null ? Math.min(boxWidth, Math.max(1, Math.round(videoWidth * scale))) : Math.max(1, Math.round(videoWidth * scale));
+  const height = fixedScale === null ? Math.min(boxHeight, Math.max(1, Math.round(videoHeight * scale))) : Math.max(1, Math.round(videoHeight * scale));
   let lod = 0;
   // 원본 단의 폭이 출력 폭의 MAX_STRETCH 배를 넘으면 한 단 올린다.
   while (lod < 8 && Math.max(1, videoWidth >> lod) > width * REMOTE_VIDEO_GL_MAX_STRETCH) lod += 1;
   return {
     width,
     height,
-    left: Math.floor((boxWidth - width) / 2),
-    top: Math.floor((boxHeight - height) / 2),
+    left: Math.max(0, Math.floor((boxWidth - width) / 2)),
+    top: Math.max(0, Math.floor((boxHeight - height) / 2)),
     lod,
     sourceWidth: Math.max(1, videoWidth >> lod),
     sourceHeight: Math.max(1, videoHeight >> lod),
@@ -540,6 +581,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
   let middleSize = { width: 0, height: 0 };
   /** 지금 텍스처에 올라가 있는 그림의 크기 — 없으면 null. 상자 크기가 바뀌면 이 텍스처로 다시 그린다. */
   let video: { width: number; height: number } | null = null;
+  let fixedScale: number | null = null;
   const parentBox = parent.getBoundingClientRect();
   let box = { width: parentBox.width, height: parentBox.height };
 
@@ -563,18 +605,14 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
     gl.bindTexture(gl.TEXTURE_2D, res.frameTexture);
     if (frame) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
     const dpr = window.devicePixelRatio || 1;
-    const layout = remoteVideoGlLayout(box.width, box.height, dpr, video.width, video.height);
+    const layout = remoteVideoGlLayout(box.width, box.height, dpr, video.width, video.height, fixedScale);
     if (!layout) return;
     if (canvas.width !== layout.width || canvas.height !== layout.height) {
       canvas.width = layout.width;
       canvas.height = layout.height;
     }
     // 클래스의 `h-full w-full object-contain` 대신 자리 · 크기를 장치 화소에 맞춰 직접 준다(remoteVideoGlLayout 의 이유).
-    canvas.style.position = "absolute";
-    canvas.style.left = `${layout.left / dpr}px`;
-    canvas.style.top = `${layout.top / dpr}px`;
-    canvas.style.width = `${layout.width / dpr}px`;
-    canvas.style.height = `${layout.height / dpr}px`;
+    placeRemoteVideoCanvas(canvas, layout, dpr);
     if (layout.lod > 0) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
       gl.generateMipmap(gl.TEXTURE_2D);
@@ -632,6 +670,10 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
       video = { width, height };
       draw(frame);
     },
+    setScale(scale) {
+      fixedScale = scale;
+      draw(null);
+    },
     dispose() {
       observer.disconnect();
       canvas.removeEventListener("webglcontextlost", onContextLost);
@@ -647,19 +689,58 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
   };
 }
 
+function placeRemoteVideoCanvas(
+  canvas: HTMLCanvasElement,
+  layout: { width: number; height: number; left: number; top: number },
+  dpr: number,
+): void {
+  canvas.style.position = "absolute";
+  canvas.style.left = `${layout.left / dpr}px`;
+  canvas.style.top = `${layout.top / dpr}px`;
+  canvas.style.width = `${layout.width / dpr}px`;
+  canvas.style.height = `${layout.height / dpr}px`;
+}
+
 function createRemoteVideo2dPainter(canvas: HTMLCanvasElement): RemoteVideoFramePainter | null {
   const context = canvas.getContext("2d", { alpha: false });
   if (!context) return null;
+  // 창에 맞춤은 클래스의 `object-contain` 이 한다. 배율일 때만 자리 · 크기를 직접 준다(canvas 화소는 언제나 영상 크기 그대로다).
+  let fixedScale: number | null = null;
+  let observer: ResizeObserver | null = null;
+  const place = () => {
+    const parent = canvas.parentElement;
+    if (fixedScale === null || !parent || canvas.width < 1) {
+      for (const key of ["position", "left", "top", "width", "height"] as const) canvas.style[key] = "";
+      return;
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const layout = remoteVideoGlLayout(parent.clientWidth, parent.clientHeight, dpr, canvas.width, canvas.height, fixedScale);
+    if (layout) placeRemoteVideoCanvas(canvas, layout, dpr);
+  };
   return {
     kind: "2d",
     paint(frame, width, height) {
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
+        if (fixedScale !== null) place();
       }
       context.drawImage(frame, 0, 0);
     },
-    dispose() {},
+    setScale(scale) {
+      fixedScale = scale;
+      observer?.disconnect();
+      observer = null;
+      // 창 크기가 바뀌면 가운데 자리를 다시 잰다 — 창에 맞춤은 CSS 가 하므로 볼 필요가 없다.
+      if (scale !== null && canvas.parentElement) {
+        observer = new ResizeObserver(place);
+        observer.observe(canvas.parentElement);
+      }
+      place();
+    },
+    dispose() {
+      observer?.disconnect();
+    },
   };
 }
 
@@ -677,6 +758,9 @@ export class RemoteVideoCanvasDecoder {
   private runFirstTsMs: number | null = null;
   private newestSubmittedTsMs: number | null = null;
   private runLastDrawnTsMs: number | null = null;
+  /** 느린 진행이 시작된 시각과 따라잡기를 청한 시각들(planRemoteVideoRecovery 의 한도를 오류 복구와 따로 센다). */
+  private slowSinceMs: number | null = null;
+  private catchUpAtMs: number[] = [];
   private awaitingKeyframe = true;
   private doneBytes = 0;
   private lastDrawn: RemoteViewerLastDrawnFrame | null = null;
@@ -709,6 +793,12 @@ export class RemoteVideoCanvasDecoder {
     return this.videoSize;
   }
 
+  /** 툴바의 배율 — 장치 화소 기준이라 dpr 이 125% 여도 100% 는 영상 화소 하나 = 화면 화소 하나다. */
+  setViewScale(scale: RemoteViewerScale): void {
+    if (this.stopped) return;
+    this.painter?.setScale(scale === "fit" ? null : scale / 100);
+  }
+
   /** 사용자가 키를 누르거나 · 버튼을 누르거나 · 휠을 굴렸다(입력 수집이 DOM 이벤트를 받은 시각). */
   noteUserInput(nowMs: number): void {
     if (this.stopped) return;
@@ -723,6 +813,7 @@ export class RemoteVideoCanvasDecoder {
     this.runFirstTsMs = null;
     this.newestSubmittedTsMs = null;
     this.runLastDrawnTsMs = null;
+    this.slowSinceMs = null;
     this.stats.onRunStart();
     const avcc = decodeRemoteAvccBase64(header.avcc);
     const codec = avcc ? remoteAvcCodecString(avcc) : null;
@@ -872,6 +963,28 @@ export class RemoteVideoCanvasDecoder {
       })
     ) {
       this.failRun(`no decoder output for ${REMOTE_VIDEO_DECODER_STALL_MS} ms while frames keep arriving`);
+      return;
     }
+    if (this.decoder) this.catchUpIfSlow(performance.now());
+  }
+
+  private catchUpIfSlow(nowMs: number): void {
+    const slow = remoteVideoDecoderNeedsCatchUp({
+      newestSubmittedTsMs: this.newestSubmittedTsMs,
+      lastDrawnTsMs: this.runLastDrawnTsMs,
+      behindSinceMs: this.slowSinceMs,
+      lastOutputAtMs: this.lastOutputAtMs,
+      nowMs,
+    });
+    this.slowSinceMs = slow.behindSinceMs;
+    if (!slow.catchUp) return;
+    const behindMs = (this.newestSubmittedTsMs ?? 0) - (this.runLastDrawnTsMs ?? 0);
+    this.slowSinceMs = null;
+    const plan = planRemoteVideoRecovery(this.catchUpAtMs, nowMs);
+    this.catchUpAtMs = plan.recentAtMs;
+    // 한도를 넘었으면 늦은 채로 계속 그린다 — 접속을 끊을 만한 일은 아니다
+    if (!plan.allowed) return;
+    this.closeDecoder();
+    this.hooks.onNeedsNewRun(`decoder is ${behindMs} ms behind for ${REMOTE_VIDEO_SLOW_FOR_MS} ms, dropping its queue to catch up`, true);
   }
 }

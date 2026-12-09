@@ -28,6 +28,7 @@ import {
   useRemoteAction,
   useRemoteHostStatus,
 } from "./remote-panel-parts";
+import { RemoteFileAuditList } from "./RemoteFileAuditList";
 
 const remotePanelInputCls =
   "w-full rounded border border-edge bg-base px-2 py-1 outline-none focus:border-accent";
@@ -231,6 +232,7 @@ export function RemotePanel({
                     text={t.sessionActive(hostStatus.session.name, hostStatus.session.permission)}
                     stopLabel={t.sessionStop}
                     sessionId={hostStatus.session.sessionId}
+                    permission={hostStatus.session.permission}
                   />
                 )}
               </>
@@ -247,6 +249,7 @@ export function RemotePanel({
               )
             }
           </RemoteQueryGate>
+          <RemoteFileAuditList />
         </section>
 
         {/* ② 원격 PC 에 접속 */}

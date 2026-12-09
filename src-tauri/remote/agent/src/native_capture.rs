@@ -316,6 +316,7 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
     let started = Instant::now();
     let mut next_request = started;
     let mut stats = CaptureLoopStats::new(started);
+    let mut refine = OpenH264StillRefine::new(request.fps, request.max_kbps);
     loop {
         // 간격은 한 장을 청하기 시작한 시각부터 센다 — 돌아온 뒤부터 세면 긁는 시간(X11 약 5ms)만큼 주기가 늘어 30fps 요청이 27fps 가
         // 됐다(N3 실측). 한 장이 간격보다 오래 걸렸으면 밀린 장을 몰아 내지 않고 지금부터 다시 센다. 원본이 None 을 돌려줘도 다음
@@ -332,8 +333,26 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
             agent_log!("capture: {line}");
         }
         let capture_started = Instant::now();
-        let bgra = match source.next_frame(capture_started + Duration::from_secs(1)) {
+        // 보정 장이 남았으면 이 눈금에서 변화를 한 번만 보고(원본이 기다리지 않게) 없으면 마지막 그림을 다시 넣는다(`OpenH264StillRefine`).
+        let wait_until = if refine.wants_refine() { capture_started } else { capture_started + Duration::from_secs(1) };
+        let bgra = match source.next_frame(wait_until) {
             Ok(Some(bgra)) => bgra,
+            Ok(None) if refine.wants_refine() => {
+                let ts_ms = started.elapsed().as_millis() as u32;
+                let annexb = match encoder.encode_last_picture(ts_ms) {
+                    Ok(annexb) => annexb,
+                    Err(problem) => {
+                        agent_log!("capture: {problem}");
+                        return CAPTURE_EXIT_ENCODE_FAILED;
+                    }
+                };
+                refine.on_refine_frame();
+                stats.on_refine_output(annexb.len());
+                if let Err(code) = writer.write_access_unit(annexb, ts_ms) {
+                    return code;
+                }
+                continue;
+            }
             Ok(None) => {
                 stats.on_unchanged();
                 continue;
@@ -352,9 +371,47 @@ pub(crate) fn run_bgra_capture_with_openh264(source: &mut dyn CaptureBgraSource,
             }
         };
         stats.on_frame(capture_took, encode_started.elapsed(), Some(annexb.len()));
+        refine.on_real_frame(annexb.len());
         if let Err(code) = writer.write_access_unit(annexb, ts_ms) {
             return code;
         }
+    }
+}
+
+/// 소프트웨어 경로의 정지 직후 보정 장 수. 2026-12-09 1080p · 1440p 글자 문서 스크롤 2초 뒤 같은 그림 반복(§8 표 8): 상한에 눌린 조건
+/// (30fps 4000k · 15fps 1500k 의 54px)은 레이트 컨트롤이 움직임 마지막 장을 건너뛰어 화면에 앞 그림이 남고, 다시 넣으면 그 그림이 나온
+/// 뒤 +3.4~+6.8dB 오른다 — 마지막으로 바이트가 나온 장이 늦게는 +36장(1440p 15fps). 그 뒤는 13B 짜리 건너뛴 장뿐이다.
+const OPENH264_STILL_REFINE_FRAMES: u32 = 40;
+/// 실제 장의 출력이 장당 예산(상한 / fps)의 이 분의 일 이상이면 "눌렸다"로 본다 — 하드웨어 경로(`DXGI_STILL_REFINE_HEAVY_DIVISOR`)와 같은 기준.
+const OPENH264_STILL_REFINE_HEAVY_DIVISOR: u64 = 4;
+
+/// 정지 직후 화질 보정 장을 몇 장 더 넣을지(하드웨어 경로의 `DxgiStillRefine` 과 같은 규칙). OpenH264 는 동기라 출력 크기를 넣은 장마다
+/// 곧바로 안다. 하드웨어와 다른 점 하나: 레이트 컨트롤이 실제 장을 건너뛰면(빈 출력) 그 그림은 뷰어에 가지 않았다 — 눌린 것으로 보고
+/// 채운다. 보정 장의 출력은 아무리 커도 채우지 않고, 가벼운 실제 장(깜빡이는 커서)은 남은 수를 그대로 둔다.
+#[derive(Debug)]
+pub(crate) struct OpenH264StillRefine {
+    remaining: u32,
+    heavy_bytes: usize,
+}
+
+impl OpenH264StillRefine {
+    pub(crate) fn new(fps: u32, max_kbps: u32) -> Self {
+        let frame_budget = u64::from(max_kbps) * 1000 / 8 / u64::from(fps.max(1));
+        Self { remaining: 0, heavy_bytes: (frame_budget / OPENH264_STILL_REFINE_HEAVY_DIVISOR) as usize }
+    }
+
+    pub(crate) fn on_real_frame(&mut self, bytes: usize) {
+        if bytes == 0 || bytes >= self.heavy_bytes {
+            self.remaining = OPENH264_STILL_REFINE_FRAMES;
+        }
+    }
+
+    pub(crate) fn on_refine_frame(&mut self) {
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+
+    pub(crate) fn wants_refine(&self) -> bool {
+        self.remaining > 0
     }
 }
 
@@ -400,6 +457,12 @@ impl CaptureLoopStats {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn on_refine(&mut self) {
         self.refine += 1;
+    }
+
+    /// 소프트웨어 루프의 보정 장 — 그 경로는 출력 바이트를 알아 kbps 에 넣는다(하드웨어는 `on_refine`).
+    pub(crate) fn on_refine_output(&mut self, bytes: usize) {
+        self.refine += 1;
+        self.bytes = Some(self.bytes.unwrap_or(0) + bytes as u64);
     }
 
     pub(crate) fn on_frame(&mut self, capture: std::time::Duration, encode: std::time::Duration, bytes: Option<usize>) {
@@ -479,6 +542,38 @@ mod tests {
         // 보정 장만 나간 주기도 알리지 않는다
         stats.on_refine();
         assert_eq!(stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 4), None);
+    }
+
+    #[test]
+    fn openh264_still_refine_follows_only_heavy_or_skipped_real_frames() {
+        // 30fps 4000k: 장당 16666B, 문턱 4166B
+        let mut refine = OpenH264StillRefine::new(30, 4_000);
+        assert!(!refine.wants_refine(), "nothing before the first frame");
+        // 가벼운 실제 장(깜빡이는 커서)은 채우지 않는다
+        refine.on_real_frame(400);
+        assert!(!refine.wants_refine());
+        // 레이트 컨트롤이 건너뛴 실제 장 → 그 그림이 뷰어에 없다, 채운다
+        refine.on_real_frame(0);
+        assert!(refine.wants_refine());
+        // 무거운 실제 장 → 다시 가득, 그 뒤 가벼운 실제 장은 남은 수를 그대로 둔다
+        refine.on_refine_frame();
+        refine.on_real_frame(4_166);
+        refine.on_real_frame(1_000);
+        let mut sent = 0;
+        while refine.wants_refine() {
+            // 보정 장의 출력 크기는 규칙에 들어가지 않는다 — 몇 장이든 정해진 수만큼만
+            refine.on_refine_frame();
+            sent += 1;
+        }
+        assert_eq!(sent, OPENH264_STILL_REFINE_FRAMES);
+        refine.on_refine_frame();
+        assert!(!refine.wants_refine(), "does not wrap below zero");
+        // 15fps 1500k: 장당 12500B, 문턱 3125B
+        let mut refine = OpenH264StillRefine::new(15, 1_500);
+        refine.on_real_frame(3_124);
+        assert!(!refine.wants_refine());
+        refine.on_real_frame(3_125);
+        assert!(refine.wants_refine());
     }
 
     #[test]

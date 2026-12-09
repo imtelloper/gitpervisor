@@ -660,6 +660,7 @@ mod tests {
             height: 720,
             fps: 30,
             rung: 0,
+            boost: false,
             avcc: RemoteVideoStreamHeader::encode_avcc(&bytes_from_hex(AVCC_VECTORS[2].0)),
         };
         assert!(lying_header.fits_viewer_limit(VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT));

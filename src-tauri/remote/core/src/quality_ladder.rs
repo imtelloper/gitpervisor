@@ -94,6 +94,10 @@ impl QualityLadder {
     /// 늘리지 않는다. 다시 허용되면 잔잔함은 그때부터 잰다: 중계에서 잰 잔잔함은 직결 링크의 여유를 말해 주지 않는다.
     pub fn set_peak_boost_allowed(&mut self, allowed: bool) -> QualityLadderDecision {
         let newly_allowed = allowed && !self.peak_boost_allowed;
+        if allowed != self.peak_boost_allowed {
+            // 경로가 바뀌면 RTT 가 달라진다 — 직결 30ms 에서 잡은 기준선으로 중계 250ms 를 재면 영구 혼잡으로 보인다.
+            self.min_delay_ms = None;
+        }
         self.peak_boost_allowed = allowed;
         if newly_allowed {
             self.calm_since_ms = None;
@@ -107,9 +111,13 @@ impl QualityLadder {
     }
 
     pub fn on_ack_sample(&mut self, sample: QualityAckSample) -> QualityLadderDecision {
-        let min_delay = self.min_delay_ms.map_or(sample.delay_ms, |min| min.min(sample.delay_ms));
-        self.min_delay_ms = Some(min_delay);
-        let excess_ms = sample.delay_ms - min_delay;
+        // 지연 0 은 정지 화면(새 프레임이 없어 잴 게 없다)이지 빠른 링크가 아니다 — 기준선을 0 으로 굳히면 excess 가 원시 지연(≈RTT)이 되어
+        // 중계 링크에서 올라가지 못한다. calm 판정에는 그대로 쓴다.
+        // ponytail: 프레임이 드물면(커서 깜빡임 · macOS 1초 재전송) delay 가 프레임 간격만큼 뛴다 — 기준선이 낮게 잡힌 뒤라면 그만큼 excess 로 보인다.
+        if sample.delay_ms > 0 {
+            self.min_delay_ms = Some(self.min_delay_ms.map_or(sample.delay_ms, |min| min.min(sample.delay_ms)));
+        }
+        let excess_ms = self.min_delay_ms.map_or(0, |min| sample.delay_ms.saturating_sub(min));
         let backlog = sample.send_queue_frames.saturating_add(sample.decode_queue);
         let backlog_growing = backlog > self.last_backlog;
         self.last_backlog = backlog;
@@ -344,5 +352,38 @@ mod tests {
         let still_since = clock as u32;
         assert_eq!(feed_with(&mut ladder, &mut clock, 20_500, |_| (0, 0, still_since)), [StepUp]);
         assert_eq!(ladder.rung(), QUALITY_RUNG_TOP);
+    }
+
+    #[test]
+    fn a_still_screen_at_the_start_does_not_pin_the_baseline_to_zero() {
+        // 정지 5초(지연 0) 뒤 RTT 250ms 영상: 기준선이 0 이면 excess 250ms 라 올라오지 못한다
+        let (mut ladder, mut clock) = (QualityLadder::new(), 0);
+        assert_eq!(feed_with(&mut ladder, &mut clock, 5_000, |_| (0, 0, 0)), []);
+        assert_eq!(feed(&mut ladder, &mut clock, 5_000, 250, 0), []);
+        assert_eq!(feed(&mut ladder, &mut clock, 6_000, 1_400, 4), [StepDown, StepDown]);
+        let mut ups = Vec::new();
+        for _ in 0..50 {
+            ups.extend(feed(&mut ladder, &mut clock, 500, 250, 0));
+            ups.extend(feed(&mut ladder, &mut clock, 500, 290, 0));
+        }
+        assert_eq!(ups, [StepUp, StepUp]);
+        assert_eq!(ladder.rung(), QUALITY_RUNG_TOP);
+    }
+
+    #[test]
+    fn the_baseline_is_learned_again_after_a_path_change() {
+        // 직결 30ms 로 기준선을 잡고 중계 250ms 로 바뀌면 기준선을 새로 잡아야 한다
+        let (mut ladder, mut clock) = (QualityLadder::new(), 0);
+        ladder.set_peak_boost_allowed(true);
+        assert_eq!(feed(&mut ladder, &mut clock, 5_000, 30, 0), []);
+        ladder.set_peak_boost_allowed(false);
+        assert_eq!(feed(&mut ladder, &mut clock, 5_000, 250, 0), []);
+        assert_eq!(feed(&mut ladder, &mut clock, 6_000, 1_400, 4), [StepDown, StepDown]);
+        let mut ups = Vec::new();
+        for _ in 0..50 {
+            ups.extend(feed(&mut ladder, &mut clock, 500, 250, 0));
+            ups.extend(feed(&mut ladder, &mut clock, 500, 290, 0));
+        }
+        assert_eq!(ups, [StepUp, StepUp]);
     }
 }

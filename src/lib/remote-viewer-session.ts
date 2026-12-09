@@ -29,23 +29,43 @@ export type RemoteViewerEndReason =
 export type RemoteViewerLinkView =
   | { phase: "connecting" }
   | { phase: "awaitingApproval" }
-  | { phase: "connected"; permission: RemotePermission; hostOs: RemoteOs; displays: RemoteDisplay[]; files: boolean }
+  | {
+      phase: "connected";
+      permission: RemotePermission;
+      hostOs: RemoteOs;
+      displays: RemoteDisplay[];
+      files: boolean;
+      /** 승인 창 없이 선 세션 — 망 단절 뒤 스스로 다시 접속하는 근거(`remote-viewer-reconnect.ts`). */
+      autoApproved: boolean;
+    }
   | { phase: "disconnected"; reason: RemoteViewerEndReason };
 
 export interface RemoteViewerSessionView {
   link: RemoteViewerLinkView;
   path: { path: RemoteConnectionPath; rttMs: number } | null;
+  /** 뷰어 net 이 Ping 으로 잰 링크 상태 — 원격 PC 가 Pong 을 안 보내면(옛 앱) 끝까지 null 이다. */
+  linkHealth: { rttMs: number | null; unstable: boolean } | null;
+  /** 지금 캡쳐 run 의 품질(VideoHeader) — 첫 머리 전에는 null. `boost` 는 이 필드 전의 원격 PC 가 싣지 않는다(false). */
+  quality: { rung: number; boost: boolean; fps: number } | null;
+  /** 원격 PC 가 내려간 인코더 이름(`encoderFallback` 알림의 detail) — 내려간 적이 없으면 null. 알림을 닫아도 남는다. */
+  encoderFallback: string | null;
   /** 종류마다 가장 최근 것 하나. */
   notices: RemoteHostNotice[];
   /** 지금 캡쳐 run 이 보여 주는 디스플레이 — 첫 VideoHeader 전에는 null. */
   displayId: number | null;
+  /** 원격 PC 가 세션 도중 보기 전용으로 낮췄다는 알림 줄 — 닫으면 false(권한은 그대로 보기다). */
+  loweredToViewNotice: boolean;
 }
 
 export const REMOTE_VIEWER_SESSION_START: RemoteViewerSessionView = {
   link: { phase: "connecting" },
   path: null,
+  linkHealth: null,
+  quality: null,
+  encoderFallback: null,
   notices: [],
   displayId: null,
+  loweredToViewNotice: false,
 };
 
 /** 호스트의 "입력이 닿는가" 상태 하나를 나타내는 종류들 — 새것이 오면 옛것은 이미 지난 상태다. */
@@ -53,6 +73,12 @@ const REMOTE_CONTROL_REACH_NOTICE_KINDS: readonly RemoteHostNoticeKind[] = ["ele
 
 /** 호스트가 아직 화면을 보내지 못하는 까닭을 말하는 종류들 — 영상이 오면 내린다. */
 const REMOTE_NO_PICTURE_NOTICE_KINDS: readonly RemoteHostNoticeKind[] = ["needsLocalConsent", "noDisplay"];
+
+function remoteEncoderFallbackOf(notices: readonly RemoteHostNotice[], before: string | null): string | null {
+  let encoder = before;
+  for (const notice of notices) if (notice.kind === "encoderFallback" && notice.detail) encoder = notice.detail;
+  return encoder;
+}
 
 function upsertRemoteHostNotice(notices: RemoteHostNotice[], notice: RemoteHostNotice): RemoteHostNotice[] {
   if (REMOTE_CONTROL_REACH_NOTICE_KINDS.includes(notice.kind)) {
@@ -81,7 +107,7 @@ export function endRemoteViewerSession(
 ): RemoteViewerSessionView {
   // 먼저 정해진 사유가 이긴다 — 이 창이 스스로 끊으면 Rust 가 뒤이어 "stopped" 를 보내는데, 그것이 진짜 사유를 덮으면 안 된다.
   if (view.link.phase === "disconnected") return view;
-  return { ...view, link: { phase: "disconnected", reason }, path: null };
+  return { ...view, link: { phase: "disconnected", reason }, path: null, linkHealth: null };
 }
 
 export function dismissRemoteHostNotice(
@@ -117,8 +143,11 @@ export function applyRemoteViewerLinkMessage(
               displays: state.displays,
               // 이 필드 전의 뷰어 net(옛 앱) 은 싣지 않는다 — 없으면 파일이 안 되는 세션이다
               files: state.files === true,
+              // 옛 호스트 · 옛 뷰어 net 은 싣지 않는다 — 없으면 자동 재접속 없음(지금 동작)
+              autoApproved: state.autoApproved === true,
             },
             notices: state.notices.reduce(upsertRemoteHostNotice, view.notices),
+            encoderFallback: remoteEncoderFallbackOf(state.notices, view.encoderFallback),
           };
         case "disconnected":
           return endRemoteViewerSession(view, state.reason);
@@ -130,11 +159,14 @@ export function applyRemoteViewerLinkMessage(
     }
     case "Path":
       return { ...view, path: { path: message.path, rttMs: message.rttMs } };
+    case "LinkHealth":
+      return { ...view, linkHealth: { rttMs: message.rttMs, unstable: message.unstable } };
     case "VideoHeader":
       // 화면이 왔다 — "아직 화면이 없다"는 알림은 지난 상태다. 남겨 두면 보이는 화면 위에 틀린 줄이 걸린다(동의 창을 누른 뒤의 Linux Wayland 호스트).
       return {
         ...view,
         displayId: message.displayId,
+        quality: { rung: message.rung, boost: message.boost === true, fps: message.fps },
         notices: view.notices.filter((n) => !REMOTE_NO_PICTURE_NOTICE_KINDS.includes(n.kind)),
       };
     case "Displays":
@@ -147,11 +179,19 @@ export function applyRemoteViewerLinkMessage(
         link: { ...view.link, displays: message.displays },
         displayId: view.displayId === null ? null : (message.captureDisplayId ?? view.displayId),
       };
-    case "Notice":
+    case "Notice": {
+      const notice = { kind: message.kind, detail: message.detail };
       return {
         ...view,
-        notices: upsertRemoteHostNotice(view.notices, { kind: message.kind, detail: message.detail }),
+        notices: upsertRemoteHostNotice(view.notices, notice),
+        encoderFallback: remoteEncoderFallbackOf([notice], view.encoderFallback),
       };
+    }
+    case "PermissionChanged":
+      // 낮추는 것만 받는다(올리는 길은 없다). 파일 버튼이 꺼지고 입력 수집이 풀린다 — 막는 것은 호스트 · 뷰어 net 이 이미 했다.
+      // 자동 재접속도 끈다: 바로 접속 기기가 끊긴 뒤 다시 붙으면 호스트가 제어로 다시 승인해 낮춘 것이 되돌아간다.
+      if (view.link.phase !== "connected" || view.link.permission !== "control" || message.permission !== "view") return view;
+      return { ...view, link: { ...view.link, permission: "view", files: false, autoApproved: false }, loweredToViewNotice: true };
     default:
       void (message satisfies never);
       return view;

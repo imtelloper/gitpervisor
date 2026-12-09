@@ -21,16 +21,18 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::host::{
-    host_clipboard_text_for_viewer, host_session_allows_files, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow, HostViewerMessageAction, ViewerKey,
+    host_clipboard_text_for_viewer, host_session_allows_files, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
+    HostViewerMessageAction, ViewerKey,
 };
 use crate::host_agent_link::{
     end_agent_session, send_to_agent, session_end_reason_reported_by_agent, spawn_agent_frame_reader, AgentLinkWriter, CaptureRunItem, CaptureRunSplitter, HostAgentEvent,
     HostAgentLauncher, HostAgentLink,
 };
 use crate::host_file_audit::HostFileAuditLog;
-use crate::host_file_streams::{serve_host_file_streams, HostFileStreamsContext};
+use crate::host_file_streams::{reject_host_file_streams, serve_host_file_streams, HostFileStreamsContext};
 use crate::host_files::HostFileTrash;
 use crate::host_instance_pid::HostInstancePid;
+use crate::conn_log::{conn_log_value, conn_path_detail, conn_path_name, conn_stats_detail, RemoteConnLog, CONN_STATS_LOG_INTERVAL_MS};
 use crate::net_endpoint::{selected_connection_path, HOST_ACCEPTS_STREAMS_WITH_FILES_MAX};
 use crate::remote_frame_io::{open_local_link, read_control_message, write_control_message, write_frame_bytes};
 
@@ -60,14 +62,18 @@ struct HostViewerHello {
     minor: u16,
     capture_box: (u32, u32),
     want_files: bool,
+    conn_log: RemoteConnLog,
 }
 
 pub(crate) enum HostConnCommand {
     Deny(RemoteDeniedReason),
     /// 정본 검사에서 걸렸다 — 메시지 0개로 끊는다.
     CloseSilently,
-    Grant(RemoteHostSession),
+    /// `auto_approved` = 승인 창 없이 섰다(바로 접속 기기) — `HelloAck.auto_approved` 로 뷰어에 알린다(session-2).
+    Grant { session: RemoteHostSession, auto_approved: bool },
     End(RemoteSessionEndReason),
+    /// 세션 도중 보기 전용으로 낮춘다(session-7). 세션 전이면 아무것도 하지 않는다 — 코어는 세션이 선 연결에만 보낸다.
+    DowngradeToView,
 }
 
 pub(crate) struct HostConnectionContext {
@@ -79,6 +85,8 @@ pub(crate) struct HostConnectionContext {
     /// 파일 감사 기록(`file-audit.log`)과 휴지통 — 파일이 허용된 세션만 쓴다.
     pub file_audit_path: PathBuf,
     pub file_trash: HostFileTrash,
+    /// 제어 세션 유휴 끊김(분, 0 = 끔) — 세션 도중 설정을 바꾸면 이 값도 바뀐다.
+    pub idle_disconnect_minutes: watch::Receiver<u32>,
 }
 
 fn close_connection_now(conn: &Connection) {
@@ -112,7 +120,9 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
     // 핸드셰이크가 끝난 연결만 받는다 — 0-RTT 는 받지 않는다(M0 N6). 기한이 없으면 첫 패킷만 보내고 멈춘 상대가 QUIC 의
     // idle timeout(30초)까지 연결 자리를 쥔다. 핸드셰이크 실패는 흔하다(끊김 · 스캐너) — 적지 않는다.
     let hello_wait = Duration::from_millis(HELLO_TIMEOUT_MS);
+    let conn_log = RemoteConnLog::host(ctx.conn_serial);
     let Ok(Ok(conn)) = tokio::time::timeout(hello_wait, incoming).await else { return };
+    conn_log.stage("quic", &conn_path_detail(&conn));
     let viewer: ViewerKey = *conn.remote_id().as_bytes();
     let (paired_tx, paired_rx) = oneshot::channel();
     if ctx.events.send(HostEvent::Authenticated { viewer, paired: paired_tx }).is_err() || !paired_rx.await.unwrap_or(false) {
@@ -129,6 +139,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         close_connection_now(&conn);
         return;
     };
+    conn_log.stage("hello", &format!("want={} files={want_files} minor={minor}", conn_log_value(&want)));
     // 제어가 영상에 밀리지 않게 한다(§8.1)
     if let Err(e) = control_tx.set_priority(1) {
         eprintln!("remote-net: control stream priority could not be set: {e}");
@@ -140,8 +151,9 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
-    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files };
+    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, conn_log };
     let (reason, path) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
+    conn_log.stage("end", &format!("reason={} path={}", conn_log_value(&reason), path.map_or("none", conn_path_name)));
     // 코어가 이미 끝났으면 받을 곳이 없다 — 프로세스가 내려가는 중이다
     let _core_gone = ctx.events.send(HostEvent::ConnectionFinished { conn_serial: ctx.conn_serial, reason, path });
 }
@@ -156,10 +168,10 @@ async fn host_connection_after_hello(
 ) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>) {
     // 승인 대기. 이 동안 온 입력은 route_viewer_message 가 버린다
     let mut input_rate = HostInputRateWindow::default();
-    let session = loop {
+    let (session, auto_approved) = loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(HostConnCommand::Grant(session)) => break session,
+                Some(HostConnCommand::Grant { session, auto_approved }) => break (session, auto_approved),
                 Some(HostConnCommand::Deny(reason)) => {
                     if write_control_message(&mut control_tx, &HostToViewerMessage::Denied { reason }).await.is_ok() {
                         close_after_last_message(conn, control_tx).await;
@@ -172,6 +184,8 @@ async fn host_connection_after_hello(
                     close_connection_now(conn);
                     return (RemoteSessionEndReason::HostStopped, None);
                 }
+                // 낮출 세션이 아직 없다 — 승인 전에는 입력 · 파일이 이미 막혀 있다
+                Some(HostConnCommand::DowngradeToView) => {}
             },
             message = viewer_messages.recv() => {
                 let action = message.map(|message| route_viewer_message(HostConnectionStage::AwaitingApproval, message, &mut input_rate, 0));
@@ -191,7 +205,7 @@ async fn host_connection_after_hello(
             }
         }
     };
-    run_host_session(ctx, conn, control_tx, viewer_messages, commands, session, viewer).await
+    run_host_session(ctx, conn, control_tx, viewer_messages, commands, session, auto_approved, viewer).await
 }
 
 /// 영상 쓰기 태스크로 가는 것. 이미 와이어 모양으로 인코딩돼 있다.
@@ -311,6 +325,9 @@ struct HostVideoRelay {
     capturing: bool,
     restart_gate: HostCaptureRestartGate,
     started: Instant,
+    /// 접속 단계 로그 — 첫 영상 머리 · 첫 키프레임(B-2).
+    conn_log: RemoteConnLog,
+    first_keyframe_logged: bool,
     /// 마지막으로 보낸 `CaptureStart` 의 (단, boost) — 지금 도는 실행의 품질.
     sent_quality: Option<(u8, bool)>,
     /// 마지막 영상 프레임을 넘긴 세션 시각 — 이만큼 지났으면 화면이 멈춰 있다.
@@ -434,13 +451,16 @@ impl HostVideoRelay {
                     };
                     self.run_id += 1;
                     self.latest_ts_ms = 0;
+                    // 이 실행을 띄운 `CaptureStart` 의 품질 — 사다리는 그 뒤에 이미 움직였을 수 있다(올리기는 멈춘 화면까지 미룬다)
+                    let (rung, boost) = self.sent_quality.unwrap_or((self.ladder.rung(), false));
                     let header = RemoteVideoStreamHeader {
                         run_id: self.run_id,
                         display_id: self.display_id,
                         width: shape.picture.width,
                         height: shape.picture.height,
                         fps: shape.picture.fps,
-                        rung: self.ladder.rung(),
+                        rung,
+                        boost,
                         avcc: RemoteVideoStreamHeader::encode_avcc(&avcc),
                     };
                     let Ok(header_frame) = encode_control_frame(&header) else {
@@ -449,6 +469,9 @@ impl HostVideoRelay {
                         return false;
                     };
                     self.run_open = true;
+                    if self.run_id == 1 {
+                        self.conn_log.stage("first-video-header", &format!("size={}x{} fps={} rung={rung} boost={boost}", header.width, header.height, header.fps));
+                    }
                     HostVideoOut::RunStart { run_id: self.run_id, header_frame }
                 }
                 CaptureRunItem::Frame { keyframe, ts_ms, data } if self.run_open => {
@@ -460,6 +483,10 @@ impl HostVideoRelay {
                     frame.extend_from_slice(&len);
                     frame.extend_from_slice(&encode_video_frame_meta(keyframe, ts_ms));
                     frame.extend_from_slice(&data);
+                    if keyframe && !self.first_keyframe_logged {
+                        self.first_keyframe_logged = true;
+                        self.conn_log.stage("first-keyframe", &format!("run={} bytes={}", self.run_id, frame.len()));
+                    }
                     HostVideoOut::Frame { run_id: self.run_id, frame }
                 }
                 CaptureRunItem::Frame { .. } => continue,
@@ -498,6 +525,17 @@ impl HostVideoRelay {
     }
 }
 
+/// 파일 스트림 루프를 멈추고 끝날 때까지 기다린다 — 열린 스트림은 reset 되고 쓰던 `.gpv-part` 는 지워진다(FT9).
+/// 세션 끝과 보기 전용으로 낮출 때(session-7)가 같이 쓴다.
+async fn stop_host_file_streams(file_streams: &mut Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>, session_id: &str) {
+    let Some((stop, streams)) = file_streams.take() else { return };
+    // 루프가 먼저 끝났으면(연결이 끊김) 받을 쪽이 없다 — 그 루프는 이미 정리하고 끝나는 중이다
+    let _already_stopping = stop.send(());
+    if let Err(e) = streams.await {
+        eprintln!("remote-net: file streams of session {session_id} ended abnormally: {e}");
+    }
+}
+
 fn note_agent_pid(ctx: &HostConnectionContext, agent: Option<(u32, &std::path::Path)>) {
     let mut instance_pid = ctx.instance_pid.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(instance_pid) = instance_pid.as_mut() {
@@ -515,13 +553,17 @@ async fn run_host_session(
     mut viewer_messages: mpsc::Receiver<ViewerToHostMessage>,
     mut commands: mpsc::UnboundedReceiver<HostConnCommand>,
     session: RemoteHostSession,
+    auto_approved: bool,
     viewer: HostViewerHello,
 ) -> (RemoteSessionEndReason, Option<RemoteConnectionPath>) {
-    let stage = HostConnectionStage::InSession { permission: session.permission };
-    if write_control_message(&mut control_tx, &HostToViewerMessage::Granted { permission: session.permission }).await.is_err() {
+    // 이 세션의 권한 — 입력 · 클립보드(양방향) · 파일 · 유휴 끊김은 전부 이 값 하나를 본다. 세션 도중에는 낮아지기만 한다
+    // (`DowngradeToView`, session-7). 아래에서 `session.permission` 을 다시 읽지 않는다(구조 테스트가 잡는다)
+    let mut permission = session.permission;
+    if write_control_message(&mut control_tx, &HostToViewerMessage::Granted { permission }).await.is_err() {
         close_connection_now(conn);
         return (RemoteSessionEndReason::ConnectionLost, None);
     }
+    viewer.conn_log.stage("granted", &format!("permission={}", conn_log_value(&permission)));
 
     // 도우미는 세션이 시작될 때 띄운다. 캡쳐는 HelloAck 뒤에만 시작한다(§5.2 5번 줄)
     let ready_wait = Duration::from_millis(AGENT_READY_TIMEOUT_MS);
@@ -529,7 +571,7 @@ async fn run_host_session(
         let HostAgentLink { mut reader, mut writer, child } = (ctx.agent_launcher)().map_err(|e| format!("agent could not be started: {e}"))?;
         note_agent_pid(ctx, child.as_ref().and_then(|child| Some((child.process.id()?, child.exe.as_path()))));
         let opened = tokio::time::timeout(ready_wait, open_local_link(&mut reader, &mut writer, &ctx.app_version)).await;
-        let start = NetToAgentMessage::SessionStart { label: session.name.clone(), permission: session.permission, unattended: false };
+        let start = NetToAgentMessage::SessionStart { label: session.name.clone(), permission, unattended: false };
         let failure = match opened {
             Ok(Ok(())) => send_to_agent(&mut writer, &start).await.err().map(|e| format!("agent link write failed: {e}")),
             Ok(Err(e)) => Some(e.to_string()),
@@ -611,6 +653,8 @@ async fn run_host_session(
         capturing: false,
         restart_gate: HostCaptureRestartGate::default(),
         started: Instant::now(),
+        conn_log: viewer.conn_log,
+        first_keyframe_logged: false,
         sent_quality: None,
         last_frame_ms: 0,
         step_up_wanted_since_ms: None,
@@ -619,6 +663,8 @@ async fn run_host_session(
     let mut last_path = None;
     // 파일 스트림 루프와 그 멈춤 신호 — 파일이 허용된 세션만
     let mut file_streams: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> = None;
+    // 보기 전용으로 낮춘 뒤 뷰어가 더 여는 파일 스트림을 거두는 태스크
+    let mut file_stream_rejecter: Option<tokio::task::JoinHandle<()>> = None;
     let reason = 'session: {
         if let Some(reason) = agent_own_end_reason {
             break 'session reason;
@@ -626,7 +672,7 @@ async fn run_host_session(
         if !agent_alive {
             break 'session RemoteSessionEndReason::CaptureFailed;
         }
-        let files = host_session_allows_files(session.permission, viewer.want_files);
+        let files = host_session_allows_files(permission, viewer.want_files);
         if files {
             // 이 연결에 한해 양방향 한도를 올린다 — 엔드포인트 한도(1)는 그대로라 다른 연결 · 허용 전에는 둘째 스트림이 열리지 않는다
             conn.set_max_concurrent_bi_streams(VarInt::from_u32(HOST_ACCEPTS_STREAMS_WITH_FILES_MAX));
@@ -634,10 +680,12 @@ async fn run_host_session(
             let (stop_tx, stop_rx) = oneshot::channel();
             file_streams = Some((stop_tx, tokio::spawn(serve_host_file_streams(conn.clone(), file_ctx, stop_rx))));
         }
-        let hello_ack = HostToViewerMessage::HelloAck { minor: viewer.minor.min(REMOTE_WIRE_MINOR), permission: session.permission, host_os: RemoteOs::current(), displays, notices, files };
+        let hello_ack_detail = format!("displays={} notices={} files={files} auto={auto_approved}", displays.len(), notices.len());
+        let hello_ack = HostToViewerMessage::HelloAck { minor: viewer.minor.min(REMOTE_WIRE_MINOR), permission, host_os: RemoteOs::current(), displays, notices, files, auto_approved };
         if write_control_message(&mut control_tx, &hello_ack).await.is_err() {
             break 'session RemoteSessionEndReason::ConnectionLost;
         }
+        viewer.conn_log.stage("hello-ack", &hello_ack_detail);
         // 허용만 넣는다 — 올리기는 사다리가 잔잔함을 잰 뒤에 한다(세션 첫 화면이 느린 링크에서 밀리지 않게)
         video.ladder.set_peak_boost_allowed(selected_connection_path(conn).is_some_and(|(path, _)| path == RemoteConnectionPath::Direct));
         if video.restart_capture(&mut agent).await.is_err() {
@@ -646,6 +694,9 @@ async fn run_host_session(
 
         let mut input_rate = HostInputRateWindow::default();
         let mut path_poll = tokio::time::interval(Duration::from_millis(SESSION_PATH_POLL_MS));
+        // 유휴 끊김의 기준 — 세션 시각(ms). 입력이 한 번도 없었으면 세션이 선 때부터 센다
+        let mut last_input_ms = 0u64;
+        let mut stats_logged_at_ms = 0u64;
         loop {
             // 도우미 링크에 쓰다 실패 = 도우미가 죽었다, 제어 스트림에 쓰다 실패 = 뷰어가 사라졌다
             let (agent_write, viewer_write): (std::io::Result<()>, std::io::Result<()>) = tokio::select! {
@@ -653,12 +704,33 @@ async fn run_host_session(
                     Some(HostConnCommand::End(reason)) => break 'session reason,
                     // 코어가 사라졌다 = 프로세스가 내려가는 중
                     None => break 'session RemoteSessionEndReason::HostShutdown,
-                    Some(HostConnCommand::Grant(_) | HostConnCommand::Deny(_) | HostConnCommand::CloseSilently) => (Ok(()), Ok(())),
+                    // 권한이 먼저 내려간다 — 이 select 를 다시 돌 때부터 뷰어의 입력 · 클립보드는 버려지고(대기열에 이미 있던 것까지)
+                    // 도우미의 클립보드도 뷰어로 가지 않는다(도우미는 고치지 않고 net 이 양방향을 끊는다)
+                    Some(HostConnCommand::DowngradeToView) if permission == RemotePermission::Control => {
+                        permission = RemotePermission::View;
+                        viewer.conn_log.stage("downgraded", "permission=view");
+                        // 눌려 있던 키 · 버튼을 먼저 뗀다 — 이 뒤로는 뷰어의 ReleaseAll 도 도우미에 가지 않는다
+                        let released = send_to_agent(&mut agent, &NetToAgentMessage::ReleaseAll).await;
+                        if file_streams.is_some() {
+                            // 열린 파일 스트림은 세션 끝과 같은 정리(reset + `.gpv-part` 삭제). 한도를 엔드포인트 값(1 = 제어 스트림)으로
+                            // 되돌려도 이미 내준 몫으로는 더 열 수 있다 — 그것은 머리도 읽지 않고 거둔다
+                            stop_host_file_streams(&mut file_streams, &session.session_id).await;
+                            conn.set_max_concurrent_bi_streams(VarInt::from_u32(1));
+                            file_stream_rejecter = Some(tokio::spawn(reject_host_file_streams(conn.clone())));
+                        }
+                        (released, write_control_message(&mut control_tx, &HostToViewerMessage::PermissionChanged { permission }).await)
+                    }
+                    Some(HostConnCommand::DowngradeToView | HostConnCommand::Grant { .. } | HostConnCommand::Deny(_) | HostConnCommand::CloseSilently) => (Ok(()), Ok(())),
                 },
                 message = viewer_messages.recv() => {
                     // Bye 없이 스트림이 끝났다
                     let Some(message) = message else { break 'session RemoteSessionEndReason::ConnectionLost };
-                    match route_viewer_message(stage, message, &mut input_rate, video.session_ms()) {
+                    let action = route_viewer_message(HostConnectionStage::InSession { permission }, message, &mut input_rate, video.session_ms());
+                    // 속도 상한에 걸려 버린 입력도 상대가 자리에 있다는 뜻이다
+                    if matches!(action, HostViewerMessageAction::Inject { .. } | HostViewerMessageAction::InputDiscarded { .. }) {
+                        last_input_ms = video.session_ms();
+                    }
+                    match action {
                         HostViewerMessageAction::Inject { events, .. } => (send_to_agent(&mut agent, &NetToAgentMessage::Inject { events: Redacted::new(events) }).await, Ok(())),
                         HostViewerMessageAction::ReleaseAll => (send_to_agent(&mut agent, &NetToAgentMessage::ReleaseAll).await, Ok(())),
                         HostViewerMessageAction::VideoAck { run_id, last_ts_ms, decode_queue } => match video.on_video_ack(run_id, last_ts_ms, decode_queue) {
@@ -691,7 +763,7 @@ async fn run_host_session(
                         }
                     }
                     Some(HostAgentEvent::Message(AgentToNetMessage::Notice(notice))) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::HostNotice(notice)).await),
-                    Some(HostAgentEvent::Message(AgentToNetMessage::ClipboardText { text })) => match host_clipboard_text_for_viewer(session.permission, text) {
+                    Some(HostAgentEvent::Message(AgentToNetMessage::ClipboardText { text })) => match host_clipboard_text_for_viewer(permission, text) {
                         Ok(text) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::ClipboardText { text }).await),
                         Err(bytes) => {
                             eprintln!("remote-net: dropped a {bytes}-byte host clipboard text (view-only session, empty or over the limit)");
@@ -718,13 +790,24 @@ async fn run_host_session(
                     }
                 },
                 _ = path_poll.tick() => {
+                    // 보기 전용 세션은 입력이 없는 것이 정상이다 — 제어 세션만 끊는다
+                    let idle_minutes = *ctx.idle_disconnect_minutes.borrow();
+                    if permission == RemotePermission::Control && idle_deadline_passed(last_input_ms, video.session_ms(), idle_minutes) {
+                        eprintln!("remote-net: session {} had no input for {idle_minutes} min, ending it", session.session_id);
+                        break 'session RemoteSessionEndReason::Idle;
+                    }
                     if let Some((path, _)) = selected_connection_path(conn) {
                         if last_path != Some(path) {
+                            viewer.conn_log.stage(if last_path.is_none() { "path" } else { "path-change" }, &format!("path={}", conn_path_name(path)));
                             last_path = Some(path);
                             let _core_gone = ctx.events.send(HostEvent::PathChanged { conn_serial: ctx.conn_serial, path });
                             // 올려 둔 채 중계로 떨어졌으면 아래 follow_ladder 가 곧바로 다시 띄운다
                             video.ladder.set_peak_boost_allowed(path == RemoteConnectionPath::Direct);
                         }
+                    }
+                    if video.session_ms().saturating_sub(stats_logged_at_ms) >= CONN_STATS_LOG_INTERVAL_MS {
+                        stats_logged_at_ms = video.session_ms();
+                        viewer.conn_log.stage("stats", &format!("{} rung={} boost={}", conn_stats_detail(conn), video.ladder.rung(), video.ladder.peak_boost()));
                     }
                     // ponytail: 미룬 시작은 이 1초 틱에 나간다(최소 간격 + 최대 1초 늦음). 더 촘촘해야 하면 전용 타이머를 select 에 둔다
                     let started = video.start_capture_if_due(&mut agent).await;
@@ -741,12 +824,9 @@ async fn run_host_session(
     };
 
     // 열린 파일 스트림을 reset 하고 쓰던 `.gpv-part` 를 지운다(FT9) — Bye 보다 먼저: 끊긴 뒤에 남은 반쪽 파일이 없게
-    if let Some((stop, streams)) = file_streams.take() {
-        // 루프가 먼저 끝났으면(연결이 끊김) 받을 쪽이 없다 — 그 루프는 이미 정리하고 끝나는 중이다
-        let _already_stopping = stop.send(());
-        if let Err(e) = streams.await {
-            eprintln!("remote-net: file streams of session {} ended abnormally: {e}", session.session_id);
-        }
+    stop_host_file_streams(&mut file_streams, &session.session_id).await;
+    if let Some(rejecter) = file_stream_rejecter.take() {
+        rejecter.abort();
     }
     // 뷰어에는 Bye, 도우미에는 SessionEnd — 서로 기다리지 않게 같이 한다
     video.abandon_run();
@@ -781,6 +861,18 @@ mod tests {
         let code: Vec<&str> = production.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
         assert!(code.iter().any(|line| line.contains("tokio::time::timeout(hello_wait, incoming)")), "the handshake wait lost its deadline");
         assert!(code.iter().all(|line| !line.contains("incoming.await")), "the handshake is awaited without a deadline");
+    }
+
+    /// 구조 규칙(session-7): 세션의 권한 판정은 `permission` 하나만 본다. 승인 때의 값(`session.permission`)을 다시 읽는 줄이 생기면
+    /// 보기 전용으로 낮춘 뒤에도 그 경로만 제어 권한으로 남는다.
+    #[test]
+    fn the_session_loop_reads_only_its_one_permission_value() {
+        let source = include_str!("host_session.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        let (_, session_body) = production.split_once("let mut permission = session.permission;").expect("run_host_session lost its permission variable");
+        let code: Vec<&str> = session_body.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+        assert!(code.iter().all(|line| !line.contains("session.permission")), "run_host_session reads session.permission again");
+        assert!(code.iter().any(|line| line.contains("HostConnectionStage::InSession { permission }")), "input routing no longer uses the session's permission");
     }
 
     #[test]

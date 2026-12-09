@@ -2585,8 +2585,9 @@ export const ipc = {
       24 * 60 * 60_000,
     );
   },
-  fmTransferAnswer: (transferId: string, answer: FmConflictAnswer, applyToRest: boolean) =>
-    callMutating<void>("fm_transfer_answer", { transferId, answer, applyToRest }),
+  // skipIdentical: "같은 파일은 건너뛰기" — 이 파일과 그 전송의 남은 항목에 걸린다(크기 + 수정 시각 2초 이내).
+  fmTransferAnswer: (transferId: string, answer: FmConflictAnswer, applyToRest: boolean, skipIdentical: boolean) =>
+    callMutating<void>("fm_transfer_answer", { transferId, answer, applyToRest, skipIdentical }),
   fmTransferCancel: (transferId: string) => callMutating<void>("fm_transfer_cancel", { transferId }),
   favPresets: () => call<FavoriteFolder[]>("fav_presets"),
   favList: (path: string) => call<FavEntry[]>("fav_list", { path }),
@@ -3723,6 +3724,9 @@ export const ipc = {
     callMutating<void>("remote_viewer_clipboard_sync", { sessionId, visible, enabled }),
   // 그 탭의 원격 PC 파일 창(별도 문서 창 `doc-fm-rd-<sessionId>`)을 연다 — 이미 떠 있으면 그 창을 올린다. 파일 커맨드는 이 창에 열지 않는다.
   remoteViewerOpenFiles: (sessionId: number) => callMutating<void>("remote_viewer_open_files", { sessionId }),
+  // 스냅샷 PNG 를 파일로 — Rust 가 저장 대화상자를 띄워 쓴다(이 창은 파일 권한이 없다). 본문은 raw 바이트, 취소하면 null.
+  // 대화상자가 열려 있는 동안 기다리므로 타임아웃을 길게 둔다.
+  remoteViewerSaveSnapshot: (png: Uint8Array) => callMutating<string | null>("remote_viewer_save_snapshot", png, 600_000),
   // 호스트 쪽(이 PC 를 받게 하기). 상태 줄이 2초마다 다시 묻는다 — 재시도는 다음 주기가 한다.
   remoteHostStatus: () => call<RemoteHostStatus>("remote_host_status", {}, { attempts: 1 }),
   remoteHostConfigGet: () => call<RemoteHostConfig>("remote_host_config_get"),
@@ -3743,8 +3747,14 @@ export const ipc = {
   // sessionId 가 지금 세션과 다르면 no-op — 늦은 클릭이 그 사이 새로 붙은 세션을 끊지 않게.
   remoteHostSessionStop: (sessionId: string) =>
     callMutating<void>("remote_host_session_stop", { sessionId }),
+  // 지금 세션을 보기 전용으로 낮춘다(올리는 커맨드는 없다). sessionId 가 다르거나 이미 보기 전용이면 no-op.
+  remoteHostSessionDowngrade: (sessionId: string) =>
+    callMutating<void>("remote_host_session_downgrade", { sessionId }),
   remoteHostAuditTail: (limit: number) =>
     call<RemoteAuditEntry[]>("remote_host_audit_tail", { limit }),
+  // 파일 기록(file-audit.log) — net 을 거치지 않고 상태 폴더의 파일을 읽는다(remote_host_link.rs).
+  remoteHostFileAuditTail: (limit: number) =>
+    call<RemoteFileAuditEntry[]>("remote_host_file_audit_tail", { limit }),
 
   // ---- 프로젝트(작업 관리, commands/pm.rs — DOCS/project-tasks-design.md §7) ----
   // 저장은 <data_root>/pm/projects/<id>.json. 변경 커맨드는 고친 뒤의 프로젝트 전체를 돌려준다 — 캐시를 그걸로 갈아 끼운다.
@@ -4139,12 +4149,15 @@ export interface RemoteHostStatus {
 export interface RemoteHostConfig {
   /** 내 릴레이 URL(보통 1개, 서버 이전 중에만 2개). 비어 있으면 이 PC 는 원격에서 접속되지 않는다. */
   relayUrls: string[];
+  /** 제어 세션에 입력이 이만큼(분) 없으면 호스트가 끊는다. 0 = 끔(기본). */
+  idleDisconnectMinutes: number;
 }
 
-/** `remote_host_config_set` — 준 필드만 바꾼다. 켜기와 릴레이 변경은 권한을 올리는 변경(§5.7)이라 `BUSY` 로 거절될 수 있다. */
+/** `remote_host_config_set` — 준 필드만 바꾼다. 켜기 · 릴레이 변경 · 유휴 끊김을 늘리거나 끄기는 권한을 올리는 변경(§5.7)이라 `BUSY` 로 거절될 수 있다. */
 export interface RemoteHostConfigPatch {
   enabled?: boolean;
   relayUrls?: string[];
+  idleDisconnectMinutes?: number;
 }
 
 /** `remote_host_address` — 호스트 키나 릴레이 URL 이 아직 없으면 둘 다 null. */
@@ -4195,6 +4208,8 @@ export type RemoteSessionEndReason =
   | "captureFailed"
   /** 호스트의 세션 배너를 올리지 못했거나 가려진 것을 되돌리지 못해 도우미가 끊음(§5.4 배너 감시). 호스트 PC 가 잠겨도 이것이다. */
   | "bannerLost"
+  /** 제어 세션에 입력이 호스트 설정만큼 없어 호스트가 끊음(`idleDisconnectMinutes`). */
+  | "idle"
   /** 이 앱이 모르는 사유 — 더 새 버전의 상대가 보낸 값(Rust `#[serde(other)]`). */
   | "unknown";
 
@@ -4258,7 +4273,10 @@ export interface RemoteVideoStreamHeader {
   width: number;
   height: number;
   fps: number;
+  /** 원격 PC 가 고른 화질 단(0 이 가장 높다). */
   rung: number;
+  /** 단 0 의 직결 최고 비트레이트(두 배)가 켜진 실행 — 꺼져 있거나 이 필드 전의 원격 PC 면 없다. */
+  boost?: boolean;
   avcc: string;
 }
 
@@ -4286,6 +4304,8 @@ export type RemoteViewerLinkState =
       notices: RemoteHostNotice[];
       /** 이 세션에서 파일 창을 쓸 수 있다(호스트의 `HelloAck.files` — 제어 세션만). 이 필드 전의 뷰어 net 은 false 로 온다. */
       files: boolean;
+      /** 승인 창 없이 선 세션(호스트의 `HelloAck.autoApproved`) — 망 단절 뒤 이 창이 스스로 다시 접속하는 근거(session-2). 옛 호스트는 false. */
+      autoApproved: boolean;
     }
   | { phase: "disconnected"; reason: RemoteViewerDisconnectReason };
 
@@ -4296,13 +4316,20 @@ export type RemoteViewerLinkState =
 export type ViewerNetToGuiMessage =
   | { type: "State"; state: RemoteViewerLinkState }
   | { type: "Path"; path: RemoteConnectionPath; rttMs: number }
+  /**
+   * 뷰어 net 이 Ping 으로 잰 링크 상태 — 바뀔 때 + RTT 갱신은 2초마다. `rttMs` = 앱 수준 왕복(불안정이면 null).
+   * 원격 PC 가 Pong 을 한 번도 안 보냈으면(옛 앱) 오지 않는다. 표시일 뿐 접속을 끊지 않는다.
+   */
+  | { type: "LinkHealth"; rttMs: number | null; unstable: boolean }
   | ({ type: "VideoHeader" } & RemoteVideoStreamHeader)
   | ({ type: "Notice" } & RemoteHostNotice)
   /**
    * 세션 도중 바뀐 호스트의 디스플레이 목록(모니터 구성 변경) — connected 의 `displays` 를 갈아 끼운다.
    * `captureDisplayId` = 보던 디스플레이의 새 번호(옛 호스트 · 아직 잡은 적 없음이면 없다).
    */
-  | { type: "Displays"; displays: RemoteDisplay[]; captureDisplayId?: number };
+  | { type: "Displays"; displays: RemoteDisplay[]; captureDisplayId?: number }
+  /** 원격 PC 가 세션 도중 보기 전용으로 낮췄다 — 뷰어 net 은 낮추는 것만 넘긴다(입력 · 클립보드 · 파일은 이미 막혔다). */
+  | { type: "PermissionChanged"; permission: RemotePermission };
 
 /** `remote_viewer_bootstrap` — 뷰어 창은 일반 커맨드를 못 부르므로 화면을 그리는 데 필요한 것을 전부 여기서 받는다. */
 export interface RemoteViewerBootstrap {
@@ -4335,6 +4362,18 @@ export interface RemoteViewerLastDrawnFrame {
   tsMs: number;
 }
 
+/** `remote_host_file_audit_tail` 의 동작 — Rust `FileAuditOp`(core/file_audit_lines.rs). 새 판의 net 이 적은 모르는 동작은 "unknown". */
+export type RemoteFileAuditOp = "download" | "upload" | "mkdir" | "rename" | "trash" | "zip" | "unknown";
+/** `remote_host_file_audit_tail` 의 한 줄(최신이 먼저). path 는 이 PC(호스트) 쪽 경로다. */
+export interface RemoteFileAuditEntry {
+  atUtcMs: number;
+  viewerId: string;
+  op: RemoteFileAuditOp;
+  path: string;
+  bytes: number | null;
+  ok: boolean;
+}
+
 /** `remote_host_audit_tail` 의 한 줄(최신이 먼저) — net 은 문구를 만들지 않고 코드로 올린다(§9.5). */
 export type RemoteAuditEntry = { atMs: number } & (
   | { kind: "peerAdded"; name: string; viewerId: string; allowControl: boolean }
@@ -4353,6 +4392,8 @@ export type RemoteAuditEntry = { atMs: number } & (
       reason: RemoteSessionEndReason;
       path: RemoteConnectionPath | null;
     }
+  /** 세션 도중 보기 전용으로 낮췄다 — 뒤따르는 sessionEnded 의 permission 은 view 다. */
+  | { kind: "sessionDowngraded"; name: string; viewerId: string }
   | { kind: "hostEnabled" }
   | { kind: "hostDisabled" }
   | { kind: "relayChanged"; relayUrls: string[] }

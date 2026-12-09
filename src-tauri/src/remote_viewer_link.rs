@@ -56,7 +56,7 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 16] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 17] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
@@ -74,6 +74,8 @@ pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 16] = [
     "remote_viewer_clipboard_sync",
     // 파일 창(별도 문서 창)을 여는 것뿐이다 — 파일 커맨드(`fm_*`)는 이 창에 열지 않는다(파일 전송 설계서 R-K9)
     "remote_viewer_open_files",
+    // PNG 바이트를 받아 Rust 가 저장 대화상자를 띄워 쓴다(remote_viewer_snapshot.rs) — 창은 파일 권한을 받지 않는다. 세션 · 탭에 작용하지 않는다.
+    "remote_viewer_save_snapshot",
 ];
 
 /// 두 원격 실행 파일(remote/bins)은 빌드할 때 이 패키지의 버전을 읽어 같은 값을 쓴다(remote/bins/build.rs) —
@@ -154,9 +156,15 @@ struct ViewerVideoProgress {
     /// 창이 마지막으로 그린 프레임 `(run_id, ts_ms)` 과 그때의 디코드 대기 수 — 세션이 끝날 때 로그에 남긴다.
     last_drawn: Option<(u32, u32)>,
     decode_queue: u32,
+    /// 뷰어 net 에 마지막으로 `VideoDrawn` 을 넘긴 때.
+    drawn_reported_at: Option<Instant>,
     /// 세션을 끝내는 중이다 — 창에 더 보내지 않고 뷰어 net 의 출력만 비운다.
     ending: bool,
 }
+
+/// 뷰어 net 에 넘기는 `VideoDrawn` 의 최소 간격. 창은 250ms 마다 보고한다(`REMOTE_FRAMES_DONE_INTERVAL_MS`) — 이 간격은 그 박자를
+/// 거르지 않고(타이머가 몇 ms 일찍 와도 넘긴다) 창이 보고를 몰아칠 때만 막는다.
+const VIEWER_VIDEO_DRAWN_MIN_GAP: Duration = Duration::from_millis(100);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ViewerVideoRoom {
@@ -186,17 +194,32 @@ impl ViewerVideoBackpressure {
         progress.sent_bytes = progress.sent_bytes.saturating_add(bytes);
     }
 
-    fn note_finished(&self, bytes: u64, last_drawn: Option<(u32, u32)>, decode_queue: u32) {
+    /// 그린 프레임이 나아갔으면 뷰어 net 에 넘길 `VideoDrawn` 을 돌려준다(B-4 video-2 — 호스트 사다리가 "넘긴 것"이 아니라 "그린 것"을 본다).
+    fn note_finished(&self, bytes: u64, last_drawn: Option<(u32, u32)>, decode_queue: u32, now: Instant) -> Option<GuiToViewerNetMessage> {
         let mut progress = self.progress();
         // 보낸 것보다 많이 끝냈다고는 쳐 주지 않는다 — 창이 숫자를 부풀려 상한을 미리 벌어 두지 못하게
         progress.finished_bytes = progress.finished_bytes.saturating_add(bytes).min(progress.sent_bytes);
+        let advanced = last_drawn.filter(|drawn| progress.last_drawn.is_none_or(|known| *drawn > known));
         // 호출은 순서가 뒤바뀌어 도착할 수 있다 — 가장 새 프레임만 남긴다
         if last_drawn.is_some_and(|drawn| progress.last_drawn.is_none_or(|known| drawn >= known)) {
             progress.last_drawn = last_drawn;
             progress.decode_queue = decode_queue;
         }
+        let report = match advanced {
+            Some((run_id, ts_ms)) if progress.drawn_reported_at.is_none_or(|at| now.saturating_duration_since(at) >= VIEWER_VIDEO_DRAWN_MIN_GAP) => {
+                progress.drawn_reported_at = Some(now);
+                Some(GuiToViewerNetMessage::VideoDrawn { run_id, ts_ms, decode_queue })
+            }
+            _ => None,
+        };
         drop(progress);
         self.progress_changed.notify_all();
+        report
+    }
+
+    #[cfg(test)]
+    fn note_finished_now(&self, bytes: u64, last_drawn: Option<(u32, u32)>, decode_queue: u32) -> Option<GuiToViewerNetMessage> {
+        self.note_finished(bytes, last_drawn, decode_queue, Instant::now())
     }
 
     fn start_ending(&self) {
@@ -804,8 +827,8 @@ fn viewer_net_message_for_window(message: ViewerNetToGuiMessage) -> ViewerNetToG
     let cleaned = |notice: RemoteHostNotice| RemoteHostNotice { kind: notice.kind, detail: notice.detail.map(|detail| sanitize_peer_text(&detail, PEER_TEXT_MAX_CHARS)) };
     match message {
         ViewerNetToGuiMessage::Notice(notice) => ViewerNetToGuiMessage::Notice(cleaned(notice)),
-        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files } } => ViewerNetToGuiMessage::State {
-            state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices: notices.into_iter().map(cleaned).collect(), files },
+        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files, auto_approved } } => ViewerNetToGuiMessage::State {
+            state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices: notices.into_iter().map(cleaned).collect(), files, auto_approved },
         },
         other => other,
     }
@@ -939,6 +962,8 @@ fn forward_viewer_net_output(
     let mut window_message_pace = ViewerWindowMessagePace::default();
     let arrival_clock = Instant::now();
     let mut arrival_lag = ViewerVideoArrivalLag::default();
+    // 품질 단 · boost 가 바뀐 실행만 적는다 — 흐림 · 밀림 보고를 로그로 거꾸로 짚을 때 "그때 몇 단이었나"(session-15)
+    let mut logged_quality: Option<(u8, bool)> = None;
     let mut to_window = |bytes: Vec<u8>, kind: ViewerWindowMessageKind| {
         // 건수 상한에 걸리면 다음 1초까지 쉰다 — 끊지 않는다(역압이 풀린 직후의 몰림은 정상이다). 쉬는 사이 끝내기가 시작됐으면
         // 보내지 않는다(받았다고 치고 넘어가면 아래 루프가 남은 출력을 비운다)
@@ -1002,7 +1027,16 @@ fn forward_viewer_net_output(
                 Ok(message) => {
                     let message = viewer_net_message_for_window(message);
                     match &message {
-                        ViewerNetToGuiMessage::VideoHeader(_) => arrival_lag.on_video_header(),
+                        ViewerNetToGuiMessage::VideoHeader(header) => {
+                            arrival_lag.on_video_header();
+                            if logged_quality != Some((header.rung, header.boost)) {
+                                logged_quality = Some((header.rung, header.boost));
+                                log::info!(
+                                    "[remote-viewer] quality rung {} boost {} ({}x{} @{}fps, run {}, connect #{connect_seq}, session #{session_id})",
+                                    header.rung, header.boost, header.width, header.height, header.fps, header.run_id
+                                );
+                            }
+                        }
                         ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, files, .. } } => {
                             log::info!("[remote-viewer] connected (connect #{connect_seq}, session #{session_id}, permission {permission:?}, files {files})");
                             // 뷰어 net 이 이미 보기 전용에는 끈 값이다 — 여기서도 제어일 때만 믿는다
@@ -1016,6 +1050,13 @@ fn forward_viewer_net_output(
                         ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason } } => {
                             log::info!("[remote-viewer] disconnected (connect #{connect_seq}, session #{session_id}): {reason:?}");
                             window_heard_the_end = true;
+                            files_allowed.store(false, Ordering::SeqCst);
+                            crate::remote_viewer_clipboard::note_viewer_connection_ended(session_id, connect_seq);
+                        }
+                        // 원격 PC 가 보기 전용으로 낮췄다(session-7) — 연결은 그대로지만 제어 세션의 몫(파일 · 클립보드 동기화 · Win 키
+                        // 가로채기)은 끊긴 것과 같이 거둔다. 뷰어 net 은 낮추는 것만 넘긴다
+                        ViewerNetToGuiMessage::PermissionChanged { permission } => {
+                            log::info!("[remote-viewer] the host changed the permission to {permission:?} (connect #{connect_seq}, session #{session_id})");
                             files_allowed.store(false, Ordering::SeqCst);
                             crate::remote_viewer_clipboard::note_viewer_connection_ended(session_id, connect_seq);
                         }
@@ -1449,7 +1490,13 @@ pub(crate) fn viewer_tab_paused(window: &str, session_id: u64, paused: bool) -> 
 pub(crate) fn viewer_video_frames_done(window: &str, session_id: u64, bytes: u64, last_drawn: Option<(u32, u32)>, decode_queue: u32) -> Result<(), IpcError> {
     let mut link = viewer_link();
     if let Some(session) = link.tab_owned_by_unless_gone(session_id, window)?.and_then(|tab| tab.net.as_ref()) {
-        session.video.note_finished(bytes, last_drawn, decode_queue);
+        if let Some(drawn) = session.video.note_finished(bytes, last_drawn, decode_queue, Instant::now()) {
+            // 뷰어 net 이 밀려 대기열이 찼으면 버린다 — 다음 보고가 더 새 프레임을 싣고, 그동안 뷰어 net 은 마지막으로 받은 것으로 Ack 한다.
+            // 이 보고가 실패해도 창의 frames_done(역압)은 실패가 아니다
+            if let Err(e) = encode_viewer_net_message(&drawn).and_then(|frame| viewer_net_try_send(session, frame)) {
+                log::debug!("[remote-viewer] video drawn report dropped (session #{session_id}): {}", e.message);
+            }
+        }
     }
     Ok(())
 }
@@ -1539,7 +1586,7 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_sixteen_viewer_tab_commands() {
+    fn viewer_window_reaches_only_the_seventeen_viewer_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
@@ -1555,6 +1602,7 @@ mod tests {
             "remote_viewer_pause",
             "remote_viewer_release_all",
             "remote_viewer_resume",
+            "remote_viewer_save_snapshot",
             "remote_viewer_select_display",
             "remote_viewer_video_stats",
             "remote_viewer_window_attach",
@@ -1617,13 +1665,20 @@ mod tests {
         assert!(lib.contains(&guarded), "generate_handler! 가 뷰어 창 가드 안에 있지 않다");
 
         let commands = production_source("src/commands/remote.rs");
+        let snapshot = production_source("src/remote_viewer_snapshot.rs");
         for command in REMOTE_VIEWER_WINDOW_COMMANDS.into_iter().chain(["open_remote_viewer_window"]) {
-            assert!(lib.contains(&format!("commands::{command},")), "{command} 가 generate_handler! 목록에 없다");
-            assert!(commands.contains(&format!("pub fn {command}(")), "{command} 가 commands/remote.rs 에 없다");
+            // 스냅샷 저장만 commands/remote.rs 밖(remote_viewer_snapshot.rs)에 산다
+            let (registered, defined) = if command == "remote_viewer_save_snapshot" {
+                (format!("remote_viewer_snapshot::{command},"), snapshot.contains(&format!("pub async fn {command}(")))
+            } else {
+                (format!("commands::{command},"), commands.contains(&format!("pub fn {command}(")))
+            };
+            assert!(lib.contains(&registered), "{command} 가 generate_handler! 목록에 없다");
+            assert!(defined, "{command} 정의가 없다");
         }
     }
 
-    /// 뷰어 창이 받는 플러그인 권한은 capabilities/remote-viewer.json 하나뿐이고, 그 안은 자기 창 끌기 · 최소화 · 최대화뿐이다
+    /// 뷰어 창이 받는 플러그인 권한은 capabilities/remote-viewer.json 하나뿐이고, 그 안은 자기 창 끌기 · 최소화 · 최대화 · 전체 화면뿐이다
     /// (이벤트 emit · 창 닫기 · 로그 · 클립보드 — 전부 다른 창을 건드리는 길이다).
     #[test]
     fn only_the_viewer_capability_reaches_the_viewer_windows() {
@@ -1670,8 +1725,10 @@ mod tests {
             permissions,
             [
                 "core:window:allow-internal-toggle-maximize",
+                "core:window:allow-is-fullscreen",
                 "core:window:allow-is-maximized",
                 "core:window:allow-minimize",
+                "core:window:allow-set-fullscreen",
                 "core:window:allow-start-dragging",
                 "core:window:allow-toggle-maximize",
             ]
@@ -1711,11 +1768,11 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(70), "{:?}", started.elapsed());
 
         // 다 본 만큼 돌려받으면 다시 열린다
-        video.note_finished(1, None, 0);
+        video.note_finished_now(1, None, 0);
         assert_eq!(video.wait_for_room(never, &NO_QUEUE), ViewerVideoRoom::Open);
 
         // 보낸 것보다 많이 끝냈다는 보고는 보낸 만큼까지만 친다 — 미리 벌어 둔 여유로 상한을 넘기지 못한다
-        video.note_finished(u64::MAX, None, 0);
+        video.note_finished_now(u64::MAX, None, 0);
         // 한 문장에서 progress() 를 두 번 부르면 첫 가드가 문장 끝까지 살아 둘째가 영원히 기다린다 — 값을 먼저 꺼낸다
         let progress = *video.progress();
         assert_eq!((progress.sent_bytes, progress.finished_bytes), (MAX + 1, MAX + 1));
@@ -1738,7 +1795,7 @@ mod tests {
                 // 기한(1초)보다 짧은 간격으로 조금씩 — 다 합치면 기한을 넘기지만 보고는 계속 온다
                 for _ in 0..5 {
                     std::thread::sleep(Duration::from_millis(250));
-                    video.note_finished(1_000, None, 0);
+                    video.note_finished_now(1_000, None, 0);
                 }
             })
         };
@@ -1765,17 +1822,38 @@ mod tests {
     fn the_newest_drawn_frame_wins_when_reports_arrive_out_of_order() {
         let video = ViewerVideoBackpressure::default();
         video.note_sent(10_000);
-        video.note_finished(100, Some((2, 500)), 3);
-        video.note_finished(100, Some((2, 400)), 9);
-        video.note_finished(100, Some((1, 9_000)), 9);
-        video.note_finished(100, None, 9);
+        video.note_finished_now(100, Some((2, 500)), 3);
+        video.note_finished_now(100, Some((2, 400)), 9);
+        video.note_finished_now(100, Some((1, 9_000)), 9);
+        video.note_finished_now(100, None, 9);
         let progress = *video.progress();
         // 바이트는 순서와 무관하게 더한다
         assert_eq!(progress.finished_bytes, 400);
         assert_eq!((progress.last_drawn, progress.decode_queue), (Some((2, 500)), 3));
-        video.note_finished(0, Some((3, 0)), 1);
+        video.note_finished_now(0, Some((3, 0)), 1);
         let progress = *video.progress();
         assert_eq!((progress.last_drawn, progress.decode_queue), (Some((3, 0)), 1));
+    }
+
+    #[test]
+    fn the_viewer_net_hears_a_drawn_frame_only_when_it_advances_and_not_faster_than_the_gap() {
+        let video = ViewerVideoBackpressure::default();
+        video.note_sent(10_000);
+        let t0 = Instant::now();
+        let drawn = |run_id, ts_ms, decode_queue| Some(GuiToViewerNetMessage::VideoDrawn { run_id, ts_ms, decode_queue });
+        assert_eq!(video.note_finished(100, None, 0, t0), None);
+        assert_eq!(video.note_finished(100, Some((1, 100)), 2, t0), drawn(1, 100, 2));
+        // 창의 다음 박자(250ms) — 나아갔으면 넘긴다
+        let t1 = t0 + Duration::from_millis(250);
+        assert_eq!(video.note_finished(100, Some((1, 350)), 0, t1), drawn(1, 350, 0));
+        // 그대로 · 뒤로 · 몰아친 보고는 넘기지 않는다
+        let t2 = t1 + Duration::from_millis(250);
+        assert_eq!(video.note_finished(100, Some((1, 350)), 0, t2), None);
+        assert_eq!(video.note_finished(100, Some((1, 200)), 0, t2), None);
+        assert_eq!(video.note_finished(100, Some((1, 400)), 0, t2), drawn(1, 400, 0));
+        assert_eq!(video.note_finished(100, Some((1, 450)), 0, t2 + Duration::from_millis(10)), None);
+        // 새 실행은 ts 가 0 근처로 돌아가도 나아간 것이다
+        assert_eq!(video.note_finished(100, Some((2, 5)), 1, t2 + VIEWER_VIDEO_DRAWN_MIN_GAP), drawn(2, 5, 1));
     }
 
     #[test]
@@ -1783,7 +1861,7 @@ mod tests {
         // `src/lib/remote-video-decoder.ts` 의 parseRemoteViewerLinkMessage 가 푸는 모양이다 — 바꾸면 그쪽도 같이 바꾼다
         let state = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::AwaitingApproval };
         assert_eq!(viewer_window_json_message(&state).unwrap(), [&[1u8][..], &br#"{"type":"State","state":{"phase":"awaitingApproval"}}"#[..]].concat());
-        let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 2, width: 2560, height: 1440, fps: 60, rung: 0, avcc: "AQ==".into() });
+        let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 2, width: 2560, height: 1440, fps: 60, rung: 0, boost: false, avcc: "AQ==".into() });
         assert_eq!(
             viewer_window_json_message(&header).unwrap()[1..],
             br#"{"type":"VideoHeader","runId":1,"displayId":2,"width":2560,"height":1440,"fps":60,"rung":0,"avcc":"AQ=="}"#[..]
@@ -1811,12 +1889,13 @@ mod tests {
                 displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true }],
                 notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: dirty() }, RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None }],
                 files: true,
+                auto_approved: true,
             },
         };
-        let ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, displays, notices, files, .. } } = viewer_net_message_for_window(connected) else {
+        let ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, displays, notices, files, auto_approved, .. } } = viewer_net_message_for_window(connected) else {
             panic!("a connected State must stay one");
         };
-        assert_eq!((permission, displays.len(), notices.len(), files), (RemotePermission::Control, 1, 2, true));
+        assert_eq!((permission, displays.len(), notices.len(), files, auto_approved), (RemotePermission::Control, 1, 2, true, true));
         assert_eq!(notices[0].detail.as_ref().map(|detail| detail.chars().count()), Some(PEER_TEXT_MAX_CHARS));
         assert_eq!(notices[1].detail, None);
         // 그 밖의 메시지는 그대로 지나간다
@@ -1869,8 +1948,8 @@ mod tests {
     fn viewer_net_output_reaches_the_window_in_order_and_an_unexplained_end_becomes_connection_lost() {
         let json = |message: &ViewerNetToGuiMessage| encode_local_json_frame(message).unwrap();
         let state = |state| ViewerNetToGuiMessage::State { state };
-        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: false });
-        let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, avcc: "AQ==".into() });
+        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: false, auto_approved: false });
+        let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, boost: false, avcc: "AQ==".into() });
         let denied = state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: gpv_remote_core::wire::RemoteDeniedReason::Rejected } });
         let lost = viewer_window_json_message(&state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::ConnectionLost })).unwrap();
         let keyframe = [1u8, 0x10, 0x27, 0, 0, 0xAA, 0xBB];
@@ -1958,7 +2037,7 @@ mod tests {
     fn room_also_needs_the_window_to_have_taken_its_messages_whatever_it_reports() {
         let video = ViewerVideoBackpressure::default();
         video.note_sent(3 * MAX);
-        video.note_finished(u64::MAX, None, 0);
+        video.note_finished_now(u64::MAX, None, 0);
         let never = Duration::from_secs(30);
         // 보고로는 전부 끝났다. 큐도 상한까지는 열려 있다
         assert_eq!(video.wait_for_room(never, &|| MAX), ViewerVideoRoom::Open);
@@ -2018,7 +2097,7 @@ mod tests {
             output,
             || queued.load(Ordering::SeqCst),
             |video, message| {
-                video.note_finished(message.len() as u64, None, 0);
+                video.note_finished_now(message.len() as u64, None, 0);
                 queued.fetch_add(left_in_queue_per_message, Ordering::SeqCst);
                 true
             },
@@ -2164,7 +2243,7 @@ mod tests {
         let (old_sent, new_sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (session, from_gui) = test_session(u64::MAX - 41, recording_sink("remote-viewer-test-old", true, old_sent.clone(), Arc::default()));
         let state = |phase: RemoteViewerLinkState| viewer_window_json_message(&ViewerNetToGuiMessage::State { state: phase }).unwrap();
-        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true });
+        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: false });
         let displays = |n: u32| {
             let displays = (0..n).map(|id| RemoteDisplay { id, width: 1920, height: 1080, primary: id == 0 }).collect();
             viewer_window_json_message(&ViewerNetToGuiMessage::Displays { displays, capture_display_id: None }).unwrap()
@@ -2180,7 +2259,7 @@ mod tests {
         }
         assert_eq!(old_sent.lock().unwrap_or_else(|e| e.into_inner()).len(), 5);
         session.video.note_sent(10_000);
-        session.video.note_finished(4_000, None, 0);
+        session.video.note_finished_now(4_000, None, 0);
 
         // 옮기는 중에 옛 창이 사라졌다 — 보내기가 실패해도 세션을 끝낼 일이 아니다
         {
@@ -2272,7 +2351,7 @@ mod tests {
     fn json_messages_count_toward_the_unfinished_cap() {
         let mut output = encode_local_version_frame(REMOTE_APP_VERSION).unwrap();
         for run_id in 1..=3 {
-            let header = RemoteVideoStreamHeader { run_id, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, avcc: "A".repeat(200_000) };
+            let header = RemoteVideoStreamHeader { run_id, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, boost: false, avcc: "A".repeat(200_000) };
             output.extend(encode_local_json_frame(&ViewerNetToGuiMessage::VideoHeader(header)).unwrap());
         }
         output.extend(gpv_remote_core::local_frame::encode_local_video_frame(&[1u8, 0x10, 0x27, 0, 0, 0xAA, 0xBB]).unwrap());

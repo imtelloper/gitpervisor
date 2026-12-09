@@ -353,6 +353,48 @@ pub fn remote_viewer_command_not_allowed(command: &str) -> String {
     }
 }
 
+pub fn remote_viewer_snapshot_dialog_title() -> &'static str {
+    match lang() {
+        Lang::Ko => "원격 화면 저장",
+        Lang::En => "Save remote screen",
+    }
+}
+
+pub fn remote_viewer_snapshot_filter() -> &'static str {
+    match lang() {
+        Lang::Ko => "PNG 이미지",
+        Lang::En => "PNG image",
+    }
+}
+
+pub fn remote_viewer_snapshot_not_png() -> &'static str {
+    match lang() {
+        Lang::Ko => "PNG 이미지가 아니라 저장하지 않았습니다",
+        Lang::En => "Not saved: the data is not a PNG image",
+    }
+}
+
+pub fn remote_viewer_snapshot_too_large(bytes: usize, max_bytes: usize) -> String {
+    match lang() {
+        Lang::Ko => format!("이미지가 너무 커서 저장하지 않았습니다 ({bytes}바이트, 최대 {max_bytes}바이트)"),
+        Lang::En => format!("Not saved: the image is too large ({bytes} bytes, max {max_bytes} bytes)"),
+    }
+}
+
+pub fn remote_viewer_snapshot_busy() -> &'static str {
+    match lang() {
+        Lang::Ko => "저장 창이 이미 열려 있습니다",
+        Lang::En => "A save dialog is already open",
+    }
+}
+
+pub fn remote_viewer_snapshot_write_failed(path: impl Display, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 화면을 저장하지 못했습니다 ({path}): {err}"),
+        Lang::En => format!("Could not save the remote screen ({path}): {err}"),
+    }
+}
+
 pub fn remote_viewer_connect_wrong_window() -> &'static str {
     match lang() {
         Lang::Ko => "원격 접속은 원격 창에서만 시작할 수 있습니다",
@@ -475,5 +517,19 @@ pub fn remote_viewer_menu_close_window() -> &'static str {
     match lang() {
         Lang::Ko => "창 닫기",
         Lang::En => "Close Window",
+    }
+}
+
+pub fn remote_panic_stop_register_failed() -> &'static str {
+    match lang() {
+        Lang::Ko => "Ctrl+Alt+Shift+F12 를 다른 프로그램이 쓰고 있어 원격 접속 긴급 끊기 단축키를 등록하지 못했습니다 — 원격 패널의 [끊기]를 쓰세요",
+        Lang::En => "Could not register the remote session emergency disconnect shortcut — another program is using Ctrl+Alt+Shift+F12. Use [Disconnect] in the remote panel.",
+    }
+}
+
+pub fn remote_host_file_audit_read_failed(path: impl Display, e: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("파일 기록을 읽지 못했습니다({path}): {e}"),
+        Lang::En => format!("Could not read the file history ({path}): {e}"),
     }
 }

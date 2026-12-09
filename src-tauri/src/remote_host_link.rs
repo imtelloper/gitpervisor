@@ -15,8 +15,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gpv_remote_core::file_audit_lines::{file_audit_tail, FileAuditEntry, FILE_AUDIT_FILE_NAME};
 use gpv_remote_core::host_control_messages::{
-    GuiToHostNetMessage, HostControlFailure, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteHostAddress,
+    GuiToHostNetMessage, HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteHostAddress,
     RemoteHostApprovalRequest, RemoteHostConfig, DEFAULT_HOST_RELAY_URLS, RemoteHostListenFailure, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
 };
 use gpv_remote_core::local_frame::{
@@ -496,6 +497,7 @@ fn read_host_net_stdout(
         }
     }
     reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).close();
+    note_remote_host_session(None);
     // 죽은 net 의 승인 창·세션 표시가 화면에 남지 않게 한다
     emit_remote_host_event(&app, REMOTE_HOST_APPROVAL_EVENT, None::<RemoteHostApprovalRequest>);
     emit_remote_host_event(&app, REMOTE_HOST_SESSION_EVENT, None::<RemoteHostSession>);
@@ -509,10 +511,28 @@ fn dispatch_host_net_message(app: &AppHandle, reply_waiters: &Mutex<HostNetReply
             }
         }
         HostNetToGuiMessage::ApprovalChanged { request } => emit_remote_host_event(app, REMOTE_HOST_APPROVAL_EVENT, request),
-        HostNetToGuiMessage::SessionChanged { session } => emit_remote_host_event(app, REMOTE_HOST_SESSION_EVENT, session),
-        HostNetToGuiMessage::StatusChanged { status } => emit_remote_host_event(app, REMOTE_HOST_STATUS_EVENT, remote_host_status_for_ui(status)),
+        HostNetToGuiMessage::SessionChanged { session } => {
+            note_remote_host_session(session.clone());
+            emit_remote_host_event(app, REMOTE_HOST_SESSION_EVENT, session);
+        }
+        HostNetToGuiMessage::StatusChanged { status } => {
+            note_remote_host_session(status.session.clone());
+            emit_remote_host_event(app, REMOTE_HOST_STATUS_EVENT, remote_host_status_for_ui(status));
+        }
         HostNetToGuiMessage::Unknown => log::warn!("[remote] host net sent an event type this app does not know"),
     }
+}
+
+/// 호스트 net 이 마지막으로 알린 수신 세션. 긴급 중지 단축키와 메인 창 닫기 확인이 읽는다 — 둘 다 메인 스레드에서 돌아
+/// net 에 묻고 기다릴 수 없다(조회 기한 6초). net 이 사라지면(링크가 닫히면) None 이다.
+static REMOTE_HOST_SESSION_NOW: Mutex<Option<RemoteHostSession>> = Mutex::new(None);
+
+fn note_remote_host_session(session: Option<RemoteHostSession>) {
+    *REMOTE_HOST_SESSION_NOW.lock().unwrap_or_else(|e| e.into_inner()) = session;
+}
+
+pub(crate) fn remote_host_session_now() -> Option<RemoteHostSession> {
+    REMOTE_HOST_SESSION_NOW.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn emit_remote_host_event<T: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
@@ -622,7 +642,7 @@ fn host_reply_before_first_enable(request: &HostControlRequest) -> Option<HostCo
                 error: None,
             },
         }),
-        HostControlRequest::ConfigGet => Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect() } }),
+        HostControlRequest::ConfigGet => Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect(), idle_disconnect_minutes: 0 } }),
         HostControlRequest::Address => Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } }),
         HostControlRequest::Peers => Some(HostControlReply::Peers { peers: Vec::new() }),
         HostControlRequest::AuditTail { .. } => Some(HostControlReply::Audit { entries: Vec::new() }),
@@ -632,7 +652,21 @@ fn host_reply_before_first_enable(request: &HostControlRequest) -> Option<HostCo
         | HostControlRequest::PeerRemove { .. }
         | HostControlRequest::SessionDecide { .. }
         | HostControlRequest::SessionStop { .. }
+        | HostControlRequest::SessionDowngrade { .. }
         | HostControlRequest::Unknown => None,
+    }
+}
+
+/// 지금 세션을 보기 전용으로 낮춘다(session-7). net 은 언제나 `Done` 으로 답한다(다른 세션 · 이미 보기 전용이면 no-op) —
+/// 거절은 이 요청을 모르는 net 의 `Unsupported` 뿐이다. 올리는 커맨드는 일부러 없다.
+#[tauri::command(async)]
+pub fn remote_host_session_downgrade(app: AppHandle, session_id: String) -> Result<(), IpcError> {
+    match host_net_request(&app, HostControlRequest::SessionDowngrade { session_id })? {
+        Ok(HostControlReply::Done) => Ok(()),
+        Err(HostControlFailure { code: HostControlFailureCode::Unsupported, .. }) => {
+            Err(IpcError::new(ErrorCode::Unsupported, text_remote::remote_host_request_unsupported().to_string()))
+        }
+        Ok(_) | Err(_) => Err(IpcError::new(ErrorCode::Network, text_remote::remote_host_net_unexpected_reply("SessionDowngrade"))),
     }
 }
 
@@ -785,6 +819,22 @@ pub(crate) fn host_net_shutdown() {
         Ok(None) => log::warn!("[remote] host net was still running {}ms after stdin EOF — killed", HOST_NET_EXIT_GRACE.as_millis()),
         Err(e) => log::warn!("[remote] could not reap host net (pid {}): {e}", process.id()),
     }
+}
+
+/// 호스트 GUI 의 "파일 기록" — `file-audit.log` 최근 줄(최신이 먼저), 읽기만 한다. 접속 기록과 달리 net 을 거치지 않는다: 같은
+/// 상태 폴더의 파일이고, net 이 꺼져 있어도 지난 기록은 보여야 한다. 서비스 모드(M2)가 상태 폴더를 옮기면 이 경로도 따라가야 한다.
+#[tauri::command(async)]
+pub fn remote_host_file_audit_tail(app: AppHandle, limit: u32) -> Result<Vec<FileAuditEntry>, IpcError> {
+    let current = host_net_state_dir(&app)?.join(FILE_AUDIT_FILE_NAME);
+    // net 의 회전 규칙(host_audit.rs `rotated_audit_path`) — 한 세대 `.1`
+    let rotated = current.with_file_name(format!("{FILE_AUDIT_FILE_NAME}.1"));
+    let read = |path: &Path| match std::fs::read(path) {
+        // 쓰는 도중 잘린 마지막 줄이 UTF-8 중간에서 끊겼을 수 있다 — 그 줄만 파싱에서 빠지고 나머지는 보인다
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(IpcError::new(ErrorCode::Io, text_remote::remote_host_file_audit_read_failed(path.display(), e))),
+    };
+    Ok(file_audit_tail(&read(&current)?, &read(&rotated)?, limit as usize))
 }
 
 #[cfg(test)]
@@ -941,7 +991,7 @@ mod tests {
         assert_eq!(status.relay, RemoteRelayState::NotConfigured);
         assert_eq!((status.session, status.pending_approval, status.error), (None, None, None));
         // 응답 변형이 요청과 맞아야 커맨드가 받는다
-        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect() } }));
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect(), idle_disconnect_minutes: 0 } }));
         assert_eq!(
             host_reply_before_first_enable(&HostControlRequest::Address),
             Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } })
@@ -952,12 +1002,13 @@ mod tests {
         // 바꾸는 요청은 여기서 답하지 않는다 — net 이 받아 host.json 에 남겨야 한다
         let viewer_id = || "gpv-rv1:AA".to_string();
         for change in [
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: None } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None } },
             HostControlRequest::PeerAdd { viewer_id: viewer_id(), name: "desk".into(), allow_control: true },
             HostControlRequest::PeerUpdate { viewer_id: viewer_id(), name: "desk".into(), allow_control: false, auto_approve: false },
             HostControlRequest::PeerRemove { viewer_id: viewer_id() },
             HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject, remember: false },
             HostControlRequest::SessionStop { session_id: "s1".into() },
+            HostControlRequest::SessionDowngrade { session_id: "s1".into() },
             HostControlRequest::Unknown,
         ] {
             assert_eq!(host_reply_before_first_enable(&change), None, "{change:?}");
@@ -966,7 +1017,7 @@ mod tests {
 
     #[test]
     fn turning_reception_off_is_written_to_host_json_when_the_host_net_cannot_answer() {
-        let config_set = |enabled, relay_urls| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled, relay_urls } };
+        let config_set = |enabled, relay_urls| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled, relay_urls } };
         assert!(request_only_turns_reception_off(&config_set(Some(false), None)));
         // 켜기 · 릴레이 변경이 섞인 요청은 올리는 변경이다 — net 없이 GUI 가 대신 쓰지 않는다
         for elevating in [config_set(Some(true), None), config_set(None, Some(vec![])), config_set(Some(false), Some(vec![])), HostControlRequest::Status] {

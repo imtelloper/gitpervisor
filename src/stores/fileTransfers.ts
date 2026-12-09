@@ -53,7 +53,7 @@ interface FileTransfersState {
   enqueue: (direction: FmTransferDirection, items: FmTransferItem[], destDir: string) => void;
   enqueueZip: (dir: string, names: string[], zipName: string) => void;
   cancel: (id: string) => void;
-  answerConflict: (id: string, answer: FmConflictAnswer, applyToRest: boolean) => void;
+  answerConflict: (id: string, answer: FmConflictAnswer, applyToRest: boolean, skipIdentical: boolean) => void;
   clearEnded: () => void;
 }
 
@@ -84,9 +84,9 @@ export const useFileTransfers = create<FileTransfersState>((set, get) => ({
       });
     }
   },
-  answerConflict: (id, answer, applyToRest) => {
+  answerConflict: (id, answer, applyToRest, skipIdentical) => {
     patchJob(id, { conflict: null });
-    ipc.fmTransferAnswer(id, answer, applyToRest).catch((e) => {
+    ipc.fmTransferAnswer(id, answer, applyToRest, skipIdentical).catch((e) => {
       console.warn(`[file-manager] 충돌 답 전달 실패 — ${id}:`, e);
     });
   },

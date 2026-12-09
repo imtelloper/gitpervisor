@@ -5,14 +5,13 @@
 //! 연결이라 부를 것이 없다: 접속은 뷰어 창의 탭이 쥐고, 파일 창은 요청마다 그 탭의 지금 접속을 찾는다(remote_viewer_link.rs 의
 //! `viewer_file_rpc_begin`). 탭이 끊긴 동안의 요청은 "원격 세션이 끝났습니다"이고, 그 탭이 다시 접속하면 같은 창이 다시 쓴다.
 
-use std::collections::HashSet;
 use std::fmt;
 
 use gpv_remote_core::file_wire::{FilePathStyle, FileRpcOk, FileRpcOp, FileRpcReply, FileWireEntry, FileWireEntryKind, FileWireError, FileWireErrorCode};
 use gpv_remote_core::local_frame::{FileTransferResult, GuiToViewerNetMessage};
 use tokio_util::sync::CancellationToken;
 
-use super::transfer_plan::{fm_remote_join, fm_remote_name, fm_remote_parent, FmWalkKind, FM_WALK_MAX_ENTRIES};
+use super::transfer_plan::{fm_remote_join, fm_remote_name, fm_remote_parent, FmDestStat, FmWalkKind, FM_WALK_MAX_ENTRIES};
 use super::{FileManagerRemote, FmEntry, FmEntryKind, FmPathStyle, FmRemoteConn, FmRemoteInfo};
 use crate::commands::validate_new_name;
 use crate::error::{ErrorCode, IpcError};
@@ -118,6 +117,12 @@ fn fm_rd_walk_kind_of(kind: FileWireEntryKind, size: u64, mtime_ms: Option<i64>)
         FileWireEntryKind::File | FileWireEntryKind::Symlink => FmWalkKind::File { bytes: size, mtime_secs: mtime_ms.map(|ms| ms.div_euclid(1000)), mode: None },
         FileWireEntryKind::Other | FileWireEntryKind::Unknown => FmWalkKind::Skip,
     }
+}
+
+/// 호스트 목록은 링크를 따라가지 않는다 — 링크는 파일이 아니다(같은 파일로 보지 않는다).
+fn fm_rd_dest_stat(entry: FileWireEntry) -> (String, FmDestStat) {
+    let stat = FmDestStat { is_file: entry.kind == FileWireEntryKind::File, bytes: entry.size, mtime_secs: entry.mtime_ms.map(|ms| ms.div_euclid(1000)) };
+    (entry.name, stat)
 }
 
 /// `fm_remote_open(RemoteDesktop)` — 묻는 것은 없다(승인은 화면 세션이 이미 받았다). 그 탭의 접속이 살아 있고 호스트가 파일을 허락했을 때만.
@@ -299,8 +304,10 @@ impl FmRdRemote {
         }
     }
 
-    pub(crate) async fn fm_rd_names_in(&self, dir: &str) -> Result<HashSet<String>, FmRdFailure> {
-        Ok(self.fm_rd_list_all(dir).await?.into_iter().map(|entry| entry.name).collect())
+    /// 받는 폴더의 항목 `(이름, 종류 · 크기 · 수정 시각)` — 올리기의 충돌 확인(transfer_run.rs `fm_dest_dir`). 목록에 이미 크기 · 수정
+    /// 시각이 있어 와이어는 그대로다.
+    pub(crate) async fn fm_rd_dest_listing(&self, dir: &str) -> Result<Vec<(String, FmDestStat)>, FmRdFailure> {
+        Ok(self.fm_rd_list_all(dir).await?.into_iter().map(fm_rd_dest_stat).collect())
     }
 
     /// 폴더끼리는 합친다(file-manager 설계 §5-3) — 이미 있는 폴더면 성공이다.

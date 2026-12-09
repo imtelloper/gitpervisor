@@ -64,6 +64,56 @@ export function remotePointerToNormalized(
   return { x: toUnit(fx), y: toUnit(fy), inside: fx >= 0 && fx < 1 && fy >= 0 && fy < 1 };
 }
 
+/**
+ * 화면(client) 좌표 → 원격 0~65535. `canvasBox` 는 canvas 의 getBoundingClientRect 다 — 맞춤 모드가 무엇이든 이 하나로 된다:
+ * 2D 창에 맞춤은 canvas 가 상자를 채우고 영상이 그 안에 object-contain 이고, WebGL 창에 맞춤 · 배율은 canvas 자체가 영상의
+ * 사각형이다(배율에서 스크롤하면 left · top 이 음수가 되고 폭이 창보다 크다). 영상 크기를 모르면 null.
+ */
+export function remotePointerFromClient(
+  clientX: number,
+  clientY: number,
+  canvasBox: { left: number; top: number; width: number; height: number },
+  videoSize: { width: number; height: number },
+): { x: number; y: number; inside: boolean } | null {
+  const rect = remoteVideoRectInBox(canvasBox.width, canvasBox.height, videoSize.width, videoSize.height);
+  return rect ? remotePointerToNormalized(clientX - canvasBox.left, clientY - canvasBox.top, rect) : null;
+}
+
+/** 포인터 이벤트의 수식키 플래그와 짝지을 물리 키 — 보정으로 누를 때는 왼쪽 키를 쓴다. */
+const REMOTE_MODIFIER_CODES = {
+  ctrl: ["ControlLeft", "ControlRight"],
+  shift: ["ShiftLeft", "ShiftRight"],
+  alt: ["AltLeft", "AltRight"],
+} as const;
+export type RemoteModifier = keyof typeof REMOTE_MODIFIER_CODES;
+
+export function remoteKeyCodeIsModifier(code: string): boolean {
+  return Object.values(REMOTE_MODIFIER_CODES).some((codes) => (codes as readonly string[]).includes(code));
+}
+
+/**
+ * 포인터 이벤트가 "수식키가 눌려 있다"고 하는데 이 창이 그 키의 누름을 보낸 적이 없을 때(포커스가 오기 전에 누른 Shift ·
+ * 핀치 줌 — Chromium 은 Ctrl 키 없이 ctrlKey 가 붙은 wheel 을 준다) 그 이벤트를 [누름, 이벤트, 뗌]으로 감쌀 키 이벤트.
+ * 같은 묶음에서 짝을 지어 원격에 수식키가 눌린 채 남지 않는다. 반대 방향(보냈는데 플래그가 없다)은 고치지 않는다 — 놓친 keyup 은
+ * blur 의 전부 떼기가 맡는다.
+ */
+export function remoteModifierWrap(
+  flags: { ctrlKey: boolean; shiftKey: boolean; altKey: boolean },
+  heldCodes: ReadonlySet<string>,
+  modifiers: readonly RemoteModifier[],
+): { before: RemoteInputEvent[]; after: RemoteInputEvent[] } {
+  const before: RemoteInputEvent[] = [];
+  const after: RemoteInputEvent[] = [];
+  for (const modifier of modifiers) {
+    const on = modifier === "ctrl" ? flags.ctrlKey : modifier === "shift" ? flags.shiftKey : flags.altKey;
+    const codes = REMOTE_MODIFIER_CODES[modifier];
+    if (!on || codes.some((code) => heldCodes.has(code))) continue;
+    before.push({ t: "key", code: codes[0], down: true, repeat: false });
+    after.unshift({ t: "key", code: codes[0], down: false, repeat: false });
+  }
+  return { before, after };
+}
+
 export interface RemoteWheelRemainder {
   x: number;
   y: number;
@@ -146,6 +196,8 @@ export function attachRemoteInputCapture(
 ): () => void {
   const queue: RemoteInputEvent[] = [];
   const heldButtons = new Set<number>();
+  // 이 창이 누름을 보내고 아직 뗌을 보내지 않은 수식키(remoteModifierWrap 이 본다).
+  const heldModifierCodes = new Set<string>();
   let wheelRemainder: RemoteWheelRemainder = { x: 0, y: 0 };
   let releasePending = false;
   let frameRequest = 0;
@@ -160,6 +212,7 @@ export function attachRemoteInputCapture(
   const dropUnsentAndRelease = () => {
     queue.length = 0;
     heldButtons.clear();
+    heldModifierCodes.clear();
     wheelRemainder = { x: 0, y: 0 };
     releasePending = true;
   };
@@ -222,12 +275,20 @@ export function attachRemoteInputCapture(
     scheduleSend();
   };
 
+  // 수식키 보정으로 감싼 것은 한꺼번에 넣고 나서 보낸다 — 하나씩 넣으면 첫 키가 혼자 먼저 나가 짝이 다른 묶음으로 갈라진다.
+  const enqueueWrapped = (wrap: { before: RemoteInputEvent[]; after: RemoteInputEvent[] }, events: RemoteInputEvent[]) => {
+    if (wrap.before.length === 0) {
+      for (const event of events) enqueue(event);
+      return;
+    }
+    for (const event of [...wrap.before, ...events, ...wrap.after]) appendRemoteInputEvent(queue, event);
+    sendNext();
+    scheduleSend();
+  };
+
   const pointerAt = (e: MouseEvent) => {
     const size = hooks.videoSize();
-    if (!size) return null;
-    const box = canvas.getBoundingClientRect();
-    const rect = remoteVideoRectInBox(box.width, box.height, size.width, size.height);
-    return rect ? remotePointerToNormalized(e.clientX - box.left, e.clientY - box.top, rect) : null;
+    return size ? remotePointerFromClient(e.clientX, e.clientY, canvas.getBoundingClientRect(), size) : null;
   };
 
   const onKey = (e: KeyboardEvent) => {
@@ -237,6 +298,10 @@ export function attachRemoteInputCapture(
     e.preventDefault();
     if (!remoteKeyCodeIsSendable(e.code)) return;
     const down = e.type === "keydown";
+    if (remoteKeyCodeIsModifier(e.code)) {
+      if (down) heldModifierCodes.add(e.code);
+      else heldModifierCodes.delete(e.code);
+    }
     if (down && !e.repeat) hooks.onUserInput(performance.now());
     enqueue({ t: "key", code: e.code, down, repeat: down && e.repeat });
   };
@@ -249,8 +314,10 @@ export function attachRemoteInputCapture(
     if (!at || !at.inside || e.button < 0 || e.button >= REMOTE_MOUSE_BUTTON_COUNT) return;
     heldButtons.add(e.button);
     hooks.onUserInput(performance.now());
-    enqueue({ t: "move", x: at.x, y: at.y });
-    enqueue({ t: "button", n: e.button, down: true });
+    enqueueWrapped(remoteModifierWrap(e, heldModifierCodes, ["shift", "ctrl", "alt"]), [
+      { t: "move", x: at.x, y: at.y },
+      { t: "button", n: e.button, down: true },
+    ]);
   };
 
   // 이동과 버튼 떼기는 window 에서 듣는다 — 누른 채 canvas 밖으로 끌고 나가도 끝까지 따라가야 한다.
@@ -279,7 +346,8 @@ export function attachRemoteInputCapture(
     wheelRemainder = wheel.remainder;
     if (wheel.dx === 0 && wheel.dy === 0) return;
     hooks.onUserInput(performance.now());
-    enqueue({ t: "wheel", dx: wheel.dx, dy: wheel.dy });
+    // 핀치 줌 · 포커스 전에 누른 Ctrl 만 — Shift+휠은 브라우저가 이미 가로 휠(deltaX)로 바꿔 준 경우가 있어 감싸지 않는다.
+    enqueueWrapped(remoteModifierWrap(e, heldModifierCodes, ["ctrl"]), [{ t: "wheel", dx: wheel.dx, dy: wheel.dy }]);
   };
 
   // 포커스가 canvas 를 떠나면(창 blur · 최소화 · 툴바 클릭) 그 뒤의 keyup 은 여기로 오지 않는다 — 호스트에서 전부 뗀다.

@@ -103,6 +103,8 @@ pub enum RemoteSessionEndReason {
     /// 호스트의 세션 배너를 올리지 못했거나, 숨겨지고 가려진 것을 되돌리지 못해 도우미가 끊었다(§5.4 배너 감시).
     /// 2026-12-01 배너를 없애 이제 만드는 곳이 없다 — 옛 호스트가 보낼 수 있어 뷰어가 읽도록 남긴다.
     BannerLost,
+    /// 제어 세션에 입력이 호스트 설정(`idleDisconnectMinutes`)만큼 없어 호스트가 끊었다. 옛 뷰어는 `Unknown`(일반 "끊김" 문구)으로 읽는다.
+    Idle,
     #[serde(other)]
     Unknown,
 }
@@ -287,6 +289,10 @@ pub enum HostToViewerMessage {
         /// 이 필드 전의 호스트는 싣지 않는다 — false.
         #[serde(default)]
         files: bool,
+        /// 승인 창 없이 선 세션이다(호스트가 이 기기를 바로 접속으로 둠) — 뷰어가 망 단절 뒤 스스로 다시 붙어도 되는 근거
+        /// (session-2). 이 필드 전의 호스트는 싣지 않는다 — false = 자동 재접속 없음. false 면 싣지 않는다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_approved: bool,
     },
     HostNotice(RemoteHostNotice),
     /// 세션 도중 호스트의 모니터 구성이 바뀌었다(§11.3) — `HelloAck.displays` 를 갈아 끼운다. 이 메시지 전의 뷰어는 `Unknown` 으로
@@ -311,6 +317,11 @@ pub enum HostToViewerMessage {
     ClipboardText {
         text: Redacted<String>,
     },
+    /// 호스트가 세션 도중 권한을 낮췄다(session-7 — 지금은 `View` 로만, 올리는 변경은 없다). 호스트는 이 메시지 전부터 입력 · 클립보드 ·
+    /// 파일을 이미 버린다 — 이 메시지 전의 뷰어는 `Unknown` 으로 읽어 버리고 툴바만 옛 권한을 보인다(안전은 호스트 쪽이 진다).
+    PermissionChanged {
+        permission: RemotePermission,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -325,6 +336,10 @@ pub struct RemoteVideoStreamHeader {
     pub height: u32,
     pub fps: u32,
     pub rung: u8,
+    /// 이 실행이 단 0 의 직결 최고 상한(`CaptureStart.boost`)으로 떴다 — 뷰어 통계 줄에 보인다(session-15). 이 필드 전의 호스트는
+    /// 싣지 않고(false) 옛 뷰어는 모르는 필드로 버린다. false 면 이 필드 전과 JSON 이 같다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boost: bool,
     /// FLV 첫 영상 태그에서 꺼낸 avcC 그대로(base64).
     pub avcc: String,
 }
@@ -490,6 +505,7 @@ mod tests {
             displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true }],
             notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::PinFailuresSinceLastSession, detail: Some("3".into()) }],
             files: true,
+            auto_approved: false,
         };
         let json = String::from_utf8(encode_control_frame(&ack).unwrap()[4..].to_vec()).unwrap();
         assert_eq!(
@@ -510,6 +526,17 @@ mod tests {
         // 뷰어 창(TS)이 이 글자로 가른다 — 옛 뷰어는 모르는 종류로 읽는다
         let moved = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::DisplayMoved, detail: None });
         assert_eq!(&encode_control_frame(&moved).unwrap()[4..], br#"{"type":"HostNotice","kind":"displayMoved"}"#);
+        // 유휴 끊김 — 뷰어 창(TS)이 "idle" 로 가른다. 이 사유 전의 뷰어는 모르는 사유(Unknown)로 읽고 세션은 그대로 끝난다
+        let idle_bye = HostToViewerMessage::Bye { reason: RemoteSessionEndReason::Idle };
+        assert_eq!(&encode_control_frame(&idle_bye).unwrap()[4..], br#"{"type":"Bye","reason":"idle"}"#);
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum ReasonBeforeIdle {
+            HostStopped,
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(serde_json::from_str::<ReasonBeforeIdle>(r#""idle""#).unwrap(), ReasonBeforeIdle::Unknown);
     }
 
     #[test]
@@ -539,6 +566,25 @@ mod tests {
     }
 
     #[test]
+    fn a_permission_change_round_trips_and_old_viewers_drop_it() {
+        let changed = HostToViewerMessage::PermissionChanged { permission: RemotePermission::View };
+        let frame = encode_control_frame(&changed).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"PermissionChanged","permission":"view"}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), changed);
+        // 이 메시지 전의 뷰어(tag = "type" + Unknown 인 같은 모양)는 모르는 값으로 버린다 — 세션은 그대로다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type")]
+        enum ViewerBeforePermissionChange {
+            Ping {
+                nonce: u32,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(decode_control_frame_body::<ViewerBeforePermissionChange>(&frame[4..]).unwrap(), ViewerBeforePermissionChange::Unknown);
+    }
+
+    #[test]
     fn clipboard_text_must_be_non_empty_within_the_limit_and_fit_a_control_frame_once_escaped() {
         assert!(clipboard_text_is_sendable("a"));
         assert!(!clipboard_text_is_sendable(""));
@@ -559,7 +605,12 @@ mod tests {
         let old_hello: ViewerToHostMessage = decode_control_frame_body(br#"{"type":"Hello","minor":0,"want":"control","maxWidth":3840,"maxHeight":2160}"#).unwrap();
         assert_eq!(old_hello, ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: false });
         let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[]}"#).unwrap();
-        assert!(matches!(old_ack, HostToViewerMessage::HelloAck { files: false, .. }));
+        assert!(matches!(old_ack, HostToViewerMessage::HelloAck { files: false, auto_approved: false, .. }));
+        // 바로 접속 세션만 싣는다 — 실은 값은 그대로 돌아온다
+        let auto = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: true };
+        let frame = encode_control_frame(&auto).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[],"files":true,"autoApproved":true}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), auto);
         let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: true };
         let frame = encode_control_frame(&hello).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":true}"#);
@@ -592,9 +643,18 @@ mod tests {
             height: 2160,
             fps: 60,
             rung: 0,
+            boost: false,
             avcc: RemoteVideoStreamHeader::encode_avcc(&[1, 0x64, 0, 0x0b]),
         };
         assert_eq!(header.avcc_bytes().unwrap(), vec![1, 0x64, 0, 0x0b]);
+        // boost 는 켜졌을 때만 싣는다 — 꺼진 머리는 이 필드 전과 같은 JSON 이고, 이 필드 전의 호스트가 보낸 머리는 false 로 읽힌다
+        let plain = String::from_utf8(encode_control_frame(&header).unwrap()[4..].to_vec()).unwrap();
+        assert!(!plain.contains("boost"), "{plain}");
+        assert_eq!(decode_control_frame_body::<RemoteVideoStreamHeader>(plain.as_bytes()).unwrap(), header);
+        let boosted = RemoteVideoStreamHeader { boost: true, ..header.clone() };
+        let json = String::from_utf8(encode_control_frame(&boosted).unwrap()[4..].to_vec()).unwrap();
+        assert!(json.contains(r#""rung":0,"boost":true,"avcc""#), "{json}");
+        assert_eq!(decode_control_frame_body::<RemoteVideoStreamHeader>(json.as_bytes()).unwrap(), boosted);
         // 뷰어가 8192 를 선언해도 절대 상한(7680)이 이긴다
         assert!(!header.fits_viewer_limit(8192, 8192));
         assert!(RemoteVideoStreamHeader { width: 3840, ..header.clone() }.fits_viewer_limit(VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT));

@@ -210,6 +210,9 @@ pub enum GuiToViewerNetMessage {
     Pause,
     Resume,
     SelectDisplay { display_id: u32 },
+    /// 창이 마지막으로 **그린** 프레임과 그때의 디코드 대기 수(B-4 video-2) — 뷰어 net 의 `VideoAck` 재료. GUI 가 그린 것이 나아갈 때만,
+    /// 250ms 에 한 번 보낸다.
+    VideoDrawn { run_id: u32, ts_ms: u32, decode_queue: u32 },
     Stop,
     /// 뷰어 창이 포커스를 가진 동안의 로컬 클립보드 텍스트(§7.7) — 보내는 탭 · 때는 GUI 가 정한다.
     ClipboardText { text: Redacted<String> },
@@ -241,6 +244,9 @@ pub enum RemoteViewerLinkState {
         notices: Vec<RemoteHostNotice>,
         #[serde(default)]
         files: bool,
+        /// `HelloAck.auto_approved` — 창이 망 단절 뒤 스스로 다시 접속할지의 근거(session-2).
+        #[serde(default)]
+        auto_approved: bool,
     },
     Disconnected { reason: RemoteViewerDisconnectReason },
 }
@@ -267,6 +273,9 @@ pub enum RemoteViewerDisconnectReason {
 pub enum ViewerNetToGuiMessage {
     State { state: RemoteViewerLinkState },
     Path { path: RemoteConnectionPath, rtt_ms: u32 },
+    /// 뷰어가 Ping 으로 잰 링크 상태(`link_health`). 바뀔 때 + RTT 갱신은 2초마다. `rtt_ms` = 앱 수준 왕복(불안정이면 None).
+    /// 호스트가 Pong 을 한 번도 안 보냈으면(옛 호스트) 오지 않는다. 표시일 뿐 세션을 끊지 않는다.
+    LinkHealth { rtt_ms: Option<u32>, unstable: bool },
     VideoHeader(RemoteVideoStreamHeader),
     Notice(RemoteHostNotice),
     /// 세션 도중 바뀐 호스트의 디스플레이 목록과 잡던 디스플레이의 새 번호(`HostToViewerMessage::Displays` 그대로 — §11.3).
@@ -278,6 +287,9 @@ pub enum ViewerNetToGuiMessage {
     /// 호스트의 클립보드 텍스트(`HostToViewerMessage::ClipboardText` 그대로, §7.7). GUI 의 Rust 가 받아 로컬 클립보드에 넣는다 —
     /// 뷰어 창으로는 넘기지 않는다.
     ClipboardText { text: Redacted<String> },
+    /// 호스트가 세션 도중 보기 전용으로 낮췄다(`HostToViewerMessage::PermissionChanged` — 뷰어 net 은 낮추는 것만 넘긴다). 뷰어 net 은
+    /// 이것을 보내기 전에 입력 · 클립보드 · 파일 요청을 이미 막았다.
+    PermissionChanged { permission: RemotePermission },
     /// `GuiToViewerNetMessage::FileRpc` 의 답. 호스트가 준 문구(`err.message`)와 이름은 뷰어 net 이 상한으로 거른 뒤다.
     FileRpcReply { id: u32, reply: FileRpcReply },
     /// 전송 하나당 초당 10건 이하.
@@ -373,18 +385,32 @@ mod tests {
         assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&encode_local_json_frame(&to_gui).unwrap()[5..]), Ok(to_gui));
         let exited = AgentToNetMessage::CaptureExited { code: None };
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&encode_local_json_frame(&exited).unwrap()[5..]), Ok(exited));
-        let connected = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: true } };
+        let connected = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: true, auto_approved: true } };
         let json = String::from_utf8(encode_local_json_frame(&connected).unwrap()[5..].to_vec()).unwrap();
-        assert_eq!(json, r#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[],"files":true}}"#);
-        // 파일 필드 전의 뷰어 net
+        assert_eq!(json, r#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[],"files":true,"autoApproved":true}}"#);
+        // 파일 · 바로 접속 필드 전의 뷰어 net
         assert!(matches!(
             decode_local_json_body::<ViewerNetToGuiMessage>(br#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[]}}"#),
-            Ok(ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { files: false, .. } })
+            Ok(ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { files: false, auto_approved: false, .. } })
         ));
         let ended = AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::CaptureFailed };
         let frame = encode_local_json_frame(&ended).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"SessionEnded","locked":true,"reason":"captureFailed"}"#);
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frame[5..]), Ok(ended));
+    }
+
+    #[test]
+    fn link_health_keeps_its_json_shape() {
+        // `src/lib/ipc.ts` 의 ViewerNetToGuiMessage 가 이 모양을 읽는다
+        let shapes = [
+            (ViewerNetToGuiMessage::LinkHealth { rtt_ms: Some(42), unstable: false }, r#"{"type":"LinkHealth","rttMs":42,"unstable":false}"#),
+            (ViewerNetToGuiMessage::LinkHealth { rtt_ms: None, unstable: true }, r#"{"type":"LinkHealth","rttMs":null,"unstable":true}"#),
+        ];
+        for (message, expected) in shapes {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[5..]).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&frame[5..]), Ok(message));
+        }
     }
 
     #[test]

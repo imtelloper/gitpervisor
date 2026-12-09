@@ -158,11 +158,14 @@ export function FileConflictDialog() {
   const job = useFileTransfers((s) => s.jobs.find((j) => j.conflict !== null));
   const answerConflict = useFileTransfers((s) => s.answerConflict);
   const [applyToRest, setApplyToRest] = useState(false);
+  // 기본은 꺼짐 — 크기 · 수정 시각만 보고 건너뛰므로 고를 때만 건다.
+  const [skipIdentical, setSkipIdentical] = useState(false);
   if (!job || job.conflict === null) return null;
 
   const answer = (a: FmConflictAnswer) => {
-    answerConflict(job.id, a, applyToRest);
+    answerConflict(job.id, a, applyToRest, skipIdentical);
     setApplyToRest(false);
+    setSkipIdentical(false);
   };
   const btn = "rounded border border-edge px-3 py-1.5 text-[13px] text-fg-muted hover:bg-raised hover:text-fg";
 
@@ -175,6 +178,11 @@ export function FileConflictDialog() {
           <input type="checkbox" checked={applyToRest} onChange={(e) => setApplyToRest(e.target.checked)} />
           {t.applyToRest}
         </label>
+        <label className="mt-1.5 flex items-center gap-2 text-[12px] text-fg-muted">
+          <input type="checkbox" checked={skipIdentical} onChange={(e) => setSkipIdentical(e.target.checked)} />
+          {t.skipIdentical}
+        </label>
+        <div className="mt-0.5 pl-5 text-[11px] leading-4 text-fg-dim">{t.skipIdenticalHint}</div>
         <div className="mt-4 flex justify-end gap-2">
           <button autoFocus onClick={() => answer("overwrite")} className="rounded bg-accent px-3 py-1.5 text-[13px] font-medium text-on-accent hover:bg-accent-hover">
             {t.overwrite}

@@ -9,7 +9,7 @@
 use gpv_remote_core::host_address::{decode_viewer_id, encode_viewer_id, validate_relay_url, validate_relay_urls, ENDPOINT_ID_BYTES};
 use gpv_remote_core::host_control_messages::{
     HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, RemoteApprovalDecision, RemoteAuditEvent, RemoteHostApprovalRequest, RemoteHostPeer,
-    RemoteHostSession,
+    RemoteHostSession, IDLE_DISCONNECT_MINUTES_MAX,
 };
 use gpv_remote_core::peer_text::sanitize_peer_text;
 use gpv_remote_core::redacted::Redacted;
@@ -114,6 +114,8 @@ struct HostPendingApproval {
 struct HostLiveSession {
     conn_serial: u64,
     info: RemoteHostSession,
+    /// 제어로 승인된 세션 — 도중에 보기 전용으로 낮춰도(`info.permission` 이 `View`) 끝난 뒤 10분 잠금은 남는다.
+    started_with_control: bool,
 }
 
 struct HostApprovalCooldown {
@@ -249,7 +251,7 @@ impl HostPolicy {
         let (viewer_id, name) = (record.peer.viewer_id.clone(), record.peer.name.clone());
         self.approval_cooldowns.retain(|cooldown| cooldown.viewer_id != viewer_id);
         let session = RemoteHostSession { session_id: self.next_id('s'), viewer_id, name, permission, started_at_ms: now_ms, path: None };
-        self.session = Some(HostLiveSession { conn_serial, info: session.clone() });
+        self.session = Some(HostLiveSession { conn_serial, info: session.clone(), started_with_control: permission == RemotePermission::Control });
         session
     }
 
@@ -280,7 +282,7 @@ impl HostPolicy {
             return HostConnectionEnd::ApprovalWithdrawn;
         }
         let Some(live) = self.session.take_if(|live| live.conn_serial == conn_serial) else { return HostConnectionEnd::Untracked };
-        if live.info.permission == RemotePermission::Control {
+        if live.started_with_control {
             self.control_session_ended_at_ms = Some(now_ms);
         }
         HostConnectionEnd::SessionEnded(live.info)
@@ -301,6 +303,14 @@ impl HostPolicy {
     }
 
     /// 경로가 바뀌었으면 갱신된 세션을 돌려준다.
+    /// 지금 세션을 보기 전용으로 낮춘다(session-7, §5.7 내리는 변경 — 잠금을 보지 않는다). id 가 다르거나(늦은 클릭) 이미 보기
+    /// 전용이면 None. 돌려주는 것은 그 연결과 갱신된 세션 — 실제로 입력 · 클립보드 · 파일을 막는 것은 그 연결 태스크다.
+    pub fn downgrade_session(&mut self, session_id: &str) -> Option<(u64, RemoteHostSession)> {
+        let live = self.session.as_mut().filter(|live| live.info.session_id == session_id && live.info.permission == RemotePermission::Control)?;
+        live.info.permission = RemotePermission::View;
+        Some((live.conn_serial, live.info.clone()))
+    }
+
     pub fn note_session_path(&mut self, conn_serial: u64, path: RemoteConnectionPath) -> Option<RemoteHostSession> {
         let live = self.session.as_mut().filter(|live| live.conn_serial == conn_serial && live.info.path != Some(path))?;
         live.info.path = Some(path);
@@ -335,7 +345,12 @@ impl HostPolicy {
                     }
                     validate_relay_urls(urls).map_err(|_| host_control_failure(HostControlFailureCode::InvalidRelayUrl, None))?;
                 }
-                busy_if_locked(turning_on || new_relay_urls.is_some())?;
+                let new_idle_minutes = patch.idle_disconnect_minutes.map(|minutes| minutes.min(IDLE_DISCONNECT_MINUTES_MAX));
+                let loosens_idle = new_idle_minutes.is_some_and(|minutes| idle_disconnect_loosened(config.idle_disconnect_minutes, minutes));
+                busy_if_locked(turning_on || new_relay_urls.is_some() || loosens_idle)?;
+                if let Some(minutes) = new_idle_minutes {
+                    config.idle_disconnect_minutes = minutes;
+                }
                 let mut audit = Vec::new();
                 if let Some(urls) = new_relay_urls {
                     config.relay_urls = urls.clone();
@@ -408,6 +423,17 @@ fn host_peer_name(given: &str, viewer_id: &str) -> String {
         return name;
     }
     viewer_id.chars().skip(viewer_id.chars().count().saturating_sub(PEER_NAME_FALLBACK_ID_TAIL_CHARS)).collect()
+}
+
+/// 유휴 끊김을 늘리거나 끄는가(0 = 끔) — 방치된 제어 세션이 더 오래 열려 있게 되는 쪽이라 권한을 올리는 변경으로 친다.
+/// 줄이는 것 · 꺼져 있던 것을 켜는 것은 내리는 변경이다.
+fn idle_disconnect_loosened(old_minutes: u32, new_minutes: u32) -> bool {
+    old_minutes != 0 && (new_minutes == 0 || new_minutes > old_minutes)
+}
+
+/// 제어 세션의 마지막 입력 뒤 `limit_minutes` 분이 지났는가. 0 = 끔. 시각은 세션 시작부터의 ms(세션 루프의 시계)다.
+pub fn idle_deadline_passed(last_input_ms: u64, now_ms: u64, limit_minutes: u32) -> bool {
+    limit_minutes != 0 && now_ms.saturating_sub(last_input_ms) >= u64::from(limit_minutes) * 60_000
 }
 
 /// 연결 하나가 §5.2 의 어디에 있나. 입력을 도우미로 넘길지는 이것 하나로 정한다.
@@ -564,7 +590,7 @@ mod tests {
 
     /// 켜져 있고 기기 둘: desk(제어 허용) · laptop(보기만).
     fn policy_with_two_peers() -> HostPolicy {
-        let config = HostConfigFile { enabled: true, relay_urls: vec!["https://relay.example.com".into()], peers: vec![record(&DESK, "desk", true), record(&LAPTOP, "laptop", false)] };
+        let config = HostConfigFile { enabled: true, relay_urls: vec!["https://relay.example.com".into()], peers: vec![record(&DESK, "desk", true), record(&LAPTOP, "laptop", false)], idle_disconnect_minutes: 0 };
         HostPolicy::new(config, true, T0)
     }
 
@@ -787,8 +813,8 @@ mod tests {
 
     fn elevating_requests() -> Vec<HostControlRequest> {
         vec![
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec!["https://other.example.com".into()]) } },
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec![]) } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec!["https://other.example.com".into()]) } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) } },
             HostControlRequest::PeerAdd { viewer_id: encode_viewer_id(&STRANGER), name: "new".into(), allow_control: false },
             HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true, auto_approve: false },
             HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true },
@@ -797,9 +823,9 @@ mod tests {
 
     fn lowering_requests() -> Vec<HostControlRequest> {
         vec![
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(false), relay_urls: None } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } },
             // 이미 켜져 있고 릴레이도 그대로 — 바뀌는 것이 없다
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: Some(vec!["https://relay.example.com".into()]) } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: Some(vec!["https://relay.example.com".into()]) } },
             HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "renamed".into(), allow_control: false, auto_approve: false },
             HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "renamed".into(), allow_control: false, auto_approve: false },
             // 제어를 끄는 수정에 실린 바로 접속은 켜지지 않는다 — 올리는 변경이 아니다
@@ -843,7 +869,7 @@ mod tests {
     #[test]
     fn turning_reception_off_always_works_and_turning_it_back_on_is_an_elevating_change() {
         let mut policy = policy_with_two_peers();
-        let set_enabled = |enabled: bool| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(enabled), relay_urls: None } };
+        let set_enabled = |enabled: bool| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(enabled), relay_urls: None } };
         start_desk_session(&mut policy, 1, RemoteApprovalDecision::Control, T0);
         // 세션 중에도 끌 수 있다
         let off = policy.plan_config_request(&set_enabled(false), T0 + 1).unwrap();
@@ -867,16 +893,71 @@ mod tests {
     }
 
     #[test]
+    fn a_control_session_can_be_lowered_to_view_once_and_still_leaves_the_ten_minute_lock() {
+        let mut policy = policy_with_two_peers();
+        let session = start_desk_session(&mut policy, 1, RemoteApprovalDecision::Control, T0);
+        // 늦은 클릭(다른 id)은 아무것도 바꾸지 않는다
+        assert_eq!(policy.downgrade_session("s-other"), None);
+        assert_eq!(policy.session().unwrap().permission, RemotePermission::Control);
+        let (conn_serial, lowered) = policy.downgrade_session(&session.session_id).unwrap();
+        assert_eq!((conn_serial, lowered.permission), (1, RemotePermission::View));
+        assert_eq!(policy.session(), Some(&lowered));
+        // 이미 보기 전용이면 다시 낮출 것이 없다
+        assert_eq!(policy.downgrade_session(&session.session_id), None);
+        // 낮춰도 제어 세션이었다 — 끝난 뒤 잠금이 남는다(낮춘 순간이 아니라 끝난 때부터)
+        policy.on_connection_gone(1, T0 + 2);
+        assert!(policy.elevating_changes_locked(T0 + 2 + ELEVATION_LOCK_AFTER_CONTROL_SESSION_MS - 1));
+        assert!(!policy.elevating_changes_locked(T0 + 2 + ELEVATION_LOCK_AFTER_CONTROL_SESSION_MS));
+
+        // 보기 전용으로 승인된 세션은 낮출 것이 없다
+        let view = start_desk_session(&mut policy, 2, RemoteApprovalDecision::View, T0 + 3);
+        assert_eq!(policy.downgrade_session(&view.session_id), None);
+    }
+
+    #[test]
+    fn idle_disconnect_can_be_tightened_during_a_session_but_not_loosened() {
+        let mut policy = policy_with_two_peers();
+        let set_idle = |minutes: u32| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: Some(minutes), ..RemoteHostConfigPatch::default() } };
+        // 꺼져 있던 것을 켜는 것은 세션 중에도 된다 — 상한보다 큰 값은 상한으로 저장한다
+        start_desk_session(&mut policy, 1, RemoteApprovalDecision::Control, T0);
+        let on = policy.plan_config_request(&set_idle(u32::MAX), T0 + 1).unwrap();
+        assert_eq!((on.config.idle_disconnect_minutes, on.endpoint, on.audit.len()), (IDLE_DISCONNECT_MINUTES_MAX, HostEndpointChange::Keep, 0));
+        policy.commit_config(policy.plan_config_request(&set_idle(15), T0 + 1).unwrap().config);
+        // 줄이기 · 같은 값은 된다, 늘리기 · 끄기는 세션 잠금에 걸린다
+        assert_eq!(policy.plan_config_request(&set_idle(5), T0 + 2).unwrap().config.idle_disconnect_minutes, 5);
+        assert!(policy.plan_config_request(&set_idle(15), T0 + 2).is_ok());
+        for loosened in [0, 16, 60] {
+            assert_eq!(policy.plan_config_request(&set_idle(loosened), T0 + 2).unwrap_err().code, HostControlFailureCode::Busy, "{loosened}");
+        }
+        // 다른 필드만 바꾸는 요청은 유휴 값을 건드리지 않는다
+        let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(false), ..RemoteHostConfigPatch::default() } };
+        assert_eq!(policy.plan_config_request(&turn_off, T0 + 2).unwrap().config.idle_disconnect_minutes, 15);
+        policy.on_connection_gone(1, T0 + 3);
+        assert_eq!(policy.plan_config_request(&set_idle(0), T0 + 3 + ELEVATION_LOCK_AFTER_CONTROL_SESSION_MS).unwrap().config.idle_disconnect_minutes, 0);
+    }
+
+    #[test]
+    fn idle_deadline_counts_minutes_from_the_last_input_and_zero_means_off() {
+        assert!(!idle_deadline_passed(0, u64::MAX, 0));
+        assert!(!idle_deadline_passed(1_000, 1_000 + 15 * 60_000 - 1, 15));
+        assert!(idle_deadline_passed(1_000, 1_000 + 15 * 60_000, 15));
+        // 시계가 뒤로 가도(마지막 입력이 지금보다 뒤) 끊지 않는다
+        assert!(!idle_deadline_passed(5_000, 1_000, 1));
+        // 상한 · 극단 값에서 넘치지 않는다
+        assert!(!idle_deadline_passed(0, u64::from(u32::MAX) * 60_000 - 1, u32::MAX));
+    }
+
+    #[test]
     fn config_requests_validate_their_arguments_and_report_what_to_disconnect() {
         let mut policy = policy_with_two_peers();
         let plan = |policy: &HostPolicy, request: HostControlRequest| policy.plan_config_request(&request, T0 + 7);
         let failure = |policy: &HostPolicy, request: HostControlRequest| plan(policy, request).unwrap_err();
 
-        let bad_relay = failure(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec!["http://relay.example.com".into()]) } });
+        let bad_relay = failure(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec!["http://relay.example.com".into()]) } });
         assert_eq!((bad_relay.code, bad_relay.target.as_deref()), (HostControlFailureCode::InvalidRelayUrl, Some("http://relay.example.com")));
         let three = (0..3).map(|n| format!("https://r{n}.example.com")).collect();
-        assert_eq!(failure(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(three) } }).code, HostControlFailureCode::InvalidRelayUrl);
-        let rebind = plan(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec![]) } }).unwrap();
+        assert_eq!(failure(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(three) } }).code, HostControlFailureCode::InvalidRelayUrl);
+        let rebind = plan(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) } }).unwrap();
         assert_eq!((rebind.endpoint, rebind.audit), (HostEndpointChange::Rebind, vec![RemoteAuditEvent::RelayChanged { relay_urls: vec![] }]));
 
         // 붙여 넣을 때 딸려 온 공백은 떼고, 같은 키는 한 번만

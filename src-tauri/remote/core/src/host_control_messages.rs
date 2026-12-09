@@ -116,6 +116,9 @@ pub const DEFAULT_HOST_RELAY_URLS: &[&str] = &["https://use1-1.relay.n0.iroh.lin
 #[serde(rename_all = "camelCase")]
 pub struct RemoteHostConfig {
     pub relay_urls: Vec<String>,
+    /// 제어 세션에 입력이 이만큼(분) 없으면 끊는다. 0 = 끔(기본). 옛 net 의 응답에는 없다 — 끔이다.
+    #[serde(default)]
+    pub idle_disconnect_minutes: u32,
 }
 
 /// 빠진 필드(None)는 "바꾸지 않음"이다. `relay_urls: Some(vec![])` 는 "릴레이를 지움".
@@ -126,7 +129,13 @@ pub struct RemoteHostConfigPatch {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_urls: Option<Vec<String>>,
+    /// 늘리거나 끄는 것(0)은 권한을 올리는 변경이라 세션 잠금(§5.7 ①)에 걸린다. 줄이거나 처음 켜는 것은 언제나 된다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_disconnect_minutes: Option<u32>,
 }
+
+/// 유휴 끊김 시간의 상한(하루). 이보다 큰 값은 저장할 때 이 값으로 줄인다.
+pub const IDLE_DISCONNECT_MINUTES_MAX: u32 = 24 * 60;
 
 /// 호스트 키나 릴레이 URL 이 아직 없으면 둘 다 None.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +205,8 @@ pub enum RemoteAuditEvent {
         reason: RemoteSessionEndReason,
         path: Option<RemoteConnectionPath>,
     },
+    /// 호스트가 세션 도중 보기 전용으로 낮췄다(session-7). 이 뒤의 `SessionEnded.permission` 은 `View` 다.
+    SessionDowngraded { name: String, viewer_id: String },
     HostEnabled,
     HostDisabled,
     RelayChanged { relay_urls: Vec<String> },
@@ -230,6 +241,9 @@ pub enum HostControlRequest {
     },
     /// `session_id` 가 지금 세션과 다르면 아무것도 하지 않는다 — 늦은 클릭이 그 사이 새로 붙은 세션을 끊지 않게.
     SessionStop { session_id: String },
+    /// 지금 세션을 보기 전용으로 낮춘다(session-7) — 내리는 변경이라 세션 잠금에 걸리지 않는다. `SessionStop` 처럼 id 가 다르거나
+    /// 이미 보기 전용이면 아무것도 하지 않는다. 올리는 요청은 없다.
+    SessionDowngrade { session_id: String },
     AuditTail { limit: u32 },
     #[serde(other)]
     Unknown,
@@ -246,7 +260,7 @@ pub struct GuiToHostNetMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum HostControlReply {
-    /// 돌려줄 값이 없는 요청(`ConfigSet` · `PeerRemove` · `SessionDecide` · `SessionStop`).
+    /// 돌려줄 값이 없는 요청(`ConfigSet` · `PeerRemove` · `SessionDecide` · `SessionStop` · `SessionDowngrade`).
     Done,
     Status { status: RemoteHostStatus },
     Config { config: RemoteHostConfig },
@@ -376,7 +390,7 @@ mod tests {
         let old_peer: RemoteHostPeer = serde_json::from_str(r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#).unwrap();
         assert_eq!(old_peer, desk_peer());
         assert_eq!(json_of(&RemoteHostAddress { address: None, allowlist_line: None }), r#"{"address":null,"allowlistLine":null}"#);
-        assert_eq!(json_of(&RemoteHostConfig { relay_urls: vec!["https://relay.example".into()] }), r#"{"relayUrls":["https://relay.example"]}"#);
+        assert_eq!(json_of(&RemoteHostConfig { relay_urls: vec!["https://relay.example".into()], idle_disconnect_minutes: 15 }), r#"{"relayUrls":["https://relay.example"],"idleDisconnectMinutes":15}"#);
         assert_eq!(json_of(&[RemoteApprovalDecision::View, RemoteApprovalDecision::Control, RemoteApprovalDecision::Reject]), r#"["view","control","reject"]"#);
         assert_eq!(
             json_of(&[RemoteRelayState::NotConfigured, RemoteRelayState::Connecting, RemoteRelayState::Connected, RemoteRelayState::Failed]),
@@ -412,6 +426,10 @@ mod tests {
                 },
                 r#"{"atMs":5,"kind":"sessionEnded","name":"desk","viewerId":"gpv-rv1:AA","permission":"view","durationMs":61000,"reason":"captureFailed","path":null}"#,
             ),
+            (
+                RemoteAuditEvent::SessionDowngraded { name: "desk".into(), viewer_id: "gpv-rv1:AA".into() },
+                r#"{"atMs":5,"kind":"sessionDowngraded","name":"desk","viewerId":"gpv-rv1:AA"}"#,
+            ),
             (RemoteAuditEvent::HostEnabled, r#"{"atMs":5,"kind":"hostEnabled"}"#),
             (RemoteAuditEvent::HostDisabled, r#"{"atMs":5,"kind":"hostDisabled"}"#),
             (RemoteAuditEvent::RelayChanged { relay_urls: vec![] }, r#"{"atMs":5,"kind":"relayChanged","relayUrls":[]}"#),
@@ -430,13 +448,18 @@ mod tests {
 
     #[test]
     fn config_patch_fields_left_out_mean_unchanged() {
-        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>("{}").unwrap(), RemoteHostConfigPatch { enabled: None, relay_urls: None });
-        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>(r#"{"enabled":false}"#).unwrap(), RemoteHostConfigPatch { enabled: Some(false), relay_urls: None });
+        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>("{}").unwrap(), RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: None });
+        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>(r#"{"enabled":false}"#).unwrap(), RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None });
         // 빈 목록은 "바꾸지 않음"이 아니라 "지움"이다
         let clear_relays: RemoteHostConfigPatch = serde_json::from_str(r#"{"relayUrls":[]}"#).unwrap();
-        assert_eq!(clear_relays, RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec![]) });
+        assert_eq!(clear_relays, RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) });
         assert_eq!(json_of(&clear_relays), r#"{"relayUrls":[]}"#);
         assert_eq!(json_of(&RemoteHostConfigPatch::default()), "{}");
+        // 유휴 끊김 — 0 은 "바꾸지 않음"이 아니라 "끔"이다
+        let idle_off: RemoteHostConfigPatch = serde_json::from_str(r#"{"idleDisconnectMinutes":0}"#).unwrap();
+        assert_eq!(idle_off, RemoteHostConfigPatch { idle_disconnect_minutes: Some(0), ..RemoteHostConfigPatch::default() });
+        // 이 필드 전의 net 이 돌려준 설정은 끔으로 읽는다
+        assert_eq!(serde_json::from_str::<RemoteHostConfig>(r#"{"relayUrls":[]}"#).unwrap(), RemoteHostConfig { relay_urls: vec![], idle_disconnect_minutes: 0 });
     }
 
     #[test]
@@ -444,7 +467,7 @@ mod tests {
         let requests = [
             (HostControlRequest::Status, "Status"),
             (HostControlRequest::ConfigGet, "ConfigGet"),
-            (HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: None } }, "ConfigSet"),
+            (HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None } }, "ConfigSet"),
             (HostControlRequest::Address, "Address"),
             (HostControlRequest::Peers, "Peers"),
             (HostControlRequest::PeerAdd { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true }, "PeerAdd"),
@@ -452,6 +475,7 @@ mod tests {
             (HostControlRequest::PeerRemove { viewer_id: "gpv-rv1:AA".into() }, "PeerRemove"),
             (HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject, remember: false }, "SessionDecide"),
             (HostControlRequest::SessionStop { session_id: "s1".into() }, "SessionStop"),
+            (HostControlRequest::SessionDowngrade { session_id: "s1".into() }, "SessionDowngrade"),
             (HostControlRequest::AuditTail { limit: 50 }, "AuditTail"),
         ];
         for (id, (request, type_tag)) in requests.into_iter().enumerate() {
@@ -470,7 +494,7 @@ mod tests {
         assert_eq!(old_decide.request, HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Control, remember: false });
         let old_update: GuiToHostNetMessage = serde_json::from_str(r#"{"id":9,"request":{"type":"PeerUpdate","viewerId":"gpv-rv1:AA","name":"desk","allowControl":true}}"#).unwrap();
         assert_eq!(old_update.request, HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: false });
-        let patch = GuiToHostNetMessage { id: 10, request: HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec![]) } } };
+        let patch = GuiToHostNetMessage { id: 10, request: HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) } } };
         assert_eq!(json_of(&patch), r#"{"id":10,"request":{"type":"ConfigSet","patch":{"relayUrls":[]}}}"#);
     }
 

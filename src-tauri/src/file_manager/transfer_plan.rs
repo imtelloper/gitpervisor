@@ -6,7 +6,7 @@
 //! 그래서 windows 모양이면 화면에는 `C:\Users\me` 로 보이고 선 위로는 `/C:/Users/me` 로 바꿔 보낸다
 //! (`fm_native_to_wire`·`fm_wire_to_native`). 유닉스 모양은 그대로다.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use gpv_remote_core::file_paths::local_child_name_is_safe;
 
@@ -172,6 +172,70 @@ pub(crate) fn fm_keep_both_name(name: &str, taken: impl Fn(&str) -> bool) -> Opt
     (1..=10_000).map(|n| fm_numbered_name(name, n)).find(|c| !taken(c))
 }
 
+/// 받는 쪽에 이미 있는 항목 하나 — "같은 파일" 판정에 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FmDestStat {
+    pub is_file: bool,
+    pub bytes: u64,
+    pub mtime_secs: Option<i64>,
+}
+
+/// FAT · exFAT 의 수정 시각 해상도가 2초다 — 그 안의 차이는 같은 시각으로 본다.
+const FM_SAME_FILE_MTIME_SLACK_SECS: u64 = 2;
+
+/// "같은 파일"(충돌 창의 "같은 파일은 건너뛰기") — 받는 쪽이 일반 파일이고 크기가 같고 수정 시각이 2초 안이다. 내용은 보지 않는다.
+/// **어느 쪽이든 수정 시각을 모르면 같다고 보지 않는다** — 같다고 보면 그 파일이 말없이 옮겨지지 않는다.
+pub(crate) fn fm_same_file(src_bytes: u64, src_mtime_secs: Option<i64>, dest: &FmDestStat) -> bool {
+    let (Some(src), Some(dst)) = (src_mtime_secs, dest.mtime_secs) else { return false };
+    dest.is_file && src_bytes == dest.bytes && src.abs_diff(dst) <= FM_SAME_FILE_MTIME_SLACK_SECS
+}
+
+/// 받는 폴더 하나의 목록. 올리기가 폴더마다 한 번 받아 로컬에서 충돌을 가른다 — 파일마다 원격에 묻던 확인 RPC 를 대신한다
+/// (호스트 RPC 초당 상한이 파일 수가 아니라 폴더 수에 걸리게).
+#[derive(Debug, Default)]
+pub(crate) struct FmDestDir {
+    exact: HashMap<String, FmDestStat>,
+    /// 소문자로 접은 이름 — Windows · macOS 받는 쪽은 대소문자만 다른 이름을 같은 이름으로 친다.
+    folded: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FmDestLookup {
+    Absent,
+    Exact(FmDestStat),
+    /// 대소문자만 다른 이름이 있다 — 받는 쪽 파일시스템에 따라 같은 이름일 수도 아닐 수도 있어 원격에 직접 묻는다.
+    CaseOnly,
+}
+
+impl FmDestDir {
+    pub fn from_entries(entries: impl IntoIterator<Item = (String, FmDestStat)>) -> Self {
+        let mut dir = Self::default();
+        for (name, stat) in entries {
+            dir.insert(&name, stat);
+        }
+        dir
+    }
+
+    /// 이 전송이 방금 만든 파일도 넣는다 — 뒤의 "둘 다 유지" 새 이름이 그 이름을 피하게.
+    pub fn insert(&mut self, name: &str, stat: FmDestStat) {
+        self.folded.insert(name.to_lowercase());
+        self.exact.insert(name.to_string(), stat);
+    }
+
+    pub fn lookup(&self, name: &str) -> FmDestLookup {
+        match self.exact.get(name) {
+            Some(stat) => FmDestLookup::Exact(*stat),
+            None if self.folded.contains(&name.to_lowercase()) => FmDestLookup::CaseOnly,
+            None => FmDestLookup::Absent,
+        }
+    }
+
+    /// "둘 다 유지" 새 이름 고르기 — 대소문자만 다른 이름도 차지된 것으로 친다(대소문자를 가르는 받는 쪽에서는 번호 하나를 더 쓸 뿐이다).
+    pub fn taken(&self, name: &str) -> bool {
+        self.folded.contains(&name.to_lowercase())
+    }
+}
+
 // ── 원격 경로 표기 ───────────────────────────────────────────────────────────
 
 /// `realpath(".")` 가 준 홈(선 위 표기)으로 원격 OS 를 가른다 — `/C:/…`·`C:/…` = windows, 그 밖의 `/…` = unix.
@@ -298,6 +362,39 @@ mod tests {
         assert_eq!(fm_keep_both_name("a (1).txt", |c| taken.contains(&c)).as_deref(), Some("a (1) (1).txt"));
         assert_eq!(fm_keep_both_name("noext", |_| false).as_deref(), Some("noext (1)"));
         assert_eq!(fm_keep_both_name("x", |_| true), None);
+    }
+
+    #[test]
+    fn fm_same_file_needs_a_file_same_size_and_both_mtimes_within_two_seconds() {
+        let dest = |is_file, bytes, mtime_secs| FmDestStat { is_file, bytes, mtime_secs };
+        assert!(fm_same_file(10, Some(1_000), &dest(true, 10, Some(1_000))));
+        assert!(fm_same_file(10, Some(1_000), &dest(true, 10, Some(1_002))), "FAT 2초 해상도");
+        assert!(fm_same_file(10, Some(1_002), &dest(true, 10, Some(1_000))));
+        assert!(!fm_same_file(10, Some(1_000), &dest(true, 10, Some(1_003))));
+        assert!(!fm_same_file(10, Some(1_003), &dest(true, 10, Some(1_000))));
+        assert!(!fm_same_file(10, Some(1_000), &dest(true, 11, Some(1_000))), "크기가 다르다");
+        assert!(!fm_same_file(10, Some(1_000), &dest(false, 10, Some(1_000))), "받는 쪽이 폴더 · 링크");
+        // 수정 시각을 모르면 같다고 보지 않는다 — 건너뛰면 말없이 안 옮겨진다
+        assert!(!fm_same_file(10, None, &dest(true, 10, Some(1_000))));
+        assert!(!fm_same_file(10, Some(1_000), &dest(true, 10, None)));
+        assert!(!fm_same_file(0, None, &dest(true, 0, None)));
+        // 넘침 없이 먼 시각을 다룬다
+        assert!(!fm_same_file(1, Some(i64::MIN), &dest(true, 1, Some(i64::MAX))));
+    }
+
+    #[test]
+    fn fm_dest_dir_lookup_separates_exact_case_only_and_absent() {
+        let f = FmDestStat { is_file: true, bytes: 3, mtime_secs: Some(7) };
+        let mut dir = FmDestDir::from_entries([("Report.TXT".to_string(), f)]);
+        assert_eq!(dir.lookup("Report.TXT"), FmDestLookup::Exact(f));
+        assert_eq!(dir.lookup("report.txt"), FmDestLookup::CaseOnly);
+        assert_eq!(dir.lookup("other.txt"), FmDestLookup::Absent);
+        assert!(dir.taken("REPORT.txt") && !dir.taken("other.txt"));
+        // 이 전송이 만든 파일은 뒤의 확인 · 새 이름 고르기에 보인다
+        let made = FmDestStat { is_file: true, bytes: 9, mtime_secs: None };
+        dir.insert("Report (1).TXT", made);
+        assert_eq!(dir.lookup("Report (1).TXT"), FmDestLookup::Exact(made));
+        assert_eq!(fm_keep_both_name("report.txt", |c| dir.taken(c)).as_deref(), Some("report (2).txt"));
     }
 
     #[test]

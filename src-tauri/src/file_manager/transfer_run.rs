@@ -12,7 +12,8 @@
 //! SSH 는 이 프로세스가 SFTP 핸들과 로컬 `.gpv-part` 사이를 복사하고, 원격 데스크톱은 그 탭의 뷰어 net 에 "이 경로를 저 경로로"를
 //! 맡긴다 — `.gpv-part` · rename · 수정 시각 복원은 뷰어 net(받기) · 호스트(보내기)가 하므로 여기서 또 하지 않는다.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,7 +26,9 @@ use gpv_remote_core::local_frame::GuiToViewerNetMessage;
 
 use super::remote_desktop::{FmRdRemote, FmRdTransferEnd};
 use super::remote_ssh::{fm_sftp_code, FmSshRemote};
-use super::transfer_plan::{fm_keep_both_name, fm_remote_join, fm_remote_name, fm_remote_parent, FmPlan, FmPlanFile, FmWalkKind, FM_PART_SUFFIX, FM_WALK_MAX_ENTRIES};
+use super::transfer_plan::{
+    fm_keep_both_name, fm_remote_join, fm_remote_name, fm_remote_parent, fm_same_file, FmDestDir, FmDestLookup, FmDestStat, FmPlan, FmPlanFile, FmWalkKind, FM_PART_SUFFIX, FM_WALK_MAX_ENTRIES,
+};
 use super::{FmPathStyle, FmRemoteConn};
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_file_manager;
@@ -79,12 +82,14 @@ pub enum FmConflictAnswer {
 pub struct FmConflictReply {
     pub answer: FmConflictAnswer,
     pub apply_to_rest: bool,
+    /// "같은 파일은 건너뛰기"(`fm_same_file`) — 이 파일과 이 전송의 남은 항목에 걸린다. 기본은 꺼짐이다(고를 때만).
+    pub skip_identical: bool,
 }
 
 #[cfg(test)]
 impl FmConflictReply {
     pub fn skip_once() -> Self {
-        Self { answer: FmConflictAnswer::Skip, apply_to_rest: false }
+        Self { answer: FmConflictAnswer::Skip, apply_to_rest: false, skip_identical: false }
     }
 }
 
@@ -151,6 +156,10 @@ struct FmTransferJob<'a, E> {
     answers: &'a mut mpsc::UnboundedReceiver<FmConflictReply>,
     /// "남은 항목에 모두 적용"으로 고른 답.
     sticky: Option<FmConflictAnswer>,
+    /// 충돌 창에서 "같은 파일은 건너뛰기"를 골랐다.
+    skip_identical: bool,
+    /// 올리기의 받는 폴더 목록(폴더마다 한 번 — `fm_dest_dir`). `Err` = 못 받았다(그 폴더는 파일마다 원격에 묻는다).
+    dest_dirs: HashMap<String, Result<FmDestDir, String>>,
     meter: FmProgressMeter,
     bytes_done: u64,
 }
@@ -171,6 +180,8 @@ pub(crate) async fn fm_transfer_execute<E: FnMut(FmTransferEvent) + Send>(
         cancel,
         answers,
         sticky: None,
+        skip_identical: false,
+        dest_dirs: HashMap::new(),
         meter: FmProgressMeter { started: Instant::now(), last: None },
         bytes_done: 0,
     };
@@ -265,10 +276,10 @@ impl FmRemoteConn {
         }
     }
 
-    async fn fm_names_in(&self, dir: &str) -> Result<HashSet<String>, String> {
+    async fn fm_dest_listing(&self, dir: &str) -> Result<Vec<(String, FmDestStat)>, String> {
         match self {
-            Self::Ssh(ssh) => ssh.fm_ssh_names_in(dir).await.map_err(|e| e.to_string()),
-            Self::RemoteDesktop(rd) => rd.fm_rd_names_in(dir).await.map_err(|e| e.to_string()),
+            Self::Ssh(ssh) => ssh.fm_ssh_dest_listing(dir).await.map_err(|e| e.to_string()),
+            Self::RemoteDesktop(rd) => rd.fm_rd_dest_listing(dir).await.map_err(|e| e.to_string()),
         }
     }
 
@@ -297,6 +308,11 @@ fn fm_local_file_kind(meta: &std::fs::Metadata) -> FmWalkKind {
         mtime_secs: super::local_files::fm_mtime_ms(meta).map(|ms| ms / 1000),
         mode,
     }
+}
+
+/// 받기의 받는 쪽(이 PC) 항목 — `symlink_metadata` 라 링크는 파일이 아니다(같은 파일로 보지 않는다).
+fn fm_local_dest_stat(meta: &std::fs::Metadata) -> FmDestStat {
+    FmDestStat { is_file: meta.is_file(), bytes: meta.len(), mtime_secs: super::local_files::fm_mtime_ms(meta).map(|ms| ms / 1000) }
 }
 
 /// 링크된 파일은 내용을 나르고, 링크된 폴더는 따라가지 않는다(순환).
@@ -453,10 +469,14 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
         }
     }
 
-    /// 받는 쪽에 같은 이름이 있으면 묻는다(남은 항목에 모두 적용을 골랐으면 그 답).
-    async fn fm_conflict_decide(&mut self, exists: bool, dest_display: &str) -> FmConflictDecision {
+    /// 받는 쪽에 같은 이름이 있으면 묻는다(남은 항목에 모두 적용을 골랐으면 그 답). `identical` = `fm_same_file` — "같은 파일은
+    /// 건너뛰기"를 고른 뒤에만 쓰인다(고르기 전에는 지금처럼 묻는다).
+    async fn fm_conflict_decide(&mut self, exists: bool, identical: bool, dest_display: &str) -> FmConflictDecision {
         if !exists {
             return FmConflictDecision::NoConflict;
+        }
+        if self.skip_identical && identical {
+            return FmConflictDecision::Skip;
         }
         let answer = match self.sticky {
             Some(a) => a,
@@ -471,6 +491,13 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
                 let Some(reply) = reply else { return FmConflictDecision::Cancelled };
                 if reply.apply_to_rest {
                     self.sticky = Some(reply.answer);
+                }
+                if reply.skip_identical {
+                    self.skip_identical = true;
+                    // 창의 문구대로 이 파일에도 걸린다
+                    if identical {
+                        return FmConflictDecision::Skip;
+                    }
                 }
                 reply.answer
             }
@@ -488,14 +515,14 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             return FmFileResult::Failed(text_file_manager::fm_name_not_creatable_here().to_string());
         };
         let display = dest.to_string_lossy().into_owned();
-        let exists = match tokio::fs::symlink_metadata(&dest).await {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        let (exists, identical) = match tokio::fs::symlink_metadata(&dest).await {
+            Ok(meta) => (true, fm_same_file(file.bytes, file.mtime_secs, &fm_local_dest_stat(&meta))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, false),
             Err(e) => return FmFileResult::Failed(text_file_manager::fm_check_failed(&display, &e)),
         };
         let name = file.rel.last().map(String::as_str).unwrap_or_default();
         let mut overwrite = false;
-        match self.fm_conflict_decide(exists, &display).await {
+        match self.fm_conflict_decide(exists, identical, &display).await {
             FmConflictDecision::Cancelled => return FmFileResult::Cancelled,
             FmConflictDecision::Skip => return FmFileResult::Skipped,
             FmConflictDecision::KeepBoth => match fm_keep_both_name(name, |c| parent.join(c).symlink_metadata().is_ok()) {
@@ -584,22 +611,28 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             return FmFileResult::Failed(text_file_manager::fm_name_not_creatable_remote().to_string());
         };
         let display = dest.clone();
-        let exists = match self.remote.fm_exists(&dest).await {
-            Ok(x) => x,
-            Err(e) => return FmFileResult::Failed(text_file_manager::fm_check_failed(&display, &e)),
-        };
         let name = file.rel.last().map(String::as_str).unwrap_or_default();
+        let remote = self.remote;
+        let (exists, identical) = match self.fm_dest_dir(&parent).await.map(|dir| dir.lookup(name)) {
+            Ok(FmDestLookup::Absent) => (false, false),
+            Ok(FmDestLookup::Exact(stat)) => (true, fm_same_file(file.bytes, file.mtime_secs, &stat)),
+            // 대소문자만 다른 이름 · 목록을 못 받은 폴더 — 이 파일만 원격에 묻는다(같은 파일인지는 모른다: 같다고 보지 않는다)
+            Ok(FmDestLookup::CaseOnly) | Err(_) => match remote.fm_exists(&dest).await {
+                Ok(x) => (x, false),
+                Err(e) => return FmFileResult::Failed(text_file_manager::fm_check_failed(&display, &e)),
+            },
+        };
         let mut overwrite = false;
-        match self.fm_conflict_decide(exists, &display).await {
+        match self.fm_conflict_decide(exists, identical, &display).await {
             FmConflictDecision::Cancelled => return FmFileResult::Cancelled,
             FmConflictDecision::Skip => return FmFileResult::Skipped,
             FmConflictDecision::Overwrite => overwrite = true,
             FmConflictDecision::KeepBoth => {
-                let taken = match self.remote.fm_names_in(&parent).await {
-                    Ok(t) => t,
+                let picked = match self.fm_dest_dir(&parent).await {
+                    Ok(dir) => fm_keep_both_name(name, |c| dir.taken(c)),
                     Err(e) => return FmFileResult::Failed(text_file_manager::fm_check_failed(&parent, &e)),
                 };
-                match fm_keep_both_name(name, |c| taken.contains(c)) {
+                match picked {
                     Some(n) => dest = fm_remote_join(&parent, &n, style),
                     None => return FmFileResult::Failed(text_file_manager::fm_name_exists(&display)),
                 }
@@ -607,14 +640,40 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             FmConflictDecision::NoConflict => {}
         }
         let final_name = fm_remote_name(&dest, style).unwrap_or_default().to_string();
-        let remote = self.remote;
-        match remote {
+        let result = match remote {
             FmRemoteConn::Ssh(ssh) => self.fm_ssh_upload_file(ssh, file, &parent, &final_name, &dest, &display, overwrite).await,
             FmRemoteConn::RemoteDesktop(rd) => {
                 let start = |transfer_id| GuiToViewerNetMessage::FileUpload { transfer_id, local_path: file.src.clone(), remote_dir: parent.clone(), name: final_name.clone(), overwrite };
                 self.fm_rd_transfer_file(rd, file, &display, start).await
             }
+        };
+        if matches!(result, FmFileResult::Done) {
+            if let Ok(dir) = self.fm_dest_dir(&parent).await {
+                dir.insert(&final_name, FmDestStat { is_file: true, bytes: file.bytes, mtime_secs: file.mtime_secs });
+            }
         }
+        result
+    }
+
+    /// 올리기의 받는 폴더 목록 — 그 폴더에 처음 올릴 때 한 번 받는다(session-1: 파일마다 묻던 확인 RPC 를 폴더마다 한 번으로).
+    /// 목록을 받은 뒤 받는 쪽에 생긴 같은 이름은 쓰기 쪽이 막는다 — 덮어쓰기가 아니면 호스트(`host_file_upload_target` · `commit`)와
+    /// SFTP rename 이 그 이름을 거절해 그 파일이 실패로 적힌다(덮지 않는다). 받은 뒤 지워진 이름은 덮어쓰기 · 둘 다 유지를 골라도 새로 쓸 뿐이다.
+    // ponytail: 목록 전체를 받는다 — 항목이 수만 개인 폴더에 파일 하나를 올리면 확인 1번이 목록 쪽수(1000개당 1번)가 된다.
+    // 그런 폴더가 흔하면 그 폴더로 가는 파일 수가 적을 때 파일마다 확인으로 돌린다.
+    async fn fm_dest_dir(&mut self, parent: &str) -> Result<&mut FmDestDir, String> {
+        let remote = self.remote;
+        let slot = match self.dest_dirs.entry(parent.to_string()) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let listing = remote.fm_dest_listing(parent).await.map(FmDestDir::from_entries);
+                if let Err(e) = &listing {
+                    // 경로는 적지 않는다(원격 경로) — 파일마다 확인으로 돌아갈 뿐 전송은 계속된다
+                    log::info!("[file-manager] destination listing failed, checking files one by one: {e}");
+                }
+                slot.insert(listing)
+            }
+        };
+        slot.as_mut().map_err(|e| e.clone())
     }
 
     /// 로컬 파일을 SFTP `.gpv-part` 에 쓰고 제 이름으로 바꾼 뒤 수정 시각(· 권한) 복원.
@@ -963,7 +1022,7 @@ mod tests {
         let mut answers = vec![FmConflictAnswer::Overwrite, FmConflictAnswer::Skip, FmConflictAnswer::KeepBoth].into_iter();
         let (summary, events) = fm_run(&rig, FmTransferDirection::Upload, &[(&o, false), (&s, false), (&k, false)], "/dst", |e, _, tx| {
             if let FmTransferEvent::Conflict { .. } = e {
-                tx.send(FmConflictReply { answer: answers.next().unwrap(), apply_to_rest: false }).unwrap();
+                tx.send(FmConflictReply { answer: answers.next().unwrap(), apply_to_rest: false, skip_identical: false }).unwrap();
             }
         });
         assert_eq!(summary, FmTransferSummary { done: 2, skipped: 1, failed: 0, cancelled: false });
@@ -985,7 +1044,7 @@ mod tests {
             &down.to_string_lossy(),
             |e, _, tx| {
                 if let FmTransferEvent::Conflict { .. } = e {
-                    tx.send(FmConflictReply { answer: FmConflictAnswer::KeepBoth, apply_to_rest: true }).unwrap();
+                    tx.send(FmConflictReply { answer: FmConflictAnswer::KeepBoth, apply_to_rest: true, skip_identical: false }).unwrap();
                 }
             },
         );
@@ -994,6 +1053,109 @@ mod tests {
         assert_eq!(std::fs::read(down.join("o (1).txt")).unwrap(), b"new");
         assert_eq!(std::fs::read(down.join("s (1).txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(down.join("o.txt")).unwrap(), b"mine");
+    }
+
+    fn fm_test_write_at(path: &Path, bytes: &[u8], mtime_secs: u64) {
+        std::fs::write(path, bytes).unwrap();
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(mtime_secs);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+    }
+
+    /// "같은 파일은 건너뛰기"는 고른 뒤에만, 크기 · 수정 시각(2초)이 맞는 파일만 묻지 않고 건너뛴다 — 고른 그 파일에도 걸린다.
+    #[test]
+    fn fm_skip_identical_skips_only_matching_files_once_chosen() {
+        let rig = fm_test_rig(&[]);
+        let root = rig.remote_root.path();
+        std::fs::create_dir(root.join("dst")).unwrap();
+        const T: u64 = 1_700_000_000;
+        // (이름, 원격 내용, 원격 시각, 로컬 내용, 로컬 시각)
+        let cases: [(&str, &[u8], u64, &[u8], u64); 4] = [
+            ("1-same.txt", b"abc", T, b"abc", T),
+            ("2-same-fat.txt", b"xyz", T, b"xyz", T + 2),
+            ("3-newer.txt", b"old", T, b"new", T + 10),
+            ("4-size.txt", b"old", T, b"longer", T),
+        ];
+        for (name, remote, remote_at, local, local_at) in cases {
+            fm_test_write_at(&root.join("dst").join(name), remote, remote_at);
+            fm_test_write_at(&rig.local.path().join(name), local, local_at);
+        }
+        let items: Vec<String> = cases.iter().map(|c| rig.local.path().join(c.0).to_string_lossy().into_owned()).collect();
+        let items: Vec<(&str, bool)> = items.iter().map(|p| (p.as_str(), false)).collect();
+        let mut asked = Vec::new();
+        let (summary, _) = fm_run(&rig, FmTransferDirection::Upload, &items, "/dst", |e, _, tx| {
+            if let FmTransferEvent::Conflict { path } = e {
+                asked.push(path.clone());
+                // 첫 질문에서 "같은 파일은 건너뛰기" + 덮어쓰기 — 첫 파일은 같은 파일이라 덮지 않고 건너뛴다
+                let skip_identical = asked.len() == 1;
+                tx.send(FmConflictReply { answer: FmConflictAnswer::Overwrite, apply_to_rest: false, skip_identical }).unwrap();
+            }
+        });
+        assert_eq!(asked, ["/dst/1-same.txt", "/dst/3-newer.txt", "/dst/4-size.txt"], "같은 파일(2초 안)은 다시 묻지 않는다");
+        assert_eq!(summary, FmTransferSummary { done: 2, skipped: 2, failed: 0, cancelled: false });
+        assert_eq!(std::fs::read(root.join("dst/1-same.txt")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(root.join("dst/2-same-fat.txt")).unwrap(), b"xyz");
+        assert_eq!(std::fs::read(root.join("dst/3-newer.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.join("dst/4-size.txt")).unwrap(), b"longer");
+
+        // 받기도 같다 — 이 PC 쪽 파일의 크기 · 수정 시각과 견준다. 고르지 않으면 같은 파일도 지금처럼 묻는다.
+        let down = rig.local.path().join("down");
+        std::fs::create_dir(&down).unwrap();
+        fm_test_write_at(&down.join("1-same.txt"), b"abc", T);
+        let mut asked = 0;
+        let (summary, _) = fm_run(&rig, FmTransferDirection::Download, &[("/dst/1-same.txt", false)], &down.to_string_lossy(), |e, _, tx| {
+            if let FmTransferEvent::Conflict { .. } = e {
+                asked += 1;
+                tx.send(FmConflictReply { answer: FmConflictAnswer::Skip, apply_to_rest: false, skip_identical: false }).unwrap();
+            }
+        });
+        assert_eq!((asked, summary.skipped), (1, 1), "기본은 꺼짐 — 같은 파일이어도 묻는다");
+        let (summary, _) = fm_run(&rig, FmTransferDirection::Download, &[("/dst/1-same.txt", false), ("/dst/3-newer.txt", false)], &down.to_string_lossy(), |e, _, tx| {
+            if let FmTransferEvent::Conflict { .. } = e {
+                tx.send(FmConflictReply { answer: FmConflictAnswer::KeepBoth, apply_to_rest: false, skip_identical: true }).unwrap();
+            }
+        });
+        assert_eq!((summary.done, summary.skipped), (1, 1), "같은 파일은 건너뛰고, 없는 파일은 그냥 받는다: {summary:?}");
+        assert!(!down.join("1-same (1).txt").exists());
+        assert_eq!(std::fs::read(down.join("3-newer.txt")).unwrap(), b"new");
+    }
+
+    /// 올리기는 받는 폴더 목록을 한 번만 받는다(session-1). 목록을 받은 뒤 원격에 생긴 같은 이름은 덮지 않고 그 파일만 실패한다.
+    #[test]
+    fn fm_upload_never_overwrites_a_name_that_appeared_after_the_listing() {
+        let rig = fm_test_rig(&[]);
+        let root = rig.remote_root.path();
+        std::fs::create_dir(root.join("r")).unwrap();
+        for n in ["a.txt", "b.txt"] {
+            std::fs::write(rig.local.path().join(n), b"mine").unwrap();
+        }
+        let local = |n: &str| rig.local.path().join(n).to_string_lossy().into_owned();
+        let (a, b) = (local("a.txt"), local("b.txt"));
+        let (summary, events) = fm_run(&rig, FmTransferDirection::Upload, &[(&a, false), (&b, false)], "/r", |e, _, _| {
+            // 첫 파일을 올리며 목록을 받았다 — 둘째 파일을 시작할 때 원격에 같은 이름이 생긴다
+            if let FmTransferEvent::FileStarted { index: 1, .. } = e {
+                std::fs::write(root.join("r/b.txt"), b"theirs").unwrap();
+            }
+        });
+        assert_eq!(summary, FmTransferSummary { done: 1, skipped: 0, failed: 1, cancelled: false }, "{events:?}");
+        assert_eq!(std::fs::read(root.join("r/b.txt")).unwrap(), b"theirs", "덮어쓰지 않는다");
+        assert_eq!(fm_files_under(&root.join("r")), ["a.txt", "b.txt"], "남은 .gpv-part 없음");
+
+        // 대소문자만 다른 이름은 원격에 직접 묻는다 — 대소문자를 가리지 않는 파일시스템이면 충돌로 묻는다
+        std::fs::write(rig.local.path().join("A.TXT"), b"upper").unwrap();
+        let mut asked = 0;
+        let (summary, _) = fm_run(&rig, FmTransferDirection::Upload, &[(&local("A.TXT"), false)], "/r", |e, _, tx| {
+            if let FmTransferEvent::Conflict { .. } = e {
+                asked += 1;
+                tx.send(FmConflictReply::skip_once()).unwrap();
+            }
+        });
+        let case_blind = !std::fs::read_dir(root.join("r")).unwrap().flatten().any(|e| e.file_name() == "A.TXT") && root.join("r/A.TXT").exists();
+        if case_blind {
+            assert_eq!((asked, summary.skipped), (1, 1));
+            assert_eq!(std::fs::read(root.join("r/a.txt")).unwrap(), b"mine");
+        } else {
+            assert_eq!((asked, summary.done), (0, 1));
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 // unsafe 는 OS API 호출부(도우미)에만 둔다(설계서 §2.3 원칙 6).
 #![forbid(unsafe_code)]
 
+mod conn_log;
 mod file_transfer_io;
 pub mod host;
 pub mod host_agent_link;

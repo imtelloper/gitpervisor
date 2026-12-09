@@ -27,9 +27,18 @@ import {
 import { Field, inputCls } from "./shared";
 
 const REMOTE_AUDIT_TAIL_LIMIT = 50;
+// Rust `IDLE_DISCONNECT_MINUTES_MAX`(remote/core host_control_messages.rs) — net 도 이 값으로 자른다.
+const REMOTE_IDLE_DISCONNECT_MINUTES_MAX = 24 * 60;
 const remoteSectionBtnCls =
   "shrink-0 rounded border border-edge px-2 py-1 text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-50";
 const remotePeerIconBtnCls = "shrink-0 rounded p-1 text-fg-dim hover:bg-raised hover:text-fg";
+
+function parseRemoteIdleMinutes(text: string): number | null {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const minutes = Number(trimmed);
+  return minutes <= REMOTE_IDLE_DISCONNECT_MINUTES_MAX ? minutes : null;
+}
 
 function remoteSettingsStateText(t: Messages["remote"]["settings"], state: RemoteHostReceiveState): string {
   switch (state) {
@@ -75,6 +84,7 @@ export function RemoteSection() {
   const peerAction = useRemoteAction();
   // null = 저장된 값을 그대로 보인다. 고치기 시작하면 2초 재조회가 입력을 덮지 않게 초안을 따로 쥔다.
   const [relayDraft, setRelayDraft] = useState<string | null>(null);
+  const [idleDraft, setIdleDraft] = useState<string | null>(null);
   const [addDeviceOpen, setAddDeviceOpen] = useState(false);
 
   // 켬/끔·릴레이가 바뀌면 호스트 주소·allowlist 줄·접속 기록이 같이 바뀐다.
@@ -103,6 +113,12 @@ export function RemoteSection() {
     void hostAction.run(async () => {
       await ipc.remoteHostConfigSet({ relayUrls });
       setRelayDraft(null);
+      await reloadHostSide();
+    });
+  const applyIdleMinutes = (idleDisconnectMinutes: number) =>
+    void hostAction.run(async () => {
+      await ipc.remoteHostConfigSet({ idleDisconnectMinutes });
+      setIdleDraft(null);
       await reloadHostSide();
     });
 
@@ -184,6 +200,7 @@ export function RemoteSection() {
                   text={t.sessionLine(s.session.name, s.session.permission, s.session.path)}
                   stopLabel={t.sessionStop}
                   sessionId={s.session.sessionId}
+                  permission={s.session.permission}
                 />
               )}
             </>
@@ -197,28 +214,54 @@ export function RemoteSection() {
           const savedRelay = c.relayUrls.join(" ");
           const relayInput = relayDraft ?? savedRelay;
           const relayUrls = parseRemoteRelayUrls(relayInput);
+          const idleInput = idleDraft ?? String(c.idleDisconnectMinutes);
+          const idleMinutes = parseRemoteIdleMinutes(idleInput);
           return (
-            <Field label={t.relayLabel} hint={t.relayHint}>
-              <div className="flex gap-2">
-                <input
-                  data-gpv="remote-relay-input"
-                  value={relayInput}
-                  onChange={(e) => setRelayDraft(e.target.value)}
-                  placeholder="https://"
-                  spellCheck={false}
-                  className={`${inputCls} font-mono text-[11px]`}
-                />
-                <button
-                  data-gpv="remote-relay-apply"
-                  disabled={!relayUrls || relayUrls.join(" ") === savedRelay || hostAction.busy}
-                  onClick={() => relayUrls && applyRelayUrls(relayUrls)}
-                  className={remoteSectionBtnCls}
-                >
-                  {t.relayApply}
-                </button>
-              </div>
-              {!relayUrls && <div className="mt-1 text-[11px] text-warn">{t.relayInvalid}</div>}
-            </Field>
+            <>
+              <Field label={t.relayLabel} hint={t.relayHint}>
+                <div className="flex gap-2">
+                  <input
+                    data-gpv="remote-relay-input"
+                    value={relayInput}
+                    onChange={(e) => setRelayDraft(e.target.value)}
+                    placeholder="https://"
+                    spellCheck={false}
+                    className={`${inputCls} font-mono text-[11px]`}
+                  />
+                  <button
+                    data-gpv="remote-relay-apply"
+                    disabled={!relayUrls || relayUrls.join(" ") === savedRelay || hostAction.busy}
+                    onClick={() => relayUrls && applyRelayUrls(relayUrls)}
+                    className={remoteSectionBtnCls}
+                  >
+                    {t.relayApply}
+                  </button>
+                </div>
+                {!relayUrls && <div className="mt-1 text-[11px] text-warn">{t.relayInvalid}</div>}
+              </Field>
+              <Field label={t.idleLabel} hint={t.idleHint}>
+                <div className="flex gap-2">
+                  <input
+                    data-gpv="remote-idle-input"
+                    inputMode="numeric"
+                    value={idleInput}
+                    onChange={(e) => setIdleDraft(e.target.value)}
+                    className={`${inputCls} w-24`}
+                  />
+                  <button
+                    data-gpv="remote-idle-apply"
+                    disabled={idleMinutes === null || idleMinutes === c.idleDisconnectMinutes || hostAction.busy}
+                    onClick={() => idleMinutes !== null && applyIdleMinutes(idleMinutes)}
+                    className={remoteSectionBtnCls}
+                  >
+                    {t.relayApply}
+                  </button>
+                </div>
+                {idleMinutes === null && (
+                  <div className="mt-1 text-[11px] text-warn">{t.idleInvalid(REMOTE_IDLE_DISCONNECT_MINUTES_MAX)}</div>
+                )}
+              </Field>
+            </>
           );
         }}
       </RemoteQueryGate>

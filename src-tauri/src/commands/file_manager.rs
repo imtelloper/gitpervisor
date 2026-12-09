@@ -184,9 +184,10 @@ pub async fn fm_transfer_answer(
     transfer_id: String,
     answer: FmConflictAnswer,
     apply_to_rest: bool,
+    skip_identical: bool,
 ) -> Result<(), IpcError> {
     let label = file_manager_window_guard(&window)?;
-    fm::fm_transfer_answer(&label, &transfer_id, FmConflictReply { answer, apply_to_rest })
+    fm::fm_transfer_answer(&label, &transfer_id, FmConflictReply { answer, apply_to_rest, skip_identical })
 }
 
 #[tauri::command(async)]

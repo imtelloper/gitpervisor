@@ -13,7 +13,7 @@ use gpv_remote_core::file_wire::{
     FileDownloadHead, FileRpcReply, FileRpcRequest, FileRpcResponse, FileStreamOpen, FileUploadReply, FileWireError, FileWireErrorCode, FILE_RPC_FRAME_MAX_BYTES, FILE_RPC_PER_SECOND_MAX,
     FILE_STREAM_HEAD_MAX_BYTES, FILE_STREAM_HEAD_TIMEOUT_MS,
 };
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
@@ -97,6 +97,17 @@ pub(crate) async fn serve_host_file_streams(conn: Connection, ctx: HostFileStrea
     streams.shutdown().await;
     if open > 0 {
         eprintln!("remote-net: session ended with {open} file stream(s) open, they were reset");
+    }
+}
+
+/// 보기 전용으로 낮춘 세션(session-7): 뷰어가 이미 받은 스트림 한도로 더 여는 양방향 스트림을 머리도 읽지 않고 거둔다 — 아무도
+/// 받지 않으면 뷰어의 파일 요청은 응답 없이 매달린다. 연결이 끝나면 돌아온다.
+pub(crate) async fn reject_host_file_streams(conn: Connection) {
+    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        // 이미 닫힌 스트림이면 거둘 것이 없다
+        let _already_closed = send.reset(VarInt::from_u32(0));
+        let _already_stopped = recv.stop(VarInt::from_u32(0));
+        eprintln!("remote-net: a file stream opened after the session was lowered to view-only was reset");
     }
 }
 

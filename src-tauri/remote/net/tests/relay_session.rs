@@ -231,7 +231,7 @@ impl HostGui {
     }
 
     async fn enable_and_wait_until_listening(&mut self) -> String {
-        assert_eq!(self.request(HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(true), relay_urls: None } }).await, Ok(HostControlReply::Done));
+        assert_eq!(self.request(HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None } }).await, Ok(HostControlReply::Done));
         within("the host to reach its relay", async {
             while !self.status().await.listening {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -412,11 +412,12 @@ impl PairedHost {
         let request = self.approval_request().await;
         assert_eq!((request.viewer_id.as_str(), request.name.as_str(), request.want), (self.viewer_id.as_str(), "desk", want));
         assert_eq!(self.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision, remember }).await, Ok(HostControlReply::Done));
-        self.session_comes_up(viewer).await
+        self.session_comes_up(viewer, false).await
     }
 
     /// 세션이 섰다는 이벤트부터 → 도우미가 떠서 디스플레이를 알리고 → 뷰어가 Connected 를 받고 → 캡쳐가 시작되기까지.
-    async fn session_comes_up(&mut self, mut viewer: ViewerGui) -> (ViewerGui, FakeAgent, RemoteHostSession) {
+    /// `auto_approved` = 승인 창 없이 선 세션이라 뷰어가 받을 `Connected.auto_approved`.
+    async fn session_comes_up(&mut self, mut viewer: ViewerGui, auto_approved: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
         let session = self.host.event("the session to start", |event| match event {
             HostNetToGuiMessage::SessionChanged { session: Some(session) } => Some(session.clone()),
             _ => None,
@@ -433,7 +434,7 @@ impl PairedHost {
         let expected_notices = vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }];
         // 제품의 뷰어 net 은 늘 파일을 청한다 — 되는지는 권한이 정한다
         let files = session.permission == RemotePermission::Control;
-        assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices, files });
+        assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices, files, auto_approved });
         assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
         (viewer, agent, session)
     }
@@ -481,7 +482,7 @@ async fn a_disabled_host_opens_nothing_but_still_answers_its_gui() {
     assert!(allowlist.starts_with("access.allowlist = [\"") && allowlist.matches('"').count() == 4, "{allowlist}");
 
     // 끄면 상태가 내려가고, 다시 떠도 꺼진 채다(정본은 host.json)
-    assert_eq!(host.request(HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(false), relay_urls: None } }).await, Ok(HostControlReply::Done));
+    assert_eq!(host.request(HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } }).await, Ok(HostControlReply::Done));
     let status = host.status().await;
     assert_eq!((status.enabled, status.listening), (false, false));
     assert_eq!(host.audit().await[..3], [RemoteAuditEvent::HostDisabled, RemoteAuditEvent::HostEnabled, RemoteAuditEvent::PeerAdded { name: "desk".into(), viewer_id, allow_control: true }]);
@@ -520,7 +521,7 @@ async fn an_approved_control_session_carries_video_out_and_input_in() {
     // 세션 중에는 권한을 올리는 변경이 잠긴다. 내리는 변경은 된다
     let other_viewer = viewer_id_of_key_file(&paired.dir.0.join("other-viewer.key"));
     assert_eq!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Busy);
-    let relay_change = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: None, relay_urls: Some(vec!["https://other-relay.example.com".into()]) } };
+    let relay_change = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec!["https://other-relay.example.com".into()]) } };
     assert_eq!(paired.host.request(relay_change).await.unwrap_err().code, HostControlFailureCode::Busy);
     let rename = HostControlRequest::PeerUpdate { viewer_id: paired.viewer_id.clone(), name: "desk (study)".into(), allow_control: true, auto_approve: false };
     assert!(matches!(paired.host.request(rename).await, Ok(HostControlReply::Peer { peer }) if peer.name == "desk (study)" && peer.last_connected_at_ms.is_some()));
@@ -556,7 +557,8 @@ async fn a_remembered_control_approval_lets_the_next_connection_in_without_askin
     // 뷰어는 바뀐 것이 없다 — 늘 하던 대로 승인 대기를 거쳐 곧바로 연결된다
     let mut viewer = ViewerGui::connect(&paired.viewer_key_file, &paired.host_address, RemotePermission::Control).await;
     assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
-    let (mut viewer, mut agent, second) = paired.session_comes_up(viewer).await;
+    // 바로 접속 세션이라는 것이 뷰어까지 간다(자동 재접속의 근거 — 앞의 승인 창 세션은 false 였다)
+    let (mut viewer, mut agent, second) = paired.session_comes_up(viewer, true).await;
     assert_eq!(second.permission, RemotePermission::Control);
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
@@ -592,11 +594,11 @@ async fn a_view_only_session_forwards_no_input_to_the_agent() {
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
-/// 다음 제어 메시지(경로 갱신은 건너뛴다).
+/// 다음 제어 메시지(경로 갱신 · 1초 주기 연결 상태는 건너뛴다 — 부하로 1초 넘게 기다리는 회차에 LinkHealth 가 끼어들어 빨개졌다).
 async fn next_viewer_message(viewer: &mut ViewerGui) -> ViewerNetToGuiMessage {
     loop {
         match viewer.next().await {
-            ViewerOutput::Message(ViewerNetToGuiMessage::Path { .. }) => {}
+            ViewerOutput::Message(ViewerNetToGuiMessage::Path { .. } | ViewerNetToGuiMessage::LinkHealth { .. }) => {}
             ViewerOutput::Message(message) => return message,
             ViewerOutput::Video { .. } => panic!("제어 메시지를 기다리는데 영상 프레임이 왔다"),
         }
@@ -726,7 +728,7 @@ async fn turning_the_host_off_ends_the_session() {
     let (mut viewer, mut agent, _session) = paired.session(RemotePermission::View, RemoteApprovalDecision::View).await;
 
     // 끄기 요청은 세션 정리가 끝난 뒤에 답한다 — 그동안 도우미는 제 할 일을 한다
-    let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(false), relay_urls: None } };
+    let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } };
     let (turned_off, ()) = tokio::join!(paired.host.request(turn_off), agent.finish_session(RemoteSessionEndReason::HostDisabled));
     assert_eq!(turned_off, Ok(HostControlReply::Done));
     assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostDisabled });
@@ -758,7 +760,7 @@ async fn turning_the_host_off_leaves_no_udp_socket_behind() {
 
     let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
     assert!(udp_sockets_of_this_process() > while_listening, "뷰어 엔드포인트의 소켓이 더해져야 한다");
-    let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(false), relay_urls: None } };
+    let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } };
     let (turned_off, ()) = tokio::join!(paired.host.request(turn_off), agent.finish_session(RemoteSessionEndReason::HostDisabled));
     assert_eq!(turned_off, Ok(HostControlReply::Done));
     assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostDisabled });
@@ -1346,6 +1348,8 @@ struct RawSession {
     control_tx: iroh::endpoint::SendStream,
     agent: FakeAgent,
     files: bool,
+    /// HelloAck 뒤에 호스트가 보낸 제어 메시지 — 비우는 태스크가 넣는다(호스트의 쓰기가 막히지 않게 끝없이 받는다).
+    host_messages: mpsc::UnboundedReceiver<HostToViewerMessage>,
 }
 
 impl RawSession {
@@ -1370,8 +1374,27 @@ impl RawSession {
         .await;
         assert!(matches!(agent.next().await, Some(NetToAgentMessage::CaptureStart { .. })));
         // 읽는 쪽은 놓는다 — 호스트의 쓰기가 막히지 않게 끝까지 비우는 태스크로 넘긴다
-        tokio::spawn(async move { while let Ok(Some(_)) = read_control_message::<_, HostToViewerMessage>(&mut control_rx).await {} });
-        Self { endpoint, conn, control_tx, agent, files }
+        let (host_messages_tx, host_messages) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(Some(message)) = read_control_message::<_, HostToViewerMessage>(&mut control_rx).await {
+                // 받는 테스트가 끝났으면 버린다 — 비우는 일은 계속한다
+                let _test_gone = host_messages_tx.send(message);
+            }
+        });
+        Self { endpoint, conn, control_tx, agent, files, host_messages }
+    }
+
+    /// 호스트의 다음 제어 메시지 — Ping · Pong 은 건너뛴다.
+    async fn next_host_message(&mut self, what: &str) -> HostToViewerMessage {
+        within(what, async {
+            loop {
+                match self.host_messages.recv().await.expect("the host closed the control stream") {
+                    HostToViewerMessage::Ping { .. } | HostToViewerMessage::Pong { .. } => {}
+                    message => return message,
+                }
+            }
+        })
+        .await
     }
 
     async fn end(mut self) {
@@ -1618,6 +1641,107 @@ async fn ending_the_session_mid_upload_removes_the_part_file() {
     until_no_part_file_in(&host_dir, "the host to remove the part file of the ended session").await;
     assert!(!host_dir.join("half.bin").exists());
     drop(send);
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+// ── 세션 도중 보기 전용으로 낮추기(session-7) ─────────────────────────────────────────────────────────────────────────────
+
+/// 규약대로 굴지 않는 뷰어(제품 뷰어 net 을 거치지 않는다)가 낮춘 뒤에 무엇을 보내도 입력 · 클립보드 · 파일이 호스트에 닿지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn lowering_a_session_to_view_only_cuts_input_clipboard_and_files_at_once() {
+    let mut paired = PairedHost::start("downgrade", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    let mut raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    assert!(raw.files);
+    let session = paired.host.status().await.session.expect("the session is live");
+    let key_down = || vec![RemoteInputEvent::Key { code: "KeyA".into(), down: true, repeat: false }];
+
+    // 낮추기 전(대조군): 입력이 도우미에 닿고, 올리던 파일의 `.gpv-part` 가 있다
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::Input { events: Redacted::new(key_down()) }).await.unwrap();
+    assert!(raw.agent.next().await == Some(NetToAgentMessage::Inject { events: Redacted::new(key_down()) }));
+    let (mut upload, _upload_reply) = raw.begin_upload(&host_dir, "half.bin", 1024 * 1024).await;
+    upload.write_all(&file_test_bytes(4096, 5)).await.unwrap();
+    within("the part file to appear", async {
+        while part_files_in(&host_dir).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    assert_eq!(paired.host.request(HostControlRequest::SessionDowngrade { session_id: session.session_id.clone() }).await, Ok(HostControlReply::Done));
+    // 눌려 있던 키는 무엇보다 먼저 뗀다
+    assert_eq!(raw.agent.next().await, Some(NetToAgentMessage::ReleaseAll));
+    // 세션이 설 때 · 경로가 바뀔 때의 SessionChanged(Control)가 대기열에 남아 있다 — 낮춘 것만 고른다(안 오면 읽기 시간 초과로 빨개진다)
+    let lowered = paired.host.event("the lowered session", |event| match event {
+        HostNetToGuiMessage::SessionChanged { session: Some(session) } if session.permission == RemotePermission::View => Some(session.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!((lowered.session_id.as_str(), lowered.permission), (session.session_id.as_str(), RemotePermission::View));
+    assert_eq!(raw.next_host_message("the permission change").await, HostToViewerMessage::PermissionChanged { permission: RemotePermission::View });
+    until_no_part_file_in(&host_dir, "the host to remove the part file of the lowered session").await;
+    assert!(!host_dir.join("half.bin").exists());
+    drop(upload);
+
+    // 이제 뷰어가 무엇을 보내도 도우미에 닿지 않는다 — 같은 스트림으로 뒤따른 Pause 가 먼저 닿는다
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::Input { events: Redacted::new(key_down()) }).await.unwrap();
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::ClipboardText { text: Redacted::new("smuggled".into()) }).await.unwrap();
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::ReleaseAll).await.unwrap();
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::Pause).await.unwrap();
+    assert_eq!(raw.agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    // 도우미의 클립보드도 뷰어로 가지 않는다 — 뒤따른 알림이 먼저 닿는다
+    raw.agent.send(AgentToNetMessage::ClipboardText { text: Redacted::new("host secret".into()) }).await;
+    raw.agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None })).await;
+    assert_eq!(raw.next_host_message("the notice after the host clipboard").await, HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None }));
+
+    // 새 파일 스트림: 이미 받은 몫으로 열리더라도 머리도 읽히지 않고 거둬진다(답이 오면 실패)
+    if let Ok(opened) = tokio::time::timeout(Duration::from_millis(500), raw.conn.open_bi()).await {
+        let (mut send, mut recv) = opened.unwrap();
+        // 호스트가 이미 거뒀으면 쓰기도 실패한다
+        let _written_or_stopped = write_wire_message_within(&mut send, &FileStreamOpen::Rpc, FILE_STREAM_HEAD_MAX_BYTES).await;
+        let _written_or_stopped = write_wire_message_within(&mut send, &gpv_remote_core::file_wire::FileRpcRequest { id: 9, op: FileRpcOp::Roots }, FILE_STREAM_HEAD_MAX_BYTES).await;
+        let answer = within("the late file stream to be reset", read_wire_message_within::<_, gpv_remote_core::file_wire::FileRpcResponse>(&mut recv, 256 * 1024)).await;
+        assert!(!matches!(answer, Ok(Some(_))), "보기 전용으로 낮춘 세션이 파일 요청에 답했다: {answer:?}");
+    }
+
+    // 다시 낮추기 · 다른 세션 id 는 아무것도 하지 않는다. 올리는 요청은 없다
+    assert_eq!(paired.host.request(HostControlRequest::SessionDowngrade { session_id: session.session_id.clone() }).await, Ok(HostControlReply::Done));
+    assert_eq!(paired.host.request(HostControlRequest::SessionDowngrade { session_id: "s-stale".into() }).await, Ok(HostControlReply::Done));
+    raw.end().await;
+    paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
+
+    let audit = paired.host.audit().await;
+    let downgraded = RemoteAuditEvent::SessionDowngraded { name: "desk".into(), viewer_id: paired.viewer_id.clone() };
+    assert_eq!(audit.iter().filter(|event| **event == downgraded).count(), 1, "{audit:?}");
+    assert!(matches!(&audit[0], RemoteAuditEvent::SessionEnded { permission: RemotePermission::View, .. }), "{:?}", audit[0]);
+    // 제어로 시작한 세션이다 — 낮췄어도 권한을 올리는 변경의 10분 잠금은 남는다
+    let other_viewer = viewer_id_of_key_file(&paired.dir.0.join("other-viewer.key"));
+    assert_eq!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Busy);
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 제품의 뷰어 net: 낮춘 것을 GUI 에 알리고, 그 뒤로는 파일 요청을 스스로 거절하고 클립보드를 보내지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_viewer_net_follows_a_downgrade_and_stops_offering_files_and_clipboard() {
+    let mut paired = PairedHost::start("downgrade-viewer", true).await;
+    let (mut viewer, mut agent, session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    assert_eq!(paired.host.request(HostControlRequest::SessionDowngrade { session_id: session.session_id }).await, Ok(HostControlReply::Done));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::ReleaseAll));
+    loop {
+        match next_viewer_message(&mut viewer).await {
+            ViewerNetToGuiMessage::LinkHealth { .. } => {}
+            message => {
+                assert_eq!(message, ViewerNetToGuiMessage::PermissionChanged { permission: RemotePermission::View });
+                break;
+            }
+        }
+    }
+    assert_eq!(rpc_error_code(file_rpc(&mut viewer, 1, FileRpcOp::Roots).await), FileWireErrorCode::FilesNotAllowed);
+    viewer.send(GuiToViewerNetMessage::ClipboardText { text: Redacted::new("local secret".into()) }).await;
+    viewer.send(GuiToViewerNetMessage::Pause).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    end_product_session(&mut paired, viewer, agent).await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 

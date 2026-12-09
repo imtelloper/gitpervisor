@@ -34,6 +34,9 @@ pub struct HostConfigFile {
     pub relay_urls: Vec<String>,
     #[serde(default)]
     pub peers: Vec<HostPeerRecord>,
+    /// 제어 세션 유휴 끊김(분, 0 = 끔). 이 필드 전의 파일은 끔으로 읽는다.
+    #[serde(default)]
+    pub idle_disconnect_minutes: u32,
 }
 
 impl HostConfigFile {
@@ -128,6 +131,7 @@ mod tests {
                 peer: RemoteHostPeer { viewer_id: encode_viewer_id(&key), name: "desk".into(), allow_control: true, added_at_ms: 5, last_connected_at_ms: None, auto_approve: false },
                 control_granted_before: false,
             }],
+            idle_disconnect_minutes: 15,
         };
         store.save_config(&config).unwrap();
         assert_eq!(store.load_config().unwrap(), config);
@@ -143,6 +147,7 @@ mod tests {
         assert_eq!(json["peers"][0]["name"], "desk");
         assert_eq!(json["peers"][0]["controlGrantedBefore"], false);
         assert_eq!(json["relayUrls"][0], "https://relay.example.com");
+        assert_eq!(json["idleDisconnectMinutes"], 15);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -162,7 +167,7 @@ mod tests {
         }
         // 빠진 필드는 기본값이다(옛 파일 · 서비스 모드가 나중에 더할 필드와 함께 읽힌다)
         std::fs::write(dir.join(HOST_CONFIG_FILE_NAME), r#"{"enabled":true,"futureField":1}"#).unwrap();
-        assert_eq!(store.load_config().unwrap(), HostConfigFile { enabled: true, relay_urls: vec![], peers: vec![] });
+        assert_eq!(store.load_config().unwrap(), HostConfigFile { enabled: true, relay_urls: vec![], peers: vec![], idle_disconnect_minutes: 0 });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

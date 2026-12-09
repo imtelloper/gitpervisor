@@ -97,6 +97,9 @@ const ko = {
     skip: "건너뛰기",
     keepBoth: "둘 다 유지",
     applyToRest: "남은 항목에 모두 적용",
+    skipIdentical: "같은 파일은 건너뛰기",
+    skipIdenticalHint:
+      "크기가 같고 수정 시각이 2초 안이면 같은 파일로 보고 묻지 않습니다(이 파일과 남은 항목). 내용은 비교하지 않습니다.",
   },
   prompt: {
     hostKeyTitle: "서버를 신뢰할까요?",
@@ -205,6 +208,9 @@ export const fileManagerText = defineText(ko, {
       skip: "Skip",
       keepBoth: "Keep both",
       applyToRest: "Apply to all remaining items",
+      skipIdentical: "Skip identical files",
+      skipIdenticalHint:
+        "Files with the same size and a modified time within 2 seconds count as identical and are skipped without asking (this file and the rest). Contents are not compared.",
     },
     prompt: {
       hostKeyTitle: "Trust this server?",

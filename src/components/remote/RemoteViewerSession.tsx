@@ -11,12 +11,20 @@ import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, ipc, type RemoteHostNoticeKind, type RemoteViewerBootstrap, type RemoteViewerTab } from "../../lib/ipc";
 import { attachRemoteInputCapture } from "../../lib/remote-input-capture";
 import {
+  loadRemoteViewerCursorShape,
+  remoteViewerCursorCss,
+  saveRemoteViewerCursorShape,
+  type RemoteViewerCursorShape,
+} from "../../lib/remote-viewer-cursor";
+import {
   parseRemoteViewerLinkMessage,
   planRemoteVideoRecovery,
   probeRemoteVideoDecoder,
   RemoteVideoCanvasDecoder,
   type RemoteVideoStats,
+  type RemoteViewerScale,
 } from "../../lib/remote-video-decoder";
+import { planRemoteViewerReconnect } from "../../lib/remote-viewer-reconnect";
 import {
   applyRemoteViewerLinkMessage,
   dismissRemoteHostNotice,
@@ -29,7 +37,7 @@ import {
 } from "../../lib/remote-viewer-session";
 import { remoteViewerTabPaused } from "../../lib/remote-viewer-tabs";
 import { enqueueRemoteViewerCommand, warnRemoteViewerHotPathFailure } from "./remote-viewer-commands";
-import { RemoteViewerSessionControls, type RemoteViewerTabSummary } from "./RemoteViewerToolbar";
+import { RemoteViewerSessionControls, type RemoteViewerSnapshotResult, type RemoteViewerTabSummary } from "./RemoteViewerToolbar";
 
 const remoteViewerCardBtnCls = "shrink-0 rounded border border-edge px-3 py-1.5 text-[12px] hover:bg-raised";
 
@@ -73,6 +81,11 @@ export function RemoteViewerSession({
   // 클립보드 공유(§7.7) — 기본 켜짐, 이 탭이 사는 동안만(저장하지 않는다). 다시 접속해도 그대로다.
   const [clipboardSync, setClipboardSync] = useState(true);
   const [windowHidden, setWindowHidden] = useState(() => document.visibilityState === "hidden");
+  // 화면 배율 — 이 탭이 사는 동안만(저장하지 않는다). 다시 접속해도 그대로다.
+  const [scale, setScale] = useState<RemoteViewerScale>("fit");
+  const [snapshotResult, setSnapshotResult] = useState<RemoteViewerSnapshotResult | null>(null);
+  // 내 커서 모양 — 이 창의 웹 저장소에서 읽는다(창을 닫으면 사라진다, remote-viewer-cursor.ts). 제어 세션에서만 canvas 에 건다.
+  const [cursorShape, setCursorShape] = useState<RemoteViewerCursorShape>(loadRemoteViewerCursorShape);
 
   const link = view.link;
   const connected = link.phase === "connected";
@@ -106,6 +119,80 @@ export function RemoteViewerSession({
     if (linkPhaseRef.current === "disconnected") setAttempt((n) => n + 1);
   }, [focusCount]);
 
+  // 자동 재접속(session-2) — 바로 접속 기기가 망 단절로 끊기면 같은 탭에서 다시 건다. 다시 걸기는 [다시 접속]과 같은 길(attempt)이라
+  // Rust 가 앞 뷰어 net 을 끝낸 뒤에만 새로 띄운다(기기당 연결 한도). 타이머는 탭 닫기(언마운트) · [취소] · 다른 길의 다시 접속이
+  // 지운다 — 닫은 탭이 되살아나면 안 된다.
+  const frozenCanvasRef = useRef<HTMLCanvasElement>(null);
+  const autoApprovedRef = useRef(false);
+  const reconnectSeriesRef = useRef<{ attempts: number; firstDropAtMs: number } | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const [reconnect, setReconnect] = useState<{ attempt: number; retryAtMs: number } | null>(null);
+  const [reconnectNowMs, setReconnectNowMs] = useState(0);
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimerRef.current === null) return;
+    window.clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = null;
+  };
+
+  // 기다리는 동안 마지막 화면을 흐리게 남긴다 — 새 시도의 디코더가 canvas 를 비우므로 그 전에 옮겨 둔다(WebGL 도 preserveDrawingBuffer 라 읽힌다).
+  const freezeLastFrame = () => {
+    const from = canvasRef.current;
+    const to = frozenCanvasRef.current;
+    if (!from || !to) return;
+    to.width = from.width;
+    to.height = from.height;
+    if (from.width > 0 && from.height > 0) to.getContext("2d")?.drawImage(from, 0, 0);
+  };
+
+  useEffect(() => {
+    if (link.phase === "connected") {
+      autoApprovedRef.current = link.autoApproved;
+      reconnectSeriesRef.current = null;
+      setReconnect(null);
+      return;
+    }
+    if (link.phase !== "disconnected") return;
+    const nowMs = performance.now();
+    const series = reconnectSeriesRef.current ?? { attempts: 0, firstDropAtMs: nowMs };
+    const plan = planRemoteViewerReconnect({
+      reason: link.reason,
+      autoApproved: autoApprovedRef.current,
+      attempts: series.attempts,
+      sinceFirstDropMs: nowMs - series.firstDropAtMs,
+    });
+    if (plan.kind === "stop") {
+      reconnectSeriesRef.current = null;
+      setReconnect(null);
+      return;
+    }
+    if (series.attempts === 0) freezeLastFrame();
+    reconnectSeriesRef.current = series;
+    setReconnect({ attempt: series.attempts + 1, retryAtMs: nowMs + plan.retryInMs });
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      series.attempts += 1;
+      setAttempt((n) => n + 1);
+    }, plan.retryInMs);
+    return clearReconnectTimer;
+  }, [link]);
+
+  const reconnectWaiting = reconnect !== null && link.phase === "disconnected";
+  useEffect(() => {
+    if (!reconnectWaiting) return;
+    setReconnectNowMs(performance.now());
+    const timer = window.setInterval(() => setReconnectNowMs(performance.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [reconnectWaiting]);
+
+  const cancelReconnect = () => {
+    clearReconnectTimer();
+    reconnectSeriesRef.current = null;
+    setReconnect(null);
+    // 다시 거는 중이면 그 시도도 끊는다 — 끊긴 사유 "stopped" 는 다시 걸지 않는 사유다
+    if (linkPhaseRef.current !== "disconnected") endSessionRef.current?.({ kind: "stopped" });
+  };
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -136,13 +223,16 @@ export function RemoteViewerSession({
             .remoteViewerFramesDone(sessionId, bytes, lastDrawn, decodeQueue)
             .catch((e: unknown) => warnRemoteViewerHotPathFailure("frames_done", e));
         },
-        onNeedsNewRun: (why) => {
+        onNeedsNewRun: (why, catchUp) => {
           console.warn(`[remote-viewer] session #${sessionId}: decoder needs a new capture run: ${why}`);
-          const plan = planRemoteVideoRecovery(recoveryAtMs, performance.now());
-          recoveryAtMs = plan.recentAtMs;
-          if (!plan.allowed) {
-            endSession({ kind: "decoderFailed" }, true);
-            return;
+          // 따라잡기는 오류가 아니다 — 디코더가 자기 한도로 이미 걸렀다
+          if (!catchUp) {
+            const plan = planRemoteVideoRecovery(recoveryAtMs, performance.now());
+            recoveryAtMs = plan.recentAtMs;
+            if (!plan.allowed) {
+              endSession({ kind: "decoderFailed" }, true);
+              return;
+            }
           }
           // 일시정지 중이면 다시 보기가 어차피 새 run 을 가져온다.
           if (pauseSentRef.current) return;
@@ -246,6 +336,69 @@ export function RemoteViewerSession({
     );
   }, [connected, paused, sessionId]);
 
+  // 디코더는 접속마다 새로 만든다 — 다시 접속해도 고른 배율을 다시 건다(위 effect 가 같은 커밋에서 먼저 돈다).
+  useEffect(() => {
+    decoderRef.current?.setViewScale(scale);
+  }, [scale, attempt, sessionId]);
+
+  useEffect(() => {
+    if (snapshotResult === null) return;
+    const timer = window.setTimeout(() => setSnapshotResult(null), 2_000);
+    return () => window.clearTimeout(timer);
+  }, [snapshotResult]);
+
+  // 스냅샷은 canvas 에 지금 그려진 그대로다 — 창에 맞춤(WebGL)이면 보이는 크기, 100% 면 받은 영상 크기. 그림은 클립보드로만 가고
+  // 로그에는 실패 사유만 남긴다. 파일 저장은 PNG 바이트를 Rust 에 넘기는 것까지가 이 창의 몫이다 — 대화상자 · 쓰기는 Rust 가 한다
+  // (이 창은 저장 대화상자 · 파일 쓰기 권한을 받지 않는다, T11).
+  const snapshotPngOf = (canvas: HTMLCanvasElement) =>
+    new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("the canvas has no picture"))), "image/png"),
+    );
+
+  const saveSnapshot = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    snapshotPngOf(canvas)
+      .then((blob) => blob.arrayBuffer())
+      .then((buffer) => ipc.remoteViewerSaveSnapshot(new Uint8Array(buffer)))
+      .then(
+        // 사용자가 저장 창을 닫았으면 null — 조용히 끝난다
+        (savedPath) => {
+          if (savedPath !== null) setSnapshotResult("saved");
+        },
+        (e: unknown) => {
+          console.warn(`[remote-viewer] session #${sessionId}: snapshot save failed: ${errorMessage(e)}`);
+          setSnapshotResult("saveFailed");
+        },
+      );
+  };
+
+  const copySnapshot = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let copied: Promise<void>;
+    try {
+      // ClipboardItem 에 Promise 를 넘긴다 — WebKit 은 누른 그 순간(사용자 동작 안)에 쓰기를 시작해야 허락한다.
+      copied = navigator.clipboard.write([new ClipboardItem({ "image/png": snapshotPngOf(canvas) })]);
+    } catch (e) {
+      copied = Promise.reject(e);
+    }
+    copied.then(
+      () => setSnapshotResult("copied"),
+      (e: unknown) => {
+        console.warn(`[remote-viewer] session #${sessionId}: snapshot copy failed: ${errorMessage(e)}`);
+        setSnapshotResult("failed");
+      },
+    );
+  };
+
+  // 점 커서는 제어 세션에서만 건다 — 보기 전용 세션은 지금 그대로(브라우저 기본 커서). 화살표는 빈 값이라 기본으로 돌아간다.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.style.cursor = controlConnected ? remoteViewerCursorCss(cursorShape) : "";
+  }, [controlConnected, cursorShape]);
+
   // 입력 수집은 제어 권한 · 접속 중 · 일시정지 아님(= 보이는 탭)일 때만 건다 — 보기 전용 · 숨은 탭에서 입력이 나가지 않는 것은 이 조건 하나다.
   // 탭을 고르면 이 조건이 서면서 그 탭의 canvas 가 포커스를 받는다.
   useEffect(() => {
@@ -294,6 +447,19 @@ export function RemoteViewerSession({
                       .catch((e: unknown) => warnRemoteViewerHotPathFailure("input", e))
                 : undefined
             }
+            scale={connected ? { value: scale, onChange: setScale } : undefined}
+            snapshot={connected && videoStats?.size ? { result: snapshotResult, onCopy: copySnapshot, onSave: saveSnapshot } : undefined}
+            cursor={
+              controlConnected
+                ? {
+                    value: cursorShape,
+                    onChange: (shape) => {
+                      setCursorShape(shape);
+                      saveRemoteViewerCursorShape(shape);
+                    },
+                  }
+                : undefined
+            }
             clipboardSync={
               controlConnected ? { enabled: clipboardSync, onToggle: () => setClipboardSync((on) => !on) } : undefined
             }
@@ -331,6 +497,22 @@ export function RemoteViewerSession({
             </button>
           </div>
         ))}
+      {connected && view.loweredToViewNotice && (
+        <div
+          data-gpv="remote-viewer-lowered-to-view"
+          className="flex shrink-0 items-center gap-2 border-b border-warn/40 bg-warn/10 px-3 py-1 text-[11px] text-warn"
+        >
+          <span className="min-w-0 flex-1 break-words">{t.loweredToView}</span>
+          <button
+            title={t.noticeDismiss}
+            aria-label={t.noticeDismiss}
+            onClick={() => setView((v) => ({ ...v, loweredToViewNotice: false }))}
+            className="shrink-0 rounded p-0.5 hover:bg-warn/20"
+          >
+            <X size={12} aria-hidden />
+          </button>
+        </div>
+      )}
       {controlConnected && clipboardTooLargeBytes !== null && (
         <div
           data-gpv="remote-viewer-clipboard-too-large"
@@ -348,14 +530,40 @@ export function RemoteViewerSession({
         </div>
       )}
       <div className={`relative min-h-0 flex-1 ${connected ? "bg-black" : "bg-base"}`}>
-        {/* 접속마다 같은 canvas 를 쓴다 — 디코더와 입력 수집이 이 요소를 쥔다. 접속 중이 아닐 때는 가리기만 한다. */}
+        {/* 배율이면 창보다 큰 화면을 스크롤바로 옮겨 본다 — 휠은 원격으로 가므로 스크롤은 스크롤바로만. 화가(WebGL · 2D)는 이 div 를
+            상자로 재고 canvas 를 그 안에 놓는다. 창에 맞춤에서는 넘칠 일이 없다. */}
+        <div data-gpv="remote-viewer-scroll" className={`absolute inset-0 ${scale === "fit" ? "overflow-hidden" : "overflow-auto"}`}>
+          {/* 접속마다 같은 canvas 를 쓴다 — 디코더와 입력 수집이 이 요소를 쥔다. 접속 중이 아닐 때는 가리기만 한다. */}
+          <canvas
+            ref={canvasRef}
+            data-gpv="remote-viewer-canvas"
+            tabIndex={0}
+            className={`h-full w-full object-contain outline-none ${connected ? "" : "invisible"}`}
+          />
+        </div>
         <canvas
-          ref={canvasRef}
-          data-gpv="remote-viewer-canvas"
-          tabIndex={0}
-          className={`h-full w-full object-contain outline-none ${connected ? "" : "invisible"}`}
+          ref={frozenCanvasRef}
+          aria-hidden
+          className={`pointer-events-none absolute inset-0 h-full w-full object-contain opacity-50 blur-sm ${reconnect !== null && !connected ? "" : "hidden"}`}
         />
-        {(link.phase === "connecting" || link.phase === "awaitingApproval") && (
+        {reconnect !== null && (link.phase === "disconnected" || link.phase === "connecting") && (
+          <div
+            data-gpv="remote-viewer-reconnecting"
+            data-attempt={reconnect.attempt}
+            className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-6 text-center"
+          >
+            <span className="rounded bg-black/70 px-3 py-1.5 text-[12px] text-white">
+              {link.phase === "disconnected"
+                ? t.autoReconnectIn(Math.max(0, Math.ceil((reconnect.retryAtMs - reconnectNowMs) / 1000)), reconnect.attempt)
+                : t.autoReconnectNow(reconnect.attempt)}
+            </span>
+            {/* 포커스를 주지 않는다 — 원격 PC 에 글을 치던 중에 끊기면 다음 Space·Enter 가 [취소]를 누른다. */}
+            <button data-gpv="remote-viewer-reconnect-cancel" onClick={cancelReconnect} className={`${remoteViewerCardBtnCls} bg-panel`}>
+              {t.autoReconnectCancel}
+            </button>
+          </div>
+        )}
+        {(link.phase === "awaitingApproval" || (link.phase === "connecting" && reconnect === null)) && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 p-6 text-center text-[12px]">
             <div className="text-fg">
               {link.phase === "connecting" ? t.connecting(tab.hostName) : t.awaitingApproval(tab.hostName)}
@@ -376,7 +584,7 @@ export function RemoteViewerSession({
             <span className="rounded bg-black/70 px-3 py-1.5 text-[12px] text-white">{t.pausedOverlay}</span>
           </div>
         )}
-        {link.phase === "disconnected" && (
+        {link.phase === "disconnected" && reconnect === null && (
           <div className="absolute inset-0 flex items-center justify-center p-6">
             <div className="flex w-full max-w-md flex-col gap-3 rounded border border-edge bg-panel p-4 text-[12px]">
               <div className="font-semibold">{t.endedTitle}</div>

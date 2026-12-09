@@ -251,7 +251,9 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     });
     const key = (type, code, repeat = false) => listeners.get(type)({ type, code, repeat, preventDefault() {} });
     const move = (x, y) => windowListeners.get("mousemove")({ target: canvas, clientX: x, clientY: y });
-    return { calls, failures, userInputs, detach, key, move, blur: () => listeners.get("blur")() };
+    const fire = (type, init) =>
+      listeners.get(type)({ ctrlKey: false, shiftKey: false, altKey: false, clientX: 50, clientY: 50, preventDefault() {}, ...init });
+    return { calls, failures, userInputs, detach, key, move, fire, blur: () => listeners.get("blur")() };
   };
   const busy = { code: "BUSY", message: "viewer net is not reading", stderr: null };
 
@@ -340,6 +342,150 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     capture.calls.at(-1)?.resolve();
     await settle();
     capture.detach();
+  }
+
+  console.log("입력 — 포인터 이벤트의 수식키 보정(input-9)");
+  {
+    const keyEvent = (code, down) => ({ t: "key", code, down, repeat: false });
+    const flags = (ctrlKey, shiftKey, altKey) => ({ ctrlKey, shiftKey, altKey });
+    let wrap = input.remoteModifierWrap(flags(true, false, false), new Set(), ["ctrl"]);
+    check(
+      "보낸 적 없는 Ctrl 이 붙은 휠은 ControlLeft 누름 · 뗌으로 감싼다",
+      JSON.stringify(wrap) === JSON.stringify({ before: [keyEvent("ControlLeft", true)], after: [keyEvent("ControlLeft", false)] }),
+      JSON.stringify(wrap),
+    );
+    wrap = input.remoteModifierWrap(flags(true, false, false), new Set(["ControlRight"]), ["ctrl"]);
+    check("이미 보낸 Ctrl(오른쪽이어도)이 있으면 감싸지 않는다", wrap.before.length === 0 && wrap.after.length === 0);
+    wrap = input.remoteModifierWrap(flags(true, true, false), new Set(), ["shift", "ctrl", "alt"]);
+    check(
+      "둘이면 안쪽부터 거꾸로 뗀다",
+      JSON.stringify(wrap.before) === JSON.stringify([keyEvent("ShiftLeft", true), keyEvent("ControlLeft", true)]) &&
+        JSON.stringify(wrap.after) === JSON.stringify([keyEvent("ControlLeft", false), keyEvent("ShiftLeft", false)]),
+      JSON.stringify(wrap),
+    );
+    wrap = input.remoteModifierWrap(flags(false, true, false), new Set(), ["ctrl"]);
+    check("고르지 않은 수식키(휠의 Shift)는 보지 않는다", wrap.before.length === 0);
+    check("수식키 판별", input.remoteKeyCodeIsModifier("AltRight") && !input.remoteKeyCodeIsModifier("MetaLeft") && !input.remoteKeyCodeIsModifier("KeyA"));
+
+    frames.length = 0;
+    const capture = attach();
+    capture.fire("wheel", { ctrlKey: true, deltaX: 0, deltaY: -100, deltaMode: 0 });
+    check(
+      "핀치(ctrlKey 가 붙은 휠)는 [Ctrl 누름, 휠, Ctrl 뗌] 한 묶음으로 나간다",
+      capture.calls.length === 1 &&
+        JSON.stringify(capture.calls[0].events) === JSON.stringify([keyEvent("ControlLeft", true), { t: "wheel", dx: 0, dy: -120 }, keyEvent("ControlLeft", false)]),
+      JSON.stringify(capture.calls.map((c) => c.events)),
+    );
+    capture.calls[0].resolve();
+    await settle();
+    runFrames();
+
+    capture.key("keydown", "ControlLeft");
+    capture.calls.at(-1).resolve();
+    await settle();
+    capture.fire("wheel", { ctrlKey: true, deltaX: 0, deltaY: 100, deltaMode: 0 });
+    runFrames();
+    check(
+      "실제로 누른 Ctrl 과 함께 굴린 휠은 감싸지 않는다(휠만 · rAF 뒤에)",
+      capture.calls.length === 3 && JSON.stringify(capture.calls[2].events) === JSON.stringify([{ t: "wheel", dx: 0, dy: 120 }]),
+      JSON.stringify(capture.calls.map((c) => c.events)),
+    );
+    capture.calls.at(-1).resolve();
+    await settle();
+    capture.key("keyup", "ControlLeft");
+    capture.calls.at(-1).resolve();
+    await settle();
+
+    const before = capture.calls.length;
+    capture.fire("mousedown", { button: 0, shiftKey: true });
+    check(
+      "포커스 전에 누른 Shift 로 누른 버튼은 [Shift 누름, 이동, 버튼, Shift 뗌] 한 묶음",
+      capture.calls.length === before + 1 &&
+        JSON.stringify(capture.calls[before].events) ===
+          JSON.stringify([keyEvent("ShiftLeft", true), { t: "move", x: 32768, y: 32768 }, { t: "button", n: 0, down: true }, keyEvent("ShiftLeft", false)]),
+      JSON.stringify(capture.calls.slice(before).map((c) => c.events)),
+    );
+    capture.calls.at(-1)?.resolve();
+    await settle();
+    windowListeners.get("mouseup")({ button: 0, clientX: 50, clientY: 50, preventDefault() {} });
+    capture.calls.at(-1)?.resolve();
+    await settle();
+    capture.key("keydown", "ControlLeft");
+    capture.calls.at(-1)?.resolve();
+    await settle();
+    capture.blur();
+    capture.calls.at(-1)?.resolve();
+    await settle();
+    capture.fire("wheel", { ctrlKey: true, deltaX: 0, deltaY: -100, deltaMode: 0 });
+    check(
+      "blur(전부 떼기) 뒤에는 보낸 수식키 장부도 비어 다시 감싼다",
+      capture.calls.at(-1).events[0]?.code === "ControlLeft",
+      JSON.stringify(capture.calls.at(-1)?.events),
+    );
+    capture.calls.at(-1)?.resolve();
+    await settle();
+    capture.detach();
+  }
+}
+
+// ── 화면 맞춤 모드의 배치와 좌표(session-12) ────────────────────────────────
+console.log("화면 맞춤 — 배치와 포인터 좌표");
+{
+  const input = await load("remote-input-capture.ts");
+  const near = (a, b) => Math.abs(a - b) <= 1;
+  const L = video.remoteVideoGlLayout;
+  check(
+    "창에 맞춤(WebGL)의 배치는 그대로다 — 1000×600 상자 · 1080p",
+    JSON.stringify(L(1000, 600, 1, 1920, 1080)) === JSON.stringify({ width: 1000, height: 563, left: 0, top: 18, lod: 0, sourceWidth: 1920, sourceHeight: 1080 }),
+    JSON.stringify(L(1000, 600, 1, 1920, 1080)),
+  );
+  check(
+    "창에 맞춤(WebGL)의 배치는 그대로다 — 125% · 4K 를 작은 창에(밉맵 단)",
+    JSON.stringify(L(800, 450, 1.25, 3840, 2160)) === JSON.stringify({ width: 1000, height: 563, left: 0, top: 0, lod: 1, sourceWidth: 1920, sourceHeight: 1080 }),
+    JSON.stringify(L(800, 450, 1.25, 3840, 2160)),
+  );
+  check(
+    "100% 는 영상 화소 그대로 · 창보다 크면 왼쪽 위부터(넘친 만큼은 스크롤)",
+    JSON.stringify(L(800, 600, 1, 1920, 1080, 1)) === JSON.stringify({ width: 1920, height: 1080, left: 0, top: 0, lod: 0, sourceWidth: 1920, sourceHeight: 1080 }),
+    JSON.stringify(L(800, 600, 1, 1920, 1080, 1)),
+  );
+  check("100% 에서 창보다 작으면 가운데", (() => {
+    const l = L(800, 600, 1, 640, 480, 1);
+    return l.width === 640 && l.height === 480 && l.left === 80 && l.top === 60;
+  })());
+  check("50% · 200%", L(800, 600, 1, 3840, 2160, 0.5).width === 1920 && L(800, 600, 1, 640, 480, 2).width === 1280 && L(800, 600, 1, 640, 480, 2).left === 0);
+  check("배율이 0 이하면 놓지 않는다", L(800, 600, 1, 640, 480, 0) === null && L(800, 600, 1, 640, 480, -1) === null);
+
+  // 배율 모드의 끝에서 끝: 배치 → (스크롤한) canvas 의 화면 사각형 → 누른 점 → 원격 화소. canvas 는 상자 div 안에 absolute 로 놓인다.
+  const clickToRemotePx = ({ boxLeft, boxTop, boxW, boxH, dpr, vw, vh, scale, scrollX, scrollY, clientX, clientY }) => {
+    const l = L(boxW, boxH, dpr, vw, vh, scale);
+    const canvasBox = { left: boxLeft + l.left / dpr - scrollX, top: boxTop + l.top / dpr - scrollY, width: l.width / dpr, height: l.height / dpr };
+    const n = input.remotePointerFromClient(clientX, clientY, canvasBox, { width: vw, height: vh });
+    return { x: (n.x / input.REMOTE_POINTER_NORMALIZED_MAX) * vw, y: (n.y / input.REMOTE_POINTER_NORMALIZED_MAX) * vh, inside: n.inside };
+  };
+  {
+    // 125% 화면 · 100% · 오른쪽 300 · 아래 100 스크롤: 상자 안 (490, 360) css = 장치 (612.5, 450) + 스크롤 장치 (375, 125)
+    const p = clickToRemotePx({ boxLeft: 10, boxTop: 40, boxW: 800, boxH: 600, dpr: 1.25, vw: 1920, vh: 1080, scale: 1, scrollX: 300, scrollY: 100, clientX: 500, clientY: 400 });
+    check("100% · 스크롤한 채 누른 점이 그 아래 원격 화소로 간다", p.inside && near(p.x, 987.5) && near(p.y, 575), JSON.stringify(p));
+  }
+  {
+    const p = clickToRemotePx({ boxLeft: 0, boxTop: 32, boxW: 800, boxH: 600, dpr: 1, vw: 640, vh: 480, scale: 2, scrollX: 400, scrollY: 0, clientX: 100, clientY: 132 });
+    check("200% · 스크롤: 화면 2px = 원격 1px", p.inside && near(p.x, 250) && near(p.y, 50), JSON.stringify(p));
+  }
+  {
+    const p = clickToRemotePx({ boxLeft: 0, boxTop: 32, boxW: 800, boxH: 600, dpr: 1, vw: 640, vh: 480, scale: 1, scrollX: 0, scrollY: 0, clientX: 40, clientY: 300 });
+    check("100% 에서 가운데 놓인 화면 바깥(왼쪽 여백)은 영상 밖이다", !p.inside, JSON.stringify(p));
+  }
+  {
+    const p = clickToRemotePx({ boxLeft: 0, boxTop: 32, boxW: 1000, boxH: 600, dpr: 1, vw: 1920, vh: 1080, scale: null, scrollX: 0, scrollY: 0, clientX: 500, clientY: 32 + 18 + 281.5 });
+    check("창에 맞춤(WebGL) — canvas 가운데는 원격 가운데", p.inside && near(p.x, 960) && near(p.y, 540), JSON.stringify(p));
+  }
+  {
+    // 2D 창에 맞춤: canvas 가 상자를 채우고 영상은 그 안에 object-contain(좌우 여백 55.6px)
+    const box = { left: 0, top: 32, width: 1000, height: 500 };
+    const center = input.remotePointerFromClient(500, 282, box, { width: 1920, height: 1080 });
+    const margin = input.remotePointerFromClient(20, 282, box, { width: 1920, height: 1080 });
+    check("창에 맞춤(2D) — 가운데는 가운데 · 좌우 여백은 영상 밖", center.inside && near(center.x, 32768) && near(center.y, 32768) && !margin.inside && margin.x === 0, JSON.stringify({ center, margin }));
   }
 }
 
@@ -538,6 +684,168 @@ console.log("뷰어 창 — 탭 목록");
     check(`files=${files} 이면 파일이 맨 앞(탭 하나)`, tabs.remoteViewerTabMenuItems(1, files).join(",") === "openFiles,close");
     check(`files=${files} 이면 파일이 맨 앞(탭 둘 이상)`, tabs.remoteViewerTabMenuItems(2, files).join(",") === "openFiles,moveToNewWindow,close");
   }
+}
+
+// ── 링크 상태 · 품질 단 표시(remote-rustdesk-adoption-design.md B-1 · B-3) ─────
+console.log("뷰어 창 — 연결 불안정 · 품질 단 표시");
+{
+  const session = await load("remote-viewer-session.ts");
+  const apply = session.applyRemoteViewerLinkMessage;
+  const jsonMessage = (body) => new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(body))]);
+  const parsed = video.parseRemoteViewerLinkMessage(jsonMessage({ type: "LinkHealth", rttMs: 42, unstable: false }));
+  check("LinkHealth 를 모르는 type 으로 버리지 않는다", parsed.kind === "json" && parsed.message.type === "LinkHealth", JSON.stringify(parsed));
+
+  const connected = apply(session.REMOTE_VIEWER_SESSION_START, {
+    type: "State",
+    state: { phase: "connected", minor: 0, permission: "control", hostOs: "windows", displays: [], notices: [{ kind: "encoderFallback", detail: "x264" }], files: true },
+  });
+  check("옛 원격 PC(Pong 을 안 보낸다)는 링크 상태가 끝까지 없다", connected.linkHealth === null);
+  let view = apply(connected, { type: "LinkHealth", rttMs: 42, unstable: false });
+  check("RTT 를 받는다", view.linkHealth?.rttMs === 42 && view.linkHealth.unstable === false);
+  view = apply(view, { type: "LinkHealth", rttMs: null, unstable: true });
+  check("불안정이 오면 불안정이다", view.linkHealth?.unstable === true && view.linkHealth.rttMs === null);
+  view = apply(view, { type: "LinkHealth", rttMs: 30, unstable: false });
+  check("돌아오면 곧바로 내린다", view.linkHealth?.unstable === false && view.linkHealth.rttMs === 30);
+  check("끊기면 링크 상태를 버린다", session.endRemoteViewerSession(view, { kind: "connectionLost" }).linkHealth === null);
+
+  check("첫 영상 머리 전에는 품질이 없다", connected.quality === null);
+  const header = { type: "VideoHeader", runId: 3, displayId: 0, width: 1920, height: 1080, fps: 30, rung: 2, avcc: "AQ==" };
+  view = apply(view, header);
+  check("머리의 단 · fps 를 보인다 — boost 필드가 없는 원격 PC 는 꺼짐", view.quality?.rung === 2 && view.quality.boost === false && view.quality.fps === 30, JSON.stringify(view.quality));
+  view = apply(view, { ...header, runId: 4, rung: 0, boost: true, fps: 60 });
+  check("새 실행의 머리가 품질을 갈아 끼운다", view.quality?.rung === 0 && view.quality.boost === true && view.quality.fps === 60);
+
+  check("접속 때 실려 온 인코더 대체를 보인다", connected.encoderFallback === "x264");
+  view = apply(view, { type: "Notice", kind: "encoderFallback", detail: "openh264" });
+  check("세션 도중의 대체가 그것을 갈아 끼운다", view.encoderFallback === "openh264");
+  view = session.dismissRemoteHostNotice(view, "encoderFallback");
+  check("알림을 닫아도 통계 줄의 인코더는 남는다", view.encoderFallback === "openh264" && !view.notices.some((n) => n.kind === "encoderFallback"));
+  check("다른 알림은 인코더를 바꾸지 않는다", apply(view, { type: "Notice", kind: "locked" }).encoderFallback === "openh264");
+}
+
+// ── 느린 디코더 따라잡기(B-4 video-2) ─────
+console.log("뷰어 창 — 느린 디코더 따라잡기");
+{
+  const slow = (newestSubmittedTsMs, lastDrawnTsMs, behindSinceMs, lastOutputAtMs, nowMs) =>
+    video.remoteVideoDecoderNeedsCatchUp({ newestSubmittedTsMs, lastDrawnTsMs, behindSinceMs, lastOutputAtMs, nowMs });
+  const behind = video.REMOTE_VIDEO_SLOW_BEHIND_MS;
+  const longFor = video.REMOTE_VIDEO_SLOW_FOR_MS;
+  check("문턱 이하로 뒤면 밀림이 아니다 — 시작 시각도 지운다", (() => {
+    const r = slow(10_000, 10_000 - behind, 1_000, 9_990, 10_000);
+    return r.behindSinceMs === null && !r.catchUp;
+  })());
+  check("아직 그린 것이 없으면 판정하지 않는다(멎은 디코더 규칙의 몫)", slow(10_000, null, null, 0, 10_000).catchUp === false);
+  check("밀리기 시작한 때를 적는다", (() => {
+    const r = slow(10_000, 9_000, null, 9_990, 10_000);
+    return r.behindSinceMs === 10_000 && !r.catchUp;
+  })());
+  check("출력이 나오는 채로 2초 밀리면 따라잡는다", (() => {
+    const r = slow(20_000, 19_000, 10_000, 10_000 + longFor - 10, 10_000 + longFor);
+    return r.catchUp && r.behindSinceMs === 10_000;
+  })());
+  check("2초가 안 됐으면 기다린다", slow(20_000, 19_000, 10_000, 11_990, 10_000 + longFor - 1).catchUp === false);
+  check("출력이 멎었으면 따라잡기가 아니다(3초 멎음 규칙이 맡는다)", (() => {
+    const r = slow(20_000, 19_000, 10_000, 10_000, 10_000 + longFor);
+    return !r.catchUp && r.behindSinceMs === 10_000;
+  })());
+  check("화면이 바뀌며 ts 가 몇 초 건너뛰어도 곧 따라잡으면 시작 시각이 지워진다", slow(15_000, 15_000, 10_000, 10_100, 10_100).behindSinceMs === null);
+}
+
+// ── 세션 도중 모니터 목록 변경 · 커서 모양(묶음 H) ─────
+console.log("뷰어 창 — Displays 메시지 · 커서 모양");
+{
+  const session = await load("remote-viewer-session.ts");
+  const cursor = await load("remote-viewer-cursor.ts");
+  const jsonMessage = (body) => new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(body))]);
+  const displays = [
+    { id: 1, width: 2560, height: 1440, primary: true },
+    { id: 2, width: 1920, height: 1080, primary: false },
+  ];
+  // Rust 는 Displays 를 창 Channel 로 보낸다(remote_viewer_link.rs ViewerWindowMessageKind::Displays) — 여기서 모르는 type 으로 버리면 목록이 영영 안 바뀐다
+  const parsed = video.parseRemoteViewerLinkMessage(jsonMessage({ type: "Displays", displays, captureDisplayId: 2 }));
+  check("Displays 를 모르는 type 으로 버리지 않는다", parsed.kind === "json" && parsed.message.type === "Displays", JSON.stringify(parsed));
+  const connected = session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, {
+    type: "State",
+    state: { phase: "connected", minor: 0, permission: "control", hostOs: "windows", displays: [displays[0]], notices: [], files: true },
+  });
+  const after = parsed.kind === "json" ? session.applyRemoteViewerLinkMessage(connected, parsed.message) : connected;
+  check("받은 Displays 가 모니터 목록을 갈아 끼운다", after.link.phase === "connected" && after.link.displays.length === 2);
+
+  check("커서 모양: 모르는 값은 화살표", cursor.parseRemoteViewerCursorShape("x") === "arrow" && cursor.parseRemoteViewerCursorShape(null) === "arrow");
+  check("커서 모양: 저장된 점을 알아본다", cursor.parseRemoteViewerCursorShape("dot") === "dot");
+  check("화살표는 브라우저 기본 커서(빈 값)", cursor.remoteViewerCursorCss("arrow") === "");
+  const dot = cursor.remoteViewerCursorCss("dot");
+  check("점은 data URL + 핫스팟 + 폴백", /^url\("data:image\/svg\+xml,[^"]+"\) \d+ \d+, crosshair$/.test(dot), dot);
+}
+
+// ── 바로 접속 기기 자동 재접속(remote-rustdesk-adoption-design.md §6 F · session-2) ─────
+console.log("뷰어 창 — 바로 접속 기기 자동 재접속");
+{
+  const reconnect = await load("remote-viewer-reconnect.ts");
+  const session = await load("remote-viewer-session.ts");
+  const plan = (reason, attempts = 0, sinceFirstDropMs = 0, autoApproved = true) =>
+    reconnect.planRemoteViewerReconnect({ reason, autoApproved, attempts, sinceFirstDropMs });
+  const lost = { kind: "connectionLost" };
+  const busy = { kind: "denied", reason: "busy" };
+  const retryIn = (p) => (p.kind === "retry" ? p.retryInMs : null);
+
+  check("망 단절이면 1초 뒤 다시 건다", retryIn(plan(lost)) === 1_000, JSON.stringify(plan(lost)));
+  check("호스트가 알린 망 단절(Bye connectionLost)도 다시 건다", retryIn(plan({ kind: "bye", reason: "connectionLost" })) === 1_000);
+  const intervals = [0, 1, 2, 3, 4, 5, 6, 9].map((n) => retryIn(plan(lost, n)));
+  check("간격은 1 → 2 → 4 → 8 → 16 → 30초, 그 뒤로 30초", intervals.join(",") === "1000,2000,4000,8000,16000,30000,30000,30000", intervals.join(","));
+  check("승인 창으로 선 세션(autoApproved=false)은 다시 걸지 않는다", plan(lost, 0, 0, false).kind === "stop");
+  check("재시도 중의 Busy(호스트가 옛 세션을 아직 쥐고 있다)는 계속한다", retryIn(plan(busy, 1, 1_000)) === 2_000);
+  check("첫 접속의 Busy 는 다시 걸지 않는다", plan(busy, 0).kind === "stop");
+  for (const reason of ["hostStopped", "peerRemoved", "hostDisabled", "hostShutdown", "idle", "preempted", "viewerLeft", "captureFailed", "bannerLost", "unknown"]) {
+    check(`의도한 종료 bye:${reason} 는 멈춘다`, plan({ kind: "bye", reason }, 1, 1_000).kind === "stop");
+  }
+  for (const reason of ["rejected", "timeout", "noUi", "unknown"]) {
+    check(`거절 denied:${reason} 는 멈춘다(재시도 중이어도)`, plan({ kind: "denied", reason }, 2, 3_000).kind === "stop");
+  }
+  for (const kind of ["stopped", "unknownToHost", "relayRefused", "protocolViolation", "decoderFailed", "pinUnsupported"]) {
+    check(`${kind} 는 멈춘다`, plan({ kind }, 1, 1_000).kind === "stop");
+  }
+  check("창 쪽 사유(디코더 · 커맨드 실패)도 멈춘다", plan({ kind: "decoderUnsupported", detail: "x" }).kind === "stop" && plan({ kind: "commandFailed", message: "x" }).kind === "stop");
+  const limit = reconnect.REMOTE_VIEWER_RECONNECT_LIMIT_MS;
+  check("2분 한도는 120초다", limit === 120_000);
+  check("다음 시도가 첫 끊김부터 2분 안이면 건다", retryIn(plan(lost, 6, limit - 30_000)) === 30_000);
+  check("다음 시도가 2분을 넘기면 멈춘다", plan(lost, 6, limit - 29_999).kind === "stop" && plan(busy, 3, limit).kind === "stop");
+
+  // 다시 선 세션의 autoApproved 를 창 상태에서 읽는다 — 옛 호스트 · 옛 뷰어 net 은 싣지 않는다(= 자동 재접속 없음)
+  const connectedWith = (autoApproved) => {
+    const state = { phase: "connected", minor: 0, permission: "control", hostOs: "windows", displays: [], notices: [], files: true };
+    if (autoApproved !== undefined) state.autoApproved = autoApproved;
+    return session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, { type: "State", state }).link;
+  };
+  check("바로 접속 세션이면 창 상태에 autoApproved 가 선다", connectedWith(true).autoApproved === true);
+  check("승인 창 세션은 false", connectedWith(false).autoApproved === false);
+  check("필드가 없으면(옛 호스트) false", connectedWith(undefined).autoApproved === false);
+}
+
+// ── 세션 도중 보기 전용으로 낮추기(remote-rustdesk-adoption-design.md §6 G · session-7) ─────
+console.log("뷰어 창 — 원격 PC 가 보기 전용으로 낮춤");
+{
+  const session = await load("remote-viewer-session.ts");
+  const jsonMessage = (body) => new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(body))]);
+  const parsed = video.parseRemoteViewerLinkMessage(jsonMessage({ type: "PermissionChanged", permission: "view" }));
+  check("PermissionChanged 를 모르는 type 으로 버리지 않는다", parsed.kind === "json" && parsed.message.type === "PermissionChanged", JSON.stringify(parsed));
+  const connectedAs = (permission) =>
+    session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, {
+      type: "State",
+      state: { phase: "connected", minor: 0, permission, hostOs: "windows", displays: [], notices: [], files: permission === "control", autoApproved: true },
+    });
+  const lowered = parsed.kind === "json" ? session.applyRemoteViewerLinkMessage(connectedAs("control"), parsed.message) : connectedAs("control");
+  check(
+    "제어 세션이 보기로 바뀌고 파일 버튼이 꺼진다",
+    lowered.link.phase === "connected" && lowered.link.permission === "view" && session.remoteViewerFilesAvailability(lowered.link) === "viewOnly",
+    JSON.stringify(lowered.link),
+  );
+  check("알림 줄이 선다", lowered.loweredToViewNotice === true);
+  check("자동 재접속이 꺼진다(다시 붙으면 제어로 되살아난다)", lowered.link.phase === "connected" && lowered.link.autoApproved === false);
+  const raised = session.applyRemoteViewerLinkMessage(connectedAs("view"), { type: "PermissionChanged", permission: "control" });
+  check("올리는 변경은 받지 않는다", raised.link.phase === "connected" && raised.link.permission === "view" && raised.loweredToViewNotice === false);
+  const early = session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, { type: "PermissionChanged", permission: "view" });
+  check("연결 전에 온 것은 버린다", early.link.phase === "connecting" && early.loweredToViewNotice === false);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);
