@@ -5,7 +5,8 @@
 //! (세션 알림은 입력이 아니라 "다시 판정" 신호다 — 순서는 OS마다 다르다, P0 4).
 //!
 //! 스레드: SCM 제어 처리기(사건만 보낸다) · 임대 파이프 서버 · net stdout 읽기 · net/도우미 stderr → 서비스 로그 · 도우미 기동(파이프 연결
-//! 대기) · 도우미 종료 감시. net · 도우미는 서비스의 kill-on-close 잡에 든다 — 서비스가 죽으면 같이 죽는다(P0 3).
+//! 대기) · 도우미 종료 감시. net 은 서비스의 kill-on-close 잡에, 도우미는 도우미마다 따로 만든 kill-on-close 잡에 든다(한 잡에는 한 세션의
+//! 프로세스만 — VM 실측) — 서비스가 죽으면 핸들이 닫혀 같이 죽는다(P0 3).
 //!
 //! 이 파일은 띄우는 쪽만 한다 — `--logon-child` 도우미 쪽은 `logon_child_windows`(인자 계약은 core `AGENT_LOGON_CHILD_ARG`).
 
@@ -94,7 +95,7 @@ enum LogonServiceEvent {
     NetToGui(HostNetToGuiMessage),
     NetToService(LogonNetToServiceMessage),
     NetExited { process_id: u32, why: String },
-    AgentStarted { number: u32, process: OwnedHandle, process_id: u32, console_session: u32, stderr: File },
+    AgentStarted { number: u32, process: OwnedHandle, process_id: u32, console_session: u32, stderr: File, job: OwnedHandle },
     AgentFailed { number: u32, error: String },
     AgentExited { process_id: u32 },
 }
@@ -274,6 +275,9 @@ struct LogonRunningChild {
     process: OwnedHandle,
     process_id: u32,
     console_session: u32,
+    /// 이 도우미만 든 kill-on-close 잡 — 서비스가 죽으면 핸들이 닫혀 도우미 · 캡쳐 손자가 같이 끝난다. net 이 든 서비스 잡은 못 쓴다:
+    /// 세션 0 프로세스가 든 잡에 콘솔 세션 프로세스를 넣으면 `AssignProcessToJobObject` 가 5 로 실패했다(VM 실측 — 한 잡 = 한 세션).
+    _job: OwnedHandle,
 }
 
 struct LogonServiceRuntime {
@@ -440,7 +444,7 @@ impl LogonServiceRuntime {
                     self.stop_logon_net();
                 }
             }
-            LogonServiceEvent::AgentStarted { number, process, process_id, console_session, stderr } => {
+            LogonServiceEvent::AgentStarted { number, process, process_id, console_session, stderr, job } => {
                 self.log.audit(LogonServiceAuditEvent::AgentLaunched { console_session, number });
                 pump_child_stderr(stderr, format!("logon-child {process_id}"), Arc::clone(&self.log));
                 match process.try_clone() {
@@ -454,8 +458,14 @@ impl LogonServiceRuntime {
                     }
                     Err(error) => self.log.line(&format!("logon-child {process_id} exit cannot be watched: {error}")),
                 }
-                if let Some(previous) = self.child.replace(LogonRunningChild { process, process_id, console_session }) {
+                if let Some(previous) = self.child.replace(LogonRunningChild { process, process_id, console_session, _job: job }) {
                     self.log.line(&format!("logon-child {} was still tracked when {process_id} started", previous.process_id));
+                    // 잡을 바로 놓으면 정리(눌린 키 해제 · 잠금) 중인 옛 도우미가 죽는다 — 끝날 때까지 쥔다(서비스가 죽으면 같이 닫힌다)
+                    std::thread::spawn(move || {
+                        // SAFETY: 옛 도우미의 살아 있는 프로세스 핸들.
+                        unsafe { WaitForSingleObject(previous.process.as_raw_handle(), INFINITE) };
+                        drop(previous);
+                    });
                 }
             }
             LogonServiceEvent::AgentFailed { number, error } => self.log.audit(LogonServiceAuditEvent::AgentLaunchFailed { number, error }),
@@ -999,7 +1009,7 @@ impl LogonServiceRuntime {
                 [create_logon_pipe_server(&names.to_agent, LOGON_AGENT_PIPE_SDDL)?, create_logon_pipe_server(&names.from_agent, LOGON_AGENT_PIPE_SDDL)?],
                 self.owner_confirmed_event.try_clone()?,
                 self.handed_over_event.try_clone()?,
-                self.job.try_clone()?,
+                crate::capture_supervisor::create_kill_on_close_job().map_err(|e| io::Error::new(e.kind(), format!("logon child job: {e}")))?,
             ))
         })();
         let (pipes, owner_event, handed_event, job) = match handles {
@@ -1012,7 +1022,7 @@ impl LogonServiceRuntime {
         let (own_exe, system32, events) = (self.own_exe.clone(), self.system32.clone(), self.events_tx.clone());
         std::thread::spawn(move || {
             let event = match connect_and_spawn_logon_child(&names, pipes, net_process_id, &own_exe, &system32, console_session, [&owner_event, &handed_event], &job) {
-                Ok((process, process_id, stderr)) => LogonServiceEvent::AgentStarted { number, process, process_id, console_session, stderr },
+                Ok((process, process_id, stderr)) => LogonServiceEvent::AgentStarted { number, process, process_id, console_session, stderr, job },
                 Err(error) => LogonServiceEvent::AgentFailed { number, error: error.to_string() },
             };
             let _loop_gone = events.send(event);

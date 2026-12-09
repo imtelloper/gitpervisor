@@ -2,7 +2,8 @@
 //! `logon_service_decision` · `logon_store_check`, 순서는 `logon_service_windows` 가 한다. 실패는 대상(경로 · 세션 · 파이프)과 OS 오류를 담아
 //! 돌려준다.
 //!
-//! 이 파일의 함수는 서비스(LocalSystem)로만 의미가 있다 — 개발기에서 부르는 테스트를 두지 않는다(실기는 격리 VM, 설계서 §8).
+//! 이 파일의 함수는 서비스(LocalSystem)로만 의미가 있다 — 개발기에서 부르는 테스트를 두지 않는다(실기는 격리 VM, 설계서 §8). 예외 하나:
+//! `audit.log` 의 실제 DACL 은 임시 폴더에서 사용자 권한으로 잰다(아래 tests — 무해하다).
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -471,7 +472,7 @@ fn create_process_in_job(
             // SAFETY: 두 핸들 모두 살아 있다. 잡에 못 넣었으면 재개하지 않고 끝낸다 — 서비스 수명에 묶이지 않은 자식을 남기지 않는다.
             unsafe {
                 if AssignProcessToJobObject(job.as_raw_handle(), process_handle.as_raw_handle()) == 0 {
-                    let error = os_error(&format!("put {} (pid {}) into the service job", application.display(), process.dwProcessId));
+                    let error = os_error(&format!("put {} (pid {}) into its job", application.display(), process.dwProcessId));
                     TerminateProcess(process_handle.as_raw_handle(), 1);
                     return Err(error);
                 }
@@ -763,5 +764,32 @@ impl Write for LogonPipeIo {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// `audit.log` 의 실제 DACL — 서비스가 만드는 함수 그대로 임시 폴더에 만들고 OS 가 돌려주는 DACL 을 읽는다. SDDL 문자열만 비교한 테스트는
+/// "상속으로 SY 가 붙는다"는 틀린 가정을 못 잡았다(VM: 보호된 DACL 에 주인 읽기만 남아 첫 줄 뒤 덧붙이기가 거부됐다). 소유자 `O:SY` 는
+/// SeRestore 가 있어야 붙어서 떼고 만든다.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpv_remote_core::logon_store_check::{check_logon_audit_log_access, logon_audit_log_sddl, logon_system_access, LOGON_SYSTEM_AUDIT_LOG_ACCESS};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+
+    #[test]
+    fn audit_log_created_by_the_service_really_lets_system_append() {
+        let token = crate::input_relay_windows::open_this_process_token(TOKEN_QUERY).unwrap();
+        let owner = token_user_sid(&token).unwrap();
+        let root = std::env::temp_dir().join(format!("gpv-logon-audit-dacl-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let audit = root.join("audit.log");
+        let sddl = logon_audit_log_sddl(&owner).unwrap();
+        append_logon_store_log_line(&audit, b"{}\n", Some(sddl.strip_prefix("O:SY").unwrap()), 1024 * 1024).unwrap();
+        let observed = LogonStoreDirectoryObservation { owner_sid: "S-1-5-18".into(), ..observe_logon_store_directory(&audit).unwrap() };
+        let system = logon_system_access(observed.dacl.as_deref());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(system & LOGON_SYSTEM_AUDIT_LOG_ACCESS, LOGON_SYSTEM_AUDIT_LOG_ACCESS, "SY 가 받은 것 {system:#x} — {:?}", observed.dacl);
+        assert_eq!(check_logon_audit_log_access(&observed), Ok(()));
+        assert!(observed.dacl_protected, "남의 상속 ACE 가 섞이지 않는다");
     }
 }

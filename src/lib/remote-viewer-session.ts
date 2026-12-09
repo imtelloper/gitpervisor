@@ -42,7 +42,8 @@ export type RemoteViewerLinkView =
       /** 원격 PC 의 로그온 화면 세션(HelloAck 의 `logonScreen`) — 파일 · 클립보드가 없는 세션이라 그 UI 를 숨긴다(remote-logon-screen §4.5 (1) 4). */
       logonScreen: boolean;
     }
-  | { phase: "disconnected"; reason: RemoteViewerEndReason };
+  /** `logonScreen` = 끊긴 세션이 로그온 화면 세션이었다 — 다시 접속해도 승인 창이 없다(허용 기기 · 바로 접속만 받는다). */
+  | { phase: "disconnected"; reason: RemoteViewerEndReason; logonScreen: boolean };
 
 export interface RemoteViewerSessionView {
   link: RemoteViewerLinkView;
@@ -140,7 +141,8 @@ export function endRemoteViewerSession(
 ): RemoteViewerSessionView {
   // 먼저 정해진 사유가 이긴다 — 이 창이 스스로 끊으면 Rust 가 뒤이어 "stopped" 를 보내는데, 그것이 진짜 사유를 덮으면 안 된다.
   if (view.link.phase === "disconnected") return view;
-  return { ...view, link: { phase: "disconnected", reason }, path: null, linkHealth: null };
+  const logonScreen = view.link.phase === "connected" && view.link.logonScreen;
+  return { ...view, link: { phase: "disconnected", reason, logonScreen }, path: null, linkHealth: null };
 }
 
 export function dismissRemoteHostNotice(

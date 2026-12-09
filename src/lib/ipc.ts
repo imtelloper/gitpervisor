@@ -4450,6 +4450,8 @@ export type RemoteLogonLeaseState =
   | "failed";
 /** 서비스 사본이 지금 설정과 다른 곳. 키가 다르면 백엔드가 이미 사본을 껐다 — 릴레이 · 빠진 기기는 [다시 맞추기](refresh) 몫. */
 export interface RemoteLogonCopyDrift {
+  /** 켜 둔 기기가 있는데 서비스에 쓸 사본이 없다(지워졌거나 저장소 검사에 걸렸다) — [다시 맞추기]가 고친다. */
+  copyMissing: boolean;
   endpointDiffers: boolean;
   relayDiffers: boolean;
   missingPeers: string[];

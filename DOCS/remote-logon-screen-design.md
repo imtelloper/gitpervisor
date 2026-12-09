@@ -129,9 +129,16 @@ C는 버리지 않는다 — 무인 PIN(M2)을 만들 때 이 서비스가 그 �
 | `remote-logon\` | (저장소) | 소유자 SYSTEM, `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)` — 일반 사용자 · 비승격 관리자는 목록도 못 본다 |
 | `remote-logon\logon.json` | `ownerSid` · `relayUrls` · `peers[]`(`viewerId` · `name` · `allowControl`) · `endpointId`(공개키 — 대조용) · `enabledAtUtc` · `appVersion` | 상속 |
 | `remote-logon\host.key` | 사용자 `host.key`의 바이트 사본 | 상속 |
-| `remote-logon\audit.log` | 로그온 화면 세션의 접속 기록(JSON Lines, `host_audit.rs`와 같은 형식 · 회전) — **서비스만 쓴다** | 상속 + `(A;;FR;;;<ownerSid>)` |
+| `remote-logon\audit.log` | 로그온 화면 세션의 접속 기록(JSON Lines, `host_audit.rs`와 같은 형식 · 회전) — **서비스만 쓴다** | **명시**: `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;<ownerSid>)` |
 | `remote-logon\handover.json` | 인계 대기 상태(§4.4) — 크래시 뒤 복구용 | 상속 |
-| `remote-logon\revoke-queue\` | 사용자 GUI가 서비스에 닿지 못할 때 남기는 **회수 요청**(§3.3) | 상속 + `(A;;0x2;;;<ownerSid>)`(파일 추가만) |
+| `remote-logon\revoke-queue\` | 사용자 GUI가 서비스에 닿지 못할 때 남기는 **회수 요청**(§3.3) | **명시**: `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x2;;;<ownerSid>)`(주인은 파일 추가만) |
+
+`audit.log` · `revoke-queue\`는 처음에 "상속 + 주인 줄"이었다 — `CreateDirectoryW` · `CreateFileW`에 DACL을 직접 주면 보호하지 않은 DACL이어도
+부모의 상속 ACE가 붙지 않아 보호된 DACL에 주인 줄만 남았고, 서비스(SYSTEM)가 대기열을 못 열어 `storeRejected`, `audit.log`는 첫 줄 뒤 덧붙이기가
+거부됐다`[실측 — VM 첫 실기]`. 그래서 SY · BA를 적는다. 이미 켠 PC는 검사(`check_logon_store_directory` · `check_logon_audit_log_access`)가
+"SY에게 서비스가 하는 일의 권한이 없음"을 거절로 보고 [다시 맞추기](승격 `refresh`)가 아래 1처럼 옆으로 옮겨 새로 만든다. 그 객체는 소유자가 SY이고
+BA 줄이 없어 승격 단계가 관찰 · 이름 바꾸기에 `SeBackupPrivilege`를 켠다(이름 바꾸기는 그 객체의 `SYNCHRONIZE` · 속성 읽기를 요구한다 — 부모의
+하위 삭제로는 `DELETE`만 생긴다`[실측 — 개발기 임시 폴더]`). 회귀 테스트는 SDDL 문자열이 아니라 임시 폴더에 만든 실제 DACL을 읽는다.
 
 **저장소 바꿔치기 대비(검토 C2)** — 표준 사용자는 `%ProgramData%` 아래에 폴더를 먼저 만들 수 있다(기본 ACL이 사용자에게 폴더 생성을 준다).
 그래서 "이미 있으면 그대로 쓴다"가 아니다.
@@ -207,7 +214,7 @@ C는 버리지 않는다 — 무인 PIN(M2)을 만들 때 이 서비스가 그 �
  │ GitpervisorRemoteLogon (LocalSystem)           │ ③ 콘솔 세션에  │ gitpervisor-remote-agent --logon-child         │
  │  = gitpervisor-remote-agent --logon-service    │   SYSTEM 기동  │  (SYSTEM · stdin/stdout = ② 서버 쪽 핸들 ·     │
  │  · 세션 변경 · 받기 판정 · 임대 파이프 · 감사  │──────────────▶│   주인 확인 이벤트 핸들)                       │
- │  · 잡: net + 도우미(다른 세션도 들어감, P0 3)  │               │  · Winlogon 에서만 캡쳐 · 주입. 기본 데스크톱은 │
+ │  · 잡: net 하나 · 도우미마다 따로(한 잡=한 세션)│               │  · Winlogon 에서만 캡쳐 · 주입. 기본 데스크톱은 │
  │      │ ① stdio(시작 프레임 + GUI ↔ net 계약)    │               │    주인 확인 이벤트가 켜진 뒤에만               │
  │      ▼                                         │               │  · SYSTEM 캡쳐 자식(lpDesktop = 지금 입력 데스크톱)│
  │ gitpervisor-remote-net --host --logon-mode     │──② 클라이언트─▶│  · SAS → 세션 0 자식(D-7 8)                    │
@@ -265,9 +272,12 @@ SCM 디스패처가 필요하다(net 크레이트는 `#![forbid(unsafe_code)]`�
   모드는 서비스 왕복을 기다려야 하므로 **future를 돌려주는 모양으로 바꾼다**(자식 모드 런처는 즉시 끝나는 future로 감싼다) — P3 범위에 넣었다.
   로그온 모드의 링크는 `child: None`이고, 그러면 net의 세션 끝 처리가 도우미 종료를 기다리지 않는다 → **도우미 종료를 기다리고 판단하는 것은
   서비스다**(아래).
-- **도우미도 서비스의 잡(`KILL_ON_JOB_CLOSE`)에 넣는다** — 검토(I4)는 "잡의 프로세스는 한 세션에 있어야 한다"고 했지만, 세션 0 SYSTEM이
-  콘솔 세션(1)에 `CREATE_SUSPENDED`로 띄운 프로세스가 세션 0 잡에 들어갔고, 잡 핸들을 닫자 그 프로세스가 끝났다`[실측 P0 3 — Win10 · 11]`. 그래서
-  서비스가 죽으면 도우미도 같이 죽는다. 정상 끝은 그대로: 서비스가 도우미 핸들을 쥐고, 세션 끝 · 정지 때 링크를 닫아(도우미는 stdin EOF로
+- **도우미는 도우미마다 따로 만든 `KILL_ON_JOB_CLOSE` 잡에 넣고 서비스가 그 핸들을 쥔다** — net이 든 서비스 잡에는 못 넣는다. 세션 0 SYSTEM이
+  콘솔 세션(1)에 `CREATE_SUSPENDED`로 띄운 프로세스는 **빈 잡**(서비스가 새로 만든 세션 0 잡)에는 들어가고 잡 핸들을 닫자 끝났지만`[실측 P0 3 — Win10 · 11]`,
+  세션 0 프로세스(net)가 이미 든 잡에 넣으면 `AssignProcessToJobObject`가 오류 5로 실패했다 — 콘솔 하나만 든 잡은 된다`[실측 — VM 첫 실기, SYSTEM]`.
+  한 잡에는 한 세션의 프로세스만 든다(검토 I4의 주장이 이 모양으로 맞았다). P0 3은 빈 잡으로만 재서 이것을 놓쳤고, 첫 실기에서 도우미 기동이
+  `agentLaunchFailed` → 뷰어 `captureFailed`로 끝났다. 서비스가 죽으면 핸들이 닫혀 도우미도 같이 죽는다. 새 도우미가 섰는데 옛 도우미가 아직
+  정리 중이면 그 잡은 옛 도우미가 끝날 때까지 쥔다(바로 놓으면 눌린 키 해제 · 잠금 전에 죽는다). 정상 끝은 그대로: 서비스가 도우미 핸들을 쥐고, 세션 끝 · 정지 때 링크를 닫아(도우미는 stdin EOF로
   `session_guard` 정리 — 눌린 키 해제 · 캡쳐 정지 · 잠금 규칙) 최대 5초`[가정]` 기다린 뒤 남으면 끝낸다(잡 강제 종료는 정리를 건너뛰므로 마지막
   수단이다). 캡쳐 손자는 도우미가 쥔 kill-on-close 잡에 든다(같은 세션 — D-7 3의 방식, 중첩 잡). 시작할 때 남은 `--logon-child`를 이미지 경로 +
   세션으로 찾아 내리는 정리(검토 21)는 잡이 거두므로 방어용으로만 남긴다.
@@ -625,7 +635,7 @@ Server VM은 없다 → Server 항목은 전부 "미실측".
 |---|---|---|---|---|
 | 1 | 서비스에서 `LogonUserW(LocalService)` → `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` 토큰의 무결성 · 특권 · 로그온 SID | 특권 = SeChangeNotify 하나 · 무결성 System 아님 | 두 번째 서비스(가상 계정 · RESTRICTED · RequiredPrivileges)로 | **특권 통과 · 무결성 실패 → 보완해 통과.** 로그온 토큰 특권 11개(SeImpersonate · SeAssignPrimaryToken · SeCreateGlobal …) → 제한 토큰은 `SeChangeNotifyPrivilege` 하나. 무결성은 제한 뒤에도 **System(S-1-16-16384)**. `SetTokenInformation(TokenIntegrityLevel, S-1-16-12288)`이 성공해 High로 내려가고, 그 토큰의 자식도 정상(user32 · 릴레이 HTTPS). 로그온 SID는 `LogonUserW` 호출마다 새 `S-1-5-5-0-x`(그룹 15개는 그대로). → §4.1 1에 High 낮추기 추가 |
 | 2 | 그 토큰 + `lpDesktop = ""` + 프로세스 SD SYSTEM만으로 net 기동 · 다른 LocalService 프로세스의 `OpenProcess` | net이 릴레이에 붙음 · 남의 OpenProcess 실패 | 위와 같다 | **SD를 고쳐 통과.** `lpDesktop=""` → 창 스테이션 `Service-0x0-3e5$` · 데스크톱 `Default`, user32 정상, 릴레이(`use1-1.relay.n0.iroh.link`) HTTPS 200(0.8~1.0초). `NULL`도 같은 곳으로 떠서 0xC0000142가 없었다(.NET 자식 기준). net 바이너리 대신 같은 토큰 · 같은 SD의 탐침 자식으로 쟀다 — iroh 연결 자체는 P4 실기. 남의 LocalService 토큰(특권 그대로) 프로세스가 연 결과: `D:P(A;;GA;;;SY)`만 → QUERY_LIMITED · VM_READ · VM_WRITE는 5지만 **READ_CONTROL · WRITE_DAC가 열려**(대상 SD = `O:LSD:P(A;;0x1fffff;;;SY)`, 소유자 암묵 권한) DACL을 고쳐 쓴 뒤 VM_READ · ALL_ACCESS까지 열림. `O:SYD:P(A;;GA;;;SY)` → 8가지 접근 전부 5. `D:P(A;;GA;;;SY)(A;;RC;;;OW)` → READ_CONTROL만. 기본 SD(SY · LS GA) → 전부 열림. → §4.1 2를 `O:SY`로 |
-| 3 | 세션 0 잡에 콘솔 세션 프로세스 넣기 | 실패(검토 주장)를 확인 — 도우미 수명 관리 설계(§4.1)의 근거 | 넣어지면 잡으로 단순화 | **넣어진다(검토 주장과 다름).** 세션 0 SYSTEM이 SYSTEM 토큰의 세션을 콘솔(1)로 바꿔 `CREATE_SUSPENDED`로 띄운 프로세스 → `AssignProcessToJobObject` 성공. `KILL_ON_JOB_CLOSE` 잡에 넣고 잡 핸들을 닫자 그 프로세스가 끝났다. → §4.1 "도우미도 잡에" |
+| 3 | 세션 0 잡에 콘솔 세션 프로세스 넣기 | 실패(검토 주장)를 확인 — 도우미 수명 관리 설계(§4.1)의 근거 | 넣어지면 잡으로 단순화 | **넣어진다(검토 주장과 다름).** 세션 0 SYSTEM이 SYSTEM 토큰의 세션을 콘솔(1)로 바꿔 `CREATE_SUSPENDED`로 띄운 프로세스 → `AssignProcessToJobObject` 성공. `KILL_ON_JOB_CLOSE` 잡에 넣고 잡 핸들을 닫자 그 프로세스가 끝났다. **단 빈 잡으로만 쟀다** — VM 첫 실기(SYSTEM)에서 세션 0 프로세스(net)가 이미 든 잡에 콘솔 프로세스를 넣으면 오류 5, 콘솔 하나만 든 잡은 성공: **한 잡 = 한 세션**. → §4.1 "도우미는 도우미마다 따로 잡에" |
 | 4 | 로그오프 뒤 콘솔 세션 번호 · 세션 알림 순서(LOGOFF · CONSOLE_CONNECT · LOGON · LOCK) | 표로 기록 — 판정은 순서에 기대지 않는다 | — | 로그오프: `SESSION_LOGOFF(1) → CONSOLE_DISCONNECT(1) → CONSOLE_CONNECT(3)` — **콘솔 번호가 1 → 3으로 바뀌고**, 그 사이 `WTSGetActiveConsoleSessionId` = 0xFFFFFFFF(0.1초 남짓). 로그온: `SESSION_LOGON(3)` 하나(새 번호 없음 · LOCK 없음). 잠금: `SESSION_LOCK`. 서비스의 `WTSDisconnectSession`: `CONSOLE_DISCONNECT(1) → SESSION_LOCK(1) → CONSOLE_CONNECT(2)`. 끊긴 세션으로 다시 로그온: **Win11** `CONSOLE_DISCONNECT(2) → SESSION_UNLOCK(1) → CONSOLE_CONNECT(1)`, **Win10** `CONSOLE_DISCONNECT(2) → CONSOLE_CONNECT(1) → SESSION_UNLOCK(1)` — OS마다 순서가 다르다(알림을 "다시 판정" 신호로만 쓰는 §4.3 그대로). ARSO 부팅: `SESSION_LOGON → SESSION_LOCK`(0.05~1.1초) |
 | 5 | Winlogon(로그오프 상태 · 재부팅 직후)에서 SYSTEM DXGI 프레임 · Winlogon → Default 전환 때 캡쳐 재기동 시간 | 프레임이 나옴 · 재기동 1초 안 | 도우미 안 Desktop Duplication(본 설계서 부록 A-4) | **통과.** 설치된 `gitpervisor-remote-agent.exe --capture --source dxgi:0:0 --encoder openh264`를 콘솔 세션 SYSTEM · `lpDesktop = winsta0\Winlogon`으로 띄움: 로그오프 화면 · 재부팅 직후 로그온 화면 · 잠금 화면 · 끊김 뒤 새 콘솔 세션 모두 FLV가 나옴(4KB까지 0.09~1.8초). 입력 데스크톱이 바뀐 뒤(30ms 폴링 감지 포함) 새 데스크톱으로 다시 띄워 4KB까지 **0.08~0.94초**. 주의 둘: 새 콘솔 세션이 막 생긴 순간의 첫 실행이 22 · 21로 끝난 적이 있다(0.7초 뒤 재시도로 됨 — D-7 5의 백오프로 덮임). 끊긴 세션에 붙은 캡쳐는 계속 21(화면 없음) |
 | 6 | SYSTEM `SendInput` → LogonUI(Windows 10 · 11 각각) | 암호 입력 · 로그온 성공 | 기능 성립 불가 — 사용자 보고 | **통과(둘 다).** 콘솔 세션 SYSTEM이 입력 데스크톱에 붙어 `KEYEVENTF_UNICODE`로 암호 + Enter: 로그오프 화면 · 재부팅 직후 화면 · 잠금 화면 · ARSO 잠금 · 끊김 뒤 로그온 화면 전부 로그온/해제 성공. 잠금 화면은 커튼(LockApp)이 Default에 있어 **첫 키 뒤 입력 데스크톱이 Winlogon으로 바뀐다** — 다시 붙어야 들어간다(§4.2 주입 스레드의 데스크톱 따라가기가 필요한 이유). Ctrl+Alt+Del 요구 정책이 꺼진 상태에서만 쟀다 |
@@ -722,7 +732,7 @@ root에서 사용자 세션을 잠그는 수단 · 백그라운드 항목 알림
 | I1 net 시작 승격 검사가 SYSTEM 도우미에 걸림 | `net/src/lib.rs:run_remote_net` → `host_start_refusal(ask_agent_whether_token_is_elevated)` 확인 | 로그온 모드에는 `--agent-exe` · 직접 런처가 없음 → 검사 경로 자체가 없음, 인자 조합 거절 테스트 | — |
 | I2 net `forbid(unsafe_code)` → 파이프 서버 불가 | `remote/net/src/lib.rs:8` 확인 | 서비스가 서버 · net은 tokio 클라이언트 · `GetNamedPipeClientProcessId` 확인 · 서버 쪽 핸들을 도우미 stdio로 → `pipe_server_is_this_agent(…, Some(0))` 그대로 | — |
 | I3 런처가 동기 · `child: None`이면 종료 대기 없음 | `host_agent_link.rs:46` · `host_session.rs`의 `(ctx.agent_launcher)()` 확인 | 런처를 future로(P3) · 도우미 종료 판단은 서비스 | — |
-| I4 콘솔 세션 도우미는 세션 0 잡에 못 넣음 | **P0 3 실측으로 뒤집힘** — Win10 · 11 모두 넣어지고 잡 닫힘에 같이 죽는다 | 도우미도 서비스의 `KILL_ON_JOB_CLOSE` 잡에 넣는다 · 정상 끝은 그대로 서비스가 핸들 보유 · EOF 정리 후 기다렸다 종료 · 잔재 정리는 방어용 · 업데이트 정지가 도우미 · 손자 종료를 기다림 | 3 |
+| I4 콘솔 세션 도우미는 세션 0 잡에 못 넣음 | P0 3(빈 잡)에서는 넣어졌지만 **VM 첫 실기에서 맞았다** — net(세션 0)이 든 잡에는 오류 5. 한 잡 = 한 세션 | 도우미는 도우미마다 따로 만든 `KILL_ON_JOB_CLOSE` 잡에 넣고 서비스가 쥔다 · 정상 끝은 그대로 서비스가 핸들 보유 · EOF 정리 후 기다렸다 종료 · 잔재 정리는 방어용 · 업데이트 정지가 도우미 · 손자 종료를 기다림 | 3 |
 | I5 데스크톱 따라 캡쳐 재기동은 중계에만 | `capture_supervisor.rs`가 `start_capture_child_through_relay`로만 데스크톱을 고름 확인 | "SYSTEM 직접" 경로 추가(`create_suspended_relay_capture_child` · `relay_capture_desktop_path` 재사용, `desktop_is_elsewhere` 거짓) | 5 |
 | I6 세션 가드는 이유 무관 잠금 | `session_guard.rs:394` 확인 | 인계 성공(`hostHandover` + 서비스의 인계됨 신호)만 잠금 제외 + 테스트. **`consoleUserChanged`는 잠금 유지 — 동의하지 않음**, 이유 §4.5 · Q14 | 8 |
 | I7 PREINSTALL에서 옛 exe에 새 인자 | `installer-hooks.nsh`의 PREINSTALL이 파일 교체 전임 확인 | 레지스트리 존재 확인 + `$SYSDIR\sc.exe` + 상태 폴링 | — |

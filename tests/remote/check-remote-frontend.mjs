@@ -655,6 +655,10 @@ console.log("뷰어 창 — 파일 버튼의 상태");
   check("파일 필드 전의 뷰어 net(필드 없음)은 지원하지 않음으로 읽는다", availability(connectedAs("control", undefined)) === "unsupported");
   const ended = session.endRemoteViewerSession(connectedAs("control", true), { kind: "stopped" });
   check("끊긴 뒤에는 버튼이 없다", availability(ended) === null);
+  // 로그온 화면 세션은 다시 접속해도 승인을 받지 않는다 — "승인을 다시 받아야" 안내를 빼는 근거
+  const logonState = { phase: "connected", minor: 0, permission: "control", hostOs: "windows", displays: [], notices: [{ kind: "logonScreen" }] };
+  const logonEnded = session.endRemoteViewerSession(session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, { type: "State", state: logonState }), { kind: "stopped" });
+  check("끊긴 세션이 로그온 화면이었는지 남는다", logonEnded.link.logonScreen === true && ended.link.logonScreen === false);
 }
 
 // ── 뷰어 창의 디스플레이 목록 갱신(설계서 §11.3) ─────────────────────────────
@@ -1104,13 +1108,17 @@ console.log("설정 — 로그아웃 상태에서도 접속");
       !logon.remoteLogonAccessOffersDisable({ serviceInstalled: false }, []),
   );
   const healthy = { serviceInstalled: true, startDisabled: false, storePresent: true };
-  const drift = (d) => ({ copyDrift: { endpointDiffers: false, relayDiffers: false, missingPeers: [], ...d } });
+  const drift = (d) => ({ copyDrift: { copyMissing: false, endpointDiffers: false, relayDiffers: false, missingPeers: [], ...d } });
   const notice = (status, lease, any = true) => logon.remoteLogonServiceNotice({ ...healthy, ...status }, lease, any);
   check("맞으면 안내가 없다", notice({}, drift({})) === "none" && notice({}, null) === "none");
   check("켜 둔 기기가 없으면 서비스가 없어도 조용하다", notice({ serviceInstalled: false }, null, false) === "none");
   check("켜 둔 기기가 있는데 서비스가 없으면 다시 켜기(enable)", notice({ serviceInstalled: false }, null) === "serviceMissing" && logon.remoteLogonServiceNoticeAction("serviceMissing") === "enable");
   check("업데이트가 남긴 꺼진 서비스는 기기가 없어도 알린다", notice({ startDisabled: true }, null, false) === "startDisabled");
   check("사본이 비었으면 알린다", notice({ storePresent: false }, null) === "copyMissing");
+  check(
+    "저장소 폴더는 있는데 서비스에 사본이 없으면(거절 포함) 다시 맞추기",
+    notice({}, drift({ copyMissing: true, missingPeers: ["gpv-rv1:AA"] })) === "copyMissing" && logon.remoteLogonServiceNoticeAction("copyMissing") === "refresh",
+  );
   check("키가 바뀌었으면 릴레이 차이보다 먼저 말한다", notice({}, drift({ endpointDiffers: true, relayDiffers: true })) === "keyChanged");
   check(
     "릴레이 · 빠진 기기는 다시 맞추기(refresh)",

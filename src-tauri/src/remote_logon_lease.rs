@@ -117,20 +117,29 @@ pub(crate) fn logon_lease_grant(reply: &LogonLeaseReply) -> Option<LogonLeaseGra
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteLogonCopyDrift {
+    /// 켜 둔 기기가 있는데 서비스에 쓸 사본이 없다 — 사본이 지워졌거나 저장소 검사에 걸렸다(서비스가 SYSTEM 으로 못 여는 대기열 등).
+    /// 저장소 폴더는 있어서 `storePresent` 로는 안 보인다(VM 실측). [다시 맞추기]가 저장소를 고쳐 만든다.
+    pub copy_missing: bool,
     pub endpoint_differs: bool,
     pub relay_differs: bool,
     /// 이 PC 에서 켜 둔 기기 중 사본에 없는 것.
     pub missing_peers: Vec<String>,
 }
 
-/// 서비스 `Status` 와 지금 설정을 비교한다. 사본이 없으면(`endpointId` 없음) None — 그때는 UI 가 서비스 · 저장소 상태로 안내한다.
+/// 서비스 `Status` 와 지금 설정을 비교한다. 사본이 없으면(`endpointId` 없음 — 없음 · 거절을 서비스가 가르지 않는다) 켜 둔 기기가 있을 때만
+/// `copy_missing`, 없으면 None(맞출 것이 없다).
 pub(crate) fn logon_copy_drift(reply: &LogonLeaseReply, known_endpoint: Option<&str>, host: &HostConfigFile) -> Option<RemoteLogonCopyDrift> {
-    let LogonLeaseReply::Status { endpoint_id: Some(copy_endpoint), relay_urls_hash, logon_peers, .. } = reply else { return None };
+    let LogonLeaseReply::Status { endpoint_id, relay_urls_hash, logon_peers, .. } = reply else { return None };
+    let Some(copy_endpoint) = endpoint_id else {
+        let missing_peers = logon_peer_ids(host);
+        return (!missing_peers.is_empty()).then_some(RemoteLogonCopyDrift { copy_missing: true, endpoint_differs: false, relay_differs: false, missing_peers });
+    };
     let in_copy = |viewer_id: &str| {
         let Ok(key) = decode_viewer_id(viewer_id) else { return false };
         logon_peers.iter().any(|candidate| decode_viewer_id(candidate).as_ref() == Ok(&key))
     };
     Some(RemoteLogonCopyDrift {
+        copy_missing: false,
         endpoint_differs: known_endpoint.is_some_and(|known| known.trim() != copy_endpoint.trim()),
         relay_differs: relay_urls_hash.as_deref() != Some(logon_relay_urls_hash(&host.relay_urls).as_str()),
         missing_peers: logon_peer_ids(host).into_iter().filter(|viewer_id| !in_copy(viewer_id)).collect(),
@@ -372,17 +381,22 @@ mod tests {
         };
         let same_relay = Some(logon_relay_urls_hash(&host.relay_urls));
         let in_step = logon_copy_drift(&status(Some("EP"), same_relay.clone(), vec![viewer(2), viewer(1)]), Some("EP"), &host).unwrap();
-        assert_eq!(in_step, RemoteLogonCopyDrift { endpoint_differs: false, relay_differs: false, missing_peers: vec![] });
+        assert_eq!(in_step, RemoteLogonCopyDrift { copy_missing: false, endpoint_differs: false, relay_differs: false, missing_peers: vec![] });
         let drift = logon_copy_drift(&status(Some("OLD"), Some("other".into()), vec![viewer(1), viewer(9)]), Some("EP"), &host).unwrap();
-        assert_eq!(drift, RemoteLogonCopyDrift { endpoint_differs: true, relay_differs: true, missing_peers: vec![viewer(2)] });
+        assert_eq!(drift, RemoteLogonCopyDrift { copy_missing: false, endpoint_differs: true, relay_differs: true, missing_peers: vec![viewer(2)] });
         // net 이 아직 주소를 알려 주지 않았으면 키는 비교하지 않는다
         assert!(!logon_copy_drift(&status(Some("OLD"), same_relay.clone(), vec![]), None, &host).unwrap().endpoint_differs);
-        // 사본이 없으면 비교할 것이 없다
-        assert_eq!(logon_copy_drift(&status(None, None, vec![]), Some("EP"), &host), None);
+        // 사본이 없거나 저장소가 거절됐다(서비스는 둘 다 endpointId 없음) — 켜 둔 기기가 있으면 [다시 맞추기]로 안내한다(VM: 대기열 DACL 에 SY 가 없어
+        // 서비스가 사본을 거절했는데 설정 화면에는 아무 안내가 없었다)
+        assert_eq!(
+            logon_copy_drift(&status(None, None, vec![]), Some("EP"), &host),
+            Some(RemoteLogonCopyDrift { copy_missing: true, endpoint_differs: false, relay_differs: false, missing_peers: vec![viewer(1), viewer(2)] })
+        );
+        assert_eq!(logon_copy_drift(&status(None, None, vec![]), Some("EP"), &HostConfigFile { enabled: false, ..host.clone() }), None, "받기를 껐으면 사본이 없는 것이 맞다");
         assert_eq!(logon_copy_drift(&LogonLeaseReply::Applied, Some("EP"), &host), None);
         assert_eq!(
             serde_json::to_string(&in_step).unwrap(),
-            r#"{"endpointDiffers":false,"relayDiffers":false,"missingPeers":[]}"#,
+            r#"{"copyMissing":false,"endpointDiffers":false,"relayDiffers":false,"missingPeers":[]}"#,
             "프런트 RemoteLogonCopyDrift 와 같은 키"
         );
     }

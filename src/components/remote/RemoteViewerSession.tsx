@@ -710,7 +710,7 @@ export function RemoteViewerSession({
                   {t.handoverGaveUp}
                 </div>
               )}
-              <div className="text-[11px] text-fg-dim">{t.reconnectHint}</div>
+              {!link.logonScreen && <div className="text-[11px] text-fg-dim">{t.reconnectHint}</div>}
               <div className="flex justify-end gap-2">
                 <button onClick={() => onCloseTab(sessionId)} className={remoteViewerCardBtnCls}>
                   {t.closeTab}

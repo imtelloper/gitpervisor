@@ -35,14 +35,59 @@ pub fn is_plain_sid_string(sid: &str) -> bool {
     !rest.is_empty() && rest.split('-').all(|part| !part.is_empty() && part.len() <= 10 && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `revoke-queue\` — 상속 + 주인에게 파일 추가만(§3.2 표). 보호하지 않는 DACL 이라 저장소의 SY · BA 가 상속으로 붙는다.
+/// `revoke-queue\` — SY · BA 전체 + 주인에게 파일 추가만(§3.2 표). SY · BA 는 적어 둬야 한다: `CreateDirectoryW` 에 DACL 을 직접 주면
+/// 저장소의 상속 ACE 가 붙지 않고 보호된 DACL 로 남아, 서비스(SYSTEM)가 대기열을 못 열었다(VM 실측 — `storeRejected`).
 pub fn logon_revoke_queue_sddl(owner_sid: &str) -> Option<String> {
-    is_plain_sid_string(owner_sid).then(|| format!("O:SYD:(A;;0x2;;;{owner_sid})"))
+    is_plain_sid_string(owner_sid).then(|| format!("O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x2;;;{owner_sid})"))
 }
 
-/// `audit.log` — 상속 + 주인 읽기. 주인은 서비스 기록을 읽기만 한다(§3.4).
+/// `audit.log` — SY · BA 전체 + 주인 읽기. 주인은 서비스 기록을 읽기만 한다(§3.4). SY 를 적는 이유는 대기열과 같다 — 빠지면 첫 줄 뒤
+/// 덧붙이기가 거부됐다(VM 실측).
 pub fn logon_audit_log_sddl(owner_sid: &str) -> Option<String> {
-    is_plain_sid_string(owner_sid).then(|| format!("O:SYD:(A;;FR;;;{owner_sid})"))
+    is_plain_sid_string(owner_sid).then(|| format!("O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{owner_sid})"))
+}
+
+/// 서비스(SYSTEM)가 저장소 폴더마다 해야 하는 일 — 관찰(`READ_CONTROL` · 속성) · 목록 · 파일 추가 · 하위 삭제(대기열 비우기 · 바꿔 끼우기).
+pub const LOGON_SYSTEM_DIRECTORY_ACCESS: u32 = 0x1 | FILE_ADD_FILE | 0x40 | 0x80 | 0x2_0000 | 0x10_0000;
+/// 서비스가 `audit.log` 를 여는 권한 — `FILE_APPEND_DATA | SYNCHRONIZE | FILE_READ_ATTRIBUTES`(logon_service_win32 `append_logon_store_log_line`).
+pub const LOGON_SYSTEM_AUDIT_LOG_ACCESS: u32 = 0x4 | 0x80 | 0x10_0000;
+
+/// 그 DACL 이 SYSTEM 에게 주는 권한 — 허용의 합에서 거부의 합을 뺀다(ACE 순서와 무관하게 받지 않는 쪽으로). 일반 권한(GA · GR · GW · GX)은
+/// 파일 권한으로 펼친다. NULL DACL 은 전부다.
+// ponytail: ACE 의 상속 전용(IO) 표시를 보지 않는다 — IO 만 SY 에게 주는 DACL 은 통과한다(우리가 만드는 설명자에는 없다). 관찰에 ACE 표시를 실어야 막힌다
+pub fn logon_system_access(dacl: Option<&[LogonStoreAce]>) -> u32 {
+    let Some(dacl) = dacl else { return u32::MAX };
+    let expand = |mask: u32| {
+        let mut expanded = mask & 0x0FFF_FFFF;
+        for (generic, file) in [(0x1000_0000, 0x1F_01FF), (0x8000_0000, 0x12_0089), (0x4000_0000, 0x12_0116), (0x2000_0000, 0x12_00A0)] {
+            if mask & generic != 0 {
+                expanded |= file;
+            }
+        }
+        expanded
+    };
+    let (mut allowed, mut denied) = (0u32, 0u32);
+    for ace in dacl.iter().filter(|ace| sid_is(&ace.trustee_sid, SID_LOCAL_SYSTEM)) {
+        if ace.allow {
+            allowed |= expand(ace.access_mask);
+        } else {
+            denied |= expand(ace.access_mask);
+        }
+    }
+    allowed & !denied
+}
+
+fn require_system_access(dacl: Option<&[LogonStoreAce]>, required: u32) -> Result<(), LogonStoreRejection> {
+    let missing = required & !logon_system_access(dacl);
+    if missing != 0 {
+        return Err(LogonStoreRejection::SystemAccessMissing { missing });
+    }
+    Ok(())
+}
+
+/// 이미 있는 `audit.log` 에 서비스가 덧붙일 수 있는가 — 고치기 전 설명자로 만든 파일은 SY 가 없다. 승격 단계가 걸린 것을 옆으로 옮긴다.
+pub fn check_logon_audit_log_access(observed: &LogonStoreDirectoryObservation) -> Result<(), LogonStoreRejection> {
+    require_system_access(observed.dacl.as_deref(), LOGON_SYSTEM_AUDIT_LOG_ACCESS)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +153,8 @@ pub enum LogonStoreRejection {
     NotRegularFile,
     MultipleHardLinks { count: u32 },
     TooLarge { size_bytes: u64, max_bytes: u64 },
+    /// 서비스(SYSTEM)가 해야 하는 일의 권한이 없다 — 고치기 전 설명자로 만든 대기열 · `audit.log`(보호된 DACL 에 SY 없음).
+    SystemAccessMissing { missing: u32 },
 }
 
 fn sid_is(sid: &str, expected: &str) -> bool {
@@ -125,7 +172,7 @@ pub fn check_logon_store_directory(observed: &LogonStoreDirectoryObservation, ki
         return Err(LogonStoreRejection::UntrustedOwner { owner_sid: observed.owner_sid.clone() });
     }
     // 보호되지 않으면 %ProgramData% 의 상속 ACE(사용자 폴더 생성)가 섞인다 — 부모가 바뀌면 다시 상속받으니 ACE 만 보고 넘기지 않는다.
-    // 회수 대기열은 방금 검사한 저장소에서 상속받는 것이 설계다(§3.2 표 "상속 +")
+    // 회수 대기열은 방금 검사한 저장소 아래라 보호를 요구하지 않는다(만들 때는 보호한다 — 상속에 기대면 SY 가 빠졌다)
     if !observed.dacl_protected && !matches!(kind, LogonStoreDirectoryKind::RevokeQueue { .. }) {
         return Err(LogonStoreRejection::DaclNotProtected);
     }
@@ -142,7 +189,8 @@ pub fn check_logon_store_directory(observed: &LogonStoreDirectoryObservation, ki
             return Err(LogonStoreRejection::ForeignWriteAccess { trustee_sid: ace.trustee_sid.clone(), access_mask: ace.access_mask });
         }
     }
-    Ok(())
+    // 남이 못 쓰는 것만으로는 모자라다 — 서비스가 못 열면 그 저장소로는 받지 않는다. 걸리면 승격 단계가 옆으로 옮기고 새로 만든다(이미 켠 PC 복구)
+    require_system_access(Some(dacl), LOGON_SYSTEM_DIRECTORY_ACCESS)
 }
 
 pub fn check_logon_store_file(observed: &LogonStoreFileObservation, kind: LogonStoreFileKind) -> Result<(), LogonStoreRejection> {
@@ -251,8 +299,8 @@ mod tests {
 
     #[test]
     fn owner_sid_sddl_rejects_injection() {
-        assert_eq!(logon_revoke_queue_sddl(OWNER).as_deref(), Some("O:SYD:(A;;0x2;;;S-1-5-21-1111-2222-3333-1001)"));
-        assert_eq!(logon_audit_log_sddl(OWNER).as_deref(), Some("O:SYD:(A;;FR;;;S-1-5-21-1111-2222-3333-1001)"));
+        assert_eq!(logon_revoke_queue_sddl(OWNER).as_deref(), Some("O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x2;;;S-1-5-21-1111-2222-3333-1001)"));
+        assert_eq!(logon_audit_log_sddl(OWNER).as_deref(), Some("O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;S-1-5-21-1111-2222-3333-1001)"));
         for bad in ["", "S-1-", "S-1-5-21-1)(A;;GA;;;WD", "WD", "S-1-5--1", "s-1-5-18", "S-1-5-18 ", "S-1-5-99999999999"] {
             assert_eq!(logon_revoke_queue_sddl(bad), None, "{bad:?}");
             assert_eq!(logon_audit_log_sddl(bad), None, "{bad:?}");
@@ -263,11 +311,9 @@ mod tests {
     fn our_own_descriptors_pass_our_own_check() {
         assert_eq!(check_logon_store_directory(&observed_from_sddl(LOGON_STORE_PARENT_SDDL, SID_LOCAL_SYSTEM), &LogonStoreDirectoryKind::Parent), Ok(()));
         assert_eq!(check_logon_store_directory(&observed_from_sddl(LOGON_STORE_SDDL, SID_LOCAL_SYSTEM), &LogonStoreDirectoryKind::Store), Ok(()));
-        // 회수 대기열 = 상속받은 저장소 ACE + 주인 파일 추가
-        let mut queue = observed_from_sddl(LOGON_STORE_SDDL, SID_LOCAL_SYSTEM);
-        queue.dacl_protected = false;
-        queue.dacl.as_mut().unwrap().extend(observed_from_sddl(&logon_revoke_queue_sddl(OWNER).unwrap(), SID_LOCAL_SYSTEM).dacl.unwrap());
+        let queue = observed_from_sddl(&logon_revoke_queue_sddl(OWNER).unwrap(), SID_LOCAL_SYSTEM);
         assert_eq!(check_logon_store_directory(&queue, &LogonStoreDirectoryKind::RevokeQueue { owner_sid: OWNER.into() }), Ok(()));
+        assert_eq!(check_logon_audit_log_access(&observed_from_sddl(&logon_audit_log_sddl(OWNER).unwrap(), SID_LOCAL_SYSTEM)), Ok(()));
         // 그 대기열 ACE 를 저장소에 두면 거절 — 주인 예외는 대기열에만 있다
         let mut store = observed_from_sddl(LOGON_STORE_SDDL, SID_LOCAL_SYSTEM);
         store.dacl.as_mut().unwrap().push(LogonStoreAce { trustee_sid: OWNER.into(), allow: true, access_mask: 0x2 });
@@ -307,6 +353,25 @@ mod tests {
             LogonStoreAce { trustee_sid: BU.into(), allow: true, access_mask: 0x12_00A9 },
         ]);
         assert_eq!(check_logon_store_directory(&observed, &store), Ok(()));
+    }
+
+    #[test]
+    fn system_access_is_required_where_the_service_works() {
+        // 고치기 전 설명자(VM 실측: 보호된 DACL 에 주인 줄만 남았다) — 서비스가 대기열을 못 열고 audit.log 에 못 덧붙였다
+        let queue_kind = LogonStoreDirectoryKind::RevokeQueue { owner_sid: OWNER.into() };
+        let old_queue = observed_from_sddl(&format!("O:SYD:P(A;;0x2;;;{OWNER})"), SID_LOCAL_SYSTEM);
+        assert_eq!(check_logon_store_directory(&old_queue, &queue_kind), Err(LogonStoreRejection::SystemAccessMissing { missing: LOGON_SYSTEM_DIRECTORY_ACCESS }));
+        let old_audit = observed_from_sddl(&format!("O:SYD:P(A;;FR;;;{OWNER})"), SID_LOCAL_SYSTEM);
+        assert_eq!(check_logon_audit_log_access(&old_audit), Err(LogonStoreRejection::SystemAccessMissing { missing: LOGON_SYSTEM_AUDIT_LOG_ACCESS }));
+        // 저장소도 같다 — SY 읽기만이면 하위 삭제 · 파일 추가가 빠진다
+        let read_only = observed_from_sddl("O:SYD:P(A;OICI;FR;;;SY)(A;OICI;FA;;;BA)", SID_LOCAL_SYSTEM);
+        assert_eq!(check_logon_store_directory(&read_only, &LogonStoreDirectoryKind::Store), Err(LogonStoreRejection::SystemAccessMissing { missing: 0x2 | 0x40 }));
+        // 일반 권한은 펼쳐 본다 · 거부는 허용보다 앞선다 · NULL DACL 은 전부다
+        assert_eq!(check_logon_store_directory(&observed_from_sddl("O:SYD:P(A;;GA;;;SY)", SID_LOCAL_SYSTEM), &LogonStoreDirectoryKind::Store), Ok(()));
+        let mut denied = observed_from_sddl(LOGON_STORE_SDDL, SID_LOCAL_SYSTEM);
+        denied.dacl.as_mut().unwrap().insert(0, LogonStoreAce { trustee_sid: SID_LOCAL_SYSTEM.into(), allow: false, access_mask: 0x40 });
+        assert_eq!(check_logon_store_directory(&denied, &LogonStoreDirectoryKind::Store), Err(LogonStoreRejection::SystemAccessMissing { missing: 0x40 }));
+        assert_eq!(logon_system_access(None), u32::MAX);
     }
 
     #[test]

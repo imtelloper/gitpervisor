@@ -52,6 +52,8 @@ export function remoteLogonServiceNotice(
   if (!anyLogonPeer) return "none";
   if (!status.storePresent) return "copyMissing";
   const drift = lease?.copyDrift ?? null;
+  // 저장소 폴더는 있는데 서비스가 쓸 사본이 없다 — 지워졌거나 서비스가 저장소를 거절했다
+  if (drift?.copyMissing) return "copyMissing";
   if (drift?.endpointDiffers) return "keyChanged";
   if (drift && (drift.relayDiffers || drift.missingPeers.length > 0)) return "copyStale";
   return "none";
