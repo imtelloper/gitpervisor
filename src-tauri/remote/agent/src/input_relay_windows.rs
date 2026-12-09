@@ -169,7 +169,7 @@ fn input_desktop_name_if_known() -> Option<String> {
     }
 }
 
-fn wide_nul(text: &OsStr) -> Vec<u16> {
+pub(crate) fn wide_nul(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
@@ -215,7 +215,7 @@ pub(crate) fn run_input_relay_mode(mode: InputRelayMode) -> i32 {
 }
 
 /// 같은 실행 파일인가. 대소문자만 접는다 — 둘 다 API 가 준 전체 경로다.
-fn same_image_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_image_path(a: &Path, b: &Path) -> bool {
     matches!((a.to_str(), b.to_str()), (Some(a), Some(b)) if a.to_lowercase() == b.to_lowercase())
 }
 
@@ -249,7 +249,7 @@ fn named_pipe_server_session_id(pipe: HANDLE) -> io::Result<u32> {
     Ok(server_session)
 }
 
-fn system32_dir() -> io::Result<PathBuf> {
+pub(crate) fn system32_dir() -> io::Result<PathBuf> {
     let mut buffer = [0u16; 260];
     // SAFETY: 버퍼 길이를 같이 넘긴다.
     let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
@@ -759,7 +759,7 @@ fn duplicate_process_handle_into(process: &OwnedHandle, agent_process_id: u32) -
 
 // ---- 런처(예약 작업이 세션 0 에 SYSTEM 으로 띄운다) ----
 
-fn open_this_process_token(access: u32) -> io::Result<OwnedHandle> {
+pub(crate) fn open_this_process_token(access: u32) -> io::Result<OwnedHandle> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: GetCurrentProcess 는 닫을 것이 없는 가짜 핸들이고 token 은 성공했을 때만 채워진다.
     if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) } == 0 {
@@ -770,7 +770,7 @@ fn open_this_process_token(access: u32) -> io::Result<OwnedHandle> {
 }
 
 /// SYSTEM 토큰에 있지만 꺼져 있는 특권을 켠다: 세션 바꾸기(TCB) · 다른 토큰으로 프로세스 띄우기(AssignPrimaryToken · IncreaseQuota).
-fn enable_token_privileges(token: HANDLE, names: &[windows_sys::core::PCWSTR]) -> io::Result<()> {
+pub(crate) fn enable_token_privileges(token: HANDLE, names: &[windows_sys::core::PCWSTR]) -> io::Result<()> {
     for &name in names {
         let mut luid = LUID { LowPart: 0, HighPart: 0 };
         // SAFETY: name 은 windows-sys 의 NUL 로 끝나는 상수다.
@@ -931,10 +931,10 @@ fn describe_sas_policy_value(value: Option<u32>) -> String {
 }
 
 /// HKLM 의 시스템 정책 키(읽기 · 쓰기). 내려가며 닫는다.
-struct SasPolicyKey(HKEY);
+pub(crate) struct SasPolicyKey(HKEY);
 
 impl SasPolicyKey {
-    fn open() -> Result<Self, String> {
+    pub(crate) fn open() -> Result<Self, String> {
         let path = wide_nul(OsStr::new(SAS_POLICY_KEY));
         let mut key: HKEY = std::ptr::null_mut();
         // SAFETY: path 는 NUL 로 끝나고 key 는 호출 동안 산다. 성공하면 Drop 이 닫는다.
@@ -960,7 +960,7 @@ impl SasPolicyKey {
     }
 
     /// None = 값을 지운다(원래 없던 것으로 되돌린다).
-    fn write(&self, value: Option<u32>) -> Result<(), String> {
+    pub(crate) fn write(&self, value: Option<u32>) -> Result<(), String> {
         let name = wide_nul(OsStr::new(SAS_POLICY_VALUE));
         // SAFETY: 열린 키, NUL 로 끝나는 이름, DWORD 4바이트.
         let status = unsafe {
@@ -1305,7 +1305,7 @@ fn hand_over_relay_capture_reply(shared: &RelayPipeShared, run: u32, outcome: Re
     }
 }
 
-fn create_manual_reset_event() -> io::Result<OwnedHandle> {
+pub(crate) fn create_manual_reset_event() -> io::Result<OwnedHandle> {
     // SAFETY: 이름 없는 수동 리셋 이벤트, 처음은 꺼짐.
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if event.is_null() {

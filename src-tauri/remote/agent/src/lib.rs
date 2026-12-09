@@ -82,6 +82,11 @@ mod inject_macos;
 mod inject_x11;
 mod logon_revoke_reconcile;
 mod logon_service_decision;
+mod logon_service_plan;
+#[cfg(windows)]
+mod logon_service_win32;
+#[cfg(windows)]
+mod logon_service_windows;
 mod logon_store_check;
 #[cfg(target_os = "macos")]
 mod macos_sys;
@@ -148,6 +153,9 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     if let Some(mode) = input_relay_windows::input_relay_mode_of_args(&args) {
         return input_relay_windows::run_input_relay_mode(mode);
     }
+    if args.first().map(String::as_str) == Some(gpv_remote_core::local_frame::AGENT_LOGON_SERVICE_ARG) {
+        return run_logon_service_args(app_version, &args);
+    }
     if args.first().map(String::as_str) == Some(AGENT_RESTORE_DISPLAYS_ARG) {
         return run_display_restore_mode(&args[1..]);
     }
@@ -199,6 +207,23 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
         .inspect_err(|error| agent_log!("this agent's own path could not be read, so `--capture` children cannot start: {error}"))
         .ok();
     serve_net_link(app_version, io::stdin(), NetFrameWriter::new(Box::new(io::stdout())), backend, capture_program, events, incoming, backlog)
+}
+
+/// `--logon-service`(이 인자 하나만): Windows 로그온 화면 서비스 본체(`logon_service_windows`). 다른 OS 에는 이 모드가 없다 — 맥 감독은
+/// L2 단계에서 따로 만든다(DOCS/remote-logon-screen-design.md §8.2).
+fn run_logon_service_args(app_version: &str, args: &[String]) -> i32 {
+    if args.len() != 1 {
+        agent_log!("{} takes no other arguments", args[0]);
+        return AGENT_EXIT_BAD_ARGS;
+    }
+    #[cfg(windows)]
+    return logon_service_windows::run_logon_service_mode(app_version);
+    #[cfg(not(windows))]
+    {
+        let _ = app_version;
+        agent_log!("{} is a Windows service mode; this OS has no logon-screen service yet", args[0]);
+        AGENT_EXIT_BAD_ARGS
+    }
 }
 
 /// `--restore-displays <파일>`(가짜 빌드는 뒤에 `--fake --fake-input-log <기록>` 을 더 받는다): 세션이 바꾼 해상도를 복구 파일대로 되돌리고
@@ -777,6 +802,18 @@ mod tests {
             assert_eq!(run(&[AGENT_INPUT_RELAY_ARG, "12"]), AGENT_EXIT_BAD_ARGS);
             assert_eq!(run(&[AGENT_INPUT_RELAY_SAS_ARG]), AGENT_EXIT_BAD_ARGS);
         }
+    }
+
+    /// 개발기(SYSTEM 아님)에서는 서비스 본체가 SCM 에 붙기 전에 끝난다 — 이 테스트가 서비스를 띄우지 않는다.
+    #[test]
+    fn logon_service_mode_takes_only_its_own_argument_and_needs_system() {
+        use gpv_remote_core::local_frame::AGENT_LOGON_SERVICE_ARG;
+        let run = |args: &[&str]| run_remote_agent("0.0.0", args.iter().map(|arg| arg.to_string()).collect());
+        assert_eq!(run(&[AGENT_LOGON_SERVICE_ARG, "--child"]), AGENT_EXIT_BAD_ARGS);
+        #[cfg(windows)]
+        assert_eq!(run(&[AGENT_LOGON_SERVICE_ARG]), logon_service_windows::LOGON_SERVICE_EXIT_NOT_SYSTEM);
+        #[cfg(not(windows))]
+        assert_eq!(run(&[AGENT_LOGON_SERVICE_ARG]), AGENT_EXIT_BAD_ARGS);
     }
 
     #[test]

@@ -36,7 +36,10 @@ arboard = { version = "3", default-features = false }
 # System_Registry = 중계가 SendSAS 앞뒤로 SoftwareSASGeneration 정책을 읽고 쓴다(부록 D-7). 메인 패키지가 이미 켠 기능이라 새로 빌드되는 것이 없다.
 # SendSAS 자체는 sas.dll 을 LoadLibraryExW 로 부른다 — Security_Authentication_Identity 는 이 한 함수에 비해 크다.
 # System_Shutdown = LockWorkStation(desktop_lock.rs — 뷰어의 [잠그기] · "끝나면 잠그기").
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Shutdown", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# 로그온 화면 서비스(logon_service_windows.rs, DOCS/remote-logon-screen-design.md §5.1): System_Services = SCM 디스패처 · 제어 처리기,
+# System_Environment = net · 주인 앱의 환경 블록, System_EventLog = 이벤트 로그 한 줄, System_Diagnostics_ToolHelp = 시작 때 남은 콘솔 도우미 찾기,
+# Wdk_System_Threading = 그 프로세스의 명령줄(NtQueryInformationProcess). 전부 같은 windows-sys 의 기능이라 새 크레이트가 없다.
+windows-sys = { version = "0.59", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_EventLog", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_Shutdown", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 # DXGI 는 COM 이라 windows-sys 로는 못 부른다(인터페이스가 맨 포인터다). 메인 패키지가 같은 일(commands/record.rs 의
 # dxgi_output_index)에 쓰는 0.61 을 그대로 쓴다 — Cargo.lock 에 새 크레이트가 생기지 않는다. 쓰는 곳: displays_windows.rs(디스플레이
 # 열거 — 어댑터 · 출력 번호 · 가상 데스크톱 좌표. Graphics_Gdi 는 DXGI_OUTPUT_DESC 의 HMONITOR 타입), `--capture` 의 Windows 원본

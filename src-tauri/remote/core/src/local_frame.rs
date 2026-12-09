@@ -379,6 +379,70 @@ pub enum LogonNetToServiceMessage {
     LogonAuditLine { entry: RemoteAuditEntry },
 }
 
+/// 로그온 화면 서비스의 SCM 이름(remote-logon-screen §5.1) — 승격 단계가 이 이름으로 등록하고, GUI 가 임대 파이프 서버 PID 를 이 서비스의
+/// PID 와 대조한다(§4.4).
+pub const LOGON_SERVICE_NAME: &str = "GitpervisorRemoteLogon";
+/// 도우미 exe 를 서비스 본체로 띄우는 인자(이 인자 하나만). 등록하는 쪽(메인 exe 의 승격 단계)과 도우미가 같은 값을 읽는다.
+pub const AGENT_LOGON_SERVICE_ARG: &str = "--logon-service";
+/// 서비스가 콘솔 세션에 SYSTEM 으로 띄우는 도우미의 인자: `--logon-child --owner-confirmed-event <핸들> --handed-over-event <핸들>`.
+/// stdin · stdout = 서비스가 만든 도우미 파이프의 서버 쪽 핸들(net 이 클라이언트). 두 이벤트는 서비스가 만든 수동 리셋 이벤트의 상속 핸들
+/// (10진수) — 주인 확인(§4.2) · 인계됨(§4.5 잠금 규칙). 둘 다 서비스 → 도우미 한 방향이고 net 을 거치지 않는다.
+pub const AGENT_LOGON_CHILD_ARG: &str = "--logon-child";
+pub const AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG: &str = "--owner-confirmed-event";
+pub const AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG: &str = "--handed-over-event";
+/// 임대 파이프(§4.4) — 서비스가 서버, 주인 사용자의 GUI 가 클라이언트. 연결이 곧 임대다. 첫 프레임은 다른 로컬 연결처럼 양쪽의 `Version`.
+pub const LOGON_LEASE_PIPE_NAME: &str = r"\\.\pipe\gitpervisor-remote-logon";
+
+/// GUI → 서비스(임대 파이프). 올리는 변경은 형식에 없다 — 사본의 기기는 승격 단계에서만 늘어난다(§3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum LogonLeaseRequest {
+    /// 받기를 넘겨 달라. 실린 스냅숏으로 서비스는 사본을 줄이기만 한다(§3.3 2). `relay_urls_hash` = [`logon_relay_urls_hash`].
+    Acquire { endpoint_id: String, logon_peers: Vec<String>, relay_urls_hash: String },
+    Status,
+    RevokePeer { viewer_id: String },
+    Disable,
+}
+
+/// 서비스 → GUI(임대 파이프).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum LogonLeaseReply {
+    /// 서비스가 받기를 멈췄다 — 이제 사용자 net 을 띄워도 된다. 두 잠금 값은 인계일 때만 참 · 값이 있다(§4.5 (1) 7 · 8).
+    Granted {
+        lock_on_session_end: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock_if_no_session_within_ms: Option<u64>,
+    },
+    /// 사본의 지금 모양(§3.3 어긋남 표시). 사본이 없거나 검사에 걸렸으면 `endpoint_id` · `relay_urls_hash` 가 없다.
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_urls_hash: Option<String>,
+        logon_peers: Vec<String>,
+        app_version: String,
+        receiving: bool,
+    },
+    /// `RevokePeer` · `Disable` 을 사본에 적용했다.
+    Applied,
+}
+
+/// 릴레이 URL 목록의 대조값(§3.3 2) — GUI 와 서비스가 같은 함수로 만든다. 순서 · 앞뒤 공백 차이는 같은 목록으로 본다. 암호 해시가
+/// 아니다: 어긋나면 서비스가 받지 않을 뿐이라(늘리는 길이 아니다) 충돌을 노릴 이유가 없다 — core 에 해시 크레이트를 들이지 않는다.
+pub fn logon_relay_urls_hash(relay_urls: &[String]) -> String {
+    let mut urls: Vec<&str> = relay_urls.iter().map(|url| url.trim()).collect();
+    urls.sort_unstable();
+    urls.dedup();
+    // FNV-1a 64
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in urls.join("\n").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +697,39 @@ mod tests {
             // 같은 stdout 의 GUI 계약 독자는 모르는 이벤트로 건너뛴다
             assert_eq!(decode_local_json_body::<HostNetToGuiMessage>(&frame[5..]), Ok(HostNetToGuiMessage::Unknown));
         }
+    }
+
+    #[test]
+    fn logon_lease_messages_keep_their_json_shape_and_relay_hash_ignores_order() {
+        let requests: [(LogonLeaseRequest, &str); 4] = [
+            (
+                LogonLeaseRequest::Acquire { endpoint_id: "EP".into(), logon_peers: vec!["gpv-rv1:AA".into()], relay_urls_hash: "h".into() },
+                r#"{"type":"Acquire","endpointId":"EP","logonPeers":["gpv-rv1:AA"],"relayUrlsHash":"h"}"#,
+            ),
+            (LogonLeaseRequest::Status, r#"{"type":"Status"}"#),
+            (LogonLeaseRequest::RevokePeer { viewer_id: "gpv-rv1:AA".into() }, r#"{"type":"RevokePeer","viewerId":"gpv-rv1:AA"}"#),
+            (LogonLeaseRequest::Disable, r#"{"type":"Disable"}"#),
+        ];
+        for (message, expected) in requests {
+            assert_eq!(serde_json::to_string(&message).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<LogonLeaseRequest>(expected.as_bytes()), Ok(message));
+        }
+        let replies: [(LogonLeaseReply, &str); 4] = [
+            (LogonLeaseReply::Granted { lock_on_session_end: true, lock_if_no_session_within_ms: Some(120_000) }, r#"{"type":"Granted","lockOnSessionEnd":true,"lockIfNoSessionWithinMs":120000}"#),
+            (LogonLeaseReply::Granted { lock_on_session_end: false, lock_if_no_session_within_ms: None }, r#"{"type":"Granted","lockOnSessionEnd":false}"#),
+            (
+                LogonLeaseReply::Status { endpoint_id: Some("EP".into()), relay_urls_hash: None, logon_peers: vec![], app_version: "0.24.0".into(), receiving: false },
+                r#"{"type":"Status","endpointId":"EP","logonPeers":[],"appVersion":"0.24.0","receiving":false}"#,
+            ),
+            (LogonLeaseReply::Applied, r#"{"type":"Applied"}"#),
+        ];
+        for (message, expected) in replies {
+            assert_eq!(serde_json::to_string(&message).unwrap(), expected);
+            assert_eq!(decode_local_json_body::<LogonLeaseReply>(expected.as_bytes()), Ok(message));
+        }
+        let a = logon_relay_urls_hash(&["https://b.example".into(), " https://a.example".into()]);
+        assert_eq!(a, logon_relay_urls_hash(&["https://a.example".into(), "https://b.example".into(), "https://a.example".into()]));
+        assert_ne!(a, logon_relay_urls_hash(&["https://a.example".into()]));
+        assert_eq!(a.len(), 16);
     }
 }
