@@ -89,6 +89,7 @@ mod tests {
             lease: LogonLeaseState::Free,
             net_running,
             viewer_session_active,
+            logon_agent_session: None,
             locked_owner_session_receivable: MACOS_LOCKED_OWNER_SESSION_RECEIVABLE,
             now_ms: T0,
         }
@@ -114,7 +115,7 @@ mod tests {
         // 원격으로 주인이 로그인 → 인계 대기 + 앱 기동(§7.1 로그인 뒤 인계)
         let d = decide_logon_service(receiving, &observe(owner(false), true, true));
         let deadline_ms = T0 + LOGON_HANDOVER_DEADLINE_MS;
-        assert_eq!(d.next, LogonServicePhase::HandoverPending { console_session: MACOS_CONSOLE_SESSION, deadline_ms });
+        assert_eq!(d.next, LogonServicePhase::HandoverPending { console_session: MACOS_CONSOLE_SESSION, deadline_ms, viewer_released: false });
         assert_eq!(d.actions, vec![A::WriteHandoverFile { console_session: MACOS_CONSOLE_SESSION, deadline_ms }, A::LaunchOwnerApp { console_session: MACOS_CONSOLE_SESSION }]);
         assert!(d.owner_confirmed);
 
@@ -135,7 +136,7 @@ mod tests {
         let unknown = LogonServicePhase::ConsoleUnknown { console_session: MACOS_CONSOLE_SESSION, handover_deadline_ms: None, since_ms: T0 };
         assert_eq!((d.next, d.actions), (unknown, vec![]));
         let d = decide_logon_service(unknown, &observe(owner(false), true, true));
-        assert_eq!(d.next, LogonServicePhase::HandoverPending { console_session: MACOS_CONSOLE_SESSION, deadline_ms });
+        assert_eq!(d.next, LogonServicePhase::HandoverPending { console_session: MACOS_CONSOLE_SESSION, deadline_ms, viewer_released: false });
 
         // 앞의 사람이 로그인 창에서 직접 로그인(뷰어 없음) → 인계할 것이 없다
         let d = decide_logon_service(receiving, &observe(owner(false), true, false));

@@ -46,6 +46,10 @@ pub const VIDEO_SEND_QUEUE_FRAMES: usize = 120;
 /// 마지막 메시지(`Bye` · `Denied`)가 상대에 닿기를 기다리는 기한.
 pub const LAST_MESSAGE_FLUSH_TIMEOUT_MS: u64 = 1_000;
 const SESSION_PATH_POLL_MS: u64 = 1_000;
+/// 로그온 모드에서 도우미 링크가 끊긴 뒤 서비스의 끝내기(`LogonStopReceiving` → `End`)를 기다리는 상한. 끊긴 주인 세션 복귀에서는 도우미가
+/// 사라지는 옛 로그온 화면 세션과 함께 끝나고 서비스가 그 세션을 `hostHandover` 로 넘기러 온다(remote-logon-screen §4.5 (5)) — 바로
+/// `captureFailed` 로 끝내면 뷰어가 다시 붙지 않는다(0.95.11 실기). 서비스의 양보 기한(8초, §4.4)보다 짧게.
+const LOGON_AGENT_LOSS_GRACE_MS: u64 = 2_000;
 const VIEWER_MESSAGE_QUEUE: usize = 64;
 
 pub(crate) enum HostEvent {
@@ -590,6 +594,26 @@ fn note_agent_pid(ctx: &HostConnectionContext, agent: Option<(u32, &std::path::P
     }
 }
 
+/// 세션 중 도우미 링크를 잃었을 때의 종료 사유. 로그온 모드에서는 서비스가 곧 끝내러 올 수 있어 잠깐 그 사유를 기다린다.
+async fn agent_loss_end_reason(commands: &mut mpsc::UnboundedReceiver<HostConnCommand>, logon_screen: bool) -> RemoteSessionEndReason {
+    if !logon_screen {
+        return RemoteSessionEndReason::CaptureFailed;
+    }
+    let grace = tokio::time::sleep(Duration::from_millis(LOGON_AGENT_LOSS_GRACE_MS));
+    tokio::pin!(grace);
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(HostConnCommand::End(reason)) => return reason,
+                None => return RemoteSessionEndReason::HostShutdown,
+                // 도우미가 없으니 권한 낮추기 · 끝나면 잠금은 따를 곳이 없다 — 세션은 어차피 곧 끝난다
+                Some(_) => {}
+            },
+            _ = &mut grace => return RemoteSessionEndReason::CaptureFailed,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_host_session(
     ctx: &HostConnectionContext,
@@ -869,7 +893,7 @@ async fn run_host_session(
                     }
                 },
                 event = agent_events.recv() => match event {
-                    None => break 'session RemoteSessionEndReason::CaptureFailed,
+                    None => break 'session agent_loss_end_reason(&mut commands, logon_screen).await,
                     Some(HostAgentEvent::Video(chunk)) => {
                         let agent_write = if video.relay_capture_chunk(&chunk, permission == RemotePermission::Control) {
                             eprintln!("remote-net: video send queue is full ({VIDEO_SEND_QUEUE_FRAMES} frames), restarting the capture run");
@@ -963,7 +987,7 @@ async fn run_host_session(
                 }
             };
             if agent_write.is_err() {
-                break 'session RemoteSessionEndReason::CaptureFailed;
+                break 'session agent_loss_end_reason(&mut commands, logon_screen).await;
             }
             if viewer_write.is_err() {
                 break 'session RemoteSessionEndReason::ConnectionLost;

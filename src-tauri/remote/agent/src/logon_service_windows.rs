@@ -304,6 +304,8 @@ struct LogonServiceRuntime {
     net: Option<LogonRunningNet>,
     net_restarts: LogonNetRestartLimiter,
     viewer_session_active: bool,
+    /// 관찰의 `logon_agent_session` — 도우미가 끝나도 지우지 않는다(뷰어 세션 시작 · net 기동 · 정지에서만 지운다)
+    logon_agent_session: Option<u32>,
     last_bye_reason: Option<LogonServiceByeReason>,
     child: Option<LogonRunningChild>,
     owner_confirmed: bool,
@@ -355,6 +357,7 @@ impl LogonServiceRuntime {
             net: None,
             net_restarts: LogonNetRestartLimiter::default(),
             viewer_session_active: false,
+            logon_agent_session: None,
             last_bye_reason: None,
             child: None,
             owner_confirmed: false,
@@ -446,6 +449,7 @@ impl LogonServiceRuntime {
             }
             LogonServiceEvent::AgentStarted { number, process, process_id, console_session, stderr, job } => {
                 self.log.audit(LogonServiceAuditEvent::AgentLaunched { console_session, number });
+                self.logon_agent_session = Some(console_session);
                 pump_child_stderr(stderr, format!("logon-child {process_id}"), Arc::clone(&self.log));
                 match process.try_clone() {
                     Ok(watched) => {
@@ -525,6 +529,7 @@ impl LogonServiceRuntime {
             lease: self.lease,
             net_running: self.net.is_some(),
             viewer_session_active: self.viewer_session_active,
+            logon_agent_session: self.logon_agent_session,
             locked_owner_session_receivable: true,
             now_ms: self.now_ms(),
         }
@@ -540,6 +545,14 @@ impl LogonServiceRuntime {
         }
         let was_handing_over =
             matches!(previous, LogonServicePhase::HandoverPending { .. } | LogonServicePhase::ConsoleUnknown { handover_deadline_ms: Some(_), .. });
+        if let (false, LogonServicePhase::HandoverPending { console_session, viewer_released: true, .. }) =
+            (matches!(previous, LogonServicePhase::HandoverPending { viewer_released: true, .. }), decision.next)
+        {
+            self.log.line(&format!(
+                "handover: the agent is on session {:?}, not the console session {console_session} — viewer handed over before the owner app took the lease",
+                observation.logon_agent_session
+            ));
+        }
         if was_handing_over && decision.next == LogonServicePhase::Resting {
             self.log.audit(if handed_over { LogonServiceAuditEvent::HandoverSucceeded } else { LogonServiceAuditEvent::HandoverFailed });
         }
@@ -915,6 +928,7 @@ impl LogonServiceRuntime {
         unsafe { ResetEvent(self.handed_over_event.as_raw_handle()) };
         self.net = Some(LogonRunningNet { process: spawned.process, process_id, stdin: spawned.stdin, started_at: Instant::now(), agent_launches: LogonAgentLaunchLimiter::default(), next_request_id: 1 });
         self.viewer_session_active = false;
+        self.logon_agent_session = None;
         self.last_bye_reason = None;
         let version = encode_local_version_frame(&self.app_version).map_err(|e| e.to_string());
         let bootstrap = LogonServiceToNetMessage::LogonBootstrap { host_secret_key: Redacted::new(host_key), relay_urls: config.relay_urls.clone(), peers: config.peers.clone() };
@@ -957,6 +971,7 @@ impl LogonServiceRuntime {
         let now = self.now_ms();
         self.net_restarts.note_exit(lived, now);
         self.viewer_session_active = false;
+        self.logon_agent_session = None;
         let reason = self.last_bye_reason.take().map(|reason| match reason {
             LogonServiceByeReason::HostHandover => "hostHandover",
             LogonServiceByeReason::ConsoleUserChanged => "consoleUserChanged",
@@ -968,8 +983,8 @@ impl LogonServiceRuntime {
 
     fn handle_net_to_gui(&mut self, message: HostNetToGuiMessage) {
         match message {
-            HostNetToGuiMessage::SessionChanged { session } => self.viewer_session_active = session.is_some(),
-            HostNetToGuiMessage::StatusChanged { status } => self.viewer_session_active = status.session.is_some(),
+            HostNetToGuiMessage::SessionChanged { session } => self.set_viewer_session_active(session.is_some()),
+            HostNetToGuiMessage::StatusChanged { status } => self.set_viewer_session_active(status.session.is_some()),
             // 허용 기기만 든 구성에 auto_approve 라 승인 요청은 오면 안 된다 — 오면 바로 거절한다(§4.1 4)
             HostNetToGuiMessage::ApprovalChanged { request: Some(request) } => {
                 self.log.line(&format!("net asked to approve {} ({}) — rejecting", request.name, request.viewer_id));
@@ -981,6 +996,14 @@ impl LogonServiceRuntime {
             }
             HostNetToGuiMessage::ApprovalChanged { request: None } | HostNetToGuiMessage::Response { .. } | HostNetToGuiMessage::Unknown => {}
         }
+    }
+
+    fn set_viewer_session_active(&mut self, active: bool) {
+        // 새 세션의 도우미는 세션이 선 뒤에 뜬다(net 이 세션 시작에서 청한다) — 지난 세션의 도우미 세션을 들고 가지 않는다
+        if active && !self.viewer_session_active {
+            self.logon_agent_session = None;
+        }
+        self.viewer_session_active = active;
     }
 
     fn handle_net_to_service(&mut self, message: LogonNetToServiceMessage) {

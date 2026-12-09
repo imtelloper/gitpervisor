@@ -2271,17 +2271,25 @@ impl LogonService {
     }
 }
 
-/// 로그온 모드(remote-logon-screen §4.1 · §4.6): 상태는 시작 프레임에서, 도우미는 서비스가 만든 파이프에서, 감사 줄은 서비스로 간다.
-/// 파일 · 클립보드는 없고 `HelloAck.notices` 에 `logonScreen` 이 실린다. 서비스가 받기를 멈추면 그 사유의 `Bye` 로 끝난다.
+/// 로그온 net 에 허용 기기 하나가 들어와 세션이 선 상태(첫 캡쳐 시작까지) — 도우미는 서비스처럼 방향마다 만든 파이프에 붙은 가짜다.
 #[cfg(windows)]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_its_agent() {
+struct LogonSessionUp {
+    service: LogonService,
+    viewer: ViewerGui,
+    agent: FakeAgent,
+    viewer_id: String,
+    _relay: TestRelay,
+    _dir: ScratchDir,
+}
+
+#[cfg(windows)]
+async fn logon_session_up(label: &str) -> LogonSessionUp {
     use gpv_remote_core::host_config_file::HostPeerRecord;
     use gpv_remote_core::host_control_messages::RemoteHostPeer;
     use gpv_remote_core::local_frame::{logon_agent_pipe_names, LogonServiceToNetMessage};
     use tokio::net::windows::named_pipe::ServerOptions;
 
-    let dir = ScratchDir::new("logon-mode");
+    let dir = ScratchDir::new(label);
     let relay = TestRelay::start().await;
     // 서비스가 사본에서 꺼내 주는 사용자 host.key 의 내용
     let host_key_file = dir.0.join("copy-of-host.key");
@@ -2311,7 +2319,8 @@ async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_it
     assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
     let number = within("the logon net to ask for an agent", service.agent_request()).await;
     assert_eq!(number, 1);
-    let pipe_name = format!(r"\\.\pipe\gpv-rnet-it-logon-agent-{}-{number}", std::process::id());
+    // 테스트끼리 같은 프로세스에서 돈다 — 이름에 label 을 넣어 첫 인스턴스 생성이 겹치지 않게
+    let pipe_name = format!(r"\\.\pipe\gpv-rnet-it-{label}-agent-{}-{number}", std::process::id());
     // 서비스처럼 방향마다 파이프 하나 — 도우미 stdin 은 to_agent, stdout 은 from_agent
     let names = logon_agent_pipe_names(&pipe_name);
     let create = |name: &str| ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(name).unwrap();
@@ -2332,7 +2341,17 @@ async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_it
         "{connected:?}"
     );
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
+    LogonSessionUp { service, viewer, agent, viewer_id, _relay: relay, _dir: dir }
+}
 
+/// 로그온 모드(remote-logon-screen §4.1 · §4.6): 상태는 시작 프레임에서, 도우미는 서비스가 만든 파이프에서, 감사 줄은 서비스로 간다.
+/// 파일 · 클립보드는 없고 `HelloAck.notices` 에 `logonScreen` 이 실린다. 서비스가 받기를 멈추면 그 사유의 `Bye` 로 끝난다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_its_agent() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonSessionUp { mut service, mut viewer, mut agent, viewer_id, _relay, _dir } = logon_session_up("logon-mode").await;
     // 클립보드는 어느 쪽으로도 넘지 않는다: 뷰어 것은 도우미에 가지 않고(다음 것이 곧바로 입력), 도우미 것은 뷰어에 가지 않는다
     viewer.send(GuiToViewerNetMessage::ClipboardText { text: Redacted::new("secret".into()) }).await;
     viewer.send(GuiToViewerNetMessage::Input { events: Redacted::new(vec![RemoteInputEvent::Move { x: 1, y: 1 }]) }).await;
@@ -2354,5 +2373,25 @@ async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_it
     assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
     // 감사 줄은 디스크가 아니라 서비스로 갔다
     assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: viewer_id.clone(), permission: RemotePermission::Control, auto_approved: true, files: false }), "{audit:?}");
+    assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostHandover, .. })), "{audit:?}");
+}
+
+/// 끊긴 주인 세션 복귀(remote-logon-screen §4.5 (5) · 0.95.11 실기): 도우미가 사라지는 옛 로그온 화면 세션과 함께 끝나도 net 은 곧바로
+/// `captureFailed` 로 끝내지 않고 서비스의 끝내기를 잠깐 기다린다 — 서비스가 `hostHandover` 로 넘기면 뷰어는 그 사유로 다시 붙는다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_whose_agent_vanished_waits_for_the_services_handover() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonSessionUp { mut service, mut viewer, agent, _relay, _dir, .. } = logon_session_up("logon-agent-vanished").await;
+    // 도우미 프로세스가 세션과 함께 사라졌다 — 두 파이프가 닫힌다
+    drop(agent);
+    // 서비스가 그 소멸을 보고(AgentExited) 인계로 넘기기까지의 지연
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostHandover }).await;
+    let reason = viewer.disconnect_reason().await;
+    assert!(reason == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostHandover }, "{reason:?}");
+    let (exit_code, audit) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
     assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostHandover, .. })), "{audit:?}");
 }
