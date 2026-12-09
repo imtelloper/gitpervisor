@@ -1114,6 +1114,14 @@ console.log("설정 — 로그아웃 상태에서도 접속");
   check("켜 둔 기기가 없으면 서비스가 없어도 조용하다", notice({ serviceInstalled: false }, null, false) === "none");
   check("켜 둔 기기가 있는데 서비스가 없으면 다시 켜기(enable)", notice({ serviceInstalled: false }, null) === "serviceMissing" && logon.remoteLogonServiceNoticeAction("serviceMissing") === "enable");
   check("업데이트가 남긴 꺼진 서비스는 기기가 없어도 알린다", notice({ startDisabled: true }, null, false) === "startDisabled");
+  // 앱 시작 안내(useRemoteLogonStartupNotice)는 임대 · 기기 없이 이 판정을 부른다 — 꺼진 서비스 말고는 조용해야 한다
+  check(
+    "앱 시작 안내는 꺼진 서비스에만 뜨고, 다시 맞추기 안내보다 먼저다",
+    notice({}, null, false) === "none" &&
+      notice({ storePresent: false }, null, false) === "none" &&
+      notice({ startDisabled: true }, drift({ copyMissing: true, missingPeers: ["gpv-rv1:AA"] })) === "startDisabled" &&
+      logon.remoteLogonServiceNoticeAction("startDisabled") === "refresh",
+  );
   check("사본이 비었으면 알린다", notice({ storePresent: false }, null) === "copyMissing");
   check(
     "저장소 폴더는 있는데 서비스에 사본이 없으면(거절 포함) 다시 맞추기",

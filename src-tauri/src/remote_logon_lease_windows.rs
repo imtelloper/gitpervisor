@@ -15,11 +15,15 @@ use gpv_remote_core::local_frame::{
 use gpv_remote_core::logon_revoke_request::{encode_logon_revoke_request, LogonRevokeRequest};
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe};
+use windows_sys::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSConnectState, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+};
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 use super::{
-    logon_acquire_endpoint_id, logon_acquire_request, logon_lease_grant, logon_lease_server_matches, logon_lease_state_for_open_error, logon_revoke_queue_file_name,
-    LogonLease, RemoteLogonLeaseState, LOGON_LEASE_GRANT_TIMEOUT, LOGON_LEASE_QUICK_REPLY_TIMEOUT,
+    logon_acquire_endpoint_id, logon_acquire_request, logon_lease_grant, logon_lease_server_matches, logon_lease_session_place, logon_lease_state_for_open_error,
+    logon_revoke_queue_file_name, LogonLease, LogonLeaseSessionPlace, RemoteLogonLeaseState, LOGON_LEASE_GRANT_TIMEOUT, LOGON_LEASE_QUICK_REPLY_TIMEOUT,
 };
 use crate::remote_logon_access::platform::{logon_service_process_id, logon_store_paths_for_this_pc};
 
@@ -287,6 +291,36 @@ fn write_logon_revoke_queue_file(request: &LogonRevokeRequest) -> io::Result<Pat
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     file.write_all(encode_logon_revoke_request(request).as_bytes()).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     Ok(path)
+}
+
+/// 이 프로세스의 세션 · 콘솔 세션 · 이 세션의 연결 상태(§9-Q12). 조회 실패는 debug 로만 — 몇 초마다 돌아 경고로 남기면 로그를 덮고,
+/// 모름은 임대를 쥐는 쪽(지금 동작)으로 읽힌다.
+pub(crate) fn current_logon_lease_session_place() -> LogonLeaseSessionPlace {
+    let mut own = 0u32;
+    // SAFETY: 출력 하나를 쓰는 조회.
+    let own_session = if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut own) } != 0 {
+        Some(own)
+    } else {
+        log::debug!("[remote-logon] ProcessIdToSessionId: {}", io::Error::last_os_error());
+        None
+    };
+    // SAFETY: 인자 없는 조회. 전환 중에는 0xFFFFFFFF 다.
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    let console_session = (console != 0xFFFF_FFFF).then_some(console);
+    let mut buffer: windows_sys::core::PWSTR = std::ptr::null_mut();
+    let mut bytes = 0u32;
+    // SAFETY: 성공하면 WTS_CONNECTSTATE_CLASS(i32) 하나를 담은 버퍼를 준다 — 읽은 뒤 WTSFreeMemory 로 한 번 놓는다.
+    let state = unsafe {
+        if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSConnectState, &mut buffer, &mut bytes) == 0 {
+            log::debug!("[remote-logon] WTSConnectState: {}", io::Error::last_os_error());
+            None
+        } else {
+            let state = (!buffer.is_null() && bytes as usize >= std::mem::size_of::<i32>()).then(|| *(buffer as *const i32));
+            WTSFreeMemory(buffer.cast());
+            state
+        }
+    };
+    logon_lease_session_place(own_session, console_session, state)
 }
 
 /// 인계받은 net 에 `limit` 안에 세션이 서지 않으면 이 사용자 세션을 잠근다(§4.5 (1) 8) — 원격이 로그온한 데스크톱이 빈자리에 풀린 채

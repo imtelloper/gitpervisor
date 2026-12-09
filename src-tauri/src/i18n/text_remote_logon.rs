@@ -223,3 +223,11 @@ pub fn remote_logon_lease_starting() -> &'static str {
         Lang::En => "Taking over receiving from the access-while-signed-out service (up to 15 seconds)",
     }
 }
+
+/// 이 GUI 의 세션이 끊겨(빠른 사용자 전환 · RDP 닫음) net 을 내리고 받기를 서비스에 넘긴 동안의 상태 줄 · 그동안 net 을 부른 요청의 오류(§9-Q12).
+pub fn remote_logon_lease_parked() -> &'static str {
+    match lang() {
+        Lang::Ko => "이 세션의 연결이 끊겨 원격 접속 받기를 로그아웃 상태 접속 서비스에 넘겼습니다 — 다시 연결하면 이어받습니다",
+        Lang::En => "This session is disconnected, so receiving remote access was handed to the access-while-signed-out service — it is taken back when you reconnect",
+    }
+}

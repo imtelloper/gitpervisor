@@ -997,3 +997,64 @@ uprobe:/lib/x86_64-linux-gnu/libc.so.6:exit, uprobe:/lib/x86_64-linux-gnu/libc.s
 `exit` 에 들어선 프로세스는 SIGSTOP 으로 멈춰 두므로 스택 · `/proc/<pid>/maps` 를 그대로 읽을 수 있다(릴리스 바이너리는 심볼이 없어
 모듈 + 오프셋으로 나온다). 두 번째 인스턴스가 single-instance 로 끝나는 것(`exit(0)`, 메인 스레드)도 여기 잡히니 부모가 누구인지부터 본다.
 이 추적기를 켠 동안에는 앱을 평소처럼 끄면 그 `exit` 도 붙잡힌다 — `pkill -KILL -x gitpervisor` 로 끈다.
+
+---
+
+## 21. 로그아웃 상태 · 재부팅 직후에 원격 접속이 안 된다 (Windows — "로그아웃 상태에서도 접속")
+
+설계 `DOCS/remote-logon-screen-design.md`. 아무도 로그인하지 않은 로그인 화면은 앱이 아니라 서비스 `GitpervisorRemoteLogon`(SYSTEM ·
+`gitpervisor-remote-agent.exe --logon-service`)이 받는다. 사용자가 로그인해 있고 앱이 떠 있으면 서비스는 쉬고 앱이 받는다(임대).
+
+### 21.1 먼저 볼 것 — 차례대로
+
+1. **설정 › 원격의 "로그아웃 상태에서도 접속" 줄.** 노란 안내가 있으면 그 버튼(승격 한 번)으로 푼다.
+   - "업데이트 설치가 끝까지 가지 못해 … 꺼진 채 남았습니다" — 설치 훅이 서비스를 `DISABLED` 로 바꾼 뒤 설치가 끝까지 가지 못했다. 앱 시작 때도
+     같은 문구의 알림이 한 번 뜬다. [다시 맞추기]가 시작 유형 · 실패 동작을 되돌리고 서비스를 띄운다.
+   - "설정이 비어 있습니다" · "지금의 기기 목록 · 릴레이와 다릅니다" — 서비스 사본이 없거나 저장소 검사에 걸렸다(아래 `storeRejected`). [다시 맞추기].
+   - 기기 줄의 스위치는 "승인 없이 바로 접속" + "조작 허용"인 기기에서만 켜진다.
+2. **서비스 상태** — 관리자 아닌 터미널에서도 된다:
+   ```
+   sc query GitpervisorRemoteLogon
+   sc qc GitpervisorRemoteLogon      # START_TYPE 이 AUTO_START 인지, BINARY_PATH_NAME 이 Program Files 아래 도우미인지
+   ```
+   `1060`(없음)이면 켠 적이 없거나 지워졌다 — 설정에서 기기 스위치를 다시 켠다. `STOPPED` 이고 `DISABLED` 면 1의 첫 경우다.
+3. **서비스 로그 · 감사 기록**(관리자 권한으로만 읽힌다 — 저장소는 SYSTEM · Administrators 전용이고 `audit.log` 만 주인에게 읽기를 준다):
+   ```
+   C:\ProgramData\Gitpervisor\remote-logon\service.log   # 판정 · net · 도우미 기동 · 캡쳐 실패의 사람이 읽는 줄
+   C:\ProgramData\Gitpervisor\remote-logon\audit.log     # 접속 · 받기 시작/멈춤 · 인계 · 잠금 · 저장소 검사 실패(JSON Lines)
+   ```
+   - `storeRejected` — 저장소(폴더 · 파일 · 회수 대기열)가 검사(소유자 · DACL · 리파스 · 크기)에 걸려 서비스가 **받지 않는다**. 0.95.6 이전에 켠
+     PC 는 대기열 · `audit.log` 의 DACL 에 SYSTEM 이 없어 여기에 걸린다. 설정의 [다시 맞추기]가 걸린 것을 옆 이름으로 옮기고 새로 만든다
+     (지우지 않는다 — 옮긴 폴더는 확인 뒤 손으로 지운다).
+   - `busy` — 이미 다른 뷰어가 로그인 화면 세션을 쓰고 있다(새 접속은 거절된다).
+   - 화면이 안 오고 `captureFailed` 가 보이면: 꺼진 모니터는 도우미가 첫 프레임 없이 끝난 캡쳐를 세기 전에 화면을 한 번 깨우고 다시 띄운다
+     (0.95.8 부터). GPU 없는 PC 는 첫 하드웨어 인코더(h264_mf)가 먼저 실패하며 그 한 번을 써 버려 첫 화면이 1초쯤 늦을 수 있다(알려진 한계).
+4. **이벤트 뷰어** › Windows 로그 › 응용 프로그램, 원본 `GitpervisorRemoteLogon` — 앱 없이도 보이는 사건(인계 실패 · 도우미 기동 실패 ·
+   저장소 검사 실패 · 로그온 접속 꺼짐).
+
+### 21.2 서비스는 도는데 뷰어가 못 붙는다
+
+- **방화벽 · 프록시**: 로그인 화면을 받는 net 은 `LocalService` 계정의 제한 토큰으로 돈다 — 사용자 계정에 걸린 프록시 설정(사용자 WinINET ·
+  환경 변수)은 그 계정에 없을 것이다(추정 — 프록시 환경은 실측하지 않았다, 설계 §10). 사용자가 로그인했을 때는 붙고 로그아웃 상태에서만 안 붙으면
+  이것부터 의심한다. 방화벽이 `gitpervisor-remote-net.exe`
+  를 프로그램 단위로 막고 있으면 두 경우 모두 막힌다. 릴레이(HTTPS 443)만 열려 있어도 릴레이 경유로 붙는다.
+- **주소가 다르다**: 서비스는 사용자 호스트 키의 사본으로 같은 주소를 쓴다. 키를 새로 만들었으면(원격 설정 초기화) 사본이 지워지고 로그아웃
+  상태 접속이 꺼진다 — 기기 스위치를 다시 켠다.
+- **절전 · 최대 절전**: 잠든 PC 에는 못 붙는다(막지 않는다).
+- **빠른 사용자 전환으로 다른 사람이 콘솔에 로그인해 있다**: 서비스는 그 사람의 화면을 내보내지 않는다(설계 §4.3) — 의도된 동작이다.
+- **주인이 RDP 로 들어와 있다**: 그 RDP 세션의 앱이 받기를 쥐고 있어 뷰어는 RDP 세션 화면을 본다. RDP 를 닫아(끊김) 두면 앱이 몇 초 뒤
+  받기를 서비스에 넘기고, 뷰어는 콘솔 로그인 화면에 붙는다(설계 §9-Q12 — 2026-12-10 기본값).
+
+### 21.3 끄기 · 손으로 지우기
+
+- 보통은 설정에서 마지막 기기 스위치를 끄면 "서비스도 지울까요"를 묻는다(승격 한 번). 앱을 지우면(제거 프로그램) 서비스 · 저장소 · 이벤트
+  원본을 같이 지운다.
+- 앱이 이미 없고 서비스만 남았으면(관리자 터미널):
+  ```
+  sc stop GitpervisorRemoteLogon
+  sc delete GitpervisorRemoteLogon
+  rmdir /s /q C:\ProgramData\Gitpervisor\remote-logon
+  reg delete HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GitpervisorRemoteLogon /f
+  ```
+  `remote-logon` 폴더에는 호스트 키 사본이 있다 — 서비스를 지웠으면 같이 지운다. `rmdir` 전에 그 폴더가 정션이 아닌지(`dir /al C:\ProgramData\Gitpervisor`)
+  본다.

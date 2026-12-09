@@ -53,6 +53,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_DEFBUTTO
 use super::{
     parse_remote_logon_access_args, remote_logon_confirm_text, remote_logon_event_source_key, remote_logon_service_binary_path, remote_logon_service_state,
     remote_logon_store_config_from_host, RemoteLogonAccessExit as Exit, RemoteLogonAccessRequest, RemoteLogonAccessStatus, REMOTE_LOGON_ACCESS_FLAG,
+    REMOTE_LOGON_FAILURE_RESET_SECS, REMOTE_LOGON_FAILURE_RESTART_DELAYS_MS,
 };
 use crate::i18n::{text_remote_logon as text, Lang};
 use crate::remote_input_task::remote_agent_next_to;
@@ -752,9 +753,9 @@ impl ServiceHandle {
 
     /// 재시작 5초 / 30초 / 60초, 하루 뒤 초기화, 크래시가 아닌 실패(0 아닌 종료 코드로 STOPPED)에도 적용(§5.1).
     fn set_logon_failure_actions(&self) -> io::Result<()> {
-        let mut actions = [5_000, 30_000, 60_000].map(|delay| SC_ACTION { Type: SC_ACTION_RESTART, Delay: delay });
+        let mut actions = REMOTE_LOGON_FAILURE_RESTART_DELAYS_MS.map(|delay| SC_ACTION { Type: SC_ACTION_RESTART, Delay: delay });
         let failure_actions = SERVICE_FAILURE_ACTIONSW {
-            dwResetPeriod: 24 * 60 * 60,
+            dwResetPeriod: REMOTE_LOGON_FAILURE_RESET_SECS,
             lpRebootMsg: std::ptr::null_mut(),
             lpCommand: std::ptr::null_mut(),
             cActions: actions.len() as u32,

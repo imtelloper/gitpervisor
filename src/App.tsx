@@ -26,6 +26,7 @@ import { SettingsDialog } from "./components/settings/SettingsDialog";
 import { ProjectList } from "./components/sidebar/ProjectList";
 import { ProjectPathMissing } from "./components/ProjectPathMissing";
 import { RemoteHostApprovalDialog } from "./components/remote/RemoteHostApprovalDialog";
+import { useRemoteLogonStartupNotice } from "./components/settings/sections/RemoteLogonAccess";
 import { ReportView } from "./components/report/ReportView";
 import { StatusBar } from "./components/StatusBar";
 import { TitleBar } from "./components/TitleBar";
@@ -108,6 +109,7 @@ export default function App() {
   useAgentNotifications(); // AI 작업 완료 OS 알림 (메인 창 1회 — 설정 모드별)
   useMcpTerminalEvents(); // MCP 쓰기 도구의 터미널 열기·닫기 (메인 창만 듣는다)
   useReportSchedule(); // 주간 리포트 예약 생성 (메인 창 1회 — 태스크 70 §10)
+  useRemoteLogonStartupNotice(); // 업데이트가 꺼 둔 채 남긴 로그아웃 상태 접속 서비스 안내 (Windows 설치본 — 원격 설계 P8)
 
   // 선택 테마를 <html data-theme>로 적용 — CSS 변수 오버라이드가 전체 팔레트를 바꾼다
   useEffect(() => {

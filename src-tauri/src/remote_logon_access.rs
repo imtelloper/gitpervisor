@@ -238,6 +238,11 @@ pub(crate) fn remote_logon_service_binary_path(agent_exe: &str) -> String {
     format!("\"{agent_exe}\" {AGENT_LOGON_SERVICE_ARG}")
 }
 
+/// 서비스 실패 동작(§5.1) — 승격 단계가 API 로 걸고, 설치 훅 POSTINSTALL 이 PREINSTALL 에서 비운 것을 `sc failure` 로 되돌린다. 둘이 어긋나면
+/// 업데이트 한 번에 재시작 간격이 조용히 바뀐다 — 훅 단언이 이 값으로 지킨다.
+pub(crate) const REMOTE_LOGON_FAILURE_RESTART_DELAYS_MS: [u32; 3] = [5_000, 30_000, 60_000];
+pub(crate) const REMOTE_LOGON_FAILURE_RESET_SECS: u32 = 24 * 60 * 60;
+
 /// 서비스가 `RegisterEventSourceW(LOGON_SERVICE_NAME)` 로 쓰는 Application 로그 원본의 등록 키. 설치 훅의 제거 단계가 같은 키를 지운다.
 pub(crate) fn remote_logon_event_source_key() -> String {
     format!(r"SYSTEM\CurrentControlSet\Services\EventLog\Application\{LOGON_SERVICE_NAME}")
@@ -488,6 +493,17 @@ mod tests {
         }
         assert!(postinstall.contains(&format!(r#""$SYSDIR\sc.exe" config {LOGON_SERVICE_NAME} start= auto"#)));
         assert!(postinstall.contains(&format!(r#""$SYSDIR\sc.exe" start {LOGON_SERVICE_NAME}"#)));
+        // P8 — PREINSTALL 이 비운 실패 동작을 승격 단계와 같은 값으로 되돌리고, 되살리기는 PREINSTALL 이 서비스를 본 때만 한다(없던 서비스를
+        // 켜거나 만들지 않는다). 새 exe(POSTINSTALL)라 메인 exe 를 불러도 되지만 서비스는 sc.exe 로만 다룬다
+        let actions = REMOTE_LOGON_FAILURE_RESTART_DELAYS_MS.map(|delay| format!("restart/{delay}")).join("/");
+        let restore_failure = format!(r#""$SYSDIR\sc.exe" failure {LOGON_SERVICE_NAME} reset= {REMOTE_LOGON_FAILURE_RESET_SECS} actions= {actions}"#);
+        assert!(postinstall.contains(&restore_failure), "POSTINSTALL 이 실패 동작을 {restore_failure:?} 로 되돌리지 않는다");
+        let guard = postinstall.find("${If} $GpvRemoteLogonServiceExisted = 1").expect("POSTINSTALL 의 서비스 되살리기는 PREINSTALL 이 본 서비스에만");
+        let guard_end = guard + postinstall[guard..].find("${EndIf}").expect("되살리기 블록의 ${EndIf}");
+        for line in postinstall.lines().filter(|line| line.contains(LOGON_SERVICE_NAME)) {
+            let at = postinstall.find(line).unwrap();
+            assert!(at > guard && at < guard_end, "POSTINSTALL 의 서비스 줄이 존재 확인 블록 밖에 있다: {line}");
+        }
         assert!(preuninstall.contains(&format!(r#""$SYSDIR\sc.exe" delete {LOGON_SERVICE_NAME}"#)));
         assert!(preuninstall.contains(&format!(r#"DeleteRegKey HKLM "{}""#, remote_logon_event_source_key())));
         assert!(preuninstall.contains(r#"RMDir /r "$APPDATA\Gitpervisor\remote-logon""#));

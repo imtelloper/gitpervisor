@@ -459,6 +459,27 @@ mod tests {
         }
     }
 
+    /// P9 · §9-Q12 — 주인 GUI 가 빠른 사용자 전환으로 끊긴 세션에 남아 임대를 놓아도(Free), 콘솔에 **다른 사용자**가 있으면 어느 상태에서
+    /// 출발하든 net 을 띄우지 않고 떠 있던 net 도 내린다 — 그 사람의 화면이 주인 기기로 나가면 안 된다.
+    #[test]
+    fn a_released_lease_never_shows_another_users_console() {
+        for phase in [LogonServicePhase::Resting, receiving(), handover()] {
+            for user in [OTHER_UNLOCKED, OTHER_LOCKED] {
+                for (net, viewer) in [(false, false), (true, false), (true, true)] {
+                    let mut o = obs(user);
+                    o.net_running = net;
+                    o.viewer_session_active = viewer;
+                    let decision = decide_logon_service(phase, &o);
+                    let label = format!("{phase:?} × {user:?} × net {net} 세션 {viewer}");
+                    assert_eq!(decision.next, LogonServicePhase::Resting, "{label}");
+                    assert!(!decision.actions.contains(&A::StartNet), "{label}: {:?}", decision.actions);
+                    assert!(!net || decision.actions.contains(&A::StopNet), "{label}: {:?}", decision.actions);
+                    assert!(!decision.owner_confirmed, "{label}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn receiving_restarts_dead_net_and_mac_adapter_rests_on_locked_owner() {
         let decision = decide_logon_service(receiving(), &obs(NO_USER));

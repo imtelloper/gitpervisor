@@ -2,9 +2,10 @@
 // 켜기는 두 단계다 — host.json 에 적고(일반 권한), 이어서 승격 enable · refresh 가 서비스 사본에 넣는다. 승격이 실패하면 host.json 도
 // 되돌린다(켜진 것처럼 보이는데 사본에 없는 상태를 남기지 않게). 끄기는 백엔드가 승격 없이 사본에서 뺀다.
 import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
 
 import type { Messages } from "../../../i18n/messages";
-import { useMessages } from "../../../i18n/ui-language";
+import { currentMessages, useMessages } from "../../../i18n/ui-language";
 import { ipc, type RemoteHostPeer, type RemoteLogonAccessAction } from "../../../lib/ipc";
 import { isMac, isWindows } from "../../../lib/platform";
 import {
@@ -22,6 +23,31 @@ import { remoteHeadingCls, useRemoteAction } from "../../remote/remote-panel-par
 
 type RemoteSettingsText = Messages["remote"]["settings"];
 type RemoteAction = ReturnType<typeof useRemoteAction>;
+
+/** 업데이트 설치가 POSTINSTALL 전에 끝나 서비스가 DISABLED 로 남았으면(설계서 §5.2 · P8) 앱 시작 때 한 번 알린다 — 서비스 줄은 설정 ›
+ *  원격을 열어야만 보여서, 안 열면 로그아웃 상태 접속이 말없이 꺼진 채 간다. dev 는 서비스를 등록하지 않는다(§5.3). */
+export function useRemoteLogonStartupNotice() {
+  useEffect(() => {
+    if (!isWindows || import.meta.env.DEV) return;
+    // 시작 직후의 IPC 몰림과 겹치지 않게 잠깐 미룬다
+    const timer = setTimeout(() => {
+      ipc
+        .remoteLogonAccessStatus()
+        .then((status) => {
+          if (remoteLogonServiceNotice(status, null, false) !== "startDisabled") return;
+          const msg = currentMessages().remote;
+          useUi.getState().pushToast(
+            "error",
+            msg.settings.logonNotice.startDisabled,
+            { label: msg.panel.openSettings, run: () => useUi.getState().openSettings("remote") },
+            { durationMs: null },
+          );
+        })
+        .catch((e: unknown) => console.warn("[remote-logon] service check at startup failed", e));
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, []);
+}
 
 const remoteLogonHostOs: RemoteLogonHostOs = isWindows ? "windows" : isMac ? "macos" : "linux";
 const remoteLogonBtnCls =

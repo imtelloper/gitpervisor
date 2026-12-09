@@ -146,6 +146,64 @@ pub(crate) fn logon_copy_drift(reply: &LogonLeaseReply, known_endpoint: Option<&
     })
 }
 
+/// 이 GUI 가 사는 Windows 세션의 자리(§4.5 (5) · §9-Q12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogonLeaseSessionPlace {
+    Console,
+    /// 콘솔이 아닌 연결된 세션 — 활성 RDP(섀도 포함).
+    ActiveRemote,
+    /// 빠른 사용자 전환으로 비켜났거나 RDP 를 닫았다 — net 이 잡는 화면이 비어 있다.
+    Disconnected,
+    Unknown,
+}
+
+/// `WTS_CONNECTSTATE_CLASS` 의 활성(0) · 섀도(3) · 끊김(4).
+const WTS_ACTIVE: i32 = 0;
+const WTS_SHADOW: i32 = 3;
+const WTS_DISCONNECTED: i32 = 4;
+
+/// 콘솔 번호는 전환 중에 없을 수 있다(`0xFFFFFFFF` → None). 모르는 상태 값(연결 중 · 초기화 등)은 Unknown — 지금처럼 쥔다.
+pub(crate) fn logon_lease_session_place(own_session: Option<u32>, console_session: Option<u32>, own_connect_state: Option<i32>) -> LogonLeaseSessionPlace {
+    let Some(own) = own_session else { return LogonLeaseSessionPlace::Unknown };
+    if console_session == Some(own) {
+        return LogonLeaseSessionPlace::Console;
+    }
+    match own_connect_state {
+        Some(WTS_ACTIVE | WTS_SHADOW) => LogonLeaseSessionPlace::ActiveRemote,
+        Some(WTS_DISCONNECTED) => LogonLeaseSessionPlace::Disconnected,
+        _ => LogonLeaseSessionPlace::Unknown,
+    }
+}
+
+/// §9-Q12(2026-12-10 기본값 — 사용자 확인 전): 끊긴 세션이면 임대를 놓고 net 을 내린다 — 그 net 은 빈 화면만 보내니 콘솔 로그온 화면을
+/// 서비스가 받는 편이 낫다. 활성 RDP · 콘솔 · 모름은 쥔다.
+pub(crate) fn logon_lease_parks_in(place: LogonLeaseSessionPlace) -> bool {
+    place == LogonLeaseSessionPlace::Disconnected
+}
+
+/// GUI 에는 WTS 세션 알림이 없다(창 메시지 루프가 tao 몫이다) — 몇 초마다 자기 세션을 본다. 놓을 때의 공백은 이 주기 + net 정리 2초다.
+const LOGON_LEASE_SESSION_POLL_INTERVAL: Duration = Duration::from_secs(3);
+static LOGON_LEASE_SESSION_WATCH: std::sync::Once = std::sync::Once::new();
+
+/// 임대를 처음 쥔 순간 한 번 띄운다 — 서비스가 없는 대부분의 PC 에서는 돌지 않는다. 앱 종료 정리가 지나가면 끝난다.
+fn watch_logon_lease_session_once(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        LOGON_LEASE_SESSION_WATCH.call_once(move || {
+            std::thread::spawn(move || loop {
+                std::thread::sleep(LOGON_LEASE_SESSION_POLL_INTERVAL);
+                let place = platform::current_logon_lease_session_place();
+                if !crate::remote_host_link::follow_logon_lease_session(&app, logon_lease_parks_in(place), place) {
+                    return;
+                }
+            });
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+}
+
 /// 회수 대기열 파일 이름 — 시각 + 난수. 파일 하나 = 요청 하나라 같은 ms 에 둘을 써도 겹치지 않아야 한다(create_new).
 pub(crate) fn logon_revoke_queue_file_name(unix_ms: u128, nonce: &str) -> String {
     format!("{unix_ms:013}-{nonce}.json")
@@ -265,6 +323,9 @@ fn exchange_on_lease(connection: &Mutex<LogonLeaseConnection>, request: &LogonLe
 /// net 이 막 떴다 — 서비스가 맡긴 잠금을 걸고, 사본의 키가 이 net 의 키와 다르면 사본을 끈다(§3.3 2 · §4.5 (1) 8). 링크 락을 쥔 채
 /// 부르지 않는다(호스트 net 에 요청을 보낸다) — 따로 도는 스레드에서.
 pub(crate) fn after_host_net_started_with_lease(app: AppHandle, lease: LogonLease) {
+    if lease.state == RemoteLogonLeaseState::Held {
+        watch_logon_lease_session_once(&app);
+    }
     if let Some(grant) = lease.grant {
         if grant.lock_next_session_on_end {
             match crate::remote_host_link::host_net_request(&app, gpv_remote_core::host_control_messages::HostControlRequest::LockNextSessionOnEnd) {
@@ -400,6 +461,28 @@ mod tests {
             r#"{"copyMissing":false,"endpointDiffers":false,"relayDiffers":false,"missingPeers":[]}"#,
             "프런트 RemoteLogonCopyDrift 와 같은 키"
         );
+    }
+
+    /// §9-Q12 — 끊긴 비콘솔 세션만 놓는다. 콘솔 번호를 모르는 전환 순간에도 끊김이면 놓는다(그 세션은 어쨌든 콘솔이 아니다).
+    #[test]
+    fn only_a_disconnected_non_console_session_parks_the_lease() {
+        use LogonLeaseSessionPlace::*;
+        let rows = [
+            ((Some(1), Some(1), Some(WTS_ACTIVE)), Console),
+            // 콘솔 세션이면 상태 값과 상관없이 콘솔이다
+            ((Some(1), Some(1), Some(WTS_DISCONNECTED)), Console),
+            ((Some(2), Some(1), Some(WTS_ACTIVE)), ActiveRemote),
+            ((Some(2), Some(1), Some(WTS_SHADOW)), ActiveRemote),
+            ((Some(2), Some(1), Some(WTS_DISCONNECTED)), Disconnected),
+            ((Some(2), None, Some(WTS_DISCONNECTED)), Disconnected),
+            ((Some(2), Some(1), Some(1)), Unknown),
+            ((Some(2), Some(1), None), Unknown),
+            ((None, Some(1), Some(WTS_DISCONNECTED)), Unknown),
+        ];
+        for ((own, console, state), place) in rows {
+            assert_eq!(logon_lease_session_place(own, console, state), place, "{own:?} {console:?} {state:?}");
+            assert_eq!(logon_lease_parks_in(place), place == Disconnected, "{place:?}");
+        }
     }
 
     #[test]

@@ -104,7 +104,8 @@ Var GpvRemoteLogonServiceExisted
   nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --gpv-register-remote-input-task'
   Pop $0
   ; PREINSTALL 이 멈춘 로그온 화면 서비스를 되살린다 — 경로(설치 폴더) · 보안 설명자는 그대로라 시작 유형과 실패 동작만 되돌린다.
-  ; 사본(사용자 기기 목록) 다시 쓰기는 사용자 프로필이 필요해 다음 앱 시작 때 GUI 가 승격으로 한다.
+  ; 사본(logon.json · 키)은 판과 상관없는 모양이라 다시 쓰지 않는다 — 기기 목록과 어긋나면 설정 › 원격이 [다시 맞추기](승격 refresh)를
+  ; 보인다(사용자 프로필이 필요해 설치 프로그램은 못 쓴다). 서비스 · net · 도우미는 같은 폴더 exe 라 판이 함께 바뀐다.
   ${If} $GpvRemoteLogonServiceExisted = 1
     nsExec::Exec '"$SYSDIR\sc.exe" config GitpervisorRemoteLogon start= auto'
     Pop $0
