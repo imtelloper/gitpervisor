@@ -175,20 +175,21 @@ fn parse_nettop_endpoint(s: &str) -> Option<(IpAddr, u16)> {
     try_split(':').or_else(|| try_split('.'))
 }
 
-/// `nettop -L 1 -m tcp -n -x -J bytes_in,bytes_out` CSV → TCP 연결별 누계. 머리줄에서 열 위치를 찾고,
-/// 둘째 칸이 `tcp4 로컬<->원격` · `tcp6 …` 인 줄만 연결이다(프로세스 요약 줄은 건너뛴다).
+/// `nettop -L 1 -m tcp -n -x -J bytes_in,bytes_out` CSV → TCP 연결별 누계. 머리줄(`bytes_in` 칸이 있는 줄)에서 열 위치를
+/// 찾고, 첫 칸이 `tcp4 로컬<->원격` · `tcp6 …` 인 줄만 연결이다(`이름.pid` 프로세스 요약 줄 · `*` 대기 소켓은 건너뛴다).
+/// 실제 모양(2026-12-09 GitHub macos-latest 실측): 머리줄 `,bytes_in,bytes_out,` — 첫 칸이 비었고 `time` 칸은 없다.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_nettop_csv(out: &str) -> TrafficTable {
     let mut table = TrafficTable::new();
     let mut cols: Option<(usize, usize)> = None;
     for line in out.lines() {
         let f: Vec<&str> = line.split(',').collect();
-        if f.first() == Some(&"time") {
-            let at = |name: &str| f.iter().position(|c| c.trim() == name);
-            cols = at("bytes_in").zip(at("bytes_out"));
+        let at = |name: &str| f.iter().position(|c| c.trim() == name);
+        if let Some(found) = at("bytes_in").zip(at("bytes_out")) {
+            cols = Some(found);
             continue;
         }
-        let (Some((i_in, i_out)), Some(conn)) = (cols, f.get(1)) else { continue };
+        let (Some((i_in, i_out)), Some(conn)) = (cols, f.first()) else { continue };
         let Some(rest) = conn.strip_prefix("tcp4 ").or_else(|| conn.strip_prefix("tcp6 ")) else { continue };
         let Some((l, r)) = rest.split_once("<->") else { continue };
         let (Some(l), Some(r)) = (parse_nettop_endpoint(l.trim()), parse_nettop_endpoint(r.trim())) else { continue };
@@ -707,16 +708,25 @@ ESTAB 0      0           127.0.0.1:54017     127.0.0.1:47544\n\
 
     #[test]
     fn net_nettop_csv_finds_columns_and_connection_rows() {
-        let out = "time,,bytes_in,bytes_out,\n\
-                   11:03:21.1,Safari.501,100,200,\n\
-                   11:03:21.1,tcp4 192.168.1.10:50123<->17.57.146.20:443,3000,4000,\n\
-                   11:03:21.1,tcp6 fe80::1%en0.50000<->fe80::2%en0.22,5,6,\n";
+        // GitHub macos-latest 의 실제 출력(2026-12-09) 일부 + 그 회차에서 테스트가 연 루프백 두 끝
+        let out = ",bytes_in,bytes_out,\n\
+launchd.1,0,0,\n\
+tcp6 *.22<->*.*,,,\n\
+tcp4 *:22<->*:*,,,\n\
+rtcreportingd.303,58979,3535,\n\
+tcp4 192.168.64.3:60878<->17.253.17.209:443,58979,3535,\n\
+Runner.Worker.1037,10946,195397,\n\
+\n\
+tcp4 127.0.0.1:49183<->127.0.0.1:49182,0,65536,\n\
+tcp4 127.0.0.1:49182<->127.0.0.1:49183,65536,0,\n";
         let t = parse_nettop_csv(out);
-        let k = TrafficKey::Tcp { local: ip("192.168.1.10"), lport: 50123, remote: ip("17.57.146.20"), rport: 443 };
-        assert_eq!(t.get(&k), Some(&TrafficBytes { sent: 4000, recv: 3000 }));
-        let k6 = TrafficKey::Tcp { local: ip("fe80::1"), lport: 50000, remote: ip("fe80::2"), rport: 22 };
-        assert_eq!(t.get(&k6), Some(&TrafficBytes { sent: 6, recv: 5 }));
-        assert_eq!(t.len(), 2, "프로세스 요약 줄은 연결이 아니다");
+        assert_eq!(t.len(), 3, "프로세스 요약 줄 · * 대기 소켓 · 빈 줄은 건너뛴다: {t:?}");
+        let lo = ip("127.0.0.1");
+        assert_eq!(t.get(&TrafficKey::Tcp { local: lo, lport: 49183, remote: lo, rport: 49182 }), Some(&TrafficBytes { sent: 65536, recv: 0 }));
+        assert_eq!(t.get(&TrafficKey::Tcp { local: lo, lport: 49182, remote: lo, rport: 49183 }), Some(&TrafficBytes { sent: 0, recv: 65536 }));
+        let remote = TrafficKey::Tcp { local: ip("192.168.64.3"), lport: 60878, remote: ip("17.253.17.209"), rport: 443 };
+        assert_eq!(t.get(&remote), Some(&TrafficBytes { sent: 3535, recv: 58979 }));
+        assert_eq!(parse_nettop_endpoint("fe80::1%en0.443"), Some((ip("fe80::1"), 443)), "IPv6 는 마지막 . 뒤가 포트");
     }
 
     /// Windows 실기(관리자 전용) — 승격 도우미의 전 경로: 앱 쪽처럼 파이프를 만들고 도우미 본체(`etw::serve`)를 붙여,
