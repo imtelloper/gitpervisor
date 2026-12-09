@@ -276,7 +276,8 @@ impl DesktopBackend {
             // 테스트 백엔드(`wakes_the_screen` 이 false)는 예약 작업을 부르지도 파이프를 만들지도 않는다.
             #[cfg(windows)]
             Self::Windows(desktop) => {
-                if permission == RemotePermission::Control && desktop.wakes_the_screen {
+                // `--logon-child` 는 자신이 SYSTEM 이라 중계가 필요 없고, 예약 작업을 부를 사용자도 없다(remote-logon-screen §4.2)
+                if permission == RemotePermission::Control && desktop.wakes_the_screen && !desktop.logon_child {
                     let relay = match crate::input_relay_windows::this_process_session_id() {
                         Ok(session_id) => crate::input_relay_windows::ElevatedInputRelayLink::request(session_id),
                         Err(error) => {
@@ -408,6 +409,9 @@ impl DesktopBackend {
     /// 캡쳐 감독 루프가 "인코더 탓이 아닌 끝남"을 가르는 데 쓰는 질의(§13-Q46). 입력 데스크톱이 따로 없는 백엔드는 언제나 false.
     pub(crate) fn capture_desktop_probe(&self) -> fn() -> bool {
         match self {
+            // `--logon-child` 의 캡쳐는 SYSTEM 이 입력 데스크톱에 띄운다 — 데스크톱 전환으로 끝난 실행은 원본 탓(종료 코드)으로 다시 띄운다(검토 I5)
+            #[cfg(windows)]
+            Self::Windows(desktop) if desktop.logon_child => || false,
             #[cfg(windows)]
             Self::Windows(_) => crate::capture_dxgi_windows::dxgi_screen_is_unavailable,
             _ => || false,
@@ -549,7 +553,13 @@ impl DesktopBackend {
             Self::Unavailable => agent_log!("the desktop was not locked: this build has no way to lock it"),
             #[cfg(windows)]
             Self::Windows(desktop) => {
-                if desktop.wakes_the_screen {
+                if desktop.logon_child {
+                    // 주입이 이 스레드를 Winlogon 에 붙여 뒀을 수 있다 — `LockWorkStation` 은 기본 데스크톱에 붙은 SYSTEM 스레드에서 쟀다(P0 8).
+                    // 새 스레드는 프로세스의 처음 데스크톱(서비스가 준 `winsta0\default`)에 붙는다
+                    if std::thread::spawn(crate::desktop_lock::lock_windows_workstation).join().is_err() {
+                        agent_log!("the desktop was not locked: the locking thread panicked");
+                    }
+                } else if desktop.wakes_the_screen {
                     crate::desktop_lock::lock_windows_workstation();
                 } else {
                     agent_log!("the desktop was not locked: the test backend never locks this PC");
@@ -606,6 +616,8 @@ pub(crate) struct WindowsDesktop {
     captured: Option<crate::displays_windows::DxgiDisplayOutput>,
     /// 세션 동안만 Some — 화면이 꺼지거나 화면 보호기로 넘어가지 않게 거는 전원 요청(`keep_screen_awake`).
     display_kept_on: Option<crate::screen_saver_windows::DisplayKeptOn>,
+    /// `--logon-child`(SYSTEM, `for_logon_child`) — 권한 입력 중계를 부르지 않고 캡쳐 · 주입 · 잠금이 입력 데스크톱을 직접 다룬다.
+    logon_child: bool,
 }
 
 #[cfg(windows)]
@@ -613,6 +625,11 @@ impl WindowsDesktop {
     /// 다른 스레드가 생기기 전에 만든다 — DPI 인식은 프로세스가 좌표를 처음 다루기 전에 선언해야 한다.
     pub(crate) fn new() -> Self {
         Self::with_input_injector(crate::inject_windows::WindowsInputInjector::sending_to_os(), true)
+    }
+
+    /// `--logon-child` 의 백엔드(remote-logon-screen §4.2): 주입은 입력 데스크톱을 따라가고 SAS 는 세션 0 자식으로 낸다.
+    pub(crate) fn for_logon_child() -> Self {
+        Self { logon_child: true, ..Self::with_input_injector(crate::inject_windows::WindowsInputInjector::sending_to_os_as_logon_child(), true) }
     }
 
     /// 넣을 입력을 `recorded` 에 모으기만 하고 화면 보호기 · 전원 요청을 건드리지 않는 백엔드 — 테스트가 실제 키보드 · 마우스 ·
@@ -630,7 +647,7 @@ impl WindowsDesktop {
             agent_log!("the integrity level of this process could not be read, so elevated windows are judged against a medium level: {error}");
             crate::control_reach_windows::MEDIUM_INTEGRITY_RID
         });
-        Self { input, own_integrity_rid, wakes_the_screen, offered: Vec::new(), captured: None, display_kept_on: None }
+        Self { input, own_integrity_rid, wakes_the_screen, offered: Vec::new(), captured: None, display_kept_on: None, logon_child: false }
     }
 }
 

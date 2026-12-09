@@ -32,6 +32,10 @@ pub(crate) enum ElevatedProgram {
     /// [`spawn_elevated`] 로만 띄운다. 인자 형식은 pc_care/net_traffic.rs 의 HELPER_FLAG 절.
     #[cfg(windows)]
     NetTrafficHelper,
+    /// 이 앱 자신을 로그온 화면 원격 접속의 켜기 · 끄기 단계로 — 서비스 등록 · `%ProgramData%` 사본. 결과를 종료 코드로 알리므로
+    /// [`run_elevated_for_exit_code`] 로만 띄운다. 인자 형식은 remote_logon_access.rs 머리 주석.
+    #[cfg(windows)]
+    RemoteLogonAccess,
     #[cfg(target_os = "linux")]
     Systemctl,
     /// `ss -K` — 소켓을 강제로 닫으려면 CAP_NET_ADMIN 이 필요하다(pc_care/net_connections.rs).
@@ -52,7 +56,7 @@ impl ElevatedProgram {
             Self::Schtasks => "schtasks.exe",
             Self::Reg => "reg.exe",
             Self::Regsvr32 => "regsvr32.exe",
-            Self::ServiceBatchHelper | Self::MftScanHelper | Self::TcpCloseHelper | Self::NetTrafficHelper => "gitpervisor",
+            Self::ServiceBatchHelper | Self::MftScanHelper | Self::TcpCloseHelper | Self::NetTrafficHelper | Self::RemoteLogonAccess => "gitpervisor",
         }
     }
 
@@ -61,6 +65,8 @@ impl ElevatedProgram {
         match self {
             // HDD 의 큰 볼륨은 MFT(수 GB) 순차 읽기만으로 1분을 넘길 수 있다. 시간이 다 되면 도우미를 끝내고 walk 로 폴백한다.
             Self::MftScanHelper => 600,
+            // 확인 창이 사용자의 답을 기다린다 — 1분에 끊으면 읽는 도중 끝나 버린다. 서비스 정지 대기(30초)도 이 안에 있다.
+            Self::RemoteLogonAccess => 600,
             _ => ELEVATED_TIMEOUT_SECS,
         }
     }
@@ -98,6 +104,15 @@ pub(crate) async fn spawn_elevated(program: ElevatedProgram, args: &[String]) ->
         validate_arg(a)?;
     }
     imp::spawn(program, args).await
+}
+
+/// 승격 실행하고 종료 코드를 그대로 돌려준다 — 코드 표로 결과를 알리는 이 앱 자신의 단계용. 권한 창 거절 · 시간 초과는 오류다.
+#[cfg(windows)]
+pub(crate) async fn run_elevated_for_exit_code(program: ElevatedProgram, args: &[String]) -> Result<u32, IpcError> {
+    for a in args {
+        validate_arg(a)?;
+    }
+    imp::run_for_exit_code(program, args).await
 }
 
 fn validate_arg(arg: &str) -> Result<(), IpcError> {
@@ -153,7 +168,8 @@ mod imp {
             ElevatedProgram::ServiceBatchHelper
             | ElevatedProgram::MftScanHelper
             | ElevatedProgram::TcpCloseHelper
-            | ElevatedProgram::NetTrafficHelper => std::env::current_exe()
+            | ElevatedProgram::NetTrafficHelper
+            | ElevatedProgram::RemoteLogonAccess => std::env::current_exe()
                 .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?,
             _ => {
                 // %SystemRoot%\System32 의 절대경로 — PATH 탐색에 맡기면 작업 폴더의 같은 이름 실행 파일이 이긴다.
@@ -226,7 +242,24 @@ mod imp {
         Ok(info.hProcess)
     }
 
+    pub(super) async fn run_for_exit_code(program: ElevatedProgram, args: &[String]) -> Result<u32, IpcError> {
+        let name = program.exe_name();
+        let exe = exe_path(program)?;
+        let params = windows_command_line(args);
+        let timeout = program.timeout_secs();
+        tokio::task::spawn_blocking(move || exit_code_blocking(&exe, &params, name, timeout))
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Io, text_pccare::elevate_spawn_failed(name, e)))?
+    }
+
     fn run_blocking(exe: &std::path::Path, params: &str, name: &'static str, timeout_secs: u64) -> Result<(), IpcError> {
+        match exit_code_blocking(exe, params, name, timeout_secs)? {
+            0 => Ok(()),
+            code => Err(IpcError::new(ErrorCode::Io, text_pccare::elevate_exit_code(name, code as i64))),
+        }
+    }
+
+    fn exit_code_blocking(exe: &std::path::Path, params: &str, name: &'static str, timeout_secs: u64) -> Result<u32, IpcError> {
         let process = shell_execute_runas(exe, params, name)?;
         // SAFETY: process 는 SEE_MASK_NOCLOSEPROCESS 로 받은 유효 핸들이고 아래에서 한 번만 닫는다.
         let waited = unsafe { WaitForSingleObject(process, (timeout_secs * 1000) as u32) };
@@ -236,11 +269,7 @@ mod imp {
         } else {
             let mut code: u32 = 0;
             unsafe { GetExitCodeProcess(process, &mut code) };
-            if code == 0 {
-                Ok(())
-            } else {
-                Err(IpcError::new(ErrorCode::Io, text_pccare::elevate_exit_code(name, code as i64)))
-            }
+            Ok(code)
         };
         unsafe { CloseHandle(process) };
         result

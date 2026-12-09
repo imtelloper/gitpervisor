@@ -65,6 +65,8 @@ mod update_task;
 // 원격 데스크톱의 권한 입력 중계를 띄우는 SYSTEM 예약 작업의 등록(DOCS/remote-desktop-design.md 부록 D-6).
 #[cfg(windows)]
 mod remote_input_task;
+// 로그온 화면 원격 접속을 켜고 끄는 승격 단계와 GUI 커맨드(DOCS/remote-logon-screen-design.md §3.2 · §5).
+mod remote_logon_access;
 mod watcher;
 mod webview_guard;
 
@@ -1264,6 +1266,11 @@ pub fn run() {
     if let Some(code) = remote_input_task::run_remote_input_task_registrar() {
         std::process::exit(code);
     }
+    // 로그온 화면 원격 접속의 켜기 · 끄기 승격 단계(GUI 가 UAC 로 띄운다) — 주인 확인 · 사본 · 서비스 등록 뒤 종료 코드로 끝난다.
+    #[cfg(windows)]
+    if let Some(code) = remote_logon_access::platform::run_remote_logon_access_mode() {
+        std::process::exit(code);
+    }
     // 원격 뷰어의 Win 키 훅 자식(창 없음) — 같은 프로세스의 창이 전경이면 그 프로세스 안 LL 훅이 키를 못 받는다(remote_viewer_system_keys.rs).
     #[cfg(windows)]
     if let Some(code) = remote_viewer_system_keys::remote_viewer_win_key_hook_child::run_remote_viewer_win_key_hook_child() {
@@ -1935,6 +1942,8 @@ pub fn run() {
             remote_host_link::remote_host_session_downgrade,
             commands::remote_host_audit_tail,
             remote_host_link::remote_host_file_audit_tail,
+            remote_logon_access::remote_logon_access_status,
+            remote_logon_access::remote_logon_access_set,
             // 뷰어 창(탭)을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 15개가 곧
             // remote_viewer_link::REMOTE_VIEWER_WINDOW_COMMANDS 다(구조 테스트가 둘을 맞춰 본다).
             commands::open_remote_viewer_window,
@@ -2596,6 +2605,9 @@ mod tests {
             ("commands/remote.rs", "remote_host_session_decide"),
             ("commands/remote.rs", "remote_host_session_stop"),
             ("commands/remote.rs", "remote_host_audit_tail"),
+            // 로그온 화면 원격 접속 — SCM 조회 · UAC 승격 단계를 끝까지 기다린다(확인 창 · 서비스 정지 30초).
+            ("remote_logon_access.rs", "remote_logon_access_status"),
+            ("remote_logon_access.rs", "remote_logon_access_set"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for (file, name) in HOT {

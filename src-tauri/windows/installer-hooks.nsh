@@ -1,11 +1,69 @@
 ; Tauri NSIS 템플릿에 끼우는 훅(tauri.conf.json bundle.windows.nsis.installerHooks).
-;
+
+; 로그온 화면 원격 접속 서비스 "GitpervisorRemoteLogon"(DOCS/remote-logon-screen-design.md §5.2) — 사용자가 켤 때만 앱의 승격 단계가
+; 등록한다. 서비스 · 콘솔 도우미 · 캡쳐 손자가 설치 폴더의 gitpervisor-remote-agent.exe 를 잡고 있으면 파일을 못 바꾼다.
+; 이 시점의 $INSTDIR\gitpervisor.exe 는 옛 판이라 부르지 않는다(검토 I7 — 모르는 깃발을 받으면 GUI 가 떠 섞인 설치가 재발한다).
+; 존재는 레지스트리로 보고, 서비스는 $SYSDIR\sc.exe 절대 경로로만 다룬다 — 관리자 권한 설치 프로그램이 PATH 로 exe 를 찾지 않게.
+; 멈추기 전에 시작 유형을 DISABLED · 실패 동작을 비운다(검토 I8) — 강제 종료가 크래시로 잡히면 실패 동작이 설치 도중 옛 exe 를
+; 다시 띄운다. 되돌리는 것은 POSTINSTALL(새 exe 가 깔린 뒤)이고, 설치가 거기까지 못 가면 DISABLED 로 남아 다음 앱 시작 때 GUI 가 알린다.
+Var GpvRemoteLogonServiceExisted
+!macro GPV_STOP_REMOTE_LOGON_SERVICE
+  StrCpy $GpvRemoteLogonServiceExisted 0
+  ClearErrors
+  ReadRegStr $R6 HKLM "SYSTEM\CurrentControlSet\Services\GitpervisorRemoteLogon" "ImagePath"
+  ${IfNot} ${Errors}
+    StrCpy $GpvRemoteLogonServiceExisted 1
+    nsExec::Exec '"$SYSDIR\sc.exe" config GitpervisorRemoteLogon start= disabled'
+    Pop $0
+    nsExec::Exec '"$SYSDIR\sc.exe" failure GitpervisorRemoteLogon reset= 0 actions= ""'
+    Pop $0
+    ; sc stop 은 멈춰 있으면 1062(ERROR_SERVICE_NOT_ACTIVE), 없으면 1060 으로 끝난다 — 출력을 읽지 않고 그 코드로 STOPPED 를 판정한다.
+    ; 멈추는 중(STOP_PENDING)에는 1061 이다. 30초(500ms × 60) 뒤에도 안 멈추면 서비스 프로세스를 끝낸다.
+    StrCpy $R9 0
+    gpv_remote_logon_wait_stopped:
+      nsExec::Exec '"$SYSDIR\sc.exe" stop GitpervisorRemoteLogon'
+      Pop $0
+      ${If} $0 = 1062
+      ${OrIf} $0 = 1060
+        Goto gpv_remote_logon_stopped
+      ${EndIf}
+      IntOp $R9 $R9 + 1
+      ${If} $R9 < 60
+        Sleep 500
+        Goto gpv_remote_logon_wait_stopped
+      ${EndIf}
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /F /FI "SERVICES eq GitpervisorRemoteLogon"'
+      Pop $0
+    gpv_remote_logon_stopped:
+    ; 서비스의 정지 처리는 도우미 · 캡쳐 손자를 거두고 끝나지만, 남은 것이 있으면 이미지가 풀릴 때까지 10초(500ms × 20)만 기다린다 —
+    ; 그래도 잡혀 있으면 템플릿의 파일 교체가 다시 시도를 묻는다.
+    StrCpy $R9 0
+    gpv_remote_logon_wait_agent:
+      ClearErrors
+      FileOpen $R8 "$INSTDIR\gitpervisor-remote-agent.exe" a
+      ${IfNot} ${Errors}
+        FileClose $R8
+        Goto gpv_remote_logon_agent_released
+      ${EndIf}
+      ${IfNot} ${FileExists} "$INSTDIR\gitpervisor-remote-agent.exe"
+        Goto gpv_remote_logon_agent_released
+      ${EndIf}
+      IntOp $R9 $R9 + 1
+      ${If} $R9 < 20
+        Sleep 500
+        Goto gpv_remote_logon_wait_agent
+      ${EndIf}
+    gpv_remote_logon_agent_released:
+  ${EndIf}
+!macroend
+
 ; 업데이트 설치는 앱이 스스로 끝나는 것과 경주한다 — 업데이터는 설치 프로그램을 띄운 직후 앱을 끝내고, 템플릿의
 ; CheckIfAppIsRunning 은 KillProcess 뒤 0.5초만 기다린 다음 곧바로 gitpervisor.exe 를 덮어쓴다. 메모리가 빠듯해 앱이 늦게
 ; 내려가면 "다음 파일을 열 수 없습니다"가 뜨고, "무시"를 누르면 exe 만 옛 판으로 남은 섞인 설치가 된다(2026-12-04 v0.18→v0.21:
 ; 디스크 96% · 커밋 92% 상태에서 두 번 연달아 실패, 재부팅 뒤 성공). 업데이트일 때만 exe 를 쓸 수 있게 될 때까지 기다린다 —
 ; 직접 띄운 설치는 사용자가 앱을 켜 둔 채일 수 있어, 기다리지 않고 템플릿의 "앱을 끌까요" 확인으로 바로 간다.
 !macro NSIS_HOOK_PREINSTALL
+  !insertmacro GPV_STOP_REMOTE_LOGON_SERVICE
   ${If} $UpdateMode = 1
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     StrCpy $R9 0
@@ -45,6 +103,16 @@
   ; 매번 덮어쓴다. 실패해도 설치는 계속한다 — 등록이 안 되면 원격 조작이 승격 창에 닿지 않을 뿐이다.
   nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --gpv-register-remote-input-task'
   Pop $0
+  ; PREINSTALL 이 멈춘 로그온 화면 서비스를 되살린다 — 경로(설치 폴더) · 보안 설명자는 그대로라 시작 유형과 실패 동작만 되돌린다.
+  ; 사본(사용자 기기 목록) 다시 쓰기는 사용자 프로필이 필요해 다음 앱 시작 때 GUI 가 승격으로 한다.
+  ${If} $GpvRemoteLogonServiceExisted = 1
+    nsExec::Exec '"$SYSDIR\sc.exe" config GitpervisorRemoteLogon start= auto'
+    Pop $0
+    nsExec::Exec '"$SYSDIR\sc.exe" failure GitpervisorRemoteLogon reset= 86400 actions= restart/5000/restart/30000/restart/60000'
+    Pop $0
+    nsExec::Exec '"$SYSDIR\sc.exe" start GitpervisorRemoteLogon'
+    Pop $0
+  ${EndIf}
 !macroend
 
 ; 설치 폴더를 지우기 전(템플릿의 Section Uninstall 맨 앞)에 예약 작업과 그 사본 폴더를 거둔다 — 제거 프로그램의 RMDir "$INSTDIR" 는
@@ -57,6 +125,17 @@
     nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "Gitpervisor Remote Input" /F'
     Pop $0
     RMDir /r "$INSTDIR\update-staging"
+    ; 로그온 화면 서비스 · 그 사본 저장소(호스트 키 사본이 남지 않게) · 이벤트 원본. 저장소는 서비스가 있었을 때만 지운다 — 그때는
+    ; 승격 단계가 SYSTEM · 관리자 전용으로 만든 폴더라 일반 사용자가 정션으로 바꿔치기할 수 없다. 서비스가 없는데 그 이름의 폴더가
+    ; 있다면 남이 만든 것일 수 있어 RMDir /r 로 따라 들어가지 않는다. perMachine 이라 $APPDATA 는 %ProgramData% 다(템플릿 SetContext).
+    !insertmacro GPV_STOP_REMOTE_LOGON_SERVICE
+    ${If} $GpvRemoteLogonServiceExisted = 1
+      nsExec::Exec '"$SYSDIR\sc.exe" delete GitpervisorRemoteLogon'
+      Pop $0
+      RMDir /r "$APPDATA\Gitpervisor\remote-logon"
+      RMDir "$APPDATA\Gitpervisor"
+    ${EndIf}
+    DeleteRegKey HKLM "SYSTEM\CurrentControlSet\Services\EventLog\Application\GitpervisorRemoteLogon"
   ${EndIf}
 !macroend
 

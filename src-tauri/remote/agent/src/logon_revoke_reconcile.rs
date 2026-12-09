@@ -9,7 +9,7 @@
 use gpv_remote_core::host_address::decode_viewer_id;
 use gpv_remote_core::host_config_file::HostPeerRecord;
 
-use crate::logon_store_check::LOGON_REVOKE_REQUEST_MAX_BYTES;
+use gpv_remote_core::logon_store_check::LOGON_REVOKE_REQUEST_MAX_BYTES;
 
 /// 매 `Acquire` 에 GUI 가 싣는 것(§3.3 2 · §4.4).
 #[derive(Debug, Clone, PartialEq, Eq)]

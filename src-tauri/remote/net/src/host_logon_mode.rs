@@ -1,7 +1,7 @@
 //! net `--logon-mode`(DOCS/remote-logon-screen-design.md §4.1 · §4.6) — 로그온 화면 서비스가 띄운 net 만 쓰는 것.
 //!
 //! 상태는 stdin 의 시작 프레임(`LogonBootstrap`)으로 받아 메모리에만 둔다. 도우미는 net 이 띄우지 못한다(이 크레이트는 unsafe 를
-//! 금지해 DACL 을 붙인 파이프 서버를 만들 수 없다) — 서비스에 청하고, 서비스가 만든 파이프에 클라이언트로 붙는다.
+//! 금지해 DACL 을 붙인 파이프 서버를 만들 수 없다) — 서비스에 청하고, 서비스가 만든 두 파이프(방향마다 하나)에 클라이언트로 붙는다.
 
 use std::collections::HashMap;
 use std::io;
@@ -107,10 +107,15 @@ pub fn logon_service_agent_launcher(service: HostGuiSender, pipes: HostLogonAgen
 
 #[cfg(windows)]
 fn open_logon_agent_pipe(pipe: &str) -> io::Result<HostAgentLink> {
+    use gpv_remote_core::local_frame::logon_agent_pipe_names;
     // 보안 QoS 는 기본값(SECURITY_IDENTIFICATION) 그대로 — 파이프 서버가 net 을 가장해 무엇을 하지는 못한다
-    let client = tokio::net::windows::named_pipe::ClientOptions::new().open(pipe).map_err(|e| io::Error::new(e.kind(), format!("agent pipe {pipe} could not be opened: {e}")))?;
-    let (reader, writer) = tokio::io::split(client);
-    Ok(HostAgentLink { reader: Box::new(reader), writer: Box::new(writer), child: None })
+    let open = |name: &str| {
+        tokio::net::windows::named_pipe::ClientOptions::new().open(name).map_err(|e| io::Error::new(e.kind(), format!("agent pipe {name} could not be opened: {e}")))
+    };
+    let names = logon_agent_pipe_names(pipe);
+    let to_agent = open(&names.to_agent)?;
+    let from_agent = open(&names.from_agent)?;
+    Ok(HostAgentLink { reader: Box::new(from_agent), writer: Box::new(to_agent), child: None })
 }
 
 // ponytail: macOS 로그인 창(remote-logon-screen §7.1 L2)은 소켓으로 잇는다 — 그 단계에서 이 자리를 채운다

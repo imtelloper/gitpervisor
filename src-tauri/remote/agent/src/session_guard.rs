@@ -23,6 +23,7 @@ use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
 use crate::control_reach::{ControlReachNotices, DesktopControlReach, CONTROL_REACH_PROBE_INTERVAL_MS};
 use crate::desktop_backend::{DesktopBackend, DisplayChange, ViewerCaptureBox};
 use crate::host_clipboard::HostClipboardSync;
+use crate::logon_child::{logon_child_locks_at_session_end, LogonChildDesktopReach, LogonChildGate};
 use crate::NetFrameWriter;
 
 /// 세션을 끝내는 계기. 무엇이든 같은 정리(`session_teardown_steps`)가 돈다.
@@ -114,11 +115,18 @@ pub(crate) struct SessionGuard {
     capture_program: Option<PathBuf>,
     net: NetFrameWriter,
     active: Option<ActiveSession>,
+    /// `--logon-child`(remote-logon-screen §4.2 · §4.5) 의 규칙 — Winlogon 한정 · 잠금 규칙 · 클립보드와 해상도 바꾸기 없음.
+    logon_child: Option<LogonChildGate>,
 }
 
 impl SessionGuard {
     pub(crate) fn new(backend: DesktopBackend, capture: CaptureSupervisor, capture_program: Option<PathBuf>, net: NetFrameWriter) -> Self {
-        Self { backend, capture, capture_program, net, active: None }
+        Self { backend, capture, capture_program, net, active: None, logon_child: None }
+    }
+
+    pub(crate) fn with_logon_child(mut self, logon_child: Option<LogonChildGate>) -> Self {
+        self.logon_child = logon_child;
+        self
     }
 
     pub(crate) fn on_net_message(&mut self, message: NetToAgentMessage) {
@@ -146,6 +154,11 @@ impl SessionGuard {
     /// net 이 이미 걸렀지만 한 번 더 본다 — 보기 전용 세션의 뷰어가 남의 화면 해상도를 바꾸지 못한다. 바꾼 뒤의 목록 · 캡쳐 재시작은
     /// 1초 감시와 같은 길(`display_change`)로 곧바로 한 번 돈다.
     fn set_display_mode(&mut self, display_id: u32, wanted: RemoteDisplayMode) {
+        // 로그온 화면에서는 해상도를 바꾸지 않는다 — net 도 막지만(remote-logon-screen §4.6) 한 번 더
+        if self.logon_child.is_some() {
+            agent_log!("SetDisplayMode on the logon screen was dropped");
+            return;
+        }
         let Some(session) = &mut self.active else {
             agent_log!("SetDisplayMode without a session was dropped");
             return;
@@ -182,6 +195,11 @@ impl SessionGuard {
     }
 
     fn set_lock_on_end(&mut self, on: bool) {
+        // `--logon-child` 의 잠금은 처음부터 켜져 있고 끄는 요청은 받지 않는다 — net 은 덜 믿는다(remote-logon-screen §4.5)
+        if self.logon_child.is_some() && !on {
+            agent_log!("LockOnEnd {{ on: false }} was ignored: the logon child decides the lock by itself");
+            return;
+        }
         match &mut self.active {
             Some(session) if session.permission == RemotePermission::Control => {
                 agent_log!("lock at the end of this session: {on}");
@@ -212,13 +230,15 @@ impl SessionGuard {
         self.end_session(SessionEndTrigger::ReplacedByNewSession);
         self.backend.start_desktop_session(&sanitize_peer_text(label, PEER_TEXT_MAX_CHARS), permission, unattended);
         let clipboard = match permission {
-            RemotePermission::Control => self.backend.host_clipboard_access().and_then(|access| HostClipboardSync::start(access, self.net.clone())),
+            // 로그온 화면에서는 클립보드에 손대지 않는다(remote-logon-screen §4.2 "안 하는 것")
+            RemotePermission::Control if self.logon_child.is_none() => self.backend.host_clipboard_access().and_then(|access| HostClipboardSync::start(access, self.net.clone())),
+            RemotePermission::Control => None,
             RemotePermission::View => None,
         };
         self.active = Some(ActiveSession {
             permission,
             unattended,
-            lock_on_end: false,
+            lock_on_end: self.logon_child.is_some(),
             pressed: PressedKeyLedger::new(),
             capture: None,
             control_reach: ControlReachNotices::new(),
@@ -293,6 +313,11 @@ impl SessionGuard {
             agent_log!("{} input events for a view-only session were dropped", events.len());
             return;
         }
+        // 로그온 화면: 주인 확인 전의 사용자 데스크톱에는 아무것도 넣지 않는다(remote-logon-screen §4.2) — 장부에도 적지 않는다. 그 전에 눌린
+        // 키는 세션 정리가 뗀다. 알림은 1초 감시(`note_logon_child_reach`)가 한 번 보낸다
+        if self.logon_child.as_ref().is_some_and(|gate| (gate.desktop_reach)() == LogonChildDesktopReach::HeldForOwner) {
+            return;
+        }
         let (events, dropped) = retain_injectable_input_events(events);
         if dropped > 0 {
             agent_log!("{dropped} input events that cannot be injected were dropped");
@@ -337,6 +362,24 @@ impl SessionGuard {
         }
         let observed = self.backend.control_reach();
         self.note_control_reach(observed);
+        self.note_logon_child_reach();
+    }
+
+    /// `--logon-child`: 입력 데스크톱이 주인 확인 전의 사용자 데스크톱으로 넘어가면 뷰어에 "넘겨받는 중"을 한 번 알린다(§4.2). 그동안 영상은
+    /// 캡쳐 감독이 띄우지 않고(`logon_child_windows::start_logon_capture_child`) 입력은 `inject` 가 버린다.
+    fn note_logon_child_reach(&mut self) {
+        let Some(gate) = &mut self.logon_child else { return };
+        let holding = (gate.desktop_reach)() == LogonChildDesktopReach::HeldForOwner;
+        if holding == gate.holding {
+            return;
+        }
+        gate.holding = holding;
+        if holding {
+            agent_log!("the input desktop is a user's the logon service has not confirmed as the owner: video is held and input is dropped");
+            self.send_notice(RemoteHostNoticeKind::HandingOver);
+        } else {
+            agent_log!("the input desktop is reachable again");
+        }
     }
 
     /// 모니터 구성이 바뀌었다(§11.3): net 에 새 목록과 잡던 디스플레이의 새 번호를 알리고(net 이 뷰어에 넘긴다), 돌던 캡쳐가
@@ -383,7 +426,11 @@ impl SessionGuard {
         drop(session.clipboard.take());
         let reason = trigger.session_end_reason();
         let mut locked = false;
-        for step in session_teardown_steps(session.unattended || session.lock_on_end).iter().copied() {
+        let lock = match &self.logon_child {
+            Some(gate) => logon_child_locks_at_session_end(reason, (gate.handed_over)(), (gate.user_desktop_unlocked)()),
+            None => session.unattended || session.lock_on_end,
+        };
+        for step in session_teardown_steps(lock).iter().copied() {
             // 한 단계가 패닉해도 다음 단계로 간다 — 앞 단계의 버그가 잠금을 건너뛰게 두지 않는다.
             let ran = catch_unwind(AssertUnwindSafe(|| match step {
                 SessionTeardownStep::ReleaseHeldInputs => self.backend.release_inputs(&session.pressed.release_all()),

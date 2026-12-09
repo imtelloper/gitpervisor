@@ -3762,6 +3762,11 @@ export const ipc = {
   // 파일 기록(file-audit.log) — net 을 거치지 않고 상태 폴더의 파일을 읽는다(remote_host_link.rs).
   remoteHostFileAuditTail: (limit: number) =>
     call<RemoteFileAuditEntry[]>("remote_host_file_audit_tail", { limit }),
+  // 로그온 화면 원격 접속(remote_logon_access.rs — DOCS/remote-logon-screen-design.md §3.2 · §5). Windows 전용 — 그 밖은 TOOL_NOT_FOUND.
+  remoteLogonAccessStatus: () => call<RemoteLogonAccessStatus>("remote_logon_access_status"),
+  // UAC 한 번 + 승격 단계의 확인 창. 확인 창에서 취소하면 CANCELLED. 끝날 때까지(최대 10분) 기다린다.
+  remoteLogonAccessSet: (action: RemoteLogonAccessAction) =>
+    callMutating<void>("remote_logon_access_set", { action }, 600_000),
 
   // ---- 프로젝트(작업 관리, commands/pm.rs — DOCS/project-tasks-design.md §7) ----
   // 저장은 <data_root>/pm/projects/<id>.json. 변경 커맨드는 고친 뒤의 프로젝트 전체를 돌려준다 — 캐시를 그걸로 갈아 끼운다.
@@ -4408,6 +4413,27 @@ export type RemoteViewerWindowEvent =
 export interface RemoteViewerLastDrawnFrame {
   runId: number;
   tsMs: number;
+}
+
+/** `remote_logon_access_set` — Rust `RemoteLogonAccessAction`. refresh = 사본 다시 쓰기 + 서비스 설정 되돌리기(DISABLED 복구 포함). */
+export type RemoteLogonAccessAction = "enable" | "refresh" | "disable";
+/** Rust `RemoteLogonServiceState`(SERVICE_STATUS.dwCurrentState). */
+export type RemoteLogonServiceState =
+  | "stopped"
+  | "startPending"
+  | "stopPending"
+  | "running"
+  | "continuePending"
+  | "pausePending"
+  | "paused";
+/** `remote_logon_access_status` — 일반 권한으로 보이는 것만(저장소 안의 파일은 못 본다). */
+export interface RemoteLogonAccessStatus {
+  serviceInstalled: boolean;
+  /** 서비스가 없거나 모르는 상태 값이면 null. */
+  serviceState: RemoteLogonServiceState | null;
+  /** 업데이트 설치가 끝까지 못 가 서비스가 DISABLED 로 남음 — "다시 켜기"(refresh)를 보인다. */
+  startDisabled: boolean;
+  storePresent: boolean;
 }
 
 /** `remote_host_file_audit_tail` 의 동작 — Rust `FileAuditOp`(core/file_audit_lines.rs). 새 판의 net 이 적은 모르는 동작은 "unknown". */

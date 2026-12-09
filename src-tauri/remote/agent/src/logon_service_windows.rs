@@ -7,7 +7,7 @@
 //! 스레드: SCM 제어 처리기(사건만 보낸다) · 임대 파이프 서버 · net stdout 읽기 · net/도우미 stderr → 서비스 로그 · 도우미 기동(파이프 연결
 //! 대기) · 도우미 종료 감시. net · 도우미는 서비스의 kill-on-close 잡에 든다 — 서비스가 죽으면 같이 죽는다(P0 3).
 //!
-//! `--logon-child` 도우미 쪽(P5)은 아직 없다 — 이 파일은 띄우는 쪽만 한다(인자 계약은 core `AGENT_LOGON_CHILD_ARG`).
+//! 이 파일은 띄우는 쪽만 한다 — `--logon-child` 도우미 쪽은 `logon_child_windows`(인자 계약은 core `AGENT_LOGON_CHILD_ARG`).
 
 use std::fs::File;
 use std::io::{self, BufRead, Write};
@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpv_remote_core::host_control_messages::{GuiToHostNetMessage, HostControlRequest, HostNetToGuiMessage, RemoteApprovalDecision, RemoteAuditEntry};
 use gpv_remote_core::local_frame::{
-    check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, logon_relay_urls_hash, LogonLeaseReply, LogonLeaseRequest,
-    LogonNetToServiceMessage, LogonServiceToNetMessage, LOGON_LEASE_PIPE_NAME, LOGON_SERVICE_NAME,
+    check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, logon_agent_pipe_names, logon_relay_urls_hash, LogonAgentPipeNames,
+    LogonLeaseReply, LogonLeaseRequest, LogonNetToServiceMessage, LogonServiceToNetMessage, LOGON_LEASE_PIPE_NAME, LOGON_SERVICE_NAME,
 };
 use gpv_remote_core::redacted::Redacted;
 use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR, WAIT_OBJECT_0};
@@ -42,17 +42,17 @@ use crate::logon_service_decision::{
     LogonServiceAction, LogonServiceByeReason, LogonServiceObservation, LogonServicePhase, LogonStoreState,
 };
 use crate::logon_service_plan::{
-    encode_logon_handover_file, encode_logon_store_config, logon_agent_pipe_name, logon_bye_reason_on_wire, logon_host_key_text, logon_lease_pipe_sddl, logon_net_audit_line,
-    logon_service_audit_line, logon_service_exe_location_allowed, logon_service_log_line, logon_store_paths, parse_logon_sas_policy_file, parse_logon_store_config, LogonAgentLaunchLimiter,
-    LogonNetRestartLimiter, LogonServiceAuditEvent, LogonStoreConfig, LogonStorePaths, LOGON_AGENT_PIPE_SDDL, LOGON_GUI_EXE_FILE_NAME, LOGON_NET_EXE_FILE_NAME, LOGON_SERVICE_LOG_MAX_BYTES,
-    LOGON_SMALL_STATE_FILE_MAX_BYTES,
+    encode_logon_handover_file, logon_agent_pipe_name, logon_bye_reason_on_wire, logon_host_key_text, logon_lease_pipe_sddl, logon_net_audit_line, logon_service_audit_line,
+    logon_service_exe_location_allowed, logon_service_log_line, parse_logon_sas_policy_file, LogonAgentLaunchLimiter, LogonNetRestartLimiter, LogonServiceAuditEvent, LOGON_AGENT_PIPE_SDDL,
+    LOGON_GUI_EXE_FILE_NAME, LOGON_NET_EXE_FILE_NAME, LOGON_SERVICE_LOG_MAX_BYTES, LOGON_SMALL_STATE_FILE_MAX_BYTES,
 };
+use gpv_remote_core::logon_store_config::{encode_logon_store_config, logon_store_paths, parse_logon_store_config, LogonStoreConfig, LogonStorePaths};
 use crate::logon_service_win32::{
     active_console_session, append_logon_store_log_line, create_logon_pipe_server, disconnect_logon_pipe_client, disconnect_session, launch_user_app_in_session,
     observe_logon_store_directory, poke_logon_pipe, read_checked_logon_store_file, read_logon_json_frame, replace_logon_store_file, session_is_locked, session_user_token,
     spawn_logon_child, spawn_logon_net, terminate_stale_logon_children, token_user_sid, wait_for_logon_pipe_client, LogonEventLog, LogonPipeIo,
 };
-use crate::logon_store_check::{
+use gpv_remote_core::logon_store_check::{
     check_logon_store_directory, check_logon_store_file, logon_audit_log_sddl, LogonStoreDirectoryKind, LogonStoreFileKind, LogonStoreFileObservation, LOGON_NET_PROCESS_SDDL,
 };
 
@@ -992,15 +992,16 @@ impl LogonServiceRuntime {
         }
         let net_process_id = net.process_id;
         let name = logon_agent_pipe_name(std::process::id(), number);
+        let names = logon_agent_pipe_names(&name);
         let handles = (|| {
             Ok::<_, io::Error>((
-                create_logon_pipe_server(&name, LOGON_AGENT_PIPE_SDDL)?,
+                [create_logon_pipe_server(&names.to_agent, LOGON_AGENT_PIPE_SDDL)?, create_logon_pipe_server(&names.from_agent, LOGON_AGENT_PIPE_SDDL)?],
                 self.owner_confirmed_event.try_clone()?,
                 self.handed_over_event.try_clone()?,
                 self.job.try_clone()?,
             ))
         })();
-        let (pipe, owner_event, handed_event, job) = match handles {
+        let (pipes, owner_event, handed_event, job) = match handles {
             Ok(handles) => handles,
             Err(error) => {
                 self.log.audit(LogonServiceAuditEvent::AgentLaunchFailed { number, error: error.to_string() });
@@ -1008,9 +1009,8 @@ impl LogonServiceRuntime {
             }
         };
         let (own_exe, system32, events) = (self.own_exe.clone(), self.system32.clone(), self.events_tx.clone());
-        let thread_name = name.clone();
         std::thread::spawn(move || {
-            let event = match connect_and_spawn_logon_child(&thread_name, pipe, net_process_id, &own_exe, &system32, console_session, [&owner_event, &handed_event], &job) {
+            let event = match connect_and_spawn_logon_child(&names, pipes, net_process_id, &own_exe, &system32, console_session, [&owner_event, &handed_event], &job) {
                 Ok((process, process_id, stderr)) => LogonServiceEvent::AgentStarted { number, process, process_id, console_session, stderr },
                 Err(error) => LogonServiceEvent::AgentFailed { number, error: error.to_string() },
             };
@@ -1047,12 +1047,13 @@ fn remove_store_file_logged(path: &Path, log: &LogonServiceLog) {
     }
 }
 
-/// net 이 이름을 받고 붙기를 기다린다 — 붙은 클라이언트가 자기 net 자식이어야 한다(§4.1 ②ⓔ, LS 에 연결을 열어 준 대가). 그다음 서버 쪽
-/// 핸들을 도우미 stdio 로 물려 콘솔 세션에 띄운다. 서비스의 핸들 사본은 이 함수가 끝나며 닫힌다.
+/// net 이 이름을 받고 두 파이프(방향마다 하나 — 동기 핸들 하나를 stdin · stdout 으로 같이 쓰면 읽기 대기가 쓰기를 멈춘다)에 붙기를 기다린다 —
+/// 붙은 클라이언트가 둘 다 자기 net 자식이어야 한다(§4.1 ②ⓔ, LS 에 연결을 열어 준 대가). 그다음 서버 쪽 핸들을 도우미 stdin · stdout 으로
+/// 물려 콘솔 세션에 띄운다. 서비스의 핸들 사본은 이 함수가 끝나며 닫힌다.
 #[allow(clippy::too_many_arguments)]
 fn connect_and_spawn_logon_child(
-    name: &str,
-    pipe: OwnedHandle,
+    names: &LogonAgentPipeNames,
+    pipes: [OwnedHandle; 2],
     net_process_id: u32,
     own_exe: &Path,
     system32: &Path,
@@ -1060,13 +1061,21 @@ fn connect_and_spawn_logon_child(
     events: [&OwnedHandle; 2],
     job: &OwnedHandle,
 ) -> io::Result<(OwnedHandle, u32, File)> {
+    let deadline = Instant::now() + LOGON_AGENT_PIPE_CONNECT_TIMEOUT;
+    for (pipe, name) in pipes.iter().zip([&names.to_agent, &names.from_agent]) {
+        wait_for_net_on_logon_agent_pipe(name, pipe, net_process_id, deadline)?;
+    }
+    spawn_logon_child(own_exe, system32, console_session, [&pipes[0], &pipes[1]], events, job)
+}
+
+fn wait_for_net_on_logon_agent_pipe(name: &str, pipe: &OwnedHandle, net_process_id: u32, deadline: Instant) -> io::Result<()> {
     let raw = pipe.as_raw_handle() as usize;
     let (connected_tx, connected_rx) = mpsc::channel();
     let waiter_name = name.to_string();
     let waiter = std::thread::spawn(move || {
         let _caller_gone = connected_tx.send(wait_for_logon_pipe_client(raw as windows_sys::Win32::Foundation::HANDLE, &waiter_name));
     });
-    let connected = match connected_rx.recv_timeout(LOGON_AGENT_PIPE_CONNECT_TIMEOUT) {
+    let connected = match connected_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) => result,
         Err(_) => {
             // 기다리는 ConnectNamedPipe 를 풀어 준다 — 서비스 자신이 붙으니 아래 PID 대조가 실패로 끝낸다
@@ -1084,7 +1093,7 @@ fn connect_and_spawn_logon_child(
         }
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{name}: client pid {client} is not net {net_process_id} (or nobody connected within {LOGON_AGENT_PIPE_CONNECT_TIMEOUT:?})")));
     }
-    spawn_logon_child(own_exe, system32, console_session, &pipe, events, job)
+    Ok(())
 }
 
 fn read_logon_net_stdout(mut stdout: File, app_version: &str, process_id: u32, events: &Sender<LogonServiceEvent>) {

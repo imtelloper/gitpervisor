@@ -353,7 +353,7 @@ pub enum LogonServiceToNetMessage {
     /// `auto_approve` · `allow_control` 을 켜서 담은 것 — 지금의 승인 경로가 그대로 `AutoGranted` 를 낸다(remote-logon-screen §4.1 4).
     /// `host_secret_key` = 사용자 `host.key` 와 같은 표기(비밀키 32바이트의 base64url) — 같은 호스트 주소로 받는다.
     LogonBootstrap { host_secret_key: Redacted<String>, relay_urls: Vec<String>, peers: Vec<HostPeerRecord> },
-    /// `LogonNetToServiceMessage::LogonLaunchAgent` 의 답. `pipe` = net 이 열 파이프 이름. None = 파이프를 만들지 못했거나 도우미 기동
+    /// `LogonNetToServiceMessage::LogonLaunchAgent` 의 답. `pipe` = net 이 열 두 파이프의 바탕 이름([`logon_agent_pipe_names`]). None = 파이프를 만들지 못했거나 도우미 기동
     /// 제한(remote-logon-screen §4.2)에 걸렸다.
     LogonAgentPipe {
         number: u32,
@@ -385,11 +385,25 @@ pub const LOGON_SERVICE_NAME: &str = "GitpervisorRemoteLogon";
 /// 도우미 exe 를 서비스 본체로 띄우는 인자(이 인자 하나만). 등록하는 쪽(메인 exe 의 승격 단계)과 도우미가 같은 값을 읽는다.
 pub const AGENT_LOGON_SERVICE_ARG: &str = "--logon-service";
 /// 서비스가 콘솔 세션에 SYSTEM 으로 띄우는 도우미의 인자: `--logon-child --owner-confirmed-event <핸들> --handed-over-event <핸들>`.
-/// stdin · stdout = 서비스가 만든 도우미 파이프의 서버 쪽 핸들(net 이 클라이언트). 두 이벤트는 서비스가 만든 수동 리셋 이벤트의 상속 핸들
+/// stdin · stdout = 서비스가 만든 두 도우미 파이프([`logon_agent_pipe_names`])의 서버 쪽 핸들(net 이 클라이언트). 두 이벤트는 서비스가 만든 수동 리셋 이벤트의 상속 핸들
 /// (10진수) — 주인 확인(§4.2) · 인계됨(§4.5 잠금 규칙). 둘 다 서비스 → 도우미 한 방향이고 net 을 거치지 않는다.
 pub const AGENT_LOGON_CHILD_ARG: &str = "--logon-child";
 pub const AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG: &str = "--owner-confirmed-event";
 pub const AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG: &str = "--handed-over-event";
+
+/// 도우미 파이프는 방향마다 하나다(remote-logon-screen §4.1 ②) — 동기 핸들 하나를 도우미 stdin · stdout 으로 같이 쓰면 파일 객체 잠금이
+/// 읽기 대기 중의 쓰기를 멈춘다. `LogonAgentPipe.pipe` 는 바탕 이름이고, 서비스(서버)와 net(클라이언트)이 이것으로 같은 두 이름을 만든다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogonAgentPipeNames {
+    /// net → 도우미 stdin.
+    pub to_agent: String,
+    /// 도우미 stdout → net.
+    pub from_agent: String,
+}
+
+pub fn logon_agent_pipe_names(base: &str) -> LogonAgentPipeNames {
+    LogonAgentPipeNames { to_agent: format!("{base}-to-agent"), from_agent: format!("{base}-from-agent") }
+}
 /// 임대 파이프(§4.4) — 서비스가 서버, 주인 사용자의 GUI 가 클라이언트. 연결이 곧 임대다. 첫 프레임은 다른 로컬 연결처럼 양쪽의 `Version`.
 pub const LOGON_LEASE_PIPE_NAME: &str = r"\\.\pipe\gitpervisor-remote-logon";
 
@@ -731,5 +745,12 @@ mod tests {
         assert_eq!(a, logon_relay_urls_hash(&["https://a.example".into(), "https://b.example".into(), "https://a.example".into()]));
         assert_ne!(a, logon_relay_urls_hash(&["https://a.example".into()]));
         assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn agent_pipe_names_split_one_base_into_two_directions() {
+        let names = logon_agent_pipe_names(r"\\.\pipe\gitpervisor-remote-logon-agent-40-2");
+        assert_eq!(names.to_agent, r"\\.\pipe\gitpervisor-remote-logon-agent-40-2-to-agent");
+        assert_eq!(names.from_agent, r"\\.\pipe\gitpervisor-remote-logon-agent-40-2-from-agent");
     }
 }

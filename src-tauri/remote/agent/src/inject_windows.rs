@@ -302,17 +302,24 @@ pub(crate) struct WindowsInputInjector {
     dropped: InjectionDropLog,
     /// 제어 세션 동안의 권한 입력 중계. 붙어 있으면 OS 로 보내는 입력을 그쪽이 넣는다.
     elevated_relay: Option<crate::input_relay_windows::ElevatedInputRelayLink>,
+    /// Some = `--logon-child`(SYSTEM, remote-logon-screen §4.2): 넣기 전마다 입력 데스크톱으로 옮겨 간다 — 잠금 화면은 첫 키 뒤 Default →
+    /// Winlogon 으로 바뀐다(P0 6). SAS 도 중계 대신 세션 0 자식으로 낸다.
+    logon_child_desktop: Option<crate::input_relay_windows::RelayInputDesktopFollower>,
 }
 
 impl WindowsInputInjector {
     pub(crate) fn sending_to_os() -> Self {
-        Self { sink: WindowsInputSink::SendInput, pointer: None, dropped: InjectionDropLog::default(), elevated_relay: None }
+        Self { sink: WindowsInputSink::SendInput, pointer: None, dropped: InjectionDropLog::default(), elevated_relay: None, logon_child_desktop: None }
+    }
+
+    pub(crate) fn sending_to_os_as_logon_child() -> Self {
+        Self { logon_child_desktop: Some(crate::input_relay_windows::RelayInputDesktopFollower::default()), ..Self::sending_to_os() }
     }
 
     /// 변환 결과를 `recorded` 에 모으기만 한다 — 중계도 타지 않는다.
     #[cfg(test)]
     pub(crate) fn recording(recorded: std::sync::Arc<std::sync::Mutex<Vec<WindowsInjectedInput>>>) -> Self {
-        Self { sink: WindowsInputSink::Recorded(recorded), pointer: None, dropped: InjectionDropLog::default(), elevated_relay: None }
+        Self { sink: WindowsInputSink::Recorded(recorded), pointer: None, dropped: InjectionDropLog::default(), elevated_relay: None, logon_child_desktop: None }
     }
 
     /// 세션 시작에 걸고 세션 정리에서 None 으로 내려놓는다(파이프가 닫히며 SYSTEM 중계가 끝난다).
@@ -348,6 +355,9 @@ impl WindowsInputInjector {
         let outcome = match &self.sink {
             WindowsInputSink::SendInput => {
                 let win32_inputs: Vec<INPUT> = inputs.iter().map(win32_input).collect();
+                if let Some(problem) = self.logon_child_desktop.as_mut().and_then(|follower| follower.follow()) {
+                    agent_log!("{problem}");
+                }
                 // 중계가 받지 못한 묶음은 직접 넣는다 — 승격 창에는 닿지 않아도 묶음을 잃지는 않는다.
                 if self.elevated_relay.as_ref().is_some_and(|relay| relay.send(&win32_inputs)) {
                     WindowsSendInputOutcome { inserted: inputs.len(), os_error: None }
@@ -374,6 +384,8 @@ impl WindowsInputInjector {
         match &self.sink {
             WindowsInputSink::SendInput => match &self.elevated_relay {
                 Some(relay) if relay.send_secure_attention() => agent_log!("Ctrl+Alt+Del (SAS) was handed to the elevated input relay"),
+                // 콘솔 세션 SYSTEM 의 SendSAS 는 무시된다(D-7 8) — 이 도우미도 세션 0 자식을 띄운다
+                _ if self.logon_child_desktop.is_some() => crate::logon_child_windows::raise_logon_secure_attention(),
                 _ => agent_log!("Ctrl+Alt+Del (SAS) was not sent: the elevated input relay is not connected with protocol 2, and only it can call SendSAS"),
             },
             #[cfg(test)]

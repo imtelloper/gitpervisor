@@ -2278,7 +2278,7 @@ impl LogonService {
 async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_its_agent() {
     use gpv_remote_core::host_config_file::HostPeerRecord;
     use gpv_remote_core::host_control_messages::RemoteHostPeer;
-    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+    use gpv_remote_core::local_frame::{logon_agent_pipe_names, LogonServiceToNetMessage};
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let dir = ScratchDir::new("logon-mode");
@@ -2312,11 +2312,14 @@ async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_it
     let number = within("the logon net to ask for an agent", service.agent_request()).await;
     assert_eq!(number, 1);
     let pipe_name = format!(r"\\.\pipe\gpv-rnet-it-logon-agent-{}-{number}", std::process::id());
-    let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&pipe_name).unwrap();
+    // 서비스처럼 방향마다 파이프 하나 — 도우미 stdin 은 to_agent, stdout 은 from_agent
+    let names = logon_agent_pipe_names(&pipe_name);
+    let create = |name: &str| ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(name).unwrap();
+    let (to_agent, from_agent) = (create(&names.to_agent), create(&names.from_agent));
     service.send(&LogonServiceToNetMessage::LogonAgentPipe { number, pipe: Some(pipe_name) }).await;
-    within("the logon net to open the agent pipe", server.connect()).await.unwrap();
-    let (agent_reader, agent_writer) = tokio::io::split(server);
-    let mut agent = FakeAgent { from_net: Box::new(agent_reader), to_net: Box::new(agent_writer) };
+    within("the logon net to open the to-agent pipe", to_agent.connect()).await.unwrap();
+    within("the logon net to open the from-agent pipe", from_agent.connect()).await.unwrap();
+    let mut agent = FakeAgent { from_net: Box::new(to_agent), to_net: Box::new(from_agent) };
     within("the agent link version exchange", open_local_link(&mut agent.from_net, &mut agent.to_net, APP_VERSION)).await.unwrap();
 
     assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false }));
@@ -2343,7 +2346,7 @@ async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_it
     service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostHandover }).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::HostHandover }));
     agent.send(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::HostHandover }).await;
-    // net 이 링크를 닫는다 — 파이프는 읽기 · 쓰기가 한 핸들이라 둘 다 놓아야 도우미가 EOF 를 본다
+    // net 이 링크를 닫는다 — 도우미는 to_agent 파이프에서 EOF 를 본다
     let closed = within("the logon net to close the agent pipe", read_local_frame(&mut agent.from_net)).await;
     assert!(matches!(closed, Ok(None)) || matches!(&closed, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe), "{closed:?}");
     assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostHandover });

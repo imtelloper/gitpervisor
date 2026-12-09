@@ -162,7 +162,7 @@ fn relay_thread_should_follow_input_desktop(thread_desktop: Option<&str>, input_
     }
 }
 
-fn input_desktop_name_if_known() -> Option<String> {
+pub(crate) fn input_desktop_name_if_known() -> Option<String> {
     match input_desktop_name() {
         InputDesktopName::Named(name) => Some(name),
         InputDesktopName::Unopenable | InputDesktopName::Unnamed => None,
@@ -221,7 +221,7 @@ pub(crate) fn same_image_path(a: &Path, b: &Path) -> bool {
 
 /// 파이프 서버가 이 실행 파일(설치 폴더의 도우미)의 그 세션 프로세스인가. 같은 사용자 권한의 다른 프로그램이 이름을 먼저 차지해
 /// SYSTEM 런처 · 중계를 붙잡는 것을 막는다 — 문턱일 뿐 완전한 경계는 아니다(부록 D-6).
-fn pipe_server_is_this_agent(pipe: HANDLE, own_exe: &Path, expected_session: Option<u32>) -> bool {
+pub(crate) fn pipe_server_is_this_agent(pipe: HANDLE, own_exe: &Path, expected_session: Option<u32>) -> bool {
     let Ok(server_process_id) = named_pipe_server_process_id(pipe) else { return false };
     if !image_path_of_process_id(server_process_id).is_ok_and(|image| same_image_path(&image, own_exe)) {
         return false;
@@ -541,7 +541,7 @@ fn run_input_relay(pipe: HANDLE) -> i32 {
 /// 이 스레드는 창 · 훅을 만들지 않는다(파이프 읽기 · `SendInput` · DPI 선언뿐이다). 창이나 훅이 있는 스레드에서는 `SetThreadDesktop` 이
 /// 실패하므로, 중계에 창 · 훅을 다는 코드가 생기면 그것은 다른 스레드에 둬야 한다.
 #[derive(Default)]
-struct RelayInputDesktopFollower {
+pub(crate) struct RelayInputDesktopFollower {
     /// 이 중계가 열어 지금 붙어 있는 데스크톱. None = 런처가 준 처음 데스크톱(`winsta0\default`)에 붙어 있다 — 그 핸들은 닫지 않는다.
     attached: Option<HDESK>,
     last_report: Option<Instant>,
@@ -549,7 +549,7 @@ struct RelayInputDesktopFollower {
 
 impl RelayInputDesktopFollower {
     /// 주입 직전마다 부른다. 돌려주는 것은 도우미에 되쓸 사유 한 줄(간격마다 하나).
-    fn follow(&mut self) -> Option<String> {
+    pub(crate) fn follow(&mut self) -> Option<String> {
         let input = input_desktop_name_if_known();
         if !relay_thread_should_follow_input_desktop(this_thread_desktop_name().as_deref(), input.as_deref()) {
             return None;
@@ -915,7 +915,7 @@ fn sas_policy_value_allowing_services(current: Option<u32>) -> Option<u32> {
     (current & SAS_POLICY_SERVICES_BIT == 0).then_some(current | SAS_POLICY_SERVICES_BIT)
 }
 
-fn secure_attention_is_due(last: Option<Instant>, now: Instant) -> bool {
+pub(crate) fn secure_attention_is_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= SECURE_ATTENTION_MIN_INTERVAL)
 }
 
@@ -946,7 +946,7 @@ impl SasPolicyKey {
     }
 
     /// None = 값이 없다. DWORD 가 아닌 값은 Err — 모르는 것은 고쳐 쓰지 않는다.
-    fn read(&self) -> Result<Option<u32>, String> {
+    pub(crate) fn read(&self) -> Result<Option<u32>, String> {
         let name = wide_nul(OsStr::new(SAS_POLICY_VALUE));
         let (mut kind, mut value, mut size) = (0u32, 0u32, std::mem::size_of::<u32>() as u32);
         // SAFETY: 열린 키, NUL 로 끝나는 이름, value 는 size 바이트를 담는다.
@@ -1064,7 +1064,7 @@ fn secure_attention_child_outcome(exit_code: u32) -> Result<String, String> {
 
 /// 중계 쪽 SAS: 같은 실행 파일을 세션 0 에 SYSTEM 으로 `--input-relay-sas` 로 띄우고 끝나기를 기다린다. 물려주는 핸들은 없다 — 그 자식은
 /// 입력 파이프 · 캡쳐 파이프에 닿을 일이 없다. 중계 토큰은 런처의 SYSTEM 토큰 복제라 특권은 있지만 꺼져 있을 수 있어 다시 켠다.
-fn raise_secure_attention_in_session_zero() -> Result<String, String> {
+pub(crate) fn raise_secure_attention_in_session_zero() -> Result<String, String> {
     let own_exe = std::env::current_exe().map_err(|error| format!("this relay's own path could not be read: {error}"))?;
     let system32 = system32_dir().map_err(|error| format!("the System32 folder could not be found: {error}"))?;
     let token = open_this_process_token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY)
@@ -1182,6 +1182,16 @@ impl RelayedCaptureProcess {
         Ok(Self { process: unsafe { OwnedHandle::from_raw_handle(handle) }, id })
     }
 
+    /// 이 프로세스가 직접 띄운 자식(`start_capture_child_as_system_on`).
+    fn owned(process: OwnedHandle) -> Result<Self, String> {
+        // SAFETY: CreateProcessW 가 준 살아 있는 프로세스 핸들.
+        let id = unsafe { GetProcessId(process.as_raw_handle()) };
+        if id == 0 {
+            return Err(format!("the capture child's process id could not be read: {}", io::Error::last_os_error()));
+        }
+        Ok(Self { process, id })
+    }
+
     pub(crate) fn id(&self) -> u32 {
         self.id
     }
@@ -1265,6 +1275,32 @@ pub(crate) fn start_capture_child_through_relay(run: u32, args: &[String]) -> Re
     }
     let process = RelayedCaptureProcess::adopt(reply?)?;
     Ok(RelayedCaptureChild { process, stdout: File::from(stdout), stderr: File::from(stderr) })
+}
+
+/// `--logon-child`(이 도우미가 SYSTEM 이다, remote-logon-screen §4.2 캡쳐 경로 · 검토 I5): 중계 없이 캡쳐 자식을 `input_desktop` 에 SYSTEM 으로
+/// 띄운다. 어느 데스크톱에 띄울지(Winlogon 한정 규칙)는 호출자가 정한다 — 판정한 그 이름에 띄워야 판정과 실행 사이에 데스크톱이 바뀌어도
+/// 사용자 데스크톱을 잡지 않는다. 자식은 잡에 따로 넣지 않는다: 이 도우미가 든 잡(도우미 수명 잡 · 서비스 잡)에 태어나 도우미와 같이 끝난다.
+pub(crate) fn start_capture_child_as_system_on(input_desktop: Option<&str>, args: &[String]) -> Result<RelayedCaptureChild, String> {
+    if let Some(refusal) = relay_capture_args_refusal(args) {
+        return Err(refusal);
+    }
+    let own_exe = std::env::current_exe().map_err(|error| format!("this agent's own path could not be read: {error}"))?;
+    let system32 = system32_dir().map_err(|error| format!("the System32 folder could not be read: {error}"))?;
+    let pipe = |what| crate::logon_service_win32::child_pipe(false, what).map_err(|error| error.to_string());
+    let ((stdout, child_stdout), (stderr, child_stderr)) = (pipe("capture child stdout")?, pipe("capture child stderr")?);
+    let desktop = relay_capture_desktop_path(input_desktop);
+    let (process, thread) = create_suspended_relay_capture_child(&own_exe, args, &system32, &desktop, &child_stdout, &child_stderr)
+        .map_err(|error| format!("{} could not be started on {desktop}: {error}", own_exe.display()))?;
+    // 자식 쪽 사본은 자식만 쓴다 — 쥐고 있으면 자식이 끝나도 출력 읽기가 끝(EOF)을 보지 못한다.
+    drop((child_stdout, child_stderr));
+    // SAFETY: CreateProcessW 가 준 첫 스레드 핸들.
+    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        let error = io::Error::last_os_error();
+        // SAFETY: 방금 띄운 멈춘 자식. 실패해도 잡이 도우미와 같이 거둔다.
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+        return Err(format!("the capture child could not be resumed: {error}"));
+    }
+    Ok(RelayedCaptureChild { process: RelayedCaptureProcess::owned(process)?, stdout: File::from(stdout), stderr: File::from(stderr) })
 }
 
 fn wait_for_relay_capture_reply(replies: &mpsc::Receiver<RelayCaptureReply>, run: u32) -> Result<usize, String> {

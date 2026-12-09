@@ -46,7 +46,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::control_reach_windows::image_path_of_process_id;
 use crate::input_relay_windows::{same_image_path, wide_nul};
 use crate::logon_service_decision::console_session_from_wts;
-use crate::logon_store_check::{LogonStoreAce, LogonStoreDirectoryObservation, LogonStoreFileObservation};
+use gpv_remote_core::logon_store_check::{LogonStoreAce, LogonStoreDirectoryObservation, LogonStoreFileObservation};
 use crate::logon_service_plan::{log_file_needs_rotation, rotated_log_path};
 
 /// windows-sys 는 이 값을 System_SystemServices 기능에 둔다 — 상수 하나 때문에 기능을 켜지 않는다.
@@ -378,7 +378,7 @@ fn set_inheritable(handle: HANDLE, what: &str) -> io::Result<()> {
 }
 
 /// 익명 파이프 하나. `child_reads` = 자식이 읽는 쪽(stdin)이면 참. 자식 쪽 핸들만 상속 가능하게 한다.
-fn child_pipe(child_reads: bool, what: &str) -> io::Result<(OwnedHandle, OwnedHandle)> {
+pub(crate) fn child_pipe(child_reads: bool, what: &str) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: 두 출력 핸들 — 성공하면 OwnedHandle 이 닫는다.
     if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
@@ -586,25 +586,25 @@ fn system_token_in_session(session_id: u32) -> io::Result<OwnedHandle> {
     Ok(duplicated)
 }
 
-/// 콘솔 세션에 SYSTEM `--logon-child`(§4.1 ②ⓕ). stdin · stdout = 도우미 파이프의 서버 쪽 핸들, stderr = 서비스 로그로 옮길 파이프.
-/// 두 이벤트 핸들을 같이 물려준다. 돌려주는 것 = (프로세스, PID, stderr 의 우리 쪽).
+/// 콘솔 세션에 SYSTEM `--logon-child`(§4.1 ②ⓕ). `pipes` = (stdin, stdout) — 두 도우미 파이프(`logon_agent_pipe_names` 의 to_agent ·
+/// from_agent)의 서버 쪽 핸들, stderr = 서비스 로그로 옮길 파이프. 두 이벤트 핸들을 같이 물려준다. 돌려주는 것 = (프로세스, PID, stderr 의 우리 쪽).
 pub(crate) fn spawn_logon_child(
     own_exe: &Path,
     system32: &Path,
     session_id: u32,
-    pipe: &OwnedHandle,
+    pipes: [&OwnedHandle; 2],
     events: [&OwnedHandle; 2],
     job: &OwnedHandle,
 ) -> io::Result<(OwnedHandle, u32, File)> {
     let token = system_token_in_session(session_id)?;
     let (stderr_ours, stderr_child) = child_pipe(false, "logon child stderr")?;
-    for (handle, what) in [(pipe.as_raw_handle(), "agent pipe"), (events[0].as_raw_handle(), "owner-confirmed event"), (events[1].as_raw_handle(), "handed-over event")] {
+    for (handle, what) in [(pipes[0].as_raw_handle(), "agent stdin pipe"), (pipes[1].as_raw_handle(), "agent stdout pipe"), (events[0].as_raw_handle(), "owner-confirmed event"), (events[1].as_raw_handle(), "handed-over event")] {
         set_inheritable(handle, what)?;
     }
     let args = crate::logon_service_plan::logon_child_command_args(events[0].as_raw_handle() as usize, events[1].as_raw_handle() as usize);
     let command_line = format!("\"{}\" {args}", own_exe.display());
-    let stdio = [pipe.as_raw_handle(), pipe.as_raw_handle(), stderr_child.as_raw_handle()];
-    let inherited = [pipe.as_raw_handle(), stderr_child.as_raw_handle(), events[0].as_raw_handle(), events[1].as_raw_handle()];
+    let stdio = [pipes[0].as_raw_handle(), pipes[1].as_raw_handle(), stderr_child.as_raw_handle()];
+    let inherited = [pipes[0].as_raw_handle(), pipes[1].as_raw_handle(), stderr_child.as_raw_handle(), events[0].as_raw_handle(), events[1].as_raw_handle()];
     // 환경은 서비스의 것(SYSTEM) — 도우미는 사용자 경로를 읽지 않는다
     let (process, process_id) = create_process_in_job(&token, own_exe, &command_line, system32, r"winsta0\default", stdio, &inherited, std::ptr::null(), None, Some(job))?;
     Ok((process, process_id, File::from(stderr_ours)))

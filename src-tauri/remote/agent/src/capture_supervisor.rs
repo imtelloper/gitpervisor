@@ -35,17 +35,33 @@ const CAPTURE_DESKTOP_RETRY_MAX_MS: u64 = 8_000;
 /// 다음 실행을 권한 입력 중계가 SYSTEM 으로 지금의 입력 데스크톱에 띄울 수 있을 때의 첫 간격(부록 D-7) — 데스크톱 전환(UAC 확인 창이
 /// 뜨고 닫힘 · 잠금)에서 1초 안에 화면을 되찾으려는 것이다. 그래도 계속 끝나면(SYSTEM 이면 된다는 가정이 틀린 PC) 위 상한까지 늘어난다.
 const CAPTURE_RELAY_RETRY_MS: u64 = 100;
+/// `--logon-child` 가 캡쳐를 띄우지 않고 있을 때(주인 확인 전의 사용자 데스크톱 · 부팅 직후 LogonUI 가 아직 없음) 다시 볼 때까지. 주인 확인
+/// 뒤 화면이 돌아오는 지연의 상한이다 — 재는 것은 입력 데스크톱 이름과 이벤트 하나라 거의 공짜다.
+#[cfg(windows)]
+const LOGON_CAPTURE_RECHECK_MS: u64 = 250;
 
 fn next_desktop_retry_ms(previous: Option<u64>, next_run_through_relay: bool) -> u64 {
     let first = if next_run_through_relay { CAPTURE_RELAY_RETRY_MS } else { CAPTURE_DESKTOP_RETRY_MS };
     previous.map_or(first, |ms| ms.saturating_mul(2).min(CAPTURE_DESKTOP_RETRY_MAX_MS))
 }
 
-/// 다음 실행을 권한 입력 중계(판 2)가 띄울 수 있다 — 그러면 입력 데스크톱이 어디든(UAC · 잠금 화면) 기다리지 않고 띄운다.
+/// 다음 실행을 권한 입력 중계(판 2)가 띄울 수 있다 — 그러면 입력 데스크톱이 어디든(UAC · 잠금 화면) 기다리지 않고 띄운다. `--logon-child` 는
+/// 자기가 SYSTEM 이라 언제나 그렇다(remote-logon-screen §4.2).
 fn relay_capture_is_available() -> bool {
     #[cfg(windows)]
     {
-        crate::input_relay_windows::elevated_relay_can_start_capture()
+        crate::input_relay_windows::elevated_relay_can_start_capture() || logon_child_captures_directly()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+/// 이 프로세스가 `--logon-child` 다 — 캡쳐 자식을 직접 SYSTEM 으로 띄운다(remote-logon-screen §4.2 · 검토 I5).
+fn logon_child_captures_directly() -> bool {
+    #[cfg(windows)]
+    {
+        crate::logon_child_windows::logon_child_captures_directly()
     }
     #[cfg(not(windows))]
     {
@@ -276,7 +292,8 @@ impl CaptureSupervision {
 
     fn finish_failed_run(&mut self, exit_grace: Duration, failure: fn(&mut EncoderFallback) -> EncoderFallbackStep) {
         let CapturePhase::Running { child, first_frame_deadline } = std::mem::replace(&mut self.phase, CapturePhase::Idle) else { return };
-        let relayed_without_a_frame = child.is_relayed() && first_frame_deadline.is_some();
+        // `--logon-child` 에는 "이 사용자로 띄우기"가 없다(그 사용자가 SYSTEM 이다) — 인코더 탓 규칙을 그대로 탄다
+        let relayed_without_a_frame = child.is_relayed() && first_frame_deadline.is_some() && !logon_child_captures_directly();
         let code = child.reap(exit_grace);
         self.net.send_message(&AgentToNetMessage::CaptureExited { code });
         let Some(wanted) = &mut self.wanted else { return };
@@ -340,6 +357,26 @@ impl CaptureSupervision {
         let run = self.next_run;
         self.next_run += 1;
         let spawned = match &wanted.request.program {
+            // `--logon-child`: 이 SYSTEM 프로세스가 판정한 입력 데스크톱에 직접 띄운다. 띄우지 않으면(Winlogon 한정 규칙의 보류 · 실패) 이 사용자로
+            // 띄우는 길로 가지 않는다 — 그것은 사용자 데스크톱(winsta0\default)을 잡는다. 잠시 뒤 다시 본다
+            #[cfg(windows)]
+            Some(_) if logon_child_captures_directly() => match crate::logon_child_windows::start_logon_capture_child(&spec.args) {
+                Ok(crate::input_relay_windows::RelayedCaptureChild { process, stdout, stderr }) => {
+                    self.relay_choice.failing = false;
+                    agent_log!("capture child spawned pid={} encoder={} (SYSTEM on the input desktop, logon child)", process.id(), spec.encoder_name);
+                    log_system_capture_child_stderr(stderr);
+                    RunningCaptureChild::watch(CaptureChildProcess::Relayed(process), Some(stdout), run, self.net.clone(), self.events.clone())
+                        .map_err(|error| format!("the SYSTEM capture child's output is not read: {error}"))
+                }
+                Err(problem) => {
+                    if !self.relay_choice.failing {
+                        agent_log!("capture is not started for now: {problem}; checking again every {LOGON_CAPTURE_RECHECK_MS} ms");
+                    }
+                    self.relay_choice.failing = true;
+                    self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(LOGON_CAPTURE_RECHECK_MS) };
+                    return;
+                }
+            },
             Some(program) => match self.relay_choice.start(spec, run, &self.net, &self.events) {
                 Some(relayed) => Ok(relayed),
                 None => RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display())),

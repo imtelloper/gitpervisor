@@ -24,6 +24,7 @@ pub mod text_pccare_programs;
 pub mod text_pccare_tools;
 pub mod text_pccare_network;
 pub mod text_remote;
+pub mod text_remote_logon;
 pub mod text_ssh;
 pub mod text_file_manager;
 pub mod text_pm;

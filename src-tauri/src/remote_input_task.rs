@@ -66,7 +66,7 @@ fn remote_input_task_xml(agent_exe: &str) -> String {
 /// 소유자가 사용자면 일반 권한 프로세스가 소유자 자격(WRITE_DAC)으로 ACL 을 고쳐 동작을 바꿀 수 있다.
 const REMOTE_INPUT_TASK_SDDL: &str = "O:BAG:SYD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;IU)";
 
-fn remote_agent_next_to(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn remote_agent_next_to(exe: &Path) -> Option<PathBuf> {
     let agent = exe.parent()?.join(REMOTE_AGENT_EXE_NAME);
     agent.is_file().then_some(agent)
 }

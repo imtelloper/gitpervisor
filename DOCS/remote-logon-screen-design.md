@@ -254,11 +254,12 @@ SCM 디스패처가 필요하다(net 크레이트는 `#![forbid(unsafe_code)]`�
 **도우미 연결 ②(검토 I2 · I3 · I4)**
 
 - net 크레이트는 `#![forbid(unsafe_code)]`(`remote/net/src/lib.rs:8`)라 DACL을 붙인 파이프 서버를 만들 수 없다. 그래서 **서비스가 서버**다:
-  ⓐ net이 ①로 "도우미 띄워라 { 번호 }"를 보낸다 ⓑ 서비스가 `\\.\pipe\gitpervisor-remote-logon-agent-<서비스 PID>-<번호>`를 만든다 —
-  `FILE_FLAG_FIRST_PIPE_INSTANCE` · 인스턴스 1 · `PIPE_REJECT_REMOTE_CLIENTS` · DACL `D:P(A;;GA;;;SY)(A;;GRGW;;;LS)` ⓒ 이름을 ①로 답한다 ⓓ net이
-  tokio `ClientOptions`로 연다 ⓔ 서비스가 `GetNamedPipeClientProcessId` = 자기 net 자식 PID인지 확인 — 다르면 끊고 실패(LS에 연결을 열어 준 대가를
-  이 확인이 막는다) ⓕ **서버 쪽 핸들**을 도우미의 stdin · stdout으로 물려(`STARTF_USESTDHANDLES` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) 콘솔 세션에
-  SYSTEM으로 띄우고 자기 사본을 닫는다. 도우미 쪽의 기존 `pipe_server_is_this_agent(pipe, own_exe, Some(0))`가 그대로 맞는다 — 서버 프로세스가
+  ⓐ net이 ①로 "도우미 띄워라 { 번호 }"를 보낸다 ⓑ 서비스가 `\\.\pipe\gitpervisor-remote-logon-agent-<서비스 PID>-<번호>`에 `-to-agent` ·
+  `-from-agent`를 붙인 파이프 **두 개**(방향마다 하나 — 동기 핸들 하나를 stdin · stdout으로 같이 쓰면 파일 객체 잠금이 읽기 대기 중의 쓰기를
+  멈춘다, 부록 D-6과 같은 함정)를 만든다 — 각각 `FILE_FLAG_FIRST_PIPE_INSTANCE` · 인스턴스 1 · `PIPE_REJECT_REMOTE_CLIENTS` · DACL `D:P(A;;GA;;;SY)(A;;GRGW;;;LS)` ⓒ 바탕 이름을 ①로 답한다 ⓓ net이
+  두 이름(core `logon_agent_pipe_names`)을 tokio `ClientOptions`로 연다 ⓔ 서비스가 두 파이프 모두 `GetNamedPipeClientProcessId` = 자기 net 자식 PID인지 확인 — 다르면 끊고 실패(LS에 연결을 열어 준 대가를
+  이 확인이 막는다) ⓕ **서버 쪽 핸들**을 도우미의 stdin(`-to-agent`) · stdout(`-from-agent`)으로 물려(`STARTF_USESTDHANDLES` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) 콘솔 세션에
+  SYSTEM으로 띄우고 자기 사본을 닫는다. 도우미 쪽의 기존 `pipe_server_is_this_agent(pipe, own_exe, Some(0))`를 stdin · stdout 둘 다에 걸면 그대로 맞는다 — 서버 프로세스가
   같은 exe(`--logon-service`)이고 세션 0이다.
 - `HostAgentLauncher`는 지금 동기 `Arc<dyn Fn() -> io::Result<HostAgentLink>>`(`host_agent_link.rs:46`, 호출 `host_session.rs` 세션 시작부)다. 로그온
   모드는 서비스 왕복을 기다려야 하므로 **future를 돌려주는 모양으로 바꾼다**(자식 모드 런처는 즉시 끝나는 future로 감싼다) — P3 범위에 넣었다.

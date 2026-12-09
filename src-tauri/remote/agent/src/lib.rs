@@ -80,6 +80,9 @@ mod input_relay_windows;
 mod inject_macos;
 #[cfg(target_os = "linux")]
 mod inject_x11;
+mod logon_child;
+#[cfg(windows)]
+mod logon_child_windows;
 mod logon_revoke_reconcile;
 mod logon_service_decision;
 mod logon_service_plan;
@@ -87,7 +90,6 @@ mod logon_service_plan;
 mod logon_service_win32;
 #[cfg(windows)]
 mod logon_service_windows;
-mod logon_store_check;
 #[cfg(target_os = "macos")]
 mod macos_sys;
 pub mod native_capture;
@@ -145,6 +147,8 @@ fn write_agent_log(message: std::fmt::Arguments) {
 ///
 /// Windows 의 `--input-relay-launcher` · `--input-relay <핸들>` · `--input-relay-sas`(정확히 그 모양만): 권한 입력 중계(`input_relay_windows`). 승격 토큰
 /// 거부의 예외이고, 거꾸로 SYSTEM 이 아니면 바로 끝난다. 다른 OS 에서는 모르는 인자다.
+///
+/// Windows 의 `--logon-child …`: 로그온 화면 서비스가 콘솔 세션에 SYSTEM 으로 띄운 도우미(`logon_child_windows`) — 세션 루프는 `--child` 와 같다.
 pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     if args.first().map(String::as_str) == Some(native_capture::NATIVE_CAPTURE_ARG) {
         return native_capture::run_native_capture(&args[1..]);
@@ -155,6 +159,10 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     }
     if args.first().map(String::as_str) == Some(gpv_remote_core::local_frame::AGENT_LOGON_SERVICE_ARG) {
         return run_logon_service_args(app_version, &args);
+    }
+    // 승격 토큰 거부(`agent_child_mode_refusal`)의 예외 — 거꾸로 SYSTEM 이 아니면 시작하지 않는다(logon_child)
+    if args.first().map(String::as_str) == Some(gpv_remote_core::local_frame::AGENT_LOGON_CHILD_ARG) {
+        return logon_child::run_logon_child_args(app_version, &args);
     }
     if args.first().map(String::as_str) == Some(AGENT_RESTORE_DISPLAYS_ARG) {
         return run_display_restore_mode(&args[1..]);
@@ -206,7 +214,7 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     let capture_program = std::env::current_exe()
         .inspect_err(|error| agent_log!("this agent's own path could not be read, so `--capture` children cannot start: {error}"))
         .ok();
-    serve_net_link(app_version, io::stdin(), NetFrameWriter::new(Box::new(io::stdout())), backend, capture_program, events, incoming, backlog)
+    serve_net_link(app_version, io::stdin(), NetFrameWriter::new(Box::new(io::stdout())), backend, capture_program, events, incoming, backlog, None)
 }
 
 /// `--logon-service`(이 인자 하나만): Windows 로그온 화면 서비스 본체(`logon_service_windows`). 다른 OS 에는 이 모드가 없다 — 맥 감독은
@@ -414,7 +422,8 @@ fn net_message_yields_to_session_end(message: &NetToAgentMessage) -> bool {
     }
 }
 
-/// 양쪽이 먼저 `Version` 을 보내고, 그 뒤로는 net 의 메시지를 하나씩 처리한다. 돌려주는 값은 종료 코드다.
+/// 양쪽이 먼저 `Version` 을 보내고, 그 뒤로는 net 의 메시지를 하나씩 처리한다. 돌려주는 값은 종료 코드다. `logon_child` = `--logon-child` 의 규칙.
+#[allow(clippy::too_many_arguments)]
 fn serve_net_link(
     app_version: &str,
     net_input: impl Read + Send + 'static,
@@ -424,6 +433,7 @@ fn serve_net_link(
     events: mpsc::Sender<AgentLoopEvent>,
     incoming: mpsc::Receiver<AgentLoopEvent>,
     backlog: Arc<NetInputBacklog>,
+    logon_child: Option<logon_child::LogonChildGate>,
 ) -> i32 {
     if let Err(error) = net.send_version(app_version) {
         agent_log!("the version frame was not written to net: {error}");
@@ -453,7 +463,7 @@ fn serve_net_link(
         return AGENT_EXIT_STARTUP_FAILED;
     }
 
-    let mut guard = SessionGuard::new(backend, capture, capture_program, net);
+    let mut guard = SessionGuard::new(backend, capture, capture_program, net).with_logon_child(logon_child);
     match catch_unwind(AssertUnwindSafe(|| run_agent_event_loop(&mut guard, &incoming, &backlog))) {
         Ok(exit_code) => exit_code,
         Err(_) => {
@@ -721,7 +731,7 @@ mod tests {
     fn serve_net_bytes(our_version: &str, net_bytes: Vec<u8>, backend: DesktopBackend) -> (i32, Vec<WrittenNetFrame>) {
         let (net, written) = memory_net_writer();
         let (events, incoming) = mpsc::channel();
-        let exit_code = serve_net_link(our_version, io::Cursor::new(net_bytes), net, backend, None, events, incoming, Arc::new(NetInputBacklog::default()));
+        let exit_code = serve_net_link(our_version, io::Cursor::new(net_bytes), net, backend, None, events, incoming, Arc::new(NetInputBacklog::default()), None);
         (exit_code, written_net_frames(&written))
     }
 
