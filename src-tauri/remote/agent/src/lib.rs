@@ -80,6 +80,9 @@ mod input_relay_windows;
 mod inject_macos;
 #[cfg(target_os = "linux")]
 mod inject_x11;
+mod logon_revoke_reconcile;
+mod logon_service_decision;
+mod logon_store_check;
 #[cfg(target_os = "macos")]
 mod macos_sys;
 pub mod native_capture;

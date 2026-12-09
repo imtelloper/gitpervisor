@@ -20,6 +20,7 @@ mod host_file_streams;
 mod host_file_zip;
 pub mod host_files;
 pub mod host_instance_pid;
+mod host_logon_screen_limits;
 pub mod host_peers;
 pub mod host_runtime;
 mod host_session;
