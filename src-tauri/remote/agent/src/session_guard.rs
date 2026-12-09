@@ -297,6 +297,10 @@ impl SessionGuard {
         if dropped > 0 {
             agent_log!("{dropped} input events that cannot be injected were dropped");
         }
+        // SAS 는 Windows 호스트만 낸다(권한 입력 중계의 SendSAS) — 다른 OS 의 변환기는 아무것도 넣지 않고 넘긴다.
+        if !cfg!(windows) && events.contains(&RemoteInputEvent::SecureAttention) {
+            agent_log!("Ctrl+Alt+Del (SecureAttention) from the viewer was ignored: only a Windows host can raise it");
+        }
         // 주입보다 먼저 적는다 — 주입 도중에 죽어도 정리가 뗄 키를 안다.
         for event in &events {
             session.pressed.observe(event);

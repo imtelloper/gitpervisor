@@ -33,8 +33,8 @@ impl PressedKeyLedger {
                     self.mouse_buttons.push(*n);
                 }
             }
-            // HangulToggle · LockState 는 도우미가 누름과 뗌을 한 묶음에 넣는다 — 눌린 채 남을 것이 없다
-            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::HangulToggle | RemoteInputEvent::LockState { .. } | RemoteInputEvent::Unknown => {}
+            // SecureAttention 은 키가 아니라 SAS 요청이고, HangulToggle · LockState 는 도우미가 누름과 뗌을 한 묶음에 넣는다 — 눌린 채 남을 것이 없다
+            RemoteInputEvent::Move { .. } | RemoteInputEvent::Wheel { .. } | RemoteInputEvent::SecureAttention | RemoteInputEvent::HangulToggle | RemoteInputEvent::LockState { .. } | RemoteInputEvent::Unknown => {}
         }
     }
 

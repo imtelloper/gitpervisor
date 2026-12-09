@@ -660,7 +660,7 @@ const ko = {
     limitCommon:
       "한 번에 한 기기만 접속하고 모니터 하나만 보입니다. 연결이 끊기면 다시 승인해야 합니다. 이 PC가 절전 중이거나 릴레이가 없으면 접속되지 않습니다.",
     limitWindows:
-      "Windows: 관리자 권한으로 뜬 창·UAC 확인 창·잠금 화면도 보이고 조작됩니다(설치본에서만). 로그아웃한 뒤의 로그온 화면과 Ctrl+Alt+Del은 아직 안 됩니다.",
+      "Windows: 관리자 권한으로 뜬 창·UAC 확인 창·잠금 화면도 보이고 조작됩니다(설치본에서만). Ctrl+Alt+Del은 툴바 버튼으로 보냅니다. 로그아웃한 뒤의 로그온 화면은 아직 안 됩니다.",
     limitMac: "macOS: 처음 접속을 받을 때 화면 기록·손쉬운 사용 권한을 이 PC 앞에서 허용해야 합니다.",
     limitLinux:
       "Linux: Wayland 세션(GNOME — Ubuntu 기본값)은 처음 접속을 받을 때 이 PC 화면에 뜨는 화면 공유 동의 창에서 원격 조작 허용을 켜고 [공유]를 눌러야 합니다(선택은 기억됩니다). X11(Xorg) 세션은 그 창 없이 받습니다.",
@@ -759,6 +759,8 @@ const ko = {
     pauseTitle: "화면 받기를 멈춥니다 — 원격 PC의 화면 캡쳐도 멈추고 입력도 전달되지 않습니다",
     resume: "다시 보기",
     resumeTitle: "화면을 다시 받습니다",
+    secureAttention: "Ctrl+Alt+Del",
+    secureAttentionTitle: "원격 PC에 Ctrl+Alt+Del을 보냅니다(Windows 원격 PC, 설치본)",
     hangulToggle: "한/영",
     hangulToggleTitle: "원격 PC의 한/영 입력을 바꿉니다 — 내 키보드의 한/영 키가 원격 PC에서 안 먹을 때 씁니다",
     scaleLabel: "화면 배율",
@@ -958,7 +960,7 @@ export const remoteText = defineText(ko, {
       limitCommon:
         "Only one device connects at a time and only one monitor is shown. After a disconnect, approval is needed again. This PC cannot be reached while asleep or without a relay.",
       limitWindows:
-        "Windows: windows running as administrator, UAC prompts and the lock screen are shown and controllable (installed version only). The sign-in screen after signing out and Ctrl+Alt+Del are not supported yet.",
+        "Windows: windows running as administrator, UAC prompts and the lock screen are shown and controllable (installed version only). Ctrl+Alt+Del is sent with the toolbar button. The sign-in screen after signing out is not supported yet.",
       limitMac:
         "macOS: the first time you receive a connection, Screen Recording and Accessibility permissions must be granted at this PC.",
       limitLinux:
@@ -1057,6 +1059,8 @@ export const remoteText = defineText(ko, {
       pauseTitle: "Stop receiving the screen — screen capture on the remote PC stops and input is not delivered",
       resume: "Resume",
       resumeTitle: "Receive the screen again",
+      secureAttention: "Ctrl+Alt+Del",
+      secureAttentionTitle: "Send Ctrl+Alt+Del to the remote PC (Windows remote PC, installed version)",
       hangulToggle: "Han/Eng",
       hangulToggleTitle: "Switch Korean/English input on the remote PC — use this when your keyboard's Han/Eng key does not work there",
       scaleLabel: "Screen scale",

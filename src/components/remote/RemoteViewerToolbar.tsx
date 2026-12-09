@@ -3,7 +3,7 @@
 // 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
 // 최대화 · 전체 화면뿐이다(capabilities/remote-viewer.json).
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Languages, Lock, LockOpen, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Proportions, Unplug, X, ZoomIn } from "lucide-react";
+import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Keyboard, Languages, Lock, LockOpen, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Proportions, Unplug, X, ZoomIn } from "lucide-react";
 import { type Ref, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -235,6 +235,7 @@ export function RemoteViewerSessionControls({
   videoStats,
   userPaused,
   onTogglePause,
+  onSecureAttention,
   onToggleHangul,
   scale,
   snapshot,
@@ -251,6 +252,8 @@ export function RemoteViewerSessionControls({
   videoStats: RemoteVideoStats | null;
   userPaused: boolean;
   onTogglePause: () => void;
+  /** 한/영과 같은 조건에 호스트가 Windows 일 때만 준다(SAS 는 Windows 호스트만 낸다) — 없으면 버튼을 그리지 않는다. */
+  onSecureAttention?: () => void;
   /** 입력이 나갈 때(제어 · 접속 중 · 일시정지 아님)만 준다 — 없으면 버튼을 그리지 않는다. */
   onToggleHangul?: () => void;
   /** 화면 배율 — 접속해 있을 때만 준다. */
@@ -523,6 +526,19 @@ export function RemoteViewerSessionControls({
             >
               <FolderOpen size={12} aria-hidden />
               {t.files}
+            </button>
+          )}
+          {onSecureAttention && (
+            <button
+              data-gpv="remote-viewer-secure-attention"
+              title={t.secureAttentionTitle}
+              // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onSecureAttention}
+              className={remoteViewerToolBtnCls}
+            >
+              <Keyboard size={12} aria-hidden />
+              {t.secureAttention}
             </button>
           )}
           {lock && (

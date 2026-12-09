@@ -149,6 +149,8 @@ fn push_windows_inputs_for_event(
                 inputs.push(mouse(MOUSEEVENTF_HWHEEL, i32::from(*dx)));
             }
         }
+        // INPUT 이 아니다 — `SendInput` 으로 넣은 Ctrl+Alt+Del 은 SAS 가 되지 않는다. `inject` 가 권한 입력 중계에 따로 청한다.
+        RemoteInputEvent::SecureAttention => {}
         RemoteInputEvent::HangulToggle => {
             // 스캔코드로는 넣지 않는다 — 한/영이 어느 스캔코드인지는 배열마다 다르다(이 개발기: 0x72 는 모르고 E0 38 이 한/영).
             // 가상 키 VK_HANGUL 은 배열과 무관하게 한국어 IME 가 토글로 받는다. 누름과 뗌을 같은 묶음에 넣어 눌린 채 남지 않는다.
@@ -362,6 +364,21 @@ impl WindowsInputInjector {
         if let Some(report) = self.dropped.count(not_converted, inputs.len().saturating_sub(outcome.inserted), outcome.os_error, Instant::now()) {
             agent_log!("{report}");
         }
+        if events.contains(&RemoteInputEvent::SecureAttention) {
+            self.request_secure_attention();
+        }
+    }
+
+    /// 툴바 [Ctrl+Alt+Del]. `SendSAS` 는 이 프로세스(중간 무결성)가 부를 수 없어 SYSTEM 중계만 낸다 — 중계가 없으면 로그만 남긴다.
+    fn request_secure_attention(&self) {
+        match &self.sink {
+            WindowsInputSink::SendInput => match &self.elevated_relay {
+                Some(relay) if relay.send_secure_attention() => agent_log!("Ctrl+Alt+Del (SAS) was handed to the elevated input relay"),
+                _ => agent_log!("Ctrl+Alt+Del (SAS) was not sent: the elevated input relay is not connected with protocol 2, and only it can call SendSAS"),
+            },
+            #[cfg(test)]
+            WindowsInputSink::Recorded(_) => {}
+        }
     }
 }
 
@@ -429,6 +446,11 @@ mod tests {
         assert_eq!((release.wVk, release.wScan, release.dwFlags), (0xa3, 0x1d, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
         // 왼쪽 Ctrl 은 그대로 스캔코드다
         assert_eq!(convert(&[key("ControlLeft", true)], None).0, [WindowsInjectedInput::Key { scancode: 0x1d, flags: KEYEVENTF_SCANCODE }]);
+    }
+
+    #[test]
+    fn the_toolbar_ctrl_alt_del_is_not_an_input_and_is_not_counted_as_dropped() {
+        assert_eq!(convert(&[RemoteInputEvent::SecureAttention], None), (Vec::new(), 0));
     }
 
     #[test]

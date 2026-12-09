@@ -4281,6 +4281,8 @@ export type RemoteInputEvent =
   | { t: "button"; n: number; down: boolean }
   /** 휠 한 칸 = 120, 부호는 DOM `WheelEvent` 와 같다(dy > 0 = 아래로). */
   | { t: "wheel"; dx: number; dy: number }
+  /** 툴바의 [Ctrl+Alt+Del] — 호스트에 SAS 를 내라(Windows 호스트의 권한 입력 중계가 SendSAS). 다른 OS · 옛 호스트는 버린다. */
+  | { t: "secureAttention" }
   /** 툴바의 [한/영] — 키 위치가 아니라 "호스트의 한/영을 바꿔라"(Windows 호스트는 VK_HANGUL). 옛 호스트는 버린다. */
   | { t: "hangulToggle" }
   /** 뷰어의 Caps Lock · Num Lock 켜짐 — Lock 키가 아닌 키의 keydown 앞에 넣는다(remote-input-capture.ts). 옛 호스트는 버린다. */

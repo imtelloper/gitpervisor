@@ -135,7 +135,7 @@ fn write_agent_log(message: std::fmt::Arguments) {
 ///
 /// `--capture …`: 캡쳐 자식 모드(`native_capture`) — 자식 모드의 도우미가 자기 자신을 이 모드로 띄운다. 돌려주는 값은 `CAPTURE_EXIT_*`.
 ///
-/// Windows 의 `--input-relay-launcher` · `--input-relay <핸들>`(정확히 그 모양만): 권한 입력 중계(`input_relay_windows`). 승격 토큰
+/// Windows 의 `--input-relay-launcher` · `--input-relay <핸들>` · `--input-relay-sas`(정확히 그 모양만): 권한 입력 중계(`input_relay_windows`). 승격 토큰
 /// 거부의 예외이고, 거꾸로 SYSTEM 이 아니면 바로 끝난다. 다른 OS 에서는 모르는 인자다.
 pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     if args.first().map(String::as_str) == Some(native_capture::NATIVE_CAPTURE_ARG) {
@@ -753,10 +753,11 @@ mod tests {
 
     #[test]
     fn the_input_relay_modes_take_only_their_exact_shape_and_refuse_a_token_that_is_not_system() {
-        use gpv_remote_core::local_frame::{AGENT_INPUT_RELAY_ARG, AGENT_INPUT_RELAY_LAUNCHER_ARG};
+        use gpv_remote_core::local_frame::{AGENT_INPUT_RELAY_ARG, AGENT_INPUT_RELAY_LAUNCHER_ARG, AGENT_INPUT_RELAY_SAS_ARG};
         let run = |args: &[&str]| run_remote_agent("0.0.0", args.iter().map(|arg| arg.to_string()).collect());
         // 모양이 어긋나면 모드가 아니다 — 일반 인자 파싱이 모르는 인자로 끝낸다(다른 OS 에서는 언제나 그렇다)
         assert_eq!(run(&[AGENT_INPUT_RELAY_LAUNCHER_ARG, "--child"]), AGENT_EXIT_BAD_ARGS);
+        assert_eq!(run(&[AGENT_INPUT_RELAY_SAS_ARG, "--child"]), AGENT_EXIT_BAD_ARGS);
         assert_eq!(run(&[AGENT_INPUT_RELAY_ARG]), AGENT_EXIT_BAD_ARGS);
         assert_eq!(run(&[AGENT_INPUT_RELAY_ARG, "not-a-handle"]), AGENT_EXIT_BAD_ARGS);
         assert_eq!(run(&["--child", AGENT_INPUT_RELAY_ARG, "12"]), AGENT_EXIT_BAD_ARGS);
@@ -765,11 +766,13 @@ mod tests {
         {
             assert_eq!(run(&[AGENT_INPUT_RELAY_LAUNCHER_ARG]), input_relay_windows::INPUT_RELAY_EXIT_NOT_SYSTEM);
             assert_eq!(run(&[AGENT_INPUT_RELAY_ARG, "12"]), input_relay_windows::INPUT_RELAY_EXIT_NOT_SYSTEM);
+            assert_eq!(run(&[AGENT_INPUT_RELAY_SAS_ARG]), input_relay_windows::INPUT_RELAY_EXIT_NOT_SYSTEM);
         }
         #[cfg(not(windows))]
         {
             assert_eq!(run(&[AGENT_INPUT_RELAY_LAUNCHER_ARG]), AGENT_EXIT_BAD_ARGS);
             assert_eq!(run(&[AGENT_INPUT_RELAY_ARG, "12"]), AGENT_EXIT_BAD_ARGS);
+            assert_eq!(run(&[AGENT_INPUT_RELAY_SAS_ARG]), AGENT_EXIT_BAD_ARGS);
         }
     }
 

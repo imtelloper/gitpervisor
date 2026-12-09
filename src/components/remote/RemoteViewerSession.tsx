@@ -479,6 +479,14 @@ export function RemoteViewerSession({
             videoStats={connected ? videoStats : null}
             userPaused={userPaused}
             onTogglePause={() => setUserPaused((p) => !p)}
+            onSecureAttention={
+              controlActive && link.hostOs === "windows"
+                ? () =>
+                    void ipc
+                      .remoteViewerInput(sessionId, [{ t: "secureAttention" }])
+                      .catch((e: unknown) => warnRemoteViewerHotPathFailure("input", e))
+                : undefined
+            }
             onToggleHangul={
               controlActive
                 ? () =>

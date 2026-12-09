@@ -942,7 +942,7 @@ mod tests {
 
         // 양쪽이 같은 계열이면 그대로
         let mut windows_to_linux = ViewerKeyFixups::new(RemoteOs::Windows, RemoteOs::Linux);
-        let unchanged = vec![key("MetaLeft", true), key("KeyR", true), key("MetaLeft", false), RemoteInputEvent::Wheel { dx: 0, dy: 120 }];
+        let unchanged = vec![key("MetaLeft", true), key("KeyR", true), key("MetaLeft", false), RemoteInputEvent::Wheel { dx: 0, dy: 120 }, RemoteInputEvent::SecureAttention];
         assert!(windows_to_linux.apply(unchanged.clone()) == unchanged);
 
         // macOS 뷰어의 Caps Lock 은 macOS 가 아닌 호스트에서 한/영 한 번이 된다 — 호스트의 진짜 Caps Lock 은 켜지지 않는다

@@ -94,6 +94,8 @@ fn push_wayland_inputs_for_event(event: &RemoteInputEvent, stream_size: Option<(
             push_wayland_axis_steps(inputs, PORTAL_AXIS_VERTICAL, steps_y);
             push_wayland_axis_steps(inputs, PORTAL_AXIS_HORIZONTAL, steps_x);
         }
+        // SAS 는 Windows 호스트만 낸다 — 세션 가드가 로그에 적었다.
+        RemoteInputEvent::SecureAttention => {}
         RemoteInputEvent::HangulToggle => {
             // 한국어 IME(ibus-hangul · fcitx5-hangul)는 keysym Hangul 을 토글 키로 받는 것이 기본이다. keysym 으로 넣으면 컴포지터가
             // 지금 배치에서 그 keysym 을 내는 키를 찾아 누른다. **실기 미실측**: IME 가 실제로 바뀌는지, 그런 키가 없는 배치에서 무엇이 되는지.

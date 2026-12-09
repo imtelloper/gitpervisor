@@ -150,6 +150,8 @@ impl MacInputState {
                     inputs.push(MacInjectedInput::Scroll { lines_y: -steps_y, lines_x: -steps_x });
                 }
             }
+            // SAS 는 Windows 호스트만 낸다 — 세션 가드가 로그에 적었다.
+            RemoteInputEvent::SecureAttention => {}
             RemoteInputEvent::LockState { caps, num } => {
                 let Some(host) = host_locks.as_mut() else { return false };
                 // Mac 에는 Num Lock 이 없다(읽은 값이 None 이라 맞추지 않는다). Caps Lock 은 키를 누르는 대신 잠금 값을 직접 둔다.

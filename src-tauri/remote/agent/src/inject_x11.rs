@@ -103,6 +103,8 @@ fn push_x11_inputs_for_event(
             push_x11_click(inputs, if steps_y > 0 { X11_BUTTON_WHEEL_DOWN } else { X11_BUTTON_WHEEL_UP }, steps_y);
             push_x11_click(inputs, if steps_x > 0 { X11_BUTTON_WHEEL_RIGHT } else { X11_BUTTON_WHEEL_LEFT }, steps_x);
         }
+        // SAS 는 Windows 호스트만 낸다 — 세션 가드가 로그에 적었다.
+        RemoteInputEvent::SecureAttention => {}
         RemoteInputEvent::HangulToggle => {
             // X11 에는 배치와 무관하게 IME 를 토글하는 가상 키(Windows 의 VK_HANGUL)가 없다. 한국어 IME(ibus-hangul · fcitx5-hangul)는
             // keysym Hangul 을 토글 키로 받는 것이 기본이라, 지금 키 배치에서 그 keysym 을 내는 키를 눌렀다 뗀다. 그런 키가 없는

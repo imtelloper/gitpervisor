@@ -681,14 +681,15 @@ export async function run({ cdp: main, report: r, fix, port }) {
 
     // 보기 전용: canvas 이벤트로도, 커맨드를 직접 불러도 입력이 기록되지 않는다(뒤의 것은 호스트 net 이 버려야 한다)
     await viewer.eval(SEND_INPUT);
-    const direct = await callIn(viewer, "remote_viewer_input", { sessionId: await viewerSessionId(), events: [{ t: "key", code: "KeyB", down: true, repeat: false }, { t: "move", x: 1, y: 1 }, { t: "hangulToggle" }] });
+    const direct = await callIn(viewer, "remote_viewer_input", { sessionId: await viewerSessionId(), events: [{ t: "key", code: "KeyB", down: true, repeat: false }, { t: "move", x: 1, y: 1 }, { t: "hangulToggle" }, { t: "secureAttention" }] });
     const hangulInViewOnly = await dom(viewer, '[data-gpv="remote-viewer-hangul"]');
+    const secureAttentionInViewOnly = await dom(viewer, '[data-gpv="remote-viewer-secure-attention"]');
     await sleep(1200);
     const view = lastSession();
     r.check(
-      "[보기만 허용] 세션: 가짜 도우미의 기록에 세션은 있고(permission view) 입력은 한 줄도 없다(툴바 [한/영] 도 없다) — canvas 이벤트로도, remote_viewer_input 을 직접 불러도",
-      fakeSessions().length === 1 && view?.start.permission === "view" && view.start.label === PEER_NAME && inputsOf(view).length === 0 && !hangulInViewOnly,
-      `세션 ${fakeSessions().length}개 · ${J(view?.start)} · 입력 ${inputsOf(view).length}줄 · 직접 호출=${direct.ok ? "ok" : direct.code} · [한/영] 버튼=${!!hangulInViewOnly}`,
+      "[보기만 허용] 세션: 가짜 도우미의 기록에 세션은 있고(permission view) 입력은 한 줄도 없다(툴바 [한/영] · [Ctrl+Alt+Del] 도 없다) — canvas 이벤트로도, remote_viewer_input 을 직접 불러도",
+      fakeSessions().length === 1 && view?.start.permission === "view" && view.start.label === PEER_NAME && inputsOf(view).length === 0 && !hangulInViewOnly && !secureAttentionInViewOnly,
+      `세션 ${fakeSessions().length}개 · ${J(view?.start)} · 입력 ${inputsOf(view).length}줄 · 직접 호출=${direct.ok ? "ok" : direct.code} · [한/영] 버튼=${!!hangulInViewOnly} · [Ctrl+Alt+Del] 버튼=${!!secureAttentionInViewOnly}`,
     );
 
     await checkViewerWindowBoundary(prod ? "(prod) 뷰어 창 경계 " : "뷰어 창 경계 ");
@@ -911,6 +912,17 @@ export async function run({ cdp: main, report: r, fix, port }) {
       "툴바 [한/영]: 누르면 가짜 도우미의 기록에 hangulToggle 하나가 붙고, 누르는 동안 canvas 의 포커스를 가져가지 않는다",
       hangulClicked && hangulMouseDownKeepsFocus === true && toggled.length === EXPECTED_INPUT.length + 1 && toggled.at(-1)?.t === "hangulToggle",
       `버튼=${hangulClicked} · mousedown 기본 동작 막음=${hangulMouseDownKeepsFocus} · 마지막 ${J(toggled.slice(EXPECTED_INPUT.length))}`,
+    );
+
+    // 툴바 [Ctrl+Alt+Del] — 이 PC(Windows)가 호스트라 보인다. 키 셋이 아니라 secureAttention 하나로 간다(SAS 는 호스트의 권한 입력 중계가 낸다).
+    const sasMouseDownKeepsFocus = await viewer.eval(`(() => { const b = document.querySelector('[data-gpv="remote-viewer-secure-attention"]'); if (!b) return null;
+      const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true }); b.dispatchEvent(ev); return ev.defaultPrevented; })()`);
+    const sasClicked = await click(viewer, '[data-gpv="remote-viewer-secure-attention"]');
+    const attention = await poll(async () => inputsOf(lastSession()), (l) => l.length > EXPECTED_INPUT.length + 1, 40, 250);
+    r.check(
+      "툴바 [Ctrl+Alt+Del]: Windows 호스트면 보이고, 누르면 가짜 도우미의 기록에 secureAttention 하나가 붙고, 누르는 동안 canvas 의 포커스를 가져가지 않는다",
+      sasClicked && sasMouseDownKeepsFocus === true && attention.length === EXPECTED_INPUT.length + 2 && attention.at(-1)?.t === "secureAttention",
+      `버튼=${sasClicked} · mousedown 기본 동작 막음=${sasMouseDownKeepsFocus} · 마지막 ${J(attention.slice(EXPECTED_INPUT.length))}`,
     );
 
     // ════ 파일 — 제어 세션의 툴바 [파일] → 별도 문서 창 → 나열 · 보내기 · 받기(디스크로) ════

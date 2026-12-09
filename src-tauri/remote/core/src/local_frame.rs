@@ -130,6 +130,9 @@ pub const REMOTE_INPUT_TASK_NAME: &str = "Gitpervisor Remote Input";
 pub const AGENT_INPUT_RELAY_LAUNCHER_ARG: &str = "--input-relay-launcher";
 /// 런처가 띄우는 중계의 인자: `--input-relay <상속한 파이프 핸들의 10진수>`.
 pub const AGENT_INPUT_RELAY_ARG: &str = "--input-relay";
+/// 중계가 SAS(툴바 Ctrl+Alt+Del)를 낼 때 세션 0 에 SYSTEM 으로 잠깐 띄우는 자식의 인자(이 인자 하나만) — 사용자 세션의 SYSTEM 이 부른
+/// `SendSAS` 는 조용히 무시된다(부록 D-7).
+pub const AGENT_INPUT_RELAY_SAS_ARG: &str = "--input-relay-sas";
 
 fn capture_box_width_default() -> u32 {
     VIEWER_MAX_WIDTH_DEFAULT

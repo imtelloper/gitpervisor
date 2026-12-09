@@ -1452,6 +1452,10 @@ net이 정리 보고를 기다리는 3초보다 짧아야 남은 정리 단계�
   아님**일 때 Caps Lock 을 `HangulToggle` 로 바꾼다(`key_fixups::MacCapsLockHangulToggle` — WebKit 이 한 번에 down · up 을 주든 켤 때 down ·
   끌 때 up 만 주든 한 번 누름 = 전환 한 번). 대가: 그 조합에서는 호스트의 Caps Lock 을 켤 수 없다(Shift 로 대신한다). Shift+Space 는 키 그대로
   가고, ibus-hangul 기본 전환 키라 Ubuntu 호스트에서 그대로 한/영이 된다(실기 2026-12-02).
+  **툴바 [Ctrl+Alt+Del](2026-12-09)**: 물리 Ctrl+Alt+Del 은 뷰어 PC 가 먹으므로 [한/영] 바로 앞의 버튼으로 보낸다. 입력 이벤트 `SecureAttention`
+  (`{"t":"secureAttention"}` — 키 셋이 아니라 "호스트에 SAS 를 내라")이고, 버튼은 [한/영]과 같은 조건에 **호스트가 Windows 일 때만**(`HelloAck.hostOs`)
+  보인다. `SendInput` 으로 넣은 Ctrl+Alt+Del 은 SAS 가 되지 않아 Windows 호스트는 권한 입력 중계가 `SendSAS` 를 부른다(부록 D-7 8). 다른 OS 호스트 ·
+  옛 호스트는 버린다(옛 호스트는 `Unknown`).
 - **수식키 고착**: `SendInput`은 키 상태를 리셋하지 않는다`[입력 S1]`. **도우미**가 세션의 **눌린 키 장부**를 갖고(초안은 net이었다 —
   net이 죽으면 떼어 줄 주체가 사라진다), `ReleaseAll`(뷰어 창 blur·일시 정지) · 세션 종료 · net 링크 끊김 · 자기 종료에서 전부
   뗀다(§11.1). 장부는 **해제용일 뿐 주입 여부를 가리지 않는다** — "이미 눌린 키의 down"을 버리면 위의 반복이 죽고, 아래의 keyup
@@ -3593,6 +3597,9 @@ IME 토글(Q44 · A86) · 합성 관리자 위의 배너(A85) · HiDPI 배너 �
 권한 `schtasks /Run`이 허용되는지 · 런처가 연 클라이언트 핸들이 `CreateProcessAsUserW`로 실제 상속되는지 · 중계의 `SendInput`이 High 무결성 창에
 닿는지 · 세션을 바로 갈아탈 때 파이프 재생성 대기 · Windows 10 · Server(RDP 세션 포함)에서의 같은 흐름.
 
+**Windows 10 호스트 실측(2026-12-09, Windows 10 Enterprise 19041 VM · 뷰어 Windows 11, 시험 판 0.95.4)**: 중계 연결 · 관리자 cmd 에 뷰어로
+`mkdir` 입력 → `C:\Windows` 에 폴더 생성. 남은 미실측: Server(RDP 세션 포함).
+
 ### D-7 보안 데스크톱까지 — UAC 확인 창 · 잠금 화면도 보이고 조작된다(2026-12-09)
 
 **결정**: 사용자가 D-6의 다음 단계를 바로 요청했다 — "UAC 확인 창이랑 잠금 화면도 이어서 해라." 범위는 **유인 제어 세션의 UAC 동의 창 ·
@@ -3631,6 +3638,13 @@ DXGI 복제가 프레임을 주지 않는다. 암호 입력(LogonUI)과 UAC는 W
    `ACCESS_LOST` 뒤 다시 복제가 실패하면 지금처럼 22(접근 거부) 또는 23으로 끝난다 — 감독 루프는 둘을 같이 원본 탓으로 다룬다.
 7. **도달 판정**(`judge_windows_control_reach`): 판 2 중계가 붙어 있으면 입력 데스크톱을 못 열어도(= Winlogon) `secureDesktop`이 아니라 "닿는다". 판 1 ·
    중계 없음은 그대로 알린다.
+8. **Ctrl+Alt+Del(2026-12-09 추가, §7.2 툴바)**: 제어 프레임 종류 2 = `[0][2]`(몸통 없음) "SAS 를 내라". 판은 올리지 않았다 — 중계는 늘 도우미와 같은
+   exe 라 판 2 인데 종류 2 를 모르는 중계는 없다. 도우미는 판 2 중계가 붙어 있을 때만 보내고, 없으면 로그만 남긴다(뷰어 알림 없음). 중계는 1초에 한 번만
+   받아 `SoftwareSASGeneration`(HKLM\…\Policies\System)의 서비스 비트(1)가 없으면 켜고(없음 · 0 → 1, 2 → 3) `SendSAS(FALSE)`(sas.dll, System32 에서만)를
+   부른 뒤 **원래 값으로 되돌린다**(없었으면 지운다 — `RESTORE_SAS_POLICY`). 결과 · 실패(오류 코드)는 사유 한 줄로 도우미 로그에 간다.
+   **VM 실측(2026-12-09, Windows 11)**: 사용자 세션의 SYSTEM 중계가 부른 `SendSAS` 는 정책을 미리 1 로 둬도 **조용히 무시된다**. 세션 0 의 SYSTEM
+   프로세스가 부르면 Ctrl+Alt+Del 화면이 뜨고, 부른 직후 정책을 지워도 먹는다(되돌리기는 맞다). 그래서 중계는 SAS 요청마다 같은 exe 를 세션 0 에 SYSTEM
+   으로 `--input-relay-sas`(상속 핸들 없음 · 창 없음)로 띄워 거기서 부르게 하고, 최대 5초 기다려 종료 코드(0 · 60~65)를 사유 한 줄로 바꾼다(넘으면 죽인다).
 
 **설계와 다르게 정한 것**: (a) 감독 루프는 `desktop_is_elsewhere` 질의를 바꾸지 않고 "중계로 띄울 수 있는가"를 따로 본다 — 중계 캡쳐가 화면 탓이 아닌
 코드로 끝나도 데스크톱이 딴 데 있으면 인코더 실패로 세지 않게 하려는 것이다. (b) 중계가 띄운 SYSTEM 캡쳐가 **화면 탓이 아닌 이유로 한 장도 못 내고**
@@ -3649,6 +3663,9 @@ SYSTEM 캡쳐로 보안 데스크톱 화면도 그 프로그램이 받는다. **
 §5.6 4) · SYSTEM 토큰으로 하드웨어 MFT · D3D 장치가 열리는가 · 데스크톱 전환 복귀 시간(통과 기준 1초) · 중계 스레드의 `SetThreadDesktop` 성공 여부와
 Winlogon에서의 `SendInput` · `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 상속과 동기 파이프 읽기 · 잡에 든 자식이 중계 종료와 같이 끝나는지 · 잠금 화면에서
 LockApp → LogonUI 전환 · Windows 10 · Server에서의 같은 흐름.
+
+**Windows 10 호스트 실측(2026-12-09, 위와 같은 VM)**: 뷰어에 UAC 확인 창이 보이고 [예] 를 뷰어로 눌러 관리자 cmd 생성 · 잠금 화면이 보이고 뷰어로
+암호를 입력해 잠금 해제(세션 상태 locked → unlocked). 남은 미실측: Server.
 
 ### D-8 Linux GNOME Wayland 호스트(2026-12-09 구현 · 실기)에서 설계와 다르게(또는 설계가 비워 둔 것을) 정한 것
 

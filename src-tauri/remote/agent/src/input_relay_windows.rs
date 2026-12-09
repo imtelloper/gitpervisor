@@ -12,6 +12,11 @@
 //! 판 2(부록 D-7)부터는 보안 데스크톱(UAC 확인 창 · 잠금 화면의 암호 입력 = Winlogon)에도 닿는다: 중계는 주입 직전마다 입력 데스크톱을
 //! 따라가고, 도우미가 청하면 캡쳐 자식(같은 실행 파일의 `--capture`)을 SYSTEM 으로 **지금의 입력 데스크톱에** 띄워 그 출력을 도우미가
 //! 만든 파이프로 보낸다. 데스크톱이 바뀌어 캡쳐가 끝나면 도우미의 감독 루프가 다시 청하고, 중계는 새 데스크톱에 띄운다.
+//!
+//! 뷰어 툴바의 [Ctrl+Alt+Del](SAS)도 중계를 거친다 — `SendSAS` 는 중간 무결성 도우미가 부를 수 없고, 사용자 세션의 SYSTEM 중계가 불러도
+//! 조용히 무시된다(VM 실측). 도우미가 제어 프레임 하나로 청하면 중계가 같은 실행 파일을 세션 0 에 SYSTEM 으로 `--input-relay-sas` 로
+//! 잠깐 띄우고(`raise_secure_attention_in_session_zero`), 그 자식이 `SoftwareSASGeneration` 정책을 잠깐 서비스 허용으로 열어 `SendSAS(FALSE)`
+//! 를 부른 뒤 되돌린다(`raise_secure_attention_sequence`). 결과는 자식의 종료 코드로만 돌아온다.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -24,9 +29,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpv_remote_core::local_frame::{AGENT_INPUT_RELAY_ARG, AGENT_INPUT_RELAY_LAUNCHER_ARG, REMOTE_INPUT_TASK_NAME};
+use gpv_remote_core::local_frame::{AGENT_INPUT_RELAY_ARG, AGENT_INPUT_RELAY_LAUNCHER_ARG, AGENT_INPUT_RELAY_SAS_ARG, REMOTE_INPUT_TASK_NAME};
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, GetLastError, LocalFree, SetHandleInformation, BOOL, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_NOT_ALL_ASSIGNED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    DuplicateHandle, FreeLibrary, GetLastError, LocalFree, SetHandleInformation, BOOL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NOT_ALL_ASSIGNED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -40,6 +45,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD,
+};
 use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSEnumerateSessionsW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, SetThreadDesktop, HDESK};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -70,6 +79,11 @@ const RELAY_PROTOCOL_VERSION_INPUT_ONLY: u8 = 1;
 const RELAY_CONTROL_FRAME: u8 = 0;
 /// `[0][1][u32 실행 번호 LE][u16 인자 길이 LE][인자 UTF-8, 인자 사이 NUL]`.
 const RELAY_CONTROL_START_CAPTURE: u8 = 1;
+/// `[0][2]` = SAS(툴바 Ctrl+Alt+Del)를 내라, 몸통 없음. 판을 올리지 않는다 — 중계는 늘 도우미와 같은 실행 파일이라(파이프 서버의 경로를
+/// 대조한다) 판 2 인데 이 종류를 모르는 중계는 없다. 판 1 중계는 모르는 종류로 끊으므로 도우미가 판 2 일 때만 보낸다.
+const RELAY_CONTROL_SECURE_ATTENTION: u8 = 2;
+/// 중계가 SAS 를 내는 최소 간격 — 버튼 연타나 망가진 도우미가 SAS 를 쏟아내도 보안 화면이 한 번만 뜨게.
+const SECURE_ATTENTION_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// 캡쳐 시작 프레임 인자의 상한 — 실제 인자는 100바이트 안팎이다.
 const RELAY_CAPTURE_ARGS_MAX_BYTES: usize = 4 * 1024;
 /// 도우미가 캡쳐 시작의 답을 기다리는 시간. 넘으면 그 한 번은 이 사용자 토큰으로 띄운다.
@@ -105,6 +119,15 @@ const INPUT_RELAY_EXIT_SERVER_MISMATCH: i32 = 51;
 const INPUT_RELAY_EXIT_PROTOCOL_VIOLATION: i32 = 52;
 const INPUT_RELAY_EXIT_WRITE_FAILED: i32 = 53;
 const INPUT_RELAY_EXIT_PIPE_INHERITANCE_UNCHANGED: i32 = 54;
+// SAS 자식(`--input-relay-sas`)의 결과 — 중계가 사유 한 줄로 바꾼다(`secure_attention_child_outcome`).
+const INPUT_RELAY_EXIT_SAS_NOT_SESSION_ZERO: i32 = 60;
+const INPUT_RELAY_EXIT_SAS_POLICY_UNOPENABLE: i32 = 61;
+const INPUT_RELAY_EXIT_SAS_POLICY_UNREADABLE: i32 = 62;
+const INPUT_RELAY_EXIT_SAS_POLICY_UNWRITABLE: i32 = 63;
+const INPUT_RELAY_EXIT_SAS_POLICY_NOT_RESTORED: i32 = 64;
+const INPUT_RELAY_EXIT_SAS_DLL_FAILED: i32 = 65;
+/// 중계가 SAS 자식을 기다리는 상한 — 레지스트리 두 번과 SendSAS 뿐이라 보통 100ms 안에 끝난다. 그동안 중계는 입력 프레임을 읽지 않는다.
+const SECURE_ATTENTION_CHILD_WAIT_MS: u32 = 5_000;
 
 fn elevated_input_relay_pipe_name(session_id: u32) -> String {
     format!(r"\\.\pipe\gitpervisor-remote-input-relay-{session_id}")
@@ -154,12 +177,14 @@ fn wide_nul(text: &OsStr) -> Vec<u16> {
 pub(crate) enum InputRelayMode {
     Launcher,
     Relay { pipe_handle: usize },
+    SecureAttention,
 }
 
 /// 정확히 그 모양일 때만 이 모드다 — 다른 인자와 섞이면 None 이고, 일반 인자 파싱이 모르는 인자로 끝낸다.
 pub(crate) fn input_relay_mode_of_args(args: &[String]) -> Option<InputRelayMode> {
     match args {
         [only] if only == AGENT_INPUT_RELAY_LAUNCHER_ARG => Some(InputRelayMode::Launcher),
+        [only] if only == AGENT_INPUT_RELAY_SAS_ARG => Some(InputRelayMode::SecureAttention),
         [mode, handle] if mode == AGENT_INPUT_RELAY_ARG && !handle.is_empty() && handle.bytes().all(|b| b.is_ascii_digit()) => {
             handle.parse().ok().map(|pipe_handle| InputRelayMode::Relay { pipe_handle })
         }
@@ -185,6 +210,7 @@ pub(crate) fn run_input_relay_mode(mode: InputRelayMode) -> i32 {
     match mode {
         InputRelayMode::Launcher => run_input_relay_launcher(),
         InputRelayMode::Relay { pipe_handle } => run_input_relay(pipe_handle as HANDLE),
+        InputRelayMode::SecureAttention => run_secure_attention_in_session_zero(),
     }
 }
 
@@ -309,6 +335,7 @@ fn encode_relay_capture_start_frame(run: u32, args: &[String]) -> Result<Vec<u8>
 enum RelayFrame {
     Inputs(Vec<INPUT>),
     StartCapture { run: u32, args: Vec<String> },
+    SecureAttention,
 }
 
 fn relay_link_closed_or(error: io::Error) -> Result<Option<RelayFrame>, String> {
@@ -355,6 +382,9 @@ fn read_relay_control_frame(link: &mut impl Read) -> Result<Option<RelayFrame>, 
     let mut kind = [0u8; 1];
     if let Err(error) = link.read_exact(&mut kind) {
         return relay_link_closed_or(error);
+    }
+    if kind[0] == RELAY_CONTROL_SECURE_ATTENTION {
+        return Ok(Some(RelayFrame::SecureAttention));
     }
     if kind[0] != RELAY_CONTROL_START_CAPTURE {
         return Err(format!("a control frame of unknown kind {}", kind[0]));
@@ -420,18 +450,20 @@ enum InputRelayEnd {
 
 /// 중계의 본체: 인사 바이트를 쓰고 프레임을 하나씩 처리한다. 입력 프레임은 `follow_input_desktop` 뒤 `insert` 로 넣고, 덜 넣은 것은 사유 한
 /// 줄로 되쓴다(처음은 바로, 그 뒤는 간격마다 합계 — 도우미의 `InjectionDropLog` 와 같은 규칙). 캡쳐 시작은 `start_capture` 의 결과를 답
-/// 한 줄로 되쓴다. 되쓰기는 전부 이 스레드에서 한다 — 동기 핸들에 다른 스레드가 쓰면 이 스레드의 읽기에 막힌다(부록 D-6).
+/// 한 줄로 되쓴다. SAS 는 간격(`SECURE_ATTENTION_MIN_INTERVAL`) 안에 한 번만 `raise_secure_attention` 을 부르고 결과를 사유 한 줄로 되쓴다. 되쓰기는 전부 이 스레드에서 한다 — 동기 핸들에 다른 스레드가 쓰면 이 스레드의 읽기에 막힌다(부록 D-6).
 /// 테스트는 실제 `SendInput` · 프로세스 대신 기록하는 함수로 돈다.
 fn serve_elevated_input_relay(
     link: &mut (impl Read + Write),
     mut follow_input_desktop: impl FnMut() -> Option<String>,
     mut insert: impl FnMut(&[INPUT]) -> WindowsSendInputOutcome,
     mut start_capture: impl FnMut(u32, &[String]) -> Result<usize, String>,
+    mut raise_secure_attention: impl FnMut() -> Result<String, String>,
 ) -> InputRelayEnd {
     if link.write_all(&[RELAY_PROTOCOL_VERSION]).and_then(|()| link.flush()).is_err() {
         return InputRelayEnd::WriteFailed;
     }
     let mut dropped = InjectionDropLog::default();
+    let mut last_secure_attention = None;
     loop {
         let reply = match read_relay_frame(link) {
             Ok(Some(RelayFrame::Inputs(inputs))) => {
@@ -443,6 +475,15 @@ fn serve_elevated_input_relay(
                 reply
             }
             Ok(Some(RelayFrame::StartCapture { run, args })) => relay_capture_reply_line(run, &start_capture(run, &args)),
+            Ok(Some(RelayFrame::SecureAttention)) => {
+                let now = Instant::now();
+                if secure_attention_is_due(last_secure_attention, now) {
+                    last_secure_attention = Some(now);
+                    secure_attention_reply_line(&raise_secure_attention())
+                } else {
+                    format!("a Ctrl+Alt+Del request came within {} ms of the previous one and was ignored\n", SECURE_ATTENTION_MIN_INTERVAL.as_millis())
+                }
+            }
             Ok(None) => return InputRelayEnd::LinkClosed,
             Err(problem) => return InputRelayEnd::ProtocolViolation(problem),
         };
@@ -478,7 +519,13 @@ fn run_input_relay(pipe: HANDLE) -> i32 {
     let mut follower = RelayInputDesktopFollower::default();
     let mut captures = RelayCaptureLauncher { own_exe, session_id, agent_process_id, job: None };
     let mut link = File::from(pipe);
-    match serve_elevated_input_relay(&mut link, || follower.follow(), crate::inject_windows::send_win32_inputs_to_windows, |run, args| captures.start(run, args)) {
+    match serve_elevated_input_relay(
+        &mut link,
+        || follower.follow(),
+        crate::inject_windows::send_win32_inputs_to_windows,
+        |run, args| captures.start(run, args),
+        raise_secure_attention_in_session_zero,
+    ) {
         InputRelayEnd::LinkClosed => 0,
         InputRelayEnd::ProtocolViolation(problem) => {
             // 끊기 전에 이유를 도우미 로그로 넘긴다 — 이 프로세스에는 적을 곳이 없다. 못 써도(도우미가 이미 끊었으면) 끝나는 것은 같다.
@@ -776,6 +823,13 @@ fn launch_input_relay_in_session(token: HANDLE, session_id: u32, own_exe: &Path,
     if unsafe { SetHandleInformation(pipe_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // 기다리지 않으므로 프로세스 핸들은 바로 닫는다.
+    spawn_this_exe_as_system_in_session(token, session_id, own_exe, &format!("{AGENT_INPUT_RELAY_ARG} {}", pipe_handle as usize), system32, true).map(drop)
+}
+
+/// 같은 실행 파일을 `token`(SYSTEM)의 복제로 그 세션에 띄운다 — `winsta0\default`, 창 없음, System32 에서. `inherit_handles` = 호출자가 상속
+/// 표시를 켠 핸들을 물려준다. 돌려주는 것은 프로세스 핸들. SeTcb · SeAssignPrimaryToken · SeIncreaseQuota 가 켜져 있어야 된다(`enable_token_privileges`).
+fn spawn_this_exe_as_system_in_session(token: HANDLE, session_id: u32, own_exe: &Path, args: &str, system32: &Path, inherit_handles: bool) -> io::Result<OwnedHandle> {
     let mut duplicated: HANDLE = std::ptr::null_mut();
     // SAFETY: token 은 TOKEN_DUPLICATE 로 연 핸들이다.
     if unsafe { DuplicateTokenEx(token, TOKEN_ALL_ACCESS, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut duplicated) } == 0 {
@@ -788,7 +842,7 @@ fn launch_input_relay_in_session(token: HANDLE, session_id: u32, own_exe: &Path,
         return Err(io::Error::last_os_error());
     }
     let application = wide_nul(own_exe.as_os_str());
-    let mut command_line = wide_nul(OsStr::new(&format!("\"{}\" {AGENT_INPUT_RELAY_ARG} {}", own_exe.display(), pipe_handle as usize)));
+    let mut command_line = wide_nul(OsStr::new(&format!("\"{}\" {args}", own_exe.display())));
     let mut desktop = wide_nul(OsStr::new("winsta0\\default"));
     let current_dir = wide_nul(system32.as_os_str());
     // SAFETY: 구조체 전체를 0 으로 둔 뒤 크기와 데스크톱만 채운다.
@@ -797,7 +851,7 @@ fn launch_input_relay_in_session(token: HANDLE, session_id: u32, own_exe: &Path,
     startup.lpDesktop = desktop.as_mut_ptr();
     // SAFETY: 0 으로 둔 출력 구조체.
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: 문자열 버퍼는 전부 NUL 로 끝나고 호출 동안 산다. 명령줄 버퍼는 API 가 고쳐 쓸 수 있게 가변이다. 환경은 이 런처의 것을 물려준다.
+    // SAFETY: 문자열 버퍼는 전부 NUL 로 끝나고 호출 동안 산다. 명령줄 버퍼는 API 가 고쳐 쓸 수 있게 가변이다. 환경은 이 프로세스의 것을 물려준다.
     let created = unsafe {
         CreateProcessAsUserW(
             duplicated.as_raw_handle(),
@@ -805,7 +859,7 @@ fn launch_input_relay_in_session(token: HANDLE, session_id: u32, own_exe: &Path,
             command_line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            1,
+            BOOL::from(inherit_handles),
             CREATE_NO_WINDOW,
             std::ptr::null(),
             current_dir.as_ptr(),
@@ -816,12 +870,11 @@ fn launch_input_relay_in_session(token: HANDLE, session_id: u32, own_exe: &Path,
     if created == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: 성공한 CreateProcessAsUserW 가 준 두 핸들 — 기다리지 않으므로 바로 닫는다.
+    // SAFETY: 성공한 CreateProcessAsUserW 가 준 두 핸들 — 스레드는 쓰지 않으므로 바로 닫고 프로세스는 OwnedHandle 이 닫는다.
     unsafe {
         drop(OwnedHandle::from_raw_handle(process.hThread));
-        drop(OwnedHandle::from_raw_handle(process.hProcess));
+        Ok(OwnedHandle::from_raw_handle(process.hProcess))
     }
-    Ok(())
 }
 
 fn run_input_relay_launcher() -> i32 {
@@ -844,6 +897,202 @@ fn run_input_relay_launcher() -> i32 {
         }
     }
     exit_code
+}
+
+// ---- SAS(툴바 [Ctrl+Alt+Del], 부록 D-7) ----
+
+/// SendSAS 뒤에 정책을 되돌릴지. VM 실측(2026-12-09, Windows 11): 세션 0 의 SYSTEM 이 부르고 곧바로 정책을 지워도 Ctrl+Alt+Del 화면이
+/// 뜬다 — 정책은 부르는 순간에만 본다. 끄면 서비스의 SAS 허용이 정책에 남는다.
+const RESTORE_SAS_POLICY: bool = true;
+const SAS_POLICY_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+const SAS_POLICY_VALUE: &str = "SoftwareSASGeneration";
+/// `SoftwareSASGeneration` 의 비트: 1 = 서비스, 2 = 접근성 앱. 값이 없으면 0 이고, 그때 SendSAS 는 오류 없이 무시된다.
+const SAS_POLICY_SERVICES_BIT: u32 = 1;
+
+/// 서비스의 SendSAS 를 허용하려면 써 넣을 값. None = 이미 허용한다 — 손대지 않는다. 다른 비트(접근성 앱)는 그대로 둔다.
+fn sas_policy_value_allowing_services(current: Option<u32>) -> Option<u32> {
+    let current = current.unwrap_or(0);
+    (current & SAS_POLICY_SERVICES_BIT == 0).then_some(current | SAS_POLICY_SERVICES_BIT)
+}
+
+fn secure_attention_is_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= SECURE_ATTENTION_MIN_INTERVAL)
+}
+
+fn secure_attention_reply_line(outcome: &Result<String, String>) -> String {
+    match outcome {
+        Ok(detail) => format!("Ctrl+Alt+Del: SendSAS was called ({detail})\n"),
+        Err(problem) => format!("Ctrl+Alt+Del was not raised: {}\n", problem.replace(['\r', '\n'], " ")),
+    }
+}
+
+fn describe_sas_policy_value(value: Option<u32>) -> String {
+    value.map_or_else(|| "absent".to_string(), |value| value.to_string())
+}
+
+/// HKLM 의 시스템 정책 키(읽기 · 쓰기). 내려가며 닫는다.
+struct SasPolicyKey(HKEY);
+
+impl SasPolicyKey {
+    fn open() -> Result<Self, String> {
+        let path = wide_nul(OsStr::new(SAS_POLICY_KEY));
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: path 는 NUL 로 끝나고 key 는 호출 동안 산다. 성공하면 Drop 이 닫는다.
+        let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &mut key) };
+        if status != 0 {
+            return Err(format!("HKLM\\{SAS_POLICY_KEY} could not be opened (OS error {status})"));
+        }
+        Ok(Self(key))
+    }
+
+    /// None = 값이 없다. DWORD 가 아닌 값은 Err — 모르는 것은 고쳐 쓰지 않는다.
+    fn read(&self) -> Result<Option<u32>, String> {
+        let name = wide_nul(OsStr::new(SAS_POLICY_VALUE));
+        let (mut kind, mut value, mut size) = (0u32, 0u32, std::mem::size_of::<u32>() as u32);
+        // SAFETY: 열린 키, NUL 로 끝나는 이름, value 는 size 바이트를 담는다.
+        let status = unsafe { RegQueryValueExW(self.0, name.as_ptr(), std::ptr::null(), &mut kind, (&mut value as *mut u32).cast(), &mut size) };
+        match status {
+            0 if kind == REG_DWORD && size == 4 => Ok(Some(value)),
+            0 => Err(format!("{SAS_POLICY_VALUE} is not a DWORD (type {kind}, {size} bytes), so it was left alone")),
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            _ => Err(format!("{SAS_POLICY_VALUE} could not be read (OS error {status})")),
+        }
+    }
+
+    /// None = 값을 지운다(원래 없던 것으로 되돌린다).
+    fn write(&self, value: Option<u32>) -> Result<(), String> {
+        let name = wide_nul(OsStr::new(SAS_POLICY_VALUE));
+        // SAFETY: 열린 키, NUL 로 끝나는 이름, DWORD 4바이트.
+        let status = unsafe {
+            match value {
+                Some(value) => RegSetValueExW(self.0, name.as_ptr(), 0, REG_DWORD, (&value as *const u32).cast(), 4),
+                None => RegDeleteValueW(self.0, name.as_ptr()),
+            }
+        };
+        if status != 0 {
+            return Err(format!("{SAS_POLICY_VALUE} could not be set to {} (OS error {status})", describe_sas_policy_value(value)));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SasPolicyKey {
+    fn drop(&mut self) {
+        // SAFETY: open 이 연 키를 한 번 닫는다. 닫기 실패는 되돌릴 방법도 알릴 곳도 없다(프로세스가 끝나면 풀린다).
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// `SendSAS(FALSE)` — 호출자가 서비스라고 알린다. 반환값이 없다: 정책이 막거나 부른 곳이 맞지 않으면 조용히 아무 일도 없다. 문서는 호출자가
+/// LocalSystem 서비스이거나 uiAccess 앱이어야 한다고 한다 — VM 실측으로 사용자 세션의 SYSTEM 중계에서는 무시되고, 세션 0 의 SYSTEM 프로세스
+/// (서비스가 아니어도)에서는 먹는다. 그래서 `--input-relay-sas` 자식(세션 0)만 이것을 부른다.
+fn call_send_sas() -> Result<(), String> {
+    let name = wide_nul(OsStr::new("sas.dll"));
+    // System32 에서만 찾는다 — SYSTEM 프로세스가 작업 폴더 · PATH 의 같은 이름 DLL 을 읽으면 안 된다.
+    // SAFETY: name 은 NUL 로 끝난다.
+    let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
+        return Err(format!("sas.dll could not be loaded: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: 방금 올린 모듈, NUL 로 끝나는 ANSI 이름.
+    let outcome = match unsafe { GetProcAddress(module, b"SendSAS\0".as_ptr()) } {
+        Some(proc) => {
+            // SAFETY: sas.dll 의 SendSAS 는 `void WINAPI SendSAS(BOOL AsUser)` 다.
+            let send_sas: unsafe extern "system" fn(BOOL) = unsafe { std::mem::transmute(proc) };
+            // SAFETY: 위 시그니처 그대로 부른다.
+            unsafe { send_sas(0) };
+            Ok(())
+        }
+        None => Err(format!("SendSAS was not found in sas.dll: {}", io::Error::last_os_error())),
+    };
+    // SAFETY: 위에서 올린 모듈을 한 번 내린다. 실패해도 모듈이 남을 뿐이다(중계가 끝나면 풀린다).
+    unsafe { FreeLibrary(module) };
+    outcome
+}
+
+/// 정책을 서비스 허용으로 열고 `SendSAS` 를 부른 뒤 되돌린다. Ok = 불렀다(정책을 어떻게 다뤘는지 한 줄), Err = (종료 코드, 사유) — 부르지
+/// 못했거나 되돌리지 못했다. 세션 0 의 `--input-relay-sas` 자식만 부른다(`call_send_sas`).
+fn raise_secure_attention_sequence() -> Result<String, (i32, String)> {
+    let policy = SasPolicyKey::open().map_err(|problem| (INPUT_RELAY_EXIT_SAS_POLICY_UNOPENABLE, problem))?;
+    let original = policy.read().map_err(|problem| (INPUT_RELAY_EXIT_SAS_POLICY_UNREADABLE, problem))?;
+    let Some(allowing) = sas_policy_value_allowing_services(original) else {
+        call_send_sas().map_err(|problem| (INPUT_RELAY_EXIT_SAS_DLL_FAILED, problem))?;
+        return Ok(format!("{SAS_POLICY_VALUE}={} already allows services", describe_sas_policy_value(original)));
+    };
+    policy.write(Some(allowing)).map_err(|problem| (INPUT_RELAY_EXIT_SAS_POLICY_UNWRITABLE, problem))?;
+    let sent = call_send_sas();
+    let restored = if RESTORE_SAS_POLICY { policy.write(original).map(|()| "restored") } else { Ok("left in place (RESTORE_SAS_POLICY is off)") };
+    // 되돌리지 못한 것이 SendSAS 실패보다 먼저다 — 서비스의 SAS 허용이 정책에 남았다는 뜻이다.
+    match (sent, restored) {
+        (Ok(()), Ok(how)) => Ok(format!("{SAS_POLICY_VALUE} was {}, set to {allowing} for the call and {how}", describe_sas_policy_value(original))),
+        (Ok(()), Err(problem)) => Err((INPUT_RELAY_EXIT_SAS_POLICY_NOT_RESTORED, format!("SendSAS was called, but the policy was not restored: {problem}"))),
+        (Err(problem), Ok(_)) => Err((INPUT_RELAY_EXIT_SAS_DLL_FAILED, problem)),
+        (Err(problem), Err(restore)) => Err((INPUT_RELAY_EXIT_SAS_POLICY_NOT_RESTORED, format!("{problem}; the policy was not restored either: {restore}"))),
+    }
+}
+
+/// `--input-relay-sas` 모드(SYSTEM 확인은 끝났다): 세션 0 에서만 SAS 를 한 번 낸다. 결과는 종료 코드뿐이다 — 띄운 중계가 상속 핸들 없이
+/// 띄우므로 stderr 줄은 손으로 띄웠을 때(시험)만 보인다.
+fn run_secure_attention_in_session_zero() -> i32 {
+    if !matches!(this_process_session_id(), Ok(0)) {
+        return INPUT_RELAY_EXIT_SAS_NOT_SESSION_ZERO;
+    }
+    match raise_secure_attention_sequence() {
+        Ok(_) => 0,
+        Err((exit_code, problem)) => {
+            eprintln!("Ctrl+Alt+Del was not raised: {problem}");
+            exit_code
+        }
+    }
+}
+
+/// SAS 자식의 종료 코드 → 중계가 도우미로 되쓰는 결과(`secure_attention_reply_line`).
+fn secure_attention_child_outcome(exit_code: u32) -> Result<String, String> {
+    let problem = match exit_code as i32 {
+        0 => return Ok(format!("by a SYSTEM process in session 0 ({AGENT_INPUT_RELAY_SAS_ARG})")),
+        INPUT_RELAY_EXIT_NOT_SYSTEM => "the session 0 process did not run as SYSTEM",
+        INPUT_RELAY_EXIT_SAS_NOT_SESSION_ZERO => "the process did not start in session 0",
+        INPUT_RELAY_EXIT_SAS_POLICY_UNOPENABLE => "the SoftwareSASGeneration policy key could not be opened",
+        INPUT_RELAY_EXIT_SAS_POLICY_UNREADABLE => "the SoftwareSASGeneration policy could not be read (or is not a DWORD)",
+        INPUT_RELAY_EXIT_SAS_POLICY_UNWRITABLE => "the SoftwareSASGeneration policy could not be opened for services",
+        INPUT_RELAY_EXIT_SAS_POLICY_NOT_RESTORED => "the SoftwareSASGeneration policy was not restored after the call, so it may still allow services",
+        INPUT_RELAY_EXIT_SAS_DLL_FAILED => "SendSAS could not be loaded from sas.dll",
+        _ => return Err(format!("the session 0 process ended with exit code {exit_code}")),
+    };
+    Err(format!("{problem} (exit code {exit_code})"))
+}
+
+/// 중계 쪽 SAS: 같은 실행 파일을 세션 0 에 SYSTEM 으로 `--input-relay-sas` 로 띄우고 끝나기를 기다린다. 물려주는 핸들은 없다 — 그 자식은
+/// 입력 파이프 · 캡쳐 파이프에 닿을 일이 없다. 중계 토큰은 런처의 SYSTEM 토큰 복제라 특권은 있지만 꺼져 있을 수 있어 다시 켠다.
+fn raise_secure_attention_in_session_zero() -> Result<String, String> {
+    let own_exe = std::env::current_exe().map_err(|error| format!("this relay's own path could not be read: {error}"))?;
+    let system32 = system32_dir().map_err(|error| format!("the System32 folder could not be found: {error}"))?;
+    let token = open_this_process_token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY)
+        .map_err(|error| format!("this relay's token could not be opened: {error}"))?;
+    enable_token_privileges(token.as_raw_handle(), &[SE_TCB_NAME, SE_ASSIGNPRIMARYTOKEN_NAME, SE_INCREASE_QUOTA_NAME])
+        .map_err(|error| format!("the privileges to start a session 0 process could not be enabled: {error}"))?;
+    let process = spawn_this_exe_as_system_in_session(token.as_raw_handle(), 0, &own_exe, AGENT_INPUT_RELAY_SAS_ARG, &system32, false)
+        .map_err(|error| format!("{AGENT_INPUT_RELAY_SAS_ARG} could not be started in session 0: {error}"))?;
+    // SAFETY: 방금 띄운 프로세스의 핸들(CreateProcessAsUserW 가 준 전체 권한).
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), SECURE_ATTENTION_CHILD_WAIT_MS) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => {
+            // SAFETY: 같은 핸들.
+            let killed = if unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0 {
+                "was killed".to_string()
+            } else {
+                format!("could not be killed: {}", io::Error::last_os_error())
+            };
+            return Err(format!("the session 0 process did not finish within {SECURE_ATTENTION_CHILD_WAIT_MS} ms and {killed}"));
+        }
+        _ => return Err(format!("waiting for the session 0 process failed: {}", io::Error::last_os_error())),
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: 같은 핸들, 끝난 프로세스.
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) } == 0 {
+        return Err(format!("the session 0 process's exit code could not be read: {}", io::Error::last_os_error()));
+    }
+    secure_attention_child_outcome(exit_code)
 }
 
 // ---- 도우미 쪽 연결 ----
@@ -1210,6 +1459,11 @@ impl ElevatedInputRelayLink {
         }
         self.shared.write_frames(&encode_relay_frames(inputs), "input")
     }
+
+    /// 판 2 중계에 SAS 를 청한다. 결과는 중계가 사유 한 줄로 되써 도우미 로그에 남는다. false = 붙어 있지 않거나 판 1 이라 보내지 않았다.
+    pub(crate) fn send_secure_attention(&self) -> bool {
+        self.follows_input_desktop() && self.shared.write_frames(&[RELAY_CONTROL_FRAME, RELAY_CONTROL_SECURE_ATTENTION], "a Ctrl+Alt+Del request")
+    }
 }
 
 impl Drop for ElevatedInputRelayLink {
@@ -1375,6 +1629,7 @@ mod tests {
         inserted_of: impl Fn(usize) -> usize,
         follow_input_desktop: impl FnMut() -> Option<String>,
         start_capture: impl FnMut(u32, &[String]) -> Result<usize, String>,
+        raise_secure_attention: impl FnMut() -> Result<String, String>,
     ) -> (InputRelayEnd, InsertedBatches, Vec<u8>) {
         let mut pipe = FakeAgentPipe { from_agent: io::Cursor::new(from_agent), to_agent: Vec::new() };
         let mut inserted = Vec::new();
@@ -1387,18 +1642,26 @@ mod tests {
                 WindowsSendInputOutcome { inserted: count, os_error: (count < inputs.len()).then_some(5) }
             },
             start_capture,
+            raise_secure_attention,
         );
         (end, inserted, pipe.to_agent)
     }
 
     fn relay_over(from_agent: Vec<u8>, inserted_of: impl Fn(usize) -> usize) -> (InputRelayEnd, InsertedBatches, Vec<u8>) {
-        relay_over_with(from_agent, inserted_of, || None, |run, _| panic!("capture run {run} was started without being asked for"))
+        relay_over_with(
+            from_agent,
+            inserted_of,
+            || None,
+            |run, _| panic!("capture run {run} was started without being asked for"),
+            || panic!("SendSAS was called without being asked for"),
+        )
     }
 
     fn frame_inputs(frame: RelayFrame) -> Vec<INPUT> {
         match frame {
             RelayFrame::Inputs(inputs) => inputs,
             RelayFrame::StartCapture { run, .. } => panic!("an input frame was read as capture start {run}"),
+            RelayFrame::SecureAttention => panic!("an input frame was read as a Ctrl+Alt+Del request"),
         }
     }
 
@@ -1546,6 +1809,7 @@ mod tests {
                 asked.push(run);
                 if run == 3 { Ok(0x1234) } else { Err(format!("{} arguments\nrefused", args.len())) }
             },
+            || panic!("SendSAS was called without being asked for"),
         );
         assert!(matches!(end, InputRelayEnd::LinkClosed), "{end:?}");
         assert_eq!(asked, [3, 4]);
@@ -1557,6 +1821,75 @@ mod tests {
         assert_eq!(parse_relay_capture_reply(lines[0]), Some((3, Ok(4660))));
         assert_eq!(parse_relay_capture_reply(lines[2]), Some((4, Err("1 arguments refused".to_string()))));
         assert_eq!(parse_relay_capture_reply(lines[1]), None);
+    }
+
+    #[test]
+    fn a_ctrl_alt_del_request_raises_the_sas_at_most_once_a_second_and_reports_each_outcome() {
+        let request = [RELAY_CONTROL_FRAME, RELAY_CONTROL_SECURE_ATTENTION];
+        assert!(matches!(read_relay_frame(&mut io::Cursor::new(request.to_vec())), Ok(Some(RelayFrame::SecureAttention))));
+        // 연타한 두 번째는 부르지 않는다 — 그 사이의 입력은 그대로 넣는다
+        let mut from_agent = request.to_vec();
+        from_agent.extend(encode_relay_frames(&[key_input(1, 0)]));
+        from_agent.extend(request);
+        let mut raised = 0;
+        let (end, inserted, to_agent) = relay_over_with(
+            from_agent,
+            |count| count,
+            || None,
+            |run, _| panic!("capture run {run} was started without being asked for"),
+            || {
+                raised += 1;
+                Err("HKLM\\x could not be opened (OS error 5)\r\n".to_string())
+            },
+        );
+        assert!(matches!(end, InputRelayEnd::LinkClosed), "{end:?}");
+        assert_eq!((raised, inserted.len()), (1, 1));
+        let lines: Vec<&str> = std::str::from_utf8(&to_agent[1..]).unwrap().lines().collect();
+        assert_eq!(lines, ["Ctrl+Alt+Del was not raised: HKLM\\x could not be opened (OS error 5)  ", "a Ctrl+Alt+Del request came within 1000 ms of the previous one and was ignored"]);
+        assert_eq!(secure_attention_reply_line(&Ok("restored".to_string())), "Ctrl+Alt+Del: SendSAS was called (restored)\n");
+
+        let now = Instant::now();
+        assert!(secure_attention_is_due(None, now));
+        assert!(!secure_attention_is_due(Some(now), now + Duration::from_millis(999)));
+        assert!(secure_attention_is_due(Some(now), now + SECURE_ATTENTION_MIN_INTERVAL));
+    }
+
+    #[test]
+    fn the_session_zero_sas_child_exit_code_becomes_a_distinct_reason_line() {
+        assert_eq!(
+            secure_attention_reply_line(&secure_attention_child_outcome(0)),
+            "Ctrl+Alt+Del: SendSAS was called (by a SYSTEM process in session 0 (--input-relay-sas))\n"
+        );
+        let codes = [
+            INPUT_RELAY_EXIT_NOT_SYSTEM,
+            INPUT_RELAY_EXIT_SAS_NOT_SESSION_ZERO,
+            INPUT_RELAY_EXIT_SAS_POLICY_UNOPENABLE,
+            INPUT_RELAY_EXIT_SAS_POLICY_UNREADABLE,
+            INPUT_RELAY_EXIT_SAS_POLICY_UNWRITABLE,
+            INPUT_RELAY_EXIT_SAS_POLICY_NOT_RESTORED,
+            INPUT_RELAY_EXIT_SAS_DLL_FAILED,
+        ];
+        let reasons: Vec<String> = codes.iter().map(|&code| secure_attention_child_outcome(code as u32).unwrap_err()).collect();
+        for (code, reason) in codes.iter().zip(&reasons) {
+            assert!(reason.ends_with(&format!("(exit code {code})")), "{reason}");
+        }
+        let distinct: std::collections::HashSet<&String> = reasons.iter().collect();
+        assert_eq!(distinct.len(), codes.len());
+        // 모르는 코드(죽인 프로세스의 1 · NTSTATUS)는 숫자 그대로 적는다
+        assert_eq!(secure_attention_child_outcome(1), Err("the session 0 process ended with exit code 1".to_string()));
+        assert_eq!(secure_attention_child_outcome(0xC000_0005), Err("the session 0 process ended with exit code 3221225477".to_string()));
+    }
+
+    #[test]
+    fn the_sas_policy_is_opened_for_services_only_when_it_does_not_already_allow_them() {
+        // 없음 · 0 → 1, 접근성 앱만(2) → 둘 다(3), 이미 서비스를 허용하면(1 · 3) 손대지 않는다
+        assert_eq!(sas_policy_value_allowing_services(None), Some(1));
+        assert_eq!(sas_policy_value_allowing_services(Some(0)), Some(1));
+        assert_eq!(sas_policy_value_allowing_services(Some(2)), Some(3));
+        assert_eq!(sas_policy_value_allowing_services(Some(1)), None);
+        assert_eq!(sas_policy_value_allowing_services(Some(3)), None);
+        assert_eq!(describe_sas_policy_value(None), "absent");
+        assert_eq!(describe_sas_policy_value(Some(2)), "2");
     }
 
     #[test]
@@ -1617,9 +1950,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_exact_argument_shapes_select_a_relay_mode() {
+    fn only_the_exact_argument_shapes_select_a_relay_mode() {
         let mode = |args: &[&str]| input_relay_mode_of_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
         assert_eq!(mode(&["--input-relay-launcher"]), Some(InputRelayMode::Launcher));
+        assert_eq!(mode(&["--input-relay-sas"]), Some(InputRelayMode::SecureAttention));
+        assert_eq!(mode(&["--input-relay-sas", "1"]), None);
+        assert_eq!(mode(&["--child", "--input-relay-sas"]), None);
         assert_eq!(mode(&["--input-relay", "1234"]), Some(InputRelayMode::Relay { pipe_handle: 1234 }));
         assert_eq!(mode(&["--input-relay"]), None);
         assert_eq!(mode(&["--input-relay", ""]), None);
