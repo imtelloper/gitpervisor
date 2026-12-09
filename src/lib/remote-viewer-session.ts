@@ -39,6 +39,8 @@ export type RemoteViewerLinkView =
       autoApproved: boolean;
       /** 원격 PC 를 잠글 수 있는 제어 세션 — [잠그기] · "끝나면 잠그기"를 그린다(원격 도입 설계서 §8-K). */
       canLock: boolean;
+      /** 원격 PC 의 로그온 화면 세션(HelloAck 의 `logonScreen`) — 파일 · 클립보드가 없는 세션이라 그 UI 를 숨긴다(remote-logon-screen §4.5 (1) 4). */
+      logonScreen: boolean;
     }
   | { phase: "disconnected"; reason: RemoteViewerEndReason };
 
@@ -76,8 +78,9 @@ export const REMOTE_VIEWER_SESSION_START: RemoteViewerSessionView = {
 /** 호스트의 "입력이 닿는가" 상태 하나를 나타내는 종류들 — 새것이 오면 옛것은 이미 지난 상태다. */
 const REMOTE_CONTROL_REACH_NOTICE_KINDS: readonly RemoteHostNoticeKind[] = ["elevatedWindow", "secureDesktop", "controlRestored"];
 
-/** 호스트가 아직 화면을 보내지 못하는 까닭을 말하는 종류들 — 영상이 오면 내린다. */
-const REMOTE_NO_PICTURE_NOTICE_KINDS: readonly RemoteHostNoticeKind[] = ["needsLocalConsent", "noDisplay"];
+/** 호스트가 아직 화면을 보내지 못하는 까닭을 말하는 종류들 — 영상이 오면 내린다. "넘겨받는 중"은 사용자 데스크톱이 Winlogon 으로
+ * 되돌아가면 끝을 알리는 알림 없이 캡쳐만 다시 선다(remote-logon-screen §4.2). */
+const REMOTE_NO_PICTURE_NOTICE_KINDS: readonly RemoteHostNoticeKind[] = ["needsLocalConsent", "noDisplay", "handingOver"];
 
 function remoteEncoderFallbackOf(notices: readonly RemoteHostNotice[], before: string | null): string | null {
   let encoder = before;
@@ -95,13 +98,13 @@ function upsertRemoteHostNotice(notices: RemoteHostNotice[], notice: RemoteHostN
 }
 
 /**
- * 툴바 [파일] 버튼의 상태(DOCS/remote-file-transfer-design.md §4-3) — 연결 전 · 끊긴 뒤에는 버튼이 없다(null). 보기 전용 세션에는 파일이
+ * 툴바 [파일] 버튼의 상태(DOCS/remote-file-transfer-design.md §4-3) — 연결 전 · 끊긴 뒤 · 로그온 화면 세션에는 버튼이 없다(null). 보기 전용 세션에는 파일이
  * 없고, 제어 세션인데 호스트가 파일을 싣지 않았으면 원격 PC 의 앱이 지원하지 않는 것이다.
  */
 export type RemoteViewerFilesAvailability = "ready" | "viewOnly" | "unsupported";
 
 export function remoteViewerFilesAvailability(link: RemoteViewerLinkView): RemoteViewerFilesAvailability | null {
-  if (link.phase !== "connected") return null;
+  if (link.phase !== "connected" || link.logonScreen) return null;
   if (link.permission !== "control") return "viewOnly";
   return link.files ? "ready" : "unsupported";
 }
@@ -177,6 +180,7 @@ export function applyRemoteViewerLinkMessage(
               autoApproved: state.autoApproved === true,
               // 옛 호스트 · 잠글 길이 없는 원격 PC · 보기 전용 세션은 false(뷰어 net 이 이미 걸렀다) — 버튼을 그리지 않는다
               canLock: state.canLock === true,
+              logonScreen: state.notices.some((n) => n.kind === "logonScreen"),
             },
             notices: state.notices.reduce(upsertRemoteHostNotice, view.notices),
             encoderFallback: remoteEncoderFallbackOf(state.notices, view.encoderFallback),

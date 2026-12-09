@@ -555,7 +555,7 @@ async fn an_approved_control_session_carries_video_out_and_input_in() {
     assert_eq!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Busy);
     let relay_change = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec!["https://other-relay.example.com".into()]) } };
     assert_eq!(paired.host.request(relay_change).await.unwrap_err().code, HostControlFailureCode::Busy);
-    let rename = HostControlRequest::PeerUpdate { viewer_id: paired.viewer_id.clone(), name: "desk (study)".into(), allow_control: true, auto_approve: false };
+    let rename = HostControlRequest::PeerUpdate { viewer_id: paired.viewer_id.clone(), name: "desk (study)".into(), allow_control: true, auto_approve: false, logon_access: None };
     assert!(matches!(paired.host.request(rename).await, Ok(HostControlReply::Peer { peer }) if peer.name == "desk (study)" && peer.last_connected_at_ms.is_some()));
 
     // 뷰어가 떠난다: 도우미는 세션 종료를 받고, 뷰어 net 은 사유를 알린 뒤 0 으로 끝난다

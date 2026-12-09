@@ -25,6 +25,7 @@ use gpv_remote_core::host_control_messages::{
     RemoteHostApprovalRequest, RemoteHostConfig, RemoteHostConfigPatch, RemoteHostPeer,
 };
 use gpv_remote_core::local_frame::GuiToViewerNetMessage;
+use gpv_remote_core::logon_revoke_request::LogonRevokeRequest;
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{retain_injectable_input_events, RemoteInputEvent, RemotePermission, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
 use serde::{Deserialize, Serialize};
@@ -622,6 +623,9 @@ pub fn remote_host_status(app: AppHandle) -> Result<RemoteHostStatusForUi, IpcEr
     if let Some(status) = host_status_without_host_net(&app)? {
         return Ok(status);
     }
+    if let Some(status) = crate::remote_host_link::host_status_while_logon_lease_starting(&app)? {
+        return Ok(status);
+    }
     match host_net_reply(&app, HostControlRequest::Status) {
         Ok(HostControlReply::Status { status }) => Ok(remote_host_status_for_ui(status)),
         Ok(_) => Err(unexpected_host_net_reply("Status")),
@@ -641,13 +645,22 @@ pub fn remote_host_config_get(app: AppHandle) -> Result<RemoteHostConfig, IpcErr
 /// 준 필드만 바꾼다(빠진 필드 = 그대로, `relayUrls: []` = 지움). 켬/끔의 정본은 net 의 host.json 이다(§9.4).
 #[tauri::command(async)]
 pub fn remote_host_config_set(app: AppHandle, patch: RemoteHostConfigPatch) -> Result<(), IpcError> {
-    host_net_done(&app, HostControlRequest::ConfigSet { patch }, "ConfigSet")
+    let turns_reception_off = patch.enabled == Some(false);
+    host_net_done(&app, HostControlRequest::ConfigSet { patch }, "ConfigSet")?;
+    // 받기 끄기는 로그온 화면까지 끈다(remote-logon-screen §3.3 내리는 변경) — 다시 켜면 [다시 맞추기](승격)가 사본을 새로 쓴다
+    if turns_reception_off {
+        crate::remote_logon_lease::propagate_logon_revoke(LogonRevokeRequest::Disable);
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
 pub fn remote_host_address(app: AppHandle) -> Result<RemoteHostAddress, IpcError> {
     match host_net_reply(&app, HostControlRequest::Address)? {
-        HostControlReply::Address { address } => Ok(address),
+        HostControlReply::Address { address } => {
+            crate::remote_logon_lease::note_host_address(&address);
+            Ok(address)
+        }
         _ => Err(unexpected_host_net_reply("Address")),
     }
 }
@@ -665,14 +678,26 @@ pub fn remote_host_peer_add(app: AppHandle, viewer_id: String, name: String, all
     host_net_saved_peer(&app, HostControlRequest::PeerAdd { viewer_id, name, allow_control }, "PeerAdd")
 }
 
+/// `logon_access`: None = 그대로. 켜기는 host.json 에만 적는다 — 서비스 사본에 넣는 것은 UI 가 이어서 부르는 승격 `enable` · `refresh` 다
+/// (remote-logon-screen §3.3). 꺼지면(직접 끄기 · 바로 접속 · 제어 끄기에 묶여 꺼짐) 사본에서도 뺀다.
 #[tauri::command(async)]
-pub fn remote_host_peer_update(app: AppHandle, viewer_id: String, name: String, allow_control: bool, auto_approve: bool) -> Result<RemoteHostPeer, IpcError> {
-    host_net_saved_peer(&app, HostControlRequest::PeerUpdate { viewer_id, name, allow_control, auto_approve }, "PeerUpdate")
+pub fn remote_host_peer_update(app: AppHandle, viewer_id: String, name: String, allow_control: bool, auto_approve: bool, logon_access: Option<bool>) -> Result<RemoteHostPeer, IpcError> {
+    let had_logon_access = crate::remote_logon_lease::host_peer_had_logon_access(&app, &viewer_id);
+    let peer = host_net_saved_peer(&app, HostControlRequest::PeerUpdate { viewer_id, name, allow_control, auto_approve, logon_access }, "PeerUpdate")?;
+    if had_logon_access && !peer.logon_access {
+        crate::remote_logon_lease::propagate_logon_revoke(LogonRevokeRequest::RevokePeer { viewer_id: peer.viewer_id.clone() });
+    }
+    Ok(peer)
 }
 
 #[tauri::command(async)]
 pub fn remote_host_peer_remove(app: AppHandle, viewer_id: String) -> Result<(), IpcError> {
-    host_net_done(&app, HostControlRequest::PeerRemove { viewer_id }, "PeerRemove")
+    let had_logon_access = crate::remote_logon_lease::host_peer_had_logon_access(&app, &viewer_id);
+    host_net_done(&app, HostControlRequest::PeerRemove { viewer_id: viewer_id.clone() }, "PeerRemove")?;
+    if had_logon_access {
+        crate::remote_logon_lease::propagate_logon_revoke(LogonRevokeRequest::RevokePeer { viewer_id });
+    }
+    Ok(())
 }
 
 /// 승인 창의 응답. 제어를 꺼 둔 기기에 대한 `control` 은 net 이 거절한다 — 화면의 버튼 숨김에 기대지 않는다.

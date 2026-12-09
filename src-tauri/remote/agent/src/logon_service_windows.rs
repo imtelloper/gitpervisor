@@ -35,8 +35,9 @@ use windows_sys::Win32::System::Threading::{ResetEvent, SetEvent, TerminateProce
 
 use crate::input_relay_windows::{create_manual_reset_event, enable_token_privileges, open_this_process_token, system32_dir, this_process_runs_as_system, wide_nul, SasPolicyKey};
 use crate::logon_revoke_reconcile::{
-    apply_logon_revoke_requests, parse_logon_revoke_request, reconcile_logon_copy_with_snapshot, LogonAcquireSnapshot, LogonCopyReconcileOutcome, LogonRevokeOutcome, LogonRevokeRequest,
+    apply_logon_revoke_requests, reconcile_logon_copy_with_snapshot, LogonAcquireSnapshot, LogonCopyReconcileOutcome, LogonRevokeOutcome,
 };
+use gpv_remote_core::logon_revoke_request::{parse_logon_revoke_request, LogonRevokeRequest};
 use crate::logon_service_decision::{
     classify_logon_console_user, decide_logon_service, logon_console_lock_method, logon_service_startup_actions, LogonConsoleLockMethod, LogonConsoleUser, LogonLeaseState,
     LogonServiceAction, LogonServiceByeReason, LogonServiceObservation, LogonServicePhase, LogonStoreState,

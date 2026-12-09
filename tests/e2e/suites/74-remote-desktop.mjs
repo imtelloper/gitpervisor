@@ -1019,6 +1019,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     r.check("패널에 들어와 있는 접속과 [끊기]가 나온다", !!stopBtn && !!(await dom(main, '[data-gpv="remote-host-session"]')));
     await click(main, '[data-gpv="remote-session-stop"]');
     r.check("호스트가 끊으면 뷰어 창에 사유가 나온다(bye:hostStopped)", (await poll(endReason, (v) => !!v, 40, 250)) === "bye:hostStopped", String(await endReason()));
+    // hostHandover 만 스스로 다시 건다(remote-logon-screen §4.5 (1) 3) — 그 밖 사유는 [다시 접속] 버튼만. 인계 쪽 단언은 사용자 net 에
+    // ExitForLogonHandover 를 보낼 dev 도구 커맨드가 생기면 붙인다.
+    await sleep(1_500);
+    const autoAfterStop = await dom(viewer, '[data-gpv="remote-viewer-reconnecting"]');
+    const buttonAfterStop = await dom(viewer, '[data-gpv="remote-viewer-reconnect"]');
+    r.check("hostHandover 가 아닌 끝(bye:hostStopped)은 자동 재접속 없이 [다시 접속] 버튼만 나온다", !autoAfterStop && !!buttonAfterStop, `자동=${!!autoAfterStop} · 버튼=${!!buttonAfterStop}`);
     const ended3 = await poll(async () => lastSession(), (s) => s?.lines.at(-1)?.marker === "sessionEnd", 40, 250);
     r.check("호스트 쪽 [끊기] → 기록 파일 끝이 releaseAll · sessionEnd(hostStopped)", ended3?.lines.at(-2)?.marker === "releaseAll" && ended3.lines.at(-1).reason === "hostStopped", J(ended3?.lines.slice(-2)));
     await main.eval(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);

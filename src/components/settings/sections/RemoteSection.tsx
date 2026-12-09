@@ -15,6 +15,7 @@ import { parseRemoteRelayUrls, remoteIdTail } from "../../../lib/remote-pairing-
 import { REMOTE_QUERY_KEYS } from "../../../stores/remote";
 import { useUi } from "../../../stores/ui";
 import { RemoteAddDeviceDialog } from "../../remote/RemoteAddDeviceDialog";
+import { offerRemoteLogonDisableWhenNoneLeft, RemoteLogonAccessSwitch, RemoteLogonServiceLine } from "./RemoteLogonAccess";
 import {
   RemoteCopyField,
   RemoteErrorLine,
@@ -99,9 +100,13 @@ export function RemoteSection() {
     );
   const reloadPeers = () =>
     Promise.all(
-      [REMOTE_QUERY_KEYS.hostPeers, REMOTE_QUERY_KEYS.hostAddress, REMOTE_QUERY_KEYS.hostAudit].map(
-        (queryKey) => qc.invalidateQueries({ queryKey }),
-      ),
+      [
+        REMOTE_QUERY_KEYS.hostPeers,
+        REMOTE_QUERY_KEYS.hostAddress,
+        REMOTE_QUERY_KEYS.hostAudit,
+        REMOTE_QUERY_KEYS.logonAccess,
+        REMOTE_QUERY_KEYS.logonLease,
+      ].map((queryKey) => qc.invalidateQueries({ queryKey })),
     );
 
   const setReceiving = (enabled: boolean) =>
@@ -122,11 +127,15 @@ export function RemoteSection() {
       await reloadHostSide();
     });
 
-  // 제어를 끄면 바로 접속도 같이 꺼진다(백엔드도 그렇게 저장한다).
+  // 제어를 끄면 바로 접속도 같이 꺼진다(백엔드도 그렇게 저장한다). 로그아웃 상태 접속도 그 둘에 묶여 꺼진다 — 마지막이었으면 서비스를 지울지 묻는다.
   const updatePeer = (p: RemoteHostPeer, name: string, allowControl: boolean, autoApprove: boolean) =>
     void peerAction.run(async () => {
-      await ipc.remoteHostPeerUpdate(p.viewerId, name, allowControl, allowControl && autoApprove);
+      const updated = await ipc.remoteHostPeerUpdate(p.viewerId, name, allowControl, allowControl && autoApprove);
       await reloadPeers();
+      if (p.logonAccess && !updated.logonAccess) {
+        const after = (peers.data ?? []).map((other) => (other.viewerId === updated.viewerId ? updated : other));
+        await offerRemoteLogonDisableWhenNoneLeft(t, peerAction, after, reloadPeers);
+      }
     });
   const renamePeer = (p: RemoteHostPeer) =>
     useUi.getState().askPrompt({
@@ -145,6 +154,10 @@ export function RemoteSection() {
         void peerAction.run(async () => {
           await ipc.remoteHostPeerRemove(p.viewerId);
           await reloadPeers();
+          if (p.logonAccess) {
+            const after = (peers.data ?? []).filter((other) => other.viewerId !== p.viewerId);
+            await offerRemoteLogonDisableWhenNoneLeft(t, peerAction, after, reloadPeers);
+          }
         }),
     });
 
@@ -349,6 +362,7 @@ export function RemoteSection() {
                     />
                     {t.peerAutoApprove}
                   </label>
+                  <RemoteLogonAccessSwitch peer={p} peers={list} action={peerAction} reload={reloadPeers} />
                   <button
                     data-gpv="remote-peer-rename"
                     onClick={() => renamePeer(p)}
@@ -371,6 +385,7 @@ export function RemoteSection() {
           )
         }
       </RemoteQueryGate>
+      {peers.data && <RemoteLogonServiceLine peers={peers.data} action={peerAction} reload={reloadPeers} />}
       {peerAction.error && <RemoteErrorLine text={msg.remote.actionFailed(peerAction.error)} />}
 
       {/* ⑤ 접속 기록 */}

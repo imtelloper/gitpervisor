@@ -255,6 +255,10 @@ pub enum HostControlRequest {
         /// `allow_control` 이 거짓이면 net 이 거짓으로 저장한다.
         #[serde(default)]
         auto_approve: bool,
+        /// None = 그대로. 켜기는 올리는 변경이고 `bind_logon_access_to_auto_approve` 를 거친다(remote-logon-screen §3.3) — 바로 접속 ·
+        /// 제어 허용이 꺼진 기기는 켜도 거짓으로 저장된다. 실제 효력은 승격 단계가 서비스 사본에 넣은 뒤다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logon_access: Option<bool>,
     },
     PeerRemove { viewer_id: String },
     SessionDecide {
@@ -533,7 +537,8 @@ mod tests {
             (HostControlRequest::Address, "Address"),
             (HostControlRequest::Peers, "Peers"),
             (HostControlRequest::PeerAdd { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true }, "PeerAdd"),
-            (HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: true }, "PeerUpdate"),
+            (HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: None }, "PeerUpdate"),
+            (HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: Some(true) }, "PeerUpdate"),
             (HostControlRequest::PeerRemove { viewer_id: "gpv-rv1:AA".into() }, "PeerRemove"),
             (HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject, remember: false }, "SessionDecide"),
             (HostControlRequest::SessionStop { session_id: "s1".into() }, "SessionStop"),
@@ -557,7 +562,10 @@ mod tests {
         let old_decide: GuiToHostNetMessage = serde_json::from_str(r#"{"id":9,"request":{"type":"SessionDecide","requestId":"r1","decision":"control"}}"#).unwrap();
         assert_eq!(old_decide.request, HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Control, remember: false });
         let old_update: GuiToHostNetMessage = serde_json::from_str(r#"{"id":9,"request":{"type":"PeerUpdate","viewerId":"gpv-rv1:AA","name":"desk","allowControl":true}}"#).unwrap();
-        assert_eq!(old_update.request, HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: false });
+        assert_eq!(old_update.request, HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: false, logon_access: None });
+        // 로그온 접속을 건드리지 않는 수정(None)은 그 키를 싣지 않는다 — 이 필드 전의 net 이 읽는 모양 그대로다
+        let keep = GuiToHostNetMessage { id: 9, request: HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: None } };
+        assert_eq!(json_of(&keep), r#"{"id":9,"request":{"type":"PeerUpdate","viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"autoApprove":true}}"#);
         let patch = GuiToHostNetMessage { id: 10, request: HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) } } };
         assert_eq!(json_of(&patch), r#"{"id":10,"request":{"type":"ConfigSet","patch":{"relayUrls":[]}}}"#);
     }

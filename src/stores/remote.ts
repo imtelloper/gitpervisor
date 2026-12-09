@@ -19,6 +19,8 @@ export const REMOTE_QUERY_KEYS = {
   hostAddress: ["remote-host-address"],
   hostPeers: ["remote-host-peers"],
   hostAudit: ["remote-host-audit"],
+  logonAccess: ["remote-logon-access"],
+  logonLease: ["remote-logon-lease"],
   viewerIdentity: ["remote-viewer-identity"],
   viewerHosts: ["remote-viewer-hosts"],
 } as const;

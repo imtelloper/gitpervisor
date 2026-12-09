@@ -927,6 +927,73 @@ console.log("뷰어 창 — 바로 접속 기기 자동 재접속");
   check("필드가 없으면(옛 호스트) false", connectedWith(undefined).autoApproved === false);
 }
 
+// ── 로그온 화면 → 사용자 앱 인계 뒤 자동 재접속(remote-logon-screen-design.md §4.5 (1) 3 · §11 H3) ─────
+console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
+{
+  const handover = await load("remote-viewer-handover-reconnect.ts");
+  const session = await load("remote-viewer-session.ts");
+  const plan = (reason, attempts = 0, sinceHandoverMs = 0) => handover.planRemoteViewerHandoverReconnect({ reason, attempts, sinceHandoverMs });
+  const bye = (reason) => ({ kind: "bye", reason });
+  const denied = (reason) => ({ kind: "denied", reason });
+  const lost = { kind: "connectionLost" };
+  const show = (p) => (p.kind === "retry" ? `retry ${p.retryInMs}` : p.kind);
+  const limit = handover.REMOTE_VIEWER_HANDOVER_LIMIT_MS;
+
+  // 사유 × 거절 × 시도 × 시각 — [끝 사유, 이미 건 횟수, 인계 Bye 뒤 지난 ms, 기대]
+  const table = [
+    [bye("hostHandover"), 0, 0, "retry 1000"],
+    [denied("busy"), 1, 1_000, "retry 2000"],
+    [lost, 2, 3_000, "retry 4000"],
+    [denied("busy"), 3, 7_000, "retry 8000"],
+    [lost, 4, 15_000, "retry 8000"],
+    [bye("hostHandover"), 2, 3_000, "retry 4000"],
+    [denied("busy"), 9, limit - 8_000, "retry 8000"],
+    [denied("busy"), 9, limit - 7_999, "giveUp"],
+    [lost, 1, limit, "giveUp"],
+    // 시간당 상한 초과 · 그 밖 거절은 다시 걸어도 같다
+    [denied("rejected"), 1, 1_000, "giveUp"],
+    [denied("timeout"), 1, 1_000, "giveUp"],
+    [denied("noUi"), 1, 1_000, "giveUp"],
+    [denied("unknown"), 1, 1_000, "giveUp"],
+    [bye("consoleUserChanged"), 1, 1_000, "giveUp"],
+    [bye("hostStopped"), 1, 1_000, "giveUp"],
+    [bye("connectionLost"), 1, 1_000, "giveUp"],
+    [{ kind: "unknownToHost" }, 1, 1_000, "giveUp"],
+    [{ kind: "relayRefused" }, 1, 1_000, "giveUp"],
+    [{ kind: "stopped" }, 1, 1_000, "giveUp"],
+    [{ kind: "commandFailed", message: "x" }, 1, 1_000, "giveUp"],
+    // 인계가 아닌 첫 끊김은 이 정책의 몫이 아니다 — 바로 접속 재접속 · [다시 접속] 버튼
+    [bye("consoleUserChanged"), 0, 0, "none"],
+    [bye("unknown"), 0, 0, "none"],
+    [bye("hostStopped"), 0, 0, "none"],
+    [lost, 0, 0, "none"],
+    [denied("busy"), 0, 0, "none"],
+    [denied("rejected"), 0, 0, "none"],
+  ];
+  for (const [reason, attempts, since, want] of table) {
+    const got = show(plan(reason, attempts, since));
+    check(`${session.remoteViewerEndReasonCode(reason)} · ${attempts}회 · ${since}ms → ${want}`, got === want, got);
+  }
+  check("인계 기한은 서비스의 인계 대기와 같은 120초다", limit === 120_000);
+
+  const jsonMessage = (body) => new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(body))]);
+  const connectedWith = (notices, files = false) =>
+    session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, {
+      type: "State",
+      state: { phase: "connected", minor: 0, permission: "control", hostOs: "windows", displays: [], notices, files, autoApproved: true },
+    });
+  const logon = connectedWith([{ kind: "logonScreen" }]);
+  check("HelloAck 의 logonScreen 이면 창 상태에 logonScreen 이 선다", logon.link.logonScreen === true && logon.notices.some((n) => n.kind === "logonScreen"));
+  check("로그온 화면 세션에는 [파일] 버튼이 없다", session.remoteViewerFilesAvailability(logon.link) === null);
+  check("알림을 닫아도 로그온 화면 세션 표시는 남는다", session.dismissRemoteHostNotice(logon, "logonScreen").link.logonScreen === true);
+  check("보통 세션은 logonScreen 이 아니고 [파일]도 그대로다", connectedWith([], true).link.logonScreen === false && session.remoteViewerFilesAvailability(connectedWith([], true).link) === "ready");
+  const parsed = video.parseRemoteViewerLinkMessage(jsonMessage({ type: "Notice", kind: "handingOver" }));
+  const holding = parsed.kind === "json" ? session.applyRemoteViewerLinkMessage(logon, parsed.message) : logon;
+  check("세션 도중 handingOver 알림이 창 상태에 선다", holding.notices.some((n) => n.kind === "handingOver"), JSON.stringify(holding.notices));
+  const resumed = session.applyRemoteViewerLinkMessage(holding, { type: "VideoHeader", runId: 2, displayId: 0, width: 1280, height: 720, rung: 0, fps: 30, codec: "avc1.42E01F", description: "" });
+  check("영상이 다시 오면 handingOver 를 내린다(로그온 화면 알림은 남는다)", !resumed.notices.some((n) => n.kind === "handingOver") && resumed.notices.some((n) => n.kind === "logonScreen"), JSON.stringify(resumed.notices));
+}
+
 // ── 세션 도중 보기 전용으로 낮추기(remote-rustdesk-adoption-design.md §6 G · session-7) ─────
 console.log("뷰어 창 — 원격 PC 가 보기 전용으로 낮춤");
 {
@@ -1010,6 +1077,47 @@ console.log("뷰어 창 — 원격 모니터 해상도 메뉴");
   check("바뀐 목록이 오면 메뉴가 새 값을 보인다", session.remoteViewerDisplayModeChoice(changed.link, 0)?.current === "1600x900");
   const lowered = session.applyRemoteViewerLinkMessage(changed, { type: "PermissionChanged", permission: "view" });
   check("보기 전용으로 낮추면 메뉴를 내린다", session.remoteViewerDisplayModeChoice(lowered.link, 0) === null);
+}
+
+console.log("설정 — 로그아웃 상태에서도 접속");
+{
+  const logon = await load("remote-logon-access.ts");
+  const on = { allowControl: true, autoApprove: true };
+  check("Windows · 바로 접속 기기만 켤 수 있다", logon.remoteLogonAccessAvailability("windows", on) === "available");
+  check(
+    "Windows · 바로 접속이 꺼진 기기는 막는다",
+    logon.remoteLogonAccessAvailability("windows", { allowControl: true, autoApprove: false }) === "needsAutoApprove" &&
+      logon.remoteLogonAccessAvailability("windows", { allowControl: false, autoApprove: true }) === "needsAutoApprove",
+  );
+  check("macOS 는 준비 중", logon.remoteLogonAccessAvailability("macos", on) === "macosPending");
+  check("Linux 는 로그인 화면이 없다", logon.remoteLogonAccessAvailability("linux", on) === "linuxUnsupported");
+  check(
+    "켠 뒤의 승격 — 서비스가 없으면 enable, 있으면 refresh",
+    logon.remoteLogonAccessActionForTurningOn({ serviceInstalled: false }) === "enable" &&
+      logon.remoteLogonAccessActionForTurningOn({ serviceInstalled: true }) === "refresh",
+  );
+  check(
+    "마지막 기기를 끄면 서비스 지우기를 묻는다 — 남아 있거나 서비스가 없으면 묻지 않는다",
+    logon.remoteLogonAccessOffersDisable({ serviceInstalled: true }, [{ logonAccess: false }]) &&
+      logon.remoteLogonAccessOffersDisable({ serviceInstalled: true }, []) &&
+      !logon.remoteLogonAccessOffersDisable({ serviceInstalled: true }, [{ logonAccess: false }, { logonAccess: true }]) &&
+      !logon.remoteLogonAccessOffersDisable({ serviceInstalled: false }, []),
+  );
+  const healthy = { serviceInstalled: true, startDisabled: false, storePresent: true };
+  const drift = (d) => ({ copyDrift: { endpointDiffers: false, relayDiffers: false, missingPeers: [], ...d } });
+  const notice = (status, lease, any = true) => logon.remoteLogonServiceNotice({ ...healthy, ...status }, lease, any);
+  check("맞으면 안내가 없다", notice({}, drift({})) === "none" && notice({}, null) === "none");
+  check("켜 둔 기기가 없으면 서비스가 없어도 조용하다", notice({ serviceInstalled: false }, null, false) === "none");
+  check("켜 둔 기기가 있는데 서비스가 없으면 다시 켜기(enable)", notice({ serviceInstalled: false }, null) === "serviceMissing" && logon.remoteLogonServiceNoticeAction("serviceMissing") === "enable");
+  check("업데이트가 남긴 꺼진 서비스는 기기가 없어도 알린다", notice({ startDisabled: true }, null, false) === "startDisabled");
+  check("사본이 비었으면 알린다", notice({ storePresent: false }, null) === "copyMissing");
+  check("키가 바뀌었으면 릴레이 차이보다 먼저 말한다", notice({}, drift({ endpointDiffers: true, relayDiffers: true })) === "keyChanged");
+  check(
+    "릴레이 · 빠진 기기는 다시 맞추기(refresh)",
+    notice({}, drift({ relayDiffers: true })) === "copyStale" &&
+      notice({}, drift({ missingPeers: ["gpv-rv1:AA"] })) === "copyStale" &&
+      logon.remoteLogonServiceNoticeAction("copyStale") === "refresh",
+  );
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

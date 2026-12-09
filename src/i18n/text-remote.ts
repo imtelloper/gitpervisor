@@ -13,10 +13,13 @@ import type {
   RemoteDisplayMode,
   RemoteFileAuditOp,
   RemoteHostNotice,
+  RemoteLogonAccessAction,
+  RemoteLogonLeaseState,
   RemotePermission,
   RemoteRelayState,
   RemoteSessionEndReason,
 } from "../lib/ipc";
+import type { RemoteLogonServiceNotice } from "../lib/remote-logon-access";
 import type { RemoteVideoStats } from "../lib/remote-video-decoder";
 import type { RemoteViewerEndReason, RemoteViewerFilesAvailability } from "../lib/remote-viewer-session";
 import { defineText } from "./define-text";
@@ -550,6 +553,56 @@ function enHostNotice(notice: RemoteHostNotice): string {
   }
 }
 
+function koLogonLeaseState(state: RemoteLogonLeaseState): string | null {
+  switch (state) {
+    case "none":
+      return null;
+    case "starting":
+      return "서비스에서 받기를 넘겨받는 중";
+    case "held":
+      return "로그인해 있는 동안은 이 앱이 받고, 로그아웃하면 서비스가 받습니다";
+    case "timedOut":
+      return "서비스가 15초 안에 받기를 넘기지 않았습니다 — 이 앱은 그대로 받습니다";
+    case "serviceMissing":
+      return "서비스가 돌고 있지 않습니다 — 로그아웃 상태에서는 접속되지 않습니다";
+    case "notOwner":
+      return "이 PC의 다른 사용자가 켠 설정입니다 — 이 사용자의 기기와 상관없습니다";
+    case "serverMismatch":
+      return "다른 프로그램이 서비스의 연결 이름을 쓰고 있어 넘겨받지 않았습니다";
+    case "failed":
+      return "서비스에서 받기를 넘겨받지 못했습니다 — 앱 로그에 이유가 있습니다";
+    default: {
+      const never: never = state;
+      return never;
+    }
+  }
+}
+
+function enLogonLeaseState(state: RemoteLogonLeaseState): string | null {
+  switch (state) {
+    case "none":
+      return null;
+    case "starting":
+      return "Taking over receiving from the service";
+    case "held":
+      return "While you are signed in this app receives; after you sign out the service does";
+    case "timedOut":
+      return "The service did not hand over receiving within 15 seconds — this app receives anyway";
+    case "serviceMissing":
+      return "The service is not running — connections are not possible while signed out";
+    case "notOwner":
+      return "Another user of this PC turned this on — it does not involve this user's devices";
+    case "serverMismatch":
+      return "Another program is using the service's connection name, so receiving was not taken over";
+    case "failed":
+      return "Could not take over receiving from the service — the app log has the reason";
+    default: {
+      const never: never = state;
+      return never;
+    }
+  }
+}
+
 const ko = {
   button: "원격",
   buttonTitle: "원격 — 다른 PC의 화면을 보고 조작하거나, 다른 PC가 이 PC에 접속하게 합니다",
@@ -688,6 +741,36 @@ const ko = {
     limitMac: "macOS: 처음 접속을 받을 때 화면 기록·손쉬운 사용 권한을 이 PC 앞에서 허용해야 합니다.",
     limitLinux:
       "Linux: Wayland 세션(GNOME — Ubuntu 기본값)은 처음 접속을 받을 때 이 PC 화면에 뜨는 화면 공유 동의 창에서 원격 조작 허용을 켜고 [공유]를 눌러야 합니다(선택은 기억됩니다). X11(Xorg) 세션은 그 창 없이 받습니다.",
+    logonAccess: "로그아웃 상태에서도 접속",
+    logonAccessTitle:
+      "켜면 이 PC에 아무도 로그인하지 않았을 때(로그아웃 · 재부팅 직후)에도 이 기기가 로그인 화면을 보고 조작할 수 있습니다. 켜거나 다시 맞출 때 관리자 권한 확인(UAC)이 한 번 뜹니다. 이 PC가 절전 중이면 접속되지 않습니다.",
+    logonAccessNeedsAutoApprove: "제어 허용과 승인 없이 바로 접속을 먼저 켜야 켤 수 있습니다",
+    logonAccessMacPending: "macOS의 로그인 창 접속은 준비 중입니다",
+    logonAccessLinux:
+      "Linux에서는 로그인 화면에 접근할 수 없습니다 — 자동 로그인과 화면 잠금을 쓰면 잠금 화면에서 원격으로 풀 수 있습니다(지원 예정)",
+    logonAccessUacTitle: "로그아웃 상태에서도 접속",
+    logonAccessEnableMessage: (name: string) =>
+      `"${name}" 기기가 이 PC에 아무도 로그인하지 않았을 때에도 접속하게 합니다. 이어서 관리자 권한 확인(UAC)과 대상 기기를 보여 주는 확인 창이 뜹니다.`,
+    logonAccessRefreshMessage:
+      "로그아웃 상태 접속 설정을 지금의 기기 목록 · 릴레이에 맞춥니다. 이어서 관리자 권한 확인(UAC)과 대상 기기를 보여 주는 확인 창이 뜹니다.",
+    logonAccessContinue: "계속",
+    logonAccessDisableTitle: "로그아웃 상태 접속 서비스 지우기",
+    logonAccessDisableMessage:
+      "로그아웃 상태에서 접속할 기기가 더 없습니다. 이 PC에서 그 서비스도 지울까요? 관리자 권한 확인(UAC)이 뜹니다. 지우지 않아도 어떤 기기도 로그아웃 상태에서는 접속할 수 없습니다.",
+    logonAccessDisableConfirm: "서비스 지우기",
+    logonLeaseState: koLogonLeaseState,
+    logonNotice: {
+      serviceMissing: "로그아웃 상태에서 접속할 기기를 켜 두었지만 서비스가 설치돼 있지 않습니다.",
+      startDisabled: "업데이트 설치가 끝까지 가지 못해 로그아웃 상태 접속 서비스가 꺼진 채 남았습니다.",
+      copyMissing: "로그아웃 상태 접속 설정이 비어 있습니다(받기를 껐거나 설정이 지워졌습니다).",
+      keyChanged: "이 PC의 원격 키가 바뀌어 로그아웃 상태 접속을 껐습니다.",
+      copyStale: "로그아웃 상태 접속 설정이 지금의 기기 목록 · 릴레이와 다릅니다.",
+    } satisfies Record<Exclude<RemoteLogonServiceNotice, "none">, string>,
+    logonNoticeAction: {
+      enable: "다시 켜기",
+      refresh: "다시 맞추기",
+      disable: "끄기",
+    } satisfies Record<RemoteLogonAccessAction, string>,
   },
   addDevice: {
     title: "기기 추가",
@@ -846,6 +929,9 @@ const ko = {
     autoReconnectIn: (seconds: number, attempt: number) => `연결이 끊겼습니다 — ${seconds}초 뒤 다시 접속합니다 (${attempt}번째)`,
     autoReconnectNow: (attempt: number) => `다시 접속하는 중… (${attempt}번째)`,
     autoReconnectCancel: "취소",
+    handoverReconnecting: (attempt: number) => `원격 PC 사용자 앱으로 넘겨받는 중… (${attempt}번째 접속 시도)`,
+    handoverGaveUp: "원격 PC 사용자 앱으로 넘겨받지 못했습니다 — 2분 안에 이어지지 않았거나 원격 PC가 접속을 거절했습니다.",
+    handingOverOverlay: "원격 PC가 사용자 데스크톱으로 넘겨받는 중…",
     close: "닫기",
     tabsLabel: "원격 접속 탭",
     closeTab: "탭 닫기",
@@ -989,6 +1075,36 @@ export const remoteText = defineText(ko, {
         "macOS: the first time you receive a connection, Screen Recording and Accessibility permissions must be granted at this PC.",
       limitLinux:
         "Linux: in a Wayland session (GNOME — the Ubuntu default) the first connection opens a screen sharing dialog on this PC — turn on \"Allow Remote Interaction\" there and press Share (the choice is remembered). An X11 (Xorg) session receives without that dialog.",
+      logonAccess: "Access while signed out",
+      logonAccessTitle:
+        "When on, this device can see and control the sign-in screen even when no one is signed in to this PC (after signing out or restarting). Turning it on or re-applying shows an administrator prompt (UAC) once. This PC cannot be reached while asleep.",
+      logonAccessNeedsAutoApprove: "Turn on Allow control and Connect without approval first",
+      logonAccessMacPending: "Access to the macOS login window is in preparation",
+      logonAccessLinux:
+        "Linux does not allow access to the sign-in screen — with automatic login and screen locking, the lock screen can be unlocked remotely (planned)",
+      logonAccessUacTitle: "Access while signed out",
+      logonAccessEnableMessage: (name) =>
+        `Lets the device "${name}" connect even when no one is signed in to this PC. An administrator prompt (UAC) and a confirmation listing the devices follow.`,
+      logonAccessRefreshMessage:
+        "Brings the access-while-signed-out setting in line with the current devices and relay. An administrator prompt (UAC) and a confirmation listing the devices follow.",
+      logonAccessContinue: "Continue",
+      logonAccessDisableTitle: "Remove the access-while-signed-out service",
+      logonAccessDisableMessage:
+        "No device is left that may connect while signed out. Remove that service from this PC too? An administrator prompt (UAC) follows. Even if you keep it, no device can connect while signed out.",
+      logonAccessDisableConfirm: "Remove service",
+      logonLeaseState: enLogonLeaseState,
+      logonNotice: {
+        serviceMissing: "Devices are set to connect while signed out, but the service is not installed.",
+        startDisabled: "An update did not finish installing, so the access-while-signed-out service was left turned off.",
+        copyMissing: "The access-while-signed-out setting is empty (receiving was turned off or the setting was removed).",
+        keyChanged: "This PC's remote key changed, so access while signed out was turned off.",
+        copyStale: "The access-while-signed-out setting differs from the current devices and relay.",
+      },
+      logonNoticeAction: {
+        enable: "Turn on again",
+        refresh: "Re-apply",
+        disable: "Turn off",
+      },
     },
     addDevice: {
       title: "Add device",
@@ -1146,6 +1262,9 @@ export const remoteText = defineText(ko, {
       autoReconnectIn: (seconds, attempt) => `Connection lost — reconnecting in ${seconds}s (attempt ${attempt})`,
       autoReconnectNow: (attempt) => `Reconnecting… (attempt ${attempt})`,
       autoReconnectCancel: "Cancel",
+      handoverReconnecting: (attempt) => `Handing over to the user's app on the remote PC… (connection attempt ${attempt})`,
+      handoverGaveUp: "Could not hand over to the user's app on the remote PC — it did not resume within 2 minutes or the remote PC refused the connection.",
+      handingOverOverlay: "The remote PC is handing over to the user's desktop…",
       close: "Close",
       tabsLabel: "Remote sessions",
       closeTab: "Close tab",

@@ -19,6 +19,7 @@
 
 use gpv_remote_core::host_address::decode_endpoint_id;
 use gpv_remote_core::host_config_file::HostConfigFile;
+use gpv_remote_core::host_control_messages::RemoteHostPeer;
 use gpv_remote_core::local_frame::{AGENT_LOGON_SERVICE_ARG, LOGON_SERVICE_NAME};
 use gpv_remote_core::logon_store_config::{logon_store_peer, LogonStoreConfig};
 use serde::{Deserialize, Serialize};
@@ -189,8 +190,18 @@ pub(crate) fn remote_logon_access_exit_result(code: i64) -> Result<(), IpcError>
     }
 }
 
-/// 사본에 들어가는 기기 — 사용자가 기기마다 켠 것(§3.3 `logonAccess`). 켤 수 있는 조건(자동 승인 · 제어 허용)이 풀린 기기는 `logonAccess` 가
-/// 남아 있어도 넣지 않는다.
+/// 사본 · 임대 스냅숏(remote_logon_lease.rs)에 드는 기기 — 사용자가 기기마다 켠 것(§3.3 `logonAccess`). 켤 수 있는 조건(자동 승인 · 제어
+/// 허용)이 풀린 기기는 `logonAccess` 가 남아 있어도 넣지 않는다.
+pub(crate) fn remote_logon_peer_qualifies(peer: &RemoteHostPeer) -> bool {
+    peer.logon_access && peer.auto_approve && peer.allow_control
+}
+
+/// 호스트 net 이 알려 준 주소 → 서비스 사본의 `endpointId` 모양. 메인 exe 는 키에서 공개키를 계산하지 못해 이 길뿐이다.
+pub(crate) fn endpoint_id_of_host_address(address: Option<&str>) -> Option<String> {
+    let decoded = gpv_remote_core::host_address::decode_host_address(address?).ok()?;
+    Some(gpv_remote_core::host_address::encode_endpoint_id(&decoded.endpoint_id))
+}
+
 pub(crate) fn remote_logon_store_config_from_host(host: &HostConfigFile, owner_sid: &str, endpoint_id: &str, enabled_at_utc: String) -> LogonStoreConfig {
     LogonStoreConfig {
         owner_sid: owner_sid.to_string(),
@@ -198,7 +209,7 @@ pub(crate) fn remote_logon_store_config_from_host(host: &HostConfigFile, owner_s
         peers: host
             .peers
             .iter()
-            .filter(|record| record.peer.logon_access && record.peer.auto_approve && record.peer.allow_control)
+            .filter(|record| remote_logon_peer_qualifies(&record.peer))
             .map(|record| logon_store_peer(&record.peer.viewer_id, &record.peer.name))
             .collect(),
         endpoint_id: endpoint_id.to_string(),
@@ -302,21 +313,27 @@ async fn set_remote_logon_access_windows(app: tauri::AppHandle, action: RemoteLo
         RemoteLogonAccessAction::Disable => None,
         RemoteLogonAccessAction::Enable | RemoteLogonAccessAction::Refresh => {
             // 호스트 net 왕복은 최대 20초를 기다린다 — 비동기 실행기를 잡지 않게
-            let address = tokio::task::spawn_blocking(move || crate::commands::remote_host_address(app))
+            let address_app = app.clone();
+            let address = tokio::task::spawn_blocking(move || crate::commands::remote_host_address(address_app))
                 .await
                 .map_err(|e| IpcError::new(ErrorCode::Io, text::remote_logon_access_status_failed(&e)))??;
-            let decoded = address
-                .address
-                .as_deref()
-                .and_then(|address| gpv_remote_core::host_address::decode_host_address(address).ok())
-                .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text::remote_logon_access_address_unknown()))?;
-            Some(gpv_remote_core::host_address::encode_endpoint_id(&decoded.endpoint_id))
+            Some(endpoint_id_of_host_address(address.address.as_deref()).ok_or_else(|| IpcError::new(ErrorCode::NotFound, text::remote_logon_access_address_unknown()))?)
         }
     };
     let owner = endpoint_id.as_deref().map(|endpoint_id| (std::process::id(), endpoint_id, crate::i18n::lang()));
     // 첫 인자(깃발)는 ElevatedProgram 이 아니라 여기서 붙인다 — 승격 단계가 args_os().nth(1) 로 깃발을 본다
     let code = run_elevated_for_exit_code(ElevatedProgram::RemoteLogonAccess, &remote_logon_access_args(action, owner)).await?;
-    remote_logon_access_exit_result(i64::from(code))
+    remote_logon_access_exit_result(i64::from(code))?;
+    // 켠 뒤에는 지금 떠 있는 net 도 임대를 쥔다 — 안 그러면 앱을 다시 켤 때까지 인계 · 어긋남 표시가 없다(§4.4). 끄면 서비스가 사라졌으니 놓는다
+    match action {
+        RemoteLogonAccessAction::Disable => crate::remote_host_link::release_logon_lease(),
+        RemoteLogonAccessAction::Enable | RemoteLogonAccessAction::Refresh => {
+            tokio::task::spawn_blocking(move || crate::remote_host_link::adopt_logon_lease_for_running_host_net(&app))
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Io, text::remote_logon_access_status_failed(&e)))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

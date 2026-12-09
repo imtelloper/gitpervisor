@@ -3743,9 +3743,10 @@ export const ipc = {
   remoteHostPeers: () => call<RemoteHostPeer[]>("remote_host_peers"),
   remoteHostPeerAdd: (viewerId: string, name: string, allowControl: boolean) =>
     callMutating<RemoteHostPeer>("remote_host_peer_add", { viewerId, name, allowControl }),
-  // autoApprove 는 allowControl 이 false 면 백엔드가 false 로 저장한다.
-  remoteHostPeerUpdate: (viewerId: string, name: string, allowControl: boolean, autoApprove: boolean) =>
-    callMutating<RemoteHostPeer>("remote_host_peer_update", { viewerId, name, allowControl, autoApprove }),
+  // autoApprove 는 allowControl 이 false 면 백엔드가 false 로 저장한다. logonAccess: 빼면 그대로 — 켜도 autoApprove 가 꺼져 있으면 false 로
+  // 저장되고, 효력은 이어서 부르는 remoteLogonAccessSet(enable|refresh) 뒤다. 꺼지면 백엔드가 서비스 사본에서도 뺀다.
+  remoteHostPeerUpdate: (viewerId: string, name: string, allowControl: boolean, autoApprove: boolean, logonAccess?: boolean) =>
+    callMutating<RemoteHostPeer>("remote_host_peer_update", { viewerId, name, allowControl, autoApprove, logonAccess }),
   remoteHostPeerRemove: (viewerId: string) =>
     callMutating<void>("remote_host_peer_remove", { viewerId }),
   // remember: 제어 승인과 같은 요청에서 그 기기에 autoApprove 를 켠다(따로 보내면 막 시작한 세션 때문에 busy).
@@ -3767,6 +3768,8 @@ export const ipc = {
   // UAC 한 번 + 승격 단계의 확인 창. 확인 창에서 취소하면 CANCELLED. 끝날 때까지(최대 10분) 기다린다.
   remoteLogonAccessSet: (action: RemoteLogonAccessAction) =>
     callMutating<void>("remote_logon_access_set", { action }, 600_000),
+  // 지금 호스트 net 이 쥔 서비스 임대와 서비스 사본의 어긋남(remote_logon_lease.rs). 설정 줄이 다시 묻는다 — 재시도는 다음 주기가 한다.
+  remoteHostLogonLease: () => call<RemoteLogonLeaseForUi>("remote_host_logon_lease", {}, { attempts: 1 }),
 
   // ---- 프로젝트(작업 관리, commands/pm.rs — DOCS/project-tasks-design.md §7) ----
   // 저장은 <data_root>/pm/projects/<id>.json. 변경 커맨드는 고친 뒤의 프로젝트 전체를 돌려준다 — 캐시를 그걸로 갈아 끼운다.
@@ -4434,6 +4437,27 @@ export interface RemoteLogonAccessStatus {
   /** 업데이트 설치가 끝까지 못 가 서비스가 DISABLED 로 남음 — "다시 켜기"(refresh)를 보인다. */
   startDisabled: boolean;
   storePresent: boolean;
+}
+/** Rust `RemoteLogonLeaseState` — 호스트 net 을 띄우기 전에 서비스에서 받은 임대(설계서 §4.4). */
+export type RemoteLogonLeaseState =
+  | "none"
+  | "starting"
+  | "held"
+  | "timedOut"
+  | "serviceMissing"
+  | "notOwner"
+  | "serverMismatch"
+  | "failed";
+/** 서비스 사본이 지금 설정과 다른 곳. 키가 다르면 백엔드가 이미 사본을 껐다 — 릴레이 · 빠진 기기는 [다시 맞추기](refresh) 몫. */
+export interface RemoteLogonCopyDrift {
+  endpointDiffers: boolean;
+  relayDiffers: boolean;
+  missingPeers: string[];
+}
+/** `remote_host_logon_lease`. copyDrift 는 임대를 쥐었을 때만 있다. */
+export interface RemoteLogonLeaseForUi {
+  state: RemoteLogonLeaseState;
+  copyDrift: RemoteLogonCopyDrift | null;
 }
 
 /** `remote_host_file_audit_tail` 의 동작 — Rust `FileAuditOp`(core/file_audit_lines.rs). 새 판의 net 이 적은 모르는 동작은 "unknown". */

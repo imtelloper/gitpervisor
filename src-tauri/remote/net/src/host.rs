@@ -387,18 +387,21 @@ impl HostPolicy {
                 let audit = vec![RemoteAuditEvent::PeerAdded { name: peer.name.clone(), viewer_id: peer.viewer_id.clone(), allow_control: peer.allow_control }];
                 Ok(change(config, audit, HostControlReply::Peer { peer }))
             }
-            HostControlRequest::PeerUpdate { viewer_id, name, allow_control, auto_approve } => {
+            HostControlRequest::PeerUpdate { viewer_id, name, allow_control, auto_approve, logon_access } => {
                 let index = self.peer_index_of_viewer_id(viewer_id)?;
                 let record = &mut config.peers[index];
                 // 바로 접속은 제어 허용 위에서만 뜻이 있다 — 제어를 끄면 같이 꺼진다
                 let auto_approve = *auto_approve && *allow_control;
-                busy_if_locked((*allow_control && !record.peer.allow_control) || (auto_approve && !record.peer.auto_approve))?;
+                let logon_access = bind_logon_access_to_auto_approve(logon_access.unwrap_or(record.peer.logon_access), *allow_control, auto_approve);
+                busy_if_locked(
+                    (*allow_control && !record.peer.allow_control) || (auto_approve && !record.peer.auto_approve) || (logon_access && !record.peer.logon_access),
+                )?;
                 let revokes_control = record.peer.allow_control && !*allow_control;
                 record.peer.name = host_peer_name(name, &record.peer.viewer_id);
                 record.peer.allow_control = *allow_control;
                 // 끄는 것은 다음 접속부터다 — 진행 중인 세션은 승인받은 그대로 둔다
                 record.peer.auto_approve = auto_approve;
-                record.peer.logon_access = bind_logon_access_to_auto_approve(record.peer.logon_access, *allow_control, auto_approve);
+                record.peer.logon_access = logon_access;
                 let peer = record.peer.clone();
                 // 제어를 거둔 기기가 지금 제어 중이면 그 세션은 끊는다 — 다시 붙으면 보기만 승인할 수 있다
                 let in_control_session = self.session.as_ref().is_some_and(|live| live.info.viewer_id == peer.viewer_id && live.info.permission == RemotePermission::Control);
@@ -854,8 +857,8 @@ mod tests {
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec!["https://other.example.com".into()]) } },
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) } },
             HostControlRequest::PeerAdd { viewer_id: encode_viewer_id(&STRANGER), name: "new".into(), allow_control: false },
-            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true, auto_approve: false },
-            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true, auto_approve: false, logon_access: None },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: None },
         ]
     }
 
@@ -864,10 +867,10 @@ mod tests {
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } },
             // 이미 켜져 있고 릴레이도 그대로 — 바뀌는 것이 없다
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: Some(vec!["https://relay.example.com".into()]) } },
-            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "renamed".into(), allow_control: false, auto_approve: false },
-            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "renamed".into(), allow_control: false, auto_approve: false },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "renamed".into(), allow_control: false, auto_approve: false, logon_access: None },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "renamed".into(), allow_control: false, auto_approve: false, logon_access: None },
             // 제어를 끄는 수정에 실린 바로 접속은 켜지지 않는다 — 올리는 변경이 아니다
-            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: false, auto_approve: true },
+            HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: false, auto_approve: true, logon_access: None },
             HostControlRequest::PeerRemove { viewer_id: encode_viewer_id(&DESK) },
             HostControlRequest::PeerRemove { viewer_id: encode_viewer_id(&LAPTOP) },
         ]
@@ -1010,7 +1013,7 @@ mod tests {
         let unnamed = plan(&policy, HostControlRequest::PeerAdd { viewer_id: encode_viewer_id(&STRANGER), name: " \n".into(), allow_control: false }).unwrap();
         assert_eq!(unnamed.config.peers[2].peer.name, encode_viewer_id(&STRANGER)[8 + 43 - 12..]);
 
-        assert_eq!(failure(&policy, HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&STRANGER), name: "x".into(), allow_control: false, auto_approve: false }).code, HostControlFailureCode::NotFound);
+        assert_eq!(failure(&policy, HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&STRANGER), name: "x".into(), allow_control: false, auto_approve: false, logon_access: None }).code, HostControlFailureCode::NotFound);
         assert_eq!(failure(&policy, HostControlRequest::PeerRemove { viewer_id: "garbage".into() }).code, HostControlFailureCode::NotFound);
         assert_eq!(failure(&policy, HostControlRequest::Status).code, HostControlFailureCode::Unsupported);
 
@@ -1020,9 +1023,9 @@ mod tests {
         let removed = plan(&policy, HostControlRequest::PeerRemove { viewer_id: desk_id.clone() }).unwrap();
         assert_eq!(removed.disconnects, Some((desk_id.clone(), RemoteSessionEndReason::PeerRemoved)));
         assert_eq!(removed.audit, vec![RemoteAuditEvent::PeerRemoved { name: "desk".into(), viewer_id: desk_id.clone() }]);
-        let revoked = plan(&policy, HostControlRequest::PeerUpdate { viewer_id: desk_id.clone(), name: "desk".into(), allow_control: false, auto_approve: false }).unwrap();
+        let revoked = plan(&policy, HostControlRequest::PeerUpdate { viewer_id: desk_id.clone(), name: "desk".into(), allow_control: false, auto_approve: false, logon_access: None }).unwrap();
         assert_eq!(revoked.disconnects, Some((desk_id.clone(), RemoteSessionEndReason::HostStopped)));
-        let renamed = plan(&policy, HostControlRequest::PeerUpdate { viewer_id: desk_id, name: "desk 2".into(), allow_control: true, auto_approve: false }).unwrap();
+        let renamed = plan(&policy, HostControlRequest::PeerUpdate { viewer_id: desk_id, name: "desk 2".into(), allow_control: true, auto_approve: false, logon_access: None }).unwrap();
         assert_eq!(renamed.disconnects, None);
         // 계획만으로는 아무것도 바뀌지 않는다
         assert_eq!(policy.config().peers.len(), 2);
@@ -1033,7 +1036,7 @@ mod tests {
     }
 
     fn set_desk_auto_approve(policy: &mut HostPolicy, allow_control: bool, auto_approve: bool, now_ms: u64) -> HostPlannedChange {
-        let request = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control, auto_approve };
+        let request = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control, auto_approve, logon_access: None };
         let plan = policy.plan_config_request(&request, now_ms).unwrap();
         policy.commit_config(plan.config.clone());
         plan
@@ -1087,6 +1090,35 @@ mod tests {
     }
 
     #[test]
+    fn logon_access_is_turned_on_only_above_auto_approve_and_is_an_elevating_change() {
+        let logon_access_of = |policy: &HostPolicy| policy.config().peers[policy.config().peer_index_of_key(&DESK).unwrap()].peer.logon_access;
+        let update = |allow_control: bool, auto_approve: bool, logon_access: Option<bool>| HostControlRequest::PeerUpdate {
+            viewer_id: encode_viewer_id(&DESK),
+            name: "desk".into(),
+            allow_control,
+            auto_approve,
+            logon_access,
+        };
+        let mut policy = policy_with_two_peers();
+        // 바로 접속이 꺼진 기기는 켜도 거짓으로 저장된다
+        let plan = policy.plan_config_request(&update(true, false, Some(true)), T0).unwrap();
+        assert!(!plan.config.peers[0].peer.logon_access);
+        let plan = policy.plan_config_request(&update(true, true, Some(true)), T0).unwrap();
+        assert!(plan.config.peers[0].peer.logon_access);
+        policy.commit_config(plan.config);
+        // None 은 그대로 둔다 — 이름 바꾸기가 스위치를 건드리지 않는다
+        let plan = policy.plan_config_request(&update(true, true, None), T0 + 1).unwrap();
+        policy.commit_config(plan.config);
+        assert!(logon_access_of(&policy));
+        // 세션 중에는 켜기만 막히고 끄기는 된다
+        let HostHelloOutcome::AutoGranted(_) = policy.on_hello(1, &DESK, RemotePermission::Control, T0 + 2) else { panic!("바로 접속 기기는 승인 없이 선다") };
+        let plan = policy.plan_config_request(&update(true, true, Some(false)), T0 + 3).unwrap();
+        policy.commit_config(plan.config);
+        assert!(!logon_access_of(&policy));
+        assert_eq!(policy.plan_config_request(&update(true, true, Some(true)), T0 + 4).unwrap_err().code, HostControlFailureCode::Busy);
+    }
+
+    #[test]
     fn auto_approve_still_passes_the_refusal_rules_first() {
         let mut policy = policy_with_two_peers();
         set_desk_auto_approve(&mut policy, true, true, T0);
@@ -1134,7 +1166,7 @@ mod tests {
         assert_eq!(session.permission, RemotePermission::Control);
         assert!(remembered && auto_approve_of(&policy, &DESK));
         // 따로 보낸 PeerUpdate 였다면 이 세션 때문에 Busy 였다
-        let separate = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true, auto_approve: true };
+        let separate = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true, auto_approve: true, logon_access: None };
         assert_eq!(policy.plan_config_request(&separate, T0 + 5).unwrap_err().code, HostControlFailureCode::Busy);
         policy.on_connection_gone(3, T0 + 6);
 
@@ -1163,7 +1195,7 @@ mod tests {
         assert_eq!(off.disconnects, None);
         assert_eq!(policy.session(), Some(&session));
         // 다시 켜는 것은 올리는 변경이라 세션 중에는 Busy
-        let on = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true };
+        let on = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: None };
         assert_eq!(policy.plan_config_request(&on, after_wait + 2).unwrap_err().code, HostControlFailureCode::Busy);
         policy.on_connection_gone(2, after_wait + 3);
         assert!(matches!(policy.on_hello(3, &DESK, RemotePermission::Control, after_wait + 4), HostHelloOutcome::AskGui(_)));

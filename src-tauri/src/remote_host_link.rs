@@ -12,10 +12,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gpv_remote_core::file_audit_lines::{file_audit_tail, FileAuditEntry, FILE_AUDIT_FILE_NAME};
+use gpv_remote_core::host_config_file::HostConfigFile;
 use gpv_remote_core::host_control_messages::{
     GuiToHostNetMessage, HostControlFailure, HostControlFailureCode, HostControlReply, HostControlRequest, HostNetToGuiMessage, RemoteHostAddress,
     RemoteHostApprovalRequest, RemoteHostConfig, DEFAULT_HOST_RELAY_URLS, RemoteHostListenFailure, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
@@ -29,7 +30,8 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{ErrorCode, IpcError};
-use crate::i18n::{text_git_net, text_remote};
+use crate::i18n::{text_git_net, text_remote, text_remote_logon};
+use crate::remote_logon_lease::{LogonLease, RemoteLogonLeaseState};
 
 const REMOTE_NET_BIN: &str = "gitpervisor-remote-net";
 const REMOTE_AGENT_BIN: &str = "gitpervisor-remote-agent";
@@ -259,6 +261,8 @@ struct HostNetChild {
     stdin: ChildStdin,
     reply_waiters: Arc<Mutex<HostNetReplyWaiters>>,
     started: Instant,
+    /// 로그온 화면 서비스의 임대(remote-logon-screen §4.4) — 연결이 곧 임대라 net 과 같이 놓인다.
+    logon_lease: LogonLease,
 }
 
 struct HostNetLink {
@@ -269,11 +273,24 @@ struct HostNetLink {
     shut_down: bool,
     /// net 이 승격된 토큰이라 거부했다 — net 은 이 앱의 토큰을 물려받고, 그 토큰은 앱이 사는 동안 바뀌지 않는다. 다시 띄우지 않는다.
     elevated_token_refused: bool,
+    /// 한 스레드가 락 밖에서 로그온 화면 서비스의 임대를 받는 중이다(remote-logon-screen §4.4 검토 12) — 그동안 net 을 띄우지 않고,
+    /// 상태 조회는 "시작 중"으로 답하며, 다른 요청은 `HOST_NET_LOGON_LEASE_SETTLED` 를 기다린다.
+    logon_lease_starting: bool,
+    /// 받아 온 임대 — 다음에 띄우는 net 이 가져간다.
+    pending_logon_lease: Option<LogonLease>,
 }
 
 /// 호스트 net 은 앱당 하나다(수신 세션이 동시에 하나 — §5.3).
-static HOST_NET_LINK: Mutex<HostNetLink> =
-    Mutex::new(HostNetLink { child: None, quick_failures: 0, last_failure: None, shut_down: false, elevated_token_refused: false });
+static HOST_NET_LINK: Mutex<HostNetLink> = Mutex::new(HostNetLink {
+    child: None,
+    quick_failures: 0,
+    last_failure: None,
+    shut_down: false,
+    elevated_token_refused: false,
+    logon_lease_starting: false,
+    pending_logon_lease: None,
+});
+static HOST_NET_LOGON_LEASE_SETTLED: Condvar = Condvar::new();
 
 /// 시작하다 실패한 net 이 왜 끝났는지. 승격 거부는 `Version` 을 쓰기 전에 끝나서 GUI 에는 "보내지 못했다" · "응답 전에
 /// 끝났다"로만 보인다 — 사유를 아는 것은 종료 코드뿐이다(사유 문장은 net 의 stderr → 앱 로그에만 간다).
@@ -345,6 +362,42 @@ fn reap_dead_host_net(link: &mut HostNetLink) {
     note_host_net_failure(link, lived);
 }
 
+/// 링크 락을 쥔 채 돌려준다. net 을 새로 띄울 차례면 **락을 놓고** 로그온 화면 서비스의 임대를 받아 `pending_logon_lease` 에 둔다 —
+/// 임대는 최대 15초를 기다리는데(§4.4), 락 안에서 기다리면 설정 화면의 2초 상태 조회까지 줄을 선다(검토 12). 다른 스레드가 받는 중이면
+/// `wait_limit` 까지 기다린다.
+fn lock_host_net_link_with_logon_lease(app: &AppHandle, wait_limit: Duration) -> Result<MutexGuard<'static, HostNetLink>, IpcError> {
+    let deadline = Instant::now() + wait_limit;
+    let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        reap_dead_host_net(&mut link);
+        let would_start = !link.shut_down
+            && !link.elevated_token_refused
+            && host_net_restart_allowed(link.quick_failures, link.last_failure.map(|at| at.elapsed()));
+        if link.child.is_some() || link.pending_logon_lease.is_some() || !would_start {
+            return Ok(link);
+        }
+        if !link.logon_lease_starting {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(IpcError::new(ErrorCode::Timeout, text_remote_logon::remote_logon_lease_starting()));
+        }
+        link = HOST_NET_LOGON_LEASE_SETTLED.wait_timeout(link, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    link.logon_lease_starting = true;
+    drop(link);
+    let logon_lease = crate::remote_logon_lease::acquire_logon_lease(app);
+    let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    link.logon_lease_starting = false;
+    // 종료 정리가 그사이 지나갔으면 net 을 띄우지 않으니 임대도 쥐지 않는다
+    if !link.shut_down {
+        link.pending_logon_lease = Some(logon_lease);
+    }
+    HOST_NET_LOGON_LEASE_SETTLED.notify_all();
+    Ok(link)
+}
+
 fn ensure_host_net_child<'a>(link: &'a mut HostNetLink, app: &AppHandle) -> Result<&'a mut HostNetChild, IpcError> {
     if link.shut_down {
         return Err(IpcError::new(ErrorCode::Cancelled, text_remote::remote_app_shutting_down()));
@@ -362,10 +415,19 @@ fn ensure_host_net_child<'a>(link: &'a mut HostNetLink, app: &AppHandle) -> Resu
                     text_remote::remote_host_net_keeps_failing(link.quick_failures, HOST_NET_RETRY_COOLDOWN.as_secs()),
                 ));
             }
+            // 받아 둔 임대는 이 시도가 가져간다 — 띄우지 못하면 같이 놓는다(net 없이 쥐고 있으면 서비스가 받지 못한다)
+            let logon_lease = link.pending_logon_lease.take().unwrap_or_else(LogonLease::none);
             // 여기서 실패하면 띄운 것이 없다(실행 파일 없음 등) — "연달아 실패"로 세면 세 번째부터 진짜 사유가 가려진다
             let command = host_net_command(app)?;
-            match start_host_net_child(app, command) {
-                Ok(child) => child,
+            match start_host_net_child(app, command, logon_lease.clone()) {
+                Ok(child) => {
+                    if logon_lease.grant.is_some() || logon_lease.connection_for_requests().is_some() {
+                        let app = app.clone();
+                        // 링크 락을 쥔 채 부른다 — 호스트 net 에 요청을 보내는 일은 따로 돈다
+                        std::thread::spawn(move || crate::remote_logon_lease::after_host_net_started_with_lease(app, logon_lease));
+                    }
+                    child
+                }
                 Err(HostNetStartFailure::ElevatedToken) => {
                     link.elevated_token_refused = true;
                     return Err(host_net_elevated_token_error());
@@ -412,7 +474,7 @@ fn reap_exiting_host_net(process: &mut Child) -> Option<i32> {
 }
 
 /// 띄우고 `Version` 을 맞춰 본다. 여기서의 실패는 "띄웠는데 못 쓴다"라 연달아 실패로 센다(승격 거부만 빼고).
-fn start_host_net_child(app: &AppHandle, mut command: Command) -> Result<HostNetChild, HostNetStartFailure> {
+fn start_host_net_child(app: &AppHandle, mut command: Command, logon_lease: LogonLease) -> Result<HostNetChild, HostNetStartFailure> {
     let spawn_failed = |program: &std::ffi::OsStr, e: &dyn std::fmt::Display| {
         HostNetStartFailure::Failed(IpcError::new(ErrorCode::Io, text_remote::remote_host_net_spawn_failed(&Path::new(program).display(), e)))
     };
@@ -442,7 +504,7 @@ fn start_host_net_child(app: &AppHandle, mut command: Command) -> Result<HostNet
     let refused = match version_rx.recv_timeout(HOST_NET_HANDSHAKE_TIMEOUT) {
         Ok(Ok(())) => {
             log::info!("[remote] host net started (pid {})", process.id());
-            return Ok(HostNetChild { process, stdin, reply_waiters, started: Instant::now() });
+            return Ok(HostNetChild { process, stdin, reply_waiters, started: Instant::now(), logon_lease });
         }
         Ok(Err(LocalFrameError::VersionMismatch { theirs, ours })) => {
             IpcError::new(ErrorCode::Unsupported, text_remote::remote_host_net_version_mismatch(&theirs, &ours))
@@ -752,6 +814,8 @@ fn host_net_request_over_link(app: &AppHandle, request: HostControlRequest) -> R
                 return Ok(Ok(reply));
             }
         }
+        drop(link);
+        let mut link = lock_host_net_link_with_logon_lease(app, reply_timeout)?;
         let child = ensure_host_net_child(&mut link, app)?;
         let (request_id, reply_rx) = child.reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).register().ok_or_else(exited)?;
         let sent = encode_local_json_frame(&GuiToHostNetMessage { id: request_id, request })
@@ -796,11 +860,88 @@ pub(crate) fn start_if_enabled(app: &AppHandle) {
         if host_net_state_dir(&app).ok().and_then(|dir| std::fs::read_to_string(dir.join(HOST_CONFIG_FILE_NAME)).ok()).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).and_then(|config| config.get("enabled").and_then(serde_json::Value::as_bool)) == Some(true) {
             crate::remote_host_permissions_macos::ask_for_missing_remote_host_permissions();
         }
-        let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = ensure_host_net_child(&mut link, &app) {
+        let started = lock_host_net_link_with_logon_lease(&app, crate::remote_logon_lease::LOGON_LEASE_GRANT_TIMEOUT + HOST_NET_HANDSHAKE_TIMEOUT)
+            .and_then(|mut link| ensure_host_net_child(&mut link, &app).map(|_| ()));
+        if let Err(e) = started {
             log::warn!("[remote] host net not started: {e}");
         }
     });
+}
+
+/// 지금 net 이 쥔 임대(받는 중이면 "시작 중"). 조회 · 회수 전파가 이 사본의 연결로 서비스에 묻는다 — 링크 락은 곧바로 놓는다.
+pub(crate) fn host_net_logon_lease() -> LogonLease {
+    let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    reap_dead_host_net(&mut link);
+    if link.logon_lease_starting {
+        return LogonLease { state: RemoteLogonLeaseState::Starting, ..LogonLease::none() };
+    }
+    link.child.as_ref().map(|child| child.logon_lease.clone()).unwrap_or_else(LogonLease::none)
+}
+
+/// 로그온 접속을 켠 뒤(승격 enable · refresh): 이미 떠 있는 net 도 임대를 쥔다 — 그렇지 않으면 앱을 다시 켤 때까지 인계 · 회수 · 어긋남
+/// 표시가 쥔 연결 없이 돈다. 서비스는 사용자가 로그인해 있으면 받지 않고 있으니 곧바로 `Granted` 를 준다.
+pub(crate) fn adopt_logon_lease_for_running_host_net(app: &AppHandle) {
+    let started = {
+        let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+        reap_dead_host_net(&mut link);
+        match &link.child {
+            // 연결을 쥔 임대가 있으면 그대로 둔다 — 파이프 인스턴스가 하나라 새로 열어도 바쁨으로 끝난다
+            Some(child) if child.logon_lease.connection.is_none() => child.started,
+            _ => return,
+        }
+    };
+    let logon_lease = crate::remote_logon_lease::acquire_logon_lease(app);
+    let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    match link.child.as_mut() {
+        Some(child) if child.started == started => child.logon_lease = logon_lease.clone(),
+        // 그사이 net 이 바뀌었다 — 새 net 은 자기 임대를 받았다
+        _ => return,
+    }
+    drop(link);
+    crate::remote_logon_lease::after_host_net_started_with_lease(app.clone(), logon_lease);
+}
+
+/// 로그온 접속을 끈 뒤(승격 disable): 서비스가 사라졌으니 쥔 임대를 놓는다.
+pub(crate) fn release_logon_lease() {
+    let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(child) = link.child.as_mut() {
+        child.logon_lease = LogonLease::none();
+    }
+    link.pending_logon_lease = None;
+}
+
+/// 사용자 `host.json`(net 이 원자적으로 바꿔 쓴다). 없으면 기본값 — 켠 적이 없다.
+pub(crate) fn read_host_config_file(app: &AppHandle) -> Result<HostConfigFile, String> {
+    let path = host_net_state_dir(app).map_err(|e| e.message)?.join(HOST_CONFIG_FILE_NAME);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostConfigFile::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// 임대를 받는 동안의 상태 조회 — net 에 묻지 않고 host.json 만 읽어 곧바로 답한다(§4.4 "시작 중"). 받는 중이 아니면 None.
+pub(crate) fn host_status_while_logon_lease_starting(app: &AppHandle) -> Result<Option<RemoteHostStatusForUi>, IpcError> {
+    if !HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner()).logon_lease_starting {
+        return Ok(None);
+    }
+    let enabled = read_host_config_file(app).map(|config| config.enabled).unwrap_or_else(|e| {
+        // net 도 이 파일로는 받지 않는다(stateStoreUnusable) — 꺼짐으로 보이는 것이 사실이다
+        log::warn!("[remote] host status while starting: {e}");
+        false
+    });
+    Ok(Some(RemoteHostStatusForUi {
+        status: RemoteHostStatus {
+            enabled,
+            listening: false,
+            relay: RemoteRelayState::NotConfigured,
+            public_address_known: false,
+            session: None,
+            pending_approval: None,
+            error: Some(text_remote_logon::remote_logon_lease_starting().to_string()),
+        },
+        unavailable_reason: None,
+    }))
 }
 
 /// 앱 종료 정리의 `remote` 단계(§11.4): stdin 을 닫아 정상 종료를 청하고, 기한까지 기다린 뒤 남으면 kill 한다.
@@ -809,6 +950,7 @@ pub(crate) fn host_net_shutdown() {
     let child = {
         let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
         link.shut_down = true;
+        link.pending_logon_lease = None;
         link.child.take()
     };
     let Some(HostNetChild { mut process, stdin, .. }) = child else {
@@ -1006,7 +1148,7 @@ mod tests {
         for change in [
             HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None } },
             HostControlRequest::PeerAdd { viewer_id: viewer_id(), name: "desk".into(), allow_control: true },
-            HostControlRequest::PeerUpdate { viewer_id: viewer_id(), name: "desk".into(), allow_control: false, auto_approve: false },
+            HostControlRequest::PeerUpdate { viewer_id: viewer_id(), name: "desk".into(), allow_control: false, auto_approve: false, logon_access: None },
             HostControlRequest::PeerRemove { viewer_id: viewer_id() },
             HostControlRequest::SessionDecide { request_id: "r1".into(), decision: RemoteApprovalDecision::Reject, remember: false },
             HostControlRequest::SessionStop { session_id: "s1".into() },

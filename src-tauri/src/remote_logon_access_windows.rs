@@ -41,6 +41,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
+    QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS,
     SetServiceObjectSecurity, StartServiceW, QUERY_SERVICE_CONFIGW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
     SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_STOP, SERVICE_DISABLED, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
     SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
@@ -189,8 +190,7 @@ fn disable_remote_logon_access(program_data: Option<&Path>) -> Result<(), Exit> 
 }
 
 pub(super) fn query_remote_logon_access_status() -> io::Result<RemoteLogonAccessStatus> {
-    let program_data = known_folder(&FOLDERID_ProgramData, std::ptr::null_mut()).ok_or_else(|| io::Error::other("ProgramData known folder"))?;
-    let store = logon_store_paths(&program_data).store;
+    let store = logon_store_paths_for_this_pc()?.store;
     // 저장소는 SYSTEM · 관리자 전용이라 안은 못 보지만, 부모가 BU 에 목록을 줘서 있는지는 보인다. 거부도 "있다"는 뜻이다
     let store_present = match std::fs::symlink_metadata(&store) {
         Ok(_) => true,
@@ -208,6 +208,30 @@ pub(super) fn query_remote_logon_access_status() -> io::Result<RemoteLogonAccess
         start_disabled: service.start_type()? == SERVICE_DISABLED,
         store_present,
     })
+}
+
+/// 서비스의 지금 PID — 임대 파이프 서버가 정말 이 서비스인지 대조한다(§4.4 · 본 설계서 §5.7 "로컬 IPC 접근"). None = 서비스 없음,
+/// Some(0) = 등록돼 있지만 돌지 않는다. 조회 권한(IU 에 남겨 둔 것)만 쓴다.
+pub(crate) fn logon_service_process_id() -> io::Result<Option<u32>> {
+    let scm = ServiceHandle::open_manager(SC_MANAGER_CONNECT)?;
+    let Some(service) = scm.open_logon_service(SERVICE_QUERY_STATUS)? else { return Ok(None) };
+    // SAFETY: 0 으로 둔 출력 구조체.
+    let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed = 0u32;
+    // SAFETY: 열린 서비스(조회 권한) · 구조체 크기만큼의 출력 버퍼.
+    let ok = unsafe {
+        QueryServiceStatusEx(service.0, SC_STATUS_PROCESS_INFO, (&mut status as *mut SERVICE_STATUS_PROCESS).cast(), std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32, &mut needed)
+    };
+    if ok == 0 {
+        return Err(os_error(&format!("process status of service {LOGON_SERVICE_NAME}")));
+    }
+    Ok(Some(status.dwProcessId))
+}
+
+/// 이 PC 의 사본 저장소 경로 — `%ProgramData%` 환경 변수가 아니라 알려진 폴더로 찾는다(§3.2).
+pub(crate) fn logon_store_paths_for_this_pc() -> io::Result<LogonStorePaths> {
+    let program_data = known_folder(&FOLDERID_ProgramData, std::ptr::null_mut()).ok_or_else(|| io::Error::other("ProgramData known folder"))?;
+    Ok(logon_store_paths(&program_data))
 }
 
 // ─────────────────────────────── 공용 ───────────────────────────────

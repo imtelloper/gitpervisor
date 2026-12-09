@@ -213,3 +213,13 @@ pub fn remote_logon_access_status_failed(err: &dyn Display) -> String {
         Lang::En => format!("Could not read the state of the access-while-signed-out service: {err}"),
     }
 }
+
+// ── 임대(remote_logon_lease.rs · remote_host_link.rs — §4.4) ─────────────────
+
+/// 호스트 net 을 띄우기 전에 서비스에서 받기를 넘겨받는 동안(최대 15초)의 상태 줄 · 그동안 기다리다 넘긴 요청의 오류.
+pub fn remote_logon_lease_starting() -> &'static str {
+    match lang() {
+        Lang::Ko => "로그아웃 상태 접속 서비스에서 받기를 넘겨받는 중입니다(최대 15초)",
+        Lang::En => "Taking over receiving from the access-while-signed-out service (up to 15 seconds)",
+    }
+}

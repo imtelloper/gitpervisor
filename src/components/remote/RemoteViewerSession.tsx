@@ -27,7 +27,8 @@ import {
   type RemoteVideoStats,
   type RemoteViewerScale,
 } from "../../lib/remote-video-decoder";
-import { planRemoteViewerReconnect } from "../../lib/remote-viewer-reconnect";
+import { planRemoteViewerHandoverReconnect, type RemoteViewerHandoverReconnectPlan } from "../../lib/remote-viewer-handover-reconnect";
+import { planRemoteViewerReconnect, type RemoteViewerReconnectPlan } from "../../lib/remote-viewer-reconnect";
 import {
   applyRemoteViewerLinkMessage,
   dismissRemoteHostNotice,
@@ -101,6 +102,9 @@ export function RemoteViewerSession({
   const clipboardVisible = selected && !windowHidden;
   const filesAvailability = remoteViewerFilesAvailability(link);
   const canLock = controlConnected && link.canLock;
+  // 로그온 화면 세션에는 클립보드가 없다(net 이 버린다) — 토글을 숨기고 내 클립보드를 보내지도 않는다
+  const logonScreen = link.phase === "connected" && link.logonScreen;
+  const handingOver = connected && view.notices.some((n) => n.kind === "handingOver");
   const displayModeChoice = remoteViewerDisplayModeChoice(link, view.displayId);
 
   const linkPhaseRef = useRef(link.phase);
@@ -132,9 +136,11 @@ export function RemoteViewerSession({
   // 지운다 — 닫은 탭이 되살아나면 안 된다.
   const frozenCanvasRef = useRef<HTMLCanvasElement>(null);
   const autoApprovedRef = useRef(false);
-  const reconnectSeriesRef = useRef<{ attempts: number; firstDropAtMs: number } | null>(null);
+  // `handover` = 로그온 화면 세션의 인계(`remote-viewer-handover-reconnect.ts`)로 시작한 묶음 — 바로 접속 재접속과 정책 · 문구가 다르다.
+  const reconnectSeriesRef = useRef<{ attempts: number; firstDropAtMs: number; handover: boolean } | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
-  const [reconnect, setReconnect] = useState<{ attempt: number; retryAtMs: number } | null>(null);
+  const [reconnect, setReconnect] = useState<{ attempt: number; retryAtMs: number; handover: boolean } | null>(null);
+  const [handoverGaveUp, setHandoverGaveUp] = useState(false);
   const [reconnectNowMs, setReconnectNowMs] = useState(0);
 
   const clearReconnectTimer = () => {
@@ -158,17 +164,33 @@ export function RemoteViewerSession({
       autoApprovedRef.current = link.autoApproved;
       reconnectSeriesRef.current = null;
       setReconnect(null);
+      setHandoverGaveUp(false);
       return;
     }
     if (link.phase !== "disconnected") return;
     const nowMs = performance.now();
-    const series = reconnectSeriesRef.current ?? { attempts: 0, firstDropAtMs: nowMs };
-    const plan = planRemoteViewerReconnect({
-      reason: link.reason,
-      autoApproved: autoApprovedRef.current,
-      attempts: series.attempts,
-      sinceFirstDropMs: nowMs - series.firstDropAtMs,
-    });
+    const previous = reconnectSeriesRef.current;
+    const handoverPlan: RemoteViewerHandoverReconnectPlan =
+      previous === null || previous.handover
+        ? planRemoteViewerHandoverReconnect({
+            reason: link.reason,
+            attempts: previous?.attempts ?? 0,
+            sinceHandoverMs: previous === null ? 0 : nowMs - previous.firstDropAtMs,
+          })
+        : { kind: "none" };
+    const series = previous ?? { attempts: 0, firstDropAtMs: nowMs, handover: handoverPlan.kind === "retry" };
+    const plan: RemoteViewerReconnectPlan =
+      handoverPlan.kind === "none"
+        ? planRemoteViewerReconnect({
+            reason: link.reason,
+            autoApproved: autoApprovedRef.current,
+            attempts: series.attempts,
+            sinceFirstDropMs: nowMs - series.firstDropAtMs,
+          })
+        : handoverPlan.kind === "retry"
+          ? handoverPlan
+          : { kind: "stop" };
+    setHandoverGaveUp(handoverPlan.kind === "giveUp");
     if (plan.kind === "stop") {
       reconnectSeriesRef.current = null;
       setReconnect(null);
@@ -176,7 +198,7 @@ export function RemoteViewerSession({
     }
     if (series.attempts === 0) freezeLastFrame();
     reconnectSeriesRef.current = series;
-    setReconnect({ attempt: series.attempts + 1, retryAtMs: nowMs + plan.retryInMs });
+    setReconnect({ attempt: series.attempts + 1, retryAtMs: nowMs + plan.retryInMs, handover: series.handover });
     reconnectTimerRef.current = window.setTimeout(() => {
       reconnectTimerRef.current = null;
       series.attempts += 1;
@@ -458,9 +480,9 @@ export function RemoteViewerSession({
   // 조건이 아니다(화면을 멈춰도 복사 · 붙여넣기는 된다).
   useEffect(() => {
     void enqueueRemoteViewerCommand("clipboard_sync", () =>
-      ipc.remoteViewerClipboardSync(sessionId, clipboardVisible, clipboardSync),
+      ipc.remoteViewerClipboardSync(sessionId, clipboardVisible, clipboardSync && !logonScreen),
     );
-  }, [sessionId, clipboardVisible, clipboardSync]);
+  }, [sessionId, clipboardVisible, clipboardSync, logonScreen]);
 
   const dismissNotice = (kind: RemoteHostNoticeKind) => setView((v) => dismissRemoteHostNotice(v, kind));
 
@@ -509,7 +531,7 @@ export function RemoteViewerSession({
                 : undefined
             }
             clipboardSync={
-              controlConnected ? { enabled: clipboardSync, onToggle: () => setClipboardSync((on) => !on) } : undefined
+              controlConnected && !logonScreen ? { enabled: clipboardSync, onToggle: () => setClipboardSync((on) => !on) } : undefined
             }
             files={
               filesAvailability
@@ -559,7 +581,8 @@ export function RemoteViewerSession({
           controlsSlot,
         )}
       {connected &&
-        view.notices.map((notice) => (
+        // "넘겨받는 중"은 줄이 아니라 멈춘 화면 위에 그린다(아래) — 영상이 다시 오면 저절로 내려간다
+        view.notices.filter((notice) => notice.kind !== "handingOver").map((notice) => (
           <div
             key={notice.kind}
             data-gpv="remote-viewer-notice"
@@ -633,7 +656,9 @@ export function RemoteViewerSession({
             className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-6 text-center"
           >
             <span className="rounded bg-black/70 px-3 py-1.5 text-[12px] text-white">
-              {link.phase === "disconnected"
+              {reconnect.handover
+                ? t.handoverReconnecting(reconnect.attempt)
+                : link.phase === "disconnected"
                 ? t.autoReconnectIn(Math.max(0, Math.ceil((reconnect.retryAtMs - reconnectNowMs) / 1000)), reconnect.attempt)
                 : t.autoReconnectNow(reconnect.attempt)}
             </span>
@@ -659,7 +684,12 @@ export function RemoteViewerSession({
             {t.waitingForVideo}
           </div>
         )}
-        {link.phase === "connected" && userPaused && (
+        {handingOver && (
+          <div data-gpv="remote-viewer-handing-over" className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <span className="rounded bg-black/70 px-3 py-1.5 text-[12px] text-white">{t.handingOverOverlay}</span>
+          </div>
+        )}
+        {link.phase === "connected" && userPaused && !handingOver && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <span className="rounded bg-black/70 px-3 py-1.5 text-[12px] text-white">{t.pausedOverlay}</span>
           </div>
@@ -675,6 +705,11 @@ export function RemoteViewerSession({
               >
                 {t.endReason(link.reason)}
               </div>
+              {handoverGaveUp && (
+                <div data-gpv="remote-viewer-handover-gave-up" className="break-words text-fg-muted">
+                  {t.handoverGaveUp}
+                </div>
+              )}
               <div className="text-[11px] text-fg-dim">{t.reconnectHint}</div>
               <div className="flex justify-end gap-2">
                 <button onClick={() => onCloseTab(sessionId)} className={remoteViewerCardBtnCls}>

@@ -994,7 +994,7 @@ mod tests {
     #[tokio::test]
     async fn an_auto_approve_hello_grants_the_connection_and_records_it_as_auto_approved() {
         let (mut runtime, dir, _gui) = runtime_with_one_peer("auto-approve").await;
-        let turn_on = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true };
+        let turn_on = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: None };
         runtime.apply_config_request(&turn_on, epoch_ms_now()).await.unwrap();
         let (commands, mut receiver) = mpsc::unbounded_channel();
         runtime.on_host_event(HostEvent::Hello { conn_serial: 3, viewer: DESK, want: RemotePermission::Control, want_files: true, commands });
@@ -1011,7 +1011,7 @@ mod tests {
         runtime.finish_connection(3, RemoteSessionEndReason::ViewerLeft, None, false, epoch_ms_now());
 
         // 바로 접속을 끈 뒤 승인 창으로 선 세션은 auto_approved = false — 뷰어가 다음 끊김부터 다시 붙지 않는다
-        let turn_off = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: false };
+        let turn_off = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: false, logon_access: None };
         runtime.apply_config_request(&turn_off, epoch_ms_now()).await.unwrap();
         let (commands, mut receiver) = mpsc::unbounded_channel();
         runtime.on_host_event(HostEvent::Hello { conn_serial: 4, viewer: DESK, want: RemotePermission::Control, want_files: true, commands });
@@ -1082,7 +1082,7 @@ mod tests {
         assert!(matches!(first, Some(HostConnCommand::Deny(RemoteDeniedReason::Rejected))), "일곱 번째는 거절");
         assert!(runtime.policy.session().is_none() && runtime.live_commands.is_empty(), "거절한 시도가 세션을 남겼다");
         // 설정을 바꾸는 요청은 받지 않는다 — 저장할 디스크가 없다
-        let rename = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "x".into(), allow_control: true, auto_approve: true };
+        let rename = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "x".into(), allow_control: true, auto_approve: true, logon_access: None };
         assert_eq!(runtime.apply_config_request(&rename, epoch_ms_now()).await.unwrap_err().code, HostControlFailureCode::Unsupported);
     }
 

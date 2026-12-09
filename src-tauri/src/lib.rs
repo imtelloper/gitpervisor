@@ -67,6 +67,8 @@ mod update_task;
 mod remote_input_task;
 // 로그온 화면 원격 접속을 켜고 끄는 승격 단계와 GUI 커맨드(DOCS/remote-logon-screen-design.md §3.2 · §5).
 mod remote_logon_access;
+// 그 서비스의 임대(호스트 net 을 띄우기 전에 받기를 넘겨받는다)와 내리는 변경 전파(같은 설계서 §3.3 · §4.4).
+mod remote_logon_lease;
 mod watcher;
 mod webview_guard;
 
@@ -1944,6 +1946,7 @@ pub fn run() {
             remote_host_link::remote_host_file_audit_tail,
             remote_logon_access::remote_logon_access_status,
             remote_logon_access::remote_logon_access_set,
+            remote_logon_lease::remote_host_logon_lease,
             // 뷰어 창(탭)을 여는 것(메인 창이 부른다)과, 그 창이 부를 수 있는 전부 — 아래 15개가 곧
             // remote_viewer_link::REMOTE_VIEWER_WINDOW_COMMANDS 다(구조 테스트가 둘을 맞춰 본다).
             commands::open_remote_viewer_window,
@@ -2608,6 +2611,8 @@ mod tests {
             // 로그온 화면 원격 접속 — SCM 조회 · UAC 승격 단계를 끝까지 기다린다(확인 창 · 서비스 정지 30초).
             ("remote_logon_access.rs", "remote_logon_access_status"),
             ("remote_logon_access.rs", "remote_logon_access_set"),
+            // 임대 파이프 왕복(최대 3초) · host.json 읽기.
+            ("remote_logon_lease.rs", "remote_host_logon_lease"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for (file, name) in HOT {
