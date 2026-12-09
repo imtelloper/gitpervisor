@@ -261,8 +261,10 @@ fn build_remote_viewer_window(app: &AppHandle, label: String, url: tauri::Url, t
             .background_color(tauri::window::Color(30, 31, 34, 255))
             .gpv_webview_env();
         let built = isolate_remote_viewer_web_storage(builder, linux_web_storage).build();
-        if let Err(e) = &built {
-            log::error!("[remote-viewer] could not create the viewer window {label}: {e}");
+        match &built {
+            // Win 키 가로채기가 전경 창과 견줄 손잡이 — Focused 이벤트는 오지 않을 수 있어(2026-12-09 실기) 만들 때 기억한다
+            Ok(window) => crate::remote_viewer_system_keys::remote_viewer_system_keys_remember_window(&window.as_ref().window()),
+            Err(e) => log::error!("[remote-viewer] could not create the viewer window {label}: {e}"),
         }
         // 받는 쪽은 이 답을 기다리는 커맨드다 — 그쪽이 먼저 떠났으면(그럴 길이 없다) 위 로그가 남는다
         let _ = built_tx.send(built.map(drop).map_err(|e| e.to_string()));

@@ -188,6 +188,13 @@ pub fn windows_scancode_for_key_code(code: &str) -> Option<WindowsKeyScancode> {
     }
 }
 
+/// 역조회 — Windows 뷰어의 Win 키 훅(`KBDLLHOOKSTRUCT` 의 스캔코드 · 확장 비트)이 Win 과 같이 누른 키를 code 로 바꾼다. 표의
+/// Windows 열 표기(상위 바이트 0xe0 = 확장 키) 그대로 찾는다 — `windows_scancode_for_key_code` 의 NumLock · Pause 보정은 넣는 쪽 얘기라
+/// 여기엔 없다. 같은 값이 여러 행이면 첫 행(지금은 없다 — 테스트가 열마다 값이 겹치지 않음을 본다).
+pub fn key_code_for_windows_scancode(scancode: u16) -> Option<&'static str> {
+    KEYMAP_ROWS.iter().find(|row| row.1 == scancode).map(|row| row.0)
+}
+
 /// 표에 있어도 Mac 키보드에 없는 키(PrintScreen·Pause·변환 등)는 None 이다.
 pub fn macos_keycode_for_key_code(code: &str) -> Option<u16> {
     keymap_row(code).map(|row| row.2).filter(|keycode| *keycode != MACOS_KEYCODE_ABSENT)
@@ -288,6 +295,22 @@ mod tests {
             assert_eq!(windows_scancode_for_key_code(code), None);
             assert_eq!(macos_keycode_for_key_code(code), None);
             assert_eq!(evdev_keycode_for_key_code(code), None);
+        }
+    }
+
+    #[test]
+    fn a_windows_scancode_maps_back_to_its_code() {
+        assert_eq!(key_code_for_windows_scancode(0x0012), Some("KeyE"));
+        assert_eq!(key_code_for_windows_scancode(0xe04d), Some("ArrowRight"));
+        // 같은 스캔코드를 확장 비트로만 가르는 짝
+        assert_eq!(key_code_for_windows_scancode(0x004d), Some("Numpad6"));
+        for code in ["KeyE", "ArrowRight", "MetaLeft", "MetaRight"] {
+            let w = windows_scancode_for_key_code(code).unwrap();
+            let scancode = u16::from(w.scancode) | if w.extended { 0xe000 } else { 0 };
+            assert_eq!(key_code_for_windows_scancode(scancode), Some(code), "{code}");
+        }
+        for scancode in [0x0000, 0x00ff, 0xe000, 0x0112] {
+            assert_eq!(key_code_for_windows_scancode(scancode), None, "{scancode:#x}");
         }
     }
 

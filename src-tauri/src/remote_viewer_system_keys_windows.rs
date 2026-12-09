@@ -1,249 +1,279 @@
-//! Windows: 저수준 키보드 훅(`WH_KEYBOARD_LL`)으로 물리 Win 키를 가로챈다(모듈 머리 주석은 `remote_viewer_system_keys.rs`).
+//! Windows: 물리 Win 키 가로채기의 GUI 쪽(모듈 머리 주석은 `remote_viewer_system_keys.rs`).
 //!
-//! 훅은 **전용 스레드**가 메시지 루프와 함께 갖는다 — 저수준 훅 콜백은 훅을 건 스레드의 메시지 루프에서 돌고, 그동안 PC 전체의
-//! 키 입력이 기다린다. GUI 메인 스레드에 걸면 메인이 바쁠 때 모든 키가 늦는다. 스레드는 가로챌 조건이 선 동안만 살아 있다
-//! (조건이 서면 띄워 훅을 걸고, 풀리면 `WM_QUIT` → 훅을 풀고 끝난다) — 평소 이 앱이 떠 있는 것만으로 전역 키 입력에 훅이 끼지 않게.
-//! 콜백은 원자값만 읽고, 원격으로 보낼 것은 넘치면 버리는 대기열(`try_send`)로 **전송 스레드**에 넘긴다(뷰어 net 으로 보내는
-//! 길은 `VIEWER_LINK` 락을 잡는다).
+//! 훅 자체는 창 없는 자식 프로세스(`gitpervisor.exe --gpv-win-key-hook` — `remote_viewer_system_keys_hook_child_windows.rs`)가 건다:
+//! 이 프로세스의 창이 전경인 동안에는 이 프로세스 안에 건 LL 훅이 키를 받지 못한다(2026-12-09 VM 실측). 여기서는 창 라벨 ↔ 손잡이 ·
+//! 무장 상태를 갖고, 어느 뷰어 창에든 보이는 제어 탭이 있는 동안만 자식을 띄워 무장 표를 stdin 으로 보내고, 자식이 stdout 으로 올린
+//! 키를 그 탭의 뷰어 net 으로 보낸다 — 평소 이 앱이 떠 있는 것만으로 전역 키 입력에 훅이 끼지 않게.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use gpv_remote_core::local_frame::GuiToViewerNetMessage;
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::RemoteInputEvent;
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_USER,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-use super::{RemoteViewerWinKey, RemoteViewerWinKeyLedger, RemoteViewerWinKeyPress, RemoteViewerWinKeyVerdict};
+use super::remote_viewer_win_key_hook_child::{
+    format_win_key_hook_table_line, parse_win_key_hook_child_line, RemoteViewerWinKeyHookChildLine, REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_ARG,
+};
 use crate::error::ErrorCode;
 
-/// 가로챌 뷰어 창의 손잡이. 0 = 가로채지 않는다. 콜백이 전경 창과 견준다.
-static REMOTE_VIEWER_SYSTEM_KEYS_ARMED_HWND: AtomicIsize = AtomicIsize::new(0);
-/// 가로챈 키를 보낼 탭. 손잡이보다 먼저 쓴다 — 콜백이 새 손잡이와 옛 세션을 같이 읽어도 그 창이 막 고른 탭의 바로 앞 탭이다.
-static REMOTE_VIEWER_SYSTEM_KEYS_ARMED_SESSION: AtomicU64 = AtomicU64::new(0);
-static REMOTE_VIEWER_SYSTEM_KEYS_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
-/// 콜백 → 전송 스레드. 차면 버린다 — 콜백은 기다리지 않는다. 전송 스레드는 기다리지 않는 보내기만 해서 사실상 차지 않는다.
-static REMOTE_VIEWER_SYSTEM_KEYS_OUTBOX: OnceLock<SyncSender<(u64, RemoteViewerWinKeyPress)>> = OnceLock::new();
-const REMOTE_VIEWER_SYSTEM_KEYS_OUTBOX_SLOTS: usize = 64;
+/// stdin 을 닫은 자식이 스스로 끝나기를 기다리는 기한 — 넘기면 kill 한다.
+const REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
+/// 이 기한 안에 자식이 이만큼 죽으면 이번 앱 실행 동안 다시 띄우지 않는다 — 곧바로 죽는 자식을 무한히 다시 띄우지 않게.
+const REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_DEATH_WINDOW: Duration = Duration::from_secs(10);
+const REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_DEATH_LIMIT: usize = 3;
 
-thread_local! {
-    /// 훅 스레드만 쓴다 — 콜백이 그 스레드의 메시지 루프에서 돈다. 스레드가 새로 뜨면(훅을 새로 걸면) 빈 장부다.
-    static REMOTE_VIEWER_SYSTEM_KEYS_LEDGER: Cell<RemoteViewerWinKeyLedger> = const { Cell::new(RemoteViewerWinKeyLedger::new()) };
+struct RemoteViewerWinKeyWindow {
+    label: String,
+    /// 그 창의 최상위 손잡이.
+    hwnd: isize,
+    /// 그 창이 전경일 때 가로챈 키를 보낼 탭. 0 = 가로채지 않는다(세션 id 는 1 부터다 — `remote_viewer_link.rs` 의 `sessions_opened`).
+    armed_session: u64,
 }
 
-struct RemoteViewerSystemKeysHookThread {
-    /// 띄울 때마다 올린다 — 등록하기 전에 조건이 풀렸다 다시 선 스레드는 자기가 옛것임을 알고 훅을 걸지 않는다.
+struct RemoteViewerWinKeyHookChild {
+    /// 띄울 때마다 올린다 — 읽기 스레드가 EOF 를 봤을 때 자기 자식이 아직 현역인지(= 뜻밖에 죽었는지) 가린다.
     generation: u64,
-    /// 조건이 서 있다(스레드를 띄웠다). 훅 설치가 실패해도 조건이 풀릴 때까지 그대로 둔다 — 폴링마다 다시 띄우지 않게.
-    running: bool,
-    /// 메시지 큐를 만든 스레드의 id — 이것이 있어야 `WM_QUIT` 를 보낼 수 있다.
-    thread_id: Option<u32>,
+    process: Child,
+    stdin: ChildStdin,
+    /// 마지막으로 보낸 표 줄 — 같은 표를 폴링마다 다시 쓰지 않는다.
+    sent_table_line: String,
 }
 
-/// 락 순서: 클립보드 상태(`VIEWER_CLIPBOARD`) → 이것 · `VIEWER_WINDOWS`. 이것을 쥔 채 기다리지 않는다(스레드를 띄우기만 한다).
-static REMOTE_VIEWER_SYSTEM_KEYS_HOOK_THREAD: Mutex<RemoteViewerSystemKeysHookThread> =
-    Mutex::new(RemoteViewerSystemKeysHookThread { generation: 0, running: false, thread_id: None });
-static REMOTE_VIEWER_SYSTEM_KEYS_WINDOWS: Mutex<Vec<(String, isize)>> = Mutex::new(Vec::new());
-
-fn hook_thread_slot() -> MutexGuard<'static, RemoteViewerSystemKeysHookThread> {
-    REMOTE_VIEWER_SYSTEM_KEYS_HOOK_THREAD.lock().unwrap_or_else(|e| e.into_inner())
+struct RemoteViewerWinKeyCapture {
+    windows: Vec<RemoteViewerWinKeyWindow>,
+    /// Some = 가로채는 중(자식이 떠 있다).
+    child: Option<RemoteViewerWinKeyHookChild>,
+    generation: u64,
+    /// 최근 자식이 뜻밖에 죽은(또는 못 띄운) 시각들.
+    recent_child_deaths: Vec<Instant>,
+    gave_up: bool,
+    shut_down: bool,
 }
 
-fn viewer_windows() -> MutexGuard<'static, Vec<(String, isize)>> {
-    REMOTE_VIEWER_SYSTEM_KEYS_WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
+/// 락 순서: 클립보드 상태(`VIEWER_CLIPBOARD`) · 뷰어 링크(`VIEWER_LINK`) → 이것. 이것을 쥔 채 그 둘을 잡지 않는다(읽기 스레드는 놓고 나서
+/// 보낸다). 이것을 쥔 채 기다리지 않는다(자식 거두기는 별도 스레드).
+static REMOTE_VIEWER_WIN_KEY_CAPTURE: Mutex<RemoteViewerWinKeyCapture> = Mutex::new(RemoteViewerWinKeyCapture {
+    windows: Vec::new(),
+    child: None,
+    generation: 0,
+    recent_child_deaths: Vec::new(),
+    gave_up: false,
+    shut_down: false,
+});
+
+fn win_key_capture() -> MutexGuard<'static, RemoteViewerWinKeyCapture> {
+    REMOTE_VIEWER_WIN_KEY_CAPTURE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(super) fn remember_window(label: &str, hwnd: isize) {
-    let mut windows = viewer_windows();
-    match windows.iter_mut().find(|(known, _)| known == label) {
-        Some(entry) => entry.1 = hwnd,
-        None => windows.push((label.to_string(), hwnd)),
+    let mut capture = win_key_capture();
+    match capture.windows.iter_mut().find(|window| window.label == label) {
+        Some(window) if window.hwnd == hwnd => return,
+        Some(window) => window.hwnd = hwnd,
+        // 대상은 다음 set_capturing 이 쓴다
+        None => capture.windows.push(RemoteViewerWinKeyWindow { label: label.to_string(), hwnd, armed_session: 0 }),
     }
+    sync_win_key_hook_child(&mut capture);
 }
 
 pub(super) fn forget_window(label: &str) {
-    viewer_windows().retain(|(known, _)| known != label);
+    let mut capture = win_key_capture();
+    let before = capture.windows.len();
+    capture.windows.retain(|window| window.label != label);
+    if capture.windows.len() != before {
+        sync_win_key_hook_child(&mut capture);
+    }
 }
 
-pub(super) fn set_capturing(target: Option<(&str, u64)>) {
-    // 손잡이를 모르는 창(Focused 훅이 아직 안 왔다)이면 걸지 않는다 — 콜백이 전경 창을 견줄 수 없다
-    let armed = target.and_then(|(label, session_id)| viewer_windows().iter().find(|(known, _)| known == label).map(|(_, hwnd)| (*hwnd, session_id)));
-    let mut slot = hook_thread_slot();
-    match armed {
-        Some((hwnd, session_id)) if !REMOTE_VIEWER_SYSTEM_KEYS_SHUT_DOWN.load(Ordering::SeqCst) => arm(&mut slot, hwnd, session_id),
-        _ => disarm(&mut slot),
+/// 어느 스레드에서 불러도 된다 — 메인 스레드에 묻지 않는다.
+pub(super) fn foreground_viewer_window_label() -> Option<String> {
+    // SAFETY: 인자 없는 조회다.
+    let foreground = unsafe { GetForegroundWindow() } as isize;
+    if foreground == 0 {
+        return None;
     }
+    win_key_capture().windows.iter().find(|window| window.hwnd == foreground).map(|window| window.label.clone())
+}
+
+pub(super) fn set_capturing(targets: &[(&str, u64)]) {
+    let mut capture = win_key_capture();
+    let shut_down = capture.shut_down;
+    for window in capture.windows.iter_mut() {
+        window.armed_session = if shut_down { 0 } else { targets.iter().find(|(target, _)| *target == window.label).map_or(0, |&(_, session_id)| session_id) };
+    }
+    sync_win_key_hook_child(&mut capture);
 }
 
 pub(super) fn shutdown() {
-    REMOTE_VIEWER_SYSTEM_KEYS_SHUT_DOWN.store(true, Ordering::SeqCst);
-    disarm(&mut hook_thread_slot());
+    let mut capture = win_key_capture();
+    capture.shut_down = true;
+    for window in capture.windows.iter_mut() {
+        window.armed_session = 0;
+    }
+    sync_win_key_hook_child(&mut capture);
 }
 
-fn arm(slot: &mut RemoteViewerSystemKeysHookThread, hwnd: isize, session_id: u64) {
-    REMOTE_VIEWER_SYSTEM_KEYS_ARMED_SESSION.store(session_id, Ordering::SeqCst);
-    REMOTE_VIEWER_SYSTEM_KEYS_ARMED_HWND.store(hwnd, Ordering::SeqCst);
-    if slot.running {
+/// 무장 상태에 맞춰 자식을 띄우거나 내리고, 바뀐 표를 보낸다. 기다리지 않는다.
+fn sync_win_key_hook_child(capture: &mut RemoteViewerWinKeyCapture) {
+    // 손잡이를 모르는 창은 기억하지 않으므로 여기 없다 — 창을 만들 때 기억한다
+    let armed: Vec<(isize, u64)> = capture.windows.iter().filter(|window| window.armed_session != 0).map(|window| (window.hwnd, window.armed_session)).collect();
+    if armed.is_empty() {
+        stop_win_key_hook_child(capture);
         return;
     }
-    if !start_sender_thread() {
-        REMOTE_VIEWER_SYSTEM_KEYS_ARMED_HWND.store(0, Ordering::SeqCst);
+    if capture.child.is_none() && !start_win_key_hook_child(capture) {
         return;
     }
-    slot.generation += 1;
-    slot.running = true;
-    slot.thread_id = None;
-    let generation = slot.generation;
-    if let Err(e) = std::thread::Builder::new().name("gpv-viewer-win-key-hook".into()).spawn(move || run_hook_thread(generation)) {
-        slot.running = false;
-        REMOTE_VIEWER_SYSTEM_KEYS_ARMED_HWND.store(0, Ordering::SeqCst);
-        log::warn!("[remote-viewer] the Windows key hook thread did not start — the Windows key stays with this PC: {e}");
-    }
-}
-
-fn disarm(slot: &mut RemoteViewerSystemKeysHookThread) {
-    REMOTE_VIEWER_SYSTEM_KEYS_ARMED_HWND.store(0, Ordering::SeqCst);
-    if !slot.running {
+    let line = format_win_key_hook_table_line(&armed);
+    let Some(child) = capture.child.as_mut() else { return };
+    if child.sent_table_line == line {
         return;
     }
-    slot.running = false;
-    // 아직 등록 전인 스레드는 등록할 때 running 이 꺼진 것을 보고 스스로 그만둔다
-    if let Some(thread_id) = slot.thread_id.take() {
-        // SAFETY: 인자는 값뿐이다. 그 id 의 스레드가 이미 끝났으면 실패만 돌려준다.
-        if unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) } == 0 {
-            log::warn!("[remote-viewer] could not stop the Windows key hook thread {thread_id}: {}", std::io::Error::last_os_error());
+    // 파이프 버퍼에 들어가고 끝난다 — 자식은 stdin 을 쉬지 않고 읽는다
+    match writeln!(child.stdin, "{line}").and_then(|()| child.stdin.flush()) {
+        Ok(()) => child.sent_table_line = line,
+        Err(e) => {
+            log::warn!("[remote-viewer] could not update the Windows key hook child (pid {}) — the Windows key goes to this PC: {e}", child.process.id());
+            stop_win_key_hook_child(capture);
         }
     }
 }
 
-/// 한 번만 띄우고 앱이 끝날 때까지 둔다(받을 것이 없으면 잠들어 있다). 띄우지 못했으면 false.
-fn start_sender_thread() -> bool {
-    if REMOTE_VIEWER_SYSTEM_KEYS_OUTBOX.get().is_some() {
-        return true;
+/// 띄웠으면 true. 못 띄운 것도 죽은 횟수로 센다 — 폴링마다 다시 시도하지 않게.
+fn start_win_key_hook_child(capture: &mut RemoteViewerWinKeyCapture) -> bool {
+    if capture.gave_up || capture.shut_down {
+        return false;
     }
-    let (outbox, inbox) = sync_channel(REMOTE_VIEWER_SYSTEM_KEYS_OUTBOX_SLOTS);
-    match std::thread::Builder::new().name("gpv-viewer-win-key-send".into()).spawn(move || send_captured_win_keys(inbox)) {
-        Ok(_) => {
-            // 훅 스레드 슬롯 락 아래에서만 부른다 — 둘이 동시에 넣지 않는다
-            let _ = REMOTE_VIEWER_SYSTEM_KEYS_OUTBOX.set(outbox);
+    match spawn_win_key_hook_child() {
+        Ok((process, stdin, stdout)) => {
+            capture.generation += 1;
+            let generation = capture.generation;
+            let pid = process.id();
+            if let Err(e) = std::thread::Builder::new().name("gpv-viewer-win-key-hook-read".into()).spawn(move || read_win_key_hook_child(generation, stdout)) {
+                log::warn!("[remote-viewer] the Windows key hook reader thread did not start — the Windows key stays with this PC: {e}");
+                reap_win_key_hook_child_in_background(process, Some(stdin));
+                note_win_key_hook_child_death(capture);
+                return false;
+            }
+            capture.child = Some(RemoteViewerWinKeyHookChild { generation, process, stdin, sent_table_line: String::new() });
+            log::info!("[remote-viewer] Windows key capture on (hook child pid {pid})");
             true
         }
         Err(e) => {
-            log::warn!("[remote-viewer] the Windows key send thread did not start — the Windows key stays with this PC: {e}");
+            log::warn!("[remote-viewer] the Windows key hook child did not start — the Windows key stays with this PC: {e}");
+            note_win_key_hook_child_death(capture);
             false
         }
     }
 }
 
-/// 가로챈 키를 그 탭의 뷰어 net 으로 — canvas 입력과 같은 `Input` 메시지라 뷰어 net 의 `key_fixups`(수식키 자리 바꿈 · ⌘ keyup
-/// 보정)가 그대로 걸린다. 창이 부르는 길이 아니라 주인 창 검사는 없다 — 대상은 Rust 가 정했다.
-fn send_captured_win_keys(inbox: Receiver<(u64, RemoteViewerWinKeyPress)>) {
-    for (session_id, press) in inbox {
-        let event = RemoteInputEvent::Key { code: press.key.code().to_string(), down: press.down, repeat: press.repeat };
-        let input = GuiToViewerNetMessage::Input { events: Redacted::new(vec![event]) };
-        let Err(e) = crate::remote_viewer_link::viewer_net_send_to_session(session_id, &input) else {
-            continue;
-        };
-        log::warn!("[remote-viewer] a captured Windows key for session #{session_id} was not sent: {}", e.message);
-        // 잃은 것이 up 이면 원격에 Win 이 눌린 채 남는다 — 창의 입력 길과 같이 전부 떼게 한다. 접속이 없으면 호스트가 이미 뗐다
-        if e.code != ErrorCode::NotFound {
-            if let Err(e) = crate::remote_viewer_link::viewer_net_send_to_session(session_id, &GuiToViewerNetMessage::ReleaseAll) {
-                log::warn!("[remote-viewer] release-all after a lost Windows key for session #{session_id} was not sent either: {}", e.message);
-            }
+fn spawn_win_key_hook_child() -> std::io::Result<(Child, ChildStdin, ChildStdout)> {
+    let exe = std::env::current_exe()?;
+    let mut command = Command::new(exe);
+    command.arg(REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_ARG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut process = command.spawn()?;
+    let (Some(stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
+        reap_win_key_hook_child_in_background(process, None);
+        return Err(std::io::Error::other("the hook child has no stdin/stdout pipe"));
+    };
+    Ok((process, stdin, stdout))
+}
+
+fn stop_win_key_hook_child(capture: &mut RemoteViewerWinKeyCapture) {
+    let Some(child) = capture.child.take() else { return };
+    log::info!("[remote-viewer] Windows key capture off (hook child pid {})", child.process.id());
+    // stdin 을 닫으면 자식이 훅을 풀고 스스로 끝난다
+    reap_win_key_hook_child_in_background(child.process, Some(child.stdin));
+}
+
+fn reap_win_key_hook_child_in_background(mut process: Child, stdin: Option<ChildStdin>) {
+    drop(stdin);
+    let pid = process.id();
+    let reaped = std::thread::Builder::new().name("gpv-viewer-win-key-hook-reap".into()).spawn(move || {
+        if let Err(e) = crate::remote_host_link::wait_or_kill_remote_child(&mut process, REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_EXIT_GRACE) {
+            log::warn!("[remote-viewer] could not reap the Windows key hook child (pid {pid}): {e}");
         }
+    });
+    if let Err(e) = reaped {
+        // stdin 은 이미 닫혔다 — 자식은 스스로 끝나고 좀비 손잡이만 앱 종료까지 남는다
+        log::warn!("[remote-viewer] the reaper thread for the Windows key hook child (pid {pid}) did not start: {e}");
     }
 }
 
-fn run_hook_thread(generation: u64) {
-    // SAFETY: MSG 는 C 구조체라 0 으로 채워도 유효하다.
-    let mut msg: MSG = unsafe { std::mem::zeroed() };
-    // 메시지 큐를 먼저 만든다 — 그래야 등록 뒤의 `WM_QUIT` 가 사라지지 않는다.
-    // SAFETY: msg 는 살아 있는 지역 변수다. PM_NOREMOVE 라 아무것도 꺼내지 않는다.
-    unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE) };
-    // SAFETY: 인자 없는 조회다.
-    let thread_id = unsafe { GetCurrentThreadId() };
-    {
-        let mut slot = hook_thread_slot();
-        if slot.generation != generation || !slot.running {
-            return;
-        }
-        slot.thread_id = Some(thread_id);
+fn note_win_key_hook_child_death(capture: &mut RemoteViewerWinKeyCapture) {
+    let now = Instant::now();
+    capture.recent_child_deaths.retain(|at| now.duration_since(*at) < REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_DEATH_WINDOW);
+    capture.recent_child_deaths.push(now);
+    if capture.recent_child_deaths.len() >= REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_DEATH_LIMIT && !capture.gave_up {
+        capture.gave_up = true;
+        log::warn!(
+            "[remote-viewer] the Windows key hook child failed {REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_DEATH_LIMIT} times within {}s — giving up until the app restarts; the Windows key goes to this PC",
+            REMOTE_VIEWER_WIN_KEY_HOOK_CHILD_DEATH_WINDOW.as_secs()
+        );
     }
-    // SAFETY: null = 이 exe 의 모듈 손잡이 조회다.
-    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
-    // SAFETY: 콜백은 'static 함수이고, 이 스레드가 메시지 루프를 돌리는 동안만 걸려 있다(아래에서 푼다).
-    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(remote_viewer_system_keys_hook_proc), module, 0) };
-    if hook.is_null() {
-        // 기존 동작으로 남는다 — Win 키는 이 PC 의 셸이 먹는다
-        log::warn!("[remote-viewer] SetWindowsHookExW(WH_KEYBOARD_LL) failed — the Windows key stays with this PC: {}", std::io::Error::last_os_error());
-        let mut slot = hook_thread_slot();
-        if slot.generation == generation {
-            slot.thread_id = None;
-        }
-        return;
-    }
-    log::info!("[remote-viewer] Windows key capture on");
-    loop {
-        // 저수준 훅 콜백은 여기서(메시지를 기다리는 동안) 불린다 — 이 루프는 아무것도 하지 않고 기다리기만 해야 한다
-        // SAFETY: msg 는 살아 있는 지역 변수다.
-        match unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } {
-            0 => break,
-            -1 => {
-                log::warn!("[remote-viewer] the Windows key hook thread lost its message queue: {}", std::io::Error::last_os_error());
+}
+
+/// 자식의 stdout 을 끝까지 읽는다. 끝났는데 그 자식이 아직 현역이면 뜻밖에 죽은 것이다.
+fn read_win_key_hook_child(generation: u64, stdout: ChildStdout) {
+    let mut warned_unknown_code = false;
+    for line in BufReader::new(stdout).lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(e) => {
+                log::warn!("[remote-viewer] reading the Windows key hook child failed: {e}");
                 break;
             }
-            _ => {}
+        };
+        match parse_win_key_hook_child_line(&line) {
+            // 자식은 같은 exe 라 표가 같다 — 모르는 code 는 줄이 깨진 것이다. 버리고 자식마다 한 번만 적는다(키마다 적으면 로그가 넘친다)
+            Some(RemoteViewerWinKeyHookChildLine::Key { code, .. }) if !gpv_remote_core::keymap::key_code_is_known(code) => {
+                if !warned_unknown_code {
+                    warned_unknown_code = true;
+                    log::warn!("[remote-viewer] the Windows key hook child sent an unknown key code {code:?} — dropped (further ones are dropped silently)");
+                }
+            }
+            Some(RemoteViewerWinKeyHookChildLine::Key { session_id, code, down, repeat }) => send_captured_win_key(session_id, code, down, repeat),
+            Some(RemoteViewerWinKeyHookChildLine::Log(text)) => log::info!("[remote-viewer] Windows key hook child: {text}"),
+            None => log::warn!("[remote-viewer] unknown line from the Windows key hook child: {line}"),
         }
     }
-    // SAFETY: 위에서 이 스레드가 건 훅이다.
-    if unsafe { UnhookWindowsHookEx(hook) } == 0 {
-        log::warn!("[remote-viewer] UnhookWindowsHookEx failed: {}", std::io::Error::last_os_error());
+    let died = {
+        let mut capture = win_key_capture();
+        if capture.child.as_ref().is_some_and(|child| child.generation == generation) {
+            let child = capture.child.take();
+            note_win_key_hook_child_death(&mut capture);
+            child
+        } else {
+            None
+        }
+    };
+    if let Some(child) = died {
+        log::warn!("[remote-viewer] the Windows key hook child (pid {}) ended — the Windows key goes to this PC until capture restarts", child.process.id());
+        reap_win_key_hook_child_in_background(child.process, Some(child.stdin));
     }
-    log::info!("[remote-viewer] Windows key capture off");
 }
 
-/// PC 전체의 키 입력 경로다 — 락 · 할당 · 로그 · IPC 금지(lib 테스트 `the_hook_callback_never_blocks` 가 소스로 본다).
-unsafe extern "system" fn remote_viewer_system_keys_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        // SAFETY: WH_KEYBOARD_LL 이고 code >= 0 이면 lparam 은 KBDLLHOOKSTRUCT 를 가리킨다.
-        let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let win_key = match key.vkCode {
-            vk if vk == u32::from(VK_LWIN) => Some(RemoteViewerWinKey::Left),
-            vk if vk == u32::from(VK_RWIN) => Some(RemoteViewerWinKey::Right),
-            _ => None,
-        };
-        if let Some(win_key) = win_key {
-            let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let injected = key.flags & LLKHF_INJECTED != 0;
-            // 조건이 풀린 직후(스레드가 아직 WM_QUIT 를 못 받았다)와 다른 창이 앞으로 온 순간을 여기서 한 번 더 거른다
-            let armed_hwnd = REMOTE_VIEWER_SYSTEM_KEYS_ARMED_HWND.load(Ordering::SeqCst);
-            // SAFETY: 인자 없는 조회다.
-            let capturing = armed_hwnd != 0 && unsafe { GetForegroundWindow() } as isize == armed_hwnd;
-            let session_id = REMOTE_VIEWER_SYSTEM_KEYS_ARMED_SESSION.load(Ordering::SeqCst);
-            let verdict = REMOTE_VIEWER_SYSTEM_KEYS_LEDGER.with(|ledger| {
-                let mut next = ledger.get();
-                let verdict = next.decide(win_key, down, injected, capturing);
-                ledger.set(next);
-                verdict
-            });
-            if let RemoteViewerWinKeyVerdict::Swallow(press) = verdict {
-                // 넘치면 버린다 — 삼킨 키를 잃는 것이 PC 전체 입력을 세우는 것보다 낫다(창 blur 의 release_all 이 원격을 뗀다)
-                if let Some(outbox) = REMOTE_VIEWER_SYSTEM_KEYS_OUTBOX.get() {
-                    let _ = outbox.try_send((session_id, press));
-                }
-                return 1;
-            }
+/// 가로챈 키를 그 탭의 뷰어 net 으로 — canvas 입력과 같은 `Input` 메시지라 뷰어 net 의 `key_fixups`(수식키 자리 바꿈 · ⌘ keyup
+/// 보정)가 그대로 걸린다. 창이 부르는 길이 아니라 주인 창 검사는 없다 — 대상은 Rust 가 정했다.
+fn send_captured_win_key(session_id: u64, code: &str, down: bool, repeat: bool) {
+    let event = RemoteInputEvent::Key { code: code.to_string(), down, repeat };
+    let input = GuiToViewerNetMessage::Input { events: Redacted::new(vec![event]) };
+    let Err(e) = crate::remote_viewer_link::viewer_net_send_to_session(session_id, &input) else {
+        return;
+    };
+    log::warn!("[remote-viewer] a key ({code}) captured by the Windows key hook for session #{session_id} was not sent: {}", e.message);
+    // 잃은 것이 up 이면 원격에 Win 이 눌린 채 남는다 — 창의 입력 길과 같이 전부 떼게 한다. 접속이 없으면 호스트가 이미 뗐다
+    if e.code != ErrorCode::NotFound {
+        if let Err(e) = crate::remote_viewer_link::viewer_net_send_to_session(session_id, &GuiToViewerNetMessage::ReleaseAll) {
+            log::warn!("[remote-viewer] release-all after a lost captured key for session #{session_id} was not sent either: {}", e.message);
         }
     }
-    // SAFETY: 받은 인자를 그대로 넘긴다. 첫 인자(훅 손잡이)는 무시된다.
-    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }

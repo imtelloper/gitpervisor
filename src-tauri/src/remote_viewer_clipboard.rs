@@ -1,8 +1,10 @@
 //! 원격 뷰어 쪽 클립보드 텍스트 동기화(DOCS/remote-desktop-design.md §7.7).
 //!
 //! 로컬 클립보드는 이 Rust 메인 프로세스가 다룬다 — 뷰어 창에는 클립보드 플러그인 권한을 주지 않는다(그 창은 상대가 보낸
-//! 비트스트림을 푸는 창이다, T11). 창은 "이 탭이 보이는가 · 토글이 켜졌는가"만 허용 목록 커맨드로 알린다. 창의 포커스는 둘로 안다 —
-//! 폴링마다 읽는 창 수준 포커스(`is_focused`)와 lib.rs 의 Focused 훅. 제어 권한은 창이 아니라 뷰어 net 이 알린 `Connected` 로 안다.
+//! 비트스트림을 푸는 창이다, T11). 창은 "이 탭이 보이는가 · 토글이 켜졌는가"만 허용 목록 커맨드로 알린다. 창의 포커스는 Linux ·
+//! macOS 는 둘로 안다 — 폴링마다 읽는 창 수준 포커스(`is_focused`)와 lib.rs 의 Focused 훅. Windows 는 전경 창(`GetForegroundWindow`)
+//! 하나로만 안다(Focused 이벤트는 다시 읽을 계기일 뿐 — `focused_viewer_window` 주석). 제어 권한은 창이 아니라 뷰어 net 이 알린
+//! `Connected` 로 안다.
 //!
 //! 규칙(§7.7):
 //! - 보낼 곳(대상)은 **포커스를 가진 뷰어 창에서 보이는 탭** 하나뿐이고, 그 탭이 제어 접속 · 토글 켬일 때만이다. 다른 일을 하며 복사한
@@ -16,16 +18,21 @@
 //! 보낸다 — 읽기 · 쓰기 동안 상태 락을 쥐지 않는다(X11 읽기는 소유자가 답할 때까지 멈춘다).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+#[cfg(not(windows))]
+use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use gpv_remote_core::local_frame::GuiToViewerNetMessage;
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::clipboard_text_is_sendable;
 
+#[cfg(not(windows))]
 use tauri::Manager;
 
-use crate::remote_viewer_link::{is_remote_viewer_window_label, RemoteViewerWindowEvent};
+#[cfg(not(windows))]
+use crate::remote_viewer_link::is_remote_viewer_window_label;
+use crate::remote_viewer_link::RemoteViewerWindowEvent;
 
 /// 로컬 클립보드를 보는 간격(대상이 있거나 들고 있는 호스트 텍스트가 있을 때만).
 const VIEWER_CLIPBOARD_POLL: Duration = Duration::from_millis(400);
@@ -98,9 +105,9 @@ pub(crate) enum ViewerClipboardSend {
 }
 
 pub(crate) struct ViewerClipboardSync {
-    /// Focused 훅이 마지막으로 알린 뷰어 창.
+    /// Focused 훅이 마지막으로 알린 뷰어 창. Windows 에서는 늘 None 이다(이벤트의 값을 쓰지 않는다).
     event_focused_window: Option<String>,
-    /// 마지막 폴링에서 창 수준 포커스(`is_focused`)를 가진 뷰어 창.
+    /// 마지막으로 읽은 포커스를 가진 뷰어 창 — Linux · macOS 는 창 수준 포커스(`is_focused`), Windows 는 전경 창.
     polled_focused_window: Option<String>,
     tabs: Vec<ViewerClipboardTab>,
     local_version: Option<u64>,
@@ -120,6 +127,8 @@ impl ViewerClipboardSync {
         self.tabs.last_mut().expect("just pushed")
     }
 
+    /// Windows 는 이 값을 쓰지 않는다(`focused_viewer_window` 주석) — 테스트만 이벤트로 포커스를 준다.
+    #[cfg(any(test, not(windows)))]
     pub(crate) fn window_focus(&mut self, window: &str, focused: bool) {
         if focused {
             self.event_focused_window = Some(window.to_string());
@@ -133,11 +142,13 @@ impl ViewerClipboardSync {
         self.polled_focused_window = window;
     }
 
-    /// 포커스를 가진 뷰어 창. 폴링이 읽은 창 수준 포커스가 먼저다: tauri-runtime-wry 2.11.2 는 웹뷰가 하나인 창의 `Focused` 를 tao 가
-    /// 아니라 WebView2 의 GotFocus/LostFocus 로 만들어, 창을 `set_focus` 로 올려 OS 전경 창이 뷰어여도 웹뷰가 포커스를 받지 않았으면
-    /// 훅은 "포커스 없음"인 채로 남는다(2026-12-02 Windows 실기 — 동기화가 양방향 다 멎었다). 거꾸로 Windows 의 tao `is_focused` 는
-    /// 웹뷰(자식 창)가 포커스를 가지면 false 라(최상위 창이 WM_KILLFOCUS 를 받는다) 평소의 "웹뷰를 누르고 쓰는" 상태는 훅이 맡는다.
-    /// Linux(GTK `is_active`) · macOS(`isKeyWindow`)는 창 수준 포커스가 웹뷰 포커스를 포함해 폴링 하나로도 맞다.
+    /// 포커스를 가진 뷰어 창. 폴링이 읽은 값이 먼저고, 없으면 Focused 이벤트다(이 구조체는 OS 를 모른다 — 무엇을 넣는지는 바깥 함수가 정한다).
+    /// - Linux(GTK `is_active`) · macOS(`isKeyWindow`): 창 수준 포커스가 웹뷰 포커스를 포함해 폴링 하나로도 맞고, 이벤트는 폴링 사이를 메운다.
+    /// - Windows: 둘 다 믿을 수 없어 전경 창(`GetForegroundWindow` 가 그 뷰어 창의 최상위 손잡이인가)만 폴링 자리에 넣고 이벤트 자리는
+    ///   비워 둔다. tao `is_focused` 는 웹뷰(자식 창)가 포커스를 가지면 false 고(최상위 창이 WM_KILLFOCUS 를 받는다), tauri-runtime-wry
+    ///   2.11.2 의 `Focused` 는 WebView2 GotFocus/LostFocus 로 만들어져 오지 않거나 뒤집혀 온다 — 2026-12-02 실기는 `set_focus` 로 올린
+    ///   창이 "포커스 없음"이었고, 2026-12-09 실기는 캔버스를 클릭한(웹뷰가 포커스를 가진 평소) 상태가 "포커스 없음"이 되어 Win 키
+    ///   가로채기가 꺼졌으며, 다른 앱이 전경인데 "포커스 있음"으로 4분 남기도 했다.
     fn focused_viewer_window(&self) -> Option<&str> {
         self.polled_focused_window.as_deref().or(self.event_focused_window.as_deref())
     }
@@ -194,14 +205,14 @@ impl ViewerClipboardSync {
         }
     }
 
-    /// Win 키를 가로챌 탭(창 라벨 · 세션) — 포커스를 가진 뷰어 창에서 보이는 제어 접속 탭이고 일시정지가 아니다. 클립보드 토글과는
-    /// 상관없다. 창 수준 판정일 뿐이고, 그 창이 실제 전경인지는 훅이 키마다 다시 본다.
-    pub(crate) fn system_keys_target(&self) -> Option<(&str, u64)> {
-        let focused = self.focused_viewer_window()?;
+    /// Win 키를 가로챌 탭들(창 라벨 · 세션) — 뷰어 창마다 보이는 제어 접속 탭이고 일시정지가 아니다. 클립보드 토글 · 포커스와는
+    /// 상관없다 — 어느 창이 전경인지는 훅이 키마다 본다.
+    pub(crate) fn system_keys_targets(&self) -> Vec<(&str, u64)> {
         self.tabs
             .iter()
-            .find(|tab| tab.control_connect.is_some() && !tab.paused && tab.visible && tab.window == focused)
+            .filter(|tab| tab.control_connect.is_some() && !tab.paused && tab.visible)
             .map(|tab| (tab.window.as_str(), tab.session_id))
+            .collect()
     }
 
     pub(crate) fn has_control_connection(&self) -> bool {
@@ -347,12 +358,13 @@ static VIEWER_CLIPBOARD: Mutex<ViewerClipboardSync> = Mutex::new(ViewerClipboard
 /// 폴링 스레드가 돌고 있다 — `VIEWER_CLIPBOARD` 아래에서만 바꾼다(끝나는 스레드와 새 접속이 엇갈려 스레드가 없는 채 남지 않게).
 static VIEWER_CLIPBOARD_POLLING: AtomicBool = AtomicBool::new(false);
 
-/// 폴링이 뷰어 창들의 창 수준 포커스를 읽는 함수 — `remote_viewer_clipboard_sync` 커맨드가 처음 불릴 때 앱 손잡이로 만들어 넣는다.
-/// 손잡이를 직접 두지 않고 함수로 감싼 것은 lib 테스트 exe 때문이다: 폴링 스레드는 테스트에서도 닿는 길(`forward_viewer_net_output`
-/// → 제어 접속)이라, 여기서 Wry 창 API 를 바로 부르면 tao 의 메뉴 코드까지 링크되어 Windows 테스트 exe 가 comctl32 v6 매니페스트 없이
-/// 뜨지 못한다(STATUS_ENTRYPOINT_NOT_FOUND — lib.rs 의 `tauri_channel_queue_patch_is_wired` 주석). 커맨드에서만 만들어지는 함수라
-/// 테스트 exe 에는 그 코드가 들어가지 않는다.
+/// 폴링이 뷰어 창들의 창 수준 포커스를 읽는 함수(Linux · macOS) — `remote_viewer_clipboard_sync` 커맨드가 처음 불릴 때 앱 손잡이로
+/// 만들어 넣는다. 손잡이를 직접 두지 않고 함수로 감싼 것은 lib 테스트 exe 때문이다: 폴링 스레드는 테스트에서도 닿는 길
+/// (`forward_viewer_net_output` → 제어 접속)이라, 여기서 Wry 창 API 를 바로 부르면 tao 의 메뉴 코드까지 링크된다(Windows 테스트 exe 가
+/// comctl32 v6 매니페스트 없이 뜨지 못한 STATUS_ENTRYPOINT_NOT_FOUND — lib.rs 의 `tauri_channel_queue_patch_is_wired` 주석).
+#[cfg(not(windows))]
 type PolledViewerFocus = Box<dyn Fn() -> Option<String> + Send + Sync>;
+#[cfg(not(windows))]
 static VIEWER_CLIPBOARD_FOCUS_PROBE: OnceLock<PolledViewerFocus> = OnceLock::new();
 
 fn viewer_clipboard() -> MutexGuard<'static, ViewerClipboardSync> {
@@ -362,33 +374,52 @@ fn viewer_clipboard() -> MutexGuard<'static, ViewerClipboardSync> {
 /// 탭 상태가 바뀔 때마다 Win 키 가로채기의 대상을 다시 정한다. 이 락 아래에서 부른다 — 늦게 계산한 옛 대상이 새것을 덮지 않게
 /// (저쪽은 기다리지 않는다).
 fn update_viewer_system_keys(sync: &ViewerClipboardSync) {
-    crate::remote_viewer_system_keys::remote_viewer_system_keys_set_capturing(sync.system_keys_target());
+    crate::remote_viewer_system_keys::remote_viewer_system_keys_set_capturing(&sync.system_keys_targets());
 }
 
-/// 창 수준 포커스를 가진 뷰어 창을 읽는 함수를 넣는다. 그 함수는 메인 스레드에 묻는 호출이라 폴링 스레드에서만 부른다(메인 스레드에서
-/// 부르면 스스로를 기다린다).
+/// 창 수준 포커스를 가진 뷰어 창을 읽는 함수를 넣는다(Linux · macOS — Windows 는 전경 창을 읽어 앱 손잡이가 필요 없다). 그 함수는
+/// 메인 스레드에 묻는 호출이라 폴링 스레드에서만 부른다(메인 스레드에서 부르면 스스로를 기다린다).
 pub(crate) fn remember_viewer_clipboard_app(app: &tauri::AppHandle) {
-    if VIEWER_CLIPBOARD_FOCUS_PROBE.get().is_some() {
-        return;
+    #[cfg(windows)]
+    let _ = app;
+    #[cfg(not(windows))]
+    {
+        if VIEWER_CLIPBOARD_FOCUS_PROBE.get().is_some() {
+            return;
+        }
+        let app = app.clone();
+        let probe: PolledViewerFocus = Box::new(move || {
+            app.webview_windows().into_iter().find_map(|(label, window)| {
+                // 묻는 사이 창이 닫혔으면 오류다 — 닫힌 창은 포커스를 가진 창이 아니다
+                let focused = is_remote_viewer_window_label(&label) && window.is_focused().unwrap_or(false);
+                focused.then_some(label)
+            })
+        });
+        // 두 커맨드가 동시에 넣으려 했으면 먼저 넣은 것이 같은 앱의 것이다 — 나중 것은 버린다
+        let _ = VIEWER_CLIPBOARD_FOCUS_PROBE.set(probe);
     }
-    let app = app.clone();
-    let probe: PolledViewerFocus = Box::new(move || {
-        app.webview_windows().into_iter().find_map(|(label, window)| {
-            // 묻는 사이 창이 닫혔으면 오류다 — 닫힌 창은 포커스를 가진 창이 아니다
-            let focused = is_remote_viewer_window_label(&label) && window.is_focused().unwrap_or(false);
-            focused.then_some(label)
-        })
-    });
-    // 두 커맨드가 동시에 넣으려 했으면 먼저 넣은 것이 같은 앱의 것이다 — 나중 것은 버린다
-    let _ = VIEWER_CLIPBOARD_FOCUS_PROBE.set(probe);
 }
 
+#[cfg(windows)]
+fn polled_focused_viewer_window() -> Option<String> {
+    crate::remote_viewer_system_keys::remote_viewer_system_keys_foreground_window()
+}
+
+#[cfg(not(windows))]
 fn polled_focused_viewer_window() -> Option<String> {
     VIEWER_CLIPBOARD_FOCUS_PROBE.get().and_then(|probe| probe())
 }
 
+/// Windows 는 이벤트의 값을 쓰지 않고 전경 창을 지금 다시 읽는다 — 이벤트는 "다시 볼 계기"일 뿐이다(`focused_viewer_window` 주석).
+/// 락 순서: 클립보드 상태 → Win 키 가로채기의 창 목록(허용된 순서다).
 pub(crate) fn note_viewer_window_focus(window: &str, focused: bool) {
     let mut sync = viewer_clipboard();
+    #[cfg(windows)]
+    {
+        let _ = (window, focused);
+        sync.window_focus_polled(polled_focused_viewer_window());
+    }
+    #[cfg(not(windows))]
     sync.window_focus(window, focused);
     update_viewer_system_keys(&sync);
 }
@@ -491,7 +522,7 @@ fn poll_viewer_clipboard() {
     let mut write_failures = ViewerClipboardFailureLog::default();
     loop {
         std::thread::sleep(VIEWER_CLIPBOARD_POLL);
-        // 상태 락 밖에서 묻는다 — 메인 스레드를 기다리는 호출이고, 메인 스레드의 Focused 훅이 그 락을 잡는다
+        // 상태 락 밖에서 묻는다 — Linux · macOS 는 메인 스레드를 기다리는 호출이고, 메인 스레드의 Focused 훅이 그 락을 잡는다
         let polled_focus = polled_focused_viewer_window();
         let wanted = {
             let mut sync = viewer_clipboard();
@@ -622,7 +653,7 @@ mod tests {
         // 다른 앱으로 갔다: 둘 다 아니다
         sync.window_focus_polled(None);
         assert!(!sync.wants_local_clipboard());
-        // Windows 의 평소: 웹뷰가 포커스를 가지면 창 수준 포커스는 false 다 — 훅이 맡는다
+        // 폴링이 없다고 하면 이벤트가 메운다(Linux · macOS 의 폴링 사이)
         sync.window_focus(WINDOW, true);
         assert!(sync.wants_local_clipboard());
         // 폴링이 다른 뷰어 창을 가리키면 그쪽이다(훅이 옛 창에 남아 있어도)
@@ -733,29 +764,39 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_key_target_is_the_focused_windows_visible_unpaused_control_tab_whatever_the_toggle() {
+    fn the_windows_key_targets_are_every_windows_visible_unpaused_control_tab_whatever_the_focus_or_toggle() {
         let mut sync = focused_control_tab(7);
-        assert_eq!(sync.system_keys_target(), Some((WINDOW, 7)));
+        assert_eq!(sync.system_keys_targets(), vec![(WINDOW, 7)]);
         // 클립보드 토글은 상관없다
         sync.tab_view(7, WINDOW, true, false);
-        assert_eq!(sync.system_keys_target(), Some((WINDOW, 7)));
+        assert_eq!(sync.system_keys_targets(), vec![(WINDOW, 7)]);
         sync.tab_paused(7, true);
-        assert_eq!(sync.system_keys_target(), None);
+        assert!(sync.system_keys_targets().is_empty());
         sync.tab_paused(7, false);
+        // 포커스가 없어도 대상이다 — 전경 창인지는 훅이 키마다 본다(2026-12-09: 캔버스를 클릭하면 포커스 판정이 꺼졌다)
         sync.window_focus(WINDOW, false);
-        assert_eq!(sync.system_keys_target(), None);
-        sync.window_focus(WINDOW, true);
+        sync.window_focus_polled(None);
+        assert_eq!(sync.system_keys_targets(), vec![(WINDOW, 7)]);
+        // 숨은 탭은 빠진다
+        sync.tab_view(7, WINDOW, false, true);
+        assert!(sync.system_keys_targets().is_empty());
+        sync.tab_view(7, WINDOW, true, true);
         // 다른 탭이 보이면 그 탭이다 — 보기 전용이면 아무것도 아니다
         sync.tab_view(8, WINDOW, true, true);
-        assert_eq!(sync.system_keys_target(), None);
+        assert!(sync.system_keys_targets().is_empty());
         sync.control_connected(8, 2);
-        assert_eq!(sync.system_keys_target(), Some((WINDOW, 8)));
+        assert_eq!(sync.system_keys_targets(), vec![(WINDOW, 8)]);
+        // 창이 둘이면 둘 다 나온다
+        sync.tab_view(9, "remote-viewer-2", true, true);
+        sync.control_connected(9, 4);
+        assert_eq!(sync.system_keys_targets(), vec![(WINDOW, 8), ("remote-viewer-2", 9)]);
+        sync.forget_tab(9);
         // 새 접속은 일시정지가 풀린 채 시작한다
         sync.tab_paused(8, true);
         sync.control_connected(8, 3);
-        assert_eq!(sync.system_keys_target(), Some((WINDOW, 8)));
+        assert_eq!(sync.system_keys_targets(), vec![(WINDOW, 8)]);
         sync.connection_ended(8, 3);
-        assert_eq!(sync.system_keys_target(), None);
+        assert!(sync.system_keys_targets().is_empty());
     }
 
     #[test]

@@ -1260,6 +1260,11 @@ pub fn run() {
     if let Some(code) = remote_input_task::run_remote_input_task_registrar() {
         std::process::exit(code);
     }
+    // 원격 뷰어의 Win 키 훅 자식(창 없음) — 같은 프로세스의 창이 전경이면 그 프로세스 안 LL 훅이 키를 못 받는다(remote_viewer_system_keys.rs).
+    #[cfg(windows)]
+    if let Some(code) = remote_viewer_system_keys::remote_viewer_win_key_hook_child::run_remote_viewer_win_key_hook_child() {
+        std::process::exit(code);
+    }
     // 서비스 일괄 제어의 관리자 권한 도우미로 띄워진 경우 — 창·플러그인·로그 없이 일만 하고 끝낸다(pc_care/services.rs).
     #[cfg(windows)]
     if let Some(code) = pc_care::services::run_elevated_batch_helper() {
@@ -1974,10 +1979,9 @@ pub fn run() {
                 }
                 // 클립보드 동기화는 포커스를 가진 뷰어 창의 보이는 탭에만 보낸다(§7.7)
                 if remote_viewer_link::is_remote_viewer_window_label(window.label()) {
-                    // 손잡이가 먼저다 — 아래의 포커스 기록이 Win 키 가로채기의 대상을 다시 정할 때 그 창을 찾는다
-                    if *focused {
-                        remote_viewer_system_keys::remote_viewer_system_keys_remember_window(window);
-                    }
+                    // 손잡이가 먼저다 — 아래의 포커스 기록이 Win 키 가로채기의 대상을 다시 정할 때 그 창을 찾는다. 창을 만들 때 이미
+                    // 기억했지만 이벤트가 올 때마다 다시 적는다(값은 믿지 않으니 조건을 걸지 않는다 — remote_viewer_clipboard.rs)
+                    remote_viewer_system_keys::remote_viewer_system_keys_remember_window(window);
                     remote_viewer_clipboard::note_viewer_window_focus(window.label(), *focused);
                 }
                 return;
