@@ -34,7 +34,7 @@
 | session-7 세션 도중 보기 전용으로 낮추기 | 묶음 C(같은 `net/host_session.rs`) |
 | 원격 PC 모니터 해상도 바꾸기(2026-12-09 사용자 요청 — 비교 문서는 "도입 안 함"으로 뒀던 것) | 권한 입력 중계 세션의 `desktop_backend.rs` · 디스플레이 쪽 파일 |
 
-**원격 해상도 바꾸기 — 설계 때 지킬 것**(아직 설계 전): 쓰임새는 원본이 작게 고정된 VM · 모니터 없는 PC(예: 1024x768 → 1600x900). 뷰어 툴바에서 그 모니터가 지원하는 모드 목록 중 고른다(제어 세션만). 세션 중에만 바꾸고 **세션이 끝나면 원래대로** — 도우미가 죽거나 PC 가 꺼져도 남지 않게 원래 모드를 디스크에 적어 두고 호스트 앱이 다음 시작 때 복원을 확인한다. 세 OS 모두(Windows `ChangeDisplaySettingsEx` · X11 RandR · macOS `CGDisplaySetDisplayMode`, Wayland 는 포털에 길이 없으면 "지원하지 않음"으로 답한다), Windows 10 · 11 · Server. 해상도가 바뀌면 캡쳐 실행을 새로 시작하고 `Displays` 를 다시 보낸다. 현장 사용자의 창 배치가 흐트러지는 것은 피할 수 없으니 호스트 배너에 바뀐 사실을 보인다.
+**원격 해상도 바꾸기 — 설계 때 지킬 것**(아직 설계 전): 쓰임새는 원본이 작게 고정된 VM · 모니터 없는 PC(예: 1024x768 → 1600x900). 뷰어 툴바에서 그 모니터가 지원하는 모드 목록 중 고른다(제어 세션만). 세션 중에만 바꾸고 **세션이 끝나면 원래대로** — 도우미가 죽거나 PC 가 꺼져도 남지 않게 원래 모드를 디스크에 적어 두고 호스트 앱이 다음 시작 때 복원을 확인한다. 세 OS 모두(Windows `ChangeDisplaySettingsEx` · X11 RandR · macOS `CGDisplaySetDisplayMode`, Wayland 는 포털에 길이 없으면 "지원하지 않음"으로 답한다), Windows 10 · 11 · Server. 해상도가 바뀌면 캡쳐 실행을 새로 시작하고 `Displays` 를 다시 보낸다. 현장 사용자의 창 배치가 흐트러지는 것은 피할 수 없으니 호스트 패널 · 감사 기록에 바뀐 사실을 보인다(호스트 배너는 2026-12-01 에 없앴다). 설계는 §8-N.
 
 ### 1.3 이번에 하지 않는다
 
@@ -186,3 +186,83 @@ F · G · H · J 를 구현했다. 전부 워크트리 `remote-adopt` 에 미커
 **실기로만 확인되는 것**: Wi-Fi 끊김 · 절전 복귀 뒤 자동 재접속, 낮추는 순간 눌린 키가 실제로 떼어지는지와 뷰어 창 표시, 점 커서 모양 · 저장 대화상자 위치 · 좁은 창에서 툴바 줄바꿈, 모니터를 꽂고 뺄 때 뷰어의 모니터 선택 갱신, GPU 없는 호스트에서 스크롤을 멈춘 뒤 마지막 위치가 보이는지와 보정 40장 동안의 CPU(측정의 인코딩 시간은 다른 빌드와 겹쳐 믿을 수 없다).
 
 **남은 것**: 이 브랜치는 커밋한 뒤 main(ba19ba8 — Wayland 수신 포함) 위로 리베이스했다(충돌은 `remote-viewer-session.ts` 한 곳, 양쪽을 다 살렸다 · 리베이스 뒤 위 검증을 다시 돌려 같은 결과, 프런트 판정은 196). main 병합은 사용자 요청 때. 권한 입력 중계 세션이 커밋하면 대기 후보(잠그기 · Lock 키 동기화 · 커서 채널).
+
+## 8. 3차 설계(2026-12-09) — 권한 입력 중계 세션이 커밋한 뒤 구현
+
+기준은 공유 트리 작업본의 도우미 파일(그 세션이 2026-12-09 "손을 뗐고 모양을 더 바꾸지 않는다"고 답했다). 구현은 그 커밋 위로 이 브랜치를 올린 뒤에 한다 — 미커밋 사본을 이 브랜치에 떠 오지 않는다.
+
+공통: net ↔ 도우미 메시지(`NetToAgentMessage` · `AgentToNetMessage`)에는 `Unknown` 이 없지만 둘은 늘 같은 판이라(첫 프레임이 앱 버전 일치를 본다) 변형을 더해도 된다 — 더할 때 도우미 `lib.rs` 의 `net_message_yields_to_session_end` 와 `session_guard.rs` 의 `on_net_message`(둘 다 빠짐없는 match)를 같이 고친다. 뷰어 ↔ 호스트 메시지는 지금까지처럼 더하기만 하고, 옛 상대는 `Unknown` 으로 버린다. 뷰어 창으로 가는 새 JSON type 은 `remote-video-decoder.ts` 의 `REMOTE_LINK_JSON_TYPES` 에 넣는다(안 넣으면 `Displays` 처럼 조용히 버려진다 — §7).
+
+### K. 원격 PC 잠그기(input-7 · session-6)
+
+- **무엇**: 뷰어 툴바 [잠그기](지금 잠근다) + "끝나면 잠그기"(세션 한 번짜리 토글, 기본 끔, 저장하지 않는다). 제어 세션만 — 보기 전용 뷰어가 남의 PC 를 잠그는 것은 막는다. 잠그기는 내리는 변경이라 호스트 설정 없이 허용한다(§0-4).
+- **와이어**: `HelloAck.canLock: bool`(serde default — 옛 호스트 · 잠글 길이 없는 백엔드는 false → 버튼을 그리지 않는다). `ViewerToHostMessage::LockHost`, `ViewerToHostMessage::LockOnEnd { on }`. net → 도우미: `NetToAgentMessage::LockDesktop`, `SessionEnd { reason, lock }`(lock 은 serde default).
+- **net**: `LockOnEnd` 는 세션 상태 하나로 기억한다. 세션이 어떤 사유로 끝나든(`connectionLost` 포함 — 망이 끊겨 자리를 비운 PC 가 바로 그 경우다) 그 값이 `SessionEnd.lock` 으로 간다. `end_agent_session` 이 돌려주는 `locked`(지금 `_locked` 로 버린다)를 감사 한 줄로 남긴다. `LockHost` 는 3초에 한 번(그 밖은 버린다). 보기 전용으로 낮춘 세션(G)은 둘 다 버린다.
+- **도우미**: `session_teardown_steps(unattended)` 를 `(unattended || lock)` 으로 — `LockDesktop` · `ConfirmDesktopLocked` 단계는 이미 있다. `lock_desktop` · `desktop_is_locked` 의 "아직 잠그지 않는다" 자리만 채운다:
+
+| OS | 잠그기 | 잠겼는지 |
+|---|---|---|
+| Windows(10 · 11 · Server) | 도우미에서 `LockWorkStation()` — 도우미는 사용자 세션의 사용자 토큰이다 | 이미 있는 `windows_session_is_locked()`(`WTSSessionInfoEx`), 잠금은 비동기라 2초까지 본다 |
+| Linux X11 · Wayland | `loginctl lock-session`(`XDG_SESSION_ID`), 없으면 `xdg-screensaver lock` | `loginctl show-session -p LockedHint` |
+| macOS | `login.framework` 의 `SACLockScreenImmediate`(비공개 — dlopen 실패면 `canLock = false`) | `CGSessionCopyCurrentDictionary` 의 `CGSSessionScreenIsLocked` |
+
+- **뷰어**: 커맨드 `remote_viewer_lock_host` · `remote_viewer_lock_on_end`(허용 목록 17 → 19와 그 구조 테스트), 툴바 버튼과 토글, 문구는 카탈로그.
+- **잠근 뒤**: Windows 에서 권한 입력 중계가 설치돼 있으면 잠금 화면이 보이고 암호를 칠 수 있다. 없으면 화면이 멈춘다(지금 동작 그대로 — 여기서 고치지 않는다).
+- **테스트**: 와이어 왕복 · 옛 형식, `route_viewer_message`(보기 전용 · 낮춘 세션은 버림), 단계 순수 함수(lock → 잠금 단계 포함), `relay_session`(가짜 도우미의 `lockRequested` 표지): 지금 잠그기 · 끝나면 잠그기 · **망이 끊겨 끝난 세션도 잠근다** · 토글을 끄면 안 잠근다.
+- **실기 필수**: Windows 11 · 10 · Server(RDP 세션에서 `LockWorkStation` 이 세션을 끊지 않는지), Ubuntu Xorg · Wayland, macOS(비공개 API).
+
+### L. Caps Lock · Num Lock 동기화(input-4)
+
+- **왜**: Lock 키는 지금 그냥 키로 간다. 접속할 때 두 PC 의 상태가 다르면 끝까지 어긋난다(뷰어는 소문자, 원격은 대문자).
+- **와이어**: `RemoteInputEvent::LockState { caps: Option<bool>, num: Option<bool> }`(새 변형 — 옛 호스트는 `Unknown` 으로 버린다). Scroll Lock 은 넣지 않는다.
+- **뷰어**(`remote-input-capture.ts`): **Lock 키가 아닌** 키의 keydown 에서 `getModifierState("CapsLock" · "NumLock")` 을 읽어 마지막에 보낸 값과 다르면 그 키 **앞에** `LockState` 를 넣는다. Lock 키 자신의 이벤트에서는 읽지 않는다 — 그 키는 그대로 건너가 원격을 뒤집으므로 같이 보내면 두 번 뒤집힌다. 입력 수집이 다시 시작되면(포커스 · 재접속) "보낸 값 없음"으로 되돌린다. 판정은 순수 함수.
+- **한쪽만 macOS 일 때**: Caps Lock 이 한/영 전환으로 바뀌는 보정(`MacCapsLockHangulToggle`)과 같은 조건에서 뷰어 net 이 `caps` 를 `None` 으로 지운다. macOS 뷰어는 `num` 을 보내지 않는다.
+- **도우미**: 원격의 지금 상태와 다를 때만 그 Lock 키를 한 번 눌렀다 뗀다. 판정 `lock_keys_to_toggle(host, wanted)` 는 순수 함수.
+
+| OS | 읽기 | 맞추기 |
+|---|---|---|
+| Windows | `GetKeyState(VK_CAPITAL · VK_NUMLOCK) & 1` | 기존 스캔코드 주입(권한 중계가 붙어 있으면 그 길로) |
+| X11 | `XkbGetState` 의 locked_mods | XTEST |
+| macOS | `CGEventSourceFlagsState` 의 AlphaShift | `IOHIDSetModifierLockState`(키 이벤트로는 안 뒤집힌다), Num 없음 |
+| Wayland | 포털에 읽는 길이 없다 | 하지 않는다(무시) |
+
+- **세션이 끝날 때 되돌리지 않는다** — 원격 사용자가 친 결과다.
+- **테스트**: TS 판정(Lock 키 이벤트에서는 안 보냄 · 값이 같으면 안 보냄 · 수집 재시작 뒤 다시 보냄), Rust 판정 · 와이어 · 보정(`caps` 지우기), Windows 주입 기록(`recording_inputs`).
+- **실기 필수**(입력 동작은 VM 가상 키보드로 잰다): 창 없는 도우미 프로세스에서 `GetKeyState` 의 토글 비트가 최신인지 — 묵은 값이면 읽는 자리를 주입하는 프로세스(권한 중계)로 옮긴다.
+
+### M. 커서 모양 전송(input-1 1단계)
+
+- **지금**: Windows · X11 은 커서를 영상에 그려 넣는다(지연이 붙는다). 그 위에 뷰어 자신의 포인터(화살표 · 작은 점)가 겹쳐 보인다. macOS 호스트는 영상에 커서가 없다.
+- **1단계가 하는 것**: 원격 커서의 **모양**을 뷰어로 보내 뷰어 포인터(CSS cursor)가 그 모양(I빔 · 크기 조절 · 손)이 되게 한다. 포인터는 뷰어 PC 가 그리므로 지연이 없다. 위치는 보내지 않는다. 영상에 그려 넣는 것은 그대로 둔다(보기 전용 세션 · 옛 뷰어가 쓴다) — 겹쳐 보이는 것은 지금과 같고, 그것을 없애는 것(제어 세션은 그려 넣지 않기)은 2단계다.
+- **통로**: 모양은 캡처 자식이 안다(DXGI `GetFramePointerShape` · XFixes). 캡처 자식의 stdout 은 FLV 뿐이라는 계약을 지키려고 **FLV script 태그(type 18)**에 싣는다 — 도우미는 FLV 를 조각째 넘기기만 하므로 고칠 것이 없고, 권한 중계의 SYSTEM 캡처 자식도 같은 길이다. net 의 `FlvVideoParser` 는 지금 script 태그를 읽고 버린다 → 우리 표식(`gpvC`)으로 시작하는 것만 꺼낸다.
+- **태그 본문**(AMF 아님): `gpvC` · 폭 · 높이 · 핫스팟 x · y(u16 LE) · RGBA. 128×128 을 넘는 모양은 보내지 않는다(브라우저가 그보다 큰 CSS 커서를 무시한다). 모양이 바뀔 때만 쓴다(DXGI 는 바뀔 때만 준다 · X11 은 cursor serial). 새 실행의 첫 프레임 앞에 지금 모양을 한 번 쓴다.
+- **net → 뷰어**: `HostToViewerMessage::CursorShape { id, image: Option<{ w, h, hotX, hotY, rgba(base64) }> }` — `id` 는 내용 해시, `image` 는 그 세션에서 처음 보내는 id 에만 싣는다(보낸 id 64개 기억, 넘치면 전부 잊고 다시). 초당 10건, 최신 것만(밀린 것은 버린다). 제어 세션에만 보낸다. 커서가 숨겨진 것은 보내지 않는다 — 뷰어 포인터가 사라지면 조작할 수 없다.
+- **뷰어**: 뷰어 net 의 호스트발 JSON 상한(10초 50건)과 따로 센다(10초 150건). 창은 id → CSS 문자열을 캐시한다(RGBA → canvas → blob URL · `url(...) hx hy, auto` — CSP `img-src` 에 `blob:` · `data:` 가 이미 있다). 커서 선택(H)에 "원격 모양"을 더해 기본으로 하고, 모양이 한 번도 안 오면(macOS · Wayland · 옛 호스트) 화살표.
+- **XOR 커서**(단색 · masked color — I빔): 뒤집는 픽셀은 CSS 로 표현할 수 없다 → 검은 불투명 + 흰 테두리 1px 로 바꾼다.
+- **테스트**: script 태그 인코딩 ↔ 파서 왕복 · 크기 상한 · 표식이 다른 script 태그는 계속 버림, net 의 id 캐시 · 초당 상한(순수 함수), TS 의 CSS 만들기, `relay_session`(가짜 도우미가 모양 태그를 섞어 보낸다 → 제어 세션은 받고 보기 전용은 못 받는다).
+- **실기 필수**: Windows(I빔 · 크기 조절 · 큰 커서 · HiDPI 배율), X11, 맞춤 배율에서 커서 크기가 어색하지 않은지.
+
+### N. 원격 모니터 해상도 바꾸기
+
+- **무엇**: 제어 세션의 뷰어가 지금 보는 모니터의 해상도를 그 모니터가 지원하는 것 중에서 고른다. 쓰임새는 작게 고정된 VM · 모니터 없는 PC. **세션이 끝나면 원래대로.**
+- **정정**: 호스트 배너는 2026-12-01 에 없앴다(§1.2 에 "배너에 보인다"고 적었던 것) → 호스트 패널의 접속 중 줄과 감사 기록에 보인다.
+- **와이어**: `RemoteDisplay.modes: Vec<{ width, height }>`(serde default 빈 목록 — 큰 것부터, 32개까지, 지금 주사율 · 색 깊이에서 가능한 것만). `ViewerToHostMessage::SetDisplayMode { displayId, width, height }`. net → 도우미 `SetDisplayMode`, 도우미 → net `DisplayModeChanged { displayId, device, from, to }`. 실패는 알림 `RemoteHostNoticeKind::DisplayModeFailed`.
+- **net**: 제어 세션만 · 3초에 한 번. `DisplayModeChanged` 를 받으면 ① `display-restore.json`(net 데이터 폴더 — 모니터별 **처음** 값만 적는다) ② GUI 세션 정보 ③ 감사 한 줄.
+- **도우미**: 요청을 방금 다시 센 모드 목록과 대조한다(목록에 없으면 거절 — 순수 함수). 바꾸고 나면 1초 주기 `display_change()` 가 크기 변화를 알아채 `Displays` 재전송과 캡처 재시작을 한다(이미 있는 길). 세션 정리의 `FinishDesktopSession` 단계에서 되돌린다 — 모든 끝(끊김 · 패닉 · 긴급 중지)이 이 단계를 지난다.
+
+| OS | 모드 목록 | 바꾸기 | 되돌리기 |
+|---|---|---|---|
+| Windows | `EnumDisplaySettingsW` | `ChangeDisplaySettingsExW` — `CDS_UPDATEREGISTRY` 없이(레지스트리에 안 남는 임시 변경) | `ChangeDisplaySettingsExW(device, NULL, …)` = 레지스트리 값으로 |
+| X11 | RandR `GetScreenResources` · `GetOutputInfo` | `SetCrtcConfig` | 적어 둔 값으로 |
+| macOS | `CGDisplayCopyAllDisplayModes` | `CGDisplaySetDisplayMode`(세션 한정 설정) | `CGRestorePermanentDisplayConfiguration` |
+| Wayland | 길이 없다 | — | `modes` 가 비어 뷰어에 메뉴가 없다 |
+
+- **도우미가 죽었을 때**: 세션이 끝났는데 도우미가 되돌렸다고 답하지 않았으면 net 이 도우미 exe 를 `--restore-displays <파일>` 로 한 번 돌린다. net 까지 죽었으면 다음에 호스트 net 이 뜰 때 파일이 남아 있는지 보고 같은 일을 한다. 되돌린 뒤 파일을 지운다.
+- **뷰어**: 툴바 모니터 메뉴 아래 해상도 선택(`modes` 가 둘 이상인 제어 세션만), "세션이 끝나면 원래 해상도로 돌아갑니다" 한 줄.
+- **한계**: RDP 세션 · 일부 가상 어댑터는 모드가 하나뿐이거나 바꾸기가 실패한다 → 메뉴가 없거나 실패 알림. 그 PC 앞 사용자의 창 배치는 흐트러진다(피할 수 없다 — 그래서 되돌린다).
+- **테스트**: 모드 대조 순수 함수, 복구 파일 왕복(처음 값만 남는다), 와이어, 정리 단계에 되돌리기가 있는지, `relay_session`(가짜 도우미 표지: 바꿈 · 세션 끝에 되돌림 · 도우미가 답 없이 죽으면 복구 실행).
+- **실기 필수**: gpv-win11 · gpv-win10 · Server(Hyper-V 기본 세션: 1024×768 → 1600×900 → 세션 끝에 복귀, 도우미를 강제로 죽였을 때 복귀), gpv-ubuntu Xorg, macOS.
+
+### 구현 순서와 분배
+
+커밋 뒤 리베이스 → K · L 을 나란히(opus 둘 — 도우미 쪽 파일이 다르다: `desktop_backend.rs` 대 `inject_*.rs`) → M(opus) → N(opus). 넷 다 `wire.rs` · `host.rs` · `host_session.rs` · `remote_viewer_link.rs` · 툴바를 같이 고치므로 M · N 은 앞 것이 끝난 뒤에 시작한다. 각 묶음은 자동 검사까지, 실기 항목은 사용자 확인을 받아 VM 에서(시험 VM 은 다른 세션과 같이 쓴다 — 쓰기 전에 묻는다).
