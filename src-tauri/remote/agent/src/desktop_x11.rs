@@ -1,5 +1,6 @@
 //! Linux X11 의 실제 백엔드(설계서 §6 · §7 의 X11 행): RandR 모니터 열거 · `--capture` 캡쳐 인자 · XTEST 입력 · 화면 보호기 걷기.
-//! Wayland 세션은 이 백엔드를 쓰지 않는다 — XWayland 의 루트 창에는 X 클라이언트만 보이고 XTEST 입력도 X 클라이언트에만 닿는다.
+//! Wayland 세션은 이 백엔드를 쓰지 않는다(포털 백엔드 `desktop_wayland` 가 맡는다) — XWayland 의 루트 창에는 X 클라이언트만 보이고
+//! XTEST 입력도 X 클라이언트에만 닿는다.
 
 use std::sync::Arc;
 
@@ -31,14 +32,15 @@ fn x11_display_is_on_this_machine(display: &str) -> bool {
     host.is_empty() || host == "unix"
 }
 
+/// `desktop_wayland::linux_session_is_wayland` 와 같은 규칙이어야 한다(그 테스트가 둘을 한 표에 견준다).
 fn x11_display_by_session_type(display: Option<&str>, wayland_display: Option<&str>, session_type: Option<&str>) -> Result<String, String> {
     match (session_type, wayland_display, display) {
-        (Some("wayland"), _, _) => Err("this is a Wayland session, and screen capture and input there need the desktop portal, which this build does not have yet".to_string()),
+        (Some("wayland"), _, _) => Err("this is a Wayland session — the portal backend serves it, not X11".to_string()),
         // XDG_SESSION_TYPE 이 x11 이라고 말하면 그것을 믿는다 — 같은 기계에 남은 Wayland 소켓이 있어도 이 세션의 화면은 X 서버다.
         (Some("x11"), _, Some(display)) => Ok(display.to_string()),
         (Some("x11"), _, None) => Err("XDG_SESSION_TYPE says x11 but DISPLAY is not set".to_string()),
         // 세션 종류를 모르면(ssh · systemd 서비스 · 오래된 로그인 관리자) Wayland 소켓이 있는지로 가린다.
-        (_, Some(_), _) => Err("WAYLAND_DISPLAY is set, so this looks like a Wayland session, which this build cannot capture or control yet".to_string()),
+        (_, Some(_), _) => Err("WAYLAND_DISPLAY is set, so this looks like a Wayland session — the portal backend serves it, not X11".to_string()),
         (_, None, Some(display)) => Ok(display.to_string()),
         (_, None, None) => Err("there is no X display (DISPLAY is not set)".to_string()),
     }

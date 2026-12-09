@@ -425,15 +425,15 @@ function koHostNotice(notice: RemoteHostNotice): string {
     case "controlRestored":
       return "원격 PC를 다시 조작할 수 있습니다.";
     case "permissionNeeded":
-      return "원격 PC에서 화면 기록 · 손쉬운 사용 권한을 허용해야 합니다.";
+      return "원격 PC에서 권한을 허용해야 합니다 — macOS: 화면 기록 · 손쉬운 사용. Linux(Wayland): 화면 공유 동의 창의 원격 조작 허용(끊고 다시 접속하면 그 창이 다시 뜹니다).";
     case "unlocking":
       return "원격 PC의 잠금을 푸는 중입니다…";
     case "needsLocalConsent":
-      return "원격 PC 앞에서 화면 공유 동의 창을 눌러야 합니다.";
+      return "원격 PC 화면에 화면 공유 동의 창이 떠 있습니다 — 그 PC 앞에서 [공유]를 눌러야 화면이 보입니다(조작하려면 그 창의 원격 조작 허용도 켭니다).";
     case "locked":
       return "원격 PC가 잠겼습니다.";
     case "noDisplay":
-      return "원격 PC에 켜진 디스플레이가 없습니다 — 모니터를 켜거나 더미 HDMI 플러그를 꽂아야 합니다. 원격 PC가 Linux 의 Wayland 세션이어도 이렇게 보입니다(그쪽에서 Xorg 세션으로 로그인해야 합니다).";
+      return "원격 PC에 켜진 디스플레이가 없습니다 — 모니터를 켜거나 더미 HDMI 플러그를 꽂아야 합니다. 원격 PC가 Linux Wayland 세션이면 그 데스크톱이 화면 공유(원격 데스크톱 포털)를 지원하지 않을 때도 이렇게 보입니다.";
     case "awaitingHostConfirm":
       return "원격 PC에서 확인을 기다리는 중입니다 — 그동안 입력이 전달되지 않습니다.";
     case "encoderFallback":
@@ -466,15 +466,15 @@ function enHostNotice(notice: RemoteHostNotice): string {
     case "controlRestored":
       return "The remote PC can be controlled again.";
     case "permissionNeeded":
-      return "Screen Recording and Accessibility permissions must be granted on the remote PC.";
+      return "A permission must be granted on the remote PC — macOS: Screen Recording and Accessibility. Linux (Wayland): \"Allow Remote Interaction\" in the screen sharing dialog (disconnect and connect again to get that dialog back).";
     case "unlocking":
       return "Unlocking the remote PC…";
     case "needsLocalConsent":
-      return "The screen sharing consent dialog must be accepted at the remote PC.";
+      return "A screen sharing dialog is open on the remote PC — someone at that PC has to press Share before the screen shows (and turn on \"Allow Remote Interaction\" there to control it).";
     case "locked":
       return "The remote PC is locked.";
     case "noDisplay":
-      return "The remote PC has no active display — turn on a monitor or plug in a dummy HDMI plug. A Linux PC in a Wayland session also shows up like this (log in to an Xorg session there).";
+      return "The remote PC has no active display — turn on a monitor or plug in a dummy HDMI plug. A Linux PC in a Wayland session also shows up like this when its desktop does not support screen sharing (the remote desktop portal).";
     case "awaitingHostConfirm":
       return "Waiting for confirmation on the remote PC — input is not delivered meanwhile.";
     case "encoderFallback":
@@ -605,7 +605,7 @@ const ko = {
       "Windows: 잠금 화면·로그온 화면·UAC 확인 창은 보이지도 조작되지도 않습니다. 관리자 권한으로 뜬 창은 보이지만 입력이 닿지 않습니다.",
     limitMac: "macOS: 처음 접속을 받을 때 화면 기록·손쉬운 사용 권한을 이 PC 앞에서 허용해야 합니다.",
     limitLinux:
-      "Linux: X11(Xorg) 세션에서만 받을 수 있습니다. Wayland 세션(Ubuntu 기본값)은 아직 지원하지 않습니다 — 로그인 화면의 톱니바퀴에서 \"Ubuntu on Xorg\" 를 고르세요.",
+      "Linux: Wayland 세션(GNOME — Ubuntu 기본값)은 처음 접속을 받을 때 이 PC 화면에 뜨는 화면 공유 동의 창에서 원격 조작 허용을 켜고 [공유]를 눌러야 합니다(선택은 기억됩니다). X11(Xorg) 세션은 그 창 없이 받습니다.",
   },
   addDevice: {
     title: "기기 추가",
@@ -839,7 +839,7 @@ export const remoteText = defineText(ko, {
       limitMac:
         "macOS: the first time you receive a connection, Screen Recording and Accessibility permissions must be granted at this PC.",
       limitLinux:
-        "Linux: receiving works in X11 (Xorg) sessions only. Wayland sessions (the Ubuntu default) are not supported yet — pick \"Ubuntu on Xorg\" from the gear on the login screen.",
+        "Linux: in a Wayland session (GNOME — the Ubuntu default) the first connection opens a screen sharing dialog on this PC — turn on \"Allow Remote Interaction\" there and press Share (the choice is remembered). An X11 (Xorg) session receives without that dialog.",
     },
     addDevice: {
       title: "Add device",

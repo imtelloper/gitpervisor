@@ -62,6 +62,10 @@ libc = "0.2"
 # global-hotkey)이 이미 쓰는 0.13.2 라 Cargo.lock 에 새 크레이트가 생기지 않는다(피처는 잠금 파일에 적히지 않는다).
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["randr", "shm", "xfixes", "xtest"] }
+# Wayland 호스트(portal_linux.rs): xdg-desktop-portal 의 RemoteDesktop · ScreenCast 를 세션 버스로 부른다 — 같은 PC 의 D-Bus 라 위의
+# "네트워크 크레이트 없음" 원칙과 어긋나지 않는다. 블로킹 API 만 쓴다(비동기 런타임을 들이지 않는다 — zbus 가 안에서 실행기 스레드
+# 하나를 돌릴 뿐이다). 메인 패키지의 의존성이 이미 쓰는 5.16 이라 Cargo.lock 에 새 크레이트가 생기지 않는다.
+zbus = "5"
 
 # 실제 프로세스 시험: 이 테스트 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄운다. libtest 가 stdout 에
 # 찍는 줄이 프레임 스트림을 깨므로 하네스를 끈다.

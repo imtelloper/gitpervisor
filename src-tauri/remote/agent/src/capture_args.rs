@@ -2,7 +2,7 @@
 //! `displays_windows` · `displays_x11` · `displays_macos` 가 한다.
 //!
 //! 후보는 가짜 모드의 시험 무늬(도우미 자신의 `--capture` — `native_capture`), Windows 의 `--capture` 둘(하드웨어 MFT ·
-//! OpenH264), Linux X11 · macOS 의 `--capture` OpenH264 하나씩이다. 다른 후보는 그 OS · 장치에서 잰 뒤에 더한다 — 추측으로 미리 써 두지 않는다.
+//! OpenH264), Linux X11 · Wayland(PipeWire) · macOS 의 `--capture` OpenH264 하나씩이다. 다른 후보는 그 OS · 장치에서 잰 뒤에 더한다 — 추측으로 미리 써 두지 않는다.
 
 use crate::desktop_backend::ViewerCaptureBox;
 
@@ -40,8 +40,13 @@ pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::ca
     use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder, NativeCaptureSource};
     let (width, height) = fit_inside_viewer_box(u64::from(FAKE_CAPTURE_WIDTH), u64::from(FAKE_CAPTURE_HEIGHT), viewer_box);
     let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FAKE_CAPTURE_FPS, max_kbps: FAKE_CAPTURE_MAX_KBPS };
-    crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args() }
+    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FAKE_CAPTURE_FPS, max_kbps: FAKE_CAPTURE_MAX_KBPS, source_fd: None };
+    crate::capture_supervisor::CaptureChildSpec {
+        encoder_name: encoder.name(),
+        args: args.to_child_args(),
+        #[cfg(target_os = "linux")]
+        source_fd: None,
+    }
 }
 
 /// 품질 사다리의 단 하나가 캡쳐 인자에 싣는 것(§6.7 의 표 — 값은 아직 [가정]이다).
@@ -83,7 +88,13 @@ pub(crate) fn capture_spec_with_peak_boost(spec: crate::capture_supervisor::Capt
     }
     let Ok(mut args) = parse_native_capture_args(&spec.args[1..]) else { return spec };
     args.max_kbps = args.max_kbps.saturating_mul(CAPTURE_PEAK_BOOST_FACTOR);
-    crate::capture_supervisor::CaptureChildSpec { encoder_name: spec.encoder_name, args: args.to_child_args() }
+    // 물려줄 원본 연결(Wayland)은 그대로 넘긴다 — 잃으면 자식이 `--source-fd` 없이 떠서 곧바로 끝난다.
+    crate::capture_supervisor::CaptureChildSpec {
+        encoder_name: spec.encoder_name,
+        args: args.to_child_args(),
+        #[cfg(target_os = "linux")]
+        source_fd: spec.source_fd,
+    }
 }
 
 /// 그 단에서 내보낼 그림 크기: 단의 분수를 곱한 뒤(짧은 변은 단의 바닥까지만) 뷰어 상자 안으로(`fit_inside_viewer_box`).
@@ -142,7 +153,7 @@ pub(crate) fn windows_capture_child_specs_for_source(source: &WindowsCaptureSour
     let rung_capture = quality_rung_capture(rung);
     let dxgi = NativeCaptureSource::Dxgi { adapter_index: source.adapter_index, output_index: source.output_index };
     let (width, height) = capture_frame_size(source.width, source.height, rung, viewer_box);
-    let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps };
+    let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps, source_fd: None };
     let (width, height) = software_encoder_frame_size(source.width, source.height, rung, viewer_box);
     let software = NativeCaptureArgs { encoder: NativeCaptureEncoder::OpenH264, width, height, fps: rung_capture.software_fps, ..hardware };
     vec![
@@ -161,8 +172,27 @@ pub(crate) fn x11_capture_child_spec(monitor: gpv_remote_core::pointer::DesktopP
     // 루트 창 좌표는 0 이상이다 — RandR 모니터는 루트 창 안에 있다.
     let source = NativeCaptureSource::X11 { left: monitor.left.max(0) as u32, top: monitor.top.max(0) as u32, width: monitor.width, height: monitor.height };
     let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps };
-    crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args() }
+    let args = NativeCaptureArgs { source, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None };
+    crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args(), source_fd: None }
+}
+
+/// Wayland 포털의 PipeWire 스트림을 도우미 자신의 `--capture` 로 잡아 OpenH264 로 낸다(capture_pipewire.rs). 크기 · fps · 비트레이트는
+/// X11 과 같은 규칙이다(스트림 `size` 를 모니터 크기로). PipeWire 연결은 감독 루프가 띄울 때마다 `source_fd` 로 새로 연다.
+#[cfg(target_os = "linux")]
+pub(crate) fn pipewire_capture_child_spec(
+    node_id: u32,
+    stream_width: u32,
+    stream_height: u32,
+    rung: u8,
+    viewer_box: ViewerCaptureBox,
+    source_fd: crate::capture_supervisor::CaptureSourceFdOpener,
+) -> crate::capture_supervisor::CaptureChildSpec {
+    use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder, NativeCaptureSource};
+    let rung_capture = quality_rung_capture(rung);
+    let (width, height) = software_encoder_frame_size(stream_width, stream_height, rung, viewer_box);
+    let encoder = NativeCaptureEncoder::OpenH264;
+    let args = NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None };
+    crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args(), source_fd: Some(source_fd) }
 }
 
 /// macOS 디스플레이 하나를 도우미 자신의 `--capture` 로 잡아 OpenH264 로 낸다(capture_macos.rs). 크기는 픽셀이다(Retina 는 포인트의
@@ -173,7 +203,7 @@ pub(crate) fn macos_capture_child_spec(display_id: u32, pixel_width: u32, pixel_
     let rung_capture = quality_rung_capture(rung);
     let (width, height) = software_encoder_frame_size(pixel_width, pixel_height, rung, viewer_box);
     let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps };
+    let args = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None };
     crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args() }
 }
 
@@ -465,5 +495,27 @@ mod x11_tests {
             }
         }
         assert_eq!(checked, 24);
+    }
+
+    fn sentinel_opener() -> crate::capture_supervisor::CaptureSourceFdOpener {
+        std::sync::Arc::new(|| Err("sentinel opener".to_string()))
+    }
+
+    #[test]
+    fn the_pipewire_candidate_follows_the_x11_rules_and_carries_its_connection_opener() {
+        let spec = pipewire_capture_child_spec(63, 1600, 900, 0, DEFAULT_BOX, sentinel_opener());
+        assert_eq!(spec.encoder_name, "openh264");
+        assert_eq!(spec.args.join(" "), "--capture --source pipewire:63 --encoder openh264 --size 1600x900 --fps 30 --max-kbps 8000");
+        // 실행마다 여는 것은 받은 그것이다
+        assert_eq!(spec.source_fd.as_ref().map(|open| open().unwrap_err()), Some("sentinel opener".to_string()));
+        // 4K 스트림 · 단 2 는 X11 과 같은 크기 · fps · 상한
+        let x11 = |width, height, rung| x11_capture_child_spec(DesktopPixelRect { left: 0, top: 0, width, height }, rung, DEFAULT_BOX).args[3..].join(" ");
+        let pipewire = |width, height, rung| pipewire_capture_child_spec(1, width, height, rung, DEFAULT_BOX, sentinel_opener()).args[3..].join(" ");
+        assert_eq!(pipewire(3840, 2160, 0), x11(3840, 2160, 0));
+        assert_eq!(pipewire(2560, 1440, 2), x11(2560, 1440, 2));
+        // 직결 상한을 올려도 연결을 여는 것을 잃지 않는다
+        let boosted = capture_spec_with_peak_boost(spec, 0, true);
+        assert!(boosted.args.join(" ").ends_with("--max-kbps 16000"), "{:?}", boosted.args);
+        assert!(boosted.source_fd.is_some());
     }
 }

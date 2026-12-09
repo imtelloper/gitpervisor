@@ -1,10 +1,10 @@
 //! 도우미가 OS 에 하는 일(디스플레이 열거 · 입력 주입 · 화면 유지 · 잠금)의 호출 지점.
 //!
-//! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나이고 한 빌드에 사는 것은 많아야 둘(실제 + 가짜)이다. 실제 백엔드는
-//! Windows · Linux X11 · macOS 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 화면 유지. 잠금은 무인 접속(M2)의 몫이라 그 분기는 하지 않은
-//! 일을 로그에 말하기만 한다(M1 의 세션은 전부 유인이고 유인 세션의 정리는 잠그지 않는다 — 설계서 §9.1 의 `session_lock.rs`).
-//! 그 밖(Wayland 세션 · X 서버에 붙지 못한 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈 디스플레이
-//! 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
+//! 백엔드는 trait 가 아니라 enum 이다 — OS 마다 하나(Linux 는 X11 · Wayland 둘)이고 한 빌드에 사는 것은 실제 + 가짜다. 실제 백엔드는
+//! Windows · Linux X11 · Linux Wayland(포털) · macOS 에 있다: 디스플레이 열거 · 캡쳐 · 입력 주입 · 화면 유지. 잠금은 무인 접속(M2)의
+//! 몫이라 그 분기는 하지 않은 일을 로그에 말하기만 한다(M1 의 세션은 전부 유인이고 유인 세션의 정리는 잠그지 않는다 — 설계서 §9.1 의
+//! `session_lock.rs`). 그 밖(X 서버에 붙지 못한 X11 세션의 Linux)의 가짜가 아닌 실행은 `Unavailable` 이다 — 되는 척하지 않고 빈
+//! 디스플레이 목록 · 빈 후보 목록 · "잠기지 않음"을 돌려준다.
 
 use gpv_remote_core::wire::{RemoteDisplay, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
 
@@ -75,6 +75,8 @@ pub(crate) enum DesktopBackend {
     Windows(WindowsDesktop),
     #[cfg(target_os = "linux")]
     X11(crate::desktop_x11::X11Desktop),
+    #[cfg(target_os = "linux")]
+    Wayland(crate::desktop_wayland::WaylandDesktop),
     #[cfg(target_os = "macos")]
     MacOs(crate::desktop_macos::MacDesktop),
     #[cfg(feature = "fake-agent")]
@@ -94,6 +96,9 @@ impl DesktopBackend {
         #[cfg(target_os = "linux")]
         {
             let env = |name: &str| std::env::var(name).ok();
+            if crate::desktop_wayland::linux_session_is_wayland(env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref()) {
+                return Self::Wayland(crate::desktop_wayland::WaylandDesktop::new());
+            }
             let display = crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref());
             match display.and_then(|display| crate::desktop_x11::X11Desktop::connect(&display)) {
                 Ok(desktop) => Self::X11(desktop),
@@ -119,6 +124,33 @@ impl DesktopBackend {
         match self {
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.missing_permission(permission),
+            // 동의 창의 원격 조작 스위치를 켜지 않은 제어 세션.
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.missing_permission(permission),
+            _ => false,
+        }
+    }
+
+    /// 호스트 화면에 화면 공유 동의 창이 떠 있어 디스플레이 목록이 사용자가 누른 뒤에야 나오는가(Wayland 포털). 세션 가드가
+    /// `HostNotice { needsLocalConsent }` 를 보낸다.
+    pub(crate) fn awaiting_local_consent(&mut self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.awaiting_local_consent(),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => fake.awaiting_local_consent,
+            _ => false,
+        }
+    }
+
+    /// 호스트 앞의 사용자가 공유를 멈췄는가(동의 창 취소 · GNOME 상단 표시줄의 공유 중지) — 세션 가드가 세션을 `hostStopped` 로 끝낸다.
+    /// 호스트에 그런 단추가 없는 백엔드는 언제나 false.
+    pub(crate) fn host_stopped_sharing(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.host_stopped_sharing(),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => fake.host_stopped_sharing,
             _ => false,
         }
     }
@@ -135,6 +167,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.displays(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.displays(),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.displays(),
             #[cfg(feature = "fake-agent")]
@@ -162,6 +196,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
             // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
@@ -189,6 +225,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.display_change(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.display_change(),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.display_change(),
             #[cfg(feature = "fake-agent")]
@@ -205,6 +243,8 @@ impl DesktopBackend {
             Self::Windows(_) => {}
             #[cfg(target_os = "linux")]
             Self::X11(_) => {}
+            #[cfg(target_os = "linux")]
+            Self::Wayland(_) => {}
             #[cfg(target_os = "macos")]
             Self::MacOs(_) => {}
             #[cfg(feature = "fake-agent")]
@@ -222,6 +262,8 @@ impl DesktopBackend {
             Self::Windows(desktop) => desktop.input.inject(events),
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.inject(events),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.inject(events),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.inject(events),
             #[cfg(feature = "fake-agent")]
@@ -249,6 +291,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.release_inputs(up_events),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.release_inputs(up_events),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.release_inputs(up_events),
             #[cfg(feature = "fake-agent")]
@@ -282,6 +326,8 @@ impl DesktopBackend {
             }
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.keep_screen_awake(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.keep_screen_awake(),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.keep_screen_awake(),
             #[cfg(feature = "fake-agent")]
@@ -289,8 +335,8 @@ impl DesktopBackend {
         }
     }
 
-    /// 제어 세션의 클립보드 동기화가 쓸 클립보드(§7.7). None = 이 백엔드에서는 하지 않는다: `Unavailable`(macOS · Wayland — 화면도
-    /// 입력도 없는 세션이다)과 테스트 백엔드(`wakes_the_screen` 이 false — 지금 쓰고 있는 PC 의 클립보드를 건드리지 않는다).
+    /// 제어 세션의 클립보드 동기화가 쓸 클립보드(§7.7). None = 이 백엔드에서는 하지 않는다: `Unavailable`(화면도 입력도 없는 세션이다),
+    /// XWayland 가 없는 Wayland 세션과 테스트 백엔드(`wakes_the_screen` 이 false — 지금 쓰고 있는 PC 의 클립보드를 건드리지 않는다).
     pub(crate) fn host_clipboard_access(&self) -> Option<crate::host_clipboard::HostClipboardAccess> {
         match self {
             Self::Unavailable => None,
@@ -298,6 +344,8 @@ impl DesktopBackend {
             Self::Windows(desktop) => desktop.wakes_the_screen.then_some(crate::host_clipboard::HostClipboardAccess::Os),
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.wakes_the_screen.then_some(crate::host_clipboard::HostClipboardAccess::Os),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.host_clipboard_access(),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.wakes_the_screen.then_some(crate::host_clipboard::HostClipboardAccess::Os),
             #[cfg(feature = "fake-agent")]
@@ -330,6 +378,10 @@ impl DesktopBackend {
             // 키보드 · 포인터를 잡은(grab) 창일 뿐이라 입력이 그 창으로 가는데, 그것을 "닿지 않음"으로 가를 표준 질의가 없다.
             #[cfg(target_os = "linux")]
             Self::X11(_) => DesktopControlReach::Reachable,
+            // 포털 입력은 컴포지터가 실제 장치처럼 넣는다 — 승격 창 같은 "닿지 않는 창"이 없다. 입력을 허락받지 못한 것은 세션 시작에 한 번
+            // 알린다(`missing_permission`). 잠금 화면 위에서 어떻게 되는지는 아직 재지 않았다.
+            #[cfg(target_os = "linux")]
+            Self::Wayland(_) => DesktopControlReach::Reachable,
             // 손쉬운 사용 권한이 없는 것은 세션 시작에 한 번 알린다(`missing_permission`). 잠금 화면 · 보안 입력(암호 칸)을 가를
             // 질의는 아직 재지 않았다.
             #[cfg(target_os = "macos")]
@@ -349,6 +401,9 @@ impl DesktopBackend {
             // X 서버의 화면 보호기는 1초마다 유휴 시간을 되돌릴 뿐이라 놓을 것이 없다.
             #[cfg(target_os = "linux")]
             Self::X11(_) => {}
+            // 포털 세션은 접속 세션과 수명이 같다 — 닫아야 호스트의 "화면 공유 중" 표시가 내려간다.
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.finish_desktop_session(),
             // 화면 유지 요청은 세션과 수명이 같다.
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.finish_desktop_session(),
@@ -365,6 +420,8 @@ impl DesktopBackend {
             Self::Windows(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
             #[cfg(target_os = "linux")]
             Self::X11(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
             #[cfg(target_os = "macos")]
             Self::MacOs(_) => agent_log!("the desktop was not locked: this build does not lock it yet"),
             #[cfg(feature = "fake-agent")]
@@ -384,6 +441,8 @@ impl DesktopBackend {
             Self::Windows(_) => false,
             #[cfg(target_os = "linux")]
             Self::X11(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Wayland(_) => false,
             #[cfg(target_os = "macos")]
             Self::MacOs(_) => false,
             #[cfg(feature = "fake-agent")]
@@ -458,6 +517,10 @@ pub(crate) struct FakeDesktop {
     /// 제어 세션이 시작된 뒤 호스트에서 이것을 복사한 것처럼 보인다(호스트 → 뷰어 클립보드 시험). 프로세스 시험 · e2e 는
     /// `crate::FAKE_AGENT_HOST_CLIPBOARD_ENV` 로 준다.
     pub(crate) host_clipboard_copy: Option<String>,
+    /// `awaiting_local_consent` 의 답. 가짜에는 동의 창이 없다 — 세션 가드의 알림 배선을 재는 테스트만 켠다.
+    pub(crate) awaiting_local_consent: bool,
+    /// `host_stopped_sharing` 의 답. 세션 가드의 배선을 재는 테스트만 켠다.
+    pub(crate) host_stopped_sharing: bool,
 }
 
 #[cfg(feature = "fake-agent")]
@@ -472,6 +535,8 @@ impl FakeDesktop {
             control_reach: DesktopControlReach::Reachable,
             display_change: None,
             host_clipboard_copy: std::env::var(crate::FAKE_AGENT_HOST_CLIPBOARD_ENV).ok(),
+            awaiting_local_consent: false,
+            host_stopped_sharing: false,
         })
     }
 

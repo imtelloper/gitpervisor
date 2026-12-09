@@ -416,6 +416,16 @@ console.log("뷰어 창 — 입력이 닿지 않는 상태의 알림");
     connected([{ kind: "elevatedWindow" }, { kind: "noDisplay" }, { kind: "controlRestored" }]),
   );
   check("접속할 때 실려 온 알림에도 같은 규칙이 걸린다", kinds(fromHelloAck) === "noDisplay", kinds(fromHelloAck));
+
+  // Linux Wayland 호스트: 동의 창을 누르기 전에는 화면이 없고(알림), 누른 뒤에야 영상이 온다
+  let waiting = session.applyRemoteViewerLinkMessage(
+    session.REMOTE_VIEWER_SESSION_START,
+    connected([{ kind: "needsLocalConsent" }, { kind: "encoderFallback", detail: "openh264" }]),
+  );
+  waiting = shown(waiting, "noDisplay");
+  check("화면이 오기 전에는 그 알림이 떠 있다", kinds(waiting) === "needsLocalConsent,encoderFallback,noDisplay", kinds(waiting));
+  waiting = session.applyRemoteViewerLinkMessage(waiting, { type: "VideoHeader", runId: 1, displayId: 0, width: 1600, height: 900, fps: 30, rung: 0, avcc: "" });
+  check("화면이 오면 '아직 화면이 없다'는 알림만 내려간다", kinds(waiting) === "encoderFallback", kinds(waiting));
 }
 
 // ── 툴바 [파일] 버튼(DOCS/remote-file-transfer-design.md §4-3) ────────────────

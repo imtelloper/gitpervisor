@@ -102,13 +102,6 @@ pub fn remote_host_elevated_token_refused() -> &'static str {
     }
 }
 
-pub fn remote_host_wayland_session_has_no_screen() -> &'static str {
-    match lang() {
-        Lang::Ko => "이 로그인 세션은 Wayland 라서 접속을 받아도 화면을 보내거나 조작을 받을 수 없습니다(아직 X11 세션만 지원합니다) — 로그아웃한 뒤 로그인 화면의 톱니바퀴에서 \"Ubuntu on Xorg\" 를 골라 다시 로그인하세요.",
-        Lang::En => "This login session uses Wayland, so even when a connection is accepted the screen cannot be sent or controlled (only X11 sessions are supported so far) — log out, then pick \"Ubuntu on Xorg\" from the gear on the login screen and log in again.",
-    }
-}
-
 pub fn remote_host_config_unreadable(path: &dyn Display, err: &dyn Display) -> String {
     match lang() {
         Lang::Ko => format!("원격 접속 받기 설정을 읽지 못했습니다({path}): {err}"),

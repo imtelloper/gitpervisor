@@ -1216,7 +1216,7 @@ avcC를 낸다(amf는 이 PC에서 인코더가 안 열려 미확인, videotoolb
 | **macOS** — 캡쳐 `avfoundation` · 인코드 VideoToolbox · 입력 `CGEventPost`(가상 키코드, 포인트 좌표) | 수식키 자리 바꿈(Alt → ⌘, Win → Option) — Win 조합은 뷰어 Windows가 먼저 먹어서 ⌘를 Win 자리에 두면 ⌘C·⌘V조차 못 보낸다. **입력 소스 전환**은 툴바(호스트가 API로 바꾼다 — §7.4) · **더블클릭·드래그·Caps Lock**(§7.4) | 기준. **Retina 좌표**(포인트 대 픽셀), Secure Input 중 주입`[입력 S9]`, 주입한 keydown의 자동 반복 | 위 둘의 합(자리 바꿈은 Alt → ⌘, Super → Option) |
 | **Ubuntu** — 캡쳐 포털+PipeWire+`gst-launch` · 인코드 x264enc/VA · 입력 포털 `NotifyKeyboardKeycode`(evdev)·`NotifyPointerMotionAbsolute`(스트림 좌표) | Win 키 → Super(둘 다 뷰어 OS가 먼저 먹는다 — 툴바). **ibus/fcitx에서 한/영 주입** · 키 반복은 호스트 쪽 클라이언트가 한다(뷰어의 repeat는 버린다) | 수식키 자리 바꿈(⌘ → Alt, Option → Super) | 기준. **`restore_token` 재사용**, 잠금 해제 뒤 포털 시작 지연 |
 
-**Ubuntu 24.04.5 Desktop 실기(2026-12-08 · Hyper-V VM · 상대는 Windows 10 VM)** — 표의 Ubuntu 줄은 설계이고, 구현된 호스트는 X11 뿐이다.
+**Ubuntu 24.04.5 Desktop 실기(2026-12-08 · Hyper-V VM · 상대는 Windows 10 VM)** — 표의 Ubuntu 줄 가운데 호스트는 X11 과 GNOME Wayland(12-09, 부록 D-8) 둘 다 구현됐다.
 
 - **뷰어(WebKitGTK 2.52)**: 기본 설치에는 GStreamer H.264 디코더가 없다(`gst-inspect-1.0` 에 h264 디코더 0개) — 접속이 "이 PC는 원격
   화면(H.264)을 풀 수 없어…"로 끝난다. `gstreamer1.0-libav` 를 깔고 앱을 다시 띄우면 `avdec_h264` 로 풀린다: Windows 호스트의
@@ -1224,9 +1224,11 @@ avcC를 낸다(amf는 이 PC에서 인코더가 안 열려 미확인, videotoolb
   (apt 는 권장 패키지를 같이 깐다), 종료 사유 문구가 패키지 이름을 말한다(AppImage · 다른 배포판 몫).
 - **호스트 · Xorg 세션**(로그인 화면의 "Ubuntu on Xorg", 또는 `/etc/gdm3/custom.conf` 의 `WaylandEnable=false`): 승인 창 →
   `--source x11:0,0,1600x900 --encoder openh264` 로 캡처되고, Windows 뷰어의 클릭 · 키 입력이 우분투에 닿는다.
-- **호스트 · Wayland 세션(Ubuntu 기본값)**: **미구현**이다(포털 경로 없음 — 도우미가 `DesktopBackend::Unavailable`). net 은 접속을 받고
-  승인 창도 뜨는데, 뷰어에는 "켜진 디스플레이가 없습니다"만 보였다. 받기를 켠 쪽 상태 줄에 사유를 붙이고
-  (`remote_host_wayland_session_has_no_screen`), 설정의 "Linux: GNOME Wayland 에서만 받을 수 있고…"(실제와 반대)를 고쳤다.
+- **호스트 · Wayland 세션(Ubuntu 기본값)**: **2026-12-09 구현 · 실기**(부록 D-8, 뷰어는 Windows 11). 앱의 승인 창 → GNOME 의
+  "Remote Desktop" 동의 창([Share]) → PipeWire 스트림이 `gst-launch-1.0 pipewiresrc` 로 캡처되고(1600×900), 뷰어의 클릭 · 휠 ·
+  오른쪽 클릭 · 키 입력 · 툴바 [한/영]이 닿는다. 동의 창의 "Allow Remote Interaction"은 **기본이 꺼짐**이다 — 켜지 않고 [Share] 하면
+  화면만 보이고 뷰어에 "제어 권한 없음" 알림이 뜬다(다음 접속에서 동의 창이 다시 뜬다). 12-08 에 붙였던 "Wayland 세션은 화면을 보낼 수
+  없습니다" 상태 줄(`remote_host_wayland_session_has_no_screen`)은 걷어냈다.
 
 **OS가 달라 어긋나는 것을 와이어에서 통일하는 방법**
 
@@ -1606,7 +1608,7 @@ PC(EnableLUA=0)와 내장 Administrator 계정은 모든 프로세스가 High라
    전부 `Redacted` 로 감싼다.
 8. **호스트 쪽** — 도우미(사용자 세션의 프로세스 — net 은 네트워크만)가 제어 세션 동안만 스레드 하나로 읽고 쓴다(`host_clipboard.rs`,
    `arboard` — Windows · X11 · macOS 같은 코드, 400ms 폴링, Windows 는 `GetClipboardSequenceNumber` 로 "안 바뀜"을 읽지 않고 가린다).
-   세션 밖 · 보기 전용에서는 클립보드에 손대지 않는다. macOS · Wayland 호스트는 백엔드가 `Unavailable` 이라(화면도 입력도 없다)
+   세션 밖 · 보기 전용에서는 클립보드에 손대지 않는다. macOS 호스트는 백엔드가 `Unavailable` 이라(화면도 입력도 없다)
    하지 않는다. 가짜 도우미는 실제 클립보드 대신 입력 기록 파일에 `{"marker":"clipboardText"}` 줄을 적고, 호스트의 "복사"는
    `GPV_FAKE_AGENT_HOST_CLIPBOARD` 환경 변수로 받는다. X11 에서 도우미가 넣은 내용은 도우미가 선택 영역의 주인이라, 세션이 끝나 도우미가
    끝나면 클립보드 매니저가 받아 가지 않는 한 사라진다.
@@ -1616,7 +1618,8 @@ PC(EnableLUA=0)와 내장 Administrator 계정은 모든 프로세스가 High라
    검사), 포커스는 Focused 훅이, 제어 권한은 뷰어 net 의 `Connected` 가 알린다. 호스트의 텍스트는 뷰어 창으로 넘기지 않는다.
 10. **기록** — 접속 기록(감사)에는 내용도 건수도 남기지 않는다(복사할 때마다 줄이 쌓인다). 로그에는 길이만(§11.6).
 
-GNOME Wayland 호스트는 여전히 범위 밖이다(창 없는 프로세스의 클립보드 접근 · 포털은 실기 전).
+GNOME Wayland 호스트(2026-12-09)는 XWayland(`DISPLAY`)가 있으면 X11 과 같은 코드(`arboard`)로 한다 — mutter 가 X 클립보드와 Wayland
+클립보드를 잇는다. 실기: 뷰어 → 호스트 방향 확인(115바이트, 양쪽 길이 일치) · **호스트 → 뷰어 방향은 미실측**. XWayland 가 없으면 하지 않는다.
 
 ---
 
@@ -2625,7 +2628,7 @@ M1의 두 대 실기 전에, 실제 앱 `perMachine` 설치본·passive 업데�
 | M1a 뼈대 — **한 대로 완결** · **끝남(2026-11-27)** | 워크스페이스 · `core`(와이어·FLV·주소 문자열·키 표) · `net`(호스트·뷰어) · **가짜 도우미** · 두 실행 파일(`remote/bins`) · 뷰어 창(커맨드 제한·역압 포함) · 설정 범주 · 로컬 테스트 릴레이 · (추가) 보안 검토와 수정 · Tauri Channel 큐 패치 | Rust 약 2.5~3.5천 줄, TS 약 1.5천 줄 | `cargo test`(§12.3 ①, 릴레이 경유 통합 테스트 포함) + e2e 74 + prod 블록이 초록 — **채웠다**(아래). 실제 화면·입력은 아직 없다 |
 | M1b Windows 호스트 — **구현됨 · 실기 미완(2026-11-27)** | `agent`의 Windows 몫(캡쳐 감독·`SendInput`·배너·`session_guard`) · NSIS 훅(도우미 종료 — **하지 않았다**, 번들 작업과 같이) | Rust 약 1천 줄(실제는 새 파일 6개 + 기존 파일 수정 — 줄 수는 다시 세지 않았다) | Windows ↔ Windows 유인 세션 실기 + 변이(세션 중 net kill → 키 해제) — **아직 채우지 못했다**(아래) |
 | M1c macOS 호스트·뷰어 | `inject_macos`(클릭 횟수·Dragged·입력 소스) · 배너 · keyring `apple-native` · 수식키 자리 바꿈 · universal lipo 단계. **1단계 구현(2026-12-02)**: `displays_macos` · `capture_macos`(`CGDisplayCreateImage` → OpenH264, 안 바뀐 화면도 1초마다 한 장 — 한 장만 보내면 맥 뷰어가 빈 화면이었다) · `inject_macos`(수식키 플래그 · Dragged · clickState · 줄 단위 휠) · `desktop_macos`(화면 유지 · 권한 → `permissionNeeded`) · 앱 본체가 받기를 켤 때 허용 창(`remote_host_permissions_macos.rs` — 도우미가 청하면 OS 가 창을 띄우지 않고 목록에도 안 생겼다). 터미널에서 띄운 dev 앱은 설치본의 권한을 받지 못한다 — 권한 시험은 `open` 으로 띄운 번들에서 한다. 남은 것: 커서 그리기 · 툴바 [한/영](TIS) · 배너 · VideoToolbox · 잠금 · 무인 | Rust 약 0.7천 줄 | macOS가 낀 5칸 실기. **실기(2026-12-02)**: 맥 → 맥 자기 접속(dev 번들) — 직결, 화면 기록 허용 뒤 창까지 캡쳐됨. 입력은 손쉬운 사용 허용 전이라 미확인 |
-| M1d GNOME 호스트·뷰어 | `portal_linux`(캡쳐+입력 한 세션) · `gst-launch` · 알림 배너 · 패키지 `recommends`. **(앞당김) Linux X11 호스트 — 구현됨 · 실기 미완(2026-11-30, Ubuntu 22.04 Xorg 실기 서버)**: `displays_x11`(RandR) · `capture_args`의 x11grab + x264 · `inject_x11`(XTEST) · `banner_x11` · 승격 거부(실효 UID 0 → 종료 코드 7 → net 4). Wayland 세션에서는 지금처럼 `Unavailable`(사유를 로그에) — 포털 몫은 그대로 남았다 | Rust 약 0.7천 줄(X11: 새 파일 6개 — 공용으로 옮긴 2개 포함) | 9조합 실기 체크리스트 통과 = **M1 끝**. X11 몫: 실제 Xorg 세션의 `#[ignore]` 시험 셋(캡쳐 1920×1080 · 1280×720 · 960×540 / 입력 오차 0px / 배너) **2026-11-30 초록**. 남은 기준: Linux 호스트 ↔ 뷰어 유인 세션 실기(§14-A83~A86) **→ 2026-12-01 첫 유인 세션 실기(사용자 허락)**: Ubuntu 22.04 그놈 Xorg 실기 서버(fe25381 디버그 빌드)를 호스트로, 다른 망의 Windows dev 앱을 뷰어로 n0 공개 릴레이(aps1) 경유 — 승인 요청 3.8초 뒤 도착, 허용 뒤 1.3초에 첫 화면(1920×1080 · libx264), 경로 **중계 405~721ms**(직결로 넘어가지 않았다 · 호스트 `publicAddressKnown` false), 포인터 이동 6/6 반영, 배너가 작업 영역 위쪽 가운데에 뜸, [끊기] 뒤 도우미 · ffmpeg 정리되고 net 은 받는 중 유지. 호스트 앱 조종은 WebKitGTK 인스펙터(`WEBKIT_INSPECTOR_HTTP_SERVER`)로 했다 — Linux 웹뷰에는 CDP 가 없다. 키 입력 · [한/영] · 다중 모니터 · 화면 보호기 해제는 아직. **중계로 남은 원인 = aps1 릴레이가 QAD(공인 주소 조회, UDP)에 답하지 않는다** — 같은 엔드포인트 구성의 net report 프로브를 두 망에서 돌리니 aps1 만 줬을 때 `udp_v4: false` · `global_v4: None`(HTTPS 지연만 835ms), use1 · usw1 · euc1 을 주면 두 망 다 `udp_v4: true` · 공인 주소가 잡히고 `mapping_varies_by_dest_ipv4: false`(둘 다 구멍 뚫기가 되는 NAT). 호스트 릴레이를 use1 로 바꾸자 같은 두 대가 **직접 연결 21~23ms**, 허용 뒤 11ms에 첫 화면. 그래서 쓸 릴레이는 QAD 가 되는 것이어야 한다 — 자체 호스팅이면 iroh-relay 의 QUIC 주소 조회를 켜고 UDP 7842 를 연다 |
+| M1d GNOME 호스트·뷰어 | `portal_linux`(캡쳐+입력 한 세션) · `gst-launch` · 알림 배너 · 패키지 `recommends`. **(앞당김) Linux X11 호스트 — 구현됨 · 실기 미완(2026-11-30, Ubuntu 22.04 Xorg 실기 서버)**: `displays_x11`(RandR) · `capture_args`의 x11grab + x264 · `inject_x11`(XTEST) · `banner_x11` · 승격 거부(실효 UID 0 → 종료 코드 7 → net 4). Wayland 세션의 포털 몫(캡쳐 + 입력 한 세션 · `gst-launch` · `recommends`)은 **2026-12-09 구현 · 실기**(부록 D-8) — 알림 배너는 만들지 않았다(GNOME 의 공유 표시가 그 자리) | Rust 약 0.7천 줄(X11: 새 파일 6개 — 공용으로 옮긴 2개 포함) | 9조합 실기 체크리스트 통과 = **M1 끝**. X11 몫: 실제 Xorg 세션의 `#[ignore]` 시험 셋(캡쳐 1920×1080 · 1280×720 · 960×540 / 입력 오차 0px / 배너) **2026-11-30 초록**. 남은 기준: Linux 호스트 ↔ 뷰어 유인 세션 실기(§14-A83~A86) **→ 2026-12-01 첫 유인 세션 실기(사용자 허락)**: Ubuntu 22.04 그놈 Xorg 실기 서버(fe25381 디버그 빌드)를 호스트로, 다른 망의 Windows dev 앱을 뷰어로 n0 공개 릴레이(aps1) 경유 — 승인 요청 3.8초 뒤 도착, 허용 뒤 1.3초에 첫 화면(1920×1080 · libx264), 경로 **중계 405~721ms**(직결로 넘어가지 않았다 · 호스트 `publicAddressKnown` false), 포인터 이동 6/6 반영, 배너가 작업 영역 위쪽 가운데에 뜸, [끊기] 뒤 도우미 · ffmpeg 정리되고 net 은 받는 중 유지. 호스트 앱 조종은 WebKitGTK 인스펙터(`WEBKIT_INSPECTOR_HTTP_SERVER`)로 했다 — Linux 웹뷰에는 CDP 가 없다. 키 입력 · [한/영] · 다중 모니터 · 화면 보호기 해제는 아직. **중계로 남은 원인 = aps1 릴레이가 QAD(공인 주소 조회, UDP)에 답하지 않는다** — 같은 엔드포인트 구성의 net report 프로브를 두 망에서 돌리니 aps1 만 줬을 때 `udp_v4: false` · `global_v4: None`(HTTPS 지연만 835ms), use1 · usw1 · euc1 을 주면 두 망 다 `udp_v4: true` · 공인 주소가 잡히고 `mapping_varies_by_dest_ipv4: false`(둘 다 구멍 뚫기가 되는 NAT). 호스트 릴레이를 use1 로 바꾸자 같은 두 대가 **직접 연결 21~23ms**, 허용 뒤 11ms에 첫 화면. 그래서 쓸 릴레이는 QAD 가 되는 것이어야 한다 — 자체 호스팅이면 iroh-relay 의 QUIC 주소 조회를 켜고 UDP 7842 를 연다 |
 | **M2 무인 1단계** — 상태 (a)+(b), OS별 세 조각 | 공통: 무인 PIN·연속 실패 정지·선점·종료 잠금(도우미)·부재 중 요약·미사용 해제·절전/유휴 방지·모니터 전환·관리자 재인증 경로. **M2a Windows**: 서비스 2개(권한 깎기) + 세션 권한별 토큰 도우미(로그온 화면도 같이 된다) + 관리자 확인 창 + ffmpeg 고정 경로 + 서비스 훅. **M2b Ubuntu**: systemd 유닛(`remote-bin` 복사) + `restore_token` + logind 해제 + `gnome-session-inhibit`. **M2c macOS**: LaunchAgent(1단계) | Rust 약 2~3천 줄(대부분 M2a의 `launcher_windows.rs`와 설치) | 조각마다: 호스트를 잠그고 자리를 비운 채 접속·조작·종료 후 **다시 잠겼는가**, 그리고 세션 중 net을 죽여도 잠기는가 |
 | **M3 무인 2단계** — 상태 (c) | macOS LaunchDaemon + LoginWindow 에이전트(`/Library/PrivilegedHelperTools`, 관리자 인증 상승 경로) · Ubuntu 자동 로그인 + autostart 즉시 잠금 · 무인 호스트 업데이트 절차 확정 | macOS 실기 결과에 좌우 | **호스트 OS 3 × 상태 (a)(b)(c) 아홉 칸이 각각 "됨" 또는 "사용자가 승인한 예외"** = 완료 정의(§12 머리) |
 | M4 요구가 생기면 | ~~클립보드 텍스트~~(2026-12-02 자동 동기화로 구현 — §7.7) · ~~X11 호스트~~(2026-11-30 앞당겨 구현 — M1d 행) · X11 하드웨어 인코더(§13-Q43) · 커서 모양 채널 · OS 단축키 가로채기 · GOP당 스트림 · 직접 주소 · 재접속 유예(재개 토큰) · 여러 호스트 동시 보기 · `SendSAS` · 다중 계정 SID 귀속 | 각각 작다 | — |
@@ -3493,7 +3496,7 @@ github.com/tauri-apps/tauri `crates/tauri-cli/src/interface/rust/desktop.rs`(uni
 ### D-5 Linux X11 호스트(2026-11-30 앞당겨 구현)에서 설계와 다르게(또는 설계가 비워 둔 것을) 정한 것
 
 설계서는 X11 호스트를 M4(요구가 생기면)에 두었다. 2026-11-30에 Ubuntu 22.04 Xorg 실기 서버를 두고 앞당겨 구현했다 — 세 절(§6.2 ·
-§7.4 · §5.4)의 X11 행 그대로다. Wayland(포털 + PipeWire)는 이번 범위가 아니다. 미결은 §13-Q43~Q45, 미실측은 §14-A83~A86.
+§7.4 · §5.4)의 X11 행 그대로다. Wayland(포털 + PipeWire)는 2026-12-09 에 따로 구현했다(D-8). 미결은 §13-Q43~Q45, 미실측은 §14-A83~A86.
 
 | 설계서 | 구현 | 이유 · 근거 | 반영한 절 |
 |---|---|---|---|
@@ -3508,3 +3511,42 @@ github.com/tauri-apps/tauri `crates/tauri-cli/src/interface/rust/desktop.rs`(uni
 
 **남은 것**: 실제 그놈 Xorg 세션의 세 `#[ignore]` 시험(사용자 허락 필요) · Linux 호스트 ↔ 뷰어 실제 세션 · 하드웨어 인코더(Q43) ·
 IME 토글(Q44 · A86) · 합성 관리자 위의 배너(A85) · HiDPI 배너 크기 · 세션 도중 모니터 구성 변경(A83). 새 파일 6개는 git에 추가되지 않았다.
+
+### D-8 Linux GNOME Wayland 호스트(2026-12-09 구현 · 실기)에서 설계와 다르게(또는 설계가 비워 둔 것을) 정한 것
+
+Ubuntu Desktop 24.04.5(GNOME 46 · Hyper-V VM)를 호스트로, Windows 11 의 격리 디버그 앱을 뷰어로 직접 연결해 쟀다. 새 파일은 도우미의
+`portal_linux.rs` · `desktop_wayland.rs` · `capture_pipewire.rs` · `inject_wayland.rs` 넷이다.
+
+| 설계서 | 구현 | 이유 · 근거 |
+|---|---|---|
+| 포털 호출은 `ashpd` | 이미 쓰던 `zbus` 5.16 의 blocking API 로 직접 부른다(`portal_linux.rs`) — 새 크레이트 0, `Cargo.lock` 은 도우미 의존성 한 줄 | 도우미에는 async 런타임이 없다. 쓰는 호출은 `CreateSession` · `SelectDevices` · `SelectSources` · `Start` · `OpenPipeWireRemote` · `Notify*` · `Session.Close` 뿐이다 |
+| `multiple=true` + 툴바 모니터 전환 | `multiple=false` — 동의 창에서 고른 모니터 **하나**만(디스플레이 id 0) | ponytail: 모니터 여러 개는 스트림마다 캡쳐 자식 · 좌표 매핑이 따로다. 요구가 생기면 |
+| 백엔드 선택(비워 둠) | 순수 함수 `linux_session_is_wayland(WAYLAND_DISPLAY, XDG_SESSION_TYPE)` 가 참이면 `DesktopBackend::Wayland`, 아니면 기존 X11 판정 | X11 쪽 판정 함수는 그대로다 |
+| 동의 창을 기다리는 동안(비워 둠) | 포털 열기는 스레드에서 돈다. 디스플레이 목록을 묻기 전 1.5초 안에 안 끝나면 뷰어에 `NeedsLocalConsent` 알림, 목록은 60초까지 기다린다. net 은 3초 뒤 빈 목록으로 진행하고 늦게 온 목록을 뷰어에 넘긴다(기존 경로) | 동의 창은 사람이 누른다 — 뷰어가 "원격 PC 앞에서 동의 창을 눌러야 한다"를 알아야 한다 |
+| 동의 거절 · 공유 중지(비워 둠) | 동의 창 [Cancel] 과 GNOME 상단 표시줄의 공유 중지 둘 다 세션을 끝낸다 — `host_stopped_sharing()` → `SessionEndTrigger::HostStoppedSharing` → 뷰어에 `bye:hostStopped` | 호스트 사용자가 끊은 것이다. 세션의 `Closed` 신호를 스레드 하나가 듣고, 1초 점검이 그 깃발을 본다 |
+| `restore_token` 저장 위치(§10 의 호스트 상태 폴더) | 도우미가 직접 `$XDG_STATE_HOME`(없으면 `~/.local/state`)`/gitpervisor/remote-desktop-portal-token` 에 둔다(폴더 0700 · 파일 0600). `Start` 응답을 풀기 **전에** 저장한다(1회용이라 잃으면 다음 접속에 동의 창이 다시 뜬다) | 도우미는 net 의 상태 폴더를 모른다. 같은 계정의 프로세스는 이 토큰으로 동의 창 없이 화면 · 입력 세션을 열 수 있다(§2.1 의 그 격리 저하) — 그래서 "제어 권한 없음"으로 끝난 세션은 토큰을 지운다 |
+| 토큰의 주인(비워 둠) | 포털은 토큰을 **앱 id 별로** 둔다. 앱 id 는 systemd scope 이름에서 나온다 — 그놈 메뉴로 띄운 앱은 "Gitpervisor", 셸 · ssh 로 띄운 앱은 빈 id 다 | 실기: ssh 로 심은 토큰을 메뉴로 띄운 앱이 못 썼다(동의 창이 떴다). 시험 때 앱을 어떻게 띄웠는지가 결과를 바꾼다 |
+| 캡쳐 | 자식 `--capture --source pipewire:<node> --source-fd <n>` 이 `gst-launch-1.0 -q pipewiresrc fd=… path=… ! videoconvert ! videoscale ! BGRx ! fdsink` 를 띄워 원시 프레임을 읽고 openh264 로 인코드한다. PipeWire fd 는 **캡쳐 자식을 띄울 때마다** `OpenPipeWireRemote` 로 새로 받아 자식의 `pre_exec` 에서만 상속시킨다 | fd 는 한 번 쓰면 끝난 연결이다(감독이 자식을 다시 띄워도 붙어야 한다). 부모에서 `FD_CLOEXEC` 를 풀면 다른 자식에게도 샌다. 포인터는 `cursor_mode=embedded` 로 화면에 그려져 온다 |
+| 입력 | `NotifyPointerMotionAbsolute`(스트림 좌표) · `NotifyPointerButton`(evdev `BTN_*`) · `NotifyPointerAxisDiscrete`(칸당 ±1) · `NotifyKeyboardKeycode`(evdev) · 툴바 [한/영] = `NotifyKeyboardKeysym(0xff31)`. 전부 회신을 기다리지 않는다(`call_noreply`) | 설계 그대로. [한/영]은 호스트의 현재 입력 소스가 ibus-hangul 일 때만 먹는다(소스가 `us` 면 Hangul 키를 버린다 — 실기) |
+| 제어 권한 조사(비워 둠) | `Start` 가 돌려준 `devices` 에 키보드 · 포인터가 없으면 `PermissionNeeded` 알림 + 입력을 버린다(10초에 한 줄 로그) + 토큰을 지운다 | GNOME 동의 창의 "Allow Remote Interaction"이 기본 꺼짐이다 — 그대로 [Share] 하면 `devices 0x0` 이 온다(실기) |
+| 알림 배너 · [끊기](§5.4) | 만들지 않았다 | GNOME 이 공유 중 상단 표시줄에 표시를 띄우고 그 멈춤 단추가 세션을 끝낸다(위 행). 세션이 끝나면 표시가 내려간다(실기) |
+| 화면 켜 두기 | 하지 않는다(no-op) | ponytail: 포털 `Inhibit` 는 창 있는 앱 몫이다. 유인 세션에서는 문제가 안 됐다 |
+| 패키지 | deb `Recommends` 에 `gstreamer1.0-tools` · `gstreamer1.0-pipewire` 추가 | Ubuntu Desktop 24.04 기본 설치에는 둘 다 있다(`gstreamer1.0-pipewire` 는 gnome-shell 의존성) — 최소 설치 · 다른 배포판 몫 |
+
+**실기 결과(2026-12-09, deb 0.24.101 — 그놈 메뉴로 띄움)**
+
+| 경로 | 결과 |
+|---|---|
+| 첫 접속(토큰 없음) | 뷰어에 `needsLocalConsent` 알림 → [Share] 뒤 1600×900 화면, 뷰어 디코드 1ms |
+| "Allow Remote Interaction" 끄고 [Share] | `devices 0x0` · 뷰어에 `permissionNeeded` · 클릭이 안 먹는다 · 토큰 삭제 → 다음 접속에 동의 창 |
+| 켜고 [Share] | `devices 0x3` · 왼쪽 클릭 · 글자 · Enter · 휠 · 오른쪽 클릭 메뉴 · 포인터 위치 전부 맞다. 입력 → 화면 반응 44~70ms |
+| 툴바 [한/영] | 입력 소스가 ibus-hangul 뿐일 때 한 ↔ EN 이 바뀌고 한글이 조합된다(마지막 음절은 다음 키가 와야 확정 — 호스트 IME 의 성질) |
+| 뷰어 → 호스트 클립보드 | 닿는다(XWayland 경유) |
+| 저장된 토큰으로 재접속 | 동의 창 없음 · `devices 0x3` · 목록이 제때 온다 |
+| 상단 표시줄에서 공유 중지 | gst 가 끝나고(종료 코드 23) 세션 종료, 뷰어에 "원격 PC에서 접속을 끊었습니다" |
+| 동의 창 [Cancel] | 같은 종료(`bye:hostStopped`), 도우미 · 캡쳐 프로세스가 남지 않는다 |
+| 동의 창이 뜬 채 뷰어가 끊음 | 동의 창이 닫히고 도우미가 내려간다 — 단 net 이 6초 뒤 도우미를 **죽여서** 끝난다(`desktop_wayland.rs` 의 ponytail 주석) |
+| 감독의 캡쳐 재시작 | 새 PipeWire fd 로 다시 붙는다(한 번 관찰) |
+
+**남은 것(미실측)**: 호스트 → 뷰어 클립보드 · 보기 전용 세션 · 동의 60초 기한 · HiDPI(스트림은 논리 크기) · 모니터 여러 대 · 잠금 화면 ·
+KDE 등 다른 데스크톱 · 뷰어의 "화면이 오면 동의 알림을 내린다"(실제 창에서는 못 봤다 — `tests/remote/check-remote-frontend.mjs` 만).

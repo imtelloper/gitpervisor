@@ -6,6 +6,7 @@
 //! 스레드: **주 스레드가 세션 상태를 혼자 갖고** 이벤트를 하나씩 처리한다(net 메시지 · 링크 끊김 · 종료 신호 · 패닉 ·
 //! 캡쳐 포기). 그래서 세션 종료 정리는 계기가 무엇이든 한 곳에서 한 번만 돈다(§11.1). 비동기 런타임은
 //! 쓰지 않는다 — 블로킹 읽기 스레드(net stdin · 캡쳐 자식 stdout)와 감독 스레드 하나로 충분하다.
+//! Wayland 의 포털 호출(zbus)도 블로킹 API 로만 부른다 — zbus 가 안에서 실행기 스레드 하나를 돌릴 뿐이다.
 
 use std::io::{self, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -37,6 +38,8 @@ mod capture_dxgi_windows;
 mod capture_frame_scale;
 #[cfg(target_os = "macos")]
 mod capture_macos;
+#[cfg(target_os = "linux")]
+mod capture_pipewire;
 mod capture_supervisor;
 #[cfg(feature = "fake-agent")]
 mod capture_test_pattern;
@@ -48,6 +51,8 @@ mod control_reach_windows;
 mod desktop_backend;
 #[cfg(target_os = "macos")]
 mod desktop_macos;
+#[cfg(target_os = "linux")]
+mod desktop_wayland;
 #[cfg(target_os = "linux")]
 mod desktop_x11;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -63,6 +68,8 @@ mod h264_openh264;
 #[cfg(windows)]
 mod h264_mf_windows;
 mod host_clipboard;
+#[cfg(target_os = "linux")]
+mod inject_wayland;
 #[cfg(windows)]
 mod inject_windows;
 #[cfg(target_os = "macos")]
@@ -72,6 +79,8 @@ mod inject_x11;
 #[cfg(target_os = "macos")]
 mod macos_sys;
 pub mod native_capture;
+#[cfg(target_os = "linux")]
+mod portal_linux;
 #[cfg(windows)]
 mod screen_saver_windows;
 mod session_guard;

@@ -48,7 +48,14 @@ pub(crate) struct CaptureChildSpec {
     /// `HostNotice { encoderFallback }.detail` 과 로그에 싣는다.
     pub(crate) encoder_name: &'static str,
     pub(crate) args: Vec<String>,
+    /// 자식에 물려줄 원본 연결을 여는 것(Wayland 포털의 PipeWire 연결). 띄울 때마다 새로 열어 `--source-fd <번호>` 로 넘긴다 —
+    /// PipeWire 소켓은 클라이언트 하나의 연결이라 끝난 실행의 것을 다시 쓸 수 없고, 감독 루프의 재시작(재시도 · 화면 복귀)도 살아야 한다.
+    #[cfg(target_os = "linux")]
+    pub(crate) source_fd: Option<CaptureSourceFdOpener>,
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) type CaptureSourceFdOpener = std::sync::Arc<dyn Fn() -> Result<std::os::fd::OwnedFd, String> + Send + Sync>;
 
 pub(crate) struct CaptureRequest {
     /// 띄울 실행 파일 — 도우미 자신(`current_exe()`, 시작할 때 한 번 읽는다). None 이면 못 읽었다: 띄우지 못한 것과 같이 캡쳐를 포기한다.
@@ -288,7 +295,22 @@ struct RunningCaptureChild {
 
 impl RunningCaptureChild {
     fn spawn(program: &Path, spec: &CaptureChildSpec, run: u64, net: NetFrameWriter, events: mpsc::Sender<CaptureSupervisorEvent>) -> io::Result<Self> {
+        #[cfg(not(target_os = "linux"))]
         let child = capture_child_command(program, &spec.args).spawn()?;
+        #[cfg(target_os = "linux")]
+        let child = match &spec.source_fd {
+            None => capture_child_command(program, &spec.args).spawn()?,
+            Some(open_source) => {
+                use std::os::fd::AsRawFd;
+                let source = open_source().map_err(|problem| io::Error::other(format!("the capture source connection could not be opened: {problem}")))?;
+                let raw_source = source.as_raw_fd();
+                let mut command = capture_child_command(program, &spec.args);
+                command.args(["--source-fd".to_string(), raw_source.to_string()]);
+                inherit_fd_in_child(&mut command, raw_source);
+                // 부모 쪽 사본은 띄운 직후 놓는다(이 블록 끝) — 자식이 끝나면 연결이 닫혀야 한다.
+                command.spawn()?
+            }
+        };
         agent_log!("capture child spawned pid={} encoder={}", child.id(), spec.encoder_name);
         #[cfg(test)]
         LAST_SPAWNED_CAPTURE_CHILD_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
@@ -361,7 +383,7 @@ fn capture_child_command(program: &Path, args: &[String]) -> Command {
 /// 도우미가 강제로 죽어도 캡쳐 자식이 남지 않게 한다(§11.4). 신호는 자식을 만든 **스레드**가 끝날 때 온다 —
 /// 그래서 감독 스레드에서만 스폰한다.
 #[cfg(target_os = "linux")]
-fn kill_child_when_spawning_thread_dies(command: &mut Command) {
+pub(crate) fn kill_child_when_spawning_thread_dies(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     let agent_pid = std::process::id() as libc::pid_t;
     // fork 와 exec 사이에서 도는 코드다 — async-signal-safe 한 호출만 쓰고 할당하지 않는다.
@@ -373,6 +395,22 @@ fn kill_child_when_spawning_thread_dies(command: &mut Command) {
             // prctl 을 걸기 전에 도우미가 이미 죽었으면 신호는 오지 않는다 — 부모가 바뀌었는지 다시 본다.
             if libc::getppid() != agent_pid {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// 그 번호의 fd 를 자식이 물려받게 한다. FD_CLOEXEC 는 자식 안에서만 내린다 — 부모에서 내리면 그사이 다른 스레드가 띄우는
+/// 프로세스(클립보드 등)까지 PipeWire 연결을 물려받는다.
+#[cfg(target_os = "linux")]
+fn inherit_fd_in_child(command: &mut Command, fd: std::os::fd::RawFd) {
+    use std::os::unix::process::CommandExt;
+    // fork 와 exec 사이에서 도는 코드다 — async-signal-safe 한 호출만 쓴다.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                return Err(io::Error::last_os_error());
             }
             Ok(())
         });
@@ -493,7 +531,12 @@ mod tests {
         let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
         // 이 테스트 바이너리 자신을 캡쳐 자식으로 쓴다: 모르는 옵션이라 프레임을 한 장도 못 내고 곧바로 끝난다.
         let dying_child = std::env::current_exe().unwrap();
-        let dying_spec = |encoder_name| CaptureChildSpec { encoder_name, args: vec!["--gpv-not-a-libtest-option".to_string()] };
+        let dying_spec = |encoder_name| CaptureChildSpec {
+            encoder_name,
+            args: vec!["--gpv-not-a-libtest-option".to_string()],
+            #[cfg(target_os = "linux")]
+            source_fd: None,
+        };
         let started = Instant::now();
         let request_id = supervisor.start(CaptureRequest { program: Some(dying_child), candidates: vec![dying_spec("first"), dying_spec("second")] });
 
@@ -519,7 +562,12 @@ mod tests {
         let (net, written) = memory_net_writer();
         let mut supervisor = CaptureSupervisor::spawn_thread(net, || true, |_| panic!("a screen saver is not an encoder failure")).unwrap();
         let dying_child = std::env::current_exe().unwrap();
-        let dying_spec = |encoder_name| CaptureChildSpec { encoder_name, args: vec!["--gpv-not-a-libtest-option".to_string()] };
+        let dying_spec = |encoder_name| CaptureChildSpec {
+            encoder_name,
+            args: vec!["--gpv-not-a-libtest-option".to_string()],
+            #[cfg(target_os = "linux")]
+            source_fd: None,
+        };
         supervisor.start(CaptureRequest { program: Some(dying_child), candidates: vec![dying_spec("first"), dying_spec("second")] });
         // 실패로 셌다면 이 사이에 후보를 넘기고(알림) 백오프 끝에 포기했다(3.7초)
         std::thread::sleep(Duration::from_millis(4_500));
@@ -580,7 +628,12 @@ mod tests {
 
     fn stand_in_exiting_with(encoder_name: &'static str, code: i32) -> CaptureChildSpec {
         let args = ["--exact", "capture_supervisor::tests::capture_child_stand_in_exits_with_the_code_it_was_given", &format!("{STAND_IN_EXIT_PREFIX}{code}")];
-        CaptureChildSpec { encoder_name, args: args.map(str::to_string).to_vec() }
+        CaptureChildSpec {
+            encoder_name,
+            args: args.map(str::to_string).to_vec(),
+            #[cfg(target_os = "linux")]
+            source_fd: None,
+        }
     }
 
     #[test]
@@ -612,7 +665,13 @@ mod tests {
             let (net, written) = memory_net_writer();
             let (gave_up, wait_gave_up) = mpsc::channel();
             let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
-            let candidates = vec![CaptureChildSpec { encoder_name: "first", args: Vec::new() }, CaptureChildSpec { encoder_name: "second", args: Vec::new() }];
+            let spec = |encoder_name| CaptureChildSpec {
+                encoder_name,
+                args: Vec::new(),
+                #[cfg(target_os = "linux")]
+                source_fd: None,
+            };
+            let candidates = vec![spec("first"), spec("second")];
             let request_id = supervisor.start(CaptureRequest { program: program.clone(), candidates });
             assert_eq!(wait_gave_up.recv_timeout(Duration::from_secs(5)), Ok(request_id), "{program:?}");
             std::thread::sleep(Duration::from_millis(300));
@@ -621,6 +680,48 @@ mod tests {
             assert_eq!(written_net_frames(&written), [WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None })], "{program:?}");
             assert!(wait_gave_up.try_recv().is_err(), "{program:?}: given up twice");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_source_connection_is_opened_for_every_run_and_reaches_the_child() {
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let (net, written) = memory_net_writer();
+        let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, |_| {}).unwrap();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&opened);
+        // 자식은 sh 다: 붙은 마지막 두 인자가 `--source-fd <번호>` 이고 그 번호가 자식 안에서 열려 있으면 7, 아니면 9 로 끝난다
+        let script = r#"[ "$1" = --source-fd ] && [ -e "/proc/self/fd/$2" ] && exit 7; exit 9"#;
+        let spec = CaptureChildSpec {
+            encoder_name: "only",
+            args: vec!["-c".into(), script.into(), "sh".into()],
+            source_fd: Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::fs::File::open("/dev/null").map(OwnedFd::from).map_err(|error| error.to_string())
+            })),
+        };
+        supervisor.start(CaptureRequest { program: Some(PathBuf::from("/bin/sh")), candidates: vec![spec] });
+        // 마지막 후보의 재시도(200 · 500ms 뒤)까지 — 실행이 셋쯤 돈다
+        std::thread::sleep(Duration::from_millis(1_500));
+        supervisor.stop_and_wait();
+        let written = written_net_frames(&written);
+        let codes: Vec<_> = exited_frames(&written).into_iter().filter_map(|message| if let AgentToNetMessage::CaptureExited { code } = message { Some(*code) } else { None }).collect();
+        let ran = codes.iter().take_while(|code| **code == Some(7)).count();
+        assert!(ran >= 2, "the child did not get the connection on every run: {codes:?}");
+        assert!(codes[ran..].iter().all(|code| code.is_none()), "{codes:?}");
+        assert_eq!(opened.load(Ordering::SeqCst), ran, "one new connection per run");
+
+        // 연결을 못 열면 띄우지 못한 것과 같다 — 곧바로 포기한다
+        let (net, written) = memory_net_writer();
+        let (gave_up, wait_gave_up) = mpsc::channel();
+        let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
+        let spec = CaptureChildSpec { encoder_name: "only", args: Vec::new(), source_fd: Some(Arc::new(|| Err("the portal session is closed".to_string()))) };
+        let request_id = supervisor.start(CaptureRequest { program: Some(PathBuf::from("/bin/sh")), candidates: vec![spec] });
+        assert_eq!(wait_gave_up.recv_timeout(Duration::from_secs(5)), Ok(request_id));
+        supervisor.stop_and_wait();
+        assert_eq!(written_net_frames(&written), [WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None })]);
     }
 
     /// 실제 캡쳐 한 번이 남기는 것 — 숫자뿐이다. 프레임은 이 프로세스의 메모리에 있다가 버려진다(디스크에 쓰지 않는다).

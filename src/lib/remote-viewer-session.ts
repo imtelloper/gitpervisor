@@ -51,6 +51,9 @@ export const REMOTE_VIEWER_SESSION_START: RemoteViewerSessionView = {
 /** 호스트의 "입력이 닿는가" 상태 하나를 나타내는 종류들 — 새것이 오면 옛것은 이미 지난 상태다. */
 const REMOTE_CONTROL_REACH_NOTICE_KINDS: readonly RemoteHostNoticeKind[] = ["elevatedWindow", "secureDesktop", "controlRestored"];
 
+/** 호스트가 아직 화면을 보내지 못하는 까닭을 말하는 종류들 — 영상이 오면 내린다. */
+const REMOTE_NO_PICTURE_NOTICE_KINDS: readonly RemoteHostNoticeKind[] = ["needsLocalConsent", "noDisplay"];
+
 function upsertRemoteHostNotice(notices: RemoteHostNotice[], notice: RemoteHostNotice): RemoteHostNotice[] {
   if (REMOTE_CONTROL_REACH_NOTICE_KINDS.includes(notice.kind)) {
     const others = notices.filter((n) => !REMOTE_CONTROL_REACH_NOTICE_KINDS.includes(n.kind));
@@ -128,7 +131,12 @@ export function applyRemoteViewerLinkMessage(
     case "Path":
       return { ...view, path: { path: message.path, rttMs: message.rttMs } };
     case "VideoHeader":
-      return { ...view, displayId: message.displayId };
+      // 화면이 왔다 — "아직 화면이 없다"는 알림은 지난 상태다. 남겨 두면 보이는 화면 위에 틀린 줄이 걸린다(동의 창을 누른 뒤의 Linux Wayland 호스트).
+      return {
+        ...view,
+        displayId: message.displayId,
+        notices: view.notices.filter((n) => !REMOTE_NO_PICTURE_NOTICE_KINDS.includes(n.kind)),
+      };
     case "Displays":
       // 호스트의 모니터 구성이 바뀌었다(§11.3). 보던 화면의 새 번호도 같이 오면 바로 맞춘다 — 일시정지 중에는 새 VideoHeader 가
       // 오지 않아 툴바의 선택이 사라진(또는 자리가 바뀐) 번호를 가리킨 채 남는다. 영상을 아직 못 받았으면(null) 그대로 둔다 —

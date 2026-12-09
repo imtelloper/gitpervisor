@@ -35,6 +35,8 @@ pub(crate) enum SessionEndTrigger {
     CaptureGaveUp,
     /// 세션 도중에 온 `SessionStart`.
     ReplacedByNewSession,
+    /// 호스트 앞의 사용자가 공유를 멈췄다(Wayland 동의 창 취소 · 상단 표시줄의 공유 중지).
+    HostStoppedSharing,
 }
 
 impl SessionEndTrigger {
@@ -46,6 +48,7 @@ impl SessionEndTrigger {
             Self::Panic => RemoteSessionEndReason::Unknown,
             Self::CaptureGaveUp => RemoteSessionEndReason::CaptureFailed,
             Self::ReplacedByNewSession => RemoteSessionEndReason::Preempted,
+            Self::HostStoppedSharing => RemoteSessionEndReason::HostStopped,
         }
     }
 }
@@ -163,6 +166,11 @@ impl SessionGuard {
         });
         // 캡쳐가 뜨기 전에 — 화면 보호기 위에서는 첫 실행이 바로 끝난다.
         self.backend.keep_screen_awake();
+        // 동의 창이 떠 있으면 목록은 호스트 사용자가 누른 뒤에야 나온다 — net 은 3초 뒤 빈 목록으로 HelloAck 를 보내는데, 이 알림이 그
+        // notices 에 실려 뷰어가 화면이 왜 안 오는지 안다.
+        if self.backend.awaiting_local_consent() {
+            self.send_notice(RemoteHostNoticeKind::NeedsLocalConsent);
+        }
         let displays = self.backend.displays();
         let no_display = displays.is_empty();
         self.net.send_message(&AgentToNetMessage::Displays { displays, capture_display_id: None });
@@ -252,6 +260,10 @@ impl SessionGuard {
         }
         session.next_desktop_probe = now + Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS);
         self.backend.keep_screen_awake();
+        if self.backend.host_stopped_sharing() {
+            self.end_session(SessionEndTrigger::HostStoppedSharing);
+            return;
+        }
         if let Some(change) = self.backend.display_change() {
             self.follow_display_change(change);
         }
@@ -361,6 +373,7 @@ mod tests {
             (SessionEndTrigger::NetLinkLost, "connectionLost"),
             (SessionEndTrigger::TerminationSignal, "hostShutdown"),
             (SessionEndTrigger::Panic, "unknown"),
+            (SessionEndTrigger::HostStoppedSharing, "hostStopped"),
         ];
         for (index, (trigger, expected_reason)) in triggers.into_iter().enumerate() {
             let input_log = TempFakeInputLog::new(&format!("teardown-{index}"));
@@ -393,6 +406,51 @@ mod tests {
             assert_eq!(input_log.lines().len(), lines.len(), "{trigger:?}");
             assert_eq!(written_net_frames(&written).len(), frames.len(), "{trigger:?}");
         }
+    }
+
+    fn fake_backend(guard: &mut SessionGuard) -> &mut FakeDesktop {
+        let DesktopBackend::Fake(fake) = &mut guard.backend else { panic!("these tests run on the fake backend") };
+        fake
+    }
+
+    #[test]
+    fn a_host_that_stops_sharing_ends_the_session_at_the_next_probe() {
+        let input_log = TempFakeInputLog::new("host-stopped-sharing");
+        let (mut guard, written) = fake_guard(&input_log, None);
+        guard.on_net_message(session_start(RemotePermission::Control, false));
+        let due = guard.desktop_probe_due_at().expect("a session schedules a probe");
+        guard.probe_desktop_if_due(due);
+        assert!(guard.active.is_some(), "a probe without the flag keeps the session");
+        fake_backend(&mut guard).host_stopped_sharing = true;
+        guard.probe_desktop_if_due(due + Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS));
+        assert!(guard.active.is_none());
+        assert_eq!(input_log.lines().last(), Some(&json!({ "marker": "sessionEnd", "reason": "hostStopped" })));
+        let ended = |written: &Mutex<Vec<u8>>| written_net_frames(written).into_iter().filter(|frame| matches!(frame, WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { .. }))).collect::<Vec<_>>();
+        assert_eq!(ended(&written), [WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::HostStopped })]);
+        // 세션이 없으면 더 잴 것도 끝낼 것도 없다
+        guard.probe_desktop_if_due(due + Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS * 5));
+        assert_eq!(ended(&written).len(), 1);
+    }
+
+    #[test]
+    fn a_consent_dialog_on_the_host_is_announced_before_the_display_list() {
+        let input_log = TempFakeInputLog::new("needs-local-consent");
+        let (mut guard, written) = fake_guard(&input_log, None);
+        let said = |written: &Mutex<Vec<u8>>| {
+            written_net_frames(written)
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    WrittenNetFrame::Message(AgentToNetMessage::Notice(notice)) => Some(format!("{:?}", notice.kind)),
+                    WrittenNetFrame::Message(AgentToNetMessage::Displays { .. }) => Some("Displays".to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        assert_eq!(said(&written), ["Displays"], "no dialog, no notice");
+        fake_backend(&mut guard).awaiting_local_consent = true;
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        assert_eq!(said(&written)[1..], ["NeedsLocalConsent", "Displays"]);
     }
 
     #[test]

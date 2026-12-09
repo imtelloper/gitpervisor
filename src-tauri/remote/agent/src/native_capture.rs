@@ -2,7 +2,8 @@
 //! 감독 루프(`capture_supervisor`)가 도우미 자신을 이 모드로 띄운다 — stdout 계약은 ffmpeg 를 띄우던 때(N1 이전)와 같다(머리 9B →
 //! avcC 태그 → 영상 태그 …). stderr 에는 사유 한 줄만 쓴다. 화면 내용 · 픽셀은 어디에도 찍지 않는다(본 설계서 §11.6).
 //!
-//! 도는 조합: Windows 의 `dxgi:` + `mf-hw` · `openh264`, Linux 의 `x11:` + `openh264`, macOS 의 `macos:` + `openh264`,
+//! 도는 조합: Windows 의 `dxgi:` + `mf-hw` · `openh264`, Linux 의 `x11:` + `openh264` · `pipewire:` + `openh264`(Wayland — 포털의
+//! PipeWire 연결을 `--source-fd` 로 물려받는다), macOS 의 `macos:` + `openh264`,
 //! `fake-agent` 빌드의 `test-pattern` + `openh264`. 그 밖(다른 OS 의 원본)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
 
 /// 부모(도우미)가 stdout 을 닫았다 — 거둬 가는 정상 끝이다.
@@ -31,6 +32,8 @@ pub(crate) enum NativeCaptureSource {
     X11 { left: u32, top: u32, width: u32, height: u32 },
     /// macOS 디스플레이 번호(`CGDirectDisplayID`).
     MacDisplay { display_id: u32 },
+    /// Wayland 포털 세션이 준 PipeWire 스트림의 노드 번호.
+    PipeWire { node_id: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +64,9 @@ pub(crate) struct NativeCaptureArgs {
     pub(crate) fps: u32,
     /// 품질 단의 비트레이트 상한.
     pub(crate) max_kbps: u32,
+    /// 물려받은 원본 연결의 fd 번호(`--source-fd` — `pipewire:` 원본의 PipeWire 연결). `to_child_args` 는 쓰지 않는다: 감독 루프가
+    /// 띄울 때마다 새로 열어 끝에 붙인다.
+    pub(crate) source_fd: Option<i32>,
 }
 
 impl NativeCaptureArgs {
@@ -72,6 +78,7 @@ impl NativeCaptureArgs {
             NativeCaptureSource::Dxgi { adapter_index, output_index } => format!("dxgi:{adapter_index}:{output_index}"),
             NativeCaptureSource::X11 { left, top, width, height } => format!("x11:{left},{top},{width}x{height}"),
             NativeCaptureSource::MacDisplay { display_id } => format!("macos:{display_id}"),
+            NativeCaptureSource::PipeWire { node_id } => format!("pipewire:{node_id}"),
         };
         [
             NATIVE_CAPTURE_ARG.to_string(),
@@ -106,6 +113,9 @@ fn parse_native_capture_source(text: &str) -> Option<NativeCaptureSource> {
     if let Some(display_id) = text.strip_prefix("macos:") {
         return Some(NativeCaptureSource::MacDisplay { display_id: display_id.parse().ok()? });
     }
+    if let Some(node_id) = text.strip_prefix("pipewire:") {
+        return Some(NativeCaptureSource::PipeWire { node_id: node_id.parse().ok()? });
+    }
     let rect = text.strip_prefix("x11:")?;
     let (left, rest) = rect.split_once(',')?;
     let (top, size) = rest.split_once(',')?;
@@ -115,7 +125,7 @@ fn parse_native_capture_source(text: &str) -> Option<NativeCaptureSource> {
 
 /// `args` 는 `NATIVE_CAPTURE_ARG` 뒤의 인자. 모르는 인자 · 같은 인자 두 번 · 빠진 인자는 전부 거절한다.
 pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCaptureArgs, String> {
-    let (mut source, mut encoder, mut size, mut fps, mut max_kbps) = (None, None, None, None, None);
+    let (mut source, mut encoder, mut size, mut fps, mut max_kbps, mut source_fd) = (None, None, None, None, None, None);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -134,6 +144,8 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
             "--size" => size.replace(parse_size(value).filter(|&(w, h)| w > 0 && h > 0 && w % 2 == 0 && h % 2 == 0).ok_or_else(invalid)?).is_some(),
             "--fps" => fps.replace(value.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(invalid)?).is_some(),
             "--max-kbps" => max_kbps.replace(value.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(invalid)?).is_some(),
+            // 0~2 는 표준 입출력이다(stdout 이 FLV 스트림이다).
+            "--source-fd" => source_fd.replace(value.parse::<i32>().ok().filter(|&n| n >= 3).ok_or_else(invalid)?).is_some(),
             _ => return Err(format!("unknown argument: {flag}")),
         };
         if already {
@@ -149,6 +161,7 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
         height,
         fps: fps.ok_or_else(|| missing("--fps"))?,
         max_kbps: max_kbps.ok_or_else(|| missing("--max-kbps"))?,
+        source_fd,
     })
 }
 
@@ -192,6 +205,21 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             Ok(mut source) => run_bgra_capture_with_openh264(&mut source, &request, std::io::stdout().lock()),
             Err(code) => code,
         },
+        #[cfg(target_os = "linux")]
+        (NativeCaptureSource::PipeWire { node_id }, NativeCaptureEncoder::OpenH264) => {
+            use std::os::fd::FromRawFd;
+            let Some(fd) = request.source_fd else {
+                agent_log!("capture: a PipeWire source needs --source-fd (the portal's PipeWire connection)");
+                return CAPTURE_EXIT_BAD_ARGS;
+            };
+            // SAFETY: 감독 루프가 이 번호로 PipeWire 연결 하나를 물려주고(`capture_supervisor` — FD_CLOEXEC 를 내린 채) 자기 쪽 사본은
+            // 닫는다. 이 프로세스에서 그 번호를 가진 것은 여기뿐이고(파서가 표준 입출력 0~2 를 거절한다) 한 번만 감싼다.
+            let pipewire = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            match crate::capture_pipewire::PipeWireCaptureSource::open(node_id, pipewire, &request) {
+                Ok(mut source) => run_bgra_capture_with_openh264(&mut source, &request, std::io::stdout().lock()),
+                Err(code) => code,
+            }
+        }
         #[cfg(windows)]
         (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::MfHardware) => {
             crate::capture_dxgi_windows::run_dxgi_capture_with_hardware_h264(adapter_index, output_index, &request)
@@ -477,7 +505,7 @@ mod tests {
     #[test]
     fn arguments_round_trip_through_the_child_command_line() {
         let requests = [
-            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width: 1280, height: 720, fps: 30, max_kbps: 4000 },
+            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None },
             NativeCaptureArgs {
                 source: NativeCaptureSource::Dxgi { adapter_index: 1, output_index: 2 },
                 encoder: NativeCaptureEncoder::MfHardware,
@@ -485,6 +513,7 @@ mod tests {
                 height: 1080,
                 fps: 60,
                 max_kbps: 8000,
+                source_fd: None,
             },
             NativeCaptureArgs {
                 source: NativeCaptureSource::X11 { left: 1920, top: 0, width: 2560, height: 1440 },
@@ -493,8 +522,10 @@ mod tests {
                 height: 720,
                 fps: 15,
                 max_kbps: 1500,
+                source_fd: None,
             },
-            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::OpenH264, width: 2560, height: 1662, fps: 30, max_kbps: 8000 },
+            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::OpenH264, width: 2560, height: 1662, fps: 30, max_kbps: 8000, source_fd: None },
+            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::OpenH264, width: 1600, height: 900, fps: 30, max_kbps: 8000, source_fd: None },
         ];
         for request in requests {
             let line = request.to_child_args();
@@ -507,8 +538,14 @@ mod tests {
         );
         assert_eq!(requests[2].to_child_args()[2], "x11:1920,0,2560x1440");
         assert_eq!(requests[3].to_child_args()[2], "macos:69734662");
+        assert_eq!(requests[4].to_child_args()[2], "pipewire:63");
         // 순서는 상관없다
         assert_eq!(parse_native_capture_args(&args("--fps 30 --max-kbps 4000 --size 1280x720 --encoder openh264 --source test-pattern")), Ok(requests[0]));
+        // 물려받은 fd 는 감독 루프가 띄울 때 끝에 붙인다 — 조립한 줄에는 없다
+        assert!(!requests.iter().any(|request| request.to_child_args().iter().any(|arg| arg == "--source-fd")));
+        let mut line = requests[4].to_child_args();
+        line.extend(["--source-fd".to_string(), "7".to_string()]);
+        assert_eq!(parse_native_capture_args(&line[1..]), Ok(NativeCaptureArgs { source_fd: Some(7), ..requests[4] }));
     }
 
     #[test]
@@ -522,6 +559,11 @@ mod tests {
         assert_eq!(refused(&[line_with("", ""), args("--fps 60")].concat()), "--fps was given twice");
         assert_eq!(refused(&[line_with("", ""), args("--verbose 1")].concat()), "unknown argument: --verbose");
         assert_eq!(refused(&[line_with("", ""), args("--fps")].concat()), "--fps needs a value");
+        assert_eq!(refused(&[line_with("", ""), args("--source-fd 5 --source-fd 6")].concat()), "--source-fd was given twice");
+        // 0 · 1 · 2 는 표준 입출력이다 — 그것을 PipeWire 연결로 읽으면 프레임 스트림이 깨진다
+        for fd in ["2", "-1", "x"] {
+            assert_eq!(refused(&[line_with("", ""), args(&format!("--source-fd {fd}"))].concat()), format!("--source-fd {fd:?} is not valid"));
+        }
         for (flag, value) in [
             ("--size", "1281x720"),
             ("--size", "0x720"),
@@ -533,6 +575,7 @@ mod tests {
             ("--source", "x11:0,0,0x720"),
             ("--source", "screen"),
             ("--source", "macos:main"),
+            ("--source", "pipewire:"),
         ] {
             assert_eq!(refused(&line_with(flag, value)), format!("{flag} {value:?} is not valid"));
         }
@@ -556,6 +599,11 @@ mod tests {
         assert_eq!(run_native_capture(&line("macos:4294967290", "openh264")), CAPTURE_EXIT_SOURCE_OPEN_FAILED);
         #[cfg(not(target_os = "macos"))]
         assert_eq!(run_native_capture(&line("macos:1", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
+        // Linux 에서는 물려받은 PipeWire 연결 없이는 띄우지 않는다(화면을 잡는 시험은 desktop_wayland.rs 의 #[ignore])
+        #[cfg(target_os = "linux")]
+        assert_eq!(run_native_capture(&line("pipewire:63", "openh264")), CAPTURE_EXIT_BAD_ARGS);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(run_native_capture(&line("pipewire:63", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         assert_eq!(run_native_capture(&line("test-pattern", "mf-hw")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         #[cfg(not(feature = "fake-agent"))]
         assert_eq!(run_native_capture(&line("test-pattern", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
@@ -592,7 +640,7 @@ mod tests {
         use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
         const FPS: u32 = 30;
         let (width, height) = (640, 360);
-        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: FPS, max_kbps: 1500 };
+        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: FPS, max_kbps: 1500, source_fd: None };
         let mut source = crate::capture_test_pattern::TestPatternSource::new(width, height);
         let mut pipe = ClosingPipe { written: Vec::new(), writes_left: 10 };
         let started = Instant::now();

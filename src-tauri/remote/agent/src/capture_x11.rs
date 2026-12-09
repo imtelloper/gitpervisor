@@ -504,7 +504,7 @@ mod tests {
         };
         for (width, height) in [(monitor.width, monitor.height), (monitor.width * 2 / 3 & !1, monitor.height * 2 / 3 & !1)] {
             let source = NativeCaptureSource::X11 { left: monitor.left as u32, top: monitor.top as u32, width: monitor.width, height: monitor.height };
-            let request = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: 30, max_kbps: 8000 };
+            let request = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: 30, max_kbps: 8000, source_fd: None };
             let mut capture = X11CaptureSource::open(&display_name, rect, &request).unwrap();
             let (mut grabs, mut renders, mut changed) = (Vec::new(), Vec::new(), 0);
             for _ in 0..ROUNDS {

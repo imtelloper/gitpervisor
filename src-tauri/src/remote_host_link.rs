@@ -533,26 +533,7 @@ pub(crate) struct RemoteHostStatusForUi {
 
 /// net 이 코드로 올린 "켜져 있는데 못 받는 사유"를 현재 UI 언어의 문구로 바꾼다 — 프런트의 `RemoteHostStatus.error` 는 문장이다.
 pub(crate) fn remote_host_status_for_ui(status: RemoteHostStatus) -> RemoteHostStatusForUi {
-    let env = |name: &str| std::env::var(name).ok();
-    let wayland = cfg!(target_os = "linux") && linux_session_is_wayland(env("XDG_SESSION_TYPE").as_deref(), env("WAYLAND_DISPLAY").as_deref());
-    remote_host_status_for_ui_in_session(status, wayland)
-}
-
-/// 이 로그인 세션이 Wayland 인가 — 도우미가 화면 백엔드를 고르는 규칙(remote/agent `x11_display_by_session_type`)과 같아야 한다.
-/// 도우미는 net 의 자식이라 이 프로세스의 환경을 그대로 물려받는다.
-fn linux_session_is_wayland(session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
-    match session_type {
-        Some("wayland") => true,
-        Some("x11") => false,
-        _ => wayland_display.is_some_and(|socket| !socket.is_empty()),
-    }
-}
-
-/// `wayland_session`: net 은 Wayland 세션에서도 접속을 받는데 도우미가 화면을 못 보낸다 — 켜 둔 쪽은 "받는 중"만 보고, 접속한 쪽은
-/// "켜진 디스플레이가 없습니다"만 본다(2026-12-08 Ubuntu 24.04 실기). 받기가 켜져 있으면 못 받는 사유 줄로 알린다.
-fn remote_host_status_for_ui_in_session(status: RemoteHostStatus, wayland_session: bool) -> RemoteHostStatusForUi {
-    let receiving = status.enabled || status.listening;
-    let mut status = status.with_error_text(|failure| {
+    let status = status.with_error_text(|failure| {
         match failure {
             RemoteHostListenFailure::EndpointBindFailed => text_remote::remote_listen_endpoint_bind_failed(),
             RemoteHostListenFailure::RelayUnreachable => text_remote::remote_listen_relay_unreachable(),
@@ -561,9 +542,6 @@ fn remote_host_status_for_ui_in_session(status: RemoteHostStatus, wayland_sessio
         }
         .to_string()
     });
-    if wayland_session && receiving && status.error.is_none() {
-        status.error = Some(text_remote::remote_host_wayland_session_has_no_screen().to_string());
-    }
     RemoteHostStatusForUi { status, unavailable_reason: None }
 }
 
@@ -1058,25 +1036,14 @@ mod tests {
             pending_approval: None,
             error: Some(RemoteHostListenFailure::RelayRefused),
         };
-        let for_ui = remote_host_status_for_ui_in_session(status.clone(), false);
+        let for_ui = remote_host_status_for_ui(status.clone());
         assert_eq!(for_ui.status.error.as_deref(), Some(text_remote::remote_listen_relay_refused()));
         assert_eq!((for_ui.status.enabled, for_ui.status.listening, for_ui.status.relay), (true, false, RemoteRelayState::Failed));
         // net 이 보낸 상태는 net 이 떠 있다는 뜻이다 — "받을 수 없음"이 아니다
         assert_eq!(for_ui.unavailable_reason, None);
         // 프런트 타입의 키가 전부 나간다 — pendingApproval 이 빠지면(undefined) 다음 상태 조회가 떠 있는 승인 창을 닫는다
         assert_eq!(remote_host_status_json_keys(&for_ui), REMOTE_HOST_STATUS_UI_KEYS);
-        assert_eq!(remote_host_status_for_ui_in_session(RemoteHostStatus { error: None, ..status.clone() }, false).status.error, None);
-
-        // Wayland 세션: 받기가 켜져 있을 때만, 그리고 net 이 말한 사유가 없을 때만 "화면을 못 보낸다"를 붙인다
-        let no_screen = Some(text_remote::remote_host_wayland_session_has_no_screen());
-        assert_eq!(remote_host_status_for_ui_in_session(RemoteHostStatus { error: None, ..status.clone() }, true).status.error.as_deref(), no_screen);
-        assert_eq!(remote_host_status_for_ui_in_session(status.clone(), true).status.error.as_deref(), Some(text_remote::remote_listen_relay_refused()));
-        let off = RemoteHostStatus { enabled: false, error: None, ..status.clone() };
-        assert_eq!(remote_host_status_for_ui_in_session(off, true).status.error, None);
-        assert_eq!(
-            [(Some("wayland"), None), (Some("x11"), Some("wayland-0")), (None, Some("wayland-0")), (Some("tty"), Some("")), (None, None)].map(|(kind, socket)| linux_session_is_wayland(kind, socket)),
-            [true, false, true, false, false]
-        );
+        assert_eq!(remote_host_status_for_ui(RemoteHostStatus { error: None, ..status }).status.error, None);
 
         let texts: std::collections::BTreeSet<&str> = [
             text_remote::remote_listen_endpoint_bind_failed(),

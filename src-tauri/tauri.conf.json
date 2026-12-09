@@ -58,7 +58,7 @@
       "hardenedRuntime": false
     },
     "linux": {
-      "deb": { "depends": ["git"], "recommends": ["gstreamer1.0-libav"] },
+      "deb": { "depends": ["git"], "recommends": ["gstreamer1.0-libav", "gstreamer1.0-tools", "gstreamer1.0-pipewire"] },
       "rpm": { "depends": ["git"] }
     }
   }
