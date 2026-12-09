@@ -4,8 +4,10 @@
 //! 도우미가 넘기는 영상은 캡쳐 자식 stdout 의 FLV 조각 그대로이고, 여기서 실행(run) 단위의 avcC·프레임으로 가른다.
 
 use std::ffi::OsString;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,12 +40,16 @@ pub struct HostAgentChild {
 pub struct HostAgentLink {
     pub reader: AgentLinkReader,
     pub writer: AgentLinkWriter,
-    /// 메모리 링크에는 없다.
+    /// None = 이 net 이 도우미 프로세스를 쥐지 않았다 — 메모리 링크(테스트) · 로그온 모드(서비스가 띄우고, 종료를 기다려 판단하는 것도
+    /// 서비스다 — remote-logon-screen §4.1 ②). 그때 세션 끝(`end_agent_session`)은 링크만 닫고 기다리지 않는다.
     pub child: Option<HostAgentChild>,
 }
 
-/// 세션이 시작될 때마다 불린다.
-pub type HostAgentLauncher = Arc<dyn Fn() -> io::Result<HostAgentLink> + Send + Sync>;
+pub type HostAgentLaunch = Pin<Box<dyn Future<Output = io::Result<HostAgentLink>> + Send>>;
+
+/// 세션이 시작될 때마다 불린다. future 인 이유: 로그온 모드는 서비스 왕복(도우미 요청 → 파이프 이름)을 기다린다(검토 I3).
+/// 자식 모드는 곧바로 띄우고 끝난 future 를 돌려준다.
+pub type HostAgentLauncher = Arc<dyn Fn() -> HostAgentLaunch + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAgentCommandLine {
@@ -63,18 +69,20 @@ pub fn child_agent_args(command_line: &HostAgentCommandLine) -> Vec<OsString> {
 }
 
 pub fn child_agent_launcher(command_line: HostAgentCommandLine) -> HostAgentLauncher {
-    Arc::new(move || {
-        let mut command = tokio::process::Command::new(&command_line.agent_exe);
-        command.args(child_agent_args(&command_line)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        // net 은 콘솔 없이 떠 있다 — 플래그가 없으면 Windows 가 도우미에게 새 콘솔 창을 띄워 준다
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let mut process = command.spawn()?;
-        match (process.stdout.take(), process.stdin.take()) {
-            (Some(stdout), Some(stdin)) => Ok(HostAgentLink { reader: Box::new(stdout), writer: Box::new(stdin), child: Some(HostAgentChild { process, exe: command_line.agent_exe.clone() }) }),
-            _ => Err(io::Error::other(format!("agent {} started without stdio pipes", command_line.agent_exe.display()))),
-        }
-    })
+    Arc::new(move || Box::pin(std::future::ready(start_child_agent(&command_line))))
+}
+
+fn start_child_agent(command_line: &HostAgentCommandLine) -> io::Result<HostAgentLink> {
+    let mut command = tokio::process::Command::new(&command_line.agent_exe);
+    command.args(child_agent_args(command_line)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    // net 은 콘솔 없이 떠 있다 — 플래그가 없으면 Windows 가 도우미에게 새 콘솔 창을 띄워 준다
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut process = command.spawn()?;
+    match (process.stdout.take(), process.stdin.take()) {
+        (Some(stdout), Some(stdin)) => Ok(HostAgentLink { reader: Box::new(stdout), writer: Box::new(stdin), child: Some(HostAgentChild { process, exe: command_line.agent_exe.clone() }) }),
+        _ => Err(io::Error::other(format!("agent {} started without stdio pipes", command_line.agent_exe.display()))),
+    }
 }
 
 /// "이 토큰으로 자식 모드를 띄워도 되는가"에 대한 도우미의 답(설계서 §7.5 마지막 문단).
@@ -119,11 +127,17 @@ pub enum HostAgentEvent {
 }
 
 /// 도우미가 보낸 프레임을 채널로 옮긴다. 링크가 끝나거나 깨지면 채널이 닫힌다 — 받는 쪽은 그것을 도우미의 죽음으로 본다.
+/// 받는 쪽이 놓으면(세션이 끝남) 읽는 쪽도 곧바로 놓는다: 로그온 모드의 파이프는 읽기 · 쓰기가 한 핸들이라 둘 다 놓아야 닫히고,
+/// 그래야 도우미가 stdin EOF 로 정리를 시작한다.
 pub fn spawn_agent_frame_reader(mut reader: AgentLinkReader) -> mpsc::Receiver<HostAgentEvent> {
     let (events_tx, events_rx) = mpsc::channel(AGENT_EVENT_QUEUE);
     tokio::spawn(async move {
         loop {
-            let event = match read_local_frame(&mut reader).await {
+            let frame = tokio::select! {
+                frame = read_local_frame(&mut reader) => frame,
+                () = events_tx.closed() => break,
+            };
+            let event = match frame {
                 Ok(Some((LocalFrameKind::Video, chunk))) => HostAgentEvent::Video(chunk),
                 Ok(Some((LocalFrameKind::Json, body))) => match decode_local_json_message(&body) {
                     Ok(message) => HostAgentEvent::Message(message),
@@ -182,6 +196,7 @@ pub async fn end_agent_session(mut writer: AgentLinkWriter, events: &mut mpsc::R
         Err(e) => eprintln!("remote-net: could not tell the agent the session ended: {e}"),
     }
     drop(writer);
+    // child 가 None 이면 기다릴 프로세스가 없다(메모리 링크 · 로그온 모드 — 서비스가 기다린다)
     if let Some(HostAgentChild { mut process, exe }) = child {
         if tokio::time::timeout(Duration::from_millis(AGENT_EXIT_AFTER_LINK_CLOSE_TIMEOUT_MS), process.wait()).await.is_err() {
             eprintln!("remote-net: agent {} did not exit after its link closed, killing it", exe.display());

@@ -80,6 +80,18 @@ pub(crate) enum HostConnCommand {
     End(RemoteSessionEndReason),
     /// 세션 도중 보기 전용으로 낮춘다(session-7). 세션 전이면 아무것도 하지 않는다 — 코어는 세션이 선 연결에만 보낸다.
     DowngradeToView,
+    /// GUI 가 이 세션을 "끝나면 잠금"으로 켰다(`HostControlRequest::LockNextSessionOnEnd`) — 뷰어의 `LockOnEnd { on: true }` 와 같다.
+    /// 코어는 세션이 선(Grant 를 보낸) 연결에만 보낸다.
+    LockOnEnd,
+}
+
+/// 세션이 디스크에 쓰는 것. 로그온 모드(net `--logon-mode`)에는 없다 — 디스크에 아무것도 쓰지 않으므로 그 세션은 파일 전송 ·
+/// 해상도 바꾸기를 받지 않는다(remote-logon-screen §4.1 3 · §4.6).
+pub(crate) struct HostSessionStateFiles {
+    /// 파일 감사 기록(`file-audit.log`) — 파일이 허용된 세션만 쓴다.
+    pub file_audit: PathBuf,
+    /// 해상도 복구 파일(`display-restore.json`, §8-N).
+    pub display_restore: PathBuf,
 }
 
 pub(crate) struct HostConnectionContext {
@@ -88,13 +100,13 @@ pub(crate) struct HostConnectionContext {
     pub agent_launcher: HostAgentLauncher,
     pub app_version: String,
     pub instance_pid: Arc<Mutex<Option<HostInstancePid>>>,
-    /// 파일 감사 기록(`file-audit.log`)과 휴지통 — 파일이 허용된 세션만 쓴다.
-    pub file_audit_path: PathBuf,
+    /// None = 로그온 화면 세션(remote-logon-screen §4.6) — 파일 · 클립보드 · 해상도 바꾸기가 없고 `HelloAck.notices` 에 `logonScreen` 이 실린다.
+    pub state_files: Option<HostSessionStateFiles>,
+    /// 휴지통 — 파일이 허용된 세션만 쓴다.
     pub file_trash: HostFileTrash,
     /// 제어 세션 유휴 끊김(분, 0 = 끔) — 세션 도중 설정을 바꾸면 이 값도 바뀐다.
     pub idle_disconnect_minutes: watch::Receiver<u32>,
-    /// 해상도 복구 파일(`display-restore.json`)과, 도우미가 되돌렸다고 답하지 않고 끝난 세션에 쓰는 되돌리기(§8-N).
-    pub display_restore_path: PathBuf,
+    /// 도우미가 되돌렸다고 답하지 않고 끝난 세션에 쓰는 되돌리기(§8-N) — 복구 파일(`state_files.display_restore`)이 있을 때만 쓰인다.
     pub display_restorer: HostDisplayRestorer,
 }
 
@@ -193,8 +205,8 @@ async fn host_connection_after_hello(
                     close_connection_now(conn);
                     return (RemoteSessionEndReason::HostStopped, None, false);
                 }
-                // 낮출 세션이 아직 없다 — 승인 전에는 입력 · 파일이 이미 막혀 있다
-                Some(HostConnCommand::DowngradeToView) => {}
+                // 낮출 세션이 아직 없다 — 승인 전에는 입력 · 파일이 이미 막혀 있다. 잠금은 코어가 Grant 뒤에만 보낸다
+                Some(HostConnCommand::DowngradeToView | HostConnCommand::LockOnEnd) => {}
             },
             message = viewer_messages.recv() => {
                 let action = message.map(|message| route_viewer_message(HostConnectionStage::AwaitingApproval, message, &mut input_rate, 0));
@@ -589,6 +601,7 @@ async fn run_host_session(
     // 이 세션의 권한 — 입력 · 클립보드(양방향) · 파일 · 유휴 끊김은 전부 이 값 하나를 본다. 세션 도중에는 낮아지기만 한다
     // (`DowngradeToView`, session-7). 아래에서 `session.permission` 을 다시 읽지 않는다(구조 테스트가 잡는다)
     let mut permission = session.permission;
+    let logon_screen = ctx.state_files.is_none();
     if write_control_message(&mut control_tx, &HostToViewerMessage::Granted { permission }).await.is_err() {
         close_connection_now(conn);
         return (RemoteSessionEndReason::ConnectionLost, None, false);
@@ -598,7 +611,7 @@ async fn run_host_session(
     // 도우미는 세션이 시작될 때 띄운다. 캡쳐는 HelloAck 뒤에만 시작한다(§5.2 5번 줄)
     let ready_wait = Duration::from_millis(AGENT_READY_TIMEOUT_MS);
     let started_agent = async {
-        let HostAgentLink { mut reader, mut writer, child } = (ctx.agent_launcher)().map_err(|e| format!("agent could not be started: {e}"))?;
+        let HostAgentLink { mut reader, mut writer, child } = (ctx.agent_launcher)().await.map_err(|e| format!("agent could not be started: {e}"))?;
         note_agent_pid(ctx, child.as_ref().and_then(|child| Some((child.process.id()?, child.exe.as_path()))));
         let opened = tokio::time::timeout(ready_wait, open_local_link(&mut reader, &mut writer, &ctx.app_version)).await;
         let start = NetToAgentMessage::SessionStart { label: session.name.clone(), permission, unattended: false };
@@ -637,7 +650,8 @@ async fn run_host_session(
 
     // 디스플레이 목록(HelloAck 에 싣는다)을 기다린다. 그 사이의 통지도 HelloAck 에 같이 싣는다
     let mut displays = Vec::new();
-    let mut notices = Vec::new();
+    // 뷰어는 이것을 보고 "로그인한 사용자가 없다"를 띄우고 파일 · 클립보드 UI 를 숨긴다(remote-logon-screen §4.5 (1) 4)
+    let mut notices = if logon_screen { vec![RemoteHostNotice { kind: RemoteHostNoticeKind::LogonScreen, detail: None }] } else { Vec::new() };
     let mut agent_alive = true;
     // 도우미가 스스로 세션을 끝내며 보고한 사유 — 있으면 그것이 이 세션의 종료 사유이고, 끝낼 때 다시 묻지 않는다
     let mut agent_own_end_reason = None;
@@ -716,11 +730,11 @@ async fn run_host_session(
         if !agent_alive {
             break 'session RemoteSessionEndReason::CaptureFailed;
         }
-        let files = host_session_allows_files(permission, viewer.want_files);
-        if files {
+        let files = host_session_allows_files(permission, viewer.want_files, logon_screen);
+        if let (true, Some(state_files)) = (files, &ctx.state_files) {
             // 이 연결에 한해 양방향 한도를 올린다 — 엔드포인트 한도(1)는 그대로라 다른 연결 · 허용 전에는 둘째 스트림이 열리지 않는다
             conn.set_max_concurrent_bi_streams(VarInt::from_u32(HOST_ACCEPTS_STREAMS_WITH_FILES_MAX));
-            let file_ctx = HostFileStreamsContext { audit: Arc::new(HostFileAuditLog::new(ctx.file_audit_path.clone(), session.viewer_id.clone())), trash: ctx.file_trash.clone() };
+            let file_ctx = HostFileStreamsContext { audit: Arc::new(HostFileAuditLog::new(state_files.file_audit.clone(), session.viewer_id.clone())), trash: ctx.file_trash.clone() };
             let (stop_tx, stop_rx) = oneshot::channel();
             file_streams = Some((stop_tx, tokio::spawn(serve_host_file_streams(conn.clone(), file_ctx, stop_rx))));
         }
@@ -773,6 +787,11 @@ async fn run_host_session(
                         }
                         (released, write_control_message(&mut control_tx, &HostToViewerMessage::PermissionChanged { permission }).await)
                     }
+                    Some(HostConnCommand::LockOnEnd) => {
+                        lock_on_end = true;
+                        eprintln!("remote-net: session {} lock at end: true (asked by the host GUI)", session.session_id);
+                        (send_to_agent(&mut agent, &NetToAgentMessage::LockOnEnd { on: true }).await, Ok(()))
+                    }
                     Some(HostConnCommand::DowngradeToView | HostConnCommand::Grant { .. } | HostConnCommand::Deny(_) | HostConnCommand::CloseSilently) => (Ok(()), Ok(())),
                 },
                 message = viewer_messages.recv() => {
@@ -797,6 +816,11 @@ async fn run_host_session(
                         HostViewerMessageAction::SelectDisplay { display_id } => (video.select_display(&mut agent, display_id).await, Ok(())),
                         HostViewerMessageAction::ReplyPong { nonce } => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Pong { nonce }).await),
                         HostViewerMessageAction::ViewerLeft => break 'session RemoteSessionEndReason::ViewerLeft,
+                        // 로그온 화면에는 클립보드를 넘기지 않는다(remote-logon-screen §4.6) — 도우미도 그 모드에서 클립보드를 만지지 않는다
+                        HostViewerMessageAction::ApplyClipboard { text } if logon_screen => {
+                            eprintln!("remote-net: dropped a {}-byte clipboard text from the viewer (logon screen)", text.expose().len());
+                            (Ok(()), Ok(()))
+                        }
                         HostViewerMessageAction::ApplyClipboard { text } => (send_to_agent(&mut agent, &NetToAgentMessage::ClipboardText { text }).await, Ok(())),
                         HostViewerMessageAction::ClipboardDiscarded { bytes } => {
                             eprintln!("remote-net: dropped a {bytes}-byte clipboard text from the viewer (view-only session, empty or over the limit)");
@@ -822,7 +846,11 @@ async fn run_host_session(
                         // 알린 적 없는 번호 · 3초 안의 거듭된 요청은 도우미에 보내지 않고 실패로 알린다(뷰어의 메뉴가 지금 값으로 돌아간다)
                         HostViewerMessageAction::SetDisplayMode { display_id, width, height } => {
                             let now = video.session_ms();
-                            if !video.known_display_ids.contains(&display_id) {
+                            if logon_screen {
+                                // 바꾼 해상도를 되돌릴 복구 파일을 쓸 수 없고, 도우미가 답 없이 죽으면 되돌릴 도우미를 net 이 띄우지도 못한다
+                                eprintln!("remote-net: session {} asked to change display {display_id} on the logon screen, refusing", session.session_id);
+                                (Ok(()), write_display_mode_failed(&mut control_tx).await)
+                            } else if !video.known_display_ids.contains(&display_id) {
                                 eprintln!("remote-net: session {} asked to change display {display_id}, which was never offered", session.session_id);
                                 (Ok(()), write_display_mode_failed(&mut control_tx).await)
                             } else if !host_display_mode_request_due(last_display_mode_ms, now) {
@@ -850,6 +878,10 @@ async fn run_host_session(
                         (agent_write, write_due_cursor_shape(&mut video.cursor_shapes, &mut control_tx, now).await)
                     }
                     Some(HostAgentEvent::Message(AgentToNetMessage::Notice(notice))) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::HostNotice(notice)).await),
+                    Some(HostAgentEvent::Message(AgentToNetMessage::ClipboardText { text })) if logon_screen => {
+                        eprintln!("remote-net: dropped a {}-byte host clipboard text (logon screen)", text.expose().len());
+                        (Ok(()), Ok(()))
+                    }
                     Some(HostAgentEvent::Message(AgentToNetMessage::ClipboardText { text })) => match host_clipboard_text_for_viewer(permission, text) {
                         Ok(text) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::ClipboardText { text }).await),
                         Err(bytes) => {
@@ -875,8 +907,14 @@ async fn run_host_session(
                     // 도우미가 해상도를 바꿨다(§8-N) — 도우미 답 없이 끝나도 되돌릴 수 있게 처음 값을 디스크에 먼저 적는다. 뷰어에 가는 새 목록은
                     // 이 뒤의 `Displays`(1초 감시와 같은 길)다
                     Some(HostAgentEvent::Message(AgentToNetMessage::DisplayModeChanged { display_id, device, from, to })) => {
-                        if let Err(e) = record_display_mode_original(&ctx.display_restore_path, &device, from) {
-                            eprintln!("remote-net: {} was not updated, display {device} is restored only by the agent: {e}", ctx.display_restore_path.display());
+                        match &ctx.state_files {
+                            Some(state_files) => {
+                                if let Err(e) = record_display_mode_original(&state_files.display_restore, &device, from) {
+                                    eprintln!("remote-net: {} was not updated, display {device} is restored only by the agent: {e}", state_files.display_restore.display());
+                                }
+                            }
+                            // 청하지 않았는데 바뀌었다 — 디스크가 없으니 되돌리는 것은 도우미의 끝 정리뿐이다
+                            None => eprintln!("remote-net: display {device} changed on the logon screen, it is restored only by the agent"),
                         }
                         // 쓸 수 없는 이름이면 파일에도 여기에도 남지 않는다 — 그 모니터는 도우미의 끝 정리만 되돌린다
                         with_first_display_mode(&mut display_originals, &device, from);
@@ -955,12 +993,12 @@ async fn run_host_session(
         eprintln!("remote-net: session {} asked to lock the host at its end, but the agent did not confirm a locked desktop", session.session_id);
     }
     // 해상도(§8-N): 도우미가 `SessionEnded` 로 답했으면 끝 정리(`RestoreDisplayModes`)가 돌았다 — 파일만 지운다. 답 없이 죽었으면 파일로 되돌린다
-    if !display_originals.is_empty() {
+    if let (false, Some(state_files)) = (display_originals.is_empty(), &ctx.state_files) {
         if end_locked.is_some() || agent_own_end_locked.is_some() {
-            remove_display_restore_file(&ctx.display_restore_path);
+            remove_display_restore_file(&state_files.display_restore);
         } else {
-            eprintln!("remote-net: session {} changed display modes and its agent ended without restoring them, restoring from {}", session.session_id, ctx.display_restore_path.display());
-            restore_displays_from_leftover_file(ctx.display_restore_path.clone(), ctx.display_restorer.clone()).await;
+            eprintln!("remote-net: session {} changed display modes and its agent ended without restoring them, restoring from {}", session.session_id, state_files.display_restore.display());
+            restore_displays_from_leftover_file(state_files.display_restore.clone(), ctx.display_restorer.clone()).await;
         }
     }
     note_agent_pid(ctx, None);

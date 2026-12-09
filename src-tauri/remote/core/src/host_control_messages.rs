@@ -274,6 +274,9 @@ pub enum HostControlRequest {
     /// 이 PC 가 로그오프 · 종료되는 중이다(remote-logon-screen §4.5 (1)) — 진행 중 세션에 `Bye { hostHandover }` 를 보내고 끝난다.
     /// 뷰어는 그 사유로만 스스로 다시 접속해 로그온 화면 서비스에 붙는다. 서비스에 임대를 쥔 GUI 만 보낸다.
     ExitForLogonHandover,
+    /// 다음 세션(진행 중이면 그 세션) 하나를 "끝나면 잠금"으로 연다(remote-logon-screen §4.5 (1) 8) — 로그온 화면에서 넘겨받은 세션이
+    /// 끝난 뒤 풀린 데스크톱이 빈자리에 남지 않게. 뷰어의 `LockOnEnd` 를 GUI 도 켤 수 있게 한 것이다.
+    LockNextSessionOnEnd,
     #[serde(other)]
     Unknown,
 }
@@ -537,6 +540,7 @@ mod tests {
             (HostControlRequest::SessionDowngrade { session_id: "s1".into() }, "SessionDowngrade"),
             (HostControlRequest::AuditTail { limit: 50 }, "AuditTail"),
             (HostControlRequest::ExitForLogonHandover, "ExitForLogonHandover"),
+            (HostControlRequest::LockNextSessionOnEnd, "LockNextSessionOnEnd"),
         ];
         for (id, (request, type_tag)) in requests.into_iter().enumerate() {
             let message = GuiToHostNetMessage { id: id as u32, request };

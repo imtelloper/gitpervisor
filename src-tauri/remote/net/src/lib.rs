@@ -20,6 +20,7 @@ mod host_file_streams;
 mod host_file_zip;
 pub mod host_files;
 pub mod host_instance_pid;
+pub mod host_logon_mode;
 mod host_logon_screen_limits;
 pub mod host_peers;
 pub mod host_runtime;
@@ -35,7 +36,7 @@ use gpv_remote_core::host_address::encode_viewer_id;
 use gpv_remote_core::local_frame::REMOTE_NET_EXIT_ELEVATED_TOKEN;
 
 use crate::host_agent_link::{ask_agent_whether_token_is_elevated, child_agent_launcher, HostAgentCommandLine, HostTokenCheck};
-use crate::host_runtime::{run_host_net, HostNetOptions};
+use crate::host_runtime::{run_host_net, run_logon_host_net, HostLogonNetOptions, HostNetOptions};
 use crate::net_endpoint::{load_or_create_secret_key_file, RelayCertificateTrust};
 use crate::viewer::{run_viewer_net, ViewerNetOptions};
 
@@ -69,6 +70,8 @@ pub enum RemoteNetCommand {
         #[cfg(feature = "local-test-relay")]
         dev_fake_agent_log: Option<PathBuf>,
     },
+    /// `--host --logon-mode`(remote-logon-screen §4.1) — 로그온 화면 서비스가 띄운다. 상태는 stdin 의 시작 프레임으로 받는다.
+    LogonHost,
     Viewer {
         key_file: PathBuf,
         #[cfg(feature = "local-test-relay")]
@@ -80,7 +83,8 @@ pub enum RemoteNetCommand {
 }
 
 const HOST_VALUE_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--state-dir", "--agent-exe", "--dev-fake-agent-log"] } else { &["--state-dir", "--agent-exe"] };
-const HOST_SWITCH_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--dev-local-relay"] } else { &[] };
+const HOST_LOGON_MODE_FLAG: &str = "--logon-mode";
+const HOST_SWITCH_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &[HOST_LOGON_MODE_FLAG, "--dev-local-relay"] } else { &[HOST_LOGON_MODE_FLAG] };
 const VIEWER_SWITCH_FLAGS: &[&str] = if cfg!(feature = "local-test-relay") { &["--dev-insecure-relay"] } else { &[] };
 
 struct RemoteNetFlags {
@@ -116,7 +120,11 @@ impl RemoteNetFlags {
         self.path(name).ok_or_else(|| format!("missing argument: {name}"))
     }
 
-    #[cfg(feature = "local-test-relay")]
+    /// 받은 인자 중 `except` 가 아닌 첫 것.
+    fn first_other_than(&self, except: &str) -> Option<&str> {
+        self.values.iter().map(|(name, _)| name.as_str()).chain(self.switches.iter().map(String::as_str)).find(|flag| *flag != except)
+    }
+
     fn has(&self, name: &str) -> bool {
         self.switches.iter().any(|switch| switch == name)
     }
@@ -128,6 +136,14 @@ pub fn parse_remote_net_args(args: &[String]) -> Result<RemoteNetCommand, String
     match mode.as_str() {
         "--host" => {
             let flags = RemoteNetFlags::parse(rest, HOST_VALUE_FLAGS, HOST_SWITCH_FLAGS)?;
+            if flags.has(HOST_LOGON_MODE_FLAG) {
+                // 로그온 모드에는 상태 폴더도 도우미 실행 파일도 없다(remote-logon-screen §4.1 5). `--agent-exe` 를 받으면 net 이 도우미를
+                // 직접 띄우는 경로와 그 앞의 승격 토큰 검사가 생긴다 — SYSTEM 도우미가 그 검사에 걸려 net 이 시작하지 못한다(검토 I1)
+                return match flags.first_other_than(HOST_LOGON_MODE_FLAG) {
+                    Some(other) => Err(format!("conflicting arguments: {HOST_LOGON_MODE_FLAG} does not take {other}")),
+                    None => Ok(RemoteNetCommand::LogonHost),
+                };
+            }
             Ok(RemoteNetCommand::Host {
                 state_dir: flags.required_path("--state-dir")?,
                 agent_exe: flags.required_path("--agent-exe")?,
@@ -243,6 +259,14 @@ async fn run_remote_net_command(app_version: String, command: RemoteNetCommand) 
             drop(local_test_relay);
             exit_code
         }
+        RemoteNetCommand::LogonHost => {
+            let options = HostLogonNetOptions {
+                app_version,
+                #[cfg(feature = "local-test-relay")]
+                relay_override: None,
+            };
+            run_logon_host_net(options, tokio::io::stdin(), tokio::io::stdout()).await
+        }
         RemoteNetCommand::Viewer {
             key_file,
             #[cfg(feature = "local-test-relay")]
@@ -280,6 +304,7 @@ mod tests {
             })
         );
         assert_eq!(parse(&["--viewer-id", "--key-file", "k"]), Ok(RemoteNetCommand::ViewerId { key_file: "k".into() }));
+        assert_eq!(parse(&["--host", "--logon-mode"]), Ok(RemoteNetCommand::LogonHost));
         assert!(matches!(parse(&["--viewer", "--key-file", "k"]), Ok(RemoteNetCommand::Viewer { .. })));
 
         for (args, complaint) in [
@@ -297,11 +322,20 @@ mod tests {
             (&["--viewer-id", "--key-file", "k", "--dev-insecure-relay"][..], "unknown argument: --dev-insecure-relay"),
             // 모드는 첫 인자여야 한다
             (&["--key-file", "k", "--viewer"][..], "unknown mode: --key-file"),
+            // 로그온 모드에는 도우미를 직접 띄우는 경로(--agent-exe → 승격 토큰 검사)도 상태 폴더도 없다
+            (&["--host", "--logon-mode", "--agent-exe", "a"][..], "conflicting arguments: --logon-mode does not take --agent-exe"),
+            (&["--host", "--state-dir", "s", "--logon-mode"][..], "conflicting arguments: --logon-mode does not take --state-dir"),
+            (&["--host", "--state-dir", "s", "--agent-exe", "a", "--logon-mode"][..], "conflicting arguments: --logon-mode does not take"),
+            (&["--host", "--logon-mode", "--logon-mode"][..], "duplicate argument: --logon-mode"),
+            (&["--viewer", "--key-file", "k", "--logon-mode"][..], "unknown argument: --logon-mode"),
         ] {
             let error = parse(args).unwrap_err();
             assert!(error.starts_with(complaint), "{args:?} → {error}");
         }
         assert_eq!(run_remote_net("0.0.0", vec!["--host".into(), "--bogus".into()]), REMOTE_NET_EXIT_USAGE);
+        // 거절은 승격 토큰 검사보다 먼저다 — 있지도 않은 도우미를 물으러 가지 않는다(가면 FAILURE 로 끝난다)
+        let missing_agent = std::env::temp_dir().join("gpv-rnet-no-such-agent.exe").to_string_lossy().into_owned();
+        assert_eq!(run_remote_net("0.0.0", ["--host", "--logon-mode", "--agent-exe", &missing_agent].map(str::to_string).to_vec()), REMOTE_NET_EXIT_USAGE);
     }
 
     #[cfg(feature = "local-test-relay")]
@@ -314,6 +348,10 @@ mod tests {
         assert_eq!(parse(&["--viewer", "--key-file", "k", "--dev-insecure-relay"]), Ok(RemoteNetCommand::Viewer { key_file: "k".into(), dev_insecure_relay: true }));
         // 모드에 맞지 않는 dev 플래그는 여전히 모르는 인자다
         assert!(parse(&["--viewer", "--key-file", "k", "--dev-local-relay"]).unwrap_err().starts_with("unknown argument"));
+        // 로그온 모드는 dev 플래그도 받지 않는다 — 가짜 도우미 기록은 net 이 띄우는 도우미의 것이고, 릴레이는 시작 프레임이 준다
+        for args in [&["--host", "--logon-mode", "--dev-local-relay"][..], &["--host", "--logon-mode", "--dev-fake-agent-log", "in.jsonl"][..]] {
+            assert!(parse(args).unwrap_err().starts_with("conflicting arguments"), "{args:?}");
+        }
     }
 
     /// 출하 빌드는 dev 플래그를 조용히 무시하지 않는다 — 모르는 인자로 끝난다.

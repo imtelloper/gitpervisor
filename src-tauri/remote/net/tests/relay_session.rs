@@ -44,7 +44,7 @@ use gpv_remote_net::remote_frame_io::{
 use gpv_remote_net::viewer::{run_viewer_net, ViewerNetOptions, VIEWER_HOST_NOTICES_PER_WINDOW_MAX};
 use gpv_remote_net::{REMOTE_NET_EXIT_OK, REMOTE_NET_EXIT_VERSION_MISMATCH};
 use iroh::{RelayMap, RelayUrl};
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -109,10 +109,10 @@ impl TestRelay {
     }
 }
 
-/// 도우미 자리. 호스트 net 이 세션을 시작하며 "띄우면" 이 끝이 테스트로 넘어온다.
+/// 도우미 자리. 호스트 net 이 세션을 시작하며 "띄우면" 이 끝이 테스트로 넘어온다(로그온 모드는 서비스가 만든 파이프의 서버 쪽).
 struct FakeAgent {
-    from_net: DuplexStream,
-    to_net: DuplexStream,
+    from_net: Box<dyn AsyncRead + Send + Unpin>,
+    to_net: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
 fn fake_agent_launcher() -> (HostAgentLauncher, mpsc::UnboundedReceiver<FakeAgent>) {
@@ -120,8 +120,11 @@ fn fake_agent_launcher() -> (HostAgentLauncher, mpsc::UnboundedReceiver<FakeAgen
     let launcher: HostAgentLauncher = Arc::new(move || {
         let (net_writer, agent_reader) = pipe();
         let (agent_writer, net_reader) = pipe();
-        launched_tx.send(FakeAgent { from_net: agent_reader, to_net: agent_writer }).map_err(|_| std::io::Error::other("test is gone"))?;
-        Ok(HostAgentLink { reader: Box::new(net_reader), writer: Box::new(net_writer), child: None })
+        let launched = launched_tx
+            .send(FakeAgent { from_net: Box::new(agent_reader), to_net: Box::new(agent_writer) })
+            .map(|()| HostAgentLink { reader: Box::new(net_reader), writer: Box::new(net_writer), child: None })
+            .map_err(|_| std::io::Error::other("test is gone"));
+        Box::pin(std::future::ready(launched))
     });
     (launcher, launched_rx)
 }
@@ -2158,4 +2161,195 @@ async fn ending_the_session_mid_zip_removes_the_part_file() {
     assert!(!host_dir.join("big.zip").exists());
     drop((send, recv));
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 사용자 net 의 인계(remote-logon-screen §4.4 · 검토 19): GUI 가 "인계로 끝내라"를 보내면 진행 중 세션이 `Bye { hostHandover }` 로 끝나고
+/// net 은 GUI 가 링크를 닫지 않아도 스스로 끝난다 — 뷰어는 이 사유로만 같은 주소에 다시 붙는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_for_logon_handover_says_host_handover_and_the_net_exits_on_its_own() {
+    let mut paired = PairedHost::start("handover", true).await;
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    assert_eq!(paired.host.request(HostControlRequest::ExitForLogonHandover).await, Ok(HostControlReply::Done));
+    agent.finish_session(RemoteSessionEndReason::HostHandover).await;
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostHandover });
+    // GUI 쪽 링크(to_net)는 그대로 쥐고 있다
+    assert!(paired.host.to_net.is_some());
+    assert_eq!(within("the host net to exit by itself", paired.host.net).await.unwrap(), REMOTE_NET_EXIT_OK);
+}
+
+/// GUI 의 "다음 세션 끝나면 잠금"(remote-logon-screen §4.5 (1) 8): 세션이 없을 때 보내면 다음 세션 하나에만, 세션 중이면 그 세션에 걸린다.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_next_session_on_end_arms_exactly_one_session() {
+    let mut paired = PairedHost::start("lock-next-session", true).await;
+    assert_eq!(paired.host.request(HostControlRequest::LockNextSessionOnEnd).await, Ok(HostControlReply::Done));
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::LockOnEnd { on: true }));
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
+
+    // 둘째 세션에는 걸려 있지 않다 — 걸려 있었다면 입력보다 먼저 도우미에 갔다
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    viewer.send(GuiToViewerNetMessage::Input { events: Redacted::new(vec![RemoteInputEvent::Move { x: 1, y: 1 }]) }).await;
+    assert!(agent.next().await == Some(NetToAgentMessage::Inject { events: Redacted::new(vec![RemoteInputEvent::Move { x: 1, y: 1 }]) }));
+    // 세션 중에 보내면 그 세션에 곧바로
+    assert_eq!(paired.host.request(HostControlRequest::LockNextSessionOnEnd).await, Ok(HostControlReply::Done));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::LockOnEnd { on: true }));
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 로그온 화면 서비스 자리(remote-logon-screen §4.1 ①) — 같은 stdio 에 서비스 메시지와 GUI 계약이 섞여 흐른다.
+#[cfg(windows)]
+struct LogonService {
+    to_net: DuplexStream,
+    from_net: DuplexStream,
+    next_id: u32,
+    audit: Vec<RemoteAuditEvent>,
+    agent_requests: VecDeque<u32>,
+    net: JoinHandle<i32>,
+}
+
+#[cfg(windows)]
+impl LogonService {
+    async fn start(relay: &TestRelay, host_key_text: String, peers: Vec<gpv_remote_core::host_config_file::HostPeerRecord>) -> Self {
+        use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+        use gpv_remote_net::host_runtime::{run_logon_host_net, HostLogonNetOptions};
+        let (mut to_net, net_reader) = pipe();
+        let (net_writer, mut from_net) = pipe();
+        let net = tokio::spawn(run_logon_host_net(HostLogonNetOptions { app_version: APP_VERSION.into(), relay_override: Some(relay.host_override()) }, net_reader, net_writer));
+        within("the logon service link version exchange", open_local_link(&mut from_net, &mut to_net, APP_VERSION)).await.unwrap();
+        let mut service = Self { to_net, from_net, next_id: 0, audit: Vec::new(), agent_requests: VecDeque::new(), net };
+        service.send(&LogonServiceToNetMessage::LogonBootstrap { host_secret_key: Redacted::new(host_key_text), relay_urls: vec![relay.url.to_string()], peers }).await;
+        service
+    }
+
+    async fn send(&mut self, message: &impl serde::Serialize) {
+        write_frame_bytes(&mut self.to_net, &local_json_frame(message).unwrap()).await.unwrap();
+    }
+
+    /// 프레임 하나. 서비스 몫(감사 줄 · 도우미 요청)은 모아 두고 GUI 계약 메시지는 돌려준다. 링크가 닫혔으면 Err.
+    async fn pump(&mut self) -> Result<Option<HostNetToGuiMessage>, ()> {
+        use gpv_remote_core::local_frame::LogonNetToServiceMessage;
+        let Some((kind, body)) = within("a frame from the logon net", read_local_frame(&mut self.from_net)).await.unwrap() else { return Err(()) };
+        assert_eq!(kind, LocalFrameKind::Json);
+        // GUI 계약 독자는 서비스 메시지를 Unknown 으로 읽는다 — 서비스 쪽을 먼저 본다
+        match decode_local_json_message::<LogonNetToServiceMessage>(&body) {
+            Ok(LogonNetToServiceMessage::LogonAuditLine { entry }) => self.audit.push(entry.event),
+            Ok(LogonNetToServiceMessage::LogonLaunchAgent { number }) => self.agent_requests.push_back(number),
+            Err(_) => return Ok(Some(decode_local_json_message(&body).unwrap())),
+        }
+        Ok(None)
+    }
+
+    async fn request(&mut self, request: HostControlRequest) -> Result<HostControlReply, HostControlFailure> {
+        self.next_id += 1;
+        self.send(&GuiToHostNetMessage { id: self.next_id, request }).await;
+        loop {
+            if let Some(HostNetToGuiMessage::Response { id, result }) = self.pump().await.expect("logon net closed its link") {
+                if id == self.next_id {
+                    return result;
+                }
+            }
+        }
+    }
+
+    async fn agent_request(&mut self) -> u32 {
+        loop {
+            if let Some(number) = self.agent_requests.pop_front() {
+                return number;
+            }
+            self.pump().await.expect("logon net closed its link");
+        }
+    }
+
+    /// net 이 끝날 때까지 남은 프레임을 읽는다(감사 줄은 모은다).
+    async fn exit_code(mut self) -> (i32, Vec<RemoteAuditEvent>) {
+        while self.pump().await.is_ok() {}
+        (within("the logon net to exit", self.net).await.unwrap(), self.audit)
+    }
+}
+
+/// 로그온 모드(remote-logon-screen §4.1 · §4.6): 상태는 시작 프레임에서, 도우미는 서비스가 만든 파이프에서, 감사 줄은 서비스로 간다.
+/// 파일 · 클립보드는 없고 `HelloAck.notices` 에 `logonScreen` 이 실린다. 서비스가 받기를 멈추면 그 사유의 `Bye` 로 끝난다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_its_agent() {
+    use gpv_remote_core::host_config_file::HostPeerRecord;
+    use gpv_remote_core::host_control_messages::RemoteHostPeer;
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let dir = ScratchDir::new("logon-mode");
+    let relay = TestRelay::start().await;
+    // 서비스가 사본에서 꺼내 주는 사용자 host.key 의 내용
+    let host_key_file = dir.0.join("copy-of-host.key");
+    let host_secret = load_or_create_secret_key_file(&host_key_file).unwrap();
+    let viewer_key_file = dir.0.join("remote-viewer.key");
+    let viewer_id = viewer_id_of_key_file(&viewer_key_file);
+    let desk = HostPeerRecord {
+        peer: RemoteHostPeer { viewer_id: viewer_id.clone(), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None, auto_approve: true, logon_access: true },
+        control_granted_before: true,
+    };
+    let mut service = LogonService::start(&relay, std::fs::read_to_string(&host_key_file).unwrap(), vec![desk]).await;
+
+    within("the logon net to reach its relay", async {
+        while !matches!(service.request(HostControlRequest::Status).await, Ok(HostControlReply::Status { status }) if status.listening) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let Ok(HostControlReply::Address { address }) = service.request(HostControlRequest::Address).await else { panic!("Address 요청이 실패했다") };
+    let host_address = address.address.expect("로그온 net 은 사용자와 같은 키 · 같은 주소로 받는다");
+    assert_eq!(gpv_remote_core::host_address::decode_host_address(&host_address).unwrap().endpoint_id, *host_secret.public().as_bytes());
+    // 정본은 서비스의 사본이다 — 설정을 바꾸는 요청은 받지 않는다
+    assert_eq!(service.request(peer_add(&viewer_id_of_key_file(&dir.0.join("other.key")), "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Unsupported);
+
+    // 허용 기기는 승인 창 없이 들어온다(auto_approve — 정책 분기 없음). 도우미는 서비스에 청한다
+    let mut viewer = ViewerGui::connect(&viewer_key_file, &host_address, RemotePermission::Control).await;
+    assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
+    let number = within("the logon net to ask for an agent", service.agent_request()).await;
+    assert_eq!(number, 1);
+    let pipe_name = format!(r"\\.\pipe\gpv-rnet-it-logon-agent-{}-{number}", std::process::id());
+    let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&pipe_name).unwrap();
+    service.send(&LogonServiceToNetMessage::LogonAgentPipe { number, pipe: Some(pipe_name) }).await;
+    within("the logon net to open the agent pipe", server.connect()).await.unwrap();
+    let (agent_reader, agent_writer) = tokio::io::split(server);
+    let mut agent = FakeAgent { from_net: Box::new(agent_reader), to_net: Box::new(agent_writer) };
+    within("the agent link version exchange", open_local_link(&mut agent.from_net, &mut agent.to_net, APP_VERSION)).await.unwrap();
+
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false }));
+    let displays = vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
+    agent.send(AgentToNetMessage::Displays { displays: displays.clone(), capture_display_id: None }).await;
+    let logon_screen = vec![RemoteHostNotice { kind: RemoteHostNoticeKind::LogonScreen, detail: None }];
+    let connected = viewer.next_state().await;
+    assert!(
+        connected == RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::current(), displays, notices: logon_screen, files: false, auto_approved: true, can_lock: false },
+        "{connected:?}"
+    );
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
+
+    // 클립보드는 어느 쪽으로도 넘지 않는다: 뷰어 것은 도우미에 가지 않고(다음 것이 곧바로 입력), 도우미 것은 뷰어에 가지 않는다
+    viewer.send(GuiToViewerNetMessage::ClipboardText { text: Redacted::new("secret".into()) }).await;
+    viewer.send(GuiToViewerNetMessage::Input { events: Redacted::new(vec![RemoteInputEvent::Move { x: 1, y: 1 }]) }).await;
+    assert!(agent.next().await == Some(NetToAgentMessage::Inject { events: Redacted::new(vec![RemoteInputEvent::Move { x: 1, y: 1 }]) }));
+    agent.send(AgentToNetMessage::ClipboardText { text: Redacted::new("copied on the logon screen".into()) }).await;
+    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::HandingOver, detail: None })).await;
+    assert_eq!(next_viewer_message(&mut viewer).await, ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::HandingOver, detail: None }));
+    service.send(&LogonServiceToNetMessage::LogonUserDesktopReached).await;
+
+    // 서비스가 받기를 멈춘다(인계) → 세션은 그 사유로 끝나고 net 이 끝난다
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostHandover }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::HostHandover }));
+    agent.send(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::HostHandover }).await;
+    // net 이 링크를 닫는다 — 파이프는 읽기 · 쓰기가 한 핸들이라 둘 다 놓아야 도우미가 EOF 를 본다
+    let closed = within("the logon net to close the agent pipe", read_local_frame(&mut agent.from_net)).await;
+    assert!(matches!(closed, Ok(None)) || matches!(&closed, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe), "{closed:?}");
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostHandover });
+    let (exit_code, audit) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+    // 감사 줄은 디스크가 아니라 서비스로 갔다
+    assert!(audit.contains(&RemoteAuditEvent::SessionStarted { name: "desk".into(), viewer_id: viewer_id.clone(), permission: RemotePermission::Control, auto_approved: true, files: false }), "{audit:?}");
+    assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostHandover, .. })), "{audit:?}");
 }

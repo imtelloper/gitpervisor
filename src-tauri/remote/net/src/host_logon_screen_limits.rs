@@ -3,9 +3,6 @@
 //! 로그온 화면에서 원격이 할 수 있는 것은 그 PC 앞에 앉은 사람과 같다(다른 계정 암호 추측 · 보안 질문 재설정 …) — 기기 키를
 //! 훔친 사람의 시도 속도를 기기마다 묶는다. 둘 다 `[가정]` 값이라 실사용감은 VM 실기에서 다시 본다.
 
-// P3 의 `--logon-mode` 세션 시작부가 쓴다.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{HashMap, VecDeque};
 
 use crate::host::ViewerKey;

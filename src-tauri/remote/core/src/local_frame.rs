@@ -362,6 +362,9 @@ pub enum LogonServiceToNetMessage {
     },
     /// 진행 중 세션에 이 사유의 `Bye` 를 보내고 받기를 멈춘 뒤 끝난다 — 인계(`hostHandover`) · 콘솔 사용자 바뀜 · 시스템 종료(`hostShutdown`).
     LogonStopReceiving { reason: RemoteSessionEndReason },
+    /// 서비스가 주인 확인 이벤트를 켰다(remote-logon-screen §4.2) — 지금 세션이 사용자 데스크톱에 닿았다. 이 신호가 없는 채 15분이면
+    /// net 이 세션을 끝낸다(§4.6 로그온 화면 상한). 이벤트는 서비스 → 도우미로 net 을 거치지 않으므로 net 은 이것으로만 안다.
+    LogonUserDesktopReached,
 }
 
 /// 로그온 화면 net → 서비스. GUI ↔ net 계약(`HostNetToGuiMessage`)과 같은 stdout 에 섞여 흐른다 — 그쪽 독자는 이 type 을
@@ -594,7 +597,7 @@ mod tests {
         };
         let bootstrap = LogonServiceToNetMessage::LogonBootstrap { host_secret_key: Redacted::new("host-secret".into()), relay_urls: vec!["https://relay.example".into()], peers: vec![peer] };
         assert!(!format!("{bootstrap:?}").contains("host-secret"));
-        let to_net: [(LogonServiceToNetMessage, &str); 4] = [
+        let to_net: [(LogonServiceToNetMessage, &str); 5] = [
             (
                 bootstrap,
                 concat!(
@@ -605,6 +608,7 @@ mod tests {
             (LogonServiceToNetMessage::LogonAgentPipe { number: 2, pipe: Some(r"\\.\pipe\gitpervisor-remote-logon-agent-40-2".into()) }, r#"{"type":"LogonAgentPipe","number":2,"pipe":"\\\\.\\pipe\\gitpervisor-remote-logon-agent-40-2"}"#),
             (LogonServiceToNetMessage::LogonAgentPipe { number: 3, pipe: None }, r#"{"type":"LogonAgentPipe","number":3}"#),
             (LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostHandover }, r#"{"type":"LogonStopReceiving","reason":"hostHandover"}"#),
+            (LogonServiceToNetMessage::LogonUserDesktopReached, r#"{"type":"LogonUserDesktopReached"}"#),
         ];
         for (message, expected) in to_net {
             let frame = encode_local_json_frame(&message).unwrap();

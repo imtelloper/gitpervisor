@@ -7,7 +7,10 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use gpv_remote_core::host_control_messages::{RemoteAuditEntry, RemoteAuditEvent};
+use gpv_remote_core::local_frame::LogonNetToServiceMessage;
 use serde::{Deserialize, Serialize};
+
+use crate::host_control::HostGuiSender;
 
 pub const AUDIT_LOG_MAX_BYTES: u64 = 1024 * 1024;
 pub const AUDIT_TAIL_LIMIT_MAX: usize = 500;
@@ -44,8 +47,14 @@ struct ConnectionLimitRefusals {
     count: u32,
 }
 
+enum HostAuditDestination {
+    File(PathBuf),
+    /// 로그온 모드 — 디스크에 쓰지 않고 줄마다 서비스에 넘긴다(remote-logon-screen §3.4). 조회(`tail`)할 것이 없다.
+    LogonService(HostGuiSender),
+}
+
 pub struct HostAuditLog {
-    path: PathBuf,
+    destination: HostAuditDestination,
     unknown_key_refusals: u32,
     /// 기기마다 한 칸 — 한도에 걸리는 것은 등록된 키뿐이라 칸 수가 페어 목록을 넘지 않는다.
     connection_limit_refusals: Vec<ConnectionLimitRefusals>,
@@ -55,13 +64,31 @@ pub struct HostAuditLog {
 
 impl HostAuditLog {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, unknown_key_refusals: 0, connection_limit_refusals: Vec::new(), refusal_counts_since_ms: 0 }
+        Self::with_destination(HostAuditDestination::File(path))
+    }
+
+    pub fn to_logon_service(service: HostGuiSender) -> Self {
+        Self::with_destination(HostAuditDestination::LogonService(service))
+    }
+
+    fn with_destination(destination: HostAuditDestination) -> Self {
+        Self { destination, unknown_key_refusals: 0, connection_limit_refusals: Vec::new(), refusal_counts_since_ms: 0 }
     }
 
     pub fn record(&mut self, at_ms: u64, event: RemoteAuditEvent) -> io::Result<()> {
         // 순서를 지킨다: 쌓인 거절 건수는 이 기록보다 앞선 일이다
         self.flush_refusal_counts(at_ms)?;
-        self.append_line(&HostAuditLine { at_utc_ms: at_ms, event })
+        self.append_event(at_ms, event)
+    }
+
+    fn append_event(&self, at_ms: u64, event: RemoteAuditEvent) -> io::Result<()> {
+        match &self.destination {
+            HostAuditDestination::File(path) => append_audit_json_line(path, &HostAuditLine { at_utc_ms: at_ms, event }, AUDIT_LOG_MAX_BYTES),
+            HostAuditDestination::LogonService(service) => {
+                service.send_to_logon_service(LogonNetToServiceMessage::LogonAuditLine { entry: RemoteAuditEntry { at_ms, event } });
+                Ok(())
+            }
+        }
     }
 
     fn has_refusal_counts(&self) -> bool {
@@ -93,12 +120,18 @@ impl HostAuditLog {
     /// 쓰지 못한 건수는 남겨 두고 오류를 돌려준다 — 다음 계기에 다시 내린다.
     pub fn flush_refusal_counts(&mut self, now_ms: u64) -> io::Result<()> {
         if self.unknown_key_refusals > 0 {
-            self.append_line(&HostAuditLine { at_utc_ms: now_ms, event: RemoteAuditEvent::UnknownKeyRefused { count: self.unknown_key_refusals } })?;
+            self.append_event(now_ms, RemoteAuditEvent::UnknownKeyRefused { count: self.unknown_key_refusals })?;
             self.unknown_key_refusals = 0;
         }
         while let Some(refusals) = self.connection_limit_refusals.first() {
-            let line = HostAuditConnectionLimitLine { at_utc_ms: now_ms, kind: AUDIT_KIND_CONNECTION_LIMIT_REFUSED, name: &refusals.name, viewer_id: &refusals.viewer_id, count: refusals.count };
-            self.append_line(&line)?;
+            match &self.destination {
+                HostAuditDestination::File(path) => {
+                    let line = HostAuditConnectionLimitLine { at_utc_ms: now_ms, kind: AUDIT_KIND_CONNECTION_LIMIT_REFUSED, name: &refusals.name, viewer_id: &refusals.viewer_id, count: refusals.count };
+                    append_audit_json_line(path, &line, AUDIT_LOG_MAX_BYTES)?;
+                }
+                // 서비스에 넘기는 줄(`RemoteAuditEntry`)에 이 kind 가 없다 — 남길 곳은 stderr 뿐이다
+                HostAuditDestination::LogonService(_) => eprintln!("remote-net: device {} ({}) was refused {} time(s) over the connection limit", refusals.name, refusals.viewer_id, refusals.count),
+            }
             self.connection_limit_refusals.remove(0);
         }
         Ok(())
@@ -107,9 +140,10 @@ impl HostAuditLog {
     /// 최신이 먼저. 지금 파일로 모자라면 회전된 한 세대까지 읽는다.
     pub fn tail(&mut self, limit: usize, now_ms: u64) -> io::Result<Vec<RemoteAuditEntry>> {
         self.flush_refusal_counts(now_ms)?;
+        let HostAuditDestination::File(audit_path) = &self.destination else { return Ok(Vec::new()) };
         let limit = limit.min(AUDIT_TAIL_LIMIT_MAX);
         let mut entries = Vec::new();
-        for path in [self.path.clone(), rotated_audit_path(&self.path)] {
+        for path in [audit_path.clone(), rotated_audit_path(audit_path)] {
             if entries.len() >= limit {
                 break;
             }
@@ -128,10 +162,6 @@ impl HostAuditLog {
             );
         }
         Ok(entries)
-    }
-
-    fn append_line(&self, line: &impl Serialize) -> io::Result<()> {
-        append_audit_json_line(&self.path, line, AUDIT_LOG_MAX_BYTES)
     }
 }
 
