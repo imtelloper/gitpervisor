@@ -538,7 +538,9 @@ impl LogonServiceRuntime {
         for action in decision.actions {
             self.execute(action);
         }
-        if matches!(previous, LogonServicePhase::HandoverPending { .. }) && decision.next == LogonServicePhase::Resting {
+        let was_handing_over =
+            matches!(previous, LogonServicePhase::HandoverPending { .. } | LogonServicePhase::ConsoleUnknown { handover_deadline_ms: Some(_), .. });
+        if was_handing_over && decision.next == LogonServicePhase::Resting {
             self.log.audit(if handed_over { LogonServiceAuditEvent::HandoverSucceeded } else { LogonServiceAuditEvent::HandoverFailed });
         }
         self.phase = decision.next;
@@ -589,12 +591,12 @@ impl LogonServiceRuntime {
                     LogonConsoleLockMethod::ServiceDisconnectSession => self.disconnect_console_session(console_session),
                 }
             }
-            LogonServiceAction::LaunchOwnerApp => {
+            LogonServiceAction::LaunchOwnerApp { console_session } => {
+                // 이미 떠 있으면(끊긴 주인 세션 복귀) single-instance 가 같은 세션의 첫 창을 앞으로 올리고 끝난다(§4.5 (1) 6)
                 let gui_exe = self.exe_dir.join(LOGON_GUI_EXE_FILE_NAME);
-                match self.phase_console_session().map(|session| (session, launch_user_app_in_session(session, &gui_exe))) {
-                    Some((session, Ok(process_id))) => self.log.line(&format!("started {} (pid {process_id}) in session {session}", gui_exe.display())),
-                    Some((session, Err(error))) => self.log.line(&format!("{} could not start in session {session}: {error}", gui_exe.display())),
-                    None => self.log.line("owner app was not started: the console session is unknown"),
+                match launch_user_app_in_session(console_session, &gui_exe) {
+                    Ok(process_id) => self.log.line(&format!("started {} (pid {process_id}) in session {console_session}", gui_exe.display())),
+                    Err(error) => self.log.line(&format!("{} could not start in session {console_session}: {error}", gui_exe.display())),
                 }
             }
             LogonServiceAction::WriteHandoverFile { console_session, deadline_ms: _ } => {
@@ -622,6 +624,8 @@ impl LogonServiceRuntime {
     fn phase_console_session(&self) -> Option<u32> {
         match self.phase {
             LogonServicePhase::Receiving { console_session } | LogonServicePhase::HandoverPending { console_session, .. } => Some(console_session),
+            // 전환 중 — 옛 번호(곧 사라질 로그온 화면 세션일 수 있다)에 도우미를 띄우지 않는다
+            LogonServicePhase::ConsoleUnknown { .. } => None,
             LogonServicePhase::Resting => active_console_session(),
         }
     }

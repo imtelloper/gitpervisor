@@ -115,7 +115,7 @@ mod tests {
         let d = decide_logon_service(receiving, &observe(owner(false), true, true));
         let deadline_ms = T0 + LOGON_HANDOVER_DEADLINE_MS;
         assert_eq!(d.next, LogonServicePhase::HandoverPending { console_session: MACOS_CONSOLE_SESSION, deadline_ms });
-        assert_eq!(d.actions, vec![A::WriteHandoverFile { console_session: MACOS_CONSOLE_SESSION, deadline_ms }, A::LaunchOwnerApp]);
+        assert_eq!(d.actions, vec![A::WriteHandoverFile { console_session: MACOS_CONSOLE_SESSION, deadline_ms }, A::LaunchOwnerApp { console_session: MACOS_CONSOLE_SESSION }]);
         assert!(d.owner_confirmed);
 
         // 받는 중 잠긴 주인 → 잠그지 않고 끝낸다(이미 잠겼다)
@@ -130,9 +130,12 @@ mod tests {
             vec![A::EndViewerSession(R::ConsoleUserChanged), A::LockConsoleIfUnlocked { console_session: MACOS_CONSOLE_SESSION }, A::StopNet]
         );
 
-        // 누구인지 모름 → 잠그지 않고 쉼(전환 중)
+        // 누구인지 모름(전환 중) → 세션을 이어 간 채 기다린다 — 맥은 번호가 고정이라 정해지면 같은 번호로 돌아와 다시 판정한다
         let d = decide_logon_service(receiving, &observe(snapshot(Some("kim"), None, false), true, true));
-        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::EndViewerSession(R::ConsoleUserChanged), A::StopNet]));
+        let unknown = LogonServicePhase::ConsoleUnknown { console_session: MACOS_CONSOLE_SESSION, handover_deadline_ms: None, since_ms: T0 };
+        assert_eq!((d.next, d.actions), (unknown, vec![]));
+        let d = decide_logon_service(unknown, &observe(owner(false), true, true));
+        assert_eq!(d.next, LogonServicePhase::HandoverPending { console_session: MACOS_CONSOLE_SESSION, deadline_ms });
 
         // 앞의 사람이 로그인 창에서 직접 로그인(뷰어 없음) → 인계할 것이 없다
         let d = decide_logon_service(receiving, &observe(owner(false), true, false));
