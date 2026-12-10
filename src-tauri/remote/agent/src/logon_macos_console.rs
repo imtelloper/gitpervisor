@@ -48,7 +48,7 @@ mod tests {
     use super::*;
     use crate::logon_service_decision::{
         decide_logon_service, LogonLeaseState, LogonServiceAction as A, LogonServiceByeReason as R, LogonServiceObservation, LogonServicePhase,
-        LogonStoreState, LOGON_HANDOVER_DEADLINE_MS,
+        LogonStoreState, LOGON_HANDOVER_DEADLINE_MS, LOGON_REMOTE_LOGON_GRACE_MS,
     };
 
     const OWNER_UID: u32 = 501;
@@ -100,7 +100,7 @@ mod tests {
     fn mac_rows_of_the_receive_table() {
         let login_window = snapshot(Some("loginwindow"), Some(0), false);
         let owner = |locked| snapshot(Some("kim"), Some(OWNER_UID), locked);
-        let receiving = LogonServicePhase::Receiving { console_session: MACOS_CONSOLE_SESSION };
+        let receiving = LogonServicePhase::Receiving { console_session: MACOS_CONSOLE_SESSION, remote_logon_until_ms: None };
 
         // 로그인 창 → 받는다
         let d = decide_logon_service(LogonServicePhase::Resting, &observe(login_window, false, false));
@@ -133,7 +133,7 @@ mod tests {
 
         // 누구인지 모름(전환 중) → 세션을 이어 간 채 기다린다 — 맥은 번호가 고정이라 정해지면 같은 번호로 돌아와 다시 판정한다
         let d = decide_logon_service(receiving, &observe(snapshot(Some("kim"), None, false), true, true));
-        let unknown = LogonServicePhase::ConsoleUnknown { console_session: MACOS_CONSOLE_SESSION, handover_deadline_ms: None, since_ms: T0 };
+        let unknown = LogonServicePhase::ConsoleUnknown { console_session: MACOS_CONSOLE_SESSION, handover_deadline_ms: None, remote_logon_until_ms: Some(T0 + LOGON_REMOTE_LOGON_GRACE_MS), since_ms: T0 };
         assert_eq!((d.next, d.actions), (unknown, vec![]));
         let d = decide_logon_service(unknown, &observe(owner(false), true, true));
         assert_eq!(d.next, LogonServicePhase::HandoverPending { console_session: MACOS_CONSOLE_SESSION, deadline_ms, viewer_released: false });

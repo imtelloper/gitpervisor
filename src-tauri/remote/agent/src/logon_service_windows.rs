@@ -40,7 +40,7 @@ use crate::logon_revoke_reconcile::{
 };
 use gpv_remote_core::logon_revoke_request::{parse_logon_revoke_request, LogonRevokeRequest};
 use crate::logon_service_decision::{
-    classify_logon_console_user, decide_logon_service, logon_console_lock_method, logon_service_startup_actions, LogonConsoleLockMethod, LogonConsoleUser, LogonLeaseState,
+    classify_logon_console_user, decide_logon_service, logon_console_lock_method, logon_service_startup_actions, LogonConsoleLockMethod, LogonConsoleUser, LogonHandoverOutcome, LogonLeaseState,
     LogonServiceAction, LogonServiceByeReason, LogonServiceObservation, LogonServicePhase, LogonStoreState,
 };
 use crate::logon_service_plan::{
@@ -539,12 +539,9 @@ impl LogonServiceRuntime {
         let observation = self.observe();
         let previous = self.phase;
         let decision = decide_logon_service(previous, &observation);
-        let handed_over = decision.actions.iter().any(|action| matches!(action, LogonServiceAction::GrantLease { lock_on_session_end: true, .. }));
         for action in decision.actions {
             self.execute(action);
         }
-        let was_handing_over =
-            matches!(previous, LogonServicePhase::HandoverPending { .. } | LogonServicePhase::ConsoleUnknown { handover_deadline_ms: Some(_), .. });
         if let (false, LogonServicePhase::HandoverPending { console_session, viewer_released: true, .. }) =
             (matches!(previous, LogonServicePhase::HandoverPending { viewer_released: true, .. }), decision.next)
         {
@@ -553,8 +550,10 @@ impl LogonServiceRuntime {
                 observation.logon_agent_session
             ));
         }
-        if was_handing_over && decision.next == LogonServicePhase::Resting {
-            self.log.audit(if handed_over { LogonServiceAuditEvent::HandoverSucceeded } else { LogonServiceAuditEvent::HandoverFailed });
+        match decision.handover_outcome {
+            Some(LogonHandoverOutcome::Succeeded) => self.log.audit(LogonServiceAuditEvent::HandoverSucceeded),
+            Some(LogonHandoverOutcome::Failed) => self.log.audit(LogonServiceAuditEvent::HandoverFailed),
+            None => {}
         }
         self.phase = decision.next;
         self.set_owner_confirmed(decision.owner_confirmed, observation.console_session);
@@ -636,7 +635,7 @@ impl LogonServiceRuntime {
 
     fn phase_console_session(&self) -> Option<u32> {
         match self.phase {
-            LogonServicePhase::Receiving { console_session } | LogonServicePhase::HandoverPending { console_session, .. } => Some(console_session),
+            LogonServicePhase::Receiving { console_session, .. } | LogonServicePhase::HandoverPending { console_session, .. } => Some(console_session),
             // 전환 중 — 옛 번호(곧 사라질 로그온 화면 세션일 수 있다)에 도우미를 띄우지 않는다
             LogonServicePhase::ConsoleUnknown { .. } => None,
             LogonServicePhase::Resting => active_console_session(),

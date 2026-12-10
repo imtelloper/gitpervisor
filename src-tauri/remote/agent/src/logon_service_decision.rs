@@ -15,6 +15,13 @@ pub const LOGON_HANDOVER_DEADLINE_MS: u64 = 120_000;
 /// (`remote_logon_lease.rs:LOGON_LEASE_GRANT_TIMEOUT`)보다 짧아야 그사이 온 `Acquire` 가 시간 초과 전에 답을 받는다.
 pub const LOGON_CONSOLE_UNKNOWN_GRACE_MS: u64 = 10_000;
 
+/// 뷰어 세션이 로그온 화면 · 잠긴 주인 화면(원격이 암호를 칠 수 있는 화면)을 보던 마지막 순간부터, 세션 없이 나타난 풀린 데스크톱을
+/// 원격이 친 암호의 결과로 보고 잠그는 동안(`Receiving.remote_logon_until_ms`). 원격이 Enter 직후 뷰어를 닫으면 인증 · 프로필 적재(보통
+/// 수 초) 뒤에야 `WTS_SESSION_LOGON` 이 오고, 그때 도우미의 세션 끝 잠금은 로그온 화면이라 잠글 것이 없었다. 30초는 그 몇 초에 느린 PC ·
+/// VM 의 여유를 더한 값이다 — 새 프로필을 만드는 첫 로그온은 더 걸릴 수 있다(그때는 잠기지 않는다). 대가: 원격이 떠난 직후 30초 안에
+/// 호스트 앞에서 로그온한 사람은 암호를 한 번 더 친다(§9-Q14 와 같은 종류).
+pub const LOGON_REMOTE_LOGON_GRACE_MS: u64 = 30_000;
+
 /// `WTSGetActiveConsoleSessionId` 가 콘솔 전환 중에 돌려주는 값(P0 4 — 로그오프 때 0.1초 남짓).
 const WTS_NO_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
 
@@ -78,13 +85,17 @@ pub struct LogonServiceObservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogonServicePhase {
     Resting,
-    Receiving { console_session: u32 },
+    /// `remote_logon_until_ms` = 뷰어 세션이 로그온 화면 · 잠긴 주인 화면을 보던 마지막 순간 + [`LOGON_REMOTE_LOGON_GRACE_MS`]. 이 시각 전에
+    /// 세션 없이 풀린 데스크톱이 오면 원격이 친 암호의 결과다 — 호스트 앞의 로그온(§4.5 (4))으로 보지 않고 잠근다. 원격이 Enter 직후 떠남 ·
+    /// 끊긴 주인 세션 복귀의 잠김 순간(0.07~0.14초)에 세션이 끝남(원격이 떠남 · captureFailed) 둘 다 이 표시로 막는다.
+    Receiving { console_session: u32, remote_logon_until_ms: Option<u64> },
     /// `viewer_released` = 뷰어를 이미 `hostHandover` 로 넘겼다 — 도우미가 옛 세션과 함께 사라지는 인계(끊긴 주인 세션 복귀, §4.5 (5)).
     /// 세션 없이 임대 · 기한만 기다리고, 뷰어 끊김을 인계 실패로 보지 않는다.
     HandoverPending { console_session: u32, deadline_ms: u64, viewer_released: bool },
     /// 받는 중(뷰어 세션 · 인계 대기)에 콘솔 번호가 `None` 이 됐다 — 전환 중이다. 번호가 정해지면 원래 상태로 돌아가 다시 판정한다
-    /// (0.95.9 실기: 끊긴 주인 세션 복귀에서 4 → None → 3). `console_session` · `handover_deadline_ms` 는 돌아갈 상태의 값.
-    ConsoleUnknown { console_session: u32, handover_deadline_ms: Option<u64>, since_ms: u64 },
+    /// (0.95.9 실기: 끊긴 주인 세션 복귀에서 4 → None → 3). `console_session` · `handover_deadline_ms` · `remote_logon_until_ms` 는 돌아갈
+    /// 상태의 값 — 표시가 모름 한 번에 사라지면 안 된다(관찰 실패도 모름이라 다시 붙는 0.1초에 나기 쉽다).
+    ConsoleUnknown { console_session: u32, handover_deadline_ms: Option<u64>, remote_logon_until_ms: Option<u64>, since_ms: u64 },
 }
 
 /// 와이어의 `RemoteSessionEndReason` 중 서비스가 쓰는 것. `HostHandover` · `ConsoleUserChanged` 는 P2 가 와이어에 더한다 —
@@ -117,12 +128,26 @@ pub enum LogonServiceAction {
     GrantLease { lock_on_session_end: bool, lock_if_no_session_within_ms: Option<u64> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogonHandoverOutcome {
+    Succeeded,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogonServiceDecision {
     pub next: LogonServicePhase,
     pub actions: Vec<LogonServiceAction>,
     /// 주인 확인 이벤트(§4.2)를 켜 둘지 — 수준 값이라 실행부는 판정마다 이대로 맞춘다.
     pub owner_confirmed: bool,
+    /// 이 판정에서 인계 대기를 떠났으면 그 결과(감사 `handoverSucceeded` · `handoverFailed`). 쉼이 아닌 곳으로 떠나도 낸다 — 0.95.12 실기:
+    /// 인계 대기 1초 만에 뷰어가 떠나면 도우미의 세션 끝 잠금이 먼저라 "주인 · 잠김"을 보고 쉼을 지나 받음으로 가서 기록이 빠졌다.
+    pub handover_outcome: Option<LogonHandoverOutcome>,
+}
+
+/// 콘솔 모름은 인계 대기에서 왔으면 아직 인계 중이다 — 결과는 번호가 정해져 떠날 때 낸다.
+fn logon_phase_is_handing_over(phase: LogonServicePhase) -> bool {
+    matches!(phase, LogonServicePhase::HandoverPending { .. } | LogonServicePhase::ConsoleUnknown { handover_deadline_ms: Some(_), .. })
 }
 
 /// 판정 한 번. 상태가 바뀌면 바뀐 상태에서 다시 판정해 고정점까지 간다 — 인계 실패로 쉼에 간 직후 "주인 잠김"이면 다음 알림을
@@ -131,11 +156,20 @@ pub fn decide_logon_service(phase: LogonServicePhase, observation: &LogonService
     let mut phase = phase;
     let mut observation = *observation;
     let mut actions = Vec::new();
+    let mut handover_outcome = None;
     // 한 바퀴에 쉼 ↔ 받음 한 번씩만 오간다. 가장 긴 길(모름 → 받음(새 번호) → 인계 대기 → 쉼 → 받음 · 모름 → 받음 → 인계 대기 →
     // 뷰어를 넘긴 인계 대기)도 6번이면 고정점에 닿는다
     for _ in 0..6 {
         let before = actions.len();
         let next = logon_service_step(phase, &observation, &mut actions);
+        // 인계 대기보다 먼저 온 임대(§4.3)도 실제 인계다 — "인계됨"을 보냈으면 인계 대기를 거치지 않았어도 성공을 낸다
+        let signalled = actions[before..].contains(&LogonServiceAction::SignalHandedOver);
+        if handover_outcome.is_none() && (signalled || (logon_phase_is_handing_over(phase) && !logon_phase_is_handing_over(next))) {
+            // 성공은 "인계됨" · 잠금 깃발 단 임대뿐이다 — 그 밖의 떠남(뷰어 끊김 · 기한 · 번호 바뀜 · 다른 사용자 · 정지)은 전부 실패
+            let succeeded = signalled
+                || actions[before..].iter().any(|action| matches!(action, LogonServiceAction::GrantLease { lock_on_session_end: true, .. }));
+            handover_outcome = Some(if succeeded { LogonHandoverOutcome::Succeeded } else { LogonHandoverOutcome::Failed });
+        }
         for action in &actions[before..] {
             match action {
                 LogonServiceAction::StartNet => observation.net_running = true,
@@ -155,7 +189,7 @@ pub fn decide_logon_service(phase: LogonServicePhase, observation: &LogonService
         }
     }
     let owner_confirmed = phase != LogonServicePhase::Resting && matches!(observation.console_user, LogonConsoleUser::Owner { .. });
-    LogonServiceDecision { next: phase, actions, owner_confirmed }
+    LogonServiceDecision { next: phase, actions, owner_confirmed, handover_outcome }
 }
 
 fn console_has_unlocked_user(user: LogonConsoleUser) -> bool {
@@ -166,7 +200,7 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
     use LogonServiceAction as A;
     let session_active = obs.net_running && obs.viewer_session_active;
 
-    let (console_session, handover_deadline, viewer_released) = match phase {
+    let (console_session, handover_deadline, viewer_released, remote_logon_until) = match phase {
         LogonServicePhase::Resting => {
             if obs.lease == LogonLeaseState::Requested {
                 actions.push(A::GrantLease { lock_on_session_end: false, lock_if_no_session_within_ms: None });
@@ -187,7 +221,7 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
                     if !obs.net_running {
                         actions.extend([A::ApplyRevokeQueue, A::StartNet]);
                     }
-                    LogonServicePhase::Receiving { console_session }
+                    LogonServicePhase::Receiving { console_session, remote_logon_until_ms: None }
                 }
                 _ => {
                     if obs.net_running {
@@ -197,13 +231,15 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
                 }
             };
         }
-        LogonServicePhase::Receiving { console_session } => (console_session, None, false),
-        LogonServicePhase::HandoverPending { console_session, deadline_ms, viewer_released } => (console_session, Some(deadline_ms), viewer_released),
-        LogonServicePhase::ConsoleUnknown { console_session, handover_deadline_ms, since_ms } => {
+        LogonServicePhase::Receiving { console_session, remote_logon_until_ms } => (console_session, None, false, remote_logon_until_ms),
+        LogonServicePhase::HandoverPending { console_session, deadline_ms, viewer_released } => {
+            (console_session, Some(deadline_ms), viewer_released, None)
+        }
+        LogonServicePhase::ConsoleUnknown { console_session, handover_deadline_ms, remote_logon_until_ms, since_ms } => {
             // 뷰어를 넘긴 인계 대기는 모름에서 돌아오면 넘기지 않은 것으로 본다 — 세션이 없으니 아래에서 풀린 데스크톱을 잠그고 쉰다(잠그는 쪽)
             let resumed = match handover_deadline_ms {
                 Some(deadline_ms) => LogonServicePhase::HandoverPending { console_session, deadline_ms, viewer_released: false },
-                None => LogonServicePhase::Receiving { console_session },
+                None => LogonServicePhase::Receiving { console_session, remote_logon_until_ms },
             };
             let Some(current_console) = obs.console_session else {
                 if obs.service_stopping || obs.store != LogonStoreState::Ready || !obs.lease_pipe_ready {
@@ -236,10 +272,13 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
         }
     };
     let in_handover = handover_deadline.is_some();
+    let remote_logon_pending = remote_logon_until.is_some_and(|until_ms| obs.now_ms < until_ms);
+    // 뷰어 세션이 있는 동안 표시를 민다 — 끝난 뒤의 판정은 마지막 값을 들고 간다
+    let remote_logon_mark = if session_active { Some(obs.now_ms + LOGON_REMOTE_LOGON_GRACE_MS) } else { remote_logon_until };
 
-    // 받기를 끝내고 쉼으로 — 세션이 있었으면 사유를 붙여 끝내고, 규칙이 잠그라면 잠근다(§4.5 잠금 규칙). 인계 대기는 원격이 푼
-    // 주인 데스크톱이 콘솔에 있다는 뜻이라 세션이 이미 끊겼어도 잠근다(인계 실패 → 잠금, §4.5 (1) 9)
-    let lock_needed = |lock: bool| lock && (session_active || in_handover) && console_has_unlocked_user(obs.console_user);
+    // 받기를 끝내고 쉼으로 — 세션이 있었으면 사유를 붙여 끝내고, 규칙이 잠그라면 잠근다(§4.5 잠금 규칙). 인계 대기 · 원격 로그온으로 다시
+    // 붙는 중은 원격이 푼 주인 데스크톱이 콘솔에 있다는 뜻이라 세션이 이미 끊겼어도 잠근다(인계 실패 → 잠금, §4.5 (1) 9)
+    let lock_needed = |lock: bool| lock && (session_active || in_handover || remote_logon_pending) && console_has_unlocked_user(obs.console_user);
     let stop_receiving = |reason: LogonServiceByeReason, lock: bool, actions: &mut Vec<LogonServiceAction>| {
         if session_active {
             actions.push(A::EndViewerSession(reason));
@@ -261,10 +300,16 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
         return stop_receiving(LogonServiceByeReason::HostDisabled, true, actions);
     }
     let Some(current_console) = obs.console_session else {
-        if session_active || in_handover {
+        if session_active || in_handover || remote_logon_pending {
             // 모름 = 전환 중. 여기서 끝내면 잠글 대상을 몰라 원격이 푼 데스크톱이 잠기지 않고 남는다(0.95.9 실기 — 끊긴 주인 세션 복귀에서
-            // 4 → None → 3, 다음 판정은 쉼에서 "주인 · 풀림"을 보고 아무것도 안 했다) — 번호가 정해질 때까지 기다린다
-            return LogonServicePhase::ConsoleUnknown { console_session, handover_deadline_ms: handover_deadline, since_ms: obs.now_ms };
+            // 4 → None → 3, 다음 판정은 쉼에서 "주인 · 풀림"을 보고 아무것도 안 했다) — 번호가 정해질 때까지 기다린다. 세션이 끝났어도
+            // 원격 로그온 표시가 살아 있으면 같다
+            return LogonServicePhase::ConsoleUnknown {
+                console_session,
+                handover_deadline_ms: handover_deadline,
+                remote_logon_until_ms: if in_handover { None } else { remote_logon_mark },
+                since_ms: obs.now_ms,
+            };
         }
         // 이어 갈 세션도 잠글 책임도 없다 — 번호가 정해지면 쉼에서 다시 판정한다
         return stop_receiving(LogonServiceByeReason::ConsoleUserChanged, false, actions);
@@ -273,8 +318,9 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
         // 끊긴 주인 세션으로 다시 로그온했다(§4.5 (5) — 콘솔 번호가 로그온 화면 세션에서 주인 세션으로 바뀐다). 같은 번호에서의 로그온과
         // 같게 본다 — 세션을 이어 간 채 새 번호에서 다시 판정해 인계 대기로 간다(세션이 없으면 쉼).
         // 잠김도 받는다: 다시 붙은 세션은 풀리기 전 0.07~0.14초 "주인 · 잠김"으로 보인다(0.95.10 실기 3/3) — 풀림만 받으면 옛 분기로
-        // 떨어져 세션을 끝내고, 이어진 "풀림" 판정의 인계가 그 끝을 만나 실패로 잠갔다
-        return LogonServicePhase::Receiving { console_session: current_console };
+        // 떨어져 세션을 끝내고, 이어진 "풀림" 판정의 인계가 그 끝을 만나 실패로 잠갔다.
+        // 원격 로그온 표시를 잇는다 — 풀리기 전에 세션이 끝나도 이어지는 "풀림"을 잠근다. 표시가 없으면 호스트 앞의 로그온이다
+        return LogonServicePhase::Receiving { console_session: current_console, remote_logon_until_ms: remote_logon_mark };
     }
     if current_console != console_session {
         // 로그오프 → 새 로그온 화면 · 빠른 사용자 전환(§4.3). 받을 수 있으면 net 은 그대로 두고 세션만 끝낸 뒤 새 번호로 다시 판정한다
@@ -287,11 +333,21 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
         if in_handover {
             actions.push(A::DeleteHandoverFile);
         }
-        return LogonServicePhase::Receiving { console_session: current_console };
+        // 새 로그온 화면이면 원격 로그온 표시를 잇는다(로그온 화면을 보던 세션을 방금 끝냈다). 풀린 사용자는 위에서 이미 잠갔고 다른
+        // 사용자 · 인계 대기는 곧 쉼이라 표시가 필요 없다 — 이으면 다음 단계가 한 번 더 잠근다
+        let remote_logon_until_ms = if !in_handover && obs.console_user == LogonConsoleUser::NoUser { remote_logon_mark } else { None };
+        return LogonServicePhase::Receiving { console_session: current_console, remote_logon_until_ms };
+    }
+    if matches!(obs.console_user, LogonConsoleUser::OtherUser { .. }) {
+        // 임대보다 먼저 거른다 — 같은 판정에 주인 GUI 의 요청이 와 있으면 임대 분기가 다른 사용자의 풀린 콘솔을 잠그지 않고 뷰어를
+        // hostHandover 로(자동 재접속까지) 넘겼다. 임대는 쉼에서 잠금 깃발 없이 준다
+        return stop_receiving(LogonServiceByeReason::ConsoleUserChanged, true, actions);
     }
 
     if obs.lease != LogonLeaseState::Free {
-        if in_handover && !session_active && !viewer_released {
+        // 다시 붙는 중에 세션 없이 풀린 주인 데스크톱도 뷰어가 끊긴 인계 대기와 같다 — 잠그고, 임대는 쉼에서 잠금 깃발 없이 준다
+        let remote_logon_left = remote_logon_pending && !session_active && console_has_unlocked_user(obs.console_user);
+        if (in_handover && !session_active && !viewer_released) || remote_logon_left {
             // 뷰어가 이미 끊겼다 = 인계 실패. 도우미는 "인계됨" 없이 끝났으니 스스로 잠갔다 — 서비스는 뒤를 받친다.
             // 임대는 쉼에서 다시 판정할 때 잠금 깃발 없이 준다
             return stop_receiving(LogonServiceByeReason::HostHandover, true, actions);
@@ -310,8 +366,9 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
         if in_handover {
             actions.push(A::DeleteHandoverFile);
         }
-        // 뷰어를 이미 넘긴 인계 대기도 인계 성공이다 — 넘길 세션 · "인계됨"을 받을 도우미는 없어도 원격이 푼 데스크톱이라 잠금 깃발을 단다
-        let lock_lease = handing_over || viewer_released;
+        // 뷰어를 이미 넘긴 인계 대기도 인계 성공이다 — 넘길 세션 · "인계됨"을 받을 도우미는 없어도 원격이 푼 데스크톱이라 잠금 깃발을 단다.
+        // 다시 붙는 중(아직 잠김)에 온 요청도 곧 원격이 푼 데스크톱이 되니 깃발을 단다
+        let lock_lease = handing_over || viewer_released || remote_logon_pending;
         if obs.lease == LogonLeaseState::Requested {
             actions.push(A::GrantLease {
                 lock_on_session_end: lock_lease,
@@ -344,15 +401,13 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
             // 기한 넘김 · 뷰어 끊김 · net 죽음 — 인계 실패는 Bye{hostHandover} 로 끝내고 잠근 뒤 쉼(§4.5 (1) 9)
             stop_receiving(LogonServiceByeReason::HostHandover, true, actions)
         }
-        (LogonConsoleUser::NoUser | LogonConsoleUser::OtherUser { .. }, Some(_)) => {
-            stop_receiving(LogonServiceByeReason::ConsoleUserChanged, true, actions)
-        }
-        (LogonConsoleUser::OtherUser { .. }, None) => stop_receiving(LogonServiceByeReason::ConsoleUserChanged, true, actions),
+        // 다른 사용자는 임대 분기 앞에서 걸렀다 — 여기 오지 않지만 같은 처리로 둔다
+        (LogonConsoleUser::NoUser, Some(_)) | (LogonConsoleUser::OtherUser { .. }, _) => stop_receiving(LogonServiceByeReason::ConsoleUserChanged, true, actions),
         (LogonConsoleUser::Owner { locked: false }, None) => {
             if !session_active {
-                // 호스트 앞의 사람이 로그온(§4.5 (4)) — 인계할 세션이 없다
-                actions.push(A::StopNet);
-                return LogonServicePhase::Resting;
+                // 호스트 앞의 사람이 로그온(§4.5 (4)) — 인계할 세션이 없다. 원격 로그온으로 다시 붙는 중이었으면 원격이 푼 데스크톱이라
+                // 잠근다(lock_needed 가 표시 기한을 본다)
+                return stop_receiving(LogonServiceByeReason::ConsoleUserChanged, true, actions);
             }
             let deadline_ms = obs.now_ms + LOGON_HANDOVER_DEADLINE_MS;
             actions.extend([A::WriteHandoverFile { console_session, deadline_ms }, A::LaunchOwnerApp { console_session }]);
@@ -366,7 +421,8 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
                 // net 이 죽었다 — 다시 띄운다(빠른 실패 제한은 실행부 몫, §4.3)
                 actions.extend([A::ApplyRevokeQueue, A::StartNet]);
             }
-            phase
+            // 원격이 암호를 칠 수 있는 화면이다 — 세션이 있으면 원격 로그온 표시를 민다
+            LogonServicePhase::Receiving { console_session, remote_logon_until_ms: remote_logon_mark }
         }
     }
 }
@@ -431,7 +487,12 @@ mod tests {
     }
 
     fn receiving() -> LogonServicePhase {
-        LogonServicePhase::Receiving { console_session: CONSOLE }
+        LogonServicePhase::Receiving { console_session: CONSOLE, remote_logon_until_ms: None }
+    }
+
+    /// 받는 중 뷰어 세션이 로그온 화면 · 잠긴 주인 화면을 본 판정(T0) 뒤의 받음 — 원격 로그온 표시가 실린다.
+    fn marked_receiving() -> LogonServicePhase {
+        LogonServicePhase::Receiving { console_session: CONSOLE, remote_logon_until_ms: Some(T0 + LOGON_REMOTE_LOGON_GRACE_MS) }
     }
 
     fn handover() -> LogonServicePhase {
@@ -439,7 +500,7 @@ mod tests {
     }
 
     fn unknown(handover_deadline_ms: Option<u64>) -> LogonServicePhase {
-        LogonServicePhase::ConsoleUnknown { console_session: CONSOLE, handover_deadline_ms, since_ms: T0 }
+        LogonServicePhase::ConsoleUnknown { console_session: CONSOLE, handover_deadline_ms, remote_logon_until_ms: None, since_ms: T0 }
     }
 
     fn running(mut o: LogonServiceObservation, viewer: bool) -> LogonServiceObservation {
@@ -516,9 +577,9 @@ mod tests {
         let deadline = T0 + LOGON_HANDOVER_DEADLINE_MS;
         let rows: Vec<(LogonConsoleUser, bool, LogonServicePhase, Vec<A>)> = vec![
             (NO_USER, false, receiving(), vec![]),
-            (NO_USER, true, receiving(), vec![]),
+            (NO_USER, true, marked_receiving(), vec![]),
             (OWNER_LOCKED, false, receiving(), vec![]),
-            (OWNER_LOCKED, true, receiving(), vec![]),
+            (OWNER_LOCKED, true, marked_receiving(), vec![]),
             // 호스트 앞에서 로그온 — 세션이 없으니 바로 쉼(§4.5 (4))
             (OWNER_UNLOCKED, false, LogonServicePhase::Resting, vec![A::StopNet]),
             // 원격이 로그온 · 잠금 해제 — 인계 대기(§4.5 (1) 5 · 6)
@@ -705,7 +766,7 @@ mod tests {
                         // 다시 붙은 주인 세션은 풀리기 전 잠깐 잠김으로 보인다 — 세션을 끝내지 않고 새 번호에서 이어 간다
                         assert_eq!(
                             (decision.next, decision.actions.as_slice()),
-                            (LogonServicePhase::Receiving { console_session: NEW }, &[][..]),
+                            (LogonServicePhase::Receiving { console_session: NEW, remote_logon_until_ms: viewer.then_some(T0 + LOGON_REMOTE_LOGON_GRACE_MS) }, &[][..]),
                             "{phase:?} × 세션 {viewer} × {user:?}"
                         );
                         continue;
@@ -721,7 +782,10 @@ mod tests {
                         expected.push(A::DeleteHandoverFile);
                     }
                     let next = match user {
-                        NO_USER | OWNER_LOCKED => LogonServicePhase::Receiving { console_session: NEW },
+                        NO_USER | OWNER_LOCKED => LogonServicePhase::Receiving {
+                            console_session: NEW,
+                            remote_logon_until_ms: (viewer && !in_handover && user == NO_USER).then_some(T0 + LOGON_REMOTE_LOGON_GRACE_MS),
+                        },
                         _ => {
                             expected.push(A::StopNet);
                             LogonServicePhase::Resting
@@ -743,7 +807,7 @@ mod tests {
             for viewer in [false, true] {
                 let o = LogonServiceObservation { console_session: None, ..running(obs(OWNER_UNLOCKED), viewer) };
                 let decision = decide_logon_service(phase, &o);
-                let expected = if viewer || in_handover { (unknown(deadline), vec![]) } else { (LogonServicePhase::Resting, tail.clone()) };
+                let expected = if viewer || in_handover { (LogonServicePhase::ConsoleUnknown { console_session: CONSOLE, handover_deadline_ms: deadline, remote_logon_until_ms: (!in_handover).then_some(T0 + LOGON_REMOTE_LOGON_GRACE_MS), since_ms: T0 }, vec![]) } else { (LogonServicePhase::Resting, tail.clone()) };
                 assert_eq!((decision.next, decision.actions), expected, "{phase:?} 콘솔 모름 × 세션 {viewer}");
             }
 
@@ -773,12 +837,12 @@ mod tests {
     /// (콘솔 4 → None → 3). 고치기 전에는 None 에서 `consoleUserChanged` 로 끝내고 잠그지 않아 풀린 주인 데스크톱이 남았다.
     #[test]
     fn reconnecting_the_owners_disconnected_session_hands_over() {
-        let receiving_logon = LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION };
+        let receiving_logon = LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION, remote_logon_until_ms: None };
         let d = decide_logon_service(receiving_logon, &at(Some(LOGON_SCREEN_SESSION), NO_USER, T0));
-        assert_eq!((d.next, d.actions.as_slice()), (receiving_logon, &[][..]));
+        assert_eq!((d.next, d.actions.as_slice()), (LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION, remote_logon_until_ms: Some(T0 + LOGON_REMOTE_LOGON_GRACE_MS) }, &[][..]));
 
         let gap = decide_logon_service(receiving_logon, &at(None, NO_USER, T0 + 500));
-        let waiting = LogonServicePhase::ConsoleUnknown { console_session: LOGON_SCREEN_SESSION, handover_deadline_ms: None, since_ms: T0 + 500 };
+        let waiting = LogonServicePhase::ConsoleUnknown { console_session: LOGON_SCREEN_SESSION, handover_deadline_ms: None, remote_logon_until_ms: Some(T0 + 500 + LOGON_REMOTE_LOGON_GRACE_MS), since_ms: T0 + 500 };
         assert_eq!((gap.next, gap.actions.as_slice()), (waiting, &[][..]), "콘솔 모름에서 세션을 끝내면 잠글 대상이 없다");
 
         let back = decide_logon_service(gap.next, &at(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 1_500));
@@ -814,7 +878,7 @@ mod tests {
         let locked_first = decide_logon_service(gap.next, &at(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 1_500));
         assert_eq!(
             (locked_first.next, locked_first.actions.as_slice()),
-            (LogonServicePhase::Receiving { console_session: OWNER_SESSION }, &[][..]),
+            (LogonServicePhase::Receiving { console_session: OWNER_SESSION, remote_logon_until_ms: Some(T0 + 1_500 + LOGON_REMOTE_LOGON_GRACE_MS) }, &[][..]),
             "잠깐 잠김으로 보인 주인 세션에서 뷰어 세션을 끝내면 인계가 실패한다"
         );
         let unlocked = decide_logon_service(locked_first.next, &at(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 1_600));
@@ -841,7 +905,7 @@ mod tests {
 
     #[test]
     fn console_unknown_past_the_grace_ends_the_session_and_locks_once_known() {
-        let waiting = LogonServicePhase::ConsoleUnknown { console_session: LOGON_SCREEN_SESSION, handover_deadline_ms: None, since_ms: T0 };
+        let waiting = LogonServicePhase::ConsoleUnknown { console_session: LOGON_SCREEN_SESSION, handover_deadline_ms: None, remote_logon_until_ms: None, since_ms: T0 };
         let d = decide_logon_service(waiting, &at(None, NO_USER, T0 + LOGON_CONSOLE_UNKNOWN_GRACE_MS - 1));
         assert_eq!((d.next, d.actions.as_slice()), (waiting, &[][..]));
         let d = decide_logon_service(waiting, &at(None, NO_USER, T0 + LOGON_CONSOLE_UNKNOWN_GRACE_MS));
@@ -853,7 +917,7 @@ mod tests {
 
         // 번호가 정해졌다 — 풀린 주인 · 다른 사용자면 잠그고 쉰다. 인계 대기였으면 파일도 지운다
         for (handover_deadline_ms, user) in [(None, OWNER_UNLOCKED), (None, OTHER_UNLOCKED), (Some(T0 + LOGON_HANDOVER_DEADLINE_MS), OWNER_UNLOCKED)] {
-            let ended = LogonServicePhase::ConsoleUnknown { console_session: LOGON_SCREEN_SESSION, handover_deadline_ms, since_ms: T0 };
+            let ended = LogonServicePhase::ConsoleUnknown { console_session: LOGON_SCREEN_SESSION, handover_deadline_ms, remote_logon_until_ms: None, since_ms: T0 };
             let known = LogonServiceObservation { console_session: Some(OWNER_SESSION), now_ms: T0 + 61_000, ..obs(user) };
             let d = decide_logon_service(ended, &known);
             let mut expected = vec![A::LockConsoleIfUnlocked { console_session: OWNER_SESSION }];
@@ -865,12 +929,12 @@ mod tests {
         // 로그온 화면이 다시 나왔다 — 잠글 것이 없고 새 번호에서 다시 받는다
         let known = LogonServiceObservation { console_session: Some(5), now_ms: T0 + 61_000, ..obs(NO_USER) };
         let d = decide_logon_service(waiting, &known);
-        assert_eq!((d.next, d.actions), (LogonServicePhase::Receiving { console_session: 5 }, vec![A::ApplyRevokeQueue, A::StartNet]));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Receiving { console_session: 5, remote_logon_until_ms: None }, vec![A::ApplyRevokeQueue, A::StartNet]));
     }
 
     #[test]
     fn console_unknown_then_another_users_session_ends_and_locks() {
-        let waiting = LogonServicePhase::ConsoleUnknown { console_session: LOGON_SCREEN_SESSION, handover_deadline_ms: None, since_ms: T0 };
+        let waiting = LogonServicePhase::ConsoleUnknown { console_session: LOGON_SCREEN_SESSION, handover_deadline_ms: None, remote_logon_until_ms: None, since_ms: T0 };
         let d = decide_logon_service(waiting, &at(Some(OWNER_SESSION), OTHER_UNLOCKED, T0 + 1_000));
         assert_eq!(
             (d.next, d.actions, d.owner_confirmed),
@@ -896,10 +960,10 @@ mod tests {
     #[test]
     fn a_helper_on_the_vanishing_logon_session_hands_the_viewer_over_and_keeps_the_handover() {
         let on_old_session = |console_session, user, now_ms| LogonServiceObservation { logon_agent_session: Some(LOGON_SCREEN_SESSION), ..at(console_session, user, now_ms) };
-        let receiving_logon = LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION };
+        let receiving_logon = LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION, remote_logon_until_ms: None };
         let gap = decide_logon_service(receiving_logon, &on_old_session(None, NO_USER, T0));
         let locked = decide_logon_service(gap.next, &on_old_session(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 1_000));
-        assert_eq!((locked.next, locked.actions.as_slice()), (LogonServicePhase::Receiving { console_session: OWNER_SESSION }, &[][..]));
+        assert_eq!((locked.next, locked.actions.as_slice()), (LogonServicePhase::Receiving { console_session: OWNER_SESSION, remote_logon_until_ms: Some(T0 + 1_000 + LOGON_REMOTE_LOGON_GRACE_MS) }, &[][..]));
 
         let unlocked = decide_logon_service(locked.next, &on_old_session(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 1_100));
         let deadline_ms = T0 + 1_100 + LOGON_HANDOVER_DEADLINE_MS;
@@ -971,6 +1035,260 @@ mod tests {
             let d = decide_logon_service(handover(), &o);
             assert_eq!((d.next, d.actions.as_slice()), (handover(), &[][..]), "도우미 {agent:?}");
         }
+    }
+
+    /// 인계 결과는 인계 대기(뷰어를 넘긴 것 · 그 콘솔 모름 포함)를 떠나는 판정에서 정확히 한 번 — 성공은 잠금 깃발 단 임대뿐.
+    /// 0.95.12 실기: 인계 대기 1초 만에 뷰어가 떠나 도우미가 먼저 잠그면 "주인 · 잠김"이라 받음으로 가서 결과가 빠졌다.
+    #[test]
+    fn handover_outcome_is_reported_once_on_every_exit() {
+        use LogonHandoverOutcome::{Failed, Succeeded};
+        let deadline = T0 + LOGON_HANDOVER_DEADLINE_MS;
+        let with = |o: LogonServiceObservation, f: &dyn Fn(&mut LogonServiceObservation)| {
+            let mut o = o;
+            f(&mut o);
+            o
+        };
+        let requested = |o: &mut LogonServiceObservation| o.lease = LogonLeaseState::Requested;
+        let other_console = |o: &mut LogonServiceObservation| o.console_session = Some(OWNER_SESSION);
+        let no_console = |o: &mut LogonServiceObservation| o.console_session = None;
+        let past_deadline = |o: &mut LogonServiceObservation| o.now_ms = deadline;
+        let stopping = |o: &mut LogonServiceObservation| o.service_stopping = true;
+        let on_old_session = |o: &mut LogonServiceObservation| o.logon_agent_session = Some(LOGON_SCREEN_SESSION);
+        let nothing = |_: &mut LogonServiceObservation| {};
+        let unknown_known = |o: &mut LogonServiceObservation| o.now_ms = T0 + 500;
+        // (출발 상태, 관찰, 기대 결과, 기대 다음 상태 — 확인할 때만)
+        let rows: Vec<(LogonServicePhase, LogonServiceObservation, Option<LogonHandoverOutcome>, Option<LogonServicePhase>)> = vec![
+            // 0.95.12: 뷰어가 떠났고 도우미가 이미 잠갔다 → 쉼을 지나 받음
+            (handover(), running(obs(OWNER_LOCKED), false), Some(Failed), Some(receiving())),
+            (handover(), running(obs(OWNER_UNLOCKED), false), Some(Failed), Some(LogonServicePhase::Resting)),
+            (handover(), with(running(obs(OWNER_UNLOCKED), true), &requested), Some(Succeeded), Some(LogonServicePhase::Resting)),
+            (handover(), with(running(obs(OWNER_UNLOCKED), false), &requested), Some(Failed), Some(LogonServicePhase::Resting)),
+            (handover(), with(running(obs(OWNER_UNLOCKED), true), &past_deadline), Some(Failed), Some(LogonServicePhase::Resting)),
+            (handover(), with(running(obs(OWNER_UNLOCKED), true), &other_console), Some(Failed), None),
+            (handover(), running(obs(OTHER_UNLOCKED), true), Some(Failed), Some(LogonServicePhase::Resting)),
+            (handover(), running(obs(NO_USER), true), Some(Failed), Some(receiving())),
+            (handover(), with(running(obs(OWNER_UNLOCKED), true), &stopping), Some(Failed), Some(LogonServicePhase::Resting)),
+            // 머무름 · 뷰어를 넘긴 인계 대기 · 콘솔 모름은 아직 인계 중
+            (handover(), running(obs(OWNER_UNLOCKED), true), None, Some(handover())),
+            (handover(), running(obs(OWNER_LOCKED), true), None, Some(handover())),
+            (handover(), with(running(obs(OWNER_UNLOCKED), true), &on_old_session), None, Some(released(CONSOLE, deadline))),
+            (handover(), with(running(obs(OWNER_UNLOCKED), true), &no_console), None, Some(unknown(Some(deadline)))),
+            // 뷰어를 넘긴 인계 대기
+            (released(CONSOLE, deadline), with(obs(OWNER_UNLOCKED), &requested), Some(Succeeded), Some(LogonServicePhase::Resting)),
+            (released(CONSOLE, deadline), with(obs(OWNER_UNLOCKED), &past_deadline), Some(Failed), Some(LogonServicePhase::Resting)),
+            (released(CONSOLE, deadline), obs(NO_USER), Some(Failed), Some(receiving())),
+            (released(CONSOLE, deadline), with(obs(OWNER_UNLOCKED), &nothing), None, Some(released(CONSOLE, deadline))),
+            // 인계 대기의 콘솔 모름 — 결과는 번호가 정해져 떠날 때
+            (unknown(Some(deadline)), with(running(obs(OWNER_UNLOCKED), true), &no_console), None, None),
+            (unknown(Some(deadline)), with(obs(OWNER_UNLOCKED), &unknown_known), Some(Failed), Some(LogonServicePhase::Resting)),
+            (unknown(Some(deadline)), with(running(obs(OWNER_UNLOCKED), true), &unknown_known), None, Some(handover())),
+            (unknown(Some(deadline)), with(running(obs(OWNER_UNLOCKED), true), &requested), Some(Succeeded), Some(LogonServicePhase::Resting)),
+            // 인계 대기보다 먼저 온 임대는 "인계됨"을 보낸 실제 인계라 성공. 그 밖에 인계 대기가 아니었으면 결과가 없다
+            (receiving(), with(running(obs(OWNER_UNLOCKED), true), &requested), Some(Succeeded), Some(LogonServicePhase::Resting)),
+            (receiving(), running(obs(OWNER_UNLOCKED), true), None, None),
+            (receiving(), running(obs(OTHER_UNLOCKED), true), None, Some(LogonServicePhase::Resting)),
+            (unknown(None), with(obs(OWNER_UNLOCKED), &unknown_known), None, Some(LogonServicePhase::Resting)),
+            (LogonServicePhase::Resting, obs(NO_USER), None, Some(receiving())),
+        ];
+        for (phase, o, outcome, next) in rows {
+            let d = decide_logon_service(phase, &o);
+            assert_eq!(d.handover_outcome, outcome, "{phase:?} × {o:?} → {:?} {:?}", d.next, d.actions);
+            if let Some(next) = next {
+                assert_eq!(d.next, next, "{phase:?} × {o:?}");
+            }
+            // 중복 없음: 실행했다고 치고 같은 관찰로 다시 판정하면 결과가 다시 나오지 않는다
+            let mut after = o;
+            for action in &d.actions {
+                match action {
+                    A::StartNet => after.net_running = true,
+                    A::StopNet => {
+                        after.net_running = false;
+                        after.viewer_session_active = false;
+                    }
+                    A::EndViewerSession(_) => after.viewer_session_active = false,
+                    A::GrantLease { .. } => after.lease = LogonLeaseState::Held,
+                    _ => {}
+                }
+            }
+            assert_eq!(decide_logon_service(d.next, &after).handover_outcome, None, "{phase:?} × {o:?} 두 번째 판정");
+        }
+    }
+
+    /// 보안 틈: 끊긴 주인 세션 복귀로 받음(새 번호)에 든 뒤 풀리기 전(잠김 0.07~0.14초) 뷰어 세션이 끝나면, 이어진 "주인 · 풀림"을 호스트 앞의
+    /// 로그온으로 보고 쉬어 원격이 친 암호로 풀린 데스크톱이 잠기지 않고 남았다.
+    #[test]
+    fn a_remote_logon_that_loses_its_session_before_the_unlock_still_locks() {
+        let receiving_logon = LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION, remote_logon_until_ms: None };
+        let gap = decide_logon_service(receiving_logon, &at(None, NO_USER, T0));
+        let locked = decide_logon_service(gap.next, &at(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 100));
+        let marked = LogonServicePhase::Receiving { console_session: OWNER_SESSION, remote_logon_until_ms: Some(T0 + 100 + LOGON_REMOTE_LOGON_GRACE_MS) };
+        assert_eq!((locked.next, locked.actions.as_slice()), (marked, &[][..]));
+
+        // 원격이 떠났다(net 은 계속 받는다) — 아직 잠김이라 할 일이 없다
+        let left = LogonServiceObservation { viewer_session_active: false, ..at(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 150) };
+        let d = decide_logon_service(marked, &left);
+        assert_eq!((d.next, d.actions.as_slice()), (marked, &[][..]));
+
+        // 풀렸다 — 세션이 없어도 원격이 푼 데스크톱이라 잠그고 쉰다
+        let unlocked = LogonServiceObservation { viewer_session_active: false, ..at(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 200) };
+        let d = decide_logon_service(marked, &unlocked);
+        assert_eq!(
+            (d.next, d.actions),
+            (LogonServicePhase::Resting, vec![A::LockConsoleIfUnlocked { console_session: OWNER_SESSION }, A::StopNet]),
+            "원격 로그온으로 다시 붙는 중의 풀림은 호스트 앞의 로그온이 아니다"
+        );
+
+        // net 까지 죽었어도(captureFailed 뒤) 같다
+        let d = decide_logon_service(marked, &LogonServiceObservation { console_session: Some(OWNER_SESSION), now_ms: T0 + 200, ..obs(OWNER_UNLOCKED) });
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::LockConsoleIfUnlocked { console_session: OWNER_SESSION }, A::StopNet]));
+
+        // 풀림과 GUI 의 임대 요청이 같이 왔다 — 잠그고, 임대는 잠금 깃발 없이(잠근 데스크톱이다)
+        let asked = LogonServiceObservation { lease: LogonLeaseState::Requested, ..unlocked };
+        let d = decide_logon_service(marked, &asked);
+        assert_eq!(
+            (d.next, d.actions),
+            (
+                LogonServicePhase::Resting,
+                vec![
+                    A::LockConsoleIfUnlocked { console_session: OWNER_SESSION },
+                    A::StopNet,
+                    A::GrantLease { lock_on_session_end: false, lock_if_no_session_within_ms: None }
+                ]
+            )
+        );
+        // 아직 잠김일 때 온 요청 — 곧 원격이 푼 데스크톱이 되니 잠금 깃발을 단다
+        let asked_locked = LogonServiceObservation { lease: LogonLeaseState::Requested, ..left };
+        let d = decide_logon_service(marked, &asked_locked);
+        assert_eq!(
+            (d.next, d.actions),
+            (
+                LogonServicePhase::Resting,
+                vec![A::StopNet, A::GrantLease { lock_on_session_end: true, lock_if_no_session_within_ms: Some(LOGON_HANDOVER_DEADLINE_MS) }]
+            )
+        );
+
+        // 모르는 사이 세션이 끝나고 잠김으로 돌아와도 표시를 싣는다(모름에 들 때 민 값)
+        let ended_in_gap = LogonServiceObservation { viewer_session_active: false, ..at(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 100) };
+        let d = decide_logon_service(gap.next, &ended_in_gap);
+        assert_eq!(d.next, LogonServicePhase::Receiving { console_session: OWNER_SESSION, remote_logon_until_ms: Some(T0 + LOGON_REMOTE_LOGON_GRACE_MS) });
+        let d = decide_logon_service(d.next, &unlocked);
+        assert_eq!(d.actions, vec![A::LockConsoleIfUnlocked { console_session: OWNER_SESSION }, A::StopNet]);
+    }
+
+    /// 하네스 S2: 표시가 콘솔 모름 한 번에 사라지면 안 된다 — 관찰 실패(토큰 · SID · 잠김 조회)도 모름이라 다시 붙는 0.1초에 나기 쉽다.
+    #[test]
+    fn the_remote_logon_mark_survives_a_console_unknown() {
+        let receiving_logon = LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION, remote_logon_until_ms: None };
+        let no_viewer = |console_session, user, now_ms| LogonServiceObservation { viewer_session_active: false, ..at(console_session, user, now_ms) };
+        let steps = [
+            at(Some(LOGON_SCREEN_SESSION), NO_USER, T0),
+            at(None, NO_USER, T0 + 10),
+            at(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 100),
+            no_viewer(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 150),
+            no_viewer(None, NO_USER, T0 + 160),
+            no_viewer(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 170),
+        ];
+        let mut phase = receiving_logon;
+        for o in &steps {
+            let d = decide_logon_service(phase, o);
+            assert!(!d.actions.iter().any(|a| matches!(a, A::LockConsoleIfUnlocked { .. })), "{phase:?} × {o:?}: {:?}", d.actions);
+            phase = d.next;
+        }
+        let d = decide_logon_service(phase, &no_viewer(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 200));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::LockConsoleIfUnlocked { console_session: OWNER_SESSION }, A::StopNet]), "모름 뒤 {phase:?}");
+
+        // 변형: 표시가 있는 채 모름(세션 있음) → 모르는 사이 세션 끝 → 같은 번호로 돌아와도 표시를 잇는다
+        let marked = LogonServicePhase::Receiving { console_session: OWNER_SESSION, remote_logon_until_ms: Some(T0 + LOGON_REMOTE_LOGON_GRACE_MS) };
+        let gap = decide_logon_service(marked, &at(None, NO_USER, T0 + 100));
+        let back = decide_logon_service(gap.next, &no_viewer(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 200));
+        assert!(matches!(back.next, LogonServicePhase::Receiving { console_session: OWNER_SESSION, remote_logon_until_ms: Some(_) }), "{:?}", back.next);
+        let d = decide_logon_service(back.next, &no_viewer(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 300));
+        assert_eq!(d.actions, vec![A::LockConsoleIfUnlocked { console_session: OWNER_SESSION }, A::StopNet]);
+    }
+
+    /// 하네스 S3 · S6: 원격이 암호를 치고 Enter 직후 뷰어를 닫으면 콘솔이 바뀌기(인증 · 프로필 적재 수 초) 전에 세션이 끝난다. 그때 도우미의 세션 끝
+    /// 잠금은 로그온 화면이라 잠글 것이 없고, 이어진 "주인 · 풀림"은 세션이 없어 호스트 앞의 로그온으로 보였다.
+    #[test]
+    fn a_viewer_leaving_the_logon_screen_before_the_logon_still_locks() {
+        let receiving_logon = LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION, remote_logon_until_ms: None };
+        let no_viewer = |console_session, user, now_ms| LogonServiceObservation { viewer_session_active: false, ..at(console_session, user, now_ms) };
+        let lock_owner = |session| vec![A::LockConsoleIfUnlocked { console_session: session }, A::StopNet];
+        let run = |steps: &[LogonServiceObservation]| {
+            let mut phase = receiving_logon;
+            for o in steps {
+                let d = decide_logon_service(phase, o);
+                assert!(!d.actions.iter().any(|a| matches!(a, A::LockConsoleIfUnlocked { .. })), "{phase:?} × {o:?}: {:?}", d.actions);
+                phase = d.next;
+            }
+            phase
+        };
+        // S3: 끊긴 주인 세션 복귀 — 4(세션) → 4(세션 끝) → None → 3 잠김 → 3 풀림
+        let phase = run(&[
+            at(Some(LOGON_SCREEN_SESSION), NO_USER, T0),
+            no_viewer(Some(LOGON_SCREEN_SESSION), NO_USER, T0 + 5),
+            no_viewer(None, NO_USER, T0 + 10),
+            no_viewer(Some(OWNER_SESSION), OWNER_LOCKED, T0 + 100),
+        ]);
+        let d = decide_logon_service(phase, &no_viewer(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 200));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, lock_owner(OWNER_SESSION)));
+        // S6: 같은 번호의 새 로그온 — 프로필 적재 몇 초 뒤 풀림
+        let phase = run(&[at(Some(LOGON_SCREEN_SESSION), NO_USER, T0), no_viewer(Some(LOGON_SCREEN_SESSION), NO_USER, T0 + 5)]);
+        let d = decide_logon_service(phase, &no_viewer(Some(LOGON_SCREEN_SESSION), OWNER_UNLOCKED, T0 + 8_000));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, lock_owner(LOGON_SCREEN_SESSION)));
+        // 다른 계정으로 로그온해도 같다(§9-Q14)
+        let d = decide_logon_service(phase, &no_viewer(Some(LOGON_SCREEN_SESSION), OTHER_UNLOCKED, T0 + 8_000));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, lock_owner(LOGON_SCREEN_SESSION)));
+        // 기한(마지막으로 세션을 본 판정 + 30초)을 넘긴 로그온 · 원격 세션이 없던 받음의 로그온은 호스트 앞의 로그온 — 잠그지 않는다
+        let d = decide_logon_service(phase, &no_viewer(Some(LOGON_SCREEN_SESSION), OWNER_UNLOCKED, T0 + LOGON_REMOTE_LOGON_GRACE_MS));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::StopNet]));
+        let d = decide_logon_service(receiving_logon, &no_viewer(Some(LOGON_SCREEN_SESSION), OWNER_UNLOCKED, T0 + 5));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::StopNet]));
+        // 세션이 있는 동안 표시를 민다 — 오래 본 세션도 끝난 뒤 30초를 잰다
+        let late = run(&[at(Some(LOGON_SCREEN_SESSION), NO_USER, T0), at(Some(LOGON_SCREEN_SESSION), NO_USER, T0 + 60_000), no_viewer(Some(LOGON_SCREEN_SESSION), NO_USER, T0 + 60_001)]);
+        let d = decide_logon_service(late, &no_viewer(Some(LOGON_SCREEN_SESSION), OWNER_UNLOCKED, T0 + 65_000));
+        assert_eq!(d.actions, lock_owner(LOGON_SCREEN_SESSION));
+    }
+
+    /// 하네스 관찰: 임대 분기가 사용자 판정보다 먼저라 다른 사용자의 풀린 콘솔에서 주인 GUI 의 요청이 같이 오면 잠그지 않고 뷰어를
+    /// hostHandover 로 넘겼다(뷰어는 자동 재접속까지 한다).
+    #[test]
+    fn another_users_console_is_cut_and_locked_before_the_lease() {
+        for phase in [receiving(), handover()] {
+            for lease in [LogonLeaseState::Requested, LogonLeaseState::Held] {
+                let o = LogonServiceObservation { lease, ..running(obs(OTHER_UNLOCKED), true) };
+                let d = decide_logon_service(phase, &o);
+                let mut expected = vec![A::EndViewerSession(R::ConsoleUserChanged), A::LockConsoleIfUnlocked { console_session: CONSOLE }, A::StopNet];
+                if phase == handover() {
+                    expected.push(A::DeleteHandoverFile);
+                }
+                if lease == LogonLeaseState::Requested {
+                    expected.push(A::GrantLease { lock_on_session_end: false, lock_if_no_session_within_ms: None });
+                }
+                assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, expected), "{phase:?} × {lease:?}");
+                assert!(!d.owner_confirmed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_logon_at_the_host_still_rests_without_locking() {
+        let unlocked_no_session = |console_session, now_ms| LogonServiceObservation { viewer_session_active: false, ..at(Some(console_session), OWNER_UNLOCKED, now_ms) };
+        // 같은 번호의 호스트 앞 로그온(§4.5 (4))
+        let d = decide_logon_service(receiving(), &unlocked_no_session(CONSOLE, T0));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::StopNet]));
+        // 세션 없이 끊긴 주인 세션으로 번호가 바뀌었다 = 호스트 앞에서 그 세션에 로그온 — 표시가 없다
+        let receiving_logon = LogonServicePhase::Receiving { console_session: LOGON_SCREEN_SESSION, remote_logon_until_ms: None };
+        let locked = decide_logon_service(receiving_logon, &LogonServiceObservation { viewer_session_active: false, ..at(Some(OWNER_SESSION), OWNER_LOCKED, T0) });
+        assert_eq!(locked.next, LogonServicePhase::Receiving { console_session: OWNER_SESSION, remote_logon_until_ms: None });
+        let d = decide_logon_service(locked.next, &unlocked_no_session(OWNER_SESSION, T0 + 100));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::StopNet]));
+        // 표시 기한을 넘긴 풀림은 다시 호스트 앞의 로그온으로 본다
+        let until = T0 + LOGON_REMOTE_LOGON_GRACE_MS;
+        let marked = LogonServicePhase::Receiving { console_session: OWNER_SESSION, remote_logon_until_ms: Some(until) };
+        let d = decide_logon_service(marked, &unlocked_no_session(OWNER_SESSION, until));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::StopNet]));
+        let d = decide_logon_service(marked, &unlocked_no_session(OWNER_SESSION, until - 1));
+        assert_eq!((d.next, d.actions), (LogonServicePhase::Resting, vec![A::LockConsoleIfUnlocked { console_session: OWNER_SESSION }, A::StopNet]));
     }
 
     #[test]
