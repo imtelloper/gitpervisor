@@ -891,7 +891,7 @@ const ko = {
     snapshotSaveFailedTitle: "원격 화면을 저장하지 못했습니다",
     cursorLabel: "커서 모양",
     cursorTitle:
-      "원격 화면 위에서 보이는 내 마우스 커서 모양입니다 — 원격 모양: 원격 PC 의 커서 모양을 따릅니다(I빔 · 손 등, 원격 PC 가 보내지 않으면 화살표) · 화살표 · 점: 작은 점(원격 화면의 커서가 가려지지 않습니다). 창을 닫으면 처음(원격 모양)으로 돌아갑니다",
+      "원격 화면 위에서 보이는 내 마우스 커서 모양입니다 — 원격 모양: 원격 PC 의 커서 모양을 따릅니다(I빔 · 손 등, 원격 PC 가 보내지 않으면 화살표) · 화살표 · 점: 작은 점(원격 화면의 커서가 가려지지 않습니다). 원격 모양에서는 원격 화면에 커서를 그리지 않아 그 PC 앞 사람이 움직이는 커서가 보이지 않습니다 — 그것을 봐야 하면 작은 점을 고르세요. 창을 닫으면 처음(원격 모양)으로 돌아갑니다",
     cursorRemote: "원격 모양",
     cursorArrow: "화살표",
     cursorDot: "작은 점",
@@ -1224,7 +1224,7 @@ export const remoteText = defineText(ko, {
       snapshotSaveFailedTitle: "Could not save the remote screen",
       cursorLabel: "Cursor shape",
       cursorTitle:
-        "The shape of your mouse cursor over the remote screen — Remote shape: follows the remote PC's cursor (I-beam, hand and so on; the arrow if the remote PC does not send one) · Arrow · Dot: a small dot (it does not hide the remote cursor). Closing the window returns it to the remote shape",
+        "The shape of your mouse cursor over the remote screen — Remote shape: follows the remote PC's cursor (I-beam, hand and so on; the arrow if the remote PC does not send one) · Arrow · Dot: a small dot (it does not hide the remote cursor). With the remote shape the remote screen is sent without its cursor, so you do not see the cursor moved by someone at that PC — pick the dot to see it. Closing the window returns it to the remote shape",
       cursorRemote: "Remote shape",
       cursorArrow: "Arrow",
       cursorDot: "Small dot",

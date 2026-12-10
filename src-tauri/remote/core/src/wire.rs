@@ -290,6 +290,11 @@ pub enum ViewerToHostMessage {
         /// 뷰어가 파일 기능을 쓸 줄 안다(DOCS/remote-file-transfer-design.md §5). 이 필드 전의 뷰어는 싣지 않는다 — false.
         #[serde(default)]
         want_files: bool,
+        /// 뷰어 포인터가 곧 원격 커서다(커서 선택 "원격 모양", 원격 도입 설계서 §10-P) — 제어 세션이면 호스트가 영상에 커서를 그리지 않는다.
+        /// 첫 캡쳐부터 맞게 띄우려고 여기에 싣는다(따로 보내면 첫 `CaptureStart` 뒤에 닿아 재시작 관문만큼 첫 화면이 늦다). 이 필드 전의
+        /// 뷰어는 싣지 않는다 — false(그린다). false 면 싣지 않는다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hide_video_cursor: bool,
     },
     Pin {
         pin: Redacted<String>,
@@ -336,6 +341,11 @@ pub enum ViewerToHostMessage {
         display_id: u32,
         width: u32,
         height: u32,
+    },
+    /// 세션 도중 커서 선택을 바꿨다(§10-P) — `on` = 영상에 커서를 그린다. 제어 세션에서만 받는다(보기 전용은 언제나 그린다). 이 메시지
+    /// 전의 호스트는 `Unknown` 으로 버린다 — 지금처럼 그린다.
+    VideoCursor {
+        on: bool,
     },
     #[serde(other)]
     Unknown,
@@ -407,6 +417,10 @@ pub enum HostToViewerMessage {
         id: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<RemoteCursorImage>,
+        /// 원격 커서가 숨었다(§10-P) — 이때 `image` 는 없고, 뷰어는 "원격 모양" 포인터를 작은 점으로 바꾼다(포인터가 사라지면 조작할 수
+        /// 없다). 이 필드 전의 호스트는 싣지 않는다 — false. false 면 싣지 않는다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hidden: bool,
     },
     #[serde(other)]
     Unknown,
@@ -718,14 +732,19 @@ mod tests {
     #[test]
     fn a_cursor_shape_round_trips_and_old_viewers_drop_it() {
         let image = RemoteCursorImage::from_rgba(1, 2, 0, 1, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        let with_image = HostToViewerMessage::CursorShape { id: 7, image: Some(image.clone()) };
+        let with_image = HostToViewerMessage::CursorShape { id: 7, image: Some(image.clone()), hidden: false };
         let frame = encode_control_frame(&with_image).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"CursorShape","id":7,"image":{"w":1,"h":2,"hotX":0,"hotY":1,"rgba":"AQIDBAUGBwg="}}"#);
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), with_image);
         assert_eq!(image.rgba_bytes(), Some(vec![1, 2, 3, 4, 5, 6, 7, 8]));
         // 이미 보낸 모양은 id 만 간다
-        let id_only = encode_control_frame(&HostToViewerMessage::CursorShape { id: 7, image: None }).unwrap();
+        let id_only = encode_control_frame(&HostToViewerMessage::CursorShape { id: 7, image: None, hidden: false }).unwrap();
         assert_eq!(&id_only[4..], br#"{"type":"CursorShape","id":7}"#);
+        // 숨은 커서(§10-P)는 hidden 만 싣는다 — 이 필드 전의 뷰어는 id 만 온 것으로 읽어 지금 모양을 그대로 둔다
+        let hidden = HostToViewerMessage::CursorShape { id: 9, image: None, hidden: true };
+        let frame_hidden = encode_control_frame(&hidden).unwrap();
+        assert_eq!(&frame_hidden[4..], br#"{"type":"CursorShape","id":9,"hidden":true}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame_hidden[4..]).unwrap(), hidden);
         // 픽셀은 로그에 찍히지 않는다
         assert!(!format!("{with_image:?}").contains("AQID"));
         #[derive(Debug, PartialEq, Deserialize)]
@@ -823,6 +842,31 @@ mod tests {
     }
 
     #[test]
+    fn the_video_cursor_choice_rides_the_hello_and_old_hosts_ignore_the_change() {
+        // 숨김을 청한 Hello 만 싣는다 — 필드 없는 Hello(이 필드 전의 뷰어)는 그린다
+        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: true };
+        let frame = encode_control_frame(&hello).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"control","maxWidth":1,"maxHeight":1,"wantFiles":true,"hideVideoCursor":true}"#);
+        assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
+        let old: ViewerToHostMessage = decode_control_frame_body(br#"{"type":"Hello","minor":0,"want":"control","maxWidth":1,"maxHeight":1,"wantFiles":true}"#).unwrap();
+        assert!(matches!(old, ViewerToHostMessage::Hello { hide_video_cursor: false, .. }));
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type")]
+        enum HostBeforeVideoCursor {
+            Pause,
+            #[serde(other)]
+            Unknown,
+        }
+        for (message, expected) in [(ViewerToHostMessage::VideoCursor { on: false }, r#"{"type":"VideoCursor","on":false}"#), (ViewerToHostMessage::VideoCursor { on: true }, r#"{"type":"VideoCursor","on":true}"#)] {
+            let frame = encode_control_frame(&message).unwrap();
+            assert_eq!(std::str::from_utf8(&frame[4..]).unwrap(), expected);
+            assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), message);
+            assert_eq!(decode_control_frame_body::<HostBeforeVideoCursor>(&frame[4..]).unwrap(), HostBeforeVideoCursor::Unknown);
+        }
+    }
+
+    #[test]
     fn the_viewer_keeps_only_sane_display_modes_from_the_host() {
         let mode = |width, height| RemoteDisplayMode { width, height };
         let mut displays = vec![RemoteDisplay {
@@ -856,7 +900,7 @@ mod tests {
     fn file_negotiation_fields_default_to_off_for_peers_that_predate_them() {
         // 파일 필드 전의 뷰어 · 호스트가 보낸 모양 그대로 — 둘 다 "파일 없음"으로 읽힌다
         let old_hello: ViewerToHostMessage = decode_control_frame_body(br#"{"type":"Hello","minor":0,"want":"control","maxWidth":3840,"maxHeight":2160}"#).unwrap();
-        assert_eq!(old_hello, ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: false });
+        assert_eq!(old_hello, ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: false, hide_video_cursor: false });
         let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[]}"#).unwrap();
         assert!(matches!(old_ack, HostToViewerMessage::HelloAck { files: false, auto_approved: false, .. }));
         // 바로 접속 세션만 싣는다 — 실은 값은 그대로 돌아온다
@@ -864,7 +908,7 @@ mod tests {
         let frame = encode_control_frame(&auto).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[],"files":true,"autoApproved":true}"#);
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), auto);
-        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: true };
+        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: false };
         let frame = encode_control_frame(&hello).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":true}"#);
         assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);

@@ -31,8 +31,9 @@ pub struct HostCursorShapeGate {
 
 impl HostCursorShapeGate {
     /// 틀린 모양(크기 · 핫스팟 · 길이)과 보이는 픽셀이 없는 모양은 받지 않는다 — 후자로 바꾸면 뷰어 포인터가 사라져 조작할 수 없다.
+    /// 숨음 표지(§10-P)는 받는다 — 뷰어가 포인터를 지우지 않고 작은 점으로 바꾼다.
     pub fn offer(&mut self, shape: FlvCursorShape) {
-        if shape.fits() && !shape.is_invisible() {
+        if (shape.fits() && !shape.is_invisible()) || shape.is_hidden() {
             self.pending = Some(shape);
         }
     }
@@ -58,7 +59,9 @@ impl HostCursorShapeGate {
         if self.last_sent_id == Some(id) {
             return None;
         }
-        let image = if self.sent_ids.contains(&id) {
+        // 숨음은 픽셀 없이 간다. 그 id 가 "지금 보이는 모양"이 되므로 숨기 전과 같은 모양이 다시 와도 보낸다
+        let hidden = shape.is_hidden();
+        let image = if hidden || self.sent_ids.contains(&id) {
             None
         } else {
             // `offer` 가 크기를 봤으므로 여기서 None 이 나올 일은 없다 — 나오면 보내지 않는다
@@ -71,7 +74,7 @@ impl HostCursorShapeGate {
         };
         self.last_sent_ms = Some(now_ms);
         self.last_sent_id = Some(id);
-        Some(HostToViewerMessage::CursorShape { id, image })
+        Some(HostToViewerMessage::CursorShape { id, image, hidden })
     }
 }
 
@@ -85,7 +88,7 @@ mod tests {
 
     fn sent(message: Option<HostToViewerMessage>) -> Option<(u32, bool)> {
         match message? {
-            HostToViewerMessage::CursorShape { id, image } => Some((id, image.is_some())),
+            HostToViewerMessage::CursorShape { id, image, .. } => Some((id, image.is_some())),
             other => panic!("not a cursor shape: {other:?}"),
         }
     }
@@ -122,6 +125,23 @@ mod tests {
         assert_eq!(send(&mut gate, 1), None);
         assert!(send(&mut gate, 2).is_some_and(|(_, image)| image));
         assert_eq!(send(&mut gate, 1), Some((host_cursor_shape_id(&shape(1)), false)), "the viewer cached it");
+    }
+
+    #[test]
+    fn a_hidden_cursor_goes_without_pixels_and_the_shape_after_it_goes_again() {
+        let mut gate = HostCursorShapeGate::default();
+        let mut now = 0;
+        let mut send = |gate: &mut HostCursorShapeGate, shape: FlvCursorShape| {
+            now += HOST_CURSOR_SHAPE_MIN_INTERVAL_MS;
+            gate.offer(shape);
+            gate.take_due(now)
+        };
+        assert!(send(&mut gate, shape(1)).is_some());
+        let hidden_id = host_cursor_shape_id(&FlvCursorShape::hidden());
+        assert_eq!(send(&mut gate, FlvCursorShape::hidden()), Some(HostToViewerMessage::CursorShape { id: hidden_id, image: None, hidden: true }));
+        assert_eq!(send(&mut gate, FlvCursorShape::hidden()), None, "already hidden");
+        // 숨기 전과 같은 모양이어도 다시 보낸다 — 뷰어는 지금 점이다(픽셀은 이미 캐시에 있다)
+        assert_eq!(send(&mut gate, shape(1)), Some(HostToViewerMessage::CursorShape { id: host_cursor_shape_id(&shape(1)), image: None, hidden: false }));
     }
 
     #[test]

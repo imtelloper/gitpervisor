@@ -105,7 +105,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
             assert!(cfg!(windows), "only the Windows backend enumerates displays so far");
             assert_eq!(displays.iter().filter(|display| display.primary).count(), 1, "{displays:?}");
             assert!(displays.iter().enumerate().all(|(index, display)| display.id == index as u32 && display.width >= 2 && display.height >= 2), "{displays:?}");
-            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false });
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true });
             // 캡쳐 자식은 도우미 자신이다(여기서는 조용한 대역) — 따로 넘겨받는 실행 파일이 없다
             let silent_child = WatchedProcess::open(agent.0.capture_child_pid());
             // 첫 프레임 기한(2초) 전에 세션을 끝낸다 — 정리가 돌던 캡쳐 자식을 거둔 뒤에 끝을 알린다
@@ -117,7 +117,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
         None => {
             assert!(displays.is_empty(), "{displays:?}");
             assert_eq!(agent.next_message(), no_display);
-            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false });
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true });
             assert_eq!(agent.next_message(), no_display);
             assert_eq!(agent.next_message(), AgentToNetMessage::CaptureExited { code: None });
             agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
@@ -159,7 +159,7 @@ fn a_backlog_of_capture_restarts_does_not_delay_session_end() {
     let mut restarts_then_end = Vec::new();
     for _ in 0..2_000 {
         restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStop).unwrap());
-        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false }).unwrap());
+        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true }).unwrap());
     }
     restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }).unwrap());
     let asked_at = Instant::now();
@@ -252,7 +252,7 @@ impl AgentUnderTest {
         }
         let mut agent = Self::spawn(&mut fake_agent);
         agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
-        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true });
         agent
     }
 

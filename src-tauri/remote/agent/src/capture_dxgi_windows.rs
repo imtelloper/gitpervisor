@@ -354,6 +354,32 @@ struct DxgiPointerState {
     hot_spot: (i32, i32),
     /// 모양이 바뀐 뒤 아직 내보내지 않았다.
     shape_unsent: bool,
+    /// 포인터 위치 정보를 한 번이라도 받았다 — 받기 전의 `visible = false` 는 숨은 것이 아니라 모르는 것이다.
+    known: bool,
+    /// 숨음 표지(§10-P)를 내보냈고 아직 다시 보이지 않았다.
+    hidden_sent: bool,
+}
+
+impl DxgiPointerState {
+    /// 다음 프레임 앞에 실을 커서 태그. 숨으면(다른 모니터로 나간 것 포함) 숨음 표지를 한 번, 다시 보이면 지금 모양을 다시 싣는다 —
+    /// 뷰어는 숨음을 받고 포인터를 작은 점으로 바꿔 두었다.
+    fn take_cursor_tag(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
+        if !self.visible {
+            if !self.known || self.hidden_sent {
+                return None;
+            }
+            self.hidden_sent = true;
+            return Some(gpv_remote_core::flv::FlvCursorShape::hidden());
+        }
+        if std::mem::take(&mut self.hidden_sent) {
+            self.shape_unsent = true;
+        }
+        if !self.shape_unsent {
+            return None;
+        }
+        self.shape_unsent = false;
+        dxgi_cursor_shape(self.image.as_ref()?, self.hot_spot)
+    }
 }
 
 /// 한 출력의 복제와 "커서를 섞은 지금 화면"(`composed`). 장치는 그 출력의 어댑터 것이다 — 하이브리드 GPU 에서 다른 어댑터의 장치로는
@@ -375,6 +401,9 @@ struct DxgiDesktopDuplication {
     /// 권한 입력 중계가 띄운 SYSTEM 캡쳐 자식이다 — 보안 데스크톱 · 잠금 화면에서도 미리 끝내지 않는다(부록 D-7).
     runs_as_system: bool,
     has_picture: bool,
+    /// false = `--no-cursor`(§10-P) — 커서를 섞지 않고, 포인터가 움직인 것만으로는 새 그림을 내지 않는다(그릴 것이 없다 — 비트레이트를
+    /// 아낀다). 모양 · 숨음 수집은 그대로다.
+    draws_cursor: bool,
     pointer: DxgiPointerState,
     cursor_staging: Option<((u32, u32), ID3D11Texture2D)>,
     cursor_region: Vec<u8>,
@@ -400,7 +429,7 @@ fn create_dxgi_texture(device: &ID3D11Device, (width, height): (u32, u32), forma
 
 impl DxgiDesktopDuplication {
     /// `output_size` 는 `--size` — 이 출력의 지금 모드에서 나온 크기여야 한다(아니면 `CAPTURE_EXIT_SOURCE_CHANGED`).
-    fn open(adapter_index: u32, output_index: u32, output_size: (u32, u32)) -> Result<Self, i32> {
+    fn open(adapter_index: u32, output_index: u32, output_size: (u32, u32), draws_cursor: bool) -> Result<Self, i32> {
         let open_failed = |what: &str, error: windows::core::Error| {
             log_dxgi_failure(what, &error);
             dxgi_exit_code_for(error.code(), CAPTURE_EXIT_SOURCE_OPEN_FAILED)
@@ -479,6 +508,7 @@ impl DxgiDesktopDuplication {
             adapter_luid,
             runs_as_system,
             has_picture: false,
+            draws_cursor,
             pointer: DxgiPointerState::default(),
             cursor_staging: None,
             cursor_region: Vec::new(),
@@ -528,9 +558,11 @@ impl DxgiDesktopDuplication {
         if info.LastMouseUpdateTime != 0 {
             let visible = info.PointerPosition.Visible.as_bool();
             let at = (info.PointerPosition.Position.x, info.PointerPosition.Position.y);
-            changed |= visible != self.pointer.visible || (visible && at != self.pointer.at);
+            // 보임 · 숨음이 바뀐 것은 그리지 않아도 새 장을 낸다 — 숨음 · 모양 태그는 프레임 앞에만 실린다
+            changed |= visible != self.pointer.visible || (self.draws_cursor && visible && at != self.pointer.at);
             self.pointer.visible = visible;
             self.pointer.at = at;
+            self.pointer.known = true;
         }
         if info.PointerShapeBufferSize > 0 {
             self.pointer.shape_buffer.resize(info.PointerShapeBufferSize as usize, 0);
@@ -573,13 +605,9 @@ impl DxgiDesktopDuplication {
         Ok(changed && self.has_picture)
     }
 
-    /// 바뀐 뒤 아직 내보내지 않은 모양 — 커서가 이 출력에 보일 때만. 숨긴 커서는 보내지 않는다(뷰어 포인터가 사라지면 조작할 수 없다).
+    /// 바뀐 뒤 아직 내보내지 않은 모양(커서가 이 출력에 보일 때만), 또는 숨음 표지(`DxgiPointerState::take_cursor_tag`).
     fn take_cursor_shape(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
-        if !(self.pointer.shape_unsent && self.pointer.visible) {
-            return None;
-        }
-        self.pointer.shape_unsent = false;
-        dxgi_cursor_shape(self.pointer.image.as_ref()?, self.pointer.hot_spot)
+        self.pointer.take_cursor_tag()
     }
 
     fn duplicate_again(&mut self) -> Result<(), i32> {
@@ -611,7 +639,7 @@ impl DxgiDesktopDuplication {
     /// `composed` = 지금 화면 + 커서. 커서 사각형만 CPU 로 읽어 섞고 되올린다 — 셰이더(HLSL 컴파일 의존)를 쓰지 않는다(§3.1).
     fn compose(&mut self) -> Result<(), i32> {
         unsafe { self.context.CopyResource(&self.composed, &self.screen) };
-        let (true, Some(cursor)) = (self.pointer.visible, &self.pointer.image) else { return Ok(()) };
+        let (true, true, Some(cursor)) = (self.draws_cursor, self.pointer.visible, &self.pointer.image) else { return Ok(()) };
         let Some(rect) = dxgi_cursor_rect_on_surface(self.surface, self.rotation, (cursor.width, cursor.height), self.pointer.at) else { return Ok(()) };
         let size = (rect.width(), rect.height());
         if !matches!(&self.cursor_staging, Some(((width, height), _)) if *width >= size.0 && *height >= size.1) {
@@ -793,7 +821,7 @@ pub(crate) fn run_dxgi_capture_with_hardware_h264(adapter_index: u32, output_ind
 
 fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs) -> Result<std::convert::Infallible, i32> {
     let output_size = (request.width, request.height);
-    let mut duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size)?;
+    let mut duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size, !request.no_cursor)?;
     if !duplication.has_video_processor {
         // GPU 없는 어댑터에는 하드웨어 H.264 도 없다 — 인코더 실패(24)로 끝내야 감독 루프가 화면 깨우기 재시도 없이 OpenH264 로 간다.
         // 영상 프로세서를 열다 실패하면 원본 실패(21)라 꺼진 화면으로 보고 1초를 더 썼다(0.95.8 VM: 첫 키프레임 ~1초 늦음)
@@ -908,7 +936,7 @@ enum DxgiBgraScaler {
 impl DxgiBgraSource {
     pub(crate) fn open(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs) -> Result<Self, i32> {
         let output_size = (request.width, request.height);
-        let duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size)?;
+        let duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size, !request.no_cursor)?;
         let texture = |size, usage, bind, cpu_read, what: &str| {
             create_dxgi_texture(&duplication.device, size, DXGI_FORMAT_B8G8R8A8_UNORM, usage, bind, cpu_read).map_err(|error| {
                 log_dxgi_failure(what, &error);
@@ -1191,5 +1219,27 @@ mod tests {
         assert!(dxgi_cursor_shape(&image(129), (0, 0)).is_none());
         let pulled = dxgi_cursor_shape(&image(4), (-3, 9)).unwrap();
         assert_eq!((pulled.hot_x, pulled.hot_y), (0, 3));
+    }
+
+    #[test]
+    fn a_hidden_pointer_sends_the_hidden_marker_once_and_its_shape_again_when_it_shows() {
+        use gpv_remote_core::flv::FlvCursorShape;
+        let image = DxgiCursorImage { width: 2, height: 2, pixels: vec![DxgiCursorPixel::Blend { bgr: [0; 3], alpha: 255 }; 4] };
+        let shape = dxgi_cursor_shape(&image, (0, 0));
+        // 위치 정보가 오기 전의 visible = false 는 모르는 것이다 — 숨음으로 알리지 않는다
+        let mut pointer = DxgiPointerState { image: Some(image), shape_unsent: true, ..DxgiPointerState::default() };
+        assert_eq!(pointer.take_cursor_tag(), None);
+        pointer.known = true;
+        pointer.visible = true;
+        assert_eq!(pointer.take_cursor_tag(), shape);
+        assert_eq!(pointer.take_cursor_tag(), None, "already sent");
+        // 숨는다(다른 모니터로 나간 것 포함) — 표지는 한 번만
+        pointer.visible = false;
+        assert_eq!(pointer.take_cursor_tag(), Some(FlvCursorShape::hidden()));
+        assert_eq!(pointer.take_cursor_tag(), None);
+        // 다시 보이면 바뀐 것이 없어도 지금 모양을 다시 싣는다 — 뷰어는 점으로 바꿔 두었다
+        pointer.visible = true;
+        assert_eq!(pointer.take_cursor_tag(), shape);
+        assert_eq!(pointer.take_cursor_tag(), None);
     }
 }

@@ -18,7 +18,7 @@ use gpv_remote_core::wire::{
     RemoteSessionEndReason,
 };
 
-use crate::capture_args::capture_spec_with_peak_boost;
+use crate::capture_args::{capture_spec_with_peak_boost, capture_spec_with_video_cursor};
 use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
 use crate::control_reach::{ControlReachNotices, DesktopControlReach, CONTROL_REACH_PROBE_INTERVAL_MS};
 use crate::desktop_backend::{DesktopBackend, DisplayChange, ViewerCaptureBox};
@@ -108,6 +108,8 @@ struct SessionCapture {
     request_id: u64,
     rung: u8,
     boost: bool,
+    /// 영상에 커서를 그리는가(`CaptureStart.cursor`) — 모니터가 바뀌어 다시 띄울 때도 그대로 싣는다.
+    cursor: bool,
     viewer_box: ViewerCaptureBox,
 }
 
@@ -135,7 +137,7 @@ impl SessionGuard {
     pub(crate) fn on_net_message(&mut self, message: NetToAgentMessage) {
         match message {
             NetToAgentMessage::SessionStart { label, permission, unattended } => self.start_session(&label, permission, unattended),
-            NetToAgentMessage::CaptureStart { display_id, rung, max_width, max_height, boost } => self.start_capture(display_id, rung, boost, ViewerCaptureBox { max_width, max_height }),
+            NetToAgentMessage::CaptureStart { display_id, rung, max_width, max_height, boost, cursor } => self.start_capture(display_id, rung, boost, cursor, ViewerCaptureBox { max_width, max_height }),
             NetToAgentMessage::CaptureStop => {
                 self.capture.stop_and_wait();
                 if let Some(session) = &mut self.active {
@@ -275,12 +277,12 @@ impl SessionGuard {
         }
     }
 
-    fn start_capture(&mut self, display_id: u32, rung: u8, boost: bool, viewer_box: ViewerCaptureBox) {
-        match self.capture_request_for_session(display_id, rung, boost, viewer_box) {
+    fn start_capture(&mut self, display_id: u32, rung: u8, boost: bool, cursor: bool, viewer_box: ViewerCaptureBox) {
+        match self.capture_request_for_session(display_id, rung, boost, cursor, viewer_box) {
             Ok(request) => {
                 let request_id = self.capture.start(request);
                 if let Some(session) = &mut self.active {
-                    session.capture = Some(SessionCapture { request_id, rung, boost, viewer_box });
+                    session.capture = Some(SessionCapture { request_id, rung, boost, cursor, viewer_box });
                 }
             }
             Err(notice) => {
@@ -294,13 +296,14 @@ impl SessionGuard {
     }
 
     /// Err = 캡쳐를 띄우지 않는 이유(뷰어에 알릴 것이 있으면 Some).
-    fn capture_request_for_session(&mut self, display_id: u32, rung: u8, boost: bool, viewer_box: ViewerCaptureBox) -> Result<CaptureRequest, Option<RemoteHostNoticeKind>> {
+    fn capture_request_for_session(&mut self, display_id: u32, rung: u8, boost: bool, cursor: bool, viewer_box: ViewerCaptureBox) -> Result<CaptureRequest, Option<RemoteHostNoticeKind>> {
         if self.active.is_none() {
             // 세션 없이는 화면을 잡지 않는다.
             agent_log!("CaptureStart without a session was refused");
             return Err(None);
         }
-        let candidates: Vec<_> = self.backend.capture_child_specs(display_id, rung, viewer_box).into_iter().map(|spec| capture_spec_with_peak_boost(spec, rung, boost)).collect();
+        let candidates: Vec<_> =
+            self.backend.capture_child_specs(display_id, rung, viewer_box).into_iter().map(|spec| capture_spec_with_video_cursor(capture_spec_with_peak_boost(spec, rung, boost), cursor)).collect();
         if candidates.is_empty() {
             return Err(Some(RemoteHostNoticeKind::NoDisplay));
         }
@@ -405,7 +408,7 @@ impl SessionGuard {
         }
         // 멈춰 있는 캡쳐는 net 이 다음 `CaptureStart` 에 새 번호를 실어 띄운다
         let (Some(display_id), Some(running)) = (change.capture.restart_display_id(), self.active.as_ref().and_then(|session| session.capture)) else { return };
-        self.start_capture(display_id, running.rung, running.boost, running.viewer_box);
+        self.start_capture(display_id, running.rung, running.boost, running.cursor, running.viewer_box);
     }
 
     fn note_control_reach(&mut self, observed: DesktopControlReach) {
@@ -785,7 +788,7 @@ mod tests {
         let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true });
         guard.on_capture_gave_up(41);
         assert_eq!(markers(&input_log), ["sessionStart"]);
         guard.on_capture_gave_up(0);
@@ -801,7 +804,7 @@ mod tests {
         let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false, cursor: false });
         let one_display = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
         let mut due = guard.desktop_probe_due_at().expect("a session schedules a probe");
         let mut probe_with = |guard: &mut SessionGuard, capture| {
@@ -841,6 +844,8 @@ mod tests {
         probe_with(&mut guard, Move { display_id: 0 });
         assert_eq!(announced()[2..], [Said::Displays(1, Some(0)), Said::Notice(RemoteHostNoticeKind::DisplayMoved)]);
         assert_eq!(running(&guard), Some((1, 2, viewer_box)));
+        // 영상 커서를 숨긴 실행(§10-P)은 다시 띄워도 숨긴 채다
+        assert_eq!(guard.active.as_ref().and_then(|session| session.capture).map(|capture| capture.cursor), Some(false));
         // 뷰어가 멈춰 둔 캡쳐는 다시 띄우지 않는다 — net 이 다음 CaptureStart 에 새 번호를 싣는다
         guard.on_net_message(NetToAgentMessage::CaptureStop);
         probe_with(&mut guard, Restart { display_id: 0 });

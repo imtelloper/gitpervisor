@@ -22,7 +22,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::host::{
-    host_clipboard_text_for_viewer, host_display_mode_request_due, host_lock_request_due, host_session_allows_files, HOST_DISPLAY_MODE_MIN_INTERVAL_MS, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
+    host_clipboard_text_for_viewer, host_display_mode_request_due, host_lock_request_due, host_session_allows_files, host_session_draws_video_cursor, HOST_DISPLAY_MODE_MIN_INTERVAL_MS, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
     HostViewerMessageAction, ViewerKey,
 };
 use crate::host_agent_link::{
@@ -81,6 +81,8 @@ struct HostViewerHello {
     minor: u16,
     capture_box: (u32, u32),
     want_files: bool,
+    /// `Hello.hide_video_cursor`(§10-P) — 제어 권한이 났을 때만 따른다(`host_session_draws_video_cursor`).
+    hide_video_cursor: bool,
     conn_log: RemoteConnLog,
 }
 
@@ -169,11 +171,11 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     };
     let hello = tokio::time::timeout(hello_wait, read_control_message::<_, ViewerToHostMessage>(&mut control_rx)).await;
-    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, want, max_width, max_height, want_files }))) = hello else {
+    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, want, max_width, max_height, want_files, hide_video_cursor }))) = hello else {
         close_connection_now(&conn);
         return;
     };
-    conn_log.stage("hello", &format!("want={} files={want_files} minor={minor}", conn_log_value(&want)));
+    conn_log.stage("hello", &format!("want={} files={want_files} hideVideoCursor={hide_video_cursor} minor={minor}", conn_log_value(&want)));
     // 제어가 영상에 밀리지 않게 한다(§8.1)
     if let Err(e) = control_tx.set_priority(1) {
         eprintln!("remote-net: control stream priority could not be set: {e}");
@@ -185,7 +187,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
-    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, conn_log };
+    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, conn_log };
     let (reason, path, locked, denied) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
     // 거절한 접속(이미 세션이 있음 등)은 거절 사유를 적는다 — 끝 사유(hostStopped)를 적으면 뷰어가 받은 `denied busy` 와 어긋나 보였다(0.95.7 VM 실기)
     let ended = denied.map_or_else(|| format!("reason={}", conn_log_value(&reason)), |denied| format!("denied={}", conn_log_value(&denied)));
@@ -385,6 +387,8 @@ struct HostVideoRelay {
     step_up_wanted_since_ms: Option<u64>,
     /// 캡쳐 자식이 끼운 커서 모양 — 제어 세션만 여기에 넣는다(`relay_capture_chunk`).
     cursor_shapes: HostCursorShapeGate,
+    /// 영상에 커서를 그리는가(§10-P) — 실행마다 `CaptureStart.cursor` 에 실린다. 바뀌면 `restart_capture` 로 다시 띄운다.
+    video_cursor: bool,
 }
 
 /// 올라가는 재시작은 화면이 이만큼 멈췄을 때 한다 — 다시 띄우는 0.4~0.6초 끊김과 새 키프레임이 보이지 않게.
@@ -461,7 +465,7 @@ impl HostVideoRelay {
         if self.restart_gate.take_due_start(self.session_ms()) {
             let (max_width, max_height) = self.capture_box;
             let quality = (self.ladder.rung(), self.ladder.peak_boost());
-            send_to_agent(agent, &NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1 }).await?;
+            send_to_agent(agent, &NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor }).await?;
             self.sent_quality = Some(quality);
             self.step_up_wanted_since_ms = None;
             self.capturing = true;
@@ -481,6 +485,19 @@ impl HostVideoRelay {
         }
         self.display_id = display_id;
         // 뷰어가 연달아 보내도 재시작은 관문(1초에 한 번)을 지난다. 미뤄진 시작이 있으면 그것이 새 번호를 싣는다
+        if self.capturing {
+            self.restart_capture(agent).await?;
+        }
+        Ok(())
+    }
+
+    /// 영상에 커서를 그릴지 바꾼다(§10-P). 캡쳐 중이면 새 실행으로 — 캡쳐 자식은 인자로만 받는다. 멈춰 있으면 다음 `CaptureStart` 가 싣는다.
+    async fn set_video_cursor(&mut self, agent: &mut AgentLinkWriter, on: bool) -> std::io::Result<()> {
+        if on == self.video_cursor {
+            return Ok(());
+        }
+        self.video_cursor = on;
+        eprintln!("remote-net: the video cursor is now {}", if on { "drawn" } else { "hidden" });
         if self.capturing {
             self.restart_capture(agent).await?;
         }
@@ -748,6 +765,8 @@ async fn run_host_session(
         last_frame_ms: 0,
         step_up_wanted_since_ms: None,
         cursor_shapes: HostCursorShapeGate::default(),
+        // 첫 `CaptureStart` 부터 맞게 띄운다 — 나중에 바꾸면 재시작 관문만큼 첫 화면이 늦다
+        video_cursor: host_session_draws_video_cursor(permission, viewer.hide_video_cursor),
     };
 
     let mut last_path = None;
@@ -814,7 +833,11 @@ async fn run_host_session(
                         video.cursor_shapes.forget_pending();
                         viewer.conn_log.stage("downgraded", "permission=view");
                         // 눌려 있던 키 · 버튼을 먼저 뗀다 — 이 뒤로는 뷰어의 ReleaseAll 도 도우미에 가지 않는다
-                        let released = send_to_agent(&mut agent, &NetToAgentMessage::ReleaseAll).await;
+                        let mut released = send_to_agent(&mut agent, &NetToAgentMessage::ReleaseAll).await;
+                        // 낮춘 뷰어는 포인터를 쓰지 않는다 — 영상의 커서가 다시 유일한 커서다(§10-P)
+                        if released.is_ok() {
+                            released = video.set_video_cursor(&mut agent, host_session_draws_video_cursor(permission, true)).await;
+                        }
                         if file_streams.is_some() {
                             // 열린 파일 스트림은 세션 끝과 같은 정리(reset + `.gpv-part` 삭제). 한도를 엔드포인트 값(1 = 제어 스트림)으로
                             // 되돌려도 이미 내준 몫으로는 더 열 수 있다 — 그것은 머리도 읽지 않고 거둔다
@@ -899,6 +922,7 @@ async fn run_host_session(
                                 (send_to_agent(&mut agent, &NetToAgentMessage::SetDisplayMode { display_id, width, height }).await, Ok(()))
                             }
                         }
+                        HostViewerMessageAction::VideoCursor { on } => (video.set_video_cursor(&mut agent, on).await, Ok(())),
                         HostViewerMessageAction::InputDiscarded { .. } | HostViewerMessageAction::Ignore => (Ok(()), Ok(())),
                     }
                 },

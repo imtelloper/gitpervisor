@@ -16,6 +16,7 @@ import {
   RemoteCursorCssCache,
   remoteCursorBlobUrl,
   remoteViewerCursorCss,
+  remoteViewerWantsVideoCursor,
   saveRemoteViewerCursorShape,
   type RemoteViewerCursorShape,
 } from "../../lib/remote-viewer-cursor";
@@ -93,6 +94,13 @@ export function RemoteViewerSession({
   const [cursorShape, setCursorShape] = useState<RemoteViewerCursorShape>(loadRemoteViewerCursorShape);
   // 원격 PC 가 보낸 지금 커서 모양의 CSS — 접속 시도마다 비우고, 한 번도 안 왔으면 null(화살표)이다.
   const [remoteCursorCss, setRemoteCursorCss] = useState<string | null>(null);
+  // 원격 커서가 숨었다(§10-P) — 다음 모양이 오면 풀린다. 접속 시도마다 비운다.
+  const [remoteCursorHidden, setRemoteCursorHidden] = useState(false);
+  // 접속 effect 가 읽는 지금 선택 — 선택이 바뀌어도 접속을 다시 걸지 않는다(도중 변경은 remote_viewer_video_cursor 로 간다)
+  const cursorShapeRef = useRef(cursorShape);
+  useEffect(() => {
+    cursorShapeRef.current = cursorShape;
+  });
 
   const link = view.link;
   const connected = link.phase === "connected";
@@ -236,10 +244,13 @@ export function RemoteViewerSession({
     let statsLoggedAtMs = 0;
     pauseSentRef.current = false;
     setRemoteCursorCss(null);
+    setRemoteCursorHidden(false);
     const cursorCss = new RemoteCursorCssCache((url) => URL.revokeObjectURL(url));
     // 가장 나중에 온 커서 id — 늦게 끝난 인코딩이 그 뒤에 온 모양을 덮지 않게
     let latestCursorId: number | null = null;
-    const showRemoteCursor = (id: number, image: RemoteCursorImage | undefined) => {
+    const showRemoteCursor = (id: number, image: RemoteCursorImage | undefined, hidden: boolean) => {
+      setRemoteCursorHidden(hidden);
+      if (hidden) return;
       latestCursorId = id;
       const cached = cursorCss.use(id);
       if (cached !== null) {
@@ -345,7 +356,7 @@ export function RemoteViewerSession({
       }
       const message = parsed.message;
       if (message.type === "CursorShape") {
-        showRemoteCursor(message.id, message.image);
+        showRemoteCursor(message.id, message.image, message.hidden === true);
         return;
       }
       if (message.type === "VideoHeader") decoder.startVideoRun(message);
@@ -371,7 +382,8 @@ export function RemoteViewerSession({
       }
       // 인계 묶음의 시도만 짧은 다이얼로 건다 — 첫 접속 · [다시 접속] · 바로 접속 재접속은 느린 중계를 위해 기한 20초를 그대로 쓴다
       const handover = reconnectSeriesRef.current?.handover === true;
-      enqueueRemoteViewerCommand("connect", () => ipc.remoteViewerConnect(sessionId, onLinkMessage, handover)).catch((e: unknown) =>
+      const videoCursor = remoteViewerWantsVideoCursor(cursorShapeRef.current);
+      enqueueRemoteViewerCommand("connect", () => ipc.remoteViewerConnect(sessionId, onLinkMessage, handover, videoCursor)).catch((e: unknown) =>
         endSession({ kind: "commandFailed", message: errorMessage(e) }, false),
       );
     });
@@ -460,8 +472,8 @@ export function RemoteViewerSession({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.style.cursor = controlConnected ? remoteViewerCursorCss(cursorShape, remoteCursorCss) : "";
-  }, [controlConnected, cursorShape, remoteCursorCss]);
+    canvas.style.cursor = controlConnected ? remoteViewerCursorCss(cursorShape, remoteCursorCss, remoteCursorHidden) : "";
+  }, [controlConnected, cursorShape, remoteCursorCss, remoteCursorHidden]);
 
   // 입력 수집은 제어 권한 · 접속 중 · 일시정지 아님(= 보이는 탭)일 때만 건다 — 보기 전용 · 숨은 탭에서 입력이 나가지 않는 것은 이 조건 하나다.
   // 탭을 고르면 이 조건이 서면서 그 탭의 canvas 가 포커스를 받는다.
@@ -526,6 +538,11 @@ export function RemoteViewerSession({
                 ? {
                     value: cursorShape,
                     onChange: (shape) => {
+                      // 화살표 ↔ 점은 영상 속 커서가 그대로라 보내지 않는다 — 원격 PC 는 바뀔 때마다 캡처를 다시 띄운다
+                      const on = remoteViewerWantsVideoCursor(shape);
+                      if (on !== remoteViewerWantsVideoCursor(cursorShape)) {
+                        void enqueueRemoteViewerCommand("video_cursor", () => ipc.remoteViewerVideoCursor(sessionId, on));
+                      }
                       setCursorShape(shape);
                       saveRemoteViewerCursorShape(shape);
                     },

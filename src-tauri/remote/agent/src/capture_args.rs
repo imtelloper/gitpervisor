@@ -40,7 +40,7 @@ pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::ca
     use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder, NativeCaptureSource};
     let (width, height) = fit_inside_viewer_box(u64::from(FAKE_CAPTURE_WIDTH), u64::from(FAKE_CAPTURE_HEIGHT), viewer_box);
     let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FAKE_CAPTURE_FPS, max_kbps: FAKE_CAPTURE_MAX_KBPS, source_fd: None };
+    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FAKE_CAPTURE_FPS, max_kbps: FAKE_CAPTURE_MAX_KBPS, source_fd: None, no_cursor: false };
     crate::capture_supervisor::CaptureChildSpec {
         encoder_name: encoder.name(),
         args: args.to_child_args(),
@@ -88,6 +88,24 @@ pub(crate) fn capture_spec_with_peak_boost(spec: crate::capture_supervisor::Capt
     }
     let Ok(mut args) = parse_native_capture_args(&spec.args[1..]) else { return spec };
     args.max_kbps = args.max_kbps.saturating_mul(CAPTURE_PEAK_BOOST_FACTOR);
+    // 물려줄 원본 연결(Wayland)은 그대로 넘긴다 — 잃으면 자식이 `--source-fd` 없이 떠서 곧바로 끝난다.
+    crate::capture_supervisor::CaptureChildSpec {
+        encoder_name: spec.encoder_name,
+        args: args.to_child_args(),
+        #[cfg(target_os = "linux")]
+        source_fd: spec.source_fd,
+    }
+}
+
+/// net 이 `CaptureStart.cursor = false` 를 실은 실행이면(원격 도입 설계서 §10-P — 제어 세션의 "원격 모양") 후보마다 끝에 `--no-cursor`
+/// 를 붙인다. `capture_spec_with_peak_boost` 와 같은 자리에서 같은 꼴로 건다. 읽히지 않는 인자(테스트 대역)는 그대로 둔다.
+pub(crate) fn capture_spec_with_video_cursor(spec: crate::capture_supervisor::CaptureChildSpec, cursor: bool) -> crate::capture_supervisor::CaptureChildSpec {
+    use crate::native_capture::{parse_native_capture_args, NATIVE_CAPTURE_ARG};
+    if cursor || spec.args.first().map(String::as_str) != Some(NATIVE_CAPTURE_ARG) {
+        return spec;
+    }
+    let Ok(mut args) = parse_native_capture_args(&spec.args[1..]) else { return spec };
+    args.no_cursor = true;
     // 물려줄 원본 연결(Wayland)은 그대로 넘긴다 — 잃으면 자식이 `--source-fd` 없이 떠서 곧바로 끝난다.
     crate::capture_supervisor::CaptureChildSpec {
         encoder_name: spec.encoder_name,
@@ -153,7 +171,7 @@ pub(crate) fn windows_capture_child_specs_for_source(source: &WindowsCaptureSour
     let rung_capture = quality_rung_capture(rung);
     let dxgi = NativeCaptureSource::Dxgi { adapter_index: source.adapter_index, output_index: source.output_index };
     let (width, height) = capture_frame_size(source.width, source.height, rung, viewer_box);
-    let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps, source_fd: None };
+    let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false };
     let (width, height) = software_encoder_frame_size(source.width, source.height, rung, viewer_box);
     let software = NativeCaptureArgs { encoder: NativeCaptureEncoder::OpenH264, width, height, fps: rung_capture.software_fps, ..hardware };
     vec![
@@ -172,7 +190,7 @@ pub(crate) fn x11_capture_child_spec(monitor: gpv_remote_core::pointer::DesktopP
     // 루트 창 좌표는 0 이상이다 — RandR 모니터는 루트 창 안에 있다.
     let source = NativeCaptureSource::X11 { left: monitor.left.max(0) as u32, top: monitor.top.max(0) as u32, width: monitor.width, height: monitor.height };
     let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None };
+    let args = NativeCaptureArgs { source, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false };
     crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args(), source_fd: None }
 }
 
@@ -191,7 +209,7 @@ pub(crate) fn pipewire_capture_child_spec(
     let rung_capture = quality_rung_capture(rung);
     let (width, height) = software_encoder_frame_size(stream_width, stream_height, rung, viewer_box);
     let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None };
+    let args = NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false };
     crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args(), source_fd: Some(source_fd) }
 }
 
@@ -203,7 +221,7 @@ pub(crate) fn macos_capture_child_spec(display_id: u32, pixel_width: u32, pixel_
     let rung_capture = quality_rung_capture(rung);
     let (width, height) = software_encoder_frame_size(pixel_width, pixel_height, rung, viewer_box);
     let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None };
+    let args = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false };
     crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args() }
 }
 
@@ -231,6 +249,8 @@ mod fake_tests {
         assert_eq!(spec.args.join(" "), "--capture --source test-pattern --encoder openh264 --size 1280x720 --fps 30 --max-kbps 4000");
         // 화면을 잡는 원본이 섞여 들어오면 e2e 가 개발자의 화면을 내보낸다
         assert!(!spec.args.iter().any(|arg| ["dxgi", "x11", "ddagrab", "gdigrab", "avfoundation", "x11grab"].iter().any(|grab| arg.contains(grab))), "{:?}", spec.args);
+        // 시험 무늬도 `--no-cursor` 를 받는다(무시한다)
+        assert_eq!(capture_spec_with_video_cursor(spec, false).args.join(" "), "--capture --source test-pattern --encoder openh264 --size 1280x720 --fps 30 --max-kbps 4000 --no-cursor");
     }
 
     #[test]
@@ -429,6 +449,28 @@ mod windows_tests {
         let other = crate::capture_supervisor::CaptureChildSpec { encoder_name: "stand-in", args: vec!["--sleep".into(), "5".into()] };
         assert_eq!(capture_spec_with_peak_boost(other, 0, true).args, ["--sleep", "5"]);
     }
+
+    #[test]
+    fn a_hidden_video_cursor_adds_no_cursor_to_every_candidate_after_the_boost() {
+        let specs = |cursor| {
+            windows_capture_child_specs_for_source(&UHD_ON_ADAPTER_0, 0, DEFAULT_BOX)
+                .into_iter()
+                .map(|spec| capture_spec_with_video_cursor(capture_spec_with_peak_boost(spec, 0, true), cursor))
+                .map(|spec| (spec.encoder_name, spec.args.join(" ")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            specs(false),
+            [
+                ("h264_mf", "--capture --source dxgi:0:0 --encoder mf-hw --size 3840x2160 --fps 60 --max-kbps 16000 --no-cursor".to_string()),
+                ("openh264", "--capture --source dxgi:0:0 --encoder openh264 --size 2560x1440 --fps 30 --max-kbps 16000 --no-cursor".to_string()),
+            ]
+        );
+        // 그리는 실행은 지금과 같은 인자다
+        assert!(specs(true).iter().all(|(_, line)| line.ends_with("--max-kbps 16000")), "{:?}", specs(true));
+        let stand_in = crate::capture_supervisor::CaptureChildSpec { encoder_name: "stand-in", args: vec!["--sleep".into(), "5".into()] };
+        assert_eq!(capture_spec_with_video_cursor(stand_in, false).args, ["--sleep", "5"]);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -517,5 +559,9 @@ mod x11_tests {
         let boosted = capture_spec_with_peak_boost(spec, 0, true);
         assert!(boosted.args.join(" ").ends_with("--max-kbps 16000"), "{:?}", boosted.args);
         assert!(boosted.source_fd.is_some());
+        // 영상 커서를 숨겨도 마찬가지다(PipeWire 자식은 `--no-cursor` 를 받고 무시한다)
+        let hidden = capture_spec_with_video_cursor(boosted, false);
+        assert!(hidden.args.join(" ").ends_with("--max-kbps 16000 --no-cursor"), "{:?}", hidden.args);
+        assert!(hidden.source_fd.is_some());
     }
 }

@@ -847,13 +847,23 @@ console.log("뷰어 창 — Displays 메시지 · 커서 모양");
 
   check("커서 모양: 모르는 값 · 저장된 것이 없으면 원격 모양", cursor.parseRemoteViewerCursorShape("x") === "remote" && cursor.parseRemoteViewerCursorShape(null) === "remote");
   check("커서 모양: 저장된 화살표 · 점은 그대로", cursor.parseRemoteViewerCursorShape("dot") === "dot" && cursor.parseRemoteViewerCursorShape("arrow") === "arrow");
-  check("화살표는 브라우저 기본 커서(빈 값)", cursor.remoteViewerCursorCss("arrow", "url(\"blob:x\") 1 1, auto") === "");
-  const dot = cursor.remoteViewerCursorCss("dot", null);
+  check("화살표는 브라우저 기본 커서(빈 값)", cursor.remoteViewerCursorCss("arrow", "url(\"blob:x\") 1 1, auto", false) === "");
+  const dot = cursor.remoteViewerCursorCss("dot", null, false);
   check("점은 data URL + 핫스팟 + 폴백", /^url\("data:image\/svg\+xml,[^"]+"\) \d+ \d+, crosshair$/.test(dot), dot);
-  check("원격 모양이 한 번도 안 왔으면 화살표(빈 값)", cursor.remoteViewerCursorCss("remote", null) === "");
+  check("원격 모양이 한 번도 안 왔으면 화살표(빈 값)", cursor.remoteViewerCursorCss("remote", null, false) === "");
   const remoteCss = cursor.remoteCursorCss("blob:http://tauri.localhost/0b6c", 3, 7);
   check("원격 모양은 blob URL + 핫스팟 + 기본 커서 폴백", remoteCss === 'url("blob:http://tauri.localhost/0b6c") 3 7, auto', remoteCss);
-  check("원격 모양이 오면 그 CSS", cursor.remoteViewerCursorCss("remote", remoteCss) === remoteCss);
+  check("원격 모양이 오면 그 CSS", cursor.remoteViewerCursorCss("remote", remoteCss, false) === remoteCss);
+  // 커서 2단계(remote-rustdesk-adoption-design.md §10-P): 원격 모양은 영상에 커서가 없다 — 원격 커서가 숨으면 포인터를 점으로
+  check("숨은 원격 커서: 원격 모양의 포인터는 점이 된다", cursor.remoteViewerCursorCss("remote", remoteCss, true) === dot);
+  check("숨은 원격 커서: 한 번도 모양이 안 왔어도 점", cursor.remoteViewerCursorCss("remote", null, true) === dot);
+  check("숨은 원격 커서: 화살표 · 점 선택은 그대로", cursor.remoteViewerCursorCss("arrow", remoteCss, true) === "" && cursor.remoteViewerCursorCss("dot", null, true) === dot);
+  check(
+    "영상 속 커서는 원격 모양에서만 뺀다",
+    cursor.remoteViewerWantsVideoCursor("remote") === false && cursor.remoteViewerWantsVideoCursor("arrow") === true && cursor.remoteViewerWantsVideoCursor("dot") === true,
+  );
+  const hiddenShape = video.parseRemoteViewerLinkMessage(jsonMessage({ type: "CursorShape", id: 9, hidden: true }));
+  check("숨음이 실린 CursorShape 를 버리지 않는다", hiddenShape.kind === "json" && hiddenShape.message.type === "CursorShape" && hiddenShape.message.hidden === true, JSON.stringify(hiddenShape));
 
   // 커서 모양 메시지: 창이 모르는 type 으로 버리지 않고, 화면 상태는 바꾸지 않는다
   const shapeMessage = video.parseRemoteViewerLinkMessage(jsonMessage({ type: "CursorShape", id: 7 }));
@@ -1006,10 +1016,19 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     const command = read("src-tauri/src/commands/remote.rs");
     check(
       "인계 묶음의 시도만 handover 로 접속한다",
-      /const handover = reconnectSeriesRef\.current\?\.handover === true;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover\)/.test(viewerSession),
+      /const handover = reconnectSeriesRef\.current\?\.handover === true;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover, videoCursor\)/.test(viewerSession),
     );
-    check("ipc 래퍼가 handover 를 remote_viewer_connect 에 싣는다", /callMutating<void>\("remote_viewer_connect", \{ sessionId, onMessage, handover \}\)/.test(ipcSource));
-    check("Rust 커맨드가 handover 를 받는다(없으면 일반 접속)", /pub fn remote_viewer_connect\([^)]*handover: Option<bool>\)/.test(command) && /handover == Some\(true\)/.test(command));
+    check("ipc 래퍼가 handover 를 remote_viewer_connect 에 싣는다", /callMutating<void>\("remote_viewer_connect", \{ sessionId, onMessage, handover, videoCursor \}\)/.test(ipcSource));
+    check("Rust 커맨드가 handover 를 받는다(없으면 일반 접속)", /pub fn remote_viewer_connect\([^)]*handover: Option<bool>[^)]*\)/.test(command) && /handover == Some\(true\)/.test(command));
+    // 커서 2단계(§10-P): 접속마다(자동 재접속 · 인계 재접속 포함) 지금 커서 선택이 실린다. 없으면 그린다(옛 창 · 빠진 인자)
+    check(
+      "접속은 지금 커서 선택으로 영상 속 커서를 청한다",
+      /const videoCursor = remoteViewerWantsVideoCursor\(cursorShapeRef\.current\);/.test(viewerSession),
+    );
+    check(
+      "Rust 커맨드는 video_cursor 가 false 일 때만 숨긴다",
+      /pub fn remote_viewer_connect\([^)]*video_cursor: Option<bool>\)/.test(command) && /video_cursor == Some\(false\)/.test(command),
+    );
   }
 
   const jsonMessage = (body) => new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(body))]);

@@ -375,9 +375,10 @@ pub fn remote_viewer_window_attach(webview: tauri::Webview, on_event: Channel<Re
 /// 옮겼다 · 창이 리로드됐다) 새로 걸지 않고 이 Channel 로 갈아 탄다. `webview` 는 부른 창이다(Tauri 가 넣는다 — 인자가 아니다):
 /// 그 창이 탭의 주인이어야 하고, 역압과 접속 뒤 정리가 그 창 몫의 Channel 큐를 본다.
 /// `handover` = 로그온 화면 세션의 인계 뒤 다시 거는 접속(뷰어 net 이 다이얼을 짧게 끊어 다시 건다) — 없으면 일반 접속이다.
+/// `video_cursor` = 영상에 커서를 그리기를 바라는가(원격 도입 설계서 §10-P — 창의 커서 선택이 "원격 모양"이면 false). 없으면 그린다.
 #[tauri::command(async)]
-pub fn remote_viewer_connect(webview: tauri::Webview, session_id: u64, on_message: Channel<Response>, handover: Option<bool>) -> Result<(), IpcError> {
-    viewer_net_connect(webview, session_id, on_message, handover == Some(true))
+pub fn remote_viewer_connect(webview: tauri::Webview, session_id: u64, on_message: Channel<Response>, handover: Option<bool>, video_cursor: Option<bool>) -> Result<(), IpcError> {
+    viewer_net_connect(webview, session_id, on_message, handover == Some(true), video_cursor == Some(false))
 }
 
 /// 상대 PC 로 보낼 내 입력 묶음. 창이 이미 걸렀지만 개수·모양을 다시 거른다 — 그 창의 스크립트는 믿지 않는다.
@@ -490,6 +491,13 @@ pub fn remote_viewer_lock_on_end(webview: tauri::Webview, session_id: u64, on: b
 #[tauri::command(async)]
 pub fn remote_viewer_set_display_mode(webview: tauri::Webview, session_id: u64, display_id: u32, width: u32, height: u32) -> Result<(), IpcError> {
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::SetDisplayMode { display_id, width, height })
+}
+
+/// 세션 도중 커서 선택을 바꿨다(원격 도입 설계서 §10-P) — `on` = 영상에 커서를 그린다. 제어 세션이 아니면 뷰어 net 이 보내지 않고 호스트
+/// net 도 버린다(보기 전용은 언제나 그린다). 호스트는 캡처를 새 값으로 다시 띄운다.
+#[tauri::command(async)]
+pub fn remote_viewer_video_cursor(webview: tauri::Webview, session_id: u64, on: bool) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::VideoCursor { on })
 }
 
 /// 그 탭의 접속만 끊는다(탭은 남는다 — 끊김 화면 · 다시 접속). 접속이 없어도 성공이다. 돌아온 시점에는 뷰어 net 이 사라져 있다 —

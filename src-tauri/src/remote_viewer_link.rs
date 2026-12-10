@@ -56,7 +56,7 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 20] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 21] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
@@ -72,6 +72,8 @@ pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 20] = [
     "remote_viewer_lock_on_end",
     // 그 탭이 연결한 원격 PC 모니터의 해상도를 바꾼다(§8-N) — 제어 세션만 지나간다(뷰어 net · 호스트 net 이 거른다)
     "remote_viewer_set_display_mode",
+    // 영상에 커서를 그릴지 바꾼다(§10-P) — 제어 세션만 지나간다(뷰어 net · 호스트 net 이 거른다)
+    "remote_viewer_video_cursor",
     "remote_viewer_disconnect",
     "remote_viewer_close_tab",
     "remote_viewer_move_tab_to_new_window",
@@ -688,6 +690,7 @@ fn start_viewer_net_session(
     target: &RemoteViewerTarget,
     to_window: Channel<Response>,
     handover: bool,
+    hide_video_cursor: bool,
 ) -> Result<ViewerNetSession, IpcError> {
     let app = webview.app_handle();
     let host = crate::commands::saved_remote_viewer_host(app, &target.host_id)?;
@@ -699,6 +702,7 @@ fn start_viewer_net_session(
         // macOS 키체인(M1c)이 붙기 전에는 세 OS 모두 뷰어 net 이 키 파일을 읽는다
         viewer_key: None,
         handover,
+        hide_video_cursor,
     };
     let net_exe = remote_binary_paths(app)?.net;
     let key_file = crate::commands::remote_viewer_key_file(app)?;
@@ -1182,7 +1186,7 @@ fn rebind_viewer_net_session(session: &ViewerNetSession, sink: ViewerWindowSink)
 ///
 /// 뷰어 창만, 그 탭의 주인 창만 부를 수 있다: 접속이 끝나면 **그 창 몫의 Tauri 큐를 버리는데**(다른 탭이 쓰지 않을 때), 그 창에 다른
 /// Channel(메인 창이라면 터미널 출력)이 있으면 그것들이 멎는다. 뷰어 창의 큰 Channel 메시지는 탭들의 접속 몫뿐이다(창 알림은 작다).
-pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_window: Channel<Response>, handover: bool) -> Result<(), IpcError> {
+pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_window: Channel<Response>, handover: bool, hide_video_cursor: bool) -> Result<(), IpcError> {
     let window = webview.label().to_string();
     if !is_remote_viewer_window_label(&window) {
         return Err(IpcError::new(ErrorCode::PermissionDenied, text_remote::remote_viewer_connect_wrong_window()));
@@ -1224,7 +1228,7 @@ pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_wi
                 return Err(cancelled());
             }
         }
-        start_viewer_net_session(&webview, session_id, connect_seq, &target, to_window, handover)
+        start_viewer_net_session(&webview, session_id, connect_seq, &target, to_window, handover, hide_video_cursor)
     })();
     // 띄우는 사이에 탭이 닫혔다 · 앱이 끝난다 — 볼 창이 없는 접속을 남기지 않는다. 읽기 스레드가 이미 끝을 봤다(뷰어 net 이 곧바로
     // 끝났다 · 창이 첫 메시지조차 받지 않았다)면 사유는 Channel 로 갔다
@@ -1593,7 +1597,7 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_twenty_viewer_commands() {
+    fn viewer_window_reaches_only_the_twenty_one_viewer_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
@@ -1614,6 +1618,7 @@ mod tests {
             "remote_viewer_save_snapshot",
             "remote_viewer_select_display",
             "remote_viewer_set_display_mode",
+            "remote_viewer_video_cursor",
             "remote_viewer_video_stats",
             "remote_viewer_window_attach",
         ];

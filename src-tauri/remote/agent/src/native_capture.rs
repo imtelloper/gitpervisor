@@ -21,6 +21,8 @@ pub const CAPTURE_EXIT_ENCODE_FAILED: i32 = 25;
 
 /// 이 모드를 고르는 첫 인자.
 pub(crate) const NATIVE_CAPTURE_ARG: &str = "--capture";
+/// 영상에 커서를 그리지 않는다(`NativeCaptureArgs::no_cursor`).
+const NATIVE_CAPTURE_NO_CURSOR_ARG: &str = "--no-cursor";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeCaptureSource {
@@ -67,6 +69,10 @@ pub(crate) struct NativeCaptureArgs {
     /// 물려받은 원본 연결의 fd 번호(`--source-fd` — `pipewire:` 원본의 PipeWire 연결). `to_child_args` 는 쓰지 않는다: 감독 루프가
     /// 띄울 때마다 새로 열어 끝에 붙인다.
     pub(crate) source_fd: Option<i32>,
+    /// 영상에 커서를 그리지 않는다(`--no-cursor`, 원격 도입 설계서 §10-P) — 모양 · 숨음 태그는 그대로 싣는다. 커서를 직접 그리지 않는
+    /// 원본(PipeWire · macOS · 시험 무늬)은 받고 무시한다. SYSTEM 캡처의 정규형 검사(`relay_capture_args_refusal`)가 이 필드 · 파서 ·
+    /// `to_child_args` 의 왕복을 보므로 셋을 같이 고친다.
+    pub(crate) no_cursor: bool,
 }
 
 impl NativeCaptureArgs {
@@ -80,7 +86,7 @@ impl NativeCaptureArgs {
             NativeCaptureSource::MacDisplay { display_id } => format!("macos:{display_id}"),
             NativeCaptureSource::PipeWire { node_id } => format!("pipewire:{node_id}"),
         };
-        [
+        let mut args: Vec<String> = [
             NATIVE_CAPTURE_ARG.to_string(),
             "--source".into(),
             source,
@@ -93,7 +99,12 @@ impl NativeCaptureArgs {
             "--max-kbps".into(),
             self.max_kbps.to_string(),
         ]
-        .into()
+        .into();
+        // 그리는 실행은 이 필드 전과 인자가 같다
+        if self.no_cursor {
+            args.push(NATIVE_CAPTURE_NO_CURSOR_ARG.into());
+        }
+        args
     }
 }
 
@@ -126,8 +137,16 @@ fn parse_native_capture_source(text: &str) -> Option<NativeCaptureSource> {
 /// `args` 는 `NATIVE_CAPTURE_ARG` 뒤의 인자. 모르는 인자 · 같은 인자 두 번 · 빠진 인자는 전부 거절한다.
 pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCaptureArgs, String> {
     let (mut source, mut encoder, mut size, mut fps, mut max_kbps, mut source_fd) = (None, None, None, None, None, None);
+    let mut no_cursor = false;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
+        // 값이 없는 유일한 인자
+        if flag == NATIVE_CAPTURE_NO_CURSOR_ARG {
+            if std::mem::replace(&mut no_cursor, true) {
+                return Err(format!("{flag} was given twice"));
+            }
+            continue;
+        }
         let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let invalid = || format!("{flag} {value:?} is not valid");
         let already = match flag.as_str() {
@@ -162,6 +181,7 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
         fps: fps.ok_or_else(|| missing("--fps"))?,
         max_kbps: max_kbps.ok_or_else(|| missing("--max-kbps"))?,
         source_fd,
+        no_cursor,
     })
 }
 
@@ -245,7 +265,8 @@ pub(crate) trait CaptureBgraSource {
     /// Err(code) = 그 종료 코드로 캡쳐를 끝낸다.
     fn next_frame(&mut self, wait_until: std::time::Instant) -> Result<Option<&[u8]>, i32>;
 
-    /// 마지막으로 내지 않은 커서 모양(input-1 1단계) — 바뀌었고 보일 때만 Some. 모양을 모르는 원본은 늘 None.
+    /// 마지막으로 내지 않은 커서 모양(input-1 1단계) — 바뀌었고 보일 때만 Some, 숨었으면 한 번 숨음 표지(`FlvCursorShape::hidden`, §10-P).
+    /// 모양을 모르는 원본은 늘 None.
     fn take_cursor_shape(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
         None
     }
@@ -636,7 +657,7 @@ mod tests {
     #[test]
     fn arguments_round_trip_through_the_child_command_line() {
         let requests = [
-            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None },
+            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false },
             NativeCaptureArgs {
                 source: NativeCaptureSource::Dxgi { adapter_index: 1, output_index: 2 },
                 encoder: NativeCaptureEncoder::MfHardware,
@@ -645,6 +666,7 @@ mod tests {
                 fps: 60,
                 max_kbps: 8000,
                 source_fd: None,
+                no_cursor: false,
             },
             NativeCaptureArgs {
                 source: NativeCaptureSource::X11 { left: 1920, top: 0, width: 2560, height: 1440 },
@@ -654,9 +676,10 @@ mod tests {
                 fps: 15,
                 max_kbps: 1500,
                 source_fd: None,
+                no_cursor: true,
             },
-            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::OpenH264, width: 2560, height: 1662, fps: 30, max_kbps: 8000, source_fd: None },
-            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::OpenH264, width: 1600, height: 900, fps: 30, max_kbps: 8000, source_fd: None },
+            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::OpenH264, width: 2560, height: 1662, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false },
+            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::OpenH264, width: 1600, height: 900, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false },
         ];
         for request in requests {
             let line = request.to_child_args();
@@ -668,6 +691,9 @@ mod tests {
             "--capture --source dxgi:1:2 --encoder mf-hw --size 2560x1080 --fps 60 --max-kbps 8000"
         );
         assert_eq!(requests[2].to_child_args()[2], "x11:1920,0,2560x1440");
+        // 커서를 그리지 않는 실행(§10-P)만 끝에 값 없는 인자가 붙는다 — 어디에 와도 읽는다
+        assert_eq!(requests[2].to_child_args().last().map(String::as_str), Some("--no-cursor"));
+        assert_eq!(parse_native_capture_args(&args("--no-cursor --source test-pattern --encoder openh264 --size 1280x720 --fps 30 --max-kbps 4000")), Ok(NativeCaptureArgs { no_cursor: true, ..requests[0] }));
         assert_eq!(requests[3].to_child_args()[2], "macos:69734662");
         assert_eq!(requests[4].to_child_args()[2], "pipewire:63");
         // 순서는 상관없다
@@ -691,6 +717,7 @@ mod tests {
         assert_eq!(refused(&[line_with("", ""), args("--verbose 1")].concat()), "unknown argument: --verbose");
         assert_eq!(refused(&[line_with("", ""), args("--fps")].concat()), "--fps needs a value");
         assert_eq!(refused(&[line_with("", ""), args("--source-fd 5 --source-fd 6")].concat()), "--source-fd was given twice");
+        assert_eq!(refused(&[line_with("", ""), args("--no-cursor --no-cursor")].concat()), "--no-cursor was given twice");
         // 0 · 1 · 2 는 표준 입출력이다 — 그것을 PipeWire 연결로 읽으면 프레임 스트림이 깨진다
         for fd in ["2", "-1", "x"] {
             assert_eq!(refused(&[line_with("", ""), args(&format!("--source-fd {fd}"))].concat()), format!("--source-fd {fd:?} is not valid"));
@@ -771,7 +798,7 @@ mod tests {
         use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
         const FPS: u32 = 30;
         let (width, height) = (640, 360);
-        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: FPS, max_kbps: 1500, source_fd: None };
+        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: FPS, max_kbps: 1500, source_fd: None, no_cursor: false };
         let mut source = crate::capture_test_pattern::TestPatternSource::new(width, height);
         let mut pipe = ClosingPipe { written: Vec::new(), writes_left: 10 };
         let started = Instant::now();

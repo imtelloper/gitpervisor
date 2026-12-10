@@ -382,7 +382,7 @@ impl ViewerNetUnderTest {
     /// `max_size` = `Start` 의 `maxWidth`/`maxHeight` — 뷰어 net 이 `Hello` 에 싣고, 그것을 넘는 스트림에서 끊는다.
     fn connect_declaring(key_file: &Path, host_address: &str, want: RemotePermission, (max_width, max_height): (u32, u32)) -> Self {
         let mut viewer = Self { net: RemoteNetUnderTest::start("viewer", os_args(&[&"--viewer", &"--key-file", &key_file, &"--dev-insecure-relay"])) };
-        viewer.send(&GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width, max_height, viewer_key: None, handover: false });
+        viewer.send(&GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width, max_height, viewer_key: None, handover: false, hide_video_cursor: false });
         viewer
     }
 

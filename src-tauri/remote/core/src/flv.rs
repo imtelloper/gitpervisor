@@ -64,6 +64,15 @@ impl FlvCursorShape {
     pub fn is_invisible(&self) -> bool {
         self.rgba.chunks_exact(4).all(|pixel| pixel[3] == 0)
     }
+
+    /// 커서가 숨었다는 표지(원격 도입 설계서 §10-P) — 폭 · 높이 0, 픽셀 없음. `fits` 는 거짓이라 모양으로는 쓰이지 않는다.
+    pub fn hidden() -> Self {
+        Self { width: 0, height: 0, hot_x: 0, hot_y: 0, rgba: Vec::new() }
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        *self == Self::hidden()
+    }
 }
 
 impl std::fmt::Debug for FlvCursorShape {
@@ -198,9 +207,10 @@ fn flv_tag(tag_type: u8, ts_ms: u32, data: &[u8]) -> Vec<u8> {
     tag
 }
 
-/// 커서 모양을 싣는 script 태그. 모양이 `cursor_shape_fits` 를 지키지 않으면 None — 쓰지 않는다.
+/// 커서 모양을 싣는 script 태그. 모양이 `cursor_shape_fits` 를 지키지 않으면 None — 쓰지 않는다. 숨음 표지(`FlvCursorShape::hidden`)는
+/// 폭 · 높이 0 에 픽셀 없이 쓴다.
 pub fn flv_cursor_shape_tag(shape: &FlvCursorShape, ts_ms: u32) -> Option<Vec<u8>> {
-    if !shape.fits() {
+    if !shape.fits() && !shape.is_hidden() {
         return None;
     }
     let mut data = Vec::with_capacity(FLV_CURSOR_SHAPE_HEAD_BYTES + shape.rgba.len());
@@ -219,7 +229,7 @@ fn flv_cursor_shape_from_script(data: &[u8]) -> Option<FlvCursorShape> {
     }
     let field = |index: usize| u16::from_le_bytes([head[4 + index * 2], head[5 + index * 2]]);
     let shape = FlvCursorShape { width: field(0), height: field(1), hot_x: field(2), hot_y: field(3), rgba: data[FLV_CURSOR_SHAPE_HEAD_BYTES..].to_vec() };
-    shape.fits().then_some(shape)
+    (shape.fits() || shape.is_hidden()).then_some(shape)
 }
 
 /// avcC 를 싣는 첫 영상 태그. ts 는 0.
@@ -447,6 +457,22 @@ pub(crate) mod tests {
         parser.feed(&flv_avc_frame_tag(false, 9, &[0, 0, 0, 1, 0x41]));
         assert!(parser.next_item() == Ok(Some(FlvVideoItem::CursorShape(shape))));
         assert!(matches!(parser.next_item(), Ok(Some(FlvVideoItem::Frame { ts_ms: 9, .. }))));
+    }
+
+    #[test]
+    fn the_hidden_cursor_marker_parses_back_and_a_zero_size_tag_with_pixels_does_not() {
+        let hidden = FlvCursorShape::hidden();
+        assert!(hidden.is_hidden() && !hidden.fits());
+        let mut parser = FlvVideoParser::new();
+        parser.feed(&flv_file_header());
+        parser.feed(&flv_cursor_shape_tag(&hidden, 0).unwrap());
+        assert!(parser.next_item() == Ok(Some(FlvVideoItem::CursorShape(FlvCursorShape::hidden()))));
+        // 0×0 인데 픽셀이 붙었거나 핫스폿이 있으면 숨음 표지가 아니다 — 버린다
+        assert!(flv_cursor_shape_tag(&FlvCursorShape { rgba: vec![0; 4], ..FlvCursorShape::hidden() }, 0).is_none());
+        let mut with_pixels = flv_cursor_shape_tag(&hidden, 0).unwrap()[FLV_TAG_HEADER_BYTES..][..FLV_CURSOR_SHAPE_HEAD_BYTES].to_vec();
+        with_pixels.extend_from_slice(&[0, 0, 0, 0]);
+        parser.feed(&script_tag(&with_pixels));
+        assert_eq!(parser.next_item(), Ok(None));
     }
 
     #[test]

@@ -1969,6 +1969,14 @@ mod tests {
     #[test]
     fn the_relay_starts_only_canonical_capture_mode_arguments() {
         assert_eq!(relay_capture_args_refusal(&canonical_capture_args()), None);
+        // 영상에 커서를 그리지 않는 실행(§10-P)의 정규형도 받는다 — 빠지면 UAC · 잠금 화면 · 로그온 화면의 캡처가 말없이 거절된다
+        let mut no_cursor = canonical_capture_args();
+        no_cursor.push("--no-cursor".to_string());
+        assert_eq!(relay_capture_args_refusal(&no_cursor), None);
+        // 같은 인자라도 자리가 정규형과 다르면 받지 않는다
+        let mut no_cursor_first = canonical_capture_args();
+        no_cursor_first.insert(1, "--no-cursor".to_string());
+        assert_eq!(relay_capture_args_refusal(&no_cursor_first).as_deref(), Some("the capture arguments are not in their canonical form"));
         // 이 실행 파일의 다른 모드는 띄우지 않는다
         let mut other_mode = canonical_capture_args();
         other_mode[0] = AGENT_INPUT_RELAY_LAUNCHER_ARG.to_string();

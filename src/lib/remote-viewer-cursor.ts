@@ -28,18 +28,29 @@ export function parseRemoteViewerCursorShape(raw: unknown): RemoteViewerCursorSh
 const REMOTE_VIEWER_DOT_SVG =
   "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><circle cx='5' cy='5' r='3.5' fill='black' stroke='white' stroke-width='1.2'/></svg>";
 
+const REMOTE_VIEWER_DOT_CSS = `url("data:image/svg+xml,${encodeURIComponent(REMOTE_VIEWER_DOT_SVG)}") 5 5, crosshair`;
+
+/**
+ * 영상 속 커서가 필요한가(원격 도입 설계서 §10-P) — "원격 모양"이면 내 포인터가 곧 원격 커서라 그리지 않는다. 화살표 · 점에서는 영상
+ * 속 커서가 원격 모양을 알려 주는 유일한 길이다. 보기 전용 세션은 이 값과 상관없이 그린다(뷰어 net · 호스트가 거른다).
+ */
+export function remoteViewerWantsVideoCursor(shape: RemoteViewerCursorShape): boolean {
+  return shape !== "remote";
+}
+
 /**
  * canvas 의 `style.cursor` 값 — 화살표는 빈 문자열(브라우저 기본)이다. data: URL 이 안 먹으면 십자로 대신한다.
  * `remoteCss` = 호스트가 보낸 지금 모양의 CSS(`remoteCursorCss`) — 한 번도 안 왔으면 null 이고 화살표로 둔다.
+ * `remoteHidden` = 원격 커서가 숨었다(`CursorShape.hidden`) — "원격 모양"은 영상에 커서가 없어 포인터마저 사라지면 조작할 수 없으니 점으로.
  */
-export function remoteViewerCursorCss(shape: RemoteViewerCursorShape, remoteCss: string | null): string {
+export function remoteViewerCursorCss(shape: RemoteViewerCursorShape, remoteCss: string | null, remoteHidden: boolean): string {
   switch (shape) {
     case "remote":
-      return remoteCss ?? "";
+      return remoteHidden ? REMOTE_VIEWER_DOT_CSS : (remoteCss ?? "");
     case "arrow":
       return "";
     case "dot":
-      return `url("data:image/svg+xml,${encodeURIComponent(REMOTE_VIEWER_DOT_SVG)}") 5 5, crosshair`;
+      return REMOTE_VIEWER_DOT_CSS;
     default: {
       const unreachable: never = shape;
       return unreachable;

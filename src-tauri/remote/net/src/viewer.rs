@@ -189,13 +189,14 @@ enum ViewerHostMessageAction {
     /// 호스트가 제어 세션을 보기 전용으로 낮췄다(session-7).
     LowerToView,
     /// 호스트 커서 모양을 창에 넘긴다 — 제어 세션 · 검사를 지난 픽셀만(`route_host_cursor_shape`).
-    ShowCursorShape { id: u32, image: Option<RemoteCursorImage> },
+    /// `hidden` = 원격 커서가 숨었다(§10-P) — 이때 `image` 는 없다.
+    ShowCursorShape { id: u32, image: Option<RemoteCursorImage>, hidden: bool },
     Ignore,
 }
 
 /// 호스트의 `CursorShape` — 알림과 따로 센다(`VIEWER_HOST_CURSOR_SHAPES_PER_WINDOW_MAX`). 뷰어 창에 닿는 픽셀은 호스트가 보낸 것이라
 /// 크기 · 핫스팟 · 길이 · base64 가 하나라도 틀리면 넘기지 않는다. 제어 세션에서만 받는다(보기 전용은 뷰어 포인터를 쓰지 않는다).
-fn route_host_cursor_shape(granted: Option<RemotePermission>, id: u32, image: Option<RemoteCursorImage>, to_gui: &mut HostTimedGuiMessageWindow, now_ms: u64) -> ViewerHostMessageAction {
+fn route_host_cursor_shape(granted: Option<RemotePermission>, id: u32, image: Option<RemoteCursorImage>, hidden: bool, to_gui: &mut HostTimedGuiMessageWindow, now_ms: u64) -> ViewerHostMessageAction {
     use ViewerHostMessageAction as Action;
     if granted != Some(RemotePermission::Control) {
         return Action::Ignore;
@@ -204,10 +205,14 @@ fn route_host_cursor_shape(granted: Option<RemotePermission>, id: u32, image: Op
     if !to_gui.admit(now_ms) {
         return Action::End(RemoteViewerDisconnectReason::ProtocolViolation);
     }
+    // 숨음에 픽셀이 붙어 와도 창에는 넘기지 않는다 — 숨음과 모양을 함께 받는 창이 없게
+    if hidden {
+        return Action::ShowCursorShape { id, image: None, hidden: true };
+    }
     if image.as_ref().is_some_and(|image| image.rgba_bytes().is_none()) {
         return Action::Ignore;
     }
-    Action::ShowCursorShape { id, image }
+    Action::ShowCursorShape { id, image, hidden: false }
 }
 
 /// 호스트는 믿지 않는다 — 승인 전이든 세션 중이든 호스트의 제어 메시지는 이 함수를 지난다. `granted` = `HelloAck` 가 알린 권한(받기 전이면 None).
@@ -514,6 +519,7 @@ struct ViewerStart {
     max_height: u32,
     viewer_key: Option<Redacted<String>>,
     handover: bool,
+    hide_video_cursor: bool,
 }
 
 /// 인계 재접속에서 `redials` 번 다시 건 다이얼을 언제 버릴지(그 다이얼을 건 때부터 ms). None = 전체 기한까지 둔다 — 핸드셰이크에
@@ -649,8 +655,10 @@ async fn viewer_session_on_connection(
     if let Err(e) = control_tx.set_priority(1) {
         eprintln!("remote-net: control stream priority could not be set: {e}");
     }
-    // 파일 기능은 늘 청한다 — 되는지는 호스트가 권한으로 정한다(HelloAck.files)
-    let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true };
+    // 파일 기능은 늘 청한다 — 되는지는 호스트가 권한으로 정한다(HelloAck.files). 영상 커서 숨김은 제어를 청할 때만 싣는다(§10-P —
+    // 보기 전용은 뷰어 포인터를 쓰지 않는다. 호스트도 제어 권한이 난 세션에서만 따른다)
+    let hide_video_cursor = start.hide_video_cursor && start.want == RemotePermission::Control;
+    let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true, hide_video_cursor };
     if write_control_message(&mut control_tx, &hello).await.is_err() {
         return lost_reason(false);
     }
@@ -696,7 +704,7 @@ async fn viewer_session_on_connection(
                 }
                 let is_cursor_shape = matches!(message, HostToViewerMessage::CursorShape { .. });
                 let action = match message {
-                    HostToViewerMessage::CursorShape { id, image } => route_host_cursor_shape(granted, id, image, &mut host_cursor_shapes, now_ms),
+                    HostToViewerMessage::CursorShape { id, image, hidden } => route_host_cursor_shape(granted, id, image, hidden, &mut host_cursor_shapes, now_ms),
                     message => route_host_message(granted, message, &mut host_timed_gui_messages, now_ms),
                 };
                 match action {
@@ -744,7 +752,7 @@ async fn viewer_session_on_connection(
                         conn_log.stage("downgraded", "permission=view");
                         (Ok(()), sink.message(&ViewerNetToGuiMessage::PermissionChanged { permission: RemotePermission::View }).await)
                     }
-                    ViewerHostMessageAction::ShowCursorShape { id, image } => (Ok(()), sink.message(&ViewerNetToGuiMessage::CursorShape { id, image }).await),
+                    ViewerHostMessageAction::ShowCursorShape { id, image, hidden } => (Ok(()), sink.message(&ViewerNetToGuiMessage::CursorShape { id, image, hidden }).await),
                     ViewerHostMessageAction::Ignore => (Ok(()), Ok(())),
                 }
             },
@@ -786,6 +794,8 @@ async fn viewer_session_on_connection(
                     Some(GuiToViewerNetMessage::SetDisplayMode { display_id, width, height }) if granted == Some(RemotePermission::Control) => {
                         write_control_message(&mut control_tx, &ViewerToHostMessage::SetDisplayMode { display_id, width, height }).await
                     }
+                    // 커서 선택 바꾸기(§10-P)도 제어 세션만 — 보기 전용 세션은 언제나 영상에 그린다(호스트도 버린다)
+                    Some(GuiToViewerNetMessage::VideoCursor { on }) if granted == Some(RemotePermission::Control) => write_control_message(&mut control_tx, &ViewerToHostMessage::VideoCursor { on }).await,
                     // 파일 요청 — 이 세션에서 파일이 안 되면 `filesNotAllowed` 로 답한다. 답 · 진행 · 끝은 파일 쪽이 GUI 로 직접 보낸다
                     Some(GuiToViewerNetMessage::FileRpc { id, request }) => {
                         files.rpc(id, request).await;
@@ -820,7 +830,8 @@ async fn viewer_session_on_connection(
                         | GuiToViewerNetMessage::ClipboardText { .. }
                         | GuiToViewerNetMessage::LockHost
                         | GuiToViewerNetMessage::LockOnEnd { .. }
-                        | GuiToViewerNetMessage::SetDisplayMode { .. },
+                        | GuiToViewerNetMessage::SetDisplayMode { .. }
+                        | GuiToViewerNetMessage::VideoCursor { .. },
                     ) => Ok(()),
                 };
                 (to_host, Ok(()))
@@ -922,7 +933,9 @@ where
     let exit_code = 'session: {
         let start = loop {
             match gui_messages.recv().await {
-                Some(GuiToViewerNetMessage::Start { host, want, max_width, max_height, viewer_key, handover }) => break ViewerStart { host, want, max_width, max_height, viewer_key, handover },
+                Some(GuiToViewerNetMessage::Start { host, want, max_width, max_height, viewer_key, handover, hide_video_cursor }) => {
+                    break ViewerStart { host, want, max_width, max_height, viewer_key, handover, hide_video_cursor };
+                }
                 None | Some(GuiToViewerNetMessage::Stop) => break 'session REMOTE_NET_EXIT_OK,
                 // Start 전에는 할 일이 없다
                 Some(_) => {}
@@ -1125,22 +1138,25 @@ mod tests {
         use ViewerHostMessageAction as Action;
         let good = RemoteCursorImage::from_rgba(1, 1, 0, 0, &[0, 0, 0, 255]).unwrap();
         let control = Some(RemotePermission::Control);
-        let mut shapes = HostTimedGuiMessageWindow::new(3);
+        let mut shapes = HostTimedGuiMessageWindow::new(4);
         // 연결 전 · 보기 전용 세션은 버린다 — 건수에도 치지 않는다
-        assert_eq!(route_host_cursor_shape(None, 1, Some(good.clone()), &mut shapes, 0), Action::Ignore);
-        assert_eq!(route_host_cursor_shape(Some(RemotePermission::View), 1, Some(good.clone()), &mut shapes, 0), Action::Ignore);
-        assert_eq!(route_host_cursor_shape(control, 1, Some(good.clone()), &mut shapes, 0), Action::ShowCursorShape { id: 1, image: Some(good.clone()) });
-        assert_eq!(route_host_cursor_shape(control, 1, None, &mut shapes, 0), Action::ShowCursorShape { id: 1, image: None });
+        assert_eq!(route_host_cursor_shape(None, 1, Some(good.clone()), false, &mut shapes, 0), Action::Ignore);
+        assert_eq!(route_host_cursor_shape(Some(RemotePermission::View), 1, Some(good.clone()), false, &mut shapes, 0), Action::Ignore);
+        assert_eq!(route_host_cursor_shape(Some(RemotePermission::View), 1, None, true, &mut shapes, 0), Action::Ignore);
+        assert_eq!(route_host_cursor_shape(control, 1, Some(good.clone()), false, &mut shapes, 0), Action::ShowCursorShape { id: 1, image: Some(good.clone()), hidden: false });
+        assert_eq!(route_host_cursor_shape(control, 1, None, false, &mut shapes, 0), Action::ShowCursorShape { id: 1, image: None, hidden: false });
+        // 숨음(§10-P)은 픽셀 없이만 넘긴다 — 붙어 와도 버린다
+        assert_eq!(route_host_cursor_shape(control, 4, Some(good.clone()), true, &mut shapes, 0), Action::ShowCursorShape { id: 4, image: None, hidden: true });
         // 길이가 틀린 픽셀은 창에 넘기지 않는다 — 그래도 건수에는 친다
         let lying = RemoteCursorImage { w: 2, ..good.clone() };
-        assert_eq!(route_host_cursor_shape(control, 2, Some(lying), &mut shapes, 0), Action::Ignore);
-        assert_eq!(route_host_cursor_shape(control, 3, Some(good.clone()), &mut shapes, 0), Action::End(RemoteViewerDisconnectReason::ProtocolViolation));
+        assert_eq!(route_host_cursor_shape(control, 2, Some(lying), false, &mut shapes, 0), Action::Ignore);
+        assert_eq!(route_host_cursor_shape(control, 3, Some(good.clone()), false, &mut shapes, 0), Action::End(RemoteViewerDisconnectReason::ProtocolViolation));
         // 알림의 건수와는 따로다: 모양이 창을 채워도 알림은 지나간다
         let mut notices = HostTimedGuiMessageWindow::new(1);
         let notice = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: None });
         assert!(matches!(route_host_message(control, notice, &mut notices, 0), Action::ShowNotice(_)));
         // 모양이 공용 경로로 잘못 들어와도 창으로 가지 않는다
-        assert_eq!(route_host_message(control, HostToViewerMessage::CursorShape { id: 1, image: None }, &mut notices, 0), Action::Ignore);
+        assert_eq!(route_host_message(control, HostToViewerMessage::CursorShape { id: 1, image: None, hidden: false }, &mut notices, 0), Action::Ignore);
     }
 
     #[test]

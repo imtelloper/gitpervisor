@@ -3673,10 +3673,11 @@ export const ipc = {
   // Channel 은 **호출마다 새로** 만든다(다시 접속도) — 같은 Channel 을 두 번 넘기면 메시지가 조용히 영구 정지한다(CLAUDE.md).
   // 메시지 하나 = [u8 종류][본문]. 푸는 곳은 lib/remote-video-decoder.ts 의 parseRemoteViewerLinkMessage.
   // `handover` = 로그온 화면 세션의 인계 뒤 다시 거는 접속 — 뷰어 net 이 다이얼을 짧게 끊어 다시 건다(remote-viewer-handover-reconnect.ts).
-  remoteViewerConnect: (sessionId: number, onLinkMessage: (message: ArrayBuffer) => void, handover: boolean) => {
+  // `videoCursor` = 영상에 커서를 그리기를 바라는가(§10-P, `remoteViewerWantsVideoCursor`) — 제어를 청하는 접속에만 실린다.
+  remoteViewerConnect: (sessionId: number, onLinkMessage: (message: ArrayBuffer) => void, handover: boolean, videoCursor: boolean) => {
     const onMessage = new Channel<ArrayBuffer>();
     onMessage.onmessage = onLinkMessage;
-    return callMutating<void>("remote_viewer_connect", { sessionId, onMessage, handover });
+    return callMutating<void>("remote_viewer_connect", { sessionId, onMessage, handover, videoCursor });
   },
   // 초당 수십 회 경로다 — call(같은 인자를 합치고 재시도한다)도 callMutating(호출마다 180초 타이머를 남긴다)도 쓰지 않는다.
   remoteViewerInput: (sessionId: number, events: RemoteInputEvent[]) =>
@@ -3717,6 +3718,8 @@ export const ipc = {
   /** 원격 PC 모니터의 해상도를 바꾼다(§8-N) — 제어 세션만 지나가고, 못 바꾸면 `displayModeFailed` 알림이 온다. 세션이 끝나면 되돌아간다. */
   remoteViewerSetDisplayMode: (sessionId: number, displayId: number, width: number, height: number) =>
     callMutating<void>("remote_viewer_set_display_mode", { sessionId, displayId, width, height }),
+  /** 세션 도중 커서 선택을 바꿨다(§10-P) — `on` = 영상에 커서를 그린다. 제어 세션만 지나가고, 원격 PC 가 캡처를 다시 띄운다. */
+  remoteViewerVideoCursor: (sessionId: number, on: boolean) => callMutating<void>("remote_viewer_video_cursor", { sessionId, on }),
   // 그 탭의 접속만 끊는다(탭은 남는다). 접속이 없어도 오류가 아니다(이미 끊긴 뒤의 정리 호출).
   remoteViewerDisconnect: (sessionId: number) => callMutating<void>("remote_viewer_disconnect", { sessionId }),
   // 탭 닫기 = 그 접속 끊기.
@@ -4378,8 +4381,9 @@ export type ViewerNetToGuiMessage =
   /**
    * 원격 커서 모양(제어 세션만) — `id` = 내용 해시, `image` 는 그 세션에서 처음 오는 id 에만 있다(창이 id 로 캐시한다).
    * 뷰어 net 이 크기 · 핫스팟 · 길이 · base64 를 검사한 뒤지만 창도 다시 본다(`decodeRemoteCursorImage`).
+   * `hidden` = 원격 커서가 숨었다(§10-P) — 이때 `image` 는 없다. 다음 모양이 오면 다시 보인다.
    */
-  | { type: "CursorShape"; id: number; image?: RemoteCursorImage };
+  | { type: "CursorShape"; id: number; image?: RemoteCursorImage; hidden?: boolean };
 
 /** Rust `RemoteCursorImage` — RGBA(곱하지 않은 알파)를 base64 로, 128×128 까지. */
 export interface RemoteCursorImage {

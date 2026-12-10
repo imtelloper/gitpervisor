@@ -480,6 +480,8 @@ pub enum HostViewerMessageAction {
     /// 뷰어가 고른 해상도(원격 도입 설계서 §8-N) — 제어 세션의 것. 3초 간격 · 목록에 있는 번호인지는 세션 루프가, 그 모니터의 모드
     /// 목록에 있는 값인지는 도우미가 본다.
     SetDisplayMode { display_id: u32, width: u32, height: u32 },
+    /// 뷰어가 바꾼 커서 선택(원격 도입 설계서 §10-P) — 제어 세션의 것. `on` = 영상에 커서를 그린다.
+    VideoCursor { on: bool },
 }
 
 /// 뷰어의 해상도 바꾸기를 따르는 최소 간격 — 모니터가 깜빡이며 모드를 오가는 것을 뷰어가 폭주시키지 못하게.
@@ -585,6 +587,8 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
         ViewerToHostMessage::LockOnEnd { on } if may_control => HostViewerMessageAction::LockOnEnd { on },
         // 해상도도 같다 — 낮춘 세션은 바꾸지 못한다(이미 바꾼 것은 세션이 끝날 때 도우미가 되돌린다)
         ViewerToHostMessage::SetDisplayMode { display_id, width, height } if may_control => HostViewerMessageAction::SetDisplayMode { display_id, width, height },
+        // 보기 전용 세션(낮춘 세션 포함)은 뷰어 포인터를 쓰지 않으니 영상의 커서가 유일한 커서다 — 숨기지 못한다
+        ViewerToHostMessage::VideoCursor { on } if may_control => HostViewerMessageAction::VideoCursor { on },
         // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 보기 전용 세션의 잠그기 · 모르는 type
         _ => HostViewerMessageAction::Ignore,
     }
@@ -597,6 +601,12 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
 /// 그 net 은 SYSTEM 이 쥔 서비스 아래에서 돈다.
 pub fn host_session_allows_files(permission: RemotePermission, viewer_wants_files: bool, logon_screen: bool) -> bool {
     permission == RemotePermission::Control && viewer_wants_files && !logon_screen
+}
+
+/// 이 세션의 영상에 커서를 그리는가(원격 도입 설계서 §10-P) — 제어 세션의 뷰어가 숨김을 청했을 때만 그리지 않는다. 보기 전용 세션은
+/// 뷰어 포인터를 쓰지 않으니 영상의 커서가 유일한 커서다 — 이 판정이 깨지면 보기 전용 화면에서 커서만 말없이 사라진다.
+pub fn host_session_draws_video_cursor(permission: RemotePermission, viewer_hides: bool) -> bool {
+    permission != RemotePermission::Control || !viewer_hides
 }
 
 /// 도우미가 보낸 호스트 클립보드 텍스트를 뷰어에 넘길 것인가(§7.7) — 제어 세션이고 상한 안일 때만. 도우미도 같은 것을 보지만
@@ -1284,6 +1294,23 @@ mod tests {
         assert!(host_display_mode_request_due(None, 0));
         assert!(!host_display_mode_request_due(Some(1_000), 1_000 + HOST_DISPLAY_MODE_MIN_INTERVAL_MS - 1));
         assert!(host_display_mode_request_due(Some(1_000), 1_000 + HOST_DISPLAY_MODE_MIN_INTERVAL_MS));
+    }
+
+    #[test]
+    fn only_a_control_session_can_hide_the_cursor_in_the_video() {
+        let mut rate = HostInputRateWindow::default();
+        let control = HostConnectionStage::InSession { permission: RemotePermission::Control };
+        for on in [false, true] {
+            assert_eq!(route_viewer_message(control, ViewerToHostMessage::VideoCursor { on }, &mut rate, T0), HostViewerMessageAction::VideoCursor { on });
+        }
+        // 보기 전용 세션(낮춘 세션은 이 단계로 온다) · 승인 전에는 버린다
+        for stage in [HostConnectionStage::InSession { permission: RemotePermission::View }, HostConnectionStage::AwaitingApproval] {
+            assert_eq!(route_viewer_message(stage, ViewerToHostMessage::VideoCursor { on: false }, &mut rate, T0), HostViewerMessageAction::Ignore);
+        }
+        assert!(!host_session_draws_video_cursor(RemotePermission::Control, true));
+        assert!(host_session_draws_video_cursor(RemotePermission::Control, false));
+        assert!(host_session_draws_video_cursor(RemotePermission::View, true), "a view-only session always draws the cursor");
+        assert!(host_session_draws_video_cursor(RemotePermission::View, false));
     }
 
     #[test]

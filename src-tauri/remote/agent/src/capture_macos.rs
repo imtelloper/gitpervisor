@@ -221,7 +221,7 @@ mod tests {
     fn the_main_display_is_grabbed_as_bgra_and_scaled_to_the_request() {
         use crate::native_capture::{NativeCaptureEncoder, NativeCaptureSource};
         let main = unsafe { CGMainDisplayID() };
-        let request = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: main }, encoder: NativeCaptureEncoder::OpenH264, width: 640, height: 400, fps: 15, max_kbps: 1500, source_fd: None };
+        let request = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: main }, encoder: NativeCaptureEncoder::OpenH264, width: 640, height: 400, fps: 15, max_kbps: 1500, source_fd: None, no_cursor: false };
         let mut source = MacCaptureSource::open(main, &request).expect("the main display did not open");
         let started = Instant::now();
         let frame = source.next_frame(Instant::now()).unwrap().expect("the first frame is always sent").len();

@@ -302,8 +302,13 @@ impl ViewerGui {
 
     /// `handover` = 로그온 화면 인계 뒤의 다시 걸기(`Start.handover`).
     async fn connect_handover(key_file: &Path, host_address: &str, want: RemotePermission, handover: bool) -> Self {
+        Self::connect_with(key_file, host_address, want, handover, false).await
+    }
+
+    /// `hide_video_cursor` = 창의 커서 선택이 "원격 모양"이다(`Start.hide_video_cursor`, 원격 도입 설계서 §10-P).
+    async fn connect_with(key_file: &Path, host_address: &str, want: RemotePermission, handover: bool, hide_video_cursor: bool) -> Self {
         let mut viewer = Self::start(key_file).await;
-        viewer.send(GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width: 3840, max_height: 2160, viewer_key: None, handover }).await;
+        viewer.send(GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width: 3840, max_height: 2160, viewer_key: None, handover, hide_video_cursor }).await;
         assert!(viewer.next_state().await == RemoteViewerLinkState::Connecting);
         viewer
     }
@@ -450,7 +455,12 @@ impl PairedHost {
     }
 
     /// `agent_can_lock` = 도우미가 세션 시작에 "잠글 수 있다"(`LockSupport`)고 알린다 — 뷰어의 `Connected.can_lock` 은 제어 세션일 때만 선다.
-    async fn session_comes_up_locking(&mut self, mut viewer: ViewerGui, auto_approved: bool, agent_can_lock: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
+    async fn session_comes_up_locking(&mut self, viewer: ViewerGui, auto_approved: bool, agent_can_lock: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
+        self.session_comes_up_capturing(viewer, auto_approved, agent_can_lock, true).await
+    }
+
+    /// `video_cursor` = 첫 `CaptureStart.cursor` 로 기대하는 값(§10-P — 제어 세션의 뷰어가 숨김을 청했으면 false).
+    async fn session_comes_up_capturing(&mut self, mut viewer: ViewerGui, auto_approved: bool, agent_can_lock: bool, video_cursor: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
         let session = self.host.event("the session to start", |event| match event {
             HostNetToGuiMessage::SessionChanged { session: Some(session) } => Some(session.clone()),
             _ => None,
@@ -472,7 +482,7 @@ impl PairedHost {
         let files = session.permission == RemotePermission::Control;
         let can_lock = agent_can_lock && session.permission == RemotePermission::Control;
         assert!(connected == RemoteViewerLinkState::Connected { minor: 0, permission: session.permission, host_os: RemoteOs::current(), displays, notices: expected_notices, files, auto_approved, can_lock });
-        assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
+        assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: video_cursor }));
         (viewer, agent, session)
     }
 }
@@ -692,7 +702,7 @@ async fn the_host_drops_clipboard_text_a_view_only_viewer_sends_on_the_wire() {
     let endpoint = bare_viewer_endpoint(&paired.viewer_key_file, &paired.relay).await;
     let conn = within("the raw viewer to connect", endpoint.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
     let (mut control_tx, _control_rx) = conn.open_bi().await.unwrap();
-    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 3840, max_height: 2160, want_files: false }).await.unwrap();
+    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 3840, max_height: 2160, want_files: false, hide_video_cursor: false }).await.unwrap();
     let approval = paired.approval_request().await;
     paired.host.request(HostControlRequest::SessionDecide { request_id: approval.request_id, decision: RemoteApprovalDecision::View, remember: false }).await.unwrap();
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
@@ -886,7 +896,7 @@ async fn pause_then_resume_starts_a_new_run_with_its_own_header() {
     viewer.send(GuiToViewerNetMessage::Pause).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
     viewer.send(GuiToViewerNetMessage::Resume).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true }));
     // 새 캡쳐 자식의 출력 = 새 실행: 머리(새 run_id)와 키프레임부터 다시 온다
     agent.send_capture_output(FLV_FIXTURE).await;
     let (second, frames) = viewer.video_run(8).await;
@@ -934,7 +944,7 @@ async fn a_monitor_change_reaches_the_viewer_and_the_next_runs_carry_the_new_dis
     viewer.send(GuiToViewerNetMessage::Pause).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
     viewer.send(GuiToViewerNetMessage::Resume).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true }));
 
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
@@ -1176,7 +1186,7 @@ async fn a_second_device_is_told_busy_and_a_waiting_viewer_can_leave() {
     agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
     assert!(matches!(laptop.next_state().await, RemoteViewerLinkState::Connected { permission: RemotePermission::View, .. }));
     // 디스플레이 목록이 비어 있으면 0번으로 시작한다
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true }));
 
     // 세션이 있는 동안 온 다른 기기는 busy — 승인 창도 뜨지 않는다
     let mut desk = ViewerGui::connect(&paired.viewer_key_file, &paired.host_address, RemotePermission::View).await;
@@ -1334,7 +1344,7 @@ async fn a_control_session_gets_cursor_shapes_with_pixels_once_per_shape() {
     send_cursor_shape(&mut agent, &cursor_shape_with(2)).await;
     let mut ids = Vec::new();
     for seed in [1, 2] {
-        let ViewerNetToGuiMessage::CursorShape { id, image: Some(image) } = next_viewer_message_amid_video(&mut viewer).await else { panic!("모양 {seed} 가 픽셀과 함께 오지 않았다") };
+        let ViewerNetToGuiMessage::CursorShape { id, image: Some(image), hidden: false } = next_viewer_message_amid_video(&mut viewer).await else { panic!("모양 {seed} 가 픽셀과 함께 오지 않았다") };
         assert_eq!((image.w, image.h, image.hot_x, image.hot_y), (2, 2, 1, 0));
         assert_eq!(image.rgba_bytes(), Some(cursor_shape_with(seed).rgba));
         ids.push(id);
@@ -1342,7 +1352,12 @@ async fn a_control_session_gets_cursor_shapes_with_pixels_once_per_shape() {
     assert_ne!(ids[0], ids[1]);
     // 이미 보낸 모양으로 돌아가면 id 만 간다(뷰어가 캐시했다)
     send_cursor_shape(&mut agent, &cursor_shape_with(1)).await;
-    assert!(next_viewer_message_amid_video(&mut viewer).await == ViewerNetToGuiMessage::CursorShape { id: ids[0], image: None });
+    assert!(next_viewer_message_amid_video(&mut viewer).await == ViewerNetToGuiMessage::CursorShape { id: ids[0], image: None, hidden: false });
+    // 숨은 커서(§10-P)는 픽셀 없이 가고, 숨기 전과 같은 모양이 다시 와도 간다(뷰어는 점으로 바꿔 두었다)
+    send_cursor_shape(&mut agent, &FlvCursorShape::hidden()).await;
+    let ViewerNetToGuiMessage::CursorShape { image: None, hidden: true, .. } = next_viewer_message_amid_video(&mut viewer).await else { panic!("숨음이 오지 않았다") };
+    send_cursor_shape(&mut agent, &cursor_shape_with(1)).await;
+    assert!(next_viewer_message_amid_video(&mut viewer).await == ViewerNetToGuiMessage::CursorShape { id: ids[0], image: None, hidden: false });
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
@@ -1364,6 +1379,57 @@ async fn a_view_only_session_gets_no_cursor_shape_on_the_wire() {
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
+fn capture_start_with_cursor(cursor: bool) -> Option<NetToAgentMessage> {
+    Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor })
+}
+
+/// 원격 도입 설계서 §10-P: 제어 세션의 "원격 모양" 뷰어는 첫 캡처부터 커서 없는 영상을 받고, 도중에 바꾸면 새 값으로 다시 띄우고,
+/// 보기 전용으로 낮추면 다시 그린다.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_viewer_that_hides_the_video_cursor_gets_it_hidden_from_the_first_capture_and_drawn_again_when_lowered() {
+    let mut paired = PairedHost::start("video-cursor", true).await;
+    let mut viewer = ViewerGui::connect_with(&paired.viewer_key_file, &paired.host_address, RemotePermission::Control, false, true).await;
+    assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
+    let request = paired.approval_request().await;
+    assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::Control, remember: false }).await, Ok(HostControlReply::Done));
+    let (mut viewer, mut agent, session) = paired.session_comes_up_capturing(viewer, false, false, false).await;
+
+    // 같은 값은 다시 띄우지 않는다 — 다음 메시지가 그 뒤의 바꾸기가 낸 CaptureStop 이면 첫 캡처 시작도 한 번뿐이었다
+    viewer.send(GuiToViewerNetMessage::VideoCursor { on: false }).await;
+    viewer.send(GuiToViewerNetMessage::VideoCursor { on: true }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    assert_eq!(agent.next().await, capture_start_with_cursor(true));
+    viewer.send(GuiToViewerNetMessage::VideoCursor { on: false }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    assert_eq!(agent.next().await, capture_start_with_cursor(false));
+
+    // 낮춘 뷰어는 포인터를 쓰지 않는다 — 키를 뗀 뒤 그리는 캡처로 다시 띄운다
+    assert_eq!(paired.host.request(HostControlRequest::SessionDowngrade { session_id: session.session_id.clone() }).await, Ok(HostControlReply::Done));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::ReleaseAll));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    assert_eq!(agent.next().await, capture_start_with_cursor(true));
+    // 낮춘 뒤의 바꾸기는 도우미에 닿지 않는다 — 다음에 오는 것은 세션 끝이다
+    viewer.send(GuiToViewerNetMessage::VideoCursor { on: false }).await;
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 보기 전용 세션은 뷰어가 숨김을 청해도 영상에 커서를 그린다(§10-P) — 제품의 뷰어 net 은 보기 전용 접속에 싣지 않으므로, 제어를 청했다가
+/// 보기 전용으로 승인된 뷰어 · 규약대로 굴지 않는 뷰어의 자리를 와이어로 잰다.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_only_session_draws_the_video_cursor_even_when_the_viewer_asks_to_hide_it() {
+    let mut paired = PairedHost::start("video-cursor-view", true).await;
+    let (mut raw, first_capture) = RawSession::start_with_hello(&mut paired, RemotePermission::Control, RemoteApprovalDecision::View, false, true).await;
+    assert_eq!(first_capture, capture_start_with_cursor(true));
+    // 세션 도중의 숨김도 버린다 — 같은 스트림으로 뒤따른 Pause 가 먼저 닿는다
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::VideoCursor { on: false }).await.unwrap();
+    write_control_message(&mut raw.control_tx, &ViewerToHostMessage::Pause).await.unwrap();
+    assert_eq!(raw.agent.next().await, Some(NetToAgentMessage::CaptureStop));
+    raw.end().await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_viewer_that_grants_no_video_stream_does_not_jam_the_video_queue() {
     let mut paired = PairedHost::start("no-video-stream", true).await;
@@ -1379,13 +1445,13 @@ async fn a_viewer_that_grants_no_video_stream_does_not_jam_the_video_queue() {
     let conn = within("the stingy viewer to connect", stingy.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
     let (mut control_tx, mut control_rx) = conn.open_bi().await.unwrap();
     // 뷰어가 선언한 상자는 절대 상한(7680×4320)으로 잘려 도우미까지 간다
-    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 1280, max_height: u32::MAX, want_files: false }).await.unwrap();
+    write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: RemotePermission::View, max_width: 1280, max_height: u32::MAX, want_files: false, hide_video_cursor: false }).await.unwrap();
     let request = paired.approval_request().await;
     assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View, remember: false }).await, Ok(HostControlReply::Done));
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
     assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { .. })));
     agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1280, max_height: 4320, boost: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1280, max_height: 4320, boost: false, cursor: true }));
 
     // 캡쳐 자식이 죽고 다시 뜨기를 되풀이한다(도우미의 감독 루프). 실행마다 머리 1 + 프레임 8 이 송신 대기에 선다 —
     // 20회면 180개로 대기 120칸을 넘는다
@@ -1588,10 +1654,15 @@ struct RawSession {
 
 impl RawSession {
     async fn start(paired: &mut PairedHost, want: RemotePermission, decision: RemoteApprovalDecision, want_files: bool) -> Self {
+        Self::start_with_hello(paired, want, decision, want_files, false).await.0
+    }
+
+    /// `hide_video_cursor` = `Hello.hide_video_cursor`(§10-P). 둘째 값은 호스트가 도우미에 보낸 첫 `CaptureStart`.
+    async fn start_with_hello(paired: &mut PairedHost, want: RemotePermission, decision: RemoteApprovalDecision, want_files: bool, hide_video_cursor: bool) -> (Self, Option<NetToAgentMessage>) {
         let endpoint = bare_viewer_endpoint(&paired.viewer_key_file, &paired.relay).await;
         let conn = within("the raw viewer to connect", endpoint.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
         let (mut control_tx, mut control_rx) = conn.open_bi().await.unwrap();
-        write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want, max_width: 3840, max_height: 2160, want_files }).await.unwrap();
+        write_control_message(&mut control_tx, &ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want, max_width: 3840, max_height: 2160, want_files, hide_video_cursor }).await.unwrap();
         let approval = paired.approval_request().await;
         paired.host.request(HostControlRequest::SessionDecide { request_id: approval.request_id, decision, remember: false }).await.unwrap();
         let mut agent = FakeAgent::launched(&mut paired.agents).await;
@@ -1606,7 +1677,8 @@ impl RawSession {
             }
         })
         .await;
-        assert!(matches!(agent.next().await, Some(NetToAgentMessage::CaptureStart { .. })));
+        let first_capture = agent.next().await;
+        assert!(matches!(first_capture, Some(NetToAgentMessage::CaptureStart { .. })));
         // 읽는 쪽은 놓는다 — 호스트의 쓰기가 막히지 않게 끝까지 비우는 태스크로 넘긴다
         let (host_messages_tx, host_messages) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -1615,7 +1687,7 @@ impl RawSession {
                 let _test_gone = host_messages_tx.send(message);
             }
         });
-        Self { endpoint, conn, control_tx, agent, files, host_messages }
+        (Self { endpoint, conn, control_tx, agent, files, host_messages }, first_capture)
     }
 
     /// 호스트의 다음 제어 메시지 — Ping · Pong 은 건너뛴다.
@@ -2378,7 +2450,7 @@ async fn logon_session_up(label: &str) -> LogonSessionUp {
         connected == RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::current(), displays, notices: logon_screen, files: false, auto_approved: true, can_lock: false },
         "{connected:?}"
     );
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true }));
     LogonSessionUp { service, viewer, agent, viewer_id, _relay: relay, _dir: dir }
 }
 

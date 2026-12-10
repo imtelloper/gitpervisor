@@ -144,6 +144,14 @@ fn capture_box_height_default() -> u32 {
     VIEWER_MAX_HEIGHT_DEFAULT
 }
 
+fn capture_cursor_default() -> bool {
+    true
+}
+
+fn capture_cursor_is_default(cursor: &bool) -> bool {
+    *cursor
+}
+
 /// 호스트 net → 도우미. **이 열하나뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1). 잠그는 쪽(`LockDesktop` · `LockOnEnd { on: true }`)만
 /// 있고, `LockOnEnd { on: false }` 는 뷰어가 켰던 토글을 되돌릴 뿐 무인 세션의 잠금(`unattended`)은 끄지 못한다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +171,10 @@ pub enum NetToAgentMessage {
         /// 단 0 에서만 뜻이 있다 — 인코더 비트레이트 상한 두 배(직결 최고 상한, §6.7). false 면 이 필드 전과 JSON 이 같다.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         boost: bool,
+        /// 영상에 커서를 그리는가(원격 도입 설계서 §10-P) — false = 캡쳐 자식에 `--no-cursor`. 제어 세션의 뷰어가 "원격 모양"을 고른
+        /// 때만 false 다. true 면 이 필드 전과 JSON 이 같다(없으면 그린다).
+        #[serde(default = "capture_cursor_default", skip_serializing_if = "capture_cursor_is_default")]
+        cursor: bool,
     },
     CaptureStop,
     /// net 이 §7.6 검증을 끝낸 것. 도우미는 `wire::retain_injectable_input_events` 로 한 번 더 본다.
@@ -226,6 +238,9 @@ pub enum GuiToViewerNetMessage {
         /// (`viewer_handover_dial_attempt_ms`). 일반 접속은 false.
         #[serde(default)]
         handover: bool,
+        /// 창의 커서 선택이 "원격 모양"이다(§10-P) — 뷰어 net 이 제어를 청하는 접속에만 `Hello.hide_video_cursor` 로 싣는다.
+        #[serde(default)]
+        hide_video_cursor: bool,
     },
     Pin { pin: Redacted<String> },
     Input { events: Redacted<Vec<RemoteInputEvent>> },
@@ -256,6 +271,8 @@ pub enum GuiToViewerNetMessage {
     LockOnEnd { on: bool },
     /// 그 모니터의 해상도를 바꾼다(`ViewerToHostMessage::SetDisplayMode`). 제어 세션이 아니면 뷰어 net 이 보내지 않는다.
     SetDisplayMode { display_id: u32, width: u32, height: u32 },
+    /// 세션 도중 커서 선택을 바꿨다(`ViewerToHostMessage::VideoCursor`) — `on` = 영상에 커서를 그린다. 제어 세션이 아니면 뷰어 net 이 보내지 않는다.
+    VideoCursor { on: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +345,9 @@ pub enum ViewerNetToGuiMessage {
         id: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<RemoteCursorImage>,
+        /// 원격 커서가 숨었다(`HostToViewerMessage::CursorShape.hidden`) — 이때 `image` 는 없다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hidden: bool,
     },
     /// `GuiToViewerNetMessage::FileRpc` 의 답. 호스트가 준 문구(`err.message`)와 이름은 뷰어 net 이 상한으로 거른 뒤다.
     FileRpcReply { id: u32, reply: FileRpcReply },
@@ -501,27 +521,40 @@ mod tests {
         assert_eq!(&frame[5..], br#"{"type":"SessionStart","label":"desk","permission":"control","unattended":false}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(start));
 
-        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440, boost: false };
+        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440, boost: false, cursor: true };
         let frame = encode_local_json_frame(&capture).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":1,"rung":2,"maxWidth":2560,"maxHeight":1440}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(capture));
-        // 상자를 싣기 전의 net 이 보낸 모양은 기본 상자로 읽는다(boost 도 없으면 false)
+        // 상자를 싣기 전의 net 이 보낸 모양은 기본 상자로 읽는다(boost 도 없으면 false, cursor 가 없으면 그린다)
         assert_eq!(
             decode_local_json_body::<NetToAgentMessage>(br#"{"type":"CaptureStart","displayId":0,"rung":1}"#),
-            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160, boost: false })
+            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160, boost: false, cursor: true })
         );
-        let boosted = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: true };
+        let boosted = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: true, cursor: true };
         let frame = encode_local_json_frame(&boosted).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"boost":true}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(boosted));
+        // 영상에 커서를 그리지 않는 실행(§10-P)만 싣는다
+        let no_cursor = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: false };
+        let frame = encode_local_json_frame(&no_cursor).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"cursor":false}"#);
+        assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(no_cursor));
 
         let inject: NetToAgentMessage = decode_local_json_body(br#"{"type":"Inject","events":[{"t":"key","code":"KeyP","down":true}]}"#).unwrap();
         assert!(!format!("{inject:?}").contains("KeyP"));
-        let gui_start = GuiToViewerNetMessage::Start { host: "gpv-rh1:AA".into(), want: RemotePermission::View, max_width: 3840, max_height: 2160, viewer_key: Some(Redacted::new("secret-key".into())), handover: false };
+        let gui_start =
+            GuiToViewerNetMessage::Start { host: "gpv-rh1:AA".into(), want: RemotePermission::View, max_width: 3840, max_height: 2160, viewer_key: Some(Redacted::new("secret-key".into())), handover: false, hide_video_cursor: false };
         assert!(!format!("{gui_start:?}").contains("secret-key"));
-        // 이 필드 전의 앱이 보낸 Start 는 일반 접속이다
+        // 이 필드 전의 앱이 보낸 Start 는 일반 접속이고 영상의 커서를 그대로 둔다
         let old_start: GuiToViewerNetMessage = decode_local_json_body(br#"{"type":"Start","host":"gpv-rh1:AA","want":"view","maxWidth":1,"maxHeight":1}"#).unwrap();
-        assert!(matches!(old_start, GuiToViewerNetMessage::Start { handover: false, .. }));
+        assert!(matches!(old_start, GuiToViewerNetMessage::Start { handover: false, hide_video_cursor: false, .. }));
+        // `src-tauri/src/remote_viewer_link.rs` 가 이 모양으로 보낸다
+        let hiding: GuiToViewerNetMessage = decode_local_json_body(br#"{"type":"Start","host":"gpv-rh1:AA","want":"control","maxWidth":1,"maxHeight":1,"hideVideoCursor":true}"#).unwrap();
+        assert!(matches!(hiding, GuiToViewerNetMessage::Start { hide_video_cursor: true, .. }));
+        let toggled = GuiToViewerNetMessage::VideoCursor { on: true };
+        let frame = encode_local_json_frame(&toggled).unwrap();
+        assert_eq!(&frame[5..], br#"{"type":"VideoCursor","on":true}"#);
+        assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(toggled));
 
         let state = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::NoUi } } };
         let json = String::from_utf8(encode_local_json_frame(&state).unwrap()[5..].to_vec()).unwrap();
@@ -630,8 +663,9 @@ mod tests {
         // `src/lib/ipc.ts` 의 ViewerNetToGuiMessage 가 이 모양을 읽는다
         let image = RemoteCursorImage::from_rgba(1, 1, 0, 0, &[0, 0, 0, 255]).unwrap();
         let shapes = [
-            (ViewerNetToGuiMessage::CursorShape { id: 3, image: Some(image) }, r#"{"type":"CursorShape","id":3,"image":{"w":1,"h":1,"hotX":0,"hotY":0,"rgba":"AAAA/w=="}}"#),
-            (ViewerNetToGuiMessage::CursorShape { id: u32::MAX, image: None }, r#"{"type":"CursorShape","id":4294967295}"#),
+            (ViewerNetToGuiMessage::CursorShape { id: 3, image: Some(image), hidden: false }, r#"{"type":"CursorShape","id":3,"image":{"w":1,"h":1,"hotX":0,"hotY":0,"rgba":"AAAA/w=="}}"#),
+            (ViewerNetToGuiMessage::CursorShape { id: u32::MAX, image: None, hidden: false }, r#"{"type":"CursorShape","id":4294967295}"#),
+            (ViewerNetToGuiMessage::CursorShape { id: 5, image: None, hidden: true }, r#"{"type":"CursorShape","id":5,"hidden":true}"#),
         ];
         for (message, expected) in shapes {
             let frame = encode_local_json_frame(&message).unwrap();

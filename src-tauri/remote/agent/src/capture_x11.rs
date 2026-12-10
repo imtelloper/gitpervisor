@@ -124,6 +124,10 @@ fn x11_cursor_shape(argb: &[u32], width: usize, height: usize, hot: (u16, u16)) 
         hot_y: hot.1.min(height as u16 - 1),
         rgba,
     };
+    // 앱이 커서를 숨기면 X 는 전부 투명한 그림을 준다 — 숨음 표지로 바꾼다(§10-P, 뷰어가 포인터를 작은 점으로 바꾼다)
+    if shape.is_invisible() {
+        return Some(gpv_remote_core::flv::FlvCursorShape::hidden());
+    }
     Some(shape)
 }
 
@@ -156,8 +160,11 @@ pub(crate) struct X11CaptureSource {
     grab_half: usize,
     /// 지난번에 낸 그림이 있는가 — 첫 장은 비교 없이 낸다.
     shown_once: bool,
-    /// XFixes 가 없으면 커서를 그리지 않는다.
-    draws_cursor: bool,
+    /// XFixes 로 커서를 읽는다 — 없으면 커서를 그리지도 모양을 보내지도 않는다.
+    reads_cursor: bool,
+    /// 읽은 커서를 프레임에 섞는다 — false = `--no-cursor`(§10-P): 모양은 계속 읽어 보내되 섞지 않고 밑그림도 아껴 두지 않으며, 커서
+    /// 이동은 프레임 변화로 치지 않는다.
+    blends_cursor: bool,
     cursor: Option<X11VisibleCursor>,
     /// 마지막으로 모양을 내보낸 커서의 serial — 실행(이 프로세스)마다 처음 보이는 모양을 한 번 낸다.
     sent_cursor_serial: Option<u32>,
@@ -195,7 +202,7 @@ impl X11CaptureSource {
         }
         conn.shm_query_version().map_err(ReplyError::from).and_then(|cookie| cookie.reply()).map_err(|error| format!("the MIT-SHM version could not be read: {error}"))?;
         // XFixes 는 버전을 먼저 말해야 다른 요청에 답한다.
-        let draws_cursor = match conn.extension_information(xfixes::X11_EXTENSION_NAME) {
+        let reads_cursor = match conn.extension_information(xfixes::X11_EXTENSION_NAME) {
             Ok(Some(_)) => match conn.xfixes_query_version(5, 0).map_err(ReplyError::from).and_then(|cookie| cookie.reply()) {
                 Ok(_) => true,
                 Err(error) => {
@@ -227,7 +234,11 @@ impl X11CaptureSource {
             rect.top,
             request.width,
             request.height,
-            if draws_cursor { "drawn" } else { "not drawn" }
+            match (reads_cursor, request.no_cursor) {
+                (false, _) => "not drawn",
+                (true, false) => "drawn",
+                (true, true) => "sent as shapes only (--no-cursor)",
+            }
         );
         Ok(Self {
             conn,
@@ -242,7 +253,8 @@ impl X11CaptureSource {
             shm_addr,
             grab_half: 0,
             shown_once: false,
-            draws_cursor,
+            reads_cursor,
+            blends_cursor: !request.no_cursor,
             cursor: None,
             sent_cursor_serial: None,
             underlay: None,
@@ -262,7 +274,7 @@ impl X11CaptureSource {
         let offset = (self.grab_half * self.frame_bytes) as u32;
         let rect = self.rect;
         let image = self.conn.shm_get_image(self.root, rect.left, rect.top, rect.width, rect.height, !0, ImageFormat::Z_PIXMAP.into(), self.shm_seg, offset);
-        let cursor = self.draws_cursor.then(|| self.conn.xfixes_get_cursor_image());
+        let cursor = self.reads_cursor.then(|| self.conn.xfixes_get_cursor_image());
         let image = image.map_err(ReplyError::from).and_then(|cookie| cookie.reply()).map_err(|error| self.grab_failed(error))?;
         if image.size as usize != self.frame_bytes {
             agent_log!("capture: the X server copied {} bytes for a {}x{} rectangle, not {}", image.size, rect.width, rect.height, self.frame_bytes);
@@ -278,7 +290,7 @@ impl X11CaptureSource {
             }
             Some(Err(ReplyError::X11Error(error))) => {
                 agent_log!("capture: the X server refused the cursor image ({:?}), so the cursor is no longer drawn", error.error_kind);
-                self.draws_cursor = false;
+                self.reads_cursor = false;
                 None
             }
             Some(Err(error)) => return Err(self.grab_failed(error)),
@@ -289,10 +301,15 @@ impl X11CaptureSource {
             let (first, second) = pixels.split_at(frame_bytes);
             first != second
         };
-        let cursor_changed = match (&self.cursor, &cursor) {
-            (Some(before), Some(now)) => !before.same_look_and_place(now),
-            (None, None) => false,
-            _ => true,
+        let cursor_changed = if self.blends_cursor {
+            match (&self.cursor, &cursor) {
+                (Some(before), Some(now)) => !before.same_look_and_place(now),
+                (None, None) => false,
+                _ => true,
+            }
+        } else {
+            // 섞지 않으면 그림에는 변화가 없다 — 아직 보내지 않은 모양을 실을 장만 낸다(태그는 프레임 앞에만 실린다)
+            cursor.as_ref().is_some_and(|now| self.sent_cursor_serial != Some(now.serial))
         };
         if self.shown_once && !image_changed && !cursor_changed {
             return Ok(false);
@@ -338,7 +355,7 @@ impl X11CaptureSource {
         // SAFETY: `shared_pixels` 와 같다 — `self` 의 다른 필드를 같이 빌리려고 직접 만든다.
         let pixels = unsafe { std::slice::from_raw_parts_mut(self.shm_addr, frame_bytes * 2) };
         let frame = &mut pixels[half * frame_bytes..][..frame_bytes];
-        if let Some(cursor) = &self.cursor {
+        if let (true, Some(cursor)) = (self.blends_cursor, &self.cursor) {
             if let Some(rect) = cursor_rect_on_frame(frame_width, frame_height, cursor.width, cursor.height, cursor.left, cursor.top) {
                 let (x0, y0, x1, y1) = rect;
                 let mut saved = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
@@ -544,6 +561,15 @@ mod tests {
         assert!(x11_cursor_shape(&[ARROW; 3], 2, 2, (0, 0)).is_none());
     }
 
+    #[test]
+    fn an_all_clear_cursor_becomes_the_hidden_marker() {
+        // 앱이 커서를 숨긴 그림(§10-P) — 색이 남아 있어도 알파가 전부 0 이면 숨음이다
+        assert_eq!(x11_cursor_shape(&[CLEAR; 4], 2, 2, (0, 0)), Some(gpv_remote_core::flv::FlvCursorShape::hidden()));
+        assert_eq!(x11_cursor_shape(&[0x00ff_ffff; 4], 2, 2, (1, 1)), Some(gpv_remote_core::flv::FlvCursorShape::hidden()));
+        // 한 점이라도 보이면 모양이다
+        assert!(x11_cursor_shape(&[CLEAR, CLEAR, CLEAR, ARROW], 2, 2, (0, 0)).is_some_and(|shape| shape.fits()));
+    }
+
     /// 지금 쓰는 X 화면을 읽기만 해서(입력을 만들지 않고 프레임을 남기지 않는다) 긁기 · 커서 · 섞기 · 축소의 ms 를 잰다 —
     /// **사용자가 허락했을 때만**:
     /// `DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority cargo test -p gpv-remote-agent --lib -- --ignored --nocapture the_real_x_screen_grab`
@@ -562,7 +588,7 @@ mod tests {
         };
         for (width, height) in [(monitor.width, monitor.height), (monitor.width * 2 / 3 & !1, monitor.height * 2 / 3 & !1)] {
             let source = NativeCaptureSource::X11 { left: monitor.left as u32, top: monitor.top as u32, width: monitor.width, height: monitor.height };
-            let request = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: 30, max_kbps: 8000, source_fd: None };
+            let request = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false };
             let mut capture = X11CaptureSource::open(&display_name, rect, &request).unwrap();
             let (mut grabs, mut renders, mut changed) = (Vec::new(), Vec::new(), 0);
             for _ in 0..ROUNDS {
