@@ -134,6 +134,8 @@ const EXPECTED_INPUT = [
   { t: "button", n: 0, down: true },
   { t: "move", x: UNIT(0.75), y: UNIT(0.25) },
   { t: "button", n: 0, down: false },
+  // 첫 키 앞에 Caps / Num Lock 켜짐이 한 번 붙는다(3a160f0 — 그 뒤로는 값이 바뀔 때만). 합성 KeyboardEvent 는 modifier 를 안 줘 둘 다 꺼짐이다
+  { t: "lockState", caps: false, num: false },
   { t: "key", code: "KeyA", down: true, repeat: false },
   { t: "key", code: "KeyA", down: false, repeat: false },
   // 휠 한 칸 = 120. WebView2 는 한 칸에 100px 을 준다.
