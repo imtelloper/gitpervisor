@@ -1658,7 +1658,7 @@ PC(EnableLUA=0)와 내장 Administrator 계정은 모든 프로세스가 High라
 10. **기록** — 접속 기록(감사)에는 내용도 건수도 남기지 않는다(복사할 때마다 줄이 쌓인다). 로그에는 길이만(§11.6).
 
 GNOME Wayland 호스트(2026-12-09)는 XWayland(`DISPLAY`)가 있으면 X11 과 같은 코드(`arboard`)로 한다 — mutter 가 X 클립보드와 Wayland
-클립보드를 잇는다. 실기: 뷰어 → 호스트 방향 확인(115바이트, 양쪽 길이 일치) · **호스트 → 뷰어 방향은 미실측**. XWayland 가 없으면 하지 않는다.
+클립보드를 잇는다. 실기: 뷰어 → 호스트 방향 확인(115바이트, 양쪽 길이 일치) · 호스트 → 뷰어 방향도 확인(Windows 10 뷰어, 부록 D-8 후속 표). XWayland 가 없으면 하지 않는다.
 
 ---
 
@@ -3675,9 +3675,9 @@ Ubuntu Desktop 24.04.5(GNOME 46 · Hyper-V VM)를 호스트로, Windows 11 의 �
 | 설계서 | 구현 | 이유 · 근거 |
 |---|---|---|
 | 포털 호출은 `ashpd` | 이미 쓰던 `zbus` 5.16 의 blocking API 로 직접 부른다(`portal_linux.rs`) — 새 크레이트 0, `Cargo.lock` 은 도우미 의존성 한 줄 | 도우미에는 async 런타임이 없다. 쓰는 호출은 `CreateSession` · `SelectDevices` · `SelectSources` · `Start` · `OpenPipeWireRemote` · `Notify*` · `Session.Close` 뿐이다 |
-| `multiple=true` + 툴바 모니터 전환 | `multiple=false` — 동의 창에서 고른 모니터 **하나**만(디스플레이 id 0) | ponytail: 모니터 여러 개는 스트림마다 캡쳐 자식 · 좌표 매핑이 따로다. 요구가 생기면 |
+| `multiple=true` + 툴바 모니터 전환 | 설계 그대로(2026-12-09 후속) — 동의 창에서 고른 모니터마다 스트림 하나 = 디스플레이 하나(번호는 `Start` 가 준 순서, 주 모니터 = `position` 이 (0,0)인 스트림). 전환하면 그 스트림의 node 로 캡쳐를 다시 띄우고 포인터 기준도 그 스트림으로 옮긴다. 세션 도중의 구성 변경은 보지 않는다(`display_change()` = `None`) | X11 과 같은 `display_layout` 함수를 쓴다. 없는 번호는 X11 처럼 주 모니터로 간다. 토큰으로 다시 열면 고른 묶음이 그대로 되살아난다(실기) |
 | 백엔드 선택(비워 둠) | 순수 함수 `linux_session_is_wayland(WAYLAND_DISPLAY, XDG_SESSION_TYPE)` 가 참이면 `DesktopBackend::Wayland`, 아니면 기존 X11 판정 | X11 쪽 판정 함수는 그대로다 |
-| 동의 창을 기다리는 동안(비워 둠) | 포털 열기는 스레드에서 돈다. 디스플레이 목록을 묻기 전 1.5초 안에 안 끝나면 뷰어에 `NeedsLocalConsent` 알림, 목록은 60초까지 기다린다. net 은 3초 뒤 빈 목록으로 진행하고 늦게 온 목록을 뷰어에 넘긴다(기존 경로) | 동의 창은 사람이 누른다 — 뷰어가 "원격 PC 앞에서 동의 창을 눌러야 한다"를 알아야 한다 |
+| 동의 창을 기다리는 동안(비워 둠) | 포털 열기는 스레드에서 돈다. 디스플레이 목록을 묻기 전 1.5초 안에 안 끝나면 뷰어에 `NeedsLocalConsent` 알림, 목록은 60초까지 기다린다. net 은 3초 뒤 빈 목록으로 진행하고 늦게 온 목록을 뷰어에 넘긴다(기존 경로). **60초 안에 아무도 답하지 않으면 세션을 끝낸다**(`RemoteSessionEndReason::HostConsentTimedOut` — 뷰어에 "원격 PC의 화면 공유 동의 창에 아무도 응답하지 않아 접속이 끝났습니다"). 기다리는 동안 뷰어가 끊으면(net 입력 대기열에 `SessionEnd` 가 와 있으면) 100ms 안에 기다림을 버린다. 두 경우 모두 동의 창을 거둔다 — 기다리던 요청에 `Request.Close` 를 보낸 뒤 그 D-Bus 연결을 닫는다 | 동의 창은 사람이 누른다 — 뷰어가 "원격 PC 앞에서 동의 창을 눌러야 한다"를 알아야 한다. 화면 없이 이어지는 세션은 뷰어가 기다릴 뿐이라 끝낸다. 옛 뷰어는 새 사유를 `Unknown` 으로 읽는다(`#[serde(other)]`). 연결만 끊어서 거두면 xdg-desktop-portal-gnome 이 한 번 죽었다(아래 표) |
 | 동의 거절 · 공유 중지(비워 둠) | 동의 창 [Cancel] 과 GNOME 상단 표시줄의 공유 중지 둘 다 세션을 끝낸다 — `host_stopped_sharing()` → `SessionEndTrigger::HostStoppedSharing` → 뷰어에 `bye:hostStopped` | 호스트 사용자가 끊은 것이다. 세션의 `Closed` 신호를 스레드 하나가 듣고, 1초 점검이 그 깃발을 본다 |
 | `restore_token` 저장 위치(§10 의 호스트 상태 폴더) | 도우미가 직접 `$XDG_STATE_HOME`(없으면 `~/.local/state`)`/gitpervisor/remote-desktop-portal-token` 에 둔다(폴더 0700 · 파일 0600). `Start` 응답을 풀기 **전에** 저장한다(1회용이라 잃으면 다음 접속에 동의 창이 다시 뜬다) | 도우미는 net 의 상태 폴더를 모른다. 같은 계정의 프로세스는 이 토큰으로 동의 창 없이 화면 · 입력 세션을 열 수 있다(§2.1 의 그 격리 저하) — 그래서 "제어 권한 없음"으로 끝난 세션은 토큰을 지운다 |
 | 토큰의 주인(비워 둠) | 포털은 토큰을 **앱 id 별로** 둔다. 앱 id 는 systemd scope 이름에서 나온다 — 그놈 메뉴로 띄운 앱은 "Gitpervisor", 셸 · ssh 로 띄운 앱은 빈 id 다 | 실기: ssh 로 심은 토큰을 메뉴로 띄운 앱이 못 썼다(동의 창이 떴다). 시험 때 앱을 어떻게 띄웠는지가 결과를 바꾼다 |
@@ -3685,10 +3685,10 @@ Ubuntu Desktop 24.04.5(GNOME 46 · Hyper-V VM)를 호스트로, Windows 11 의 �
 | 입력 | `NotifyPointerMotionAbsolute`(스트림 좌표) · `NotifyPointerButton`(evdev `BTN_*`) · `NotifyPointerAxisDiscrete`(칸당 ±1) · `NotifyKeyboardKeycode`(evdev) · 툴바 [한/영] = `NotifyKeyboardKeysym(0xff31)`. 전부 회신을 기다리지 않는다(`call_noreply`) | 설계 그대로. [한/영]은 호스트의 현재 입력 소스가 ibus-hangul 일 때만 먹는다(소스가 `us` 면 Hangul 키를 버린다 — 실기) |
 | 제어 권한 조사(비워 둠) | `Start` 가 돌려준 `devices` 에 키보드 · 포인터가 없으면 `PermissionNeeded` 알림 + 입력을 버린다(10초에 한 줄 로그) + 토큰을 지운다 | GNOME 동의 창의 "Allow Remote Interaction"이 기본 꺼짐이다 — 그대로 [Share] 하면 `devices 0x0` 이 온다(실기) |
 | 알림 배너 · [끊기](§5.4) | 만들지 않았다 | GNOME 이 공유 중 상단 표시줄에 표시를 띄우고 그 멈춤 단추가 세션을 끝낸다(위 행). 세션이 끝나면 표시가 내려간다(실기) |
-| 화면 켜 두기 | 하지 않는다(no-op) | ponytail: 포털 `Inhibit` 는 창 있는 앱 몫이다. 유인 세션에서는 문제가 안 됐다 |
+| 화면 켜 두기 | 포털 세션이 열린 뒤 한 번 `org.freedesktop.ScreenSaver.Inhibit` 를 걸고(포털 세션의 연결로), 세션 정리에서 `UnInhibit` 한다. 실패하면 로그 한 줄뿐이다 | 제어 세션은 포털 입력이 사용자 활동으로 쳐지지만 보기 전용 세션은 유휴 시간에 화면이 꺼진다. GNOME 46 에서 먹는다(실기) — 이 서비스가 없는 데스크톱에서는 화면이 꺼진다 |
 | 패키지 | deb `Recommends` 에 `gstreamer1.0-tools` · `gstreamer1.0-pipewire` 추가 | Ubuntu Desktop 24.04 기본 설치에는 둘 다 있다(`gstreamer1.0-pipewire` 는 gnome-shell 의존성) — 최소 설치 · 다른 배포판 몫 |
 
-**실기 결과(2026-12-09, deb 0.24.101 · 커밋 b82c987 로 만든 0.24.102 — 그놈 메뉴로 띄움)**
+**실기 결과(2026-12-09, deb 0.24.101 · 커밋 b82c987 로 만든 0.24.102 — 그놈 메뉴로 띄움. 아래 표의 "60초 넘게 둠" · "뷰어가 끊음" 두 행은 후속 표에서 바뀌었다)**
 
 | 경로 | 결과 |
 |---|---|
@@ -3707,4 +3707,20 @@ Ubuntu Desktop 24.04.5(GNOME 46 · Hyper-V VM)를 호스트로, Windows 11 의 �
 | 동의 창을 60초 넘게 둠(0.24.102) | 뷰어에 동의 알림과 "켜진 디스플레이가 없습니다"가 같이 남고 세션은 화면 없이 이어진다 — 다시 접속해야 한다. 뷰어가 끊으면 동의 창이 닫힌다 |
 | 공유 중지 뒤 로그(0.24.102) | 포털이 먼저 닫은 세션의 `Close` 실패(세션 경로가 실린 줄)를 더 남기지 않는다 |
 
-**남은 것(미실측)**: 호스트 → 뷰어 클립보드 · HiDPI(스트림은 논리 크기) · 모니터 여러 대 · 잠금 화면 · KDE 등 다른 데스크톱.
+**후속 실기(2026-12-09, deb 0.24.103 · 0.24.104 — 뷰어는 이 PC 의 격리 앱, 클립보드만 Windows 10 VM 의 설치본)**
+
+| 경로 | 결과 |
+|---|---|
+| 호스트 → 뷰어 클립보드 | 닿는다 — Ubuntu 에서 `wl-copy` 한 18바이트가 Windows 10 뷰어의 클립보드에 그대로. 같은 세션에서 반대 방향도 확인(해시 일치) |
+| HiDPI(1600×1200 · 배율 200%) | 스트림은 **물리 크기**(1600×1200)로 온다 — 위 "논리 크기" 걱정은 틀렸다. 뷰어 클릭이 그 물리 좌표에 정확히 찍힌다(파일 목록의 한 줄) |
+| 동의 창 60초 무응답 | 세션이 끝나고 GNOME 동의 창이 내려간다. 뷰어에 새 사유 문구 |
+| 동의 창이 뜬 채 뷰어가 끊음 | 같은 초에 "the dialog is withdrawn" · 동의 창이 내려간다. net 의 "did not report its session cleanup" · "killing it" 줄이 없다 |
+| 보기 전용 세션 · 유휴 20초로 줄임 | 세션 중 유휴 66초에도 화면이 꺼지지 않는다(세션 관리자의 inhibitor 1개). 세션이 끝나면 inhibitor 0 · 다시 꺼진다 |
+| 모니터 둘(가상 모니터 — mutter `RecordVirtual`) | 동의 창에서 둘 다 고르면 "2 streams (1024x768, 1280x720)". 툴바에 "모니터 1 (주 모니터) · 모니터 2". 2로 바꾸면 그 화면이 오고, 화면 한가운데 오른쪽 클릭 메뉴가 그 모니터 한가운데에 뜬다. 토큰으로 다시 접속해도 둘 다 열린다 |
+| 화면이 꺼진 채 동의 창을 거둠(0.24.103 — 연결만 끊던 판) | xdg-desktop-portal-gnome 이 SIGSEGV 로 **한 번** 죽었다(Ubuntu 의 오류 보고 창). 같은 조건으로 다시 두 번은 죽지 않았다 — 그래서 `Request.Close` 를 먼저 보낸다 |
+
+같이 고친 것: 뷰어 창의 메시지 파서(`remote-video-decoder.ts`)가 `Displays` 를 모르는 type 으로 버리고 있었다 — 세션 도중에 오는 디스플레이
+목록(§11.3 의 구성 변경 · 동의 창을 거친 Wayland 접속의 늦은 목록)이 어느 OS 에서도 툴바에 닿지 않았다. 리듀서만 재던 검사에 파서를 거치는
+단언을 더했다(`tests/remote/check-remote-frontend.mjs`).
+
+**남은 것(미실측)**: 잠금 화면 · KDE 등 다른 데스크톱 · 실제 모니터 두 대(가상 모니터로만 쟀다) · 세션 도중의 모니터 구성 변경(Wayland 는 보지 않는다).

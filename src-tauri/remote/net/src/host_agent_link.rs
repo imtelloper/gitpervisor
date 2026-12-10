@@ -372,6 +372,7 @@ mod tests {
             RemoteSessionEndReason::Unknown,
             RemoteSessionEndReason::HostStopped,
             RemoteSessionEndReason::BannerLost,
+            RemoteSessionEndReason::HostConsentTimedOut,
         ];
         for agent_side in agent_sides {
             assert_eq!(session_end_reason_reported_by_agent(agent_side), agent_side);

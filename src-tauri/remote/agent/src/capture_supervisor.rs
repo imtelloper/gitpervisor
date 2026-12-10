@@ -1360,7 +1360,7 @@ mod tests {
         const MAX_KBPS_BY_RUNG: [u64; 3] = [8_000, 4_000, 1_500];
         let agent = real_capture_agent_exe();
         // 세션을 열지 않는다(디스플레이 열거와 캡쳐 인자만 쓴다)
-        let mut backend = DesktopBackend::for_this_os();
+        let mut backend = DesktopBackend::for_this_os(|| false);
         let displays = backend.displays();
         let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary display among {displays:?}"));
         println!("  capturing display {} of {}: {}x{} with {}", primary.id, displays.len(), primary.width, primary.height, agent.display());

@@ -10,7 +10,7 @@ use gpv_remote_core::keymap::{evdev_keycode_for_key_code, host_injects_key_repea
 use gpv_remote_core::pointer::{stream_position_from_normalized, WheelStepAccumulator};
 use gpv_remote_core::wire::{RemoteInputEvent, RemoteOs};
 
-use crate::portal_linux::{PortalRemoteDesktopSession, PORTAL_DEVICE_KEYBOARD, PORTAL_DEVICE_POINTER};
+use crate::portal_linux::{PortalRemoteDesktopSession, PortalStream, PORTAL_DEVICE_KEYBOARD, PORTAL_DEVICE_POINTER};
 
 /// `XK_Hangul` — 툴바 [한/영].
 const XK_HANGUL: i32 = 0xff31;
@@ -33,8 +33,8 @@ pub(crate) enum WaylandInjectedInput {
     Keycode { evdev: i32, press: bool },
     Keysym { keysym: i32, press: bool },
     Button { evdev_button: i32, press: bool },
-    /// 스트림 `size` 좌표.
-    Motion { x: f64, y: f64 },
+    /// 그 스트림(node)의 `size` 좌표.
+    Motion { stream: u32, x: f64, y: f64 },
     /// 한 칸(±1). 양수 = 아래 · 오른쪽.
     AxisDiscrete { axis: u32, step: i32 },
 }
@@ -68,7 +68,8 @@ fn push_wayland_axis_steps(inputs: &mut Vec<WaylandInjectedInput>, axis: u32, st
 }
 
 /// 이벤트 하나를 `inputs` 에 잇는다. false = 바꿀 수 없어 버렸다(표에 없는 키 · 모르는 버튼 · 모르는 종류 · 스트림이 없는 이동).
-fn push_wayland_inputs_for_event(event: &RemoteInputEvent, stream_size: Option<(u32, u32)>, wheel: &mut WheelStepAccumulator, inputs: &mut Vec<WaylandInjectedInput>) -> bool {
+/// `pointer_target` = 지금 캡쳐 중인 디스플레이의 스트림 — 뷰어가 보는 화면 안의 자리로 이동을 옮긴다.
+fn push_wayland_inputs_for_event(event: &RemoteInputEvent, pointer_target: Option<PortalStream>, wheel: &mut WheelStepAccumulator, inputs: &mut Vec<WaylandInjectedInput>) -> bool {
     match event {
         RemoteInputEvent::Key { code, down, repeat } => {
             let Some(evdev) = evdev_keycode_for_key_code(code) else { return false };
@@ -79,9 +80,9 @@ fn push_wayland_inputs_for_event(event: &RemoteInputEvent, stream_size: Option<(
             inputs.push(WaylandInjectedInput::Keycode { evdev: i32::from(evdev), press: *down });
         }
         RemoteInputEvent::Move { x, y } => {
-            let Some((width, height)) = stream_size else { return false };
+            let Some(PortalStream { node, size: (width, height), .. }) = pointer_target else { return false };
             let (x, y) = stream_position_from_normalized(*x, *y, width, height);
-            inputs.push(WaylandInjectedInput::Motion { x, y });
+            inputs.push(WaylandInjectedInput::Motion { stream: node, x, y });
         }
         RemoteInputEvent::Button { n, down } => {
             let Some(evdev_button) = evdev_button_for_dom_button(*n) else { return false };
@@ -110,9 +111,9 @@ fn push_wayland_inputs_for_event(event: &RemoteInputEvent, stream_size: Option<(
 }
 
 /// (넣을 입력들, 바꾸지 못해 버린 이벤트 수). 묶음 크기와 권한은 세션 가드가 먼저 걸렀다(`SessionGuard::inject`).
-pub(crate) fn wayland_inputs_for_events(events: &[RemoteInputEvent], stream_size: Option<(u32, u32)>, wheel: &mut WheelStepAccumulator) -> (Vec<WaylandInjectedInput>, usize) {
+pub(crate) fn wayland_inputs_for_events(events: &[RemoteInputEvent], pointer_target: Option<PortalStream>, wheel: &mut WheelStepAccumulator) -> (Vec<WaylandInjectedInput>, usize) {
     let mut inputs = Vec::with_capacity(events.len());
-    let not_converted = events.iter().filter(|event| !push_wayland_inputs_for_event(event, stream_size, wheel, &mut inputs)).count();
+    let not_converted = events.iter().filter(|event| !push_wayland_inputs_for_event(event, pointer_target, wheel, &mut inputs)).count();
     (inputs, not_converted)
 }
 
@@ -125,7 +126,7 @@ fn send_inputs_to_portal(session: &PortalRemoteDesktopSession, inputs: &[Wayland
             WaylandInjectedInput::Keycode { evdev, press } => session.notify_keyboard_keycode(evdev, press),
             WaylandInjectedInput::Keysym { keysym, press } => session.notify_keyboard_keysym(keysym, press),
             WaylandInjectedInput::Button { evdev_button, press } => session.notify_pointer_button(evdev_button, press),
-            WaylandInjectedInput::Motion { x, y } => session.notify_pointer_motion_absolute(x, y),
+            WaylandInjectedInput::Motion { stream, x, y } => session.notify_pointer_motion_absolute(stream, x, y),
             WaylandInjectedInput::AxisDiscrete { axis, step } => session.notify_pointer_axis_discrete(axis, step),
         };
         if let Err(error) = sent {
@@ -182,8 +183,8 @@ impl WaylandInjectionDropLog {
 
 pub(crate) struct WaylandInputInjector {
     sink: WaylandInputSink,
-    /// 포인터 좌표의 기준(스트림 `size`). 없으면 이동을 환산할 수 없다.
-    stream_size: Option<(u32, u32)>,
+    /// 포인터 좌표의 기준 — 지금 캡쳐 중인 디스플레이의 스트림(`aim_pointer_at`). 없으면 이동을 환산할 수 없다.
+    pointer_target: Option<PortalStream>,
     /// 포털이 허락한 장치(`PORTAL_DEVICE_*`).
     allowed_devices: u32,
     wheel: WheelStepAccumulator,
@@ -194,25 +195,26 @@ pub(crate) struct WaylandInputInjector {
 
 impl WaylandInputInjector {
     pub(crate) fn not_connected() -> Self {
-        Self::with_sink(WaylandInputSink::NotConnected, None, 0)
+        Self::with_sink(WaylandInputSink::NotConnected, 0)
     }
 
     pub(crate) fn sending_to(session: Arc<PortalRemoteDesktopSession>) -> Self {
-        let (stream_size, allowed_devices) = (Some(session.stream_size), session.devices);
-        Self::with_sink(WaylandInputSink::Portal(session), stream_size, allowed_devices)
+        let allowed_devices = session.devices;
+        Self::with_sink(WaylandInputSink::Portal(session), allowed_devices)
     }
 
     #[cfg(test)]
-    pub(crate) fn recording(stream_size: (u32, u32), allowed_devices: u32, recorded: Arc<std::sync::Mutex<Vec<WaylandInjectedInput>>>) -> Self {
-        Self::with_sink(WaylandInputSink::Recorded(recorded), Some(stream_size), allowed_devices)
+    pub(crate) fn recording(allowed_devices: u32, recorded: Arc<std::sync::Mutex<Vec<WaylandInjectedInput>>>) -> Self {
+        Self::with_sink(WaylandInputSink::Recorded(recorded), allowed_devices)
     }
 
-    fn with_sink(sink: WaylandInputSink, stream_size: Option<(u32, u32)>, allowed_devices: u32) -> Self {
-        Self { sink, stream_size, allowed_devices, wheel: WheelStepAccumulator::new(), dropped: WaylandInjectionDropLog::default(), reported_missing_devices: false }
+    fn with_sink(sink: WaylandInputSink, allowed_devices: u32) -> Self {
+        Self { sink, pointer_target: None, allowed_devices, wheel: WheelStepAccumulator::new(), dropped: WaylandInjectionDropLog::default(), reported_missing_devices: false }
     }
 
-    pub(crate) fn stream_size(&self) -> Option<(u32, u32)> {
-        self.stream_size
+    /// 캡쳐를 띄울 때마다 — 이 뒤의 이동은 그 스트림 안의 자리다.
+    pub(crate) fn aim_pointer_at(&mut self, stream: Option<PortalStream>) {
+        self.pointer_target = stream;
     }
 
     /// 넣을 곳이 있는데 키보드나 포인터를 허락받지 못했다(동의 창의 원격 조작 스위치를 켜지 않았다).
@@ -222,7 +224,7 @@ impl WaylandInputInjector {
     }
 
     pub(crate) fn inject(&mut self, events: &[RemoteInputEvent]) {
-        let (mut inputs, not_converted) = wayland_inputs_for_events(events, self.stream_size, &mut self.wheel);
+        let (mut inputs, not_converted) = wayland_inputs_for_events(events, self.pointer_target, &mut self.wheel);
         let before = inputs.len();
         inputs.retain(|input| self.allowed_devices & input.needs_device() != 0);
         if inputs.len() < before && !self.reported_missing_devices && !matches!(self.sink, WaylandInputSink::NotConnected) {
@@ -252,9 +254,11 @@ mod tests {
         RemoteInputEvent::Key { code: code.into(), down, repeat: false }
     }
 
-    fn convert(events: &[RemoteInputEvent], stream_size: Option<(u32, u32)>) -> (Vec<WaylandInjectedInput>, usize) {
-        wayland_inputs_for_events(events, stream_size, &mut WheelStepAccumulator::new())
+    fn convert(events: &[RemoteInputEvent], pointer_target: Option<PortalStream>) -> (Vec<WaylandInjectedInput>, usize) {
+        wayland_inputs_for_events(events, pointer_target, &mut WheelStepAccumulator::new())
     }
+
+    const STREAM: PortalStream = PortalStream { node: 63, size: (1600, 900), primary: true };
 
     fn keycode(evdev: i32, press: bool) -> WaylandInjectedInput {
         WaylandInjectedInput::Keycode { evdev, press }
@@ -298,10 +302,10 @@ mod tests {
 
     #[test]
     fn moves_land_inside_the_stream_in_its_coordinates() {
-        let moved = |x, y| convert(&[RemoteInputEvent::Move { x, y }], Some((1600, 900))).0;
-        assert_eq!(moved(0, 0), [WaylandInjectedInput::Motion { x: 0.0, y: 0.0 }]);
+        let moved = |x, y| convert(&[RemoteInputEvent::Move { x, y }], Some(STREAM)).0;
+        assert_eq!(moved(0, 0), [WaylandInjectedInput::Motion { stream: 63, x: 0.0, y: 0.0 }]);
         // 끝값은 마지막 픽셀이다 — 스트림 밖으로 나가지 않는다
-        assert_eq!(moved(65535, 65535), [WaylandInjectedInput::Motion { x: 1599.0, y: 899.0 }]);
+        assert_eq!(moved(65535, 65535), [WaylandInjectedInput::Motion { stream: 63, x: 1599.0, y: 899.0 }]);
         // 스트림을 받기 전의 이동은 기준이 없다
         assert_eq!(convert(&[RemoteInputEvent::Move { x: 1, y: 1 }], None), (Vec::new(), 1));
     }
@@ -319,11 +323,13 @@ mod tests {
         let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
         let take_recorded = || std::mem::take(&mut *recorded.lock().unwrap_or_else(|e| e.into_inner()));
         let batch = [RemoteInputEvent::Move { x: 0, y: 0 }, key("KeyA", true), RemoteInputEvent::Button { n: 0, down: true }];
-        let mut pointer_only = WaylandInputInjector::recording((1600, 900), PORTAL_DEVICE_POINTER, Arc::clone(&recorded));
+        let mut pointer_only = WaylandInputInjector::recording(PORTAL_DEVICE_POINTER, Arc::clone(&recorded));
+        pointer_only.aim_pointer_at(Some(STREAM));
         assert!(pointer_only.lacks_control_devices());
         pointer_only.inject(&batch);
-        assert_eq!(take_recorded(), [WaylandInjectedInput::Motion { x: 0.0, y: 0.0 }, WaylandInjectedInput::Button { evdev_button: BTN_LEFT, press: true }]);
-        let mut both = WaylandInputInjector::recording((1600, 900), PORTAL_DEVICE_KEYBOARD | PORTAL_DEVICE_POINTER, Arc::clone(&recorded));
+        assert_eq!(take_recorded(), [WaylandInjectedInput::Motion { stream: 63, x: 0.0, y: 0.0 }, WaylandInjectedInput::Button { evdev_button: BTN_LEFT, press: true }]);
+        let mut both = WaylandInputInjector::recording(PORTAL_DEVICE_KEYBOARD | PORTAL_DEVICE_POINTER, Arc::clone(&recorded));
+        both.aim_pointer_at(Some(STREAM));
         assert!(!both.lacks_control_devices());
         both.inject(&batch);
         assert_eq!(take_recorded().len(), 3, "the batch order is kept and nothing is dropped");

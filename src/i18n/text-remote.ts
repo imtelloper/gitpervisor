@@ -143,6 +143,8 @@ function koEndReason(reason: RemoteSessionEndReason): string {
       return "화면 캡쳐 실패";
     case "bannerLost":
       return "접속 표시를 띄워 둘 수 없어 끊김(화면 잠금 · 표시 가려짐)";
+    case "hostConsentTimedOut":
+      return "화면 공유 동의 창에 응답 없음";
     case "idle":
       return "입력이 없어 끊음";
     case "unknown":
@@ -178,6 +180,8 @@ function enEndReason(reason: RemoteSessionEndReason): string {
       return "screen capture failed";
     case "bannerLost":
       return "session indicator could not stay on screen (screen locked or indicator covered)";
+    case "hostConsentTimedOut":
+      return "no answer to the screen sharing dialog";
     case "idle":
       return "ended after no input";
     case "unknown":
@@ -349,6 +353,8 @@ function koViewerByeReason(reason: RemoteSessionEndReason): string {
       return "원격 PC에서 화면 캡쳐에 실패했습니다.";
     case "bannerLost":
       return "원격 PC가 접속 표시를 화면에 띄워 둘 수 없어 접속을 끊었습니다(화면이 잠겼거나 표시가 가려졌습니다).";
+    case "hostConsentTimedOut":
+      return "원격 PC의 화면 공유 동의 창에 아무도 응답하지 않아 접속이 끝났습니다.";
     case "idle":
       return "입력이 없어 호스트가 연결을 끊었습니다.";
     case "unknown":
@@ -384,6 +390,8 @@ function enViewerByeReason(reason: RemoteSessionEndReason): string {
       return "Screen capture failed on the remote PC.";
     case "bannerLost":
       return "The remote PC could not keep its session indicator on screen and ended the connection (its screen was locked or the indicator was covered).";
+    case "hostConsentTimedOut":
+      return "No one answered the screen sharing dialog on the remote PC, so the connection ended.";
     case "idle":
       return "The host ended the connection because there was no input.";
     case "unknown":

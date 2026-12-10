@@ -4231,6 +4231,8 @@ export type RemoteSessionEndReason =
   | "captureFailed"
   /** 호스트의 세션 배너를 올리지 못했거나 가려진 것을 되돌리지 못해 도우미가 끊음(§5.4 배너 감시). 호스트 PC 가 잠겨도 이것이다. */
   | "bannerLost"
+  /** 호스트(Wayland) 앞의 사용자가 화면 공유 동의 창에 기한(60초) 안에 답하지 않아 도우미가 끝냄. */
+  | "hostConsentTimedOut"
   /** 제어 세션에 입력이 호스트 설정만큼 없어 호스트가 끊음(`idleDisconnectMinutes`). */
   | "idle"
   /** 이 앱이 모르는 사유 — 더 새 버전의 상대가 보낸 값(Rust `#[serde(other)]`). */

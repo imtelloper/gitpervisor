@@ -108,6 +108,8 @@ pub enum RemoteSessionEndReason {
     /// 호스트의 세션 배너를 올리지 못했거나, 숨겨지고 가려진 것을 되돌리지 못해 도우미가 끊었다(§5.4 배너 감시).
     /// 2026-12-01 배너를 없애 이제 만드는 곳이 없다 — 옛 호스트가 보낼 수 있어 뷰어가 읽도록 남긴다.
     BannerLost,
+    /// 호스트(Wayland) 앞의 사용자가 화면 공유 동의 창에 기한 안에 답하지 않아 도우미가 끝냈다.
+    HostConsentTimedOut,
     /// 제어 세션에 입력이 호스트 설정(`idleDisconnectMinutes`)만큼 없어 호스트가 끊었다. 옛 뷰어는 `Unknown`(일반 "끊김" 문구)으로 읽는다.
     Idle,
     #[serde(other)]

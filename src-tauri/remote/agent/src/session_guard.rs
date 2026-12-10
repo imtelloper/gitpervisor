@@ -40,6 +40,8 @@ pub(crate) enum SessionEndTrigger {
     ReplacedByNewSession,
     /// 호스트 앞의 사용자가 공유를 멈췄다(Wayland 동의 창 취소 · 상단 표시줄의 공유 중지).
     HostStoppedSharing,
+    /// 호스트의 화면 공유 동의 창(Wayland)에 기한 안에 아무도 답하지 않았다.
+    HostConsentTimedOut,
 }
 
 impl SessionEndTrigger {
@@ -52,6 +54,7 @@ impl SessionEndTrigger {
             Self::CaptureGaveUp => RemoteSessionEndReason::CaptureFailed,
             Self::ReplacedByNewSession => RemoteSessionEndReason::Preempted,
             Self::HostStoppedSharing => RemoteSessionEndReason::HostStopped,
+            Self::HostConsentTimedOut => RemoteSessionEndReason::HostConsentTimedOut,
         }
     }
 }
@@ -256,6 +259,11 @@ impl SessionGuard {
         // 목록보다 먼저 — net 은 목록을 받으면 곧바로 HelloAck 를 보낸다
         self.net.send_message(&AgentToNetMessage::LockSupport { can_lock: self.backend.can_lock() });
         let displays = self.backend.displays();
+        // 화면 없이 세션을 이어 두면 뷰어는 noDisplay 를 보며 기다릴 뿐이다 — 사유를 알리고 끝낸다(정리가 동의 창도 거둔다).
+        if self.backend.host_consent_timed_out() {
+            self.end_session(SessionEndTrigger::HostConsentTimedOut);
+            return;
+        }
         let no_display = displays.is_empty();
         self.net.send_message(&AgentToNetMessage::Displays { displays, capture_display_id: None });
         if no_display {
@@ -495,6 +503,7 @@ mod tests {
             (SessionEndTrigger::TerminationSignal, "hostShutdown"),
             (SessionEndTrigger::Panic, "unknown"),
             (SessionEndTrigger::HostStoppedSharing, "hostStopped"),
+            (SessionEndTrigger::HostConsentTimedOut, "hostConsentTimedOut"),
         ];
         for (index, (trigger, expected_reason)) in triggers.into_iter().enumerate() {
             let input_log = TempFakeInputLog::new(&format!("teardown-{index}"));
@@ -572,6 +581,27 @@ mod tests {
         fake_backend(&mut guard).awaiting_local_consent = true;
         guard.on_net_message(session_start(RemotePermission::View, false));
         assert_eq!(said(&written)[1..], ["NeedsLocalConsent", "Displays"]);
+    }
+
+    #[test]
+    fn a_consent_dialog_no_one_answers_ends_the_session_without_a_display_list() {
+        let input_log = TempFakeInputLog::new("consent-timed-out");
+        let (mut guard, written) = fake_guard(&input_log, None);
+        let fake = fake_backend(&mut guard);
+        fake.awaiting_local_consent = true;
+        fake.host_consent_timed_out = true;
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        assert!(guard.active.is_none());
+        assert_eq!(input_log.lines().last(), Some(&json!({ "marker": "sessionEnd", "reason": "hostConsentTimedOut" })));
+        // 동의 창 알림 뒤에 곧바로 끝 — 목록도 noDisplay 도 보내지 않는다
+        assert_eq!(
+            written_net_frames(&written),
+            [
+                WrittenNetFrame::Message(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::NeedsLocalConsent, detail: None })),
+                WrittenNetFrame::Message(AgentToNetMessage::LockSupport { can_lock: true }),
+                WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::HostConsentTimedOut }),
+            ]
+        );
     }
 
     #[test]

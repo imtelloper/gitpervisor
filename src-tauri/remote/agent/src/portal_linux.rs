@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{self, ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -22,6 +22,10 @@ const REMOTE_DESKTOP_INTERFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 const SCREEN_CAST_INTERFACE: &str = "org.freedesktop.portal.ScreenCast";
 const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_INTERFACE: &str = "org.freedesktop.portal.Session";
+/// 세션 동안 화면이 꺼지거나 잠기지 않게 하는 요청 — 포털 연결로 부르므로 연결이 닫히면 컴포지터 쪽에서도 풀린다.
+const SCREEN_SAVER_DESTINATION: &str = "org.freedesktop.ScreenSaver";
+const SCREEN_SAVER_OBJECT_PATH: &str = "/org/freedesktop/ScreenSaver";
+const SCREEN_SAVER_INTERFACE: &str = "org.freedesktop.ScreenSaver";
 
 /// `SelectDevices.types` · `Start` 응답의 `devices` 비트.
 pub(crate) const PORTAL_DEVICE_KEYBOARD: u32 = 1;
@@ -60,13 +64,40 @@ impl From<zvariant::Error> for PortalOpenFailure {
     }
 }
 
+/// 동의 창에서 고른 모니터 하나의 PipeWire 스트림.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PortalStream {
+    pub(crate) node: u32,
+    /// 스트림의 `size` — 논리 좌표다(입력 좌표도 이 크기 기준).
+    pub(crate) size: (u32, u32),
+    /// 원점(`position` (0,0))에 놓인 모니터, 그런 것이 없으면 첫 스트림. 포털은 주 모니터를 따로 알려 주지 않는다.
+    pub(crate) primary: bool,
+}
+
+impl crate::display_layout::LayoutDisplayOutput for PortalStream {
+    fn is_primary(&self) -> bool {
+        self.primary
+    }
+
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn is_same_display(&self, other: &Self) -> bool {
+        self.node == other.node
+    }
+
+    fn has_same_capture_source(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
 /// `Start` 가 허락한 것.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PortalStartGrant {
     pub(crate) devices: u32,
-    pub(crate) stream_node: u32,
-    /// 스트림의 `size` — 논리 좌표다(입력 좌표도 이 크기 기준).
-    pub(crate) stream_size: (u32, u32),
+    /// `Start` 가 준 순서 그대로 — 그 자리가 디스플레이 번호다.
+    pub(crate) streams: Vec<PortalStream>,
 }
 
 pub(crate) struct PortalRemoteDesktopSession {
@@ -74,8 +105,7 @@ pub(crate) struct PortalRemoteDesktopSession {
     remote_desktop: Proxy<'static>,
     screen_cast: Proxy<'static>,
     session: OwnedObjectPath,
-    pub(crate) stream_node: u32,
-    pub(crate) stream_size: (u32, u32),
+    pub(crate) streams: Vec<PortalStream>,
     pub(crate) devices: u32,
     /// 포털이 세션을 닫았다(GNOME 상단 표시줄의 공유 중지 · 포털 종료 · 버스 끊김).
     closed: Arc<AtomicBool>,
@@ -115,7 +145,41 @@ pub(crate) fn portal_restore_token(results: &HashMap<String, OwnedValue>) -> Opt
     }
 }
 
-/// `Start` 응답 해석. 스트림은 `multiple=false` 라 하나다 — 첫 스트림을 쓴다.
+/// 스트림 속성(a{sv})에서 (ii) 하나 — `size` · `position`.
+fn portal_stream_pair(properties: &zvariant::Dict<'_, '_>, name: &str) -> Option<Result<(i32, i32), ()>> {
+    let value = properties.iter().find_map(|(key, value)| matches!(unwrap_portal_variant(key), Value::Str(key) if key.as_str() == name).then(|| unwrap_portal_variant(value)))?;
+    let Value::Structure(pair) = value else { return Some(Err(())) };
+    match pair.fields() {
+        [first, second] => match (unwrap_portal_variant(first), unwrap_portal_variant(second)) {
+            (Value::I32(first), Value::I32(second)) => Some(Ok((*first, *second))),
+            _ => Some(Err(())),
+        },
+        _ => Some(Err(())),
+    }
+}
+
+/// (node, 크기, 원점에 놓였는가).
+fn parse_portal_stream(stream: &Value<'_>) -> Result<(u32, (u32, u32), bool), String> {
+    let Value::Structure(stream) = unwrap_portal_variant(stream) else { return Err("a portal stream is not a (node, properties) pair".to_string()) };
+    let [node, properties] = stream.fields() else { return Err("a portal stream is not a (node, properties) pair".to_string()) };
+    let (Value::U32(node), Value::Dict(properties)) = (unwrap_portal_variant(node), unwrap_portal_variant(properties)) else {
+        return Err("a portal stream is not a (node, properties) pair".to_string());
+    };
+    let (width, height) = match portal_stream_pair(properties, "size") {
+        None => return Err(format!("portal stream {node} has no size")),
+        Some(Err(())) => return Err(format!("portal stream {node} has a size that is not (width, height)")),
+        Some(Ok(size)) => size,
+    };
+    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else { return Err(format!("portal stream {node} has a negative size")) };
+    if width == 0 || height == 0 {
+        return Err(format!("portal stream {node} is {width}x{height}"));
+    }
+    // 위치는 모니터 소스에만 온다 — 없거나 모양이 틀리면 주 모니터 판정에서만 빠진다.
+    let at_origin = matches!(portal_stream_pair(properties, "position"), Some(Ok((0, 0))));
+    Ok((*node, (width, height), at_origin))
+}
+
+/// `Start` 응답 해석. 스트림은 동의 창에서 고른 모니터마다 하나다(`multiple=true`) — 하나라도 쓸 수 없으면 세션을 받지 않는다.
 pub(crate) fn parse_portal_start_results(results: &HashMap<String, OwnedValue>) -> Result<PortalStartGrant, String> {
     // 동의 창의 "Allow Remote Interaction" 스위치는 기본 꺼짐이다 — 없거나 0 이면 입력 없이 화면만 허락된 것이다.
     let devices = match portal_result(results, "devices") {
@@ -123,23 +187,13 @@ pub(crate) fn parse_portal_start_results(results: &HashMap<String, OwnedValue>) 
         _ => 0,
     };
     let Some(Value::Array(streams)) = portal_result(results, "streams") else { return Err("the portal granted no screen stream".to_string()) };
-    let Some(first) = streams.iter().next() else { return Err("the portal granted no screen stream".to_string()) };
-    let Value::Structure(stream) = unwrap_portal_variant(first) else { return Err("a portal stream is not a (node, properties) pair".to_string()) };
-    let [node, properties] = stream.fields() else { return Err("a portal stream is not a (node, properties) pair".to_string()) };
-    let (Value::U32(node), Value::Dict(properties)) = (unwrap_portal_variant(node), unwrap_portal_variant(properties)) else {
-        return Err("a portal stream is not a (node, properties) pair".to_string());
-    };
-    let size = properties.iter().find_map(|(key, value)| matches!(unwrap_portal_variant(key), Value::Str(key) if key.as_str() == "size").then(|| unwrap_portal_variant(value)));
-    let Some(Value::Structure(size)) = size else { return Err(format!("portal stream {node} has no size")) };
-    let [width, height] = size.fields() else { return Err(format!("portal stream {node} has a size that is not (width, height)")) };
-    let (Value::I32(width), Value::I32(height)) = (unwrap_portal_variant(width), unwrap_portal_variant(height)) else {
-        return Err(format!("portal stream {node} has a size that is not (width, height)"));
-    };
-    let (Ok(width), Ok(height)) = (u32::try_from(*width), u32::try_from(*height)) else { return Err(format!("portal stream {node} has a negative size")) };
-    if width == 0 || height == 0 {
-        return Err(format!("portal stream {node} is {width}x{height}"));
+    let parsed = streams.iter().map(parse_portal_stream).collect::<Result<Vec<_>, _>>()?;
+    if parsed.is_empty() {
+        return Err("the portal granted no screen stream".to_string());
     }
-    Ok(PortalStartGrant { devices, stream_node: *node, stream_size: (width, height) })
+    let primary = parsed.iter().position(|&(_, _, at_origin)| at_origin).unwrap_or(0);
+    let streams = parsed.into_iter().enumerate().map(|(index, (node, size, _))| PortalStream { node, size, primary: index == primary }).collect();
+    Ok(PortalStartGrant { devices, streams })
 }
 
 /// 복원 토큰 파일의 경로. `XDG_STATE_HOME` 은 절대 경로일 때만 쓴다(XDG 규칙 — 상대 경로는 무시한다).
@@ -210,6 +264,19 @@ fn no_portal_options() -> HashMap<&'static str, Value<'static>> {
     HashMap::new()
 }
 
+/// 지금 응답을 기다리는 Request 의 경로 — 동의 창이 떠 있는 동안에는 `Start` 의 것이다. 열기는 프로세스에 한 번에 하나뿐이라 자리도 하나다.
+static PENDING_PORTAL_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+
+/// 응답을 기다리는 요청을 거둔다(`Request.Close` — 포털이 그 창을 닫는다). 버려진 열기가 연결을 끊기 **전에** 부른다: 창이 떠 있는 채
+/// 연결만 끊으면 xdg-desktop-portal-gnome 이 한 번 죽었다(실기 2026-12-09, Ubuntu 24.04 — 화면이 꺼진 상태 · 재현은 안 됨).
+pub(crate) fn withdraw_pending_portal_request(connection: &Connection) {
+    let Some(request_path) = PENDING_PORTAL_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let closed = Proxy::new(connection, PORTAL_DESTINATION, request_path, REQUEST_INTERFACE).and_then(|proxy| proxy.call::<_, _, ()>("Close", &()));
+    if let Err(error) = closed {
+        agent_log!("the pending portal request could not be withdrawn (closing the connection withdraws it): {error}");
+    }
+}
+
 /// 포털 요청 하나: 그 Request 의 `Response` 를 먼저 구독하고, `call` 로 메서드를 부른 뒤 응답을 기다린다.
 fn await_portal_request(connection: &Connection, handle_token: &str, call: impl FnOnce() -> zbus::Result<OwnedObjectPath>) -> Result<HashMap<String, OwnedValue>, PortalOpenFailure> {
     let unique_name = connection.unique_name().ok_or_else(|| PortalOpenFailure::Failed("the session bus gave this connection no name".to_string()))?;
@@ -221,7 +288,10 @@ fn await_portal_request(connection: &Connection, handle_token: &str, call: impl 
         // 0.9 이전 포털의 모양 — 그러면 응답이 다른 경로로 와서 여기서 기다리는 것은 오지 않는다(부르는 쪽의 기한이 끝낸다).
         agent_log!("the portal answers on a request path other than the documented one; this request may never finish");
     }
-    let response = responses.next().ok_or_else(|| PortalOpenFailure::Failed("the session bus connection closed before the portal answered".to_string()))?;
+    *PENDING_PORTAL_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(request_path);
+    let response = responses.next();
+    *PENDING_PORTAL_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let response = response.ok_or_else(|| PortalOpenFailure::Failed("the session bus connection closed before the portal answered".to_string()))?;
     let (code, results): (u32, HashMap<String, OwnedValue>) = response.body().deserialize()?;
     match code {
         0 => Ok(results),
@@ -232,9 +302,9 @@ fn await_portal_request(connection: &Connection, handle_token: &str, call: impl 
 
 impl PortalRemoteDesktopSession {
     /// 세션을 열고 화면 · 입력을 허락받는다. 블로킹이다 — 처음에는 호스트 화면에 GNOME 동의 창이 뜨고 사용자가 누를 때까지
-    /// 돌아오지 않는다(부르는 쪽이 스레드 + 기한으로 감싼다). 새 복원 토큰은 받자마자 파일에 쓰고 돌려준다.
-    pub(crate) fn open(restore_token: Option<String>) -> Result<(Self, Option<String>), PortalOpenFailure> {
-        let connection = Connection::session()?;
+    /// 돌아오지 않는다(부르는 쪽이 스레드 + 기한으로 감싼다). 연결은 부르는 쪽이 만들어 사본을 쥔다 — 기다림을 버릴 때 그 사본을
+    /// 닫으면 이 호출이 끝나고 동의 창이 내려간다. 새 복원 토큰은 받자마자 파일에 쓰고 돌려준다.
+    pub(crate) fn open(connection: Connection, restore_token: Option<String>) -> Result<(Self, Option<String>), PortalOpenFailure> {
         let remote_desktop = Proxy::new(&connection, PORTAL_DESTINATION, PORTAL_OBJECT_PATH, REMOTE_DESKTOP_INTERFACE)?;
         let screen_cast = Proxy::new(&connection, PORTAL_DESTINATION, PORTAL_OBJECT_PATH, SCREEN_CAST_INTERFACE)?;
 
@@ -264,8 +334,8 @@ impl PortalRemoteDesktopSession {
             close_portal_session(&connection, &session);
             return Err(PortalOpenFailure::Failed(format!("the portal session's Closed signal could not be watched: {error}")));
         }
-        let PortalStartGrant { devices, stream_node, stream_size } = grant;
-        Ok((Self { connection, remote_desktop, screen_cast, session, stream_node, stream_size, devices, closed, closing: AtomicBool::new(false) }, new_token))
+        let PortalStartGrant { devices, streams } = grant;
+        Ok((Self { connection, remote_desktop, screen_cast, session, streams, devices, closed, closing: AtomicBool::new(false) }, new_token))
     }
 
     fn select_and_start(connection: &Connection, remote_desktop: &Proxy<'static>, screen_cast: &Proxy<'static>, session: &OwnedObjectPath, restore_token: Option<String>) -> Result<(PortalStartGrant, Option<String>), PortalOpenFailure> {
@@ -286,7 +356,7 @@ impl PortalRemoteDesktopSession {
             let options = portal_options([
                 ("handle_token", Value::from(token.as_str())),
                 ("types", Value::U32(PORTAL_SOURCE_MONITOR)),
-                ("multiple", Value::Bool(false)),
+                ("multiple", Value::Bool(true)),
                 ("cursor_mode", Value::U32(PORTAL_CURSOR_EMBEDDED)),
             ]);
             screen_cast.call("SelectSources", &(session, options))
@@ -318,8 +388,9 @@ impl PortalRemoteDesktopSession {
         self.remote_desktop.call_noreply(method, body).map_err(|error| format!("{method} failed: {error}"))
     }
 
-    pub(crate) fn notify_pointer_motion_absolute(&self, x: f64, y: f64) -> Result<(), String> {
-        self.notify("NotifyPointerMotionAbsolute", &(&self.session, no_portal_options(), self.stream_node, x, y))
+    /// 좌표는 그 스트림(`stream` = node)의 `size` 기준이다.
+    pub(crate) fn notify_pointer_motion_absolute(&self, stream: u32, x: f64, y: f64) -> Result<(), String> {
+        self.notify("NotifyPointerMotionAbsolute", &(&self.session, no_portal_options(), stream, x, y))
     }
 
     pub(crate) fn notify_pointer_button(&self, evdev_button: i32, pressed: bool) -> Result<(), String> {
@@ -336,6 +407,17 @@ impl PortalRemoteDesktopSession {
 
     pub(crate) fn notify_keyboard_keysym(&self, keysym: i32, pressed: bool) -> Result<(), String> {
         self.notify("NotifyKeyboardKeysym", &(&self.session, no_portal_options(), keysym, u32::from(pressed)))
+    }
+
+    /// 화면이 꺼지거나 잠기지 않게 한다. 돌려주는 쿠키로 `uninhibit_screen_saver` 를 부른다.
+    pub(crate) fn inhibit_screen_saver(&self) -> Result<u32, String> {
+        let proxy = Proxy::new(&self.connection, SCREEN_SAVER_DESTINATION, SCREEN_SAVER_OBJECT_PATH, SCREEN_SAVER_INTERFACE).map_err(|error| error.to_string())?;
+        proxy.call("Inhibit", &("Gitpervisor", "A remote desktop session is viewing this screen")).map_err(|error| format!("Inhibit failed: {error}"))
+    }
+
+    pub(crate) fn uninhibit_screen_saver(&self, cookie: u32) -> Result<(), String> {
+        let proxy = Proxy::new(&self.connection, SCREEN_SAVER_DESTINATION, SCREEN_SAVER_OBJECT_PATH, SCREEN_SAVER_INTERFACE).map_err(|error| error.to_string())?;
+        proxy.call::<_, _, ()>("UnInhibit", &(cookie,)).map_err(|error| format!("UnInhibit failed: {error}"))
     }
 
     /// 세션을 닫는다(GNOME 의 공유 표시가 내려간다). 두 번째부터는 아무것도 하지 않는다.
@@ -365,6 +447,8 @@ fn close_portal_session(connection: &Connection, session: &ObjectPath<'_>) {
         // 포털이 먼저 닫은 세션(동의 창 취소 · 상단 표시줄의 공유 중지)은 객체가 이미 없다 — 닫힌 것이다. 그 오류 글에는 세션 경로가
         // 실려 있어 로그로 옮기지 않는다(실기 2026-12-09: 두 경로 모두 이 오류가 났다).
         Err(zbus::Error::MethodError(name, _, _)) if matches!(name.as_str(), "org.freedesktop.DBus.Error.UnknownMethod" | "org.freedesktop.DBus.Error.UnknownObject") => {}
+        // 연결이 이미 끊겼다 — 버려진 열기(동의 창 무응답 · 대기 중 뷰어 이탈)가 연결을 닫았고, 포털은 그 순간 세션을 닫는다.
+        Err(zbus::Error::InputOutput(_)) => {}
         Err(error) => agent_log!("the portal session could not be closed (the portal closes it when this connection ends): {error}"),
     }
 }
@@ -436,12 +520,29 @@ mod tests {
     fn the_start_answer_yields_the_stream_size_node_and_devices() {
         let streams = Value::from(vec![stream(63, vec![("size", Value::from((1600i32, 900i32))), ("position", Value::from((0i32, 0i32))), ("source_type", Value::U32(1))])]);
         let results = start_results(Some(3), Some(streams), Some("0d9c2a3e-token"));
-        assert_eq!(parse_portal_start_results(&results), Ok(PortalStartGrant { devices: 3, stream_node: 63, stream_size: (1600, 900) }));
+        assert_eq!(parse_portal_start_results(&results), Ok(PortalStartGrant { devices: 3, streams: vec![PortalStream { node: 63, size: (1600, 900), primary: true }] }));
         assert_eq!(portal_restore_token(&results).as_deref(), Some("0d9c2a3e-token"));
         // 동의 창에서 원격 조작 스위치를 켜지 않았다 — devices 가 0 이거나 없다
         let screen_only = start_results(None, Some(Value::from(vec![stream(5, vec![("size", Value::from((1920i32, 1080i32)))])])), None);
         assert_eq!(parse_portal_start_results(&screen_only).map(|grant| grant.devices), Ok(0));
         assert_eq!(portal_restore_token(&screen_only), None);
+    }
+
+    #[test]
+    fn every_chosen_monitor_becomes_a_stream_in_the_order_given() {
+        // 왼쪽에 둔 보조 모니터가 먼저 왔다 — 주 모니터는 원점에 놓인 쪽이다
+        let streams = Value::from(vec![
+            stream(71, vec![("size", Value::from((1280i32, 1024i32))), ("position", Value::from((-1280i32, 0i32))), ("source_type", Value::U32(1))]),
+            stream(72, vec![("size", Value::from((1920i32, 1080i32))), ("position", Value::from((0i32, 0i32))), ("source_type", Value::U32(1))]),
+        ]);
+        let grant = parse_portal_start_results(&start_results(Some(3), Some(streams), None)).unwrap();
+        assert_eq!(grant.streams, [PortalStream { node: 71, size: (1280, 1024), primary: false }, PortalStream { node: 72, size: (1920, 1080), primary: true }]);
+        // 원점에 놓인 것이 없으면(위치가 오지 않았다) 첫 스트림이 주 모니터다
+        let unplaced = Value::from(vec![stream(5, vec![("size", Value::from((800i32, 600i32)))]), stream(6, vec![("size", Value::from((1024i32, 768i32))), ("position", Value::from((800i32, 0i32)))])]);
+        assert_eq!(parse_portal_start_results(&start_results(None, Some(unplaced), None)).unwrap().streams.iter().map(|stream| stream.primary).collect::<Vec<_>>(), [true, false]);
+        // 하나라도 쓸 수 없으면 받지 않는다 — 어느 번호가 어느 모니터인지 어긋난다
+        let one_broken = Value::from(vec![stream(5, vec![("size", Value::from((800i32, 600i32)))]), stream(6, vec![("position", Value::from((800i32, 0i32)))])]);
+        assert!(parse_portal_start_results(&start_results(None, Some(one_broken), None)).unwrap_err().contains("portal stream 6 has no size"));
     }
 
     #[test]

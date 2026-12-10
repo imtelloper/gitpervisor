@@ -191,9 +191,13 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     let Some(options) = options else { return AGENT_EXIT_OK };
     let (events, incoming) = mpsc::channel();
     let backlog = Arc::new(NetInputBacklog::default());
+    let session_end_queued = {
+        let backlog = Arc::clone(&backlog);
+        move || backlog.session_end_is_queued()
+    };
     #[cfg(feature = "fake-agent")]
     let backend = match &options.fake_input_log {
-        None => DesktopBackend::for_this_os(),
+        None => DesktopBackend::for_this_os(session_end_queued),
         Some(input_log) => match desktop_backend::FakeDesktop::open(input_log) {
             Ok(fake) => DesktopBackend::Fake(fake),
             Err(error) => {
@@ -203,7 +207,7 @@ pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
         },
     };
     #[cfg(not(feature = "fake-agent"))]
-    let backend = DesktopBackend::for_this_os();
+    let backend = DesktopBackend::for_this_os(session_end_queued);
     if matches!(backend, DesktopBackend::Unavailable) {
         agent_log!("no desktop backend is available here: sessions get no video and input is dropped");
     }
@@ -404,6 +408,14 @@ struct NetInputBacklog {
     last_session_end_at: AtomicUsize,
     /// 주 루프가 꺼낸 net 메시지 수.
     messages_taken: AtomicUsize,
+}
+
+impl NetInputBacklog {
+    /// 주 루프가 지금 처리 중인 메시지 뒤에 세션의 끝(`SessionEnd` · 링크 닫힘)이 와 있는가 — 주 스레드를 오래 막는 일(Wayland 의
+    /// 동의 창 대기)이 그 끝을 기다리지 않고 비키게 한다. 지금 처리 중인 것보다 앞의 `SessionEnd` 는 이미 지난 세션의 것이다.
+    fn session_end_is_queued(&self) -> bool {
+        self.last_session_end_at.load(Ordering::SeqCst) > self.messages_taken.load(Ordering::SeqCst)
+    }
 }
 
 /// 세션의 끝이 대기열 뒤에 와 있으면 하지 않고 넘기는 일인가. 끝나는 세션의 화면을 다시 잡거나 입력을 더 넣을 이유가 없고,
@@ -1121,6 +1133,20 @@ mod tests {
         let closed = NetInputBacklog::default();
         assert_eq!(read(&[NetToAgentMessage::CaptureStop, NetToAgentMessage::CaptureStop], &closed), (NetLinkClose::Eof, 2));
         assert_eq!(closed.last_session_end_at.load(Ordering::SeqCst), usize::MAX);
+        assert!(closed.session_end_is_queued(), "a closed link ends whatever the main loop is waiting in");
+
+        // 주 루프가 1번(SessionStart)을 처리하는 중(동의 창 대기) — 그 뒤에 온 SessionEnd 를 알아챈다
+        let waiting = NetInputBacklog::default();
+        waiting.messages_taken.store(1, Ordering::SeqCst);
+        assert!(!waiting.session_end_is_queued());
+        // 읽기 스레드가 그 뒤의 SessionEnd(2번)를 적었다
+        waiting.last_session_end_at.store(2, Ordering::SeqCst);
+        assert!(waiting.session_end_is_queued());
+        // 이미 처리한 메시지보다 앞의 SessionEnd 는 지난 세션의 것이다
+        let later = NetInputBacklog::default();
+        later.messages_taken.store(3, Ordering::SeqCst);
+        later.last_session_end_at.store(2, Ordering::SeqCst);
+        assert!(!later.session_end_is_queued());
 
         // 주 루프가 꺼내지 않은 메시지가 상한에 닿으면 더 쌓지 않고 링크를 끝낸다
         let flood = vec![NetToAgentMessage::CaptureStop; AGENT_NET_BACKLOG_MAX_MESSAGES + 5];

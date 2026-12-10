@@ -665,6 +665,11 @@ console.log("뷰어 창 — 파일 버튼의 상태");
 console.log("뷰어 창 — 호스트의 모니터 구성 변경");
 {
   const session = await load("remote-viewer-session.ts");
+  // 창이 받는 바이트부터 — 리듀서만 재면 파서가 type 을 버려도 초록이다(실제로 "Displays" 가 그렇게 빠져 있었다).
+  const linkJson = (message) => video.parseRemoteViewerLinkMessage(new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(message))]));
+  const parsedTypes = ["State", "Path", "VideoHeader", "Notice", "Displays"].map((type) => linkJson({ type }).kind);
+  check("창 메시지 파서가 ViewerNetToGuiMessage 의 type 을 전부 받는다", parsedTypes.every((kind) => kind === "json"), parsedTypes.join(","));
+  check("모르는 type 은 받지 않는다", linkJson({ type: "Nope" }).kind === "invalid");
   const five = [0, 1, 2, 3, 4].map((id) => ({ id, width: 1920, height: 1080, primary: id === 0 }));
   const three = five.slice(0, 3);
   const displaysMessage = (displays) => ({ type: "Displays", displays });

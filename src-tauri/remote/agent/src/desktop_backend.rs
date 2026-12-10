@@ -122,8 +122,11 @@ pub(crate) enum DesktopBackend {
 // 기록에만 실린다) — 실제 백엔드가 그 인자를 쓰게 되면 지운다.
 #[cfg_attr(not(feature = "fake-agent"), allow(unused_variables))]
 impl DesktopBackend {
-    /// 가짜가 아닌 실행이 쓰는 백엔드.
-    pub(crate) fn for_this_os() -> Self {
+    /// 가짜가 아닌 실행이 쓰는 백엔드. `session_end_queued` = 주 루프가 아직 꺼내지 않은 세션의 끝이 있는가 — 주 스레드를 오래
+    /// 막는 백엔드(Wayland 의 동의 창 대기)가 그 사이에 끝난 세션을 알아채는 데 쓴다.
+    // 그 표시를 쓰는 백엔드는 Wayland 뿐이다.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub(crate) fn for_this_os(session_end_queued: impl Fn() -> bool + Send + 'static) -> Self {
         #[cfg(windows)]
         {
             Self::Windows(WindowsDesktop::new())
@@ -132,7 +135,7 @@ impl DesktopBackend {
         {
             let env = |name: &str| std::env::var(name).ok();
             if crate::desktop_wayland::linux_session_is_wayland(env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref()) {
-                return Self::Wayland(crate::desktop_wayland::WaylandDesktop::new());
+                return Self::Wayland(crate::desktop_wayland::WaylandDesktop::new(Box::new(session_end_queued)));
             }
             let display = crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref());
             match display.and_then(|display| crate::desktop_x11::X11Desktop::connect(&display)) {
@@ -186,6 +189,18 @@ impl DesktopBackend {
             Self::Wayland(desktop) => desktop.host_stopped_sharing(),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.host_stopped_sharing,
+            _ => false,
+        }
+    }
+
+    /// 호스트 앞의 사용자가 화면 공유 동의 창에 기한 안에 답하지 않았는가(Wayland 포털 — `displays` 가 정한다). 세션 가드가 세션을
+    /// `hostConsentTimedOut` 으로 끝낸다. 동의 창이 없는 백엔드는 언제나 false.
+    pub(crate) fn host_consent_timed_out(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Wayland(desktop) => desktop.host_consent_timed_out(),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) => fake.host_consent_timed_out,
             _ => false,
         }
     }
@@ -678,6 +693,8 @@ pub(crate) struct FakeDesktop {
     pub(crate) awaiting_local_consent: bool,
     /// `host_stopped_sharing` 의 답. 세션 가드의 배선을 재는 테스트만 켠다.
     pub(crate) host_stopped_sharing: bool,
+    /// `host_consent_timed_out` 의 답. 세션 가드의 배선을 재는 테스트만 켠다.
+    pub(crate) host_consent_timed_out: bool,
     /// 가짜 모니터의 지금 해상도(`FAKE_DISPLAY_MODES` 중 하나). 캡쳐(시험 무늬)는 이 값과 상관없이 같은 크기다.
     display_mode: RemoteDisplayMode,
 }
@@ -696,6 +713,7 @@ impl FakeDesktop {
             host_clipboard_copy: std::env::var(crate::FAKE_AGENT_HOST_CLIPBOARD_ENV).ok(),
             awaiting_local_consent: false,
             host_stopped_sharing: false,
+            host_consent_timed_out: false,
             display_mode: FAKE_DISPLAY_MODES[0],
         })
     }
