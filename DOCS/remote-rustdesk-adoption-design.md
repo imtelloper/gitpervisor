@@ -365,3 +365,26 @@ N 의 계약(`RemoteDisplay.modes` · `set_display_mode` → `DisplayModeSet { d
 **공통**: `display_layout.rs` 의 `#[cfg_attr(not(windows), allow(dead_code))]` 5줄을 지운다(이제 세 OS 가 쓴다). 테스트 백엔드(`recording_inputs`)는 Windows 처럼 바꾸기를 거절한다.
 
 **실기 필수**: gpv-ubuntu Xorg 세션(GNOME — mutter 가 바깥의 RandR 변경을 받아들이는지 · 세션 끝 복귀 · 도우미 강제 종료 뒤 net 의 복구), macOS(Retina 내장 패널 · 외장 모니터 · 권한 창이 뜨는지).
+
+## 11. 4차 결과(2026-12-10) — P · Q
+
+워크트리 `remote-followup` 에서 구현하고 main 끝(뷰어 [끊기] 수정 8ea8407 포함) 위로 충돌 없이 리베이스했다. 앱 화면 · 실기 · e2e 는 하지 않았다. **이 PC 의 실제 화면은 캡처하지도 해상도를 바꾸지도 않았다.**
+
+### P 결과 — 커서 2단계
+
+뷰어의 커서 선택이 "원격 모양"인 제어 세션은 첫 캡처부터 `--no-cursor` 로 뜬다(`Hello.hideVideoCursor` → `host_session_draws_video_cursor` → `CaptureStart.cursor`). 도중에 선택을 바꾸면 `VideoCursor { on }` 으로 다시 띄운다. 원격 커서가 숨으면 `CursorShape.hidden` 이 가고 "원격 모양"의 포인터가 작은 점이 된다. 허용 커맨드 20 → 21(`remote_viewer_video_cursor`).
+
+- **설계와 달라진 것**: 숨음은 새 종류를 만들지 않고 `FlvCursorShape` 의 0×0 표식으로 흐른다(도우미 링크 · 분리기를 고치지 않는다). 숨음 태그는 영상에 커서를 그리는 실행에서도 나간다 — 뷰어는 "원격 모양"일 때만 점으로 바꾸므로 해가 없다. DXGI 는 `--no-cursor` 여도 보임 · 모양이 바뀌면 프레임을 하나 만든다(태그가 프레임에 실려 간다) — 위치만 바뀐 것은 만들지 않는다. 화살표 ↔ 점 사이의 변경은 호스트로 보내지 않는다(영상 속 커서가 그대로다). `CaptureStart.cursor` 는 true 면 싣지 않아 옛 JSON 과 같다.
+- **DXGI 의 숨음**: 포인터 위치를 한 번이라도 받은 뒤의 `Visible = false` 만 숨음으로 친다(받기 전은 모르는 것). 그래서 마우스가 없어 커서가 처음부터 숨은 PC 는 첫 프레임에서 숨음이 가고 뷰어 포인터가 점으로 시작할 수 있다 — 실기에서 본다.
+- **검증**(Windows): core 133 · net 108 · agent 202(15 ignored) · `fake_agent_process` 9 · `relay_session` 53(1 ignored) · `remote_processes` 12 · 메인 크레이트 대상 117 · tsc 오류 0 · 프런트 판정 308. 구현 중 `relay_session` 의 파일 전송 취소 테스트가 한 번 실패했다(알려진 간헐 — 다시 돌려 통과, 합친 판 회차는 통과).
+- **검증**(우분투 VM): 도우미 크레이트 `check` 두 기능 조합 통과 · lib 177(9 ignored) · `x11_capture_process` 통과. 경고 8건은 전부 `logon_service_plan.rs`(이번 변경 밖).
+- **변이 확인**: `host_session_draws_video_cursor` 에서 "보기 전용은 언제나 그린다"를 빼면 셋이 빨개진다 — `only_a_control_session_can_hide_the_cursor_in_the_video` · `a_view_only_session_draws_the_video_cursor_even_when_the_viewer_asks_to_hide_it` · `a_control_viewer_that_hides_…_drawn_again_when_lowered`.
+- **실기로만**: Windows 에서 커서가 하나로 보이는지 · 입력 중 숨는 포인터가 점이 되는지 · 다른 모니터로 나갔을 때 · 마우스 없는 PC · UAC/잠금 화면의 SYSTEM 캡처에 `--no-cursor` 가 통과하는지(단언은 있다), X11, 선택을 바꿀 때 화면이 끊기는 길이(재시작 관문 1초).
+
+### Q 결과 — 해상도 바꾸기 X11 · macOS
+
+- **X11**: 설계의 순서(루트 키우기 → `SetCrtcConfig` → 루트 맞추기, 서버를 잡은 채)가 그대로 통했다. Xvfb 는 `RRCreateMode` + `RRAddOutputMode` 로 붙인 모드로의 전환을 받아 준다 — 통합 테스트 `a_virtual_x_server_changes_a_monitor_mode_and_restores_it` 가 1280×720 → 800×600 → 복귀를 실제로 지나며 키우기 · 줄이기 양쪽을 다 밟는다. 서버 잡기는 가드(`X11ServerGrab`)가 Drop 에서 놓는다.
+- **설계와 달라진 것**: 새 배치가 `GetScreenSizeRange` 의 최소보다 작으면 거절하지 않고 최소로 맞춘다(xrandr 와 같다 — 거절하면 그 모드는 메뉴에 떠도 늘 실패한다). 최대를 넘을 때만 거절. mm 는 연결할 때 받은 화면 값으로 DPI 를 유지하고, 서버가 0 을 알리면 96 DPI. `GetOutputInfo` · `GetCrtcInfo` 가 Success 가 아니거나 CRTC 의 모드가 자원 표에 없으면 빈 메뉴.
+- **macOS**: `CGDisplaySetDisplayMode` · `CGRestorePermanentDisplayConfiguration`. 되돌릴 디스플레이가 하나라도 있을 때만 한 번 부른다. 회전된 디스플레이는 따로 거르지 않았다. **컴파일하지 못했다** — CI 의 macOS 빌드가 첫 확인이다(K · L 의 macOS 코드와 같은 처지).
+- **변이 확인**: X11 되돌리기에서 실제 전환 호출을 빼면 통합 테스트가 빨개진다(되돌린 뒤 800×600 으로 남는다).
+- **실기로만**: gpv-ubuntu 의 GNOME Xorg 세션(mutter 가 바깥의 RandR 변경을 받아들이는지 · 세션 끝 복귀 · 도우미를 강제로 죽인 뒤 net 의 `--restore-displays`), 모니터 여럿인 배치, macOS(Retina 내장 · 외장 · 권한 창).
