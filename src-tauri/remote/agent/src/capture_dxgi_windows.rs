@@ -344,6 +344,90 @@ fn system_capture_desktop_was_left() -> bool {
     }
 }
 
+/// 새 그림 없이 돌아온 `wait_for_change` 에서 이 캡쳐를 끝낼 이유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DxgiIdleEnd {
+    /// SYSTEM 캡쳐가 붙은 데스크톱이 더는 입력 데스크톱이 아니다.
+    DesktopLeft,
+    /// SYSTEM 캡쳐를 연 뒤 세션이 잠기거나 풀렸다.
+    LockChanged { locked: bool },
+    /// 사용자 토큰 캡쳐가 볼 수 없는 화면(보안 데스크톱 · 잠금 · 화면 보호기)이 됐다.
+    ScreenUnavailable,
+}
+
+impl DxgiIdleEnd {
+    fn exit_code(self) -> i32 {
+        match self {
+            Self::DesktopLeft | Self::LockChanged { .. } => CAPTURE_EXIT_SOURCE_CHANGED,
+            Self::ScreenUnavailable => CAPTURE_EXIT_SOURCE_ACCESS_DENIED,
+        }
+    }
+}
+
+/// Win+L 은 입력 데스크톱을 Winlogon 으로 0.1~0.45초 옮겼다가 Default(LockApp)로 되돌린다(remote-logon-screen-design 실측 8). 그 뒤의 SYSTEM
+/// 캡쳐는 데스크톱 이름이 같아 끝나지 않았고 잠긴 뒤로 한 장도 주지 않아 뷰어가 잠그기 전 화면에 멈췄다 — 첫 클릭이 LogonUI(Winlogon)로 넘겨
+/// ACCESS_LOST 가 나서야 풀렸다(0.95.16 · 0.95.17 VM). 그래서 잠김이 바뀌는 것도 데스크톱 전환처럼 새 프로세스로 다시 띄운다. 기준은 연 때의
+/// 잠김이다(다시 복제 · 그림마다 바꾸지 않는다) — 전환 중에 잡힌 한 장(검은 화면)이 기준을 옮겨 다시 멈추지 않게.
+fn dxgi_idle_end(
+    runs_as_system: bool,
+    system_locked_at_open: bool,
+    desktop_left: impl FnOnce() -> bool,
+    session_locked: impl FnOnce() -> bool,
+    screen_unavailable: impl FnOnce() -> bool,
+) -> Option<DxgiIdleEnd> {
+    if !runs_as_system {
+        return screen_unavailable().then_some(DxgiIdleEnd::ScreenUnavailable);
+    }
+    if desktop_left() {
+        return Some(DxgiIdleEnd::DesktopLeft);
+    }
+    let locked = session_locked();
+    (locked != system_locked_at_open).then_some(DxgiIdleEnd::LockChanged { locked })
+}
+
+/// 새 그림 없이 돌아올 때마다 재지 않고 이 간격에 한 번 잰다 — 잠김은 세션 관리자 RPC 이고, 그림 없는 돌아옴은 보정 장(0ms 확인)이나 그림 없는
+/// 갱신이 오는 동안 장마다(최대 60번/초) 생긴다. 목표는 전환 뒤 1~2초 안의 재시작이다.
+const DXGI_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+/// 그림 없이 지난 시간을 이 간격에 한 줄 적는다(진단) — 장을 못 낸 주기는 `capture: stats` 가 찍히지 않아(native_capture) 멈춤과 "돌지만 그림이
+/// 없음"을 로그로 가를 수 없었다(0.95.17 VM).
+const DXGI_IDLE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+fn dxgi_idle_check_is_due(last_check: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_check) >= DXGI_IDLE_CHECK_INTERVAL
+}
+
+/// 마지막 새 그림 뒤로 `AcquireNextFrame` 이 무엇을 줬는지(진단).
+#[derive(Debug)]
+struct DxgiIdleDiagnosis {
+    since: Instant,
+    reported: Instant,
+    timeouts: u32,
+    updates_without_picture: u32,
+    pointer_only_updates: u32,
+    duplicated_again: u32,
+}
+
+impl DxgiIdleDiagnosis {
+    fn new(now: Instant) -> Self {
+        Self { since: now, reported: now, timeouts: 0, updates_without_picture: 0, pointer_only_updates: 0, duplicated_again: 0 }
+    }
+
+    fn report_if_due(&mut self, now: Instant) -> Option<String> {
+        if now.saturating_duration_since(self.reported) < DXGI_IDLE_REPORT_INTERVAL {
+            return None;
+        }
+        self.reported = now;
+        Some(format!(
+            "no new picture for {:.0}s: {} waits timed out, {} updates without a picture ({} only moved the pointer), {} re-duplications",
+            now.saturating_duration_since(self.since).as_secs_f64(),
+            self.timeouts,
+            self.updates_without_picture,
+            self.pointer_only_updates,
+            self.duplicated_again
+        ))
+    }
+}
+
 #[derive(Default)]
 struct DxgiPointerState {
     visible: bool,
@@ -400,6 +484,11 @@ struct DxgiDesktopDuplication {
     adapter_luid: LUID,
     /// 권한 입력 중계가 띄운 SYSTEM 캡쳐 자식이다 — 보안 데스크톱 · 잠금 화면에서도 미리 끝내지 않는다(부록 D-7).
     runs_as_system: bool,
+    /// SYSTEM 캡쳐를 열 때 세션이 잠겨 있었다(`dxgi_idle_end`). 사용자 토큰 캡쳐는 쓰지 않는다.
+    system_locked_at_open: bool,
+    /// 마지막으로 `dxgi_idle_end` 를 잰 때.
+    idle_checked_at: Instant,
+    idle: DxgiIdleDiagnosis,
     has_picture: bool,
     /// false = `--no-cursor`(§10-P) — 커서를 섞지 않고, 포인터가 움직인 것만으로는 새 그림을 내지 않는다(그릴 것이 없다 — 비트레이트를
     /// 아낀다). 모양 · 숨음 수집은 그대로다.
@@ -448,6 +537,8 @@ impl DxgiDesktopDuplication {
             agent_log!("capture: the screen is not available (lock screen, UAC or screen saver)");
             return Err(CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
         }
+        // 복제를 만들기 전에 잰다 — 잠기는 중에 열었다면 바뀐 것으로 읽혀 한 번 더 다시 뜰 뿐이다.
+        let system_locked_at_open = runs_as_system && windows_session_is_locked();
         let (mut device, mut context) = (None, None);
         let mut create_device = |flags| unsafe {
             D3D11CreateDevice(
@@ -507,6 +598,9 @@ impl DxgiDesktopDuplication {
             rotation,
             adapter_luid,
             runs_as_system,
+            system_locked_at_open,
+            idle_checked_at: Instant::now(),
+            idle: DxgiIdleDiagnosis::new(Instant::now()),
             has_picture: false,
             draws_cursor,
             pointer: DxgiPointerState::default(),
@@ -517,23 +611,52 @@ impl DxgiDesktopDuplication {
 
     /// `until` 까지 화면 · 커서가 바뀌기를 기다린다. Ok(true) = 바뀌었다(`compose` 로 그림을 만든다), Ok(false) = 그때까지 그대로다.
     fn wait_for_change(&mut self, until: Instant) -> Result<bool, i32> {
+        if self.acquire_change(until)? {
+            self.idle = DxgiIdleDiagnosis::new(Instant::now());
+            return Ok(true);
+        }
+        self.end_if_the_screen_moved_away()?;
+        Ok(false)
+    }
+
+    /// 새 그림 없이 돌아올 때마다(시간 초과뿐 아니라 그림 없는 갱신 · 다시 복제 뒤에도) 일정 간격으로 잰다 — 0.95.16 판은 시간 초과에서만 재서,
+    /// 잠긴 뒤 시간 초과가 한 번도 오지 않은 VM 에서 이 검사가 돌지 않았다(0.95.17 VM: 주 스레드가 매번 장 간격 sleep 에 있었다).
+    /// 열려 있던 복제도 잠긴 동안에는 갱신이 끊긴다 — 그대로 두면 풀린 뒤에도 그 복제가 다시 프레임을 줄지 재지 못했다. 끝내고 감독 루프가
+    /// 데스크톱이 돌아오면 다시 띄운다(ffmpeg 때와 같은 동선).
+    fn end_if_the_screen_moved_away(&mut self) -> Result<(), i32> {
+        let now = Instant::now();
+        if let Some(line) = self.idle.report_if_due(now) {
+            agent_log!("capture: {line}");
+        }
+        if !dxgi_idle_check_is_due(self.idle_checked_at, now) {
+            return Ok(());
+        }
+        self.idle_checked_at = now;
+        let Some(end) = dxgi_idle_end(self.runs_as_system, self.system_locked_at_open, system_capture_desktop_was_left, windows_session_is_locked, dxgi_screen_is_unavailable) else {
+            return Ok(());
+        };
+        match end {
+            DxgiIdleEnd::DesktopLeft => agent_log!("capture: the input desktop moved away from the one this SYSTEM capture runs on"),
+            DxgiIdleEnd::LockChanged { locked } => {
+                agent_log!("capture: the session was {} after this SYSTEM capture opened; ending so it starts again", if locked { "locked" } else { "unlocked" })
+            }
+            DxgiIdleEnd::ScreenUnavailable => agent_log!("capture: the screen became unavailable (lock screen, UAC or screen saver)"),
+        }
+        Err(end.exit_code())
+    }
+
+    /// Ok(true) = 새 그림(또는 커서만 바뀐 장), Ok(false) = 아직 없다.
+    fn acquire_change(&mut self, until: Instant) -> Result<bool, i32> {
         let Some(duplication) = self.duplication.clone() else { return self.duplicate_again().map(|()| false) };
         let timeout_ms = until.saturating_duration_since(Instant::now()).as_millis().min(u128::from(u32::MAX)) as u32;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         if let Err(error) = unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) } {
             return match error.code() {
-                // 열려 있던 복제도 잠긴 동안에는 갱신이 끊긴다 — 그대로 두면 풀린 뒤에도 그 복제가 다시 프레임을 줄지 재지 못했다.
-                // 끝내고 감독 루프가 데스크톱이 돌아오면 다시 띄운다(ffmpeg 때와 같은 동선).
-                DXGI_ERROR_WAIT_TIMEOUT if self.runs_as_system && system_capture_desktop_was_left() => {
-                    agent_log!("capture: the input desktop moved away from the one this SYSTEM capture runs on");
-                    Err(CAPTURE_EXIT_SOURCE_CHANGED)
+                DXGI_ERROR_WAIT_TIMEOUT => {
+                    self.idle.timeouts += 1;
+                    Ok(false)
                 }
-                DXGI_ERROR_WAIT_TIMEOUT if !self.runs_as_system && dxgi_screen_is_unavailable() => {
-                    agent_log!("capture: the screen became unavailable (lock screen, UAC or screen saver)");
-                    Err(CAPTURE_EXIT_SOURCE_ACCESS_DENIED)
-                }
-                DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
                 DXGI_ERROR_ACCESS_LOST => self.duplicate_again().map(|()| false),
                 code => {
                     log_dxgi_failure("AcquireNextFrame", &error);
@@ -549,6 +672,12 @@ impl DxgiDesktopDuplication {
             }
             log_dxgi_failure("ReleaseFrame", &error);
             return Err(dxgi_exit_code_for(error.code(), CAPTURE_EXIT_ENCODE_FAILED));
+        }
+        if changed == Ok(false) {
+            self.idle.updates_without_picture += 1;
+            if info.LastPresentTime == 0 && info.LastMouseUpdateTime != 0 {
+                self.idle.pointer_only_updates += 1;
+            }
         }
         changed
     }
@@ -626,6 +755,7 @@ impl DxgiDesktopDuplication {
                         return Err(CAPTURE_EXIT_SOURCE_CHANGED);
                     }
                     self.duplication = Some(duplication);
+                    self.idle.duplicated_again += 1;
                     return Ok(());
                 }
                 Err(error) => last_error = Some(error),
@@ -1030,6 +1160,59 @@ mod tests {
         assert_eq!(dxgi_surface_to_desktop((0, 0), surface, DxgiSurfaceRotation::Clockwise90), (2, 0));
         assert_eq!(dxgi_surface_to_desktop((4, 0), surface, DxgiSurfaceRotation::Clockwise90), (2, 4));
         assert_eq!(dxgi_surface_to_desktop((0, 0), surface, DxgiSurfaceRotation::Clockwise270), (0, 4));
+    }
+
+    #[test]
+    fn an_idle_system_capture_ends_when_its_desktop_or_the_session_lock_changes() {
+        let never = || -> bool { panic!("this probe must not be read") };
+        // Win+L: 데스크톱 이름은 Default 그대로인데 잠겼다 → 다시 띄운다(원본 탓 23 — 감독이 실패로 세지 않는다)
+        let end = dxgi_idle_end(true, false, || false, || true, never);
+        assert_eq!(end, Some(DxgiIdleEnd::LockChanged { locked: true }));
+        assert_eq!(end.unwrap().exit_code(), CAPTURE_EXIT_SOURCE_CHANGED);
+        // 잠긴 채 연 캡쳐(다시 띄운 뒤)는 잠긴 동안 그대로 — 되풀이해 다시 뜨지 않는다. 풀리면 다시 띄운다
+        assert_eq!(dxgi_idle_end(true, true, || false, || true, never), None);
+        assert_eq!(dxgi_idle_end(true, true, || false, || false, never), Some(DxgiIdleEnd::LockChanged { locked: false }));
+        assert_eq!(dxgi_idle_end(true, false, || false, || false, never), None);
+        // 데스크톱 전환이 먼저다(잠김은 재지 않는다)
+        assert_eq!(dxgi_idle_end(true, false, || true, never, never), Some(DxgiIdleEnd::DesktopLeft));
+        assert_eq!(DxgiIdleEnd::DesktopLeft.exit_code(), CAPTURE_EXIT_SOURCE_CHANGED);
+    }
+
+    #[test]
+    fn an_idle_user_capture_ends_only_when_the_screen_is_unavailable() {
+        let never = || -> bool { panic!("this probe must not be read") };
+        assert_eq!(dxgi_idle_end(false, false, never, never, || false), None);
+        let end = dxgi_idle_end(false, false, never, never, || true);
+        assert_eq!(end, Some(DxgiIdleEnd::ScreenUnavailable));
+        assert_eq!(end.unwrap().exit_code(), CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
+    }
+
+    #[test]
+    fn the_idle_check_runs_at_most_every_interval_whatever_the_wait_returned() {
+        let start = Instant::now();
+        assert!(!dxgi_idle_check_is_due(start, start));
+        assert!(!dxgi_idle_check_is_due(start, start + DXGI_IDLE_CHECK_INTERVAL - Duration::from_millis(1)));
+        assert!(dxgi_idle_check_is_due(start, start + DXGI_IDLE_CHECK_INTERVAL));
+        // 시계가 뒤로 읽혀도(다른 스레드의 Instant) 재지 않을 뿐 터지지 않는다
+        assert!(!dxgi_idle_check_is_due(start + DXGI_IDLE_CHECK_INTERVAL, start));
+        // 전환 뒤 2초 안에 다시 띄우려면 간격이 1초를 넘으면 안 된다
+        assert!(DXGI_IDLE_CHECK_INTERVAL <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_idle_diagnosis_reports_once_an_interval_what_came_without_a_picture() {
+        let start = Instant::now();
+        let mut idle = DxgiIdleDiagnosis::new(start);
+        idle.updates_without_picture = 7;
+        idle.pointer_only_updates = 3;
+        idle.timeouts = 2;
+        idle.duplicated_again = 1;
+        assert_eq!(idle.report_if_due(start + DXGI_IDLE_REPORT_INTERVAL - Duration::from_millis(1)), None);
+        let line = idle.report_if_due(start + DXGI_IDLE_REPORT_INTERVAL).unwrap();
+        assert_eq!(line, "no new picture for 60s: 2 waits timed out, 7 updates without a picture (3 only moved the pointer), 1 re-duplications");
+        // 한 간격에 한 줄 — 셈은 마지막 새 그림부터 누적이다
+        assert_eq!(idle.report_if_due(start + DXGI_IDLE_REPORT_INTERVAL * 2 - Duration::from_millis(1)), None);
+        assert!(idle.report_if_due(start + DXGI_IDLE_REPORT_INTERVAL * 2).unwrap().starts_with("no new picture for 120s: 2 waits"));
     }
 
     #[test]

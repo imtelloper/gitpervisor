@@ -3667,6 +3667,22 @@ LockApp → LogonUI 전환 · Windows 10 · Server에서의 같은 흐름.
 **Windows 10 호스트 실측(2026-12-09, 위와 같은 VM)**: 뷰어에 UAC 확인 창이 보이고 [예] 를 뷰어로 눌러 관리자 cmd 생성 · 잠금 화면이 보이고 뷰어로
 암호를 입력해 잠금 해제(세션 상태 locked → unlocked). 남은 미실측: Server.
 
+**결함 — Win+L 뒤 뷰어가 잠그기 전 화면에 멈춤(2026-12-10, 0.95.16 · 0.95.17 Windows 11 VM · GPU 없음 → openh264)**: 제어 접속 중 원격 PC 를
+Win+L 로 잠그면 뷰어가 잠그기 전 화면(또는 검은 화면)에 20초~2분 멈추고, 뷰어에서 첫 클릭을 보내야 잠금 화면이 나왔다. SYSTEM 캡쳐 자식은 살아
+있었고 `capture: stats` 가 끊겼다(장을 못 낸 주기는 그 줄을 쓰지 않는다). 클릭에 `duplicating the output again … (5 attempts) failed: Access is
+denied` → 22 → 다시 뜬 뒤 화면이 왔다. **원인**: Win+L 은 입력 데스크톱을 Winlogon 으로 0.1~0.45초 옮겼다가 Default(LockApp)로 되돌린다
+(remote-logon-screen 설계서 실측 8). 잠긴 Default 의 복제는 이름이 같아 위 6 의 데스크톱 검사에 걸리지 않고, 그림을 주지 않는다. 그리고 그 검사는
+`AcquireNextFrame` 의 **시간 초과에서만** 돌았다. 0.95.17 의 첫 수정(잠김 변화 검사)도 같은 자리에 붙어 한 번도 돌지 않았다 — 덤프 두 개
+(같은 커밋의 릴리스 exe · pdb 로 대조)의 주 스레드는 둘 다 `run_bgra_capture_with_openh264` 의 장 간격 sleep 안이었다. 1초 기한의
+`AcquireNextFrame` 이 기다리지 않고 곧바로 "그림 없음"(그림 없는 갱신 또는 `ACCESS_LOST` 뒤 다시 복제)으로 돌아오고 있었다는 뜻이다. 첫 클릭이
+LockApp → LogonUI(Winlogon)로 넘겨 다시 복제가 거부되고서야 풀렸다. **수정**(`capture_dxgi_windows.rs` 의 `end_if_the_screen_moved_away` ·
+`dxgi_idle_end`): `wait_for_change` 가 새 그림 없이 돌아올 때마다 — 이유와 상관없이 — 500ms 에 한 번 잰다. SYSTEM 캡쳐는 데스크톱 이탈에 더해
+열 때 적어 둔 세션 잠김(`WTSSessionInfoEx`)과 지금 잠김이 다르면 `SOURCE_CHANGED`(23)로 끝난다. 사용자 토큰 캡쳐(화면이 안 보이면 22)와 하드웨어
+경로도 같은 함수를 지나므로 같이 바뀌었다. 감독 루프는 23 을 원본 탓으로 받아 후보를 넘기지 않고 100ms 뒤 중계로 다시 띄운다(입력 없이 약 1~2초).
+기준은 연 때의 것이라 다시 복제 · 전환 중의 한 장으로 옮겨지지 않는다. 잠긴 채 다시 뜬 캡쳐는 잠긴 동안 되풀이해 뜨지 않는다(풀리면 한 번 더
+뜬다). **진단**: 새 그림 없이 1분이 지날 때마다 `capture: no new picture for Ns: … waits timed out, … updates without a picture (… only moved the
+pointer), … re-duplications` 한 줄 — 다음 실기에서 위 두 갈래가 갈린다. **0.95.18 VM 확인(2026-12-10, Windows 11)**: Win+L 3회 모두 입력 없이 약 1.5초(키 전송 포함) 안에 뷰어에 LockApp — 로그는 `the session was locked after this SYSTEM capture opened` → `capture stopped (exit code Some(23))` → 새 SYSTEM 캡쳐 순서. 새로 띄운 SYSTEM 복제는 잠긴 Default 에서도 장을 준다(첫 stats 142 frames). 잠긴 채 105초 동안 다시 뜸 0회, 클릭 → 암호 칸 즉시(22), 풀기 → 데스크톱 1초 안, 잠그지 않은 세션 1분 다시 뜸 0회, UAC 정상. 진단 줄은 시계 갱신으로 60초 안에 늘 그림이 와서 한 번도 찍히지 않았다(셈은 미실측).
+
 ### D-8 Linux GNOME Wayland 호스트(2026-12-09 구현 · 실기)에서 설계와 다르게(또는 설계가 비워 둔 것을) 정한 것
 
 Ubuntu Desktop 24.04.5(GNOME 46 · Hyper-V VM)를 호스트로, Windows 11 의 격리 디버그 앱을 뷰어로 직접 연결해 쟀다. 새 파일은 도우미의
