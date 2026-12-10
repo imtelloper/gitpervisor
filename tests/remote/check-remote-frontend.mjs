@@ -1028,6 +1028,21 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
   check("세션 도중 handingOver 알림이 창 상태에 선다", holding.notices.some((n) => n.kind === "handingOver"), JSON.stringify(holding.notices));
   const resumed = session.applyRemoteViewerLinkMessage(holding, { type: "VideoHeader", runId: 2, displayId: 0, width: 1280, height: 720, rung: 0, fps: 30, codec: "avc1.42E01F", description: "" });
   check("영상이 다시 오면 handingOver 를 내린다(로그온 화면 알림은 남는다)", !resumed.notices.some((n) => n.kind === "handingOver") && resumed.notices.some((n) => n.kind === "logonScreen"), JSON.stringify(resumed.notices));
+
+  // [끊기]는 끝난 접속에만 없다 — 인계 재접속의 시도 사이(끊긴 채 타이머를 기다리는 동안)에도 남는다(0.95.14 VM: 그 순간 버튼이 없었다)
+  const handedOver = session.endRemoteViewerSession(holding, bye("hostHandover"));
+  const shown = session.remoteViewerDisconnectShown;
+  check("[끊기]: 연결 중 · 승인 대기", shown({ phase: "connecting" }, false) && shown({ phase: "awaitingApproval" }, false));
+  check("[끊기]: 인계 대기(handingOver · 화면 없음)", shown(holding.link, false));
+  check("[끊기]: 인계 Bye 뒤 재접속 대기 · 다시 거는 중", handedOver.link.phase === "disconnected" && shown(handedOver.link, true) && shown({ phase: "connecting" }, true));
+  check("[끊기]: 재접속 없이 끝난 접속에는 없다(끝 카드의 [탭 닫기] · [다시 접속])", !shown(handedOver.link, false));
+  {
+    const read = (path) => readFileSync(join(ROOT, path), "utf8");
+    const toolbar = read("src/components/remote/RemoteViewerToolbar.tsx");
+    const viewerSession = read("src/components/remote/RemoteViewerSession.tsx");
+    check("툴바가 [끊기]를 remoteViewerDisconnectShown 으로 그린다", /\{remoteViewerDisconnectShown\(link, reconnectPending\) && \(/.test(toolbar) && !/link\.phase !== "disconnected" && \(/.test(toolbar));
+    check("뷰어 탭이 재접속 상태를 넘기고 [끊기]가 재접속도 멈춘다", /reconnectPending=\{reconnect !== null\}/.test(viewerSession) && /onDisconnect=\{cancelReconnect\}/.test(viewerSession));
+  }
 }
 
 // ── 세션 도중 보기 전용으로 낮추기(remote-rustdesk-adoption-design.md §6 G · session-7) ─────

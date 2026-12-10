@@ -110,6 +110,14 @@ export function remoteViewerFilesAvailability(link: RemoteViewerLinkView): Remot
   return link.files ? "ready" : "unsupported";
 }
 
+/**
+ * 툴바 [끊기]가 있는가 — 끝난 접속에만 없다. 자동 재접속(인계 재접속 포함)을 기다리는 동안은 끊긴 상태여도 남긴다: 시도 사이마다
+ * 버튼이 사라졌다 다시 생겨, 인계 공백에 누르려던 순간 버튼이 없었다(0.95.14 VM 실기). 그때 누르면 재접속을 멈춘다.
+ */
+export function remoteViewerDisconnectShown(link: RemoteViewerLinkView, reconnectPending: boolean): boolean {
+  return link.phase !== "disconnected" || reconnectPending;
+}
+
 /** 툴바 해상도 메뉴(원격 도입 설계서 §8-N) — 지금 보는 모니터 하나의 것. `current` 는 지금 해상도의 `"<폭>x<높이>"`(메뉴 값과 같은 꼴). */
 export interface RemoteViewerDisplayModeChoice {
   displayId: number;

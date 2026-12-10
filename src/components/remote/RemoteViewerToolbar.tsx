@@ -10,7 +10,13 @@ import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, type RemoteConnectionPath, type RemoteViewerTab } from "../../lib/ipc";
 import { parseRemoteViewerCursorShape, REMOTE_VIEWER_CURSOR_SHAPES, type RemoteViewerCursorShape } from "../../lib/remote-viewer-cursor";
 import { REMOTE_VIEWER_SCALE_PERCENTS, type RemoteVideoStats, type RemoteViewerScale } from "../../lib/remote-video-decoder";
-import type { RemoteViewerDisplayModeChoice, RemoteViewerFilesAvailability, RemoteViewerLinkView, RemoteViewerSessionView } from "../../lib/remote-viewer-session";
+import {
+  remoteViewerDisconnectShown,
+  type RemoteViewerDisplayModeChoice,
+  type RemoteViewerFilesAvailability,
+  type RemoteViewerLinkView,
+  type RemoteViewerSessionView,
+} from "../../lib/remote-viewer-session";
 import { WindowControls } from "../WindowControls";
 
 const remoteViewerFocusCls = "outline-none focus-visible:ring-1 focus-visible:ring-accent";
@@ -245,6 +251,7 @@ export function RemoteViewerSessionControls({
   lock,
   displayMode,
   onSelectDisplay,
+  reconnectPending,
   onDisconnect,
 }: {
   view: RemoteViewerSessionView;
@@ -271,6 +278,8 @@ export function RemoteViewerSessionControls({
   /** 지금 보는 모니터의 해상도 메뉴 — 제어 세션이고 고를 것이 둘 이상일 때만 준다(§8-N). */
   displayMode?: { choice: RemoteViewerDisplayModeChoice; onChange: (displayId: number, width: number, height: number) => void };
   onSelectDisplay: (displayId: number) => void;
+  /** 자동 재접속을 기다리거나 다시 거는 중 — 끊긴 사이에도 [끊기]를 남긴다(그때 누르면 재접속을 멈춘다). */
+  reconnectPending: boolean;
   onDisconnect: () => void;
 }) {
   const msg = useMessages();
@@ -592,7 +601,7 @@ export function RemoteViewerSessionControls({
           </button>
         </>
       )}
-      {link.phase !== "disconnected" && (
+      {remoteViewerDisconnectShown(link, reconnectPending) && (
         <>
           {link.phase === "connected" && <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />}
           <button

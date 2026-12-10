@@ -578,7 +578,9 @@ export function RemoteViewerSession({
             onSelectDisplay={(displayId) =>
               void enqueueRemoteViewerCommand("select_display", () => ipc.remoteViewerSelectDisplay(sessionId, displayId))
             }
-            onDisconnect={() => endSessionRef.current?.({ kind: "stopped" })}
+            reconnectPending={reconnect !== null}
+            // 재접속 대기 중이면 그 타이머를 멈추고, 접속(또는 다시 거는 시도)이 살아 있으면 "stopped" 로 끊는다
+            onDisconnect={cancelReconnect}
           />,
           controlsSlot,
         )}
