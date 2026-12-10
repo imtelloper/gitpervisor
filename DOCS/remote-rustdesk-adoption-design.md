@@ -308,3 +308,60 @@ main c237756(권한 입력 중계 1 · 2단계) 위로 리베이스한 뒤 구�
 - **검증**: core 104 · net 96 · agent 111(15 ignored), `relay_session` 45 · `remote_processes` 12, 메인 크레이트 대상 118, tsc 오류 0, 프런트 판정 238.
 - **변이 확인**: 도우미의 되돌리기 단계를 비우면 3개(망 끊김 · 세션 가드 · 도우미 강제 종료), net 의 답 없는 끝 복구를 막으면 2개가 빨개진다.
 - **이 PC 의 실제 해상도는 한 번도 바꾸지 않았다**(모드 열거만 불렀다). 실기 필수: gpv-win11 · gpv-win10 · Server 의 Hyper-V 기본 세션에서 1024×768 → 1600×900 → 세션 끝 복귀, 도우미 · net 을 강제로 죽였을 때 복귀, RDP 세션에서 메뉴가 숨는지, 바꾼 뒤 캡처가 새 크기로 뜨는지.
+
+## 10. 4차 설계(2026-12-10) — 커서 2단계(P) · 해상도 바꾸기의 X11 · macOS(Q)
+
+격리 워크트리 `remote-followup` 에서 한다(로그온 화면 세션이 main 에서 같은 크레이트를 고치는 중이다). 순서는 P → Q — 둘 다 도우미 크레이트를 고치고 Q 가 우분투 VM 에서 Linux 빌드를 돌리며 P 의 Linux 코드(`capture_x11.rs`)도 같이 확인한다.
+
+### P. 커서 2단계 — 영상에 커서를 그리지 않기 · 숨은 커서
+
+- **지금(1단계)**: 뷰어 포인터가 원격 모양이 됐지만 호스트는 여전히 커서를 영상에 그려 넣는다 → 제어 세션에서 커서가 둘로 보인다(내 포인터 + 늦게 따라오는 영상 속 커서).
+- **규칙**: 영상 속 커서가 필요한지는 **뷰어의 커서 선택**이 정한다. "원격 모양" = 내 포인터가 곧 원격 커서다 → 영상에 그리지 않는다. "화살표" · "작은 점" = 영상 속 커서가 원격 모양을 알려 주는 유일한 길이다 → 지금처럼 그린다. 보기 전용 세션은 언제나 그린다(뷰어 포인터를 쓰지 않는다).
+- **알고 넘어가는 한계**: "원격 모양"에서는 그 PC 앞 사람이 움직이는 커서가 보이지 않는다(위치를 보내지 않는다). 그것을 봐야 하면 "작은 점"을 고른다 — 툴바 선택의 설명(title)에 적는다. 위치 전송 · 뷰어가 그리는 원격 커서는 하지 않는다.
+- **와이어**(더하기만):
+  - `ViewerToHostMessage::Hello.hideVideoCursor: bool`(serde default false) — 첫 캡처부터 맞게 띄우려고 Hello 에 싣는다(따로 보내면 첫 `CaptureStart` 뒤에 닿아 재시작 관문 1초만큼 첫 화면이 늦는다).
+  - `ViewerToHostMessage::VideoCursor { on }` — 세션 도중 선택을 바꿨을 때. 옛 호스트는 `Unknown` 으로 버린다(지금처럼 그린다).
+  - `HostToViewerMessage::CursorShape.hidden: bool`(serde default false, false 면 싣지 않는다) — 원격 커서가 숨었다. 이때 `image` 는 없다.
+  - net → 도우미 `CaptureStart.cursor: bool`(영상에 그리는가). 캡처 자식 인자 `--no-cursor`(없으면 그린다 — 기존 인자 문자열 테스트가 그대로 남는다).
+  - FLV script 태그 `gpvC` 의 폭 · 높이 0 = 숨음(RGBA 없음).
+- **호스트 net**: 세션 상태 `video_cursor`(기본 true). 제어 권한이 난 세션이고 `hideVideoCursor` 였으면 false 로 시작한다. `VideoCursor { on }` 은 제어 세션만 듣고(`may_control`), 값이 바뀌면 캡처 중일 때 `restart_capture`(관문을 지난다). **보기 전용으로 낮추면(G) true 로 되돌리고 다시 띄운다** — 낮춘 뷰어는 포인터를 잃는다. 숨음은 모양과 같은 문(`HostCursorShapeGate` — 100ms · 최신 것만 · 제어 세션만)을 지난다. 숨음 뒤에 오는 모양은 바로 앞과 같은 id 여도 다시 보낸다.
+- **도우미**: `CaptureStart` 의 `cursor` 가 false 면 후보 인자 끝에 `--no-cursor` 를 붙인다(`capture_spec_with_peak_boost` 와 같은 자리 · 같은 꼴의 순수 함수). 캡처 자식:
+
+| 원본 | `--no-cursor` | 숨음 판정 |
+|---|---|---|
+| DXGI | 섞기를 건너뛴다. 포인터가 움직인 것만으로는 새 프레임을 만들지 않는다(그릴 것이 없다 — 비트레이트를 아낀다). 모양 수집은 그대로 | `PointerPosition.Visible` 이 false 가 됨(다른 모니터로 나간 것도 포함) → 숨음 태그, 다시 보이면 지금 모양을 다시 싣는다 |
+| X11 | XFixes 로 모양은 계속 읽되 프레임에 섞지 않고 밑그림 저장도 하지 않는다. 커서 이동은 프레임 변화로 치지 않는다 | 전부 투명한 그림 → 숨음 태그 |
+| PipeWire · macOS · 시험 무늬 | 인자를 받고 무시한다(커서를 직접 그리지 않는다) | 없다 |
+
+- **SYSTEM 캡처(권한 입력 중계 · 로그온 자식)**: 인자 모양 검사는 `input_relay_windows.rs` 의 `relay_capture_args_refusal` 한 곳이다 — `parse_native_capture_args` 로 풀어 `to_child_args()` 가 받은 인자와 같을 때(정규형)만 받는다. 그래서 `--no-cursor` 는 `NativeCaptureArgs` 의 필드 · 파서 · `to_child_args` **세 곳에 같이** 넣는다(한 곳이라도 빠지면 UAC · 잠금 화면 · 로그온 화면의 캡처가 "not in their canonical form" 으로 말없이 거절된다). 그 검사를 느슨하게 하지 않는다. `--no-cursor` 가 붙은 정규형이 통과한다는 단언을 그 파일의 테스트에 하나 더한다.
+- **뷰어**: 창이 접속할 때 지금 커서 선택을 넘긴다(`remote_viewer_connect` 의 선택 인자 `video_cursor` — 자동 재접속 · 인계 재접속도 같은 길) → 뷰어 net 이 제어를 청하는 접속에만 `hideVideoCursor` 로 싣는다. 선택을 바꾸면 `remote_viewer_video_cursor(session_id, on)`(허용 목록 20 → 21) → `VideoCursor`. 판정 `remoteViewerWantsVideoCursor(shape) = shape !== "remote"` 는 순수 함수. `hidden` 이 오면 "원격 모양"의 포인터를 작은 점으로 바꾼다(포인터가 사라지면 조작할 수 없다) — 다음 모양이 오면 그 모양으로.
+- **테스트**: 와이어 왕복 · 옛 형식(필드 없는 Hello = 그린다), `route_viewer_message`(보기 전용 · 낮춘 세션은 `VideoCursor` 를 버린다), 인자 순수 함수 · 정규형, FLV 숨음 태그 왕복, 문(gate)의 숨음 → 같은 id 재전송, TS 판정 · 숨음 CSS, `relay_session`(가짜 도우미가 `CaptureStart` 의 `cursor` 를 기록에 남긴다): 제어 + 숨김 청함 → **첫 캡처부터 false 이고 캡처 시작이 한 번뿐** · 보기 전용이 청해도 true · 도중에 바꾸면 새 값으로 다시 띄움 · 낮추면 true 로 돌아옴.
+- **변이 확인**(조용히 깨지는 길): "보기 전용은 언제나 그린다"를 빼면 빨개지는 테스트가 있어야 한다 — 깨져도 보기 전용 뷰어의 화면에서 커서만 말없이 사라진다.
+- **실기 필수**: Windows(커서가 하나로 보이는지 · 입력 중 숨는 포인터가 점이 되는지 · 다른 모니터로 나갔을 때 · UAC/잠금 화면의 SYSTEM 캡처), X11, 선택을 바꿀 때 화면이 끊기는 길이.
+
+### Q. 해상도 바꾸기 — X11(RandR) · macOS
+
+N 의 계약(`RemoteDisplay.modes` · `set_display_mode` → `DisplayModeSet { device, from, to }` · `restore_display_modes(entries)` · `--restore-displays`)은 그대로다. net · 뷰어 · 와이어는 고치지 않는다 — 백엔드 둘만 채운다. Wayland 는 그대로 길이 없다.
+
+**X11** (`displays_x11.rs` · `desktop_x11.rs`)
+
+- **대상**: RandR 모니터(1.5)가 **출력 하나**로 이뤄져 있고 그 출력의 CRTC 가 회전 · 반사 없이 켜져 있을 때만 메뉴를 싣는다(그 밖은 빈 메뉴). RandR 1.5 가 없으면 빈 메뉴.
+- **모드 목록**: `GetScreenResourcesCurrent`(하드웨어를 다시 캐묻지 않는다 — 1초 틱에서도 싸다)의 모드 표 ∩ `GetOutputInfo.modes`, 인터레이스 · 더블스캔은 뺀다. 지금 값은 CRTC 의 모드. `display_mode_menu` 로 정리한다(Windows 와 같은 함수).
+- **같은 크기의 모드가 여럿**(주사율): 지금 주사율에 가장 가까운 것, 같으면 `GetOutputInfo` 가 먼저 내놓은 것(선호 순서). 순수 함수.
+- **바꾸기**: 서버를 잡고(`GrabServer`) ① 루트 크기를 옛 · 새 배치를 다 담는 크기로 키운다(`SetScreenSize`) ② `SetCrtcConfig`(자리 · 회전 · 출력은 그대로, 모드만) ③ 루트 크기를 새 배치의 테두리 상자로 맞춘다 ④ 놓는다. 이 순서면 CRTC 를 끄지 않고도 "화면보다 큰 CRTC"가 생기지 않는다. 루트의 mm 크기는 DPI 를 그대로 두게 계산한다(xrandr 와 같다 — 순수 함수). `GetScreenSizeRange` 를 넘으면 거절. `SetCrtcConfig` 의 답이 Success 가 아니면 ①을 되돌리고 Err. 다른 모니터의 자리는 옮기지 않는다(xrandr `--output X --mode M` 과 같다).
+- **장치 이름**(`DisplayModeSet.device` · 복구 파일): 모니터 이름(아톰의 글자 — `Virtual-1` · `DP-1`).
+- **되돌리기**: 적어 둔 처음 크기로 같은 길을 한 번 더 간다(`display_modes_to_restore` 가 고른 것만). X11 의 변경은 Windows 와 달리 저절로 돌아오지 않으므로 복구 파일이 유일한 안전망이다. `--restore-displays` 는 세션 백엔드 없이 환경 변수의 `DISPLAY` 로 붙는다(`x11_display_for_session` — Wayland 세션이면 할 일이 없다).
+- **테스트**: 순수 함수(모드 고르기 · 루트 크기와 mm · 키우기/줄이기 순서), **Xvfb 통합**(테스트만의 가상 서버 — `RRCreateMode` + `RRAddOutputMode` 로 작은 모드를 하나 붙이고: 메뉴에 둘이 뜬다 → 바꾼다 → 모니터 · 루트 크기가 줄었다 → 되돌린다 → 처음 크기). 지금 쓰는 화면(`$DISPLAY`)의 모드는 읽기만 한다.
+
+**macOS** (`displays_macos.rs` · `desktop_macos.rs` · `macos_sys.rs`)
+
+- **모드 목록**: `CGDisplayCopyAllDisplayModes`(옵션 NULL) 중 `CGDisplayModeIsUsableForDesktopGUI` 인 것의 **픽셀** 크기(`RemoteDisplay` 의 크기가 픽셀이다). 지금 값은 `CGDisplayCopyDisplayMode`.
+- **같은 픽셀 크기의 모드가 여럿**: 지금 모드와 배율(픽셀 ÷ 포인트)이 같은 것 → 주사율이 가까운 것. 순수 함수.
+- **바꾸기**: `CGDisplaySetDisplayMode(id, mode, NULL)` — 부른 프로세스가 사는 동안만 가는 변경이다(프로세스가 끝나면 OS 가 영구 설정으로 되돌린다) → 도우미가 죽어도 저절로 돌아온다.
+- **되돌리기**: 세션이 바꾼 것이 있으면 `CGRestorePermanentDisplayConfiguration()`. `--restore-displays` 도 같은 호출(이미 돌아와 있으면 아무 일도 없다).
+- **장치 이름**: 디스플레이 번호의 십진 글자.
+- **테스트**: 모드 고르기 순수 함수, 이 Mac 의 모드 읽기(읽기만). **이 PC 에서는 컴파일도 못 한다** — CI 의 macOS 빌드가 첫 확인이다.
+
+**공통**: `display_layout.rs` 의 `#[cfg_attr(not(windows), allow(dead_code))]` 5줄을 지운다(이제 세 OS 가 쓴다). 테스트 백엔드(`recording_inputs`)는 Windows 처럼 바꾸기를 거절한다.
+
+**실기 필수**: gpv-ubuntu Xorg 세션(GNOME — mutter 가 바깥의 RandR 변경을 받아들이는지 · 세션 끝 복귀 · 도우미 강제 종료 뒤 net 의 복구), macOS(Retina 내장 패널 · 외장 모니터 · 권한 창이 뜨는지).
