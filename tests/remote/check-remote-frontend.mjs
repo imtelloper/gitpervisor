@@ -6,6 +6,7 @@
 // 다른 모듈을 import 하지 않아야 한다(`import type` 만). 디코더 · 입력 수집은 브라우저 API 를 아래의 가짜로 받는다.
 // [lib 폴더]는 변이 확인용이다 — src/lib 사본을 고쳐서 이 검사가 빨개지는지 볼 때 그 사본을 넘긴다(작업본을 건드리지 않는다).
 
+import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -995,6 +996,20 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
       attempts += 1;
     }
     check("120초 안의 인계 재시도는 18회 이하다", attempts > 0 && attempts <= 18 && since <= limit, `${attempts}회 · 마지막 ${since}ms`);
+  }
+  // 짧은 다이얼(뷰어 net 의 viewer_handover_dial_attempt_ms)은 인계 묶음의 시도에만 — 플래그가 IPC 를 지나 Start 까지 가는지 소스로 잰다.
+  // 컴파일러는 키 이름(`handover`)이 어긋나도 못 본다: Rust 는 Option 이라 빠진 키를 일반 접속으로 받는다
+  {
+    const read = (path) => readFileSync(join(ROOT, path), "utf8");
+    const viewerSession = read("src/components/remote/RemoteViewerSession.tsx");
+    const ipcSource = read("src/lib/ipc.ts");
+    const command = read("src-tauri/src/commands/remote.rs");
+    check(
+      "인계 묶음의 시도만 handover 로 접속한다",
+      /const handover = reconnectSeriesRef\.current\?\.handover === true;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover\)/.test(viewerSession),
+    );
+    check("ipc 래퍼가 handover 를 remote_viewer_connect 에 싣는다", /callMutating<void>\("remote_viewer_connect", \{ sessionId, onMessage, handover \}\)/.test(ipcSource));
+    check("Rust 커맨드가 handover 를 받는다(없으면 일반 접속)", /pub fn remote_viewer_connect\([^)]*handover: Option<bool>\)/.test(command) && /handover == Some\(true\)/.test(command));
   }
 
   const jsonMessage = (body) => new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(body))]);

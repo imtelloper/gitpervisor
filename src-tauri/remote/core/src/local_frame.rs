@@ -222,6 +222,10 @@ pub enum GuiToViewerNetMessage {
         max_height: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         viewer_key: Option<Redacted<String>>,
+        /// 로그온 화면 세션의 인계(`Bye { hostHandover }`) 뒤 다시 거는 접속 — 뷰어 net 이 다이얼을 짧게 끊어 다시 건다
+        /// (`viewer_handover_dial_attempt_ms`). 일반 접속은 false.
+        #[serde(default)]
+        handover: bool,
     },
     Pin { pin: Redacted<String> },
     Input { events: Redacted<Vec<RemoteInputEvent>> },
@@ -511,8 +515,11 @@ mod tests {
 
         let inject: NetToAgentMessage = decode_local_json_body(br#"{"type":"Inject","events":[{"t":"key","code":"KeyP","down":true}]}"#).unwrap();
         assert!(!format!("{inject:?}").contains("KeyP"));
-        let gui_start = GuiToViewerNetMessage::Start { host: "gpv-rh1:AA".into(), want: RemotePermission::View, max_width: 3840, max_height: 2160, viewer_key: Some(Redacted::new("secret-key".into())) };
+        let gui_start = GuiToViewerNetMessage::Start { host: "gpv-rh1:AA".into(), want: RemotePermission::View, max_width: 3840, max_height: 2160, viewer_key: Some(Redacted::new("secret-key".into())), handover: false };
         assert!(!format!("{gui_start:?}").contains("secret-key"));
+        // 이 필드 전의 앱이 보낸 Start 는 일반 접속이다
+        let old_start: GuiToViewerNetMessage = decode_local_json_body(br#"{"type":"Start","host":"gpv-rh1:AA","want":"view","maxWidth":1,"maxHeight":1}"#).unwrap();
+        assert!(matches!(old_start, GuiToViewerNetMessage::Start { handover: false, .. }));
 
         let state = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::NoUi } } };
         let json = String::from_utf8(encode_local_json_frame(&state).unwrap()[5..].to_vec()).unwrap();

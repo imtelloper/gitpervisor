@@ -63,7 +63,16 @@ pub(crate) enum HostEvent {
     /// `Hello` 를 보낸 연결은 끝날 때 반드시 이것을 보낸다. `locked` = 세션 끝 정리에서 도우미가 데스크톱을 잠갔고 잠긴 것을 확인했다
     /// ("끝나면 잠그기", session-6 — 감사 기록의 `SessionEnded.locked`).
     ConnectionFinished { conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath>, locked: bool },
+    /// 선 세션의 끝을 판정했다 — 정리(도우미의 잠금 확인 · 연결 끝맺음)는 이제 시작한다. 뒤따르는 `ConnectionFinished` 는 그대로 온다.
+    SessionEnding { conn_serial: u64 },
     ApprovalExpired { request_id: String },
+}
+
+/// 정리는 수 초 걸릴 수 있다(도우미 답 기한 3초 · 마지막 메시지 1초). 그 끝(`ConnectionFinished`)만 기다리면 로그온 서비스가 그동안 세션이
+/// 살아 있다고 보고, 뷰어가 이미 떠난 인계를 성공으로 적었다(0.95.13 실기 2b) — 끝을 판정한 즉시 알린다.
+fn announce_session_ending(ctx: &HostConnectionContext) {
+    // 코어가 이미 끝났으면 받을 곳이 없다 — 프로세스가 내려가는 중이다
+    let _core_gone = ctx.events.send(HostEvent::SessionEnding { conn_serial: ctx.conn_serial });
 }
 
 /// 뷰어의 `Hello` 에서 세션까지 가져가는 것.
@@ -665,6 +674,7 @@ async fn run_host_session(
         Ok(agent) => agent,
         Err(failure) => {
             eprintln!("remote-net: session {} ended before it started: {failure}", session.session_id);
+            announce_session_ending(ctx);
             if write_control_message(&mut control_tx, &HostToViewerMessage::Bye { reason: RemoteSessionEndReason::CaptureFailed }).await.is_ok() {
                 close_after_last_message(conn, control_tx).await;
             } else {
@@ -994,6 +1004,7 @@ async fn run_host_session(
             }
         }
     };
+    announce_session_ending(ctx);
 
     // 열린 파일 스트림을 reset 하고 쓰던 `.gpv-part` 를 지운다(FT9) — Bye 보다 먼저: 끊긴 뒤에 남은 반쪽 파일이 없게
     stop_host_file_streams(&mut file_streams, &session.session_id).await;

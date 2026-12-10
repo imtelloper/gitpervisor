@@ -687,6 +687,7 @@ fn start_viewer_net_session(
     connect_seq: u64,
     target: &RemoteViewerTarget,
     to_window: Channel<Response>,
+    handover: bool,
 ) -> Result<ViewerNetSession, IpcError> {
     let app = webview.app_handle();
     let host = crate::commands::saved_remote_viewer_host(app, &target.host_id)?;
@@ -697,6 +698,7 @@ fn start_viewer_net_session(
         max_height: VIEWER_MAX_HEIGHT_DEFAULT,
         // macOS 키체인(M1c)이 붙기 전에는 세 OS 모두 뷰어 net 이 키 파일을 읽는다
         viewer_key: None,
+        handover,
     };
     let net_exe = remote_binary_paths(app)?.net;
     let key_file = crate::commands::remote_viewer_key_file(app)?;
@@ -1180,7 +1182,7 @@ fn rebind_viewer_net_session(session: &ViewerNetSession, sink: ViewerWindowSink)
 ///
 /// 뷰어 창만, 그 탭의 주인 창만 부를 수 있다: 접속이 끝나면 **그 창 몫의 Tauri 큐를 버리는데**(다른 탭이 쓰지 않을 때), 그 창에 다른
 /// Channel(메인 창이라면 터미널 출력)이 있으면 그것들이 멎는다. 뷰어 창의 큰 Channel 메시지는 탭들의 접속 몫뿐이다(창 알림은 작다).
-pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_window: Channel<Response>) -> Result<(), IpcError> {
+pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_window: Channel<Response>, handover: bool) -> Result<(), IpcError> {
     let window = webview.label().to_string();
     if !is_remote_viewer_window_label(&window) {
         return Err(IpcError::new(ErrorCode::PermissionDenied, text_remote::remote_viewer_connect_wrong_window()));
@@ -1222,7 +1224,7 @@ pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_wi
                 return Err(cancelled());
             }
         }
-        start_viewer_net_session(&webview, session_id, connect_seq, &target, to_window)
+        start_viewer_net_session(&webview, session_id, connect_seq, &target, to_window, handover)
     })();
     // 띄우는 사이에 탭이 닫혔다 · 앱이 끝난다 — 볼 창이 없는 접속을 남기지 않는다. 읽기 스레드가 이미 끝을 봤다(뷰어 net 이 곧바로
     // 끝났다 · 창이 첫 메시지조차 받지 않았다)면 사유는 Channel 로 갔다

@@ -3672,10 +3672,11 @@ export const ipc = {
   // 옮겼다 · 창을 다시 로드했다) 새로 걸지 않고 이 Channel 로 갈아 탄다.
   // Channel 은 **호출마다 새로** 만든다(다시 접속도) — 같은 Channel 을 두 번 넘기면 메시지가 조용히 영구 정지한다(CLAUDE.md).
   // 메시지 하나 = [u8 종류][본문]. 푸는 곳은 lib/remote-video-decoder.ts 의 parseRemoteViewerLinkMessage.
-  remoteViewerConnect: (sessionId: number, onLinkMessage: (message: ArrayBuffer) => void) => {
+  // `handover` = 로그온 화면 세션의 인계 뒤 다시 거는 접속 — 뷰어 net 이 다이얼을 짧게 끊어 다시 건다(remote-viewer-handover-reconnect.ts).
+  remoteViewerConnect: (sessionId: number, onLinkMessage: (message: ArrayBuffer) => void, handover: boolean) => {
     const onMessage = new Channel<ArrayBuffer>();
     onMessage.onmessage = onLinkMessage;
-    return callMutating<void>("remote_viewer_connect", { sessionId, onMessage });
+    return callMutating<void>("remote_viewer_connect", { sessionId, onMessage, handover });
   },
   // 초당 수십 회 경로다 — call(같은 인자를 합치고 재시도한다)도 callMutating(호출마다 180초 타이머를 남긴다)도 쓰지 않는다.
   remoteViewerInput: (sessionId: number, events: RemoteInputEvent[]) =>

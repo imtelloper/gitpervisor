@@ -374,9 +374,10 @@ pub fn remote_viewer_window_attach(webview: tauri::Webview, on_event: Channel<Re
 /// `on_message` 로 간다: `[0x01][JSON ViewerNetToGuiMessage]` · `[0x02][flags][ts_ms LE][AVCC]`. 그 탭이 이미 접속해 있으면(새 창으로
 /// 옮겼다 · 창이 리로드됐다) 새로 걸지 않고 이 Channel 로 갈아 탄다. `webview` 는 부른 창이다(Tauri 가 넣는다 — 인자가 아니다):
 /// 그 창이 탭의 주인이어야 하고, 역압과 접속 뒤 정리가 그 창 몫의 Channel 큐를 본다.
+/// `handover` = 로그온 화면 세션의 인계 뒤 다시 거는 접속(뷰어 net 이 다이얼을 짧게 끊어 다시 건다) — 없으면 일반 접속이다.
 #[tauri::command(async)]
-pub fn remote_viewer_connect(webview: tauri::Webview, session_id: u64, on_message: Channel<Response>) -> Result<(), IpcError> {
-    viewer_net_connect(webview, session_id, on_message)
+pub fn remote_viewer_connect(webview: tauri::Webview, session_id: u64, on_message: Channel<Response>, handover: Option<bool>) -> Result<(), IpcError> {
+    viewer_net_connect(webview, session_id, on_message, handover == Some(true))
 }
 
 /// 상대 PC 로 보낼 내 입력 묶음. 창이 이미 걸렀지만 개수·모양을 다시 거른다 — 그 창의 스크립트는 믿지 않는다.

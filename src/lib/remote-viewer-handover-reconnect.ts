@@ -8,10 +8,11 @@
 import type { RemoteViewerEndReason } from "./remote-viewer-session";
 
 // 사용자 net 은 Bye 뒤 0.5~2.2초에 선다(0.95.12 VM 실측). 그 안에 끝나는 시도는 Busy(서비스가 아직 키를 쥠)뿐이라 초반을 촘촘히 둔다 —
-// 아무도 키를 안 쥔 공백의 시도는 간격과 무관하게 길다: iroh `connect()` 가 QUIC Initial 을 PTO(초기 RTT 333ms → 약 1초) 배수로
-// 1 → 2 → 4 → 8초 간격으로 다시 보내며 뷰어 net 기한(`VIEWER_CONNECT_TIMEOUT_MS` 20초)까지 버티므로, 사용자 net 이 선 뒤 다음
-// 재전송까지 기다린다. 실패한 시도는 원격 PC 의 어느 상한에도 들어가지 않는다(로그온 화면 시간당 6세션은 시작한 세션만, 거절 대기는
-// 승인 거절 · 철회만).
+// 아무도 키를 안 쥔 공백의 시도는 끝나지 않고 뷰어 net 기한(`VIEWER_CONNECT_TIMEOUT_MS` 20초)까지 버틴다. 그 안에서 QUIC Initial
+// 재전송이 PTO 지수 백오프로 벌어져 사용자 net 이 선 뒤에도 수 초를 기다렸으므로(0.95.13 VM: 첫 화면 13초), 이 묶음의 시도는
+// `handover` 로 걸어 뷰어 net 이 같은 엔드포인트에서 다이얼을 짧게 끊어 다시 건다(`viewer_handover_dial_attempt_ms` — 새 net 을
+// 띄우는 아래 간격보다 싸다: 릴레이 연결을 다시 하지 않는다). 실패한 시도는 원격 PC 의 어느 상한에도 들어가지 않는다(로그온 화면
+// 시간당 6세션은 시작한 세션만, 거절 대기는 승인 거절 · 철회만).
 export const REMOTE_VIEWER_HANDOVER_INTERVALS_MS = [500, 1_000, 1_000, 2_000, 4_000, 8_000] as const;
 /** 인계로 끊긴 때부터 이만큼 지난 뒤에는 새 시도를 시작하지 않는다 — 서비스의 인계 대기 기한(120초)과 같다. */
 export const REMOTE_VIEWER_HANDOVER_LIMIT_MS = 120_000;

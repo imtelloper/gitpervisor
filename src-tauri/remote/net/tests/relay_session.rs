@@ -297,8 +297,13 @@ impl ViewerGui {
     }
 
     async fn connect(key_file: &Path, host_address: &str, want: RemotePermission) -> Self {
+        Self::connect_handover(key_file, host_address, want, false).await
+    }
+
+    /// `handover` = 로그온 화면 인계 뒤의 다시 걸기(`Start.handover`).
+    async fn connect_handover(key_file: &Path, host_address: &str, want: RemotePermission, handover: bool) -> Self {
         let mut viewer = Self::start(key_file).await;
-        viewer.send(GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width: 3840, max_height: 2160, viewer_key: None }).await;
+        viewer.send(GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width: 3840, max_height: 2160, viewer_key: None, handover }).await;
         assert!(viewer.next_state().await == RemoteViewerLinkState::Connecting);
         viewer
     }
@@ -768,6 +773,39 @@ async fn turning_the_host_off_ends_the_session() {
     assert_eq!((status.enabled, status.listening, status.session), (false, false, None));
     let audit = paired.host.audit().await;
     assert!(matches!(&audit[0], RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostDisabled, .. }), "{:?}", audit[0]);
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 로그온 화면 인계(remote-logon-screen-design.md §4.5): 서비스 net 이 Bye 를 보낸 뒤 사용자 net 은 늦게 선다 — 그 사이 뷰어의 Initial 은
+/// 릴레이에서 버려진다. 다이얼 하나로 버티면 재전송이 PTO 지수 백오프로 벌어져(실측: 시작 뒤 4.4 · 7.6 · 11.8초) 8초 남짓에 선
+/// 호스트에 11.8초에야 닿는다(호스트가 선 뒤 3~3.5초). 인계 다시 걸기는 앞 10초 동안 다이얼을 2초마다 새로 걸어 2초 안에 붙고, 버린
+/// 다이얼들이 호스트의 기기당 연결 한도나 세션(Busy)을 남기지 않아 그대로 승인 · 세션까지 간다.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handover_reconnect_reaches_a_host_that_comes_up_late_within_seconds() {
+    let mut paired = PairedHost::start("handover-late", true).await;
+    let set_enabled = |enabled| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(enabled), relay_urls: None } };
+    assert_eq!(paired.host.request(set_enabled(false)).await, Ok(HostControlReply::Done));
+
+    let mut viewer = ViewerGui::connect_handover(&paired.viewer_key_file, &paired.host_address, RemotePermission::View, true).await;
+    // 한 다이얼의 재전송(7.6초)이 지난 뒤에 선다 — 그 다음 재전송(11.8초)까지의 공백이 이 테스트가 재는 것이다
+    tokio::time::sleep(Duration::from_millis(8_000)).await;
+    // 같은 키 파일이라 같은 주소로 다시 선다 — 인계 뒤의 사용자 net 과 같다
+    assert_eq!(paired.host.enable_and_wait_until_listening().await, paired.host_address);
+    let host_up = Instant::now();
+    let request = paired.approval_request().await;
+    let waited = host_up.elapsed();
+    assert!(waited < Duration::from_millis(2_500), "호스트가 선 뒤 {waited:?} 만에야 접속이 닿았다");
+    assert_eq!(paired.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View, remember: false }).await, Ok(HostControlReply::Done));
+    assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
+    let (mut viewer, mut agent, _session) = paired.session_comes_up(viewer, false).await;
+
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Stopped);
+    // 조회가 쌓인 거절 건수를 파일로 내린다
+    paired.host.audit().await;
+    let log = std::fs::read_to_string(paired.dir.0.join("remote-host").join("audit.log")).unwrap();
+    assert!(!log.contains(AUDIT_KIND_CONNECTION_LIMIT_REFUSED), "버린 다이얼이 기기당 연결 한도에 걸렸다: {log}");
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
@@ -2394,4 +2432,41 @@ async fn a_logon_mode_session_whose_agent_vanished_waits_for_the_services_handov
     let (exit_code, audit) = service.exit_code().await;
     assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
     assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostHandover, .. })), "{audit:?}");
+}
+
+/// 뷰어가 떠나면 서비스는 그 끝을 정리(도우미의 잠금 확인 · 연결 끝맺음) 전에 듣는다 — 정리 뒤에 들으면 그 사이 온 주인 GUI 의 임대를
+/// 인계 성공으로 적는다(0.95.13 실기 2b). 끝 알림은 한 번뿐이고, 정리가 끝난 뒤에도 상태가 세션을 되살리지 않는다. 감사 기록(잠금 확인
+/// 포함)은 정리 뒤에 남는다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_tells_the_service_it_ended_before_its_cleanup() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonSessionUp { mut service, mut viewer, mut agent, _relay, _dir, .. } = logon_session_up("logon-viewer-left").await;
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }));
+    // 도우미는 아직 답하지 않았다(정리 중) — 그래도 끝 알림이 온다. 감사 줄은 정리 뒤라 아직 없다
+    while !matches!(service.pump().await.expect("logon net closed its link"), Some(HostNetToGuiMessage::SessionChanged { session: None })) {}
+    assert!(!service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { .. })), "{:?}", service.audit);
+
+    agent.send(AgentToNetMessage::SessionEnded { locked: true, reason: RemoteSessionEndReason::ViewerLeft }).await;
+    assert_eq!(agent.next().await, None, "net 은 세션이 끝나면 도우미 링크를 닫는다");
+    let mut after_end = Vec::new();
+    while !service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { .. })) {
+        after_end.extend(service.pump().await.expect("logon net closed its link"));
+    }
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostShutdown }).await;
+    while let Ok(message) = service.pump().await {
+        after_end.extend(message);
+    }
+    for message in &after_end {
+        match message {
+            HostNetToGuiMessage::SessionChanged { .. } => panic!("a second session notice after the end: {after_end:?}"),
+            HostNetToGuiMessage::StatusChanged { status } => assert!(status.session.is_none(), "the status brought the ended session back: {status:?}"),
+            _ => {}
+        }
+    }
+    let (exit_code, audit) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+    assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::ViewerLeft, locked: true, .. })), "{audit:?}");
 }

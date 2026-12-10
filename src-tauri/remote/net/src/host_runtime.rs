@@ -188,6 +188,9 @@ struct HostRuntime {
     idle_disconnect_minutes: watch::Sender<u32>,
     /// GUI 가 `LockNextSessionOnEnd` 를 보냈는데 그때 세션이 없었다 — 다음에 서는 세션 하나를 "끝나면 잠금"으로 연다.
     lock_next_session_on_end: bool,
+    /// 로그온 모드에서 끝을 판정했지만 정리 중인 세션의 연결 — 서비스에는 이미 끝났다고 알렸다(`HostEvent::SessionEnding`). 상태에도 세션을
+    /// 싣지 않고, 그 연결의 `ConnectionFinished` 는 끝 알림을 다시 보내지 않는다.
+    ending_session: Option<u64>,
 }
 
 impl HostRuntime {
@@ -288,6 +291,7 @@ impl HostRuntime {
             last_status: None,
             instance_pid: Arc::new(Mutex::new(instance_pid)),
             lock_next_session_on_end: false,
+            ending_session: None,
         }
     }
 
@@ -425,6 +429,7 @@ impl HostRuntime {
 
     /// `locked` = 세션 끝 정리에서 도우미가 잠근 것을 확인했다(연결 태스크가 끝맺지 못한 경로는 false — 확인한 것이 없다).
     fn finish_connection(&mut self, conn_serial: u64, reason: RemoteSessionEndReason, path: Option<RemoteConnectionPath>, locked: bool, now_ms: u64) {
+        let end_announced = self.ending_session.take_if(|ending| *ending == conn_serial).is_some();
         self.live_commands.remove(&conn_serial);
         self.viewer_wants_files.remove(&conn_serial);
         if let HostStateHome::LogonMemory(logon) = &mut self.home {
@@ -448,7 +453,9 @@ impl HostRuntime {
                         locked,
                     },
                 );
-                self.gui.send(HostNetToGuiMessage::SessionChanged { session: None });
+                if !end_announced {
+                    self.gui.send(HostNetToGuiMessage::SessionChanged { session: None });
+                }
             }
         }
     }
@@ -564,6 +571,15 @@ impl HostRuntime {
                 }
             }
             HostEvent::ConnectionFinished { conn_serial, reason, path, locked } => self.finish_connection(conn_serial, reason, path, locked, now_ms),
+            // 로그온 모드만 — 서비스는 이 알림으로 인계 성패를 가른다. 사용자 GUI 는 세션 끝 알림에 접속 기록을 다시 읽는데 그 줄(`SessionEnded`)은
+            // 정리 뒤에 적히므로 지금처럼 `ConnectionFinished` 에서 알린다
+            HostEvent::SessionEnding { conn_serial } => {
+                let in_session = self.policy.live_connections().contains(&HostLiveConnection::InSession { conn_serial });
+                if in_session && matches!(self.home, HostStateHome::LogonMemory(_)) {
+                    self.ending_session = Some(conn_serial);
+                    self.gui.send(HostNetToGuiMessage::SessionChanged { session: None });
+                }
+            }
             HostEvent::ApprovalExpired { request_id } => {
                 if let Some(conn_serial) = self.policy.on_approval_expired(&request_id, now_ms) {
                     self.command_connection(conn_serial, HostConnCommand::Deny(RemoteDeniedReason::Timeout));
@@ -602,7 +618,8 @@ impl HostRuntime {
             listening: relay == RemoteRelayState::Connected,
             relay,
             public_address_known,
-            session: self.policy.session().cloned(),
+            // 끝났다고 알린 세션을 상태로 되살리면 서비스가 다시 "세션 중"으로 본다
+            session: self.policy.session().filter(|_| self.ending_session.is_none()).cloned(),
             pending_approval: self.policy.pending_approval().cloned(),
             error: if self.state_store_unusable { Some(RemoteHostListenFailure::StateStoreUnusable) } else { self.listen_failure.or(relay_failure) },
         }

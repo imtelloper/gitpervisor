@@ -35,6 +35,13 @@ use crate::{REMOTE_NET_EXIT_FAILURE, REMOTE_NET_EXIT_OK, REMOTE_NET_EXIT_VERSION
 /// iroh 의 `connect()` 는 릴레이 거절 · 릴레이 불통 · 호스트 없음을 가리지 않고 30초 뒤 "timed out" 하나로 끝난다(M0 N5).
 /// 그래서 기한은 여기서 재고, 원인은 릴레이 상태에서 읽는다.
 pub const VIEWER_CONNECT_TIMEOUT_MS: u64 = 20_000;
+/// 인계 재접속(`ViewerStart.handover`)의 다이얼 하나에 주는 시간. 인계 공백에는 새 호스트 net 이 아직 릴레이에 없어 Initial 이
+/// 버려지고, 한 다이얼 안의 재전송은 PTO 지수 백오프로 벌어진다 — 로컬 릴레이에서 호스트를 늦게 띄워 재면 다이얼 시작 뒤 4.4 · 7.6 ·
+/// 11.8초에만 닿았다(relay_session 의 `a_handover_reconnect_…`). 그래서 호스트가 선 뒤에도 수 초를 더 기다렸다(0.95.13 VM: Bye →
+/// 첫 화면 13초, quic 12.2초). 버리고 새로 걸면 PTO 가 처음부터 다시 시작한다.
+const VIEWER_HANDOVER_DIAL_ATTEMPT_MS: u64 = 2_000;
+/// 인계 재접속에서 다이얼을 버리고 새로 거는 횟수 — 앞 10초만 끊는다.
+const VIEWER_HANDOVER_REDIALS_MAX: u32 = 5;
 const VIEWER_RELAY_STATUS_POLL_MS: u64 = 250;
 /// 경로 폴링 틱 — 링크 상태의 `Ping` 도 이 틱에 얹는다.
 const VIEWER_PATH_POLL_MS: u64 = VIEWER_PING_INTERVAL_MS;
@@ -506,6 +513,13 @@ struct ViewerStart {
     max_width: u32,
     max_height: u32,
     viewer_key: Option<Redacted<String>>,
+    handover: bool,
+}
+
+/// 인계 재접속에서 `redials` 번 다시 건 다이얼을 언제 버릴지(그 다이얼을 건 때부터 ms). None = 전체 기한까지 둔다 — 핸드셰이크에
+/// 2초 넘게 걸리는 느린 중계에서 끝까지 끊기만 하면 한 번도 붙지 못하므로, 마지막 다이얼은 남은 10초를 다 쓴다.
+fn viewer_handover_dial_attempt_ms(redials: u32) -> Option<u64> {
+    (redials < VIEWER_HANDOVER_REDIALS_MAX).then_some(VIEWER_HANDOVER_DIAL_ATTEMPT_MS)
 }
 
 /// 시작조차 못 한 경우(주소 문자열 · 키 · 소켓). GUI 가 이미 검증한 값들이라 여기 오면 설치·환경 문제다 — 종료 코드로 알린다.
@@ -561,10 +575,14 @@ async fn viewer_connect_and_run(
     };
     let conn = {
         // `connect()` 만 쓴다 — `connect_with_opts().into_0rtt()` 는 첫 메시지를 재전송 가능하게 만든다(M0 N6)
-        let connect = endpoint.connect(host_addr, REMOTE_ALPN);
+        let connect = endpoint.connect(host_addr.clone(), REMOTE_ALPN);
         tokio::pin!(connect);
         let give_up = tokio::time::sleep(Duration::from_millis(VIEWER_CONNECT_TIMEOUT_MS));
         tokio::pin!(give_up);
+        let mut redials = 0u32;
+        let mut redial_after_ms = if start.handover { viewer_handover_dial_attempt_ms(0) } else { None };
+        let redial = tokio::time::sleep(Duration::from_millis(redial_after_ms.unwrap_or(VIEWER_CONNECT_TIMEOUT_MS)));
+        tokio::pin!(redial);
         let mut relay_poll = tokio::time::interval(Duration::from_millis(VIEWER_RELAY_STATUS_POLL_MS));
         loop {
             tokio::select! {
@@ -582,6 +600,18 @@ async fn viewer_connect_and_run(
                     }
                 },
                 _ = &mut give_up => return if relay_refuses_this_viewer(endpoint) { Reason::RelayRefused } else { Reason::ConnectionLost },
+                // 앞 다이얼은 버린다(마지막 참조가 놓이면 noq 가 CONNECTION_CLOSE 를 보낸다) — 같이 살려 두면 호스트가 반쯤 연 연결이
+                // 기기당 한도(2)를 채워 다음 다이얼이 거절된다. 버린 다이얼은 Hello 를 보내지 않았으니 호스트 세션(Busy)도 만들지 않는다.
+                // 같은 엔드포인트라 릴레이 연결은 그대로 쓴다(새 net 을 띄우면 릴레이부터 약 3초 다시 붙는다)
+                _ = &mut redial, if redial_after_ms.is_some() => {
+                    redials += 1;
+                    connect.set(endpoint.connect(host_addr.clone(), REMOTE_ALPN));
+                    redial_after_ms = viewer_handover_dial_attempt_ms(redials);
+                    if let Some(after_ms) = redial_after_ms {
+                        redial.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(after_ms));
+                    }
+                    conn_log.stage("redial", &format!("n={redials}"));
+                }
                 _ = relay_poll.tick() => {
                     if relay_refuses_this_viewer(endpoint) {
                         return Reason::RelayRefused;
@@ -892,7 +922,7 @@ where
     let exit_code = 'session: {
         let start = loop {
             match gui_messages.recv().await {
-                Some(GuiToViewerNetMessage::Start { host, want, max_width, max_height, viewer_key }) => break ViewerStart { host, want, max_width, max_height, viewer_key },
+                Some(GuiToViewerNetMessage::Start { host, want, max_width, max_height, viewer_key, handover }) => break ViewerStart { host, want, max_width, max_height, viewer_key, handover },
                 None | Some(GuiToViewerNetMessage::Stop) => break 'session REMOTE_NET_EXIT_OK,
                 // Start 전에는 할 일이 없다
                 Some(_) => {}
@@ -922,6 +952,15 @@ mod tests {
 
     fn key(code: &str, down: bool) -> RemoteInputEvent {
         RemoteInputEvent::Key { code: code.into(), down, repeat: false }
+    }
+
+    #[test]
+    fn handover_dials_are_cut_short_only_in_the_first_half_of_the_deadline() {
+        let attempts: Vec<Option<u64>> = (0..7).map(viewer_handover_dial_attempt_ms).collect();
+        assert_eq!(attempts, [Some(2_000), Some(2_000), Some(2_000), Some(2_000), Some(2_000), None, None]);
+        // 짧게 끊는 다이얼들이 끝난 뒤 마지막 다이얼에 기한의 절반이 남는다 — 핸드셰이크가 느린 중계도 거기서 붙는다
+        let cut_ms: u64 = attempts.iter().flatten().sum();
+        assert_eq!(VIEWER_CONNECT_TIMEOUT_MS - cut_ms, 10_000);
     }
 
     #[test]

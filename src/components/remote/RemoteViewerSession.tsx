@@ -369,7 +369,9 @@ export function RemoteViewerSession({
         endSession({ kind: "decoderUnsupported", detail: unsupported }, false);
         return;
       }
-      enqueueRemoteViewerCommand("connect", () => ipc.remoteViewerConnect(sessionId, onLinkMessage)).catch((e: unknown) =>
+      // 인계 묶음의 시도만 짧은 다이얼로 건다 — 첫 접속 · [다시 접속] · 바로 접속 재접속은 느린 중계를 위해 기한 20초를 그대로 쓴다
+      const handover = reconnectSeriesRef.current?.handover === true;
+      enqueueRemoteViewerCommand("connect", () => ipc.remoteViewerConnect(sessionId, onLinkMessage, handover)).catch((e: unknown) =>
         endSession({ kind: "commandFailed", message: errorMessage(e) }, false),
       );
     });
