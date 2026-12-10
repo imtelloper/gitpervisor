@@ -1,17 +1,26 @@
 //! macOS 의 실제 백엔드(설계서 §6 · §7 의 macOS 행, M1c 1단계 — 유인 세션): 디스플레이 열거 · `--capture` 인자 · `CGEventPost` 입력 ·
 //! 세션 동안 화면 유지 · 권한 확인. 잠금(무인 접속)과 접속 중 배너 · 입력 소스 전환은 다음 단계다.
 
-use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent, RemotePermission};
+use gpv_remote_core::display_restore_file::DisplayRestoreEntry;
+use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, RemoteInputEvent, RemotePermission};
 
 use crate::capture_supervisor::CaptureChildSpec;
-use crate::desktop_backend::{DisplayChange, ViewerCaptureBox};
-use crate::display_layout::{current_display_id, display_output_for_id, plan_display_change, remote_displays_from_outputs};
-use crate::displays_macos::{enumerate_macos_displays, MacDisplay};
+use crate::desktop_backend::{DisplayChange, DisplayModeSet, ViewerCaptureBox};
+use crate::display_layout::{current_display_id, display_output_for_id, plan_display_change, plan_display_mode_request, remote_displays_from_outputs, DisplayModeRequestPlan};
+use crate::displays_macos::{change_macos_display_mode, enumerate_macos_displays, macos_display_mode_options, restore_macos_display_modes, MacDisplay};
 use crate::inject_macos::{MacInputInjector, MacPointerTarget};
 use crate::macos_sys::*;
 
 fn pointer_target_of(display: &MacDisplay) -> MacPointerTarget {
     MacPointerTarget { origin: (display.bounds.origin.x, display.bounds.origin.y), size: (display.bounds.size.width, display.bounds.size.height) }
+}
+
+/// 디스플레이마다 해상도 메뉴를 붙인다(원격 도입 설계서 §10-Q). 읽지 못한 디스플레이는 메뉴 없이 간다.
+fn with_macos_display_modes(mut displays: Vec<RemoteDisplay>, outputs: &[MacDisplay]) -> Vec<RemoteDisplay> {
+    for (display, output) in displays.iter_mut().zip(outputs) {
+        display.modes = macos_display_mode_options(output.id).map(|options| options.menu).unwrap_or_default();
+    }
+    displays
 }
 
 /// 세션 동안 화면이 꺼지지 않게 거는 전원 요청 — 놓으면 푼다.
@@ -141,7 +150,34 @@ impl MacDesktop {
     pub(crate) fn displays(&mut self) -> Vec<RemoteDisplay> {
         self.offered = enumerate_macos_displays();
         self.captured = None;
-        remote_displays_from_outputs(&self.offered)
+        with_macos_display_modes(remote_displays_from_outputs(&self.offered), &self.offered)
+    }
+
+    /// 뷰어가 고른 해상도로 바꾼다(설계서 §10-Q). `display_id` = 마지막으로 알린 목록의 번호 — 그 사이 빠진 디스플레이는 거절한다. 장치 이름은
+    /// 디스플레이 번호의 십진 글자. 테스트 백엔드(`recording_inputs`)는 거절한다 — 이 Mac 의 해상도를 바꾸지 않는다.
+    pub(crate) fn set_display_mode(&mut self, display_id: u32, wanted: RemoteDisplayMode) -> Result<DisplayModeSet, String> {
+        let offered = self.offered.get(display_id as usize).ok_or_else(|| format!("display {display_id} was never offered"))?;
+        let id = enumerate_macos_displays().iter().find(|display| display.id == offered.id).map(|display| display.id).ok_or_else(|| format!("display {display_id} is gone"))?;
+        let options = macos_display_mode_options(id).ok_or_else(|| format!("display {id} has no readable mode"))?;
+        match plan_display_mode_request(&options, wanted) {
+            DisplayModeRequestPlan::Apply => {}
+            DisplayModeRequestPlan::AlreadyCurrent => return Err(format!("display {id} already runs at {}x{}", wanted.width, wanted.height)),
+            DisplayModeRequestPlan::NotOffered => return Err(format!("display {id} does not offer {}x{}", wanted.width, wanted.height)),
+        }
+        if !self.wakes_the_screen {
+            return Err("the test backend never changes this Mac's display mode".to_string());
+        }
+        change_macos_display_mode(id, wanted)?;
+        Ok(DisplayModeSet { device: id.to_string(), from: options.current, to: wanted })
+    }
+
+    /// 세션이 바꾼 해상도를 되돌린다 — 세션 끝 정리의 한 단계. 테스트 백엔드는 바꾼 적이 없으니 OS 를 부르지 않는다.
+    pub(crate) fn restore_display_modes(&mut self, entries: &[DisplayRestoreEntry]) {
+        if self.wakes_the_screen {
+            restore_macos_display_modes(entries);
+        } else {
+            agent_log!("display modes were not restored: the test backend never changes this Mac's display mode");
+        }
     }
 
     pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
@@ -156,9 +192,10 @@ impl MacDesktop {
     /// 다시 세는 값은 싸고(디스플레이 몇 개의 질의) 캡쳐가 쓰는 바로 그 목록이라 놓치는 변화가 없다.
     pub(crate) fn display_change(&mut self) -> Option<DisplayChange> {
         let displays = enumerate_macos_displays();
-        let change = plan_display_change(&self.offered, &displays, self.captured.as_ref())?;
+        let mut change = plan_display_change(&self.offered, &displays, self.captured.as_ref())?;
         self.captured = change.capture.display_id().and_then(|id| displays.get(id as usize).copied());
         self.input.aim_pointer_at(self.captured.as_ref().map(pointer_target_of));
+        change.displays = with_macos_display_modes(change.displays, &displays);
         self.offered = displays;
         Some(change)
     }
@@ -234,5 +271,11 @@ mod tests {
         assert_eq!(desktop.display_change(), None);
         // 시험 백엔드는 권한 창을 띄우지 않는다
         assert!(!desktop.missing_permission(RemotePermission::Control));
+        // 시험 백엔드는 해상도를 바꾸지 않는다(메뉴에 있는 다른 값이어도)
+        for (display_id, display) in displays.iter().enumerate() {
+            if let Some(&other) = display.modes.iter().find(|mode| (mode.width, mode.height) != (display.width, display.height)) {
+                assert!(desktop.set_display_mode(display_id as u32, other).unwrap_err().contains("test backend"), "display {display_id}");
+            }
+        }
     }
 }

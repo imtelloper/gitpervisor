@@ -96,8 +96,19 @@ fn with_windows_display_modes(mut displays: Vec<RemoteDisplay>, outputs: &[crate
 pub(crate) fn restore_display_modes_on_this_os(entries: &[DisplayRestoreEntry]) {
     #[cfg(windows)]
     crate::displays_windows::restore_windows_display_modes(entries);
-    // 해상도를 바꾸는 백엔드가 Windows 뿐이라(X11 · macOS 는 메뉴를 비운다, Wayland 는 하지 않는다) 되돌릴 것도 없다.
-    #[cfg(not(windows))]
+    // 환경 변수의 DISPLAY 로 붙는다(원격 도입 설계서 §10-Q). Wayland 세션은 해상도를 바꾸지 않으니 붙지 않는 것으로 끝난다.
+    #[cfg(target_os = "linux")]
+    {
+        let env = |name: &str| std::env::var(name).ok();
+        let display = crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref());
+        match display.and_then(|display| crate::displays_x11::X11DisplayConnection::open(&display)) {
+            Ok(x) => crate::displays_x11::restore_x11_display_modes(&x, entries),
+            Err(reason) => agent_log!("{} display modes were not restored: {reason}", entries.len()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    crate::displays_macos::restore_macos_display_modes(entries);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     agent_log!("{} display modes were not restored: this OS never changes them", entries.len());
 }
 
@@ -518,6 +529,10 @@ impl DesktopBackend {
                 crate::displays_windows::change_windows_display_mode(&device, wanted)?;
                 Ok(DisplayModeSet { device, from: options.current, to: wanted })
             }
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.set_display_mode(display_id, wanted),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.set_display_mode(display_id, wanted),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.set_display_mode(display_id, wanted),
             _ => Err("this desktop backend cannot change display modes".to_string()),
@@ -539,6 +554,11 @@ impl DesktopBackend {
                     agent_log!("display modes were not restored: the test backend never changes this PC's display mode");
                 }
             }
+            // 세션이 쓰던 X 연결로 되돌린다 — 테스트 백엔드는 X 서버를 건드리지 않는다.
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.restore_display_modes(entries),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.restore_display_modes(entries),
             #[cfg(feature = "fake-agent")]
             Self::Fake(fake) => fake.restore_display_modes(entries),
             _ => restore_display_modes_on_this_os(entries),

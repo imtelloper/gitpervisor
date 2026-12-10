@@ -4,12 +4,13 @@
 
 use std::sync::Arc;
 
-use gpv_remote_core::wire::{RemoteDisplay, RemoteInputEvent};
+use gpv_remote_core::display_restore_file::DisplayRestoreEntry;
+use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, RemoteInputEvent};
 
 use crate::capture_supervisor::CaptureChildSpec;
-use crate::desktop_backend::{DisplayChange, ViewerCaptureBox};
-use crate::display_layout::{current_display_id, display_output_for_id, plan_display_change, remote_displays_from_outputs};
-use crate::displays_x11::{enumerate_x11_monitors, X11DisplayConnection, X11DisplayMonitor};
+use crate::desktop_backend::{DisplayChange, DisplayModeSet, ViewerCaptureBox};
+use crate::display_layout::{current_display_id, display_output_for_id, plan_display_change, plan_display_mode_request, remote_displays_from_outputs, DisplayModeRequestPlan};
+use crate::displays_x11::{change_x11_display_mode, enumerate_x11_monitors, restore_x11_display_modes, x11_display_mode_menus, x11_display_mode_options, x11_monitor_name, X11DisplayConnection, X11DisplayMonitor};
 use crate::inject_x11::X11InputInjector;
 
 /// 이 Linux 데스크톱 세션에서 X11 백엔드를 쓸 수 있는가 — 환경 변수만 본다(X 서버에 붙는 것은 그다음이다). Ok = 붙을 `$DISPLAY`,
@@ -75,7 +76,42 @@ impl X11Desktop {
     pub(crate) fn displays(&mut self) -> Vec<RemoteDisplay> {
         self.offered = enumerate_x11_monitors(&self.x);
         self.captured = None;
-        remote_displays_from_outputs(&self.offered)
+        self.with_display_modes(remote_displays_from_outputs(&self.offered), &self.offered)
+    }
+
+    /// 모니터마다 해상도 메뉴를 붙인다(원격 도입 설계서 §10-Q). 바꿀 수 없는 모니터는 메뉴 없이 간다.
+    fn with_display_modes(&self, mut displays: Vec<RemoteDisplay>, monitors: &[X11DisplayMonitor]) -> Vec<RemoteDisplay> {
+        for (display, menu) in displays.iter_mut().zip(x11_display_mode_menus(&self.x, monitors)) {
+            display.modes = menu;
+        }
+        displays
+    }
+
+    /// 뷰어가 고른 해상도로 바꾼다(설계서 §10-Q). `display_id` = 마지막으로 알린 목록의 번호. 값은 방금 다시 센 그 모니터의 메뉴에 있어야
+    /// 한다. 테스트 백엔드(`recording_inputs`)는 거절한다 — 지금 쓰고 있는 화면의 해상도를 바꾸지 않는다.
+    pub(crate) fn set_display_mode(&mut self, display_id: u32, wanted: RemoteDisplayMode) -> Result<DisplayModeSet, String> {
+        let offered = self.offered.get(display_id as usize).ok_or_else(|| format!("display {display_id} was never offered"))?;
+        let device = x11_monitor_name(&self.x, offered.name_atom)?;
+        let options = x11_display_mode_options(&self.x, &device).ok_or_else(|| format!("monitor {device} has no readable mode"))?;
+        match plan_display_mode_request(&options, wanted) {
+            DisplayModeRequestPlan::Apply => {}
+            DisplayModeRequestPlan::AlreadyCurrent => return Err(format!("monitor {device} already runs at {}x{}", wanted.width, wanted.height)),
+            DisplayModeRequestPlan::NotOffered => return Err(format!("monitor {device} does not offer {}x{}", wanted.width, wanted.height)),
+        }
+        if !self.wakes_the_screen {
+            return Err("the test backend never changes this display's mode".to_string());
+        }
+        let from = change_x11_display_mode(&self.x, &device, wanted)?;
+        Ok(DisplayModeSet { device, from, to: wanted })
+    }
+
+    /// 세션이 바꾼 해상도를 되돌린다 — 세션 끝 정리의 한 단계. 테스트 백엔드는 바꾼 적이 없으니 X 서버를 건드리지 않는다.
+    pub(crate) fn restore_display_modes(&mut self, entries: &[DisplayRestoreEntry]) {
+        if self.wakes_the_screen {
+            restore_x11_display_modes(&self.x, entries);
+        } else {
+            agent_log!("display modes were not restored: the test backend never changes this display's mode");
+        }
     }
 
     /// 후보는 도우미 자신의 `--capture`(OpenH264) 하나다. 비어 있으면 잡을 모니터가 없다.
@@ -92,9 +128,10 @@ impl X11Desktop {
     /// 이벤트를 기다리지 않는 까닭 — Windows 가 WM_DISPLAYCHANGE 대신 DXGI 를 다시 세는 것과 같다).
     pub(crate) fn display_change(&mut self) -> Option<DisplayChange> {
         let monitors = enumerate_x11_monitors(&self.x);
-        let change = plan_display_change(&self.offered, &monitors, self.captured.as_ref())?;
+        let mut change = plan_display_change(&self.offered, &monitors, self.captured.as_ref())?;
         self.captured = change.capture.display_id().and_then(|id| monitors.get(id as usize).copied());
         self.input.aim_pointer_at(self.captured.map(|monitor| monitor.root_rect));
+        change.displays = self.with_display_modes(change.displays, &monitors);
         self.offered = monitors;
         Some(change)
     }
@@ -247,6 +284,71 @@ mod tests {
         assert_eq!(recorded.lock().unwrap_or_else(|e| e.into_inner()).as_slice(), [X11InjectedInput::Motion { x: 1279, y: 719 }]);
         // 구성이 그대로면 할 일이 없다
         assert_eq!(desktop.display_change(), None);
+    }
+
+    /// Xvfb 의 출력은 모드가 하나뿐이다 — 테스트가 `RRCreateMode` + `RRAddOutputMode` 로 작은 모드를 하나 붙인다.
+    fn add_mode_to_the_only_output(display_name: &str, width: u16, height: u16) {
+        use x11rb::protocol::randr::{ConnectionExt as _, ModeInfo};
+        let x = X11DisplayConnection::open(display_name).unwrap();
+        let resources = x.conn.randr_get_screen_resources_current(x.root).unwrap().reply().unwrap();
+        let &[output] = resources.outputs.as_slice() else { panic!("Xvfb has outputs {:?}", resources.outputs) };
+        let name = format!("{width}x{height}_gpv_test");
+        // 60Hz 근처의 아무 타이밍 — Xvfb 는 타이밍을 보지 않는다
+        let mode = ModeInfo { width, height, dot_clock: 40_000_000, htotal: width + 256, vtotal: height + 28, name_len: name.len() as u16, ..ModeInfo::default() };
+        let created = x.conn.randr_create_mode(x.root, mode, name.as_bytes()).unwrap().reply().unwrap().mode;
+        x.conn.randr_add_output_mode(output, created).unwrap().check().unwrap();
+    }
+
+    fn root_size(display_name: &str) -> (u16, u16) {
+        let x = X11DisplayConnection::open(display_name).unwrap();
+        let root = x.conn.get_geometry(x.root).unwrap().reply().unwrap();
+        (root.width, root.height)
+    }
+
+    /// 해상도 바꾸기의 X11 길 전체(설계서 §10-Q) — 테스트만의 가상 서버에서만 바꾼다(지금 쓰는 화면은 읽지도 않는다).
+    #[test]
+    fn a_virtual_x_server_changes_a_monitor_mode_and_restores_it() {
+        use crate::desktop_backend::DesktopBackend;
+        let Some(xvfb) = XvfbForTest::start("a_virtual_x_server_changes_a_monitor_mode_and_restores_it", 1280, 720) else { return };
+        add_mode_to_the_only_output(&xvfb.display_name, 800, 600);
+        let (big, small) = (RemoteDisplayMode { width: 1280, height: 720 }, RemoteDisplayMode { width: 800, height: 600 });
+
+        // 테스트 백엔드는 메뉴는 싣지만 바꾸지 않는다
+        let mut recording = DesktopBackend::X11(X11Desktop::recording_inputs(&xvfb.display_name, Arc::new(Mutex::new(Vec::new()))).unwrap());
+        assert_eq!(recording.displays()[0].modes, [big, small]);
+        assert!(recording.set_display_mode(0, small).unwrap_err().contains("test backend"));
+        assert_eq!(root_size(&xvfb.display_name), (1280, 720));
+
+        let mut backend = DesktopBackend::X11(X11Desktop::connect(&xvfb.display_name).unwrap());
+        let displays = backend.displays();
+        assert_eq!(displays, [RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: vec![big, small] }]);
+        assert!(backend.capture_child_specs(0, 0, DEFAULT_BOX)[0].args.contains(&"x11:0,0,1280x720".to_string()));
+        // 메뉴에 없는 값 · 지금 값 · 알린 적 없는 번호는 거절한다
+        assert!(backend.set_display_mode(0, RemoteDisplayMode { width: 640, height: 480 }).unwrap_err().contains("does not offer"));
+        assert!(backend.set_display_mode(0, big).unwrap_err().contains("already runs"));
+        assert!(backend.set_display_mode(3, small).unwrap_err().contains("never offered"));
+
+        let set = backend.set_display_mode(0, small).unwrap();
+        println!("  monitor {} changed from {:?} to {:?}", set.device, set.from, set.to);
+        assert_eq!((set.from, set.to), (big, small));
+        assert_eq!(root_size(&xvfb.display_name), (800, 600));
+        // 1초 감시가 같은 모니터의 크기 변화를 보고 캡쳐를 새 크기로 다시 띄운다(메뉴는 새 지금 값을 담는다)
+        let change = backend.display_change().expect("the mode change was not noticed");
+        assert_eq!(change.capture, crate::desktop_backend::DisplayChangeCapture::Restart { display_id: 0 });
+        assert_eq!(change.displays, [RemoteDisplay { id: 0, width: 800, height: 600, primary: true, modes: vec![big, small] }]);
+        assert!(backend.capture_child_specs(0, 0, DEFAULT_BOX)[0].args.contains(&"x11:0,0,800x600".to_string()));
+
+        // 테스트 백엔드의 되돌리기는 X 서버를 건드리지 않는다
+        let originals = [DisplayRestoreEntry { device: set.device.clone(), width: 1280, height: 720 }];
+        recording.restore_display_modes(&originals);
+        assert_eq!(root_size(&xvfb.display_name), (800, 600));
+        // 세션 끝의 되돌리기 — 처음 크기로
+        backend.restore_display_modes(&originals);
+        assert_eq!(root_size(&xvfb.display_name), (1280, 720));
+        assert_eq!(backend.display_change().map(|change| change.displays), Some(vec![RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: vec![big, small] }]));
+        // 이미 돌아와 있으면 아무 일도 없다 · 없는 모니터는 건너뛴다
+        backend.restore_display_modes(&[DisplayRestoreEntry { device: "NO-SUCH-MONITOR".into(), width: 800, height: 600 }, originals[0].clone()]);
+        assert_eq!(root_size(&xvfb.display_name), (1280, 720));
     }
 
     /// 이 테스트만의 창 하나에 입력을 넣고 그 창이 받았는지 본다. 창은 override-redirect 라 창 관리자가 옮기지 않는다. 키는 키보드

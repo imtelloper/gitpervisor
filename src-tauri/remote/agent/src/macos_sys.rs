@@ -17,6 +17,9 @@ pub(crate) type CFDataRef = *const c_void;
 pub(crate) type CFStringRef = *const c_void;
 pub(crate) type CFDictionaryRef = *const c_void;
 pub(crate) type CGDisplayModeRef = *const c_void;
+pub(crate) type CFArrayRef = *const c_void;
+/// `CFIndex` = signed long.
+pub(crate) type CFIndex = isize;
 pub(crate) type CGEventRef = *mut c_void;
 pub(crate) type CGEventSourceRef = *mut c_void;
 pub(crate) type IOPMAssertionID = u32;
@@ -172,6 +175,24 @@ extern "C" {
     pub(crate) fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
     pub(crate) fn CFGetTypeID(cf: CFTypeRef) -> usize;
     pub(crate) fn CFBooleanGetTypeID() -> usize;
+}
+
+// 원격 모니터 해상도 바꾸기(displays_macos.rs, 원격 도입 설계서 §10-Q). `CGDisplayCopyAllDisplayModes` 의 배열은 Copy 규칙(CFRelease),
+// 그 안의 모드는 배열이 쥔 것(Get 규칙)이다. 모드의 Width 는 포인트, PixelWidth 는 픽셀이다 — 둘의 비가 배율이다.
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    pub(crate) fn CGDisplayCopyAllDisplayModes(display: CGDirectDisplayID, options: CFDictionaryRef) -> CFArrayRef;
+    pub(crate) fn CGDisplayModeGetWidth(mode: CGDisplayModeRef) -> usize;
+    pub(crate) fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
+    pub(crate) fn CGDisplayModeIsUsableForDesktopGUI(mode: CGDisplayModeRef) -> bool;
+    pub(crate) fn CGDisplaySetDisplayMode(display: CGDirectDisplayID, mode: CGDisplayModeRef, options: CFDictionaryRef) -> CGError;
+    pub(crate) fn CGRestorePermanentDisplayConfiguration();
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    pub(crate) fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
+    pub(crate) fn CFArrayGetValueAtIndex(array: CFArrayRef, index: CFIndex) -> *const c_void;
 }
 
 // 세션 끝 잠금의 확인(desktop_macos.rs) — 이 세션의 화면이 잠겼는가(`CGSSessionScreenIsLocked`).
