@@ -282,6 +282,8 @@ mod tests {
         assert_eq!(parse(&["--child", "--owner-confirmed-event", "1", "--handed-over-event", "2"]), None);
     }
 
+    // Windows 경로(역슬래시 · 드라이브)를 Path 로 쪼개 비교한다 — 이 판정을 부르는 것은 Windows 서비스뿐이다
+    #[cfg(windows)]
     #[test]
     fn service_runs_only_from_under_program_files() {
         let program_files = [PathBuf::from(r"C:\Program Files"), PathBuf::from(r"C:\Program Files (x86)"), PathBuf::new()];

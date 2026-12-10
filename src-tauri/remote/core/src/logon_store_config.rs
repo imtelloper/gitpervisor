@@ -128,6 +128,8 @@ mod tests {
         encode_viewer_id(&[byte; ENDPOINT_ID_BYTES])
     }
 
+    // Windows 경로를 Path::join 으로 잇는다 — Linux 에서는 역슬래시가 구분자가 아니라 같은 값이 나오지 않는다. 저장소는 Windows 서비스 전용
+    #[cfg(windows)]
     #[test]
     fn store_paths_live_under_program_data_gitpervisor_remote_logon() {
         let paths = logon_store_paths(Path::new(r"C:\ProgramData"));
