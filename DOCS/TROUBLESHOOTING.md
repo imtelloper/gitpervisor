@@ -1029,6 +1029,11 @@ uprobe:/lib/x86_64-linux-gnu/libc.so.6:exit, uprobe:/lib/x86_64-linux-gnu/libc.s
    - `busy` — 이미 다른 뷰어가 로그인 화면 세션을 쓰고 있다(새 접속은 거절된다).
    - 화면이 안 오고 `captureFailed` 가 보이면: 꺼진 모니터는 도우미가 첫 프레임 없이 끝난 캡쳐를 세기 전에 화면을 한 번 깨우고 다시 띄운다
      (0.95.8 부터, 후보마다 한 번). GPU 없는 PC 는 하드웨어 인코더(h264_mf)를 깨우기 없이 건너뛰고 OpenH264 로 간다.
+   - 툴바 [Ctrl+Alt+Del]이 안 먹고 `logon-child …: Ctrl+Alt+Del was not raised: --input-relay-sas could not be started in session 0: Access is
+     denied. (os error 5)` 가 보이면 VM 시험 판 0.95.14 까지의 결함이다 — 도우미가 서비스의 잡 안에서 세션 0 자식을 띄우려 했다. 로그온 전
+     Ctrl+Alt+Del 을 요구하는 PC(Windows Server 기본 · 그 정책을 켠 회사 · 도메인 PC)는 원격이 로그온 화면을 지나가지 못한다. 그 뒤 판은 서비스가
+     직접 `SendSAS` 를 부른다 — 정상이면 `Ctrl+Alt+Del: SendSAS was called by the logon service (…)`, 걸렀으면 `a Ctrl+Alt+Del request from the
+     logon child was ignored: …` 줄이 남는다(VM 재확인 전).
 4. **이벤트 뷰어** › Windows 로그 › 응용 프로그램, 원본 `GitpervisorRemoteLogon` — 앱 없이도 보이는 사건(인계 실패 · 도우미 기동 실패 ·
    저장소 검사 실패 · 로그온 접속 꺼짐).
 

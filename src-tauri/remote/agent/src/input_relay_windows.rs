@@ -985,7 +985,7 @@ impl Drop for SasPolicyKey {
 
 /// `SendSAS(FALSE)` — 호출자가 서비스라고 알린다. 반환값이 없다: 정책이 막거나 부른 곳이 맞지 않으면 조용히 아무 일도 없다. 문서는 호출자가
 /// LocalSystem 서비스이거나 uiAccess 앱이어야 한다고 한다 — VM 실측으로 사용자 세션의 SYSTEM 중계에서는 무시되고, 세션 0 의 SYSTEM 프로세스
-/// (서비스가 아니어도)에서는 먹는다. 그래서 `--input-relay-sas` 자식(세션 0)만 이것을 부른다.
+/// (서비스가 아니어도)에서는 먹는다. 그래서 `--input-relay-sas` 자식(세션 0)과 로그온 화면 서비스만 이것을 부른다.
 fn call_send_sas() -> Result<(), String> {
     let name = wide_nul(OsStr::new("sas.dll"));
     // System32 에서만 찾는다 — SYSTEM 프로세스가 작업 폴더 · PATH 의 같은 이름 DLL 을 읽으면 안 된다.
@@ -1011,8 +1011,8 @@ fn call_send_sas() -> Result<(), String> {
 }
 
 /// 정책을 서비스 허용으로 열고 `SendSAS` 를 부른 뒤 되돌린다. Ok = 불렀다(정책을 어떻게 다뤘는지 한 줄), Err = (종료 코드, 사유) — 부르지
-/// 못했거나 되돌리지 못했다. 세션 0 의 `--input-relay-sas` 자식만 부른다(`call_send_sas`).
-fn raise_secure_attention_sequence() -> Result<String, (i32, String)> {
+/// 못했거나 되돌리지 못했다. 세션 0 의 `--input-relay-sas` 자식과 로그온 화면 서비스(`raise_logon_secure_attention_in_service`)만 부른다(`call_send_sas`).
+pub(crate) fn raise_secure_attention_sequence() -> Result<String, (i32, String)> {
     let policy = SasPolicyKey::open().map_err(|problem| (INPUT_RELAY_EXIT_SAS_POLICY_UNOPENABLE, problem))?;
     let original = policy.read().map_err(|problem| (INPUT_RELAY_EXIT_SAS_POLICY_UNREADABLE, problem))?;
     let Some(allowing) = sas_policy_value_allowing_services(original) else {

@@ -38,7 +38,7 @@ pub(crate) struct LogonChildStartFacts {
     pub(crate) session_id: Option<u32>,
     /// stdin · stdout 이 둘 다 파이프이고 그 서버가 이 exe 의 세션 0 프로세스(서비스)다(`pipe_server_is_this_agent(.., Some(0))`).
     pub(crate) stdio_are_service_pipes: bool,
-    /// 두 이벤트 핸들이 기다릴 수 있는 객체다.
+    /// 세 이벤트 핸들이 기다릴 수 있는 객체다.
     pub(crate) events_usable: bool,
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn logon_child_start_refusal(facts: &LogonChildStartFacts) -> Option<
         return Some("stdin or stdout is not the logon service's agent pipe");
     }
     if !facts.events_usable {
-        return Some("the owner-confirmed or handed-over event handle is not usable");
+        return Some("the owner-confirmed, handed-over or Ctrl+Alt+Del request event handle is not usable");
     }
     None
 }
@@ -143,21 +143,29 @@ mod tests {
         assert_eq!(logon_child_start_refusal(&LogonChildStartFacts { session_id: Some(0), ..ok() }), Some("this process runs in session 0, not in the console session"));
         assert_eq!(logon_child_start_refusal(&LogonChildStartFacts { session_id: None, ..ok() }), Some("this process's Windows session could not be read"));
         assert_eq!(logon_child_start_refusal(&LogonChildStartFacts { stdio_are_service_pipes: false, ..ok() }), Some("stdin or stdout is not the logon service's agent pipe"));
-        assert_eq!(logon_child_start_refusal(&LogonChildStartFacts { events_usable: false, ..ok() }), Some("the owner-confirmed or handed-over event handle is not usable"));
+        assert_eq!(logon_child_start_refusal(&LogonChildStartFacts { events_usable: false, ..ok() }), Some("the owner-confirmed, handed-over or Ctrl+Alt+Del request event handle is not usable"));
         // 일반 사용자가 콘솔 세션에서 띄운 것은 첫 조건에서 끝난다
         assert_eq!(logon_child_start_refusal(&LogonChildStartFacts { runs_as_system: false, session_id: Some(1), stdio_are_service_pipes: false, events_usable: false }), Some("this process does not run as SYSTEM"));
     }
 
     #[test]
     fn the_logon_child_mode_takes_only_its_exact_shape_and_needs_system() {
-        use gpv_remote_core::local_frame::{AGENT_LOGON_CHILD_ARG, AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG as HANDED, AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG as OWNER};
+        use gpv_remote_core::local_frame::{
+            AGENT_LOGON_CHILD_ARG, AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG as HANDED, AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG as OWNER, AGENT_LOGON_CHILD_SAS_REQUEST_EVENT_ARG as SAS,
+        };
         let run = |args: &[&str]| crate::run_remote_agent("0.0.0", args.iter().map(|arg| arg.to_string()).collect());
-        for wrong in [&[AGENT_LOGON_CHILD_ARG][..], &[AGENT_LOGON_CHILD_ARG, OWNER, "8"], &[AGENT_LOGON_CHILD_ARG, OWNER, "8", HANDED, "x"], &[AGENT_LOGON_CHILD_ARG, OWNER, "8", HANDED, "12", "--child"]] {
+        for wrong in [
+            &[AGENT_LOGON_CHILD_ARG][..],
+            &[AGENT_LOGON_CHILD_ARG, OWNER, "8"],
+            &[AGENT_LOGON_CHILD_ARG, OWNER, "8", HANDED, "12"],
+            &[AGENT_LOGON_CHILD_ARG, OWNER, "8", HANDED, "12", SAS, "x"],
+            &[AGENT_LOGON_CHILD_ARG, OWNER, "8", HANDED, "12", SAS, "16", "--child"],
+        ] {
             assert_eq!(run(wrong), crate::AGENT_EXIT_BAD_ARGS, "{wrong:?}");
         }
-        // 테스트 프로세스는 SYSTEM 이 아니다 — 아무 핸들도 넘겨받지 않고 끝난다(1 · 2 는 낮은 두 비트라 커널이 무효로 읽는 값이다)
+        // 테스트 프로세스는 SYSTEM 이 아니다 — 아무 핸들도 넘겨받지 않고 끝난다(1 · 2 · 3 은 낮은 두 비트가 선 값이라 커널이 무효로 읽는다)
         #[cfg(windows)]
-        assert_eq!(run(&[AGENT_LOGON_CHILD_ARG, OWNER, "1", HANDED, "2"]), crate::logon_child_windows::LOGON_CHILD_EXIT_START_REFUSED);
+        assert_eq!(run(&[AGENT_LOGON_CHILD_ARG, OWNER, "1", HANDED, "2", SAS, "3"]), crate::logon_child_windows::LOGON_CHILD_EXIT_START_REFUSED);
     }
 }
 

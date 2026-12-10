@@ -3,6 +3,8 @@
 //!
 //! Win32 실행부는 `logon_service_windows`(디스패처 · 판정 루프 · 동작 실행)와 `logon_service_win32`(API 호출)다. 이 모듈은 OS 를 가리지
 //! 않는다 — 맥 감독(L2)이 감사 줄을 같이 쓴다. 저장소 파일 이름 · `logon.json` 해석은 core `logon_store_config`(메인 exe 의 승격 단계와 같이 쓴다).
+// Windows 서비스만 이 계약을 다 쓴다 — Linux · macOS(L2 전) 빌드에선 상수 · 판정 대부분이 쓰이지 않아 dead_code 경고 8건이 났다
+#![cfg_attr(not(windows), allow(dead_code))]
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -10,7 +12,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use gpv_remote_core::host_control_messages::RemoteAuditEntry;
-use gpv_remote_core::local_frame::{AGENT_LOGON_CHILD_ARG, AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG, AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG};
+use gpv_remote_core::local_frame::{AGENT_LOGON_CHILD_ARG, AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG, AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG, AGENT_LOGON_CHILD_SAS_REQUEST_EVENT_ARG};
 use gpv_remote_core::wire::RemoteSessionEndReason;
 
 use crate::logon_service_decision::LogonServiceByeReason;
@@ -51,26 +53,46 @@ pub fn logon_lease_pipe_sddl(owner_sid: &str) -> Option<String> {
 }
 
 /// `--logon-child` 의 명령줄 인자(실행 파일 경로 뒤). 계약은 core `AGENT_LOGON_CHILD_ARG` 위 주석.
-pub fn logon_child_command_args(owner_confirmed_event: usize, handed_over_event: usize) -> String {
-    format!("{AGENT_LOGON_CHILD_ARG} {AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG} {owner_confirmed_event} {AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG} {handed_over_event}")
+pub fn logon_child_command_args(owner_confirmed_event: usize, handed_over_event: usize, sas_request_event: usize) -> String {
+    format!(
+        "{AGENT_LOGON_CHILD_ARG} {AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG} {owner_confirmed_event} {AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG} {handed_over_event} {AGENT_LOGON_CHILD_SAS_REQUEST_EVENT_ARG} {sas_request_event}"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogonChildArgs {
     pub owner_confirmed_event: usize,
     pub handed_over_event: usize,
+    pub sas_request_event: usize,
 }
 
 /// 도우미 쪽(P5)이 읽는다 — 정확히 그 모양만. 다른 인자와 섞이면 None.
 pub fn parse_logon_child_args(args: &[String]) -> Option<LogonChildArgs> {
     let handle = |text: &str| (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse().ok()).flatten();
     match args {
-        [mode, owner_flag, owner, handed_flag, handed]
-            if mode == AGENT_LOGON_CHILD_ARG && owner_flag == AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG && handed_flag == AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG =>
+        [mode, owner_flag, owner, handed_flag, handed, sas_flag, sas]
+            if mode == AGENT_LOGON_CHILD_ARG
+                && owner_flag == AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG
+                && handed_flag == AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG
+                && sas_flag == AGENT_LOGON_CHILD_SAS_REQUEST_EVENT_ARG =>
         {
-            Some(LogonChildArgs { owner_confirmed_event: handle(owner)?, handed_over_event: handle(handed)? })
+            Some(LogonChildArgs { owner_confirmed_event: handle(owner)?, handed_over_event: handle(handed)?, sas_request_event: handle(sas)? })
         }
         _ => None,
+    }
+}
+
+/// 도우미가 청한 SAS 를 서비스가 지금 부르지 않는 이유. None = 부른다. 청함은 SYSTEM 도우미만 켤 수 있는 이벤트로 오지만, 서비스 쪽에서도
+/// 뷰어 세션이 선 동안 · 1초에 한 번으로 묶는다 — 도우미가 망가져도 SAS 를 쏟아내지 못하게.
+pub fn logon_secure_attention_refusal(child_running: bool, viewer_session_active: bool, due: bool) -> Option<&'static str> {
+    if !child_running {
+        Some("no logon child is running")
+    } else if !viewer_session_active {
+        Some("no viewer session is active")
+    } else if !due {
+        Some("it came within a second of the previous one")
+    } else {
+        None
     }
 }
 
@@ -271,15 +293,50 @@ mod tests {
         assert_eq!(logon_agent_pipe_name(40, 2), r"\\.\pipe\gitpervisor-remote-logon-agent-40-2");
         assert_eq!(logon_lease_pipe_sddl("S-1-5-21-1-1001").as_deref(), Some("D:P(A;;GA;;;SY)(A;;GRGW;;;S-1-5-21-1-1001)"));
         assert_eq!(logon_lease_pipe_sddl("S-1-5-21-1)(A;;GA;;;WD"), None);
-        let args = logon_child_command_args(712, 716);
-        assert_eq!(args, "--logon-child --owner-confirmed-event 712 --handed-over-event 716");
+        let args = logon_child_command_args(712, 716, 720);
+        assert_eq!(args, "--logon-child --owner-confirmed-event 712 --handed-over-event 716 --sas-request-event 720");
         let split: Vec<String> = args.split(' ').map(str::to_string).collect();
-        assert_eq!(parse_logon_child_args(&split), Some(LogonChildArgs { owner_confirmed_event: 712, handed_over_event: 716 }));
+        assert_eq!(parse_logon_child_args(&split), Some(LogonChildArgs { owner_confirmed_event: 712, handed_over_event: 716, sas_request_event: 720 }));
         let parse = |args: &[&str]| parse_logon_child_args(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
         assert_eq!(parse(&["--logon-child"]), None);
-        assert_eq!(parse(&["--logon-child", "--owner-confirmed-event", "-1", "--handed-over-event", "2"]), None);
-        assert_eq!(parse(&["--logon-child", "--handed-over-event", "1", "--owner-confirmed-event", "2"]), None);
-        assert_eq!(parse(&["--child", "--owner-confirmed-event", "1", "--handed-over-event", "2"]), None);
+        // 옛 판(이벤트 둘)의 모양은 받지 않는다 — 서비스와 도우미는 같은 exe 라 판이 섞이지 않는다
+        assert_eq!(parse(&["--logon-child", "--owner-confirmed-event", "1", "--handed-over-event", "2"]), None);
+        assert_eq!(parse(&["--logon-child", "--owner-confirmed-event", "-1", "--handed-over-event", "2", "--sas-request-event", "3"]), None);
+        assert_eq!(parse(&["--logon-child", "--owner-confirmed-event", "1", "--handed-over-event", "2", "--sas-request-event", ""]), None);
+        assert_eq!(parse(&["--logon-child", "--handed-over-event", "1", "--owner-confirmed-event", "2", "--sas-request-event", "3"]), None);
+        assert_eq!(parse(&["--child", "--owner-confirmed-event", "1", "--handed-over-event", "2", "--sas-request-event", "3"]), None);
+        assert_eq!(parse(&["--logon-child", "--owner-confirmed-event", "1", "--handed-over-event", "2", "--sas-request-event", "3", "--child"]), None);
+    }
+
+    #[test]
+    fn the_service_raises_a_requested_sas_only_for_a_running_child_in_a_viewer_session_once_a_second() {
+        assert_eq!(logon_secure_attention_refusal(true, true, true), None);
+        assert_eq!(logon_secure_attention_refusal(false, true, true), Some("no logon child is running"));
+        assert_eq!(logon_secure_attention_refusal(true, false, true), Some("no viewer session is active"));
+        assert_eq!(logon_secure_attention_refusal(true, true, false), Some("it came within a second of the previous one"));
+        assert_eq!(logon_secure_attention_refusal(false, false, false), Some("no logon child is running"));
+    }
+
+    /// 0.95.14 Server 2022 실기: 로그온 도우미가 세션 0 에 SAS 자식을 띄우다 `Access is denied (os error 5)` — 도우미는 서비스의 kill-on-close
+    /// 잡 안이고, 잡 안의 프로세스는 다른 세션에 자식을 만들지 못한다(한 잡 = 한 세션). 세션 0 자식 경로는 잡 밖의 권한 입력 중계만 쓴다.
+    #[test]
+    fn only_the_input_relay_starts_the_session_zero_sas_child() {
+        // 리터럴로 쓰면 이 테스트가 자기 자신을 잡는다
+        let needle = format!("raise_secure_attention_{}", "in_session_zero");
+        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut callers = Vec::new();
+        for entry in std::fs::read_dir(&source_dir).unwrap_or_else(|error| panic!("{}: {error}", source_dir.display())) {
+            let path = entry.unwrap_or_else(|error| panic!("{}: {error}", source_dir.display())).path();
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            if source.lines().filter(|line| !line.trim_start().starts_with("//")).any(|line| line.contains(&needle)) {
+                callers.push(path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
+            }
+        }
+        callers.sort();
+        assert_eq!(callers, ["input_relay_windows.rs"], "{needle} must stay inside the input relay — the logon child cannot start a session 0 process from its job");
     }
 
     // Windows 경로(역슬래시 · 드라이브)를 Path 로 쪼개 비교한다 — 이 판정을 부르는 것은 Windows 서비스뿐이다

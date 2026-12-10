@@ -384,7 +384,7 @@ impl WindowsInputInjector {
         match &self.sink {
             WindowsInputSink::SendInput => match &self.elevated_relay {
                 Some(relay) if relay.send_secure_attention() => agent_log!("Ctrl+Alt+Del (SAS) was handed to the elevated input relay"),
-                // 콘솔 세션 SYSTEM 의 SendSAS 는 무시된다(D-7 8) — 이 도우미도 세션 0 자식을 띄운다
+                // 콘솔 세션 SYSTEM 의 SendSAS 는 무시되고(D-7 8) 잡 안이라 세션 0 자식도 못 띄운다 — 로그온 화면 서비스에 청한다
                 _ if self.logon_child_desktop.is_some() => crate::logon_child_windows::raise_logon_secure_attention(),
                 _ => agent_log!("Ctrl+Alt+Del (SAS) was not sent: the elevated input relay is not connected with protocol 2, and only it can call SendSAS"),
             },

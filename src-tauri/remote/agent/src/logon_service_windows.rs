@@ -5,7 +5,7 @@
 //! (세션 알림은 입력이 아니라 "다시 판정" 신호다 — 순서는 OS마다 다르다, P0 4).
 //!
 //! 스레드: SCM 제어 처리기(사건만 보낸다) · 임대 파이프 서버 · net stdout 읽기 · net/도우미 stderr → 서비스 로그 · 도우미 기동(파이프 연결
-//! 대기) · 도우미 종료 감시. net 은 서비스의 kill-on-close 잡에, 도우미는 도우미마다 따로 만든 kill-on-close 잡에 든다(한 잡에는 한 세션의
+//! 대기) · 도우미 종료 감시 · 도우미의 SAS 청함 이벤트 감시 · SendSAS. net 은 서비스의 kill-on-close 잡에, 도우미는 도우미마다 따로 만든 kill-on-close 잡에 든다(한 잡에는 한 세션의
 //! 프로세스만 — VM 실측) — 서비스가 죽으면 핸들이 닫혀 같이 죽는다(P0 3).
 //!
 //! 이 파일은 띄우는 쪽만 한다 — `--logon-child` 도우미 쪽은 `logon_child_windows`(인자 계약은 core `AGENT_LOGON_CHILD_ARG`).
@@ -34,7 +34,10 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::Threading::{ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject, INFINITE};
 
-use crate::input_relay_windows::{create_manual_reset_event, enable_token_privileges, open_this_process_token, system32_dir, this_process_runs_as_system, wide_nul, SasPolicyKey};
+use crate::input_relay_windows::{
+    create_manual_reset_event, enable_token_privileges, open_this_process_token, raise_secure_attention_sequence, secure_attention_is_due, system32_dir, this_process_runs_as_system, wide_nul,
+    SasPolicyKey,
+};
 use crate::logon_revoke_reconcile::{
     apply_logon_revoke_requests, reconcile_logon_copy_with_snapshot, LogonAcquireSnapshot, LogonCopyReconcileOutcome, LogonRevokeOutcome,
 };
@@ -44,7 +47,7 @@ use crate::logon_service_decision::{
     LogonServiceAction, LogonServiceByeReason, LogonServiceObservation, LogonServicePhase, LogonStoreState,
 };
 use crate::logon_service_plan::{
-    encode_logon_handover_file, logon_agent_pipe_name, logon_bye_reason_on_wire, logon_host_key_text, logon_lease_pipe_sddl, logon_net_audit_line, logon_service_audit_line,
+    encode_logon_handover_file, encode_logon_sas_policy_file, logon_agent_pipe_name, logon_bye_reason_on_wire, logon_secure_attention_refusal, logon_host_key_text, logon_lease_pipe_sddl, logon_net_audit_line, logon_service_audit_line,
     logon_service_exe_location_allowed, logon_service_log_line, parse_logon_sas_policy_file, LogonAgentLaunchLimiter, LogonNetRestartLimiter, LogonServiceAuditEvent, LOGON_AGENT_PIPE_SDDL,
     LOGON_GUI_EXE_FILE_NAME, LOGON_NET_EXE_FILE_NAME, LOGON_SERVICE_LOG_MAX_BYTES, LOGON_SMALL_STATE_FILE_MAX_BYTES,
 };
@@ -98,6 +101,8 @@ enum LogonServiceEvent {
     AgentStarted { number: u32, process: OwnedHandle, process_id: u32, console_session: u32, stderr: File, job: OwnedHandle },
     AgentFailed { number: u32, error: String },
     AgentExited { process_id: u32 },
+    /// 도우미가 SAS 청함 이벤트를 켰다(툴바 [Ctrl+Alt+Del]).
+    SecureAttentionRequested,
 }
 
 static LOGON_SERVICE_EVENT_SENDER: Mutex<Option<Sender<LogonServiceEvent>>> = Mutex::new(None);
@@ -291,6 +296,8 @@ struct LogonServiceRuntime {
     job: OwnedHandle,
     owner_confirmed_event: OwnedHandle,
     handed_over_event: OwnedHandle,
+    sas_request_event: OwnedHandle,
+    last_secure_attention: Option<Instant>,
     started: Instant,
     phase: LogonServicePhase,
     store_state: LogonStoreState,
@@ -331,9 +338,10 @@ impl LogonServiceRuntime {
             event_log: event_log.ok(),
             write_lock: Mutex::new(()),
         });
-        // 이벤트 두 개는 도우미에 상속한다(§4.2) — 상속 표시는 기동 때 그 핸들에만 켠다
+        // 이벤트 세 개는 도우미에 상속한다(§4.2) — 상속 표시는 기동 때 그 핸들에만 켠다
         let owner_confirmed_event = create_manual_reset_event().map_err(|e| io::Error::new(e.kind(), format!("owner-confirmed event: {e}")))?;
         let handed_over_event = create_manual_reset_event().map_err(|e| io::Error::new(e.kind(), format!("handed-over event: {e}")))?;
+        let sas_request_event = create_manual_reset_event().map_err(|e| io::Error::new(e.kind(), format!("sas-request event: {e}")))?;
         Ok(Self {
             app_version,
             exe_dir,
@@ -344,6 +352,8 @@ impl LogonServiceRuntime {
             job: crate::capture_supervisor::create_kill_on_close_job().map_err(|e| io::Error::new(e.kind(), format!("service job: {e}")))?,
             owner_confirmed_event,
             handed_over_event,
+            sas_request_event,
+            last_secure_attention: None,
             started: Instant::now(),
             phase: LogonServicePhase::Resting,
             store_state: LogonStoreState::Absent,
@@ -392,6 +402,10 @@ impl LogonServiceRuntime {
             Err(error) => self.log.line(&format!("leftover --logon-child scan failed: {error}")),
         }
         self.restore_sas_policy_if_left_behind();
+        match self.sas_request_event.try_clone() {
+            Ok(event) => watch_sas_request_event(event, self.events_tx.clone(), Arc::clone(&self.log)),
+            Err(error) => self.log.line(&format!("sas-request event cannot be watched, so Ctrl+Alt+Del from the viewer will not work: {error}")),
+        }
         let handover_present = match read_checked_logon_store_file(&self.paths.handover, small_state_file_check) {
             Ok(present) => present.is_some(),
             Err(error) => {
@@ -479,6 +493,22 @@ impl LogonServiceRuntime {
                     self.log.line(&format!("logon-child {process_id} ended"));
                 }
             }
+            LogonServiceEvent::SecureAttentionRequested => self.raise_requested_secure_attention(),
+        }
+    }
+
+    fn raise_requested_secure_attention(&mut self) {
+        let now = Instant::now();
+        if let Some(refusal) = logon_secure_attention_refusal(self.child.is_some(), self.viewer_session_active, secure_attention_is_due(self.last_secure_attention, now)) {
+            self.log.line(&format!("a Ctrl+Alt+Del request from the logon child was ignored: {refusal}"));
+            return;
+        }
+        self.last_secure_attention = Some(now);
+        let (record, log) = (self.paths.sas_policy.clone(), Arc::clone(&self.log));
+        // 주 루프가 레지스트리 · SendSAS 를 기다리지 않게 — 그동안 임대 양보 같은 기한 있는 사건이 밀린다
+        let spawned = std::thread::Builder::new().name("gpv-logon-sas".into()).spawn(move || raise_logon_secure_attention_in_service(&record, &log));
+        if let Err(error) = spawned {
+            self.log.line(&format!("Ctrl+Alt+Del was not raised: its thread did not start: {error}"));
         }
     }
 
@@ -1035,10 +1065,11 @@ impl LogonServiceRuntime {
                 [create_logon_pipe_server(&names.to_agent, LOGON_AGENT_PIPE_SDDL)?, create_logon_pipe_server(&names.from_agent, LOGON_AGENT_PIPE_SDDL)?],
                 self.owner_confirmed_event.try_clone()?,
                 self.handed_over_event.try_clone()?,
+                self.sas_request_event.try_clone()?,
                 crate::capture_supervisor::create_kill_on_close_job().map_err(|e| io::Error::new(e.kind(), format!("logon child job: {e}")))?,
             ))
         })();
-        let (pipes, owner_event, handed_event, job) = match handles {
+        let (pipes, owner_event, handed_event, sas_event, job) = match handles {
             Ok(handles) => handles,
             Err(error) => {
                 self.log.audit(LogonServiceAuditEvent::AgentLaunchFailed { number, error: error.to_string() });
@@ -1047,7 +1078,7 @@ impl LogonServiceRuntime {
         };
         let (own_exe, system32, events) = (self.own_exe.clone(), self.system32.clone(), self.events_tx.clone());
         std::thread::spawn(move || {
-            let event = match connect_and_spawn_logon_child(&names, pipes, net_process_id, &own_exe, &system32, console_session, [&owner_event, &handed_event], &job) {
+            let event = match connect_and_spawn_logon_child(&names, pipes, net_process_id, &own_exe, &system32, console_session, [&owner_event, &handed_event, &sas_event], &job) {
                 Ok((process, process_id, stderr)) => LogonServiceEvent::AgentStarted { number, process, process_id, console_session, stderr, job },
                 Err(error) => LogonServiceEvent::AgentFailed { number, error: error.to_string() },
             };
@@ -1095,7 +1126,7 @@ fn connect_and_spawn_logon_child(
     own_exe: &Path,
     system32: &Path,
     console_session: u32,
-    events: [&OwnedHandle; 2],
+    events: [&OwnedHandle; 3],
     job: &OwnedHandle,
 ) -> io::Result<(OwnedHandle, u32, File)> {
     let deadline = Instant::now() + LOGON_AGENT_PIPE_CONNECT_TIMEOUT;
@@ -1152,6 +1183,53 @@ fn read_logon_net_stdout(mut stdout: File, app_version: &str, process_id: u32, e
     })();
     let why = why.unwrap_or_else(|error| error.to_string());
     let _loop_gone = events.send(LogonServiceEvent::NetExited { process_id, why });
+}
+
+/// 도우미의 SAS 청함(수동 리셋 이벤트)을 주 루프의 사건으로 바꾼다. 서비스가 끝날 때까지 돈다.
+fn watch_sas_request_event(event: OwnedHandle, events: Sender<LogonServiceEvent>, log: Arc<LogonServiceLog>) {
+    std::thread::spawn(move || loop {
+        // SAFETY: 이 스레드가 쥔 이벤트 핸들(복제본).
+        if unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+            log.line(&format!("sas-request event wait failed, so Ctrl+Alt+Del from the viewer no longer works: {}", io::Error::last_os_error()));
+            return;
+        }
+        // 끈 뒤에 알린다 — 그 사이 켜진 청함은 이 한 번에 합쳐진다(어차피 1초에 한 번만 부른다). 끄지 못하면 이 루프가 헛돈다
+        // SAFETY: 같은 핸들.
+        if unsafe { ResetEvent(event.as_raw_handle()) } == 0 {
+            log.line(&format!("sas-request event could not be reset, so Ctrl+Alt+Del from the viewer no longer works: {}", io::Error::last_os_error()));
+            return;
+        }
+        if events.send(LogonServiceEvent::SecureAttentionRequested).is_err() {
+            return;
+        }
+    });
+}
+
+/// 툴바 [Ctrl+Alt+Del] — 이 서비스(LocalSystem · 세션 0)가 `SendSAS` 를 직접 부른다. 도우미는 서비스의 kill-on-close 잡 안이라 세션 0 자식
+/// (`--input-relay-sas`)을 띄우면 `Access is denied`(0.95.14 Server 2022 실기 — 잡 안의 프로세스는 다른 세션에 자식을 만들지 못한다), 콘솔
+/// 세션 SYSTEM 의 SendSAS 는 무시된다(D-7 8). 정책 값을 되돌리기 전에 서비스가 죽으면 `SoftwareSASGeneration` 이 열린 채 남는다 — 원래 값을
+/// `sas-policy.json` 에 먼저 적어 두면 다음 시작에 되돌린다(검토 L1).
+fn raise_logon_secure_attention_in_service(record: &Path, log: &LogonServiceLog) {
+    // 앞의 SAS 가 남긴 기록이 있으면 그 값이 진짜 원래 값이다 — 덮지도 지우지도 않는다
+    let recorded_now = std::fs::symlink_metadata(record).is_err()
+        && match SasPolicyKey::open().and_then(|key| key.read()).and_then(|original| replace_logon_store_file(record, &encode_logon_sas_policy_file(original)).map_err(|e| e.to_string())) {
+            Ok(()) => true,
+            Err(problem) => {
+                // 기록 없이도 낸다 — 남는 위험은 정책을 되돌리기 전에 서비스가 죽는 경우뿐이다
+                log.line(&format!("the SoftwareSASGeneration policy was not recorded before Ctrl+Alt+Del: {problem}"));
+                false
+            }
+        };
+    match raise_secure_attention_sequence() {
+        Ok(detail) => {
+            log.line(&format!("Ctrl+Alt+Del: SendSAS was called by the logon service ({detail})"));
+            if recorded_now {
+                remove_store_file_logged(record, log);
+            }
+        }
+        // 기록은 남긴다 — 정책을 되돌렸는지 모른다. 원래 값으로 되돌리는 것은 같은 값이면 아무 일도 아니다
+        Err((_exit_code, problem)) => log.line(&format!("Ctrl+Alt+Del was not raised: {problem}")),
+    }
 }
 
 /// 자식의 stderr 를 줄 단위로 서비스 로그에 옮긴다 — 실기에서 net · 도우미가 왜 끝났는지 보려고. 자식이 끝나 파이프가 닫히면 끝난다.

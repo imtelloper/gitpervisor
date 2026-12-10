@@ -588,24 +588,24 @@ fn system_token_in_session(session_id: u32) -> io::Result<OwnedHandle> {
 }
 
 /// 콘솔 세션에 SYSTEM `--logon-child`(§4.1 ②ⓕ). `pipes` = (stdin, stdout) — 두 도우미 파이프(`logon_agent_pipe_names` 의 to_agent ·
-/// from_agent)의 서버 쪽 핸들, stderr = 서비스 로그로 옮길 파이프. 두 이벤트 핸들을 같이 물려준다. 돌려주는 것 = (프로세스, PID, stderr 의 우리 쪽).
+/// from_agent)의 서버 쪽 핸들, stderr = 서비스 로그로 옮길 파이프. 세 이벤트 핸들(주인 확인 · 인계됨 · SAS 청함)을 같이 물려준다. 돌려주는 것 = (프로세스, PID, stderr 의 우리 쪽).
 pub(crate) fn spawn_logon_child(
     own_exe: &Path,
     system32: &Path,
     session_id: u32,
     pipes: [&OwnedHandle; 2],
-    events: [&OwnedHandle; 2],
+    events: [&OwnedHandle; 3],
     job: &OwnedHandle,
 ) -> io::Result<(OwnedHandle, u32, File)> {
     let token = system_token_in_session(session_id)?;
     let (stderr_ours, stderr_child) = child_pipe(false, "logon child stderr")?;
-    for (handle, what) in [(pipes[0].as_raw_handle(), "agent stdin pipe"), (pipes[1].as_raw_handle(), "agent stdout pipe"), (events[0].as_raw_handle(), "owner-confirmed event"), (events[1].as_raw_handle(), "handed-over event")] {
+    for (handle, what) in [(pipes[0].as_raw_handle(), "agent stdin pipe"), (pipes[1].as_raw_handle(), "agent stdout pipe"), (events[0].as_raw_handle(), "owner-confirmed event"), (events[1].as_raw_handle(), "handed-over event"), (events[2].as_raw_handle(), "sas-request event")] {
         set_inheritable(handle, what)?;
     }
-    let args = crate::logon_service_plan::logon_child_command_args(events[0].as_raw_handle() as usize, events[1].as_raw_handle() as usize);
+    let args = crate::logon_service_plan::logon_child_command_args(events[0].as_raw_handle() as usize, events[1].as_raw_handle() as usize, events[2].as_raw_handle() as usize);
     let command_line = format!("\"{}\" {args}", own_exe.display());
     let stdio = [pipes[0].as_raw_handle(), pipes[1].as_raw_handle(), stderr_child.as_raw_handle()];
-    let inherited = [pipes[0].as_raw_handle(), pipes[1].as_raw_handle(), stderr_child.as_raw_handle(), events[0].as_raw_handle(), events[1].as_raw_handle()];
+    let inherited = [pipes[0].as_raw_handle(), pipes[1].as_raw_handle(), stderr_child.as_raw_handle(), events[0].as_raw_handle(), events[1].as_raw_handle(), events[2].as_raw_handle()];
     // 환경은 서비스의 것(SYSTEM) — 도우미는 사용자 경로를 읽지 않는다
     let (process, process_id) = create_process_in_job(&token, own_exe, &command_line, system32, r"winsta0\default", stdio, &inherited, std::ptr::null(), None, Some(job))?;
     Ok((process, process_id, File::from(stderr_ours)))

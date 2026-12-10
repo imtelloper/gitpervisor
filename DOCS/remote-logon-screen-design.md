@@ -222,7 +222,7 @@ BA 줄이 없어 승격 단계가 관찰 · 이름 바꾸기에 `SeBackupPrivile
  │  · 잡: net 하나 · 도우미마다 따로(한 잡=한 세션)│               │  · Winlogon 에서만 캡쳐 · 주입. 기본 데스크톱은 │
  │      │ ① stdio(시작 프레임 + GUI ↔ net 계약)    │               │    주인 확인 이벤트가 켜진 뒤에만               │
  │      ▼                                         │               │  · SYSTEM 캡쳐 자식(lpDesktop = 지금 입력 데스크톱)│
- │ gitpervisor-remote-net --host --logon-mode     │──② 클라이언트─▶│  · SAS → 세션 0 자식(D-7 8)                    │
+ │ gitpervisor-remote-net --host --logon-mode     │──② 클라이언트─▶│  · SAS → 청함 이벤트 → 서비스가 SendSAS        │
  │  (LocalService, 특권 = SeChangeNotify 하나)    │               └───────────────────────────────────────────────┘
  │  iroh 엔드포인트 = 사용자와 같은 호스트 키     │
  └───────────────────────────────────────────────┘
@@ -312,9 +312,17 @@ SCM 디스패처가 필요하다(net 크레이트는 `#![forbid(unsafe_code)]`�
 데스크톱 전환으로 끝난 실행(22 · 23)은 원본 탓으로 다시 띄운다(D-7 5의 백오프 그대로).
 
 **주입**: 자기가 SYSTEM이므로 중계 없이 — 주입 스레드가 `RelayInputDesktopFollower`와 같은 규칙으로 입력 데스크톱을 따라간다(이 스레드는 창 · 훅을
-만들지 않는다). **SAS**: `raise_secure_attention_in_session_zero`(사용자 세션의 SYSTEM이 부른 `SendSAS`는 무시됨 `[실측 D-7 8]`). SAS 자식이 정책 값을
-되돌리기 전에 죽으면 `SoftwareSASGeneration`이 1로 남는다 → **서비스가 시작할 때 점검해 되돌린다**(검토 L1 — 원래 값은 SAS 직전에 서비스가
-`handover.json` 옆 `sas-policy.json`에 적어 둔다). **안 하는 것**: 클립보드(`host_clipboard.rs`), D-6 중계 요청. 도우미 기동은 서비스가 net 실행당
+만들지 않는다). **SAS**: 도우미는 서비스가 물려준 세 번째 이벤트(`--sas-request-event`, 도우미 → 서비스 한 방향 · net을 거치지 않는다)만 켜고,
+**서비스(LocalSystem · 세션 0)가 `SendSAS`를 직접 부른다**(`raise_logon_secure_attention_in_service` → `raise_secure_attention_sequence`). 콘솔 세션
+SYSTEM이 부른 `SendSAS`는 무시되고`[실측 D-7 8]`, 도우미는 서비스의 kill-on-close 잡 안이라 세션 0 자식(`--input-relay-sas`)을 띄우지 못한다 —
+잡 안의 프로세스는 다른 세션에 자식을 만들 수 없다(한 잡 = 한 세션, 3674a3a와 같은 제약). 처음 구현(`raise_secure_attention_in_session_zero`를
+도우미가 부름)은 VM 시험 판 0.95.14 Server 2022에서 `--input-relay-sas could not be started in session 0: Access is denied. (os error 5)`로
+2/2 실패했다(Server는 로그온 전 Ctrl+Alt+Del 요구가 기본이라 로그온 화면을 지나가지 못했다. Win11 VM은 그 요구가 꺼져 있어 드러나지 않았다 —
+Win10 · 11에서도 그 정책을 켠 PC는 같다). 잡에 `BREAKAWAY_OK`를 주는 길은 잡 안의 다른 SYSTEM 자식(캡쳐)도 빠져나갈 수 있게 해 kill-on-close
+보장을 깨므로 고르지 않았다. 서비스는 도우미가 떠 있고 뷰어 세션이 선 동안 · 1초에 한 번만 부른다(`logon_secure_attention_refusal`), 결과는
+`service.log`의 `Ctrl+Alt+Del: SendSAS was called by the logon service (…)` 줄이다. **VM 재확인 전.** 서비스가 정책 값을 되돌리기 전에 죽으면
+`SoftwareSASGeneration`이 1로 남는다 → **서비스가 시작할 때 점검해 되돌린다**(검토 L1 — 원래 값은 SAS 직전에 서비스가 `handover.json` 옆
+`sas-policy.json`에 적어 둔다). 사용자 세션의 권한 입력 중계(D-7)는 잡 밖이라 세션 0 자식 경로를 그대로 쓴다. **안 하는 것**: 클립보드(`host_clipboard.rs`), D-6 중계 요청. 도우미 기동은 서비스가 net 실행당
 분당 6회`[가정]`로 제한한다(검토 L2).
 
 ### 4.3 받을지 판정(서비스의 상태 기계 — 순수 함수)
@@ -550,7 +558,7 @@ LOCK 사이 최대 1초는 "주인 · 풀림"으로 보이므로 상태 기계�
 | 서비스 제어(검토 15/M2) | IU · SU의 `CR` 제거 · 제어 코드 128은 "다시 읽기"만 | — |
 | 다른 사용자가 로그온 | 주인 확인 전 Default 데스크톱은 영상 보류 · 입력 버림(§4.2) · 콘솔 사용자 ≠ 주인이면 끊고 잠금 | — (개정 전의 "첫 화면 몇 장" 틈이 없어졌다) |
 | 인계 실패 · 끊김 · 크래시 | 잠금 규칙 · `handover.json` 복구 · 사용자 쪽 "끝나면 잠금" + 120초 잠금 | 잠금 수단(`WTSDisconnectSession`/`LockWorkStation`)이 SYSTEM에서 실제로 잠그는지 미확인 |
-| SAS 정책 | 세션 0 경로 · 원래 값 기록 · 서비스 시작 때 되돌림 | — |
+| SAS 정책 | 서비스가 직접 `SendSAS`(도우미는 청함 이벤트만) · 원래 값 기록 · 서비스 시작 때 되돌림 | — |
 | 백신 · SmartScreen | 서비스는 켤 때만 등록 · **무서명 그대로 진행(2026-12-09 사용자 결정 Q9)** · VM에서 Defender 반응을 본다(등록 · 시작 · 콘솔 도우미 · 캡쳐) · 막히면 설정 줄과 오류에 안내 문구("백신이 로그아웃 접속 서비스를 막았습니다 — 예외에 추가하거나 끄세요") | **Windows 빌드가 무서명이다**(CLAUDE.md) — 백신이 서비스나 도우미를 격리하면 그 PC에서는 기능이 안 된다 |
 | 표준 사용자 세션의 계정 간 경로(본 설계서 D-7 보안 검토 1(b) — 다른 관리자가 어깨너머 승격으로 띄운 창 · 자격 증명 창에도 입력이 닿음) | — | **2026-12-09 사용자 결정: 그대로 둔다.** 이 기능도 그 경로를 닫지 않는다. 로그온 화면 세션은 주인 확인 전에는 사용자 데스크톱에 입력하지 않으므로(§4.2) 그 경로를 넓히지도 않는다 |
 | 네트워크 환경(검토 24 · L5) | 인바운드 방화벽 규칙을 **추가하지 않는다** | LocalService에는 사용자의 프록시 설정이 없다(사용자 프록시로만 나가는 망에서는 릴레이에 못 붙는다) · 옛 "이 앱 차단" 방화벽 규칙이 있으면 서비스 net에도 걸린다 · 들어오는 UDP가 막히면 릴레이 경유로 떨어질 것이다`[미확인]` |

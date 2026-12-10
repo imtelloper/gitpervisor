@@ -6,40 +6,40 @@
 //! - Winlogon 한정(§4.2): 기본 데스크톱은 서비스의 주인 확인 이벤트가 켜진 뒤에만 — 세션 가드의 `LogonChildGate` 가 입력을 버리고 뷰어에
 //!   `handingOver` 를 알리며, 캡쳐 감독은 `start_logon_capture_child` 로 판정한 데스크톱에만 캡쳐 자식을 띄운다.
 //! - 캡쳐 자식은 중계 없이 이 SYSTEM 프로세스가 입력 데스크톱에 직접 띄운다(검토 I5). 주입은 입력 데스크톱을 따라간다(P0 6).
-//! - SAS 는 세션 0 자식(`raise_secure_attention_in_session_zero` — 콘솔 세션 SYSTEM 의 SendSAS 는 무시된다, D-7 8).
+//! - SAS 는 서비스가 낸다 — 이 프로세스는 SAS 청함 이벤트만 켠다(`raise_logon_secure_attention`). 콘솔 세션 SYSTEM 의 SendSAS 는 무시되고
+//!   (D-7 8), 잡 안이라 세션 0 자식도 띄우지 못한다(0.95.14 Server 2022 실기 `Access is denied`).
 //! - 잠금 규칙은 인계 성공만 예외(`logon_child_locks_at_session_end`). 클립보드 · 해상도 바꾸기는 하지 않는다.
 //!
 //! 이 프로세스와 캡쳐 손자는 서비스의 kill-on-close 잡 안이다(P0 3) — 서비스가 죽으면 같이 죽는다. 정상 끝은 stdin EOF → 세션 정리.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use gpv_remote_core::logon_store_config::logon_store_paths;
 use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_FAILED, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
 use windows_sys::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{SetEvent, WaitForSingleObject};
 
 use crate::desktop_backend::{DesktopBackend, WindowsDesktop};
 use crate::input_relay_windows::{
-    input_desktop_name_if_known, pipe_server_is_this_agent, raise_secure_attention_in_session_zero, secure_attention_is_due, start_capture_child_as_system_on, this_process_runs_as_system,
-    this_process_session_id, RelayedCaptureChild, SasPolicyKey,
+    input_desktop_name_if_known, pipe_server_is_this_agent, secure_attention_is_due, start_capture_child_as_system_on, this_process_runs_as_system, this_process_session_id,
+    RelayedCaptureChild,
 };
 use crate::logon_child::{logon_child_desktop_reach, logon_child_start_refusal, LogonChildDesktopReach, LogonChildGate, LogonChildStartFacts};
-use crate::logon_service_plan::{encode_logon_sas_policy_file, parse_logon_child_args, wts_session_flags_locked};
+use crate::logon_service_plan::{parse_logon_child_args, wts_session_flags_locked};
 use crate::{post_panics_to_agent_loop, serve_net_link, NetFrameWriter, NetInputBacklog, AGENT_EXIT_BAD_ARGS, AGENT_EXIT_STARTUP_FAILED};
 
 /// 시작 조건(`logon_child_start_refusal`)에 걸렸다 — 도우미 · 서비스의 다른 종료 코드(0 · 2~7 · 40~65 · 70~74 · 101)와 겹치지 않는 자리.
 pub(crate) const LOGON_CHILD_EXIT_START_REFUSED: i32 = 75;
 
-/// 서비스가 물려준 두 수동 리셋 이벤트(서비스 → 도우미 한 방향 — net 을 거치지 않아 net 이 뚫려도 위조하지 못한다). 설정된 것 = 이 프로세스가
-/// `--logon-child` 다 — 캡쳐 감독(다른 스레드)이 이것으로 직접 SYSTEM 경로를 고른다.
+/// 서비스가 물려준 세 수동 리셋 이벤트(net 을 거치지 않아 net 이 뚫려도 위조하지 못한다 — 앞의 둘은 서비스 → 도우미, SAS 청함은 도우미 → 서비스).
+/// 설정된 것 = 이 프로세스가 `--logon-child` 다 — 캡쳐 감독(다른 스레드)이 이것으로 직접 SYSTEM 경로를 고른다.
 struct LogonChildEvents {
     owner_confirmed: OwnedHandle,
     handed_over: OwnedHandle,
+    sas_request: OwnedHandle,
 }
 
 static LOGON_CHILD_EVENTS: OnceLock<LogonChildEvents> = OnceLock::new();
@@ -97,8 +97,7 @@ fn this_session_has_an_unlocked_user() -> bool {
 
 static LAST_LOGON_SECURE_ATTENTION: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// 툴바 [Ctrl+Alt+Del]. 세션 0 자식이 끝나기를(최대 5초) 주 루프가 기다리지 않게 따로 돈다. 그 자식이 정책 값을 되돌리기 전에 죽으면
-/// `SoftwareSASGeneration` 이 열린 채 남는다 — 원래 값을 `sas-policy.json` 에 먼저 적어 두면 서비스가 다음 시작에 되돌린다(검토 L1).
+/// 툴바 [Ctrl+Alt+Del]. 서비스가 이벤트를 보고 `SendSAS` 를 부른다(결과는 service.log) — 서비스도 1초에 한 번 · 뷰어 세션이 선 동안만 받는다.
 pub(crate) fn raise_logon_secure_attention() {
     {
         let mut last = LAST_LOGON_SECURE_ATTENTION.lock().unwrap_or_else(|e| e.into_inner());
@@ -109,51 +108,16 @@ pub(crate) fn raise_logon_secure_attention() {
         }
         *last = Some(now);
     }
-    let spawned = std::thread::Builder::new().name("gpv-logon-sas".into()).spawn(|| {
-        let recorded = record_sas_policy_before_secure_attention();
-        let path = match &recorded {
-            Ok(path) => path.clone(),
-            Err(problem) => {
-                // 기록 없이도 낸다 — 남는 위험은 자식이 정책을 되돌리기 전에 죽는 경우뿐이다
-                agent_log!("the SoftwareSASGeneration policy was not recorded before Ctrl+Alt+Del: {problem}");
-                None
-            }
-        };
-        match raise_secure_attention_in_session_zero() {
-            Ok(detail) => {
-                agent_log!("Ctrl+Alt+Del: SendSAS was called ({detail})");
-                if let Some(path) = path {
-                    remove_sas_policy_record(&path);
-                }
-            }
-            // 기록은 남긴다 — 정책을 되돌렸는지 모른다. 원래 값으로 되돌리는 것은 같은 값이면 아무 일도 아니다
-            Err(problem) => agent_log!("Ctrl+Alt+Del was not raised: {problem}"),
-        }
-    });
-    if let Err(error) = spawned {
-        agent_log!("Ctrl+Alt+Del was not raised: its thread did not start: {error}");
+    let Some(events) = LOGON_CHILD_EVENTS.get() else {
+        agent_log!("Ctrl+Alt+Del was not requested: the logon service's events were not received");
+        return;
+    };
+    // SAFETY: 이 프로세스가 쥔 이벤트 핸들(서비스가 만든 것의 상속본).
+    if unsafe { SetEvent(events.sas_request.as_raw_handle()) } == 0 {
+        agent_log!("Ctrl+Alt+Del was not requested: the sas-request event could not be set: {}", io::Error::last_os_error());
+        return;
     }
-}
-
-/// Ok(Some(경로)) = 이번에 적었다(성공하면 지운다). Ok(None) = 앞의 SAS 가 남긴 기록이 이미 있다 — 그 값이 진짜 원래 값이라 덮지도 지우지도 않는다.
-fn record_sas_policy_before_secure_attention() -> Result<Option<std::path::PathBuf>, String> {
-    // 서비스 환경(SYSTEM)을 물려받았다 — 서비스가 읽는 저장소와 같은 곳이다
-    let program_data = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
-    let path = logon_store_paths(Path::new(&program_data)).sas_policy;
-    if std::fs::symlink_metadata(&path).is_ok() {
-        return Ok(None);
-    }
-    let original = SasPolicyKey::open()?.read()?;
-    crate::logon_service_win32::replace_logon_store_file(&path, &encode_logon_sas_policy_file(original)).map_err(|error| error.to_string())?;
-    Ok(Some(path))
-}
-
-fn remove_sas_policy_record(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        if error.kind() != io::ErrorKind::NotFound {
-            agent_log!("{} could not be removed after Ctrl+Alt+Del: {error}", path.display());
-        }
-    }
+    agent_log!("Ctrl+Alt+Del was requested from the logon service");
 }
 
 /// 핸들 값이 기다릴 수 있는 객체인가(이벤트 인자의 모양 검사 — 인자는 서비스가 준다).
@@ -165,7 +129,8 @@ fn handle_is_waitable(handle: usize) -> bool {
 /// `--logon-child --owner-confirmed-event <핸들> --handed-over-event <핸들>`.
 pub(crate) fn run_logon_child_mode(app_version: &str, args: &[String]) -> i32 {
     let Some(handles) = parse_logon_child_args(args) else {
-        agent_log!("{} takes exactly {} <handle> {} <handle>", args[0], gpv_remote_core::local_frame::AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG, gpv_remote_core::local_frame::AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG);
+        use gpv_remote_core::local_frame::{AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG, AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG, AGENT_LOGON_CHILD_SAS_REQUEST_EVENT_ARG};
+        agent_log!("{} takes exactly {AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG} <handle> {AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG} <handle> {AGENT_LOGON_CHILD_SAS_REQUEST_EVENT_ARG} <handle>", args[0]);
         return AGENT_EXIT_BAD_ARGS;
     };
     let (pipe_in, pipe_out) = (io::stdin().as_raw_handle(), io::stdout().as_raw_handle());
@@ -176,7 +141,7 @@ pub(crate) fn run_logon_child_mode(app_version: &str, args: &[String]) -> i32 {
         runs_as_system: this_process_runs_as_system(),
         session_id: this_process_session_id().ok(),
         stdio_are_service_pipes: is_service_pipe(pipe_in) && is_service_pipe(pipe_out),
-        events_usable: handle_is_waitable(handles.owner_confirmed_event) && handle_is_waitable(handles.handed_over_event),
+        events_usable: handle_is_waitable(handles.owner_confirmed_event) && handle_is_waitable(handles.handed_over_event) && handle_is_waitable(handles.sas_request_event),
     };
     if let Some(refusal) = logon_child_start_refusal(&facts) {
         agent_log!("the logon child does not start: {refusal}");
@@ -184,9 +149,21 @@ pub(crate) fn run_logon_child_mode(app_version: &str, args: &[String]) -> i32 {
     }
     // 검사를 지난 뒤에만 넘겨받는다 — 쥔 적 없는 핸들을 닫지 않게.
     // SAFETY: 서비스가 이 프로세스에 물려준 이벤트 핸들(위에서 기다릴 수 있는 객체임을 봤다) — 이제 이 프로세스가 닫는다.
-    let events = unsafe { LogonChildEvents { owner_confirmed: OwnedHandle::from_raw_handle(handles.owner_confirmed_event as HANDLE), handed_over: OwnedHandle::from_raw_handle(handles.handed_over_event as HANDLE) } };
-    // 서비스가 물려주려고 켠 상속 표시를 끈다 — 캡쳐 · SAS 자식에게 net 과의 파이프 · 서비스 이벤트가 새지 않게(물려줄 목록을 따로 정하지만 한 겹 더).
-    for (handle, what) in [(pipe_in, "agent stdin pipe"), (pipe_out, "agent stdout pipe"), (events.owner_confirmed.as_raw_handle(), "owner-confirmed event"), (events.handed_over.as_raw_handle(), "handed-over event")] {
+    let events = unsafe {
+        LogonChildEvents {
+            owner_confirmed: OwnedHandle::from_raw_handle(handles.owner_confirmed_event as HANDLE),
+            handed_over: OwnedHandle::from_raw_handle(handles.handed_over_event as HANDLE),
+            sas_request: OwnedHandle::from_raw_handle(handles.sas_request_event as HANDLE),
+        }
+    };
+    // 서비스가 물려주려고 켠 상속 표시를 끈다 — 캡쳐 자식에게 net 과의 파이프 · 서비스 이벤트가 새지 않게(물려줄 목록을 따로 정하지만 한 겹 더).
+    for (handle, what) in [
+        (pipe_in, "agent stdin pipe"),
+        (pipe_out, "agent stdout pipe"),
+        (events.owner_confirmed.as_raw_handle(), "owner-confirmed event"),
+        (events.handed_over.as_raw_handle(), "handed-over event"),
+        (events.sas_request.as_raw_handle(), "sas-request event"),
+    ] {
         // SAFETY: 이 프로세스가 쥔 살아 있는 핸들.
         if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
             agent_log!("the logon child does not start: the {what} could not be made non-inheritable: {}", io::Error::last_os_error());

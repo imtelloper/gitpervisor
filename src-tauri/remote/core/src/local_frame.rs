@@ -388,12 +388,14 @@ pub enum LogonNetToServiceMessage {
 pub const LOGON_SERVICE_NAME: &str = "GitpervisorRemoteLogon";
 /// 도우미 exe 를 서비스 본체로 띄우는 인자(이 인자 하나만). 등록하는 쪽(메인 exe 의 승격 단계)과 도우미가 같은 값을 읽는다.
 pub const AGENT_LOGON_SERVICE_ARG: &str = "--logon-service";
-/// 서비스가 콘솔 세션에 SYSTEM 으로 띄우는 도우미의 인자: `--logon-child --owner-confirmed-event <핸들> --handed-over-event <핸들>`.
-/// stdin · stdout = 서비스가 만든 두 도우미 파이프([`logon_agent_pipe_names`])의 서버 쪽 핸들(net 이 클라이언트). 두 이벤트는 서비스가 만든 수동 리셋 이벤트의 상속 핸들
-/// (10진수) — 주인 확인(§4.2) · 인계됨(§4.5 잠금 규칙). 둘 다 서비스 → 도우미 한 방향이고 net 을 거치지 않는다.
+/// 서비스가 콘솔 세션에 SYSTEM 으로 띄우는 도우미의 인자: `--logon-child --owner-confirmed-event <핸들> --handed-over-event <핸들>
+/// --sas-request-event <핸들>`. stdin · stdout = 서비스가 만든 두 도우미 파이프([`logon_agent_pipe_names`])의 서버 쪽 핸들(net 이 클라이언트).
+/// 세 이벤트는 서비스가 만든 수동 리셋 이벤트의 상속 핸들(10진수) — 주인 확인(§4.2) · 인계됨(§4.5 잠금 규칙)은 서비스 → 도우미, SAS 청함은
+/// 도우미 → 서비스(툴바 [Ctrl+Alt+Del] — 도우미는 잡 안이라 세션 0 자식을 띄우지 못해 서비스가 `SendSAS` 를 부른다). 셋 다 net 을 거치지 않는다.
 pub const AGENT_LOGON_CHILD_ARG: &str = "--logon-child";
 pub const AGENT_LOGON_CHILD_OWNER_CONFIRMED_EVENT_ARG: &str = "--owner-confirmed-event";
 pub const AGENT_LOGON_CHILD_HANDED_OVER_EVENT_ARG: &str = "--handed-over-event";
+pub const AGENT_LOGON_CHILD_SAS_REQUEST_EVENT_ARG: &str = "--sas-request-event";
 
 /// 도우미 파이프는 방향마다 하나다(remote-logon-screen §4.1 ②) — 동기 핸들 하나를 도우미 stdin · stdout 으로 같이 쓰면 파일 객체 잠금이
 /// 읽기 대기 중의 쓰기를 멈춘다. `LogonAgentPipe.pipe` 는 바탕 이름이고, 서비스(서버)와 net(클라이언트)이 이것으로 같은 두 이름을 만든다.
