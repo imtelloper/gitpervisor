@@ -969,7 +969,10 @@ impl SasPolicyKey {
                 None => RegDeleteValueW(self.0, name.as_ptr()),
             }
         };
-        if status != 0 {
+        // 없던 값을 "없음"으로 되돌리면 ERROR_FILE_NOT_FOUND 다 — 이미 원하는 상태다. 실패로 치면 sas-policy.json 이 남아 서비스가 시작할
+        // 때마다 되돌리기 실패를 다시 적었다(Server 2022 VM 0.95.14)
+        let already_absent = value.is_none() && status == ERROR_FILE_NOT_FOUND;
+        if status != 0 && !already_absent {
             return Err(format!("{SAS_POLICY_VALUE} could not be set to {} (OS error {status})", describe_sas_policy_value(value)));
         }
         Ok(())
