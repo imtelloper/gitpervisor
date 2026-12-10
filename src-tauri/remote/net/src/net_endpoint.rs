@@ -156,10 +156,19 @@ impl Resolver for RelayNamePrivateAddressGuard {
     }
 }
 
+const VIEWER_INITIAL_RTT: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub async fn bind_remote_endpoint(secret_key: SecretKey, relay_map: RelayMap, accepts_sessions: bool, trust: RelayCertificateTrust) -> Result<Endpoint, BindError> {
     // 상대가 열 수 있는 스트림을 이 역할이 실제로 받는 만큼만 준다(릴레이의 QAD 연결은 iroh 가 따로 구성한다)
     let (bidi_streams, uni_streams) = if accepts_sessions { (HOST_ACCEPTS_CONTROL_STREAMS_MAX, 0) } else { (0, VIEWER_ACCEPTS_VIDEO_STREAMS_MAX) };
-    let transport = QuicTransportConfig::builder().max_concurrent_bidi_streams(VarInt::from_u32(bidi_streams)).max_concurrent_uni_streams(VarInt::from_u32(uni_streams)).build();
+    let mut transport = QuicTransportConfig::builder().max_concurrent_bidi_streams(VarInt::from_u32(bidi_streams)).max_concurrent_uni_streams(VarInt::from_u32(uni_streams));
+    if !accepts_sessions {
+        // 뷰어의 첫 Initial 재전송을 촘촘히 — 기본 333ms 면 PTO 가 약 1 → 2 → 4초라, 로그온 화면 인계 공백(사용자 net 이 0.5~2.2초에 섬)에
+        // 건 시도가 Bye 뒤 약 4.5초의 두 번째 재전송에야 닿았다(0.95.12 VM). RTT 표본이 생기면 실측값으로 바뀌므로 첫 핸드셰이크에만 걸린다.
+        // 대가는 RTT 가 큰 중계에서 Initial 이 한두 번 더 나가는 것
+        transport = transport.initial_rtt(VIEWER_INITIAL_RTT);
+    }
+    let transport = transport.build();
     let relay_names = RelayNamePrivateAddressGuard { system: DnsResolver::new(), drop_logged: Arc::new(AtomicBool::new(false)) };
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret_key)
