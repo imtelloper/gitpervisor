@@ -794,6 +794,12 @@ pub(crate) fn run_dxgi_capture_with_hardware_h264(adapter_index: u32, output_ind
 fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs) -> Result<std::convert::Infallible, i32> {
     let output_size = (request.width, request.height);
     let mut duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size)?;
+    if !duplication.has_video_processor {
+        // GPU 없는 어댑터에는 하드웨어 H.264 도 없다 — 인코더 실패(24)로 끝내야 감독 루프가 화면 깨우기 재시도 없이 OpenH264 로 간다.
+        // 영상 프로세서를 열다 실패하면 원본 실패(21)라 꺼진 화면으로 보고 1초를 더 썼다(0.95.8 VM: 첫 키프레임 ~1초 늦음)
+        agent_log!("capture: display adapter {adapter_index} has no video processor — no hardware H.264 here");
+        return Err(CAPTURE_EXIT_ENCODER_OPEN_FAILED);
+    }
     let processor = DxgiVideoProcessor::open(&duplication, output_size, request.fps, DXGI_FORMAT_NV12)?;
     let mut ring = Vec::with_capacity(DXGI_NV12_RING_SLOTS);
     for _ in 0..DXGI_NV12_RING_SLOTS {

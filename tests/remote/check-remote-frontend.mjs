@@ -945,12 +945,14 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
 
   // 사유 × 거절 × 시도 × 시각 — [끝 사유, 이미 건 횟수, 인계 Bye 뒤 지난 ms, 기대]
   const table = [
-    [bye("hostHandover"), 0, 0, "retry 1000"],
-    [denied("busy"), 1, 1_000, "retry 2000"],
-    [lost, 2, 3_000, "retry 4000"],
-    [denied("busy"), 3, 7_000, "retry 8000"],
-    [lost, 4, 15_000, "retry 8000"],
-    [bye("hostHandover"), 2, 3_000, "retry 4000"],
+    [bye("hostHandover"), 0, 0, "retry 500"],
+    [denied("busy"), 1, 500, "retry 1000"],
+    [lost, 2, 1_500, "retry 1000"],
+    [denied("busy"), 3, 2_500, "retry 2000"],
+    [lost, 4, 4_500, "retry 4000"],
+    [denied("busy"), 5, 8_500, "retry 8000"],
+    [lost, 6, 16_500, "retry 8000"],
+    [bye("hostHandover"), 2, 1_500, "retry 1000"],
     [denied("busy"), 9, limit - 8_000, "retry 8000"],
     [denied("busy"), 9, limit - 7_999, "giveUp"],
     [lost, 1, limit, "giveUp"],
@@ -979,6 +981,16 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     check(`${session.remoteViewerEndReasonCode(reason)} · ${attempts}회 · ${since}ms → ${want}`, got === want, got);
   }
   check("인계 기한은 서비스의 인계 대기와 같은 120초다", limit === 120_000);
+  // 시도가 곧바로 끝나는(Busy) 최악에서 120초 안에 거는 횟수 — 원격 PC 상한에는 안 들어가도 시도마다 뷰어 net 기동 · 릴레이 접속이 든다
+  {
+    let attempts = 0;
+    let since = 0;
+    for (let p = plan(bye("hostHandover")); p.kind === "retry"; p = plan(denied("busy"), attempts, since)) {
+      since += p.retryInMs;
+      attempts += 1;
+    }
+    check("120초 안의 인계 재시도는 18회 이하다", attempts > 0 && attempts <= 18 && since <= limit, `${attempts}회 · 마지막 ${since}ms`);
+  }
 
   const jsonMessage = (body) => new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(body))]);
   const connectedWith = (notices, files = false) =>

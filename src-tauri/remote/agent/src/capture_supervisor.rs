@@ -19,7 +19,9 @@ use gpv_remote_core::flv::{FlvError, FlvVideoItem, FlvVideoParser};
 use gpv_remote_core::local_frame::AgentToNetMessage;
 use gpv_remote_core::wire::{RemoteHostNotice, RemoteHostNoticeKind};
 
-use crate::native_capture::{CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED};
+use crate::native_capture::{
+    CAPTURE_EXIT_BAD_ARGS, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_NOT_IN_THIS_BUILD, CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED,
+};
 use crate::NetFrameWriter;
 
 /// 캡쳐 자식 stdout 을 읽는 조각 크기(M0 스파이크와 같다).
@@ -70,6 +72,11 @@ fn display_wake_before_counting_failure() -> Option<fn()> {
     {
         None
     }
+}
+/// 화면이 꺼져서는 날 수 없는 끝. `ENCODER_OPEN_FAILED` 는 원본을 연 뒤에만 나온다(`run_bgra_capture_with_openh264` · 하드웨어 경로의 MFT 열기).
+/// 원본 열기 실패(`SOURCE_OPEN_FAILED`)는 넣지 않는다 — 잠든 모니터가 출력에서 빠지면 출력 열거부터 실패하고, 깨우면 돌아온다.
+fn capture_exit_is_not_about_the_screen(code: Option<i32>) -> bool {
+    matches!(code, Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED | CAPTURE_EXIT_NOT_IN_THIS_BUILD | CAPTURE_EXIT_BAD_ARGS))
 }
 /// 이 프로세스가 `--logon-child` 다 — 캡쳐 자식을 직접 SYSTEM 으로 띄운다(remote-logon-screen §4.2 · 검토 I5).
 fn logon_child_captures_directly() -> bool {
@@ -127,11 +134,20 @@ impl CaptureSupervisor {
     /// `on_gave_up(request_id)`: 마지막 후보까지 연속 실패해 그 요청의 캡쳐를 포기했다(§6.9).
     /// `desktop_is_elsewhere()`: 지금 입력 데스크톱이 사용자 것이 아니다(화면 보호기 · UAC · 잠금) — 그때 끝난 실행은 인코더 탓이 아니다.
     pub(crate) fn spawn_thread(net: NetFrameWriter, desktop_is_elsewhere: fn() -> bool, on_gave_up: impl Fn(u64) + Send + 'static) -> io::Result<Self> {
-        Self::spawn_thread_waking_display(net, desktop_is_elsewhere, display_wake_before_counting_failure(), on_gave_up)
+        let first_frame_timeout = Duration::from_millis(ENCODER_FIRST_FRAME_TIMEOUT_MS);
+        Self::spawn_thread_with(net, desktop_is_elsewhere, display_wake_before_counting_failure(), first_frame_timeout, on_gave_up)
     }
 
-    /// `wake_display` = 첫 프레임 없이 끝난 실행을 인코더 탓으로 세기 전에 한 번(요청마다) 부를 화면 깨우기. 테스트는 실제 입력 대신 셈을 넘긴다.
-    fn spawn_thread_waking_display(net: NetFrameWriter, desktop_is_elsewhere: fn() -> bool, wake_display: Option<fn()>, on_gave_up: impl Fn(u64) + Send + 'static) -> io::Result<Self> {
+    /// `wake_display` = 첫 프레임 없이 끝난 실행을 인코더 탓으로 세기 전에 한 번(후보마다) 부를 화면 깨우기. 테스트는 실제 입력 대신 셈을 넘긴다.
+    /// `first_frame_timeout` 도 테스트만 바꾼다 — 부하 중에는 스스로 끝나는 시험용 자식이 뜨고 끝나는 데만 2초를 넘겨(실측 1.8~3.0초) 기한에
+    /// 죽고 다른 갈래를 탔다.
+    fn spawn_thread_with(
+        net: NetFrameWriter,
+        desktop_is_elsewhere: fn() -> bool,
+        wake_display: Option<fn()>,
+        first_frame_timeout: Duration,
+        on_gave_up: impl Fn(u64) + Send + 'static,
+    ) -> io::Result<Self> {
         #[cfg(windows)]
         bind_child_processes_to_agent_lifetime();
         let (events, incoming) = mpsc::channel();
@@ -140,6 +156,7 @@ impl CaptureSupervisor {
             net,
             desktop_is_elsewhere,
             wake_display,
+            first_frame_timeout,
             on_gave_up: Box::new(on_gave_up),
             next_run: 0,
             wanted: None,
@@ -179,8 +196,9 @@ struct WantedCapture {
     fallback: EncoderFallback,
     /// 입력 데스크톱이 돌아오기를 기다리는 중이면 지금의 재시도 간격. 기다리기 시작할 때 로그를 한 번만 남기고, 첫 프레임에서 비운다.
     desktop_retry_ms: Option<u64>,
-    /// 이 요청에서 화면 깨우기 재시도를 이미 썼다.
-    display_woken_for_retry: bool,
+    /// 화면 깨우기 재시도를 이미 쓴 후보. 요청마다 한 번이면 GPU 없는 PC 에서 첫 후보(h264_mf)가 그것을 써 버려, 세션 시작의 깨우기가
+    /// 듣지 않았을 때 OpenH264 에는 남지 않는다(0.95.8 VM — 설계서 D-9 의 알려진 한계).
+    display_woken_for_candidate: Option<usize>,
 }
 
 enum CapturePhase {
@@ -197,6 +215,7 @@ struct CaptureSupervision {
     net: NetFrameWriter,
     desktop_is_elsewhere: fn() -> bool,
     wake_display: Option<fn()>,
+    first_frame_timeout: Duration,
     on_gave_up: Box<dyn Fn(u64) + Send>,
     next_run: u64,
     wanted: Option<WantedCapture>,
@@ -271,7 +290,7 @@ impl CaptureSupervision {
                 Some(CaptureSupervisorEvent::Start { request_id, request }) => {
                     self.stop_running_child();
                     let fallback = EncoderFallback::new(request.candidates.len());
-                    self.wanted = Some(WantedCapture { request_id, request, fallback, desktop_retry_ms: None, display_woken_for_retry: false });
+                    self.wanted = Some(WantedCapture { request_id, request, fallback, desktop_retry_ms: None, display_woken_for_candidate: None });
                     self.launch_current_candidate();
                 }
                 Some(CaptureSupervisorEvent::Stop { stopped }) => {
@@ -346,8 +365,11 @@ impl CaptureSupervision {
         }
         // 유휴로 화면이 꺼진 로그온 화면에서는 복제가 한 장도 못 내고(종료 코드도 원본 탓을 말하지 않는다) 후보를 다 태워 약 14초 뒤 세션이
         // captureFailed 로 끝났다(0.95.7 VM 실기, 세 번 모두). 세기 전에 한 번 더 깨우고 같은 후보로 다시 띄운다.
-        if let Some(wake) = self.wake_display.filter(|_| ended_without_a_frame && !wanted.display_woken_for_retry) {
-            wanted.display_woken_for_retry = true;
+        // 원본을 연 뒤에 인코더를 못 연 끝 · 인자나 빌드가 받지 않는 후보는 깨워도 같다 — 깨우기를 쓰지 않고 바로 센다.
+        let candidate = wanted.fallback.candidate();
+        let wake_may_help = ended_without_a_frame && !capture_exit_is_not_about_the_screen(code) && wanted.display_woken_for_candidate != Some(candidate);
+        if let Some(wake) = self.wake_display.filter(|_| wake_may_help) {
+            wanted.display_woken_for_candidate = Some(candidate);
             agent_log!("capture ended (exit code {code:?}) without a frame; waking the display once and retrying the same encoder before counting it as a failure");
             wake();
             self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(CAPTURE_DISPLAY_WAKE_RETRY_MS) };
@@ -418,7 +440,7 @@ impl CaptureSupervision {
         };
         match spawned {
             Ok(child) => {
-                let first_frame_deadline = Some(Instant::now() + Duration::from_millis(ENCODER_FIRST_FRAME_TIMEOUT_MS));
+                let first_frame_deadline = Some(Instant::now() + self.first_frame_timeout);
                 self.phase = CapturePhase::Running { child, first_frame_deadline };
             }
             Err(problem) => {
@@ -753,11 +775,35 @@ mod tests {
         written.iter().filter_map(|frame| if let WrittenNetFrame::Message(message) = frame { Some(message) } else { None }).collect()
     }
 
+    /// 시험용 자식(이 테스트 바이너리)은 프레임 없이 스스로 끝난다. 부하 중에는 그것이 뜨고 끝나는 데만 1.8~3.0초가 걸려(2026-12-10 실측 —
+    /// 평소 0.16초) 첫 프레임 기한(2초)에 죽고 다른 갈래를 탔다. 기한은 이 시험들이 재는 것이 아니다.
+    const STAND_IN_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+    /// 고정 시간 뒤에 세지 않고 이만큼까지 기다린다 — 같은 날 고정 sleep 뒤에 센 시험 다섯이 부하 중에 한꺼번에 빨갰다.
+    const STAND_IN_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+    fn supervisor_for_stand_ins(net: NetFrameWriter, desktop_is_elsewhere: fn() -> bool, wake_display: Option<fn()>, on_gave_up: impl Fn(u64) + Send + 'static) -> CaptureSupervisor {
+        CaptureSupervisor::spawn_thread_with(net, desktop_is_elsewhere, wake_display, STAND_IN_FIRST_FRAME_TIMEOUT, on_gave_up).unwrap()
+    }
+
+    /// net 으로 나간 메시지가 `done` 을 채울 때까지 기다린다.
+    fn wait_for_messages(written: &std::sync::Mutex<Vec<u8>>, what: &str, done: impl Fn(&[&AgentToNetMessage]) -> bool) {
+        let give_up_at = Instant::now() + STAND_IN_WAIT_LIMIT;
+        loop {
+            let frames = written_net_frames(written);
+            let messages = exited_frames(&frames);
+            if done(&messages) {
+                return;
+            }
+            assert!(Instant::now() < give_up_at, "{what} did not happen within {STAND_IN_WAIT_LIMIT:?}: {messages:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn a_capture_child_that_keeps_exiting_falls_back_then_gives_up() {
         let (net, written) = memory_net_writer();
         let (gave_up, wait_gave_up) = mpsc::channel();
-        let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
+        let mut supervisor = supervisor_for_stand_ins(net, || false, None, move |request_id| gave_up.send(request_id).expect("the test is still waiting"));
         // 이 테스트 바이너리 자신을 캡쳐 자식으로 쓴다: 모르는 옵션이라 프레임을 한 장도 못 내고 곧바로 끝난다.
         let dying_child = std::env::current_exe().unwrap();
         let dying_spec = |encoder_name| CaptureChildSpec {
@@ -769,7 +815,7 @@ mod tests {
         let started = Instant::now();
         let request_id = supervisor.start(CaptureRequest { program: Some(dying_child), candidates: vec![dying_spec("first"), dying_spec("second")] });
 
-        assert_eq!(wait_gave_up.recv_timeout(Duration::from_secs(60)), Ok(request_id));
+        assert_eq!(wait_gave_up.recv_timeout(STAND_IN_WAIT_LIMIT), Ok(request_id));
         // 둘째(마지막) 후보의 재시도 백오프 200 + 500 + 1000 + 2000ms 를 다 거쳤다
         assert!(started.elapsed() >= Duration::from_millis(3_700), "{:?}", started.elapsed());
         supervisor.stop_and_wait();
@@ -786,33 +832,76 @@ mod tests {
         assert!(messages[2..].iter().all(|message| matches!(message, AgentToNetMessage::CaptureExited { code: Some(_) })), "{messages:?}");
     }
 
-    static DISPLAY_WAKES_FOR_RETRY_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn fell_back_to(encoder_name: &str) -> AgentToNetMessage {
+        AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some(encoder_name.to_string()) })
+    }
+
+    fn exited_with(code: i32) -> AgentToNetMessage {
+        AgentToNetMessage::CaptureExited { code: Some(code) }
+    }
+
+    // 시험마다 제 셈을 둔다 — 깨우기는 붙잡을 것 없는 `fn()` 이다.
+    static DISPLAY_WAKES_FOR_AMBIGUOUS_EXIT_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static DISPLAY_WAKES_FOR_ENCODER_OPEN_FAILURE_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     #[test]
     fn a_capture_without_a_frame_wakes_the_display_once_and_retries_before_falling_back() {
         use std::sync::atomic::Ordering;
         let (net, written) = memory_net_writer();
         let wake = || {
-            DISPLAY_WAKES_FOR_RETRY_TEST.fetch_add(1, Ordering::SeqCst);
+            DISPLAY_WAKES_FOR_AMBIGUOUS_EXIT_TEST.fetch_add(1, Ordering::SeqCst);
         };
-        let mut supervisor = CaptureSupervisor::spawn_thread_waking_display(net, || false, Some(wake), |_| {}).unwrap();
+        let mut supervisor = supervisor_for_stand_ins(net, || false, Some(wake), |_| {});
         let program = Some(std::env::current_exe().unwrap());
         supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("hardware", 7), stand_in_exiting_with("software", 7)] });
-        // 깨우기 재시도(1초) 뒤 둘째 실행도 끝나면 그때 후보를 넘긴다
-        std::thread::sleep(Duration::from_millis(2_500));
+        // 후보마다: 깨우기 재시도(1초) 뒤 둘째 실행도 끝나면 그때 센다 — 하드웨어는 다음 후보로, 마지막 후보는 백오프 재시도로
+        wait_for_messages(&written, "two runs of each candidate", |messages| messages.len() >= 5);
         supervisor.stop_and_wait();
 
         let written = written_net_frames(&written);
         let messages = exited_frames(&written);
-        assert_eq!(DISPLAY_WAKES_FOR_RETRY_TEST.load(Ordering::SeqCst), 1, "{messages:?}");
-        assert!(matches!(messages[..], [AgentToNetMessage::CaptureExited { code: Some(7) }, AgentToNetMessage::CaptureExited { code: Some(7) }, AgentToNetMessage::Notice(_), ..]), "{messages:?}");
-        assert_eq!(messages[2], &AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("software".to_string()) }));
+        assert_eq!(messages[..5], [&exited_with(7), &exited_with(7), &fell_back_to("software"), &exited_with(7), &exited_with(7)], "{messages:?}");
+        // 요청마다 한 번이던 때는 1 — 소프트웨어 후보에는 깨우기가 남지 않았다
+        assert_eq!(DISPLAY_WAKES_FOR_AMBIGUOUS_EXIT_TEST.load(Ordering::SeqCst), 2, "{messages:?}");
+    }
+
+    /// GPU 없는 PC 의 순서 — 하드웨어 후보가 인코더를 못 열어 끝나면 깨우기를 쓰지 않고 다음 후보로 가고, 그 후보가 프레임 없이 끝날 때 쓴다.
+    #[test]
+    fn an_encoder_that_cannot_open_falls_back_without_waking_the_display() {
+        use std::sync::atomic::Ordering;
+        let (net, written) = memory_net_writer();
+        let wake = || {
+            DISPLAY_WAKES_FOR_ENCODER_OPEN_FAILURE_TEST.fetch_add(1, Ordering::SeqCst);
+        };
+        let mut supervisor = supervisor_for_stand_ins(net, || false, Some(wake), |_| {});
+        let program = Some(std::env::current_exe().unwrap());
+        let candidates = vec![stand_in_exiting_with("hardware", CAPTURE_EXIT_ENCODER_OPEN_FAILED), stand_in_exiting_with("software", 7)];
+        supervisor.start(CaptureRequest { program, candidates });
+        wait_for_messages(&written, "the software candidate's wake retry", |messages| messages.len() >= 4);
+        supervisor.stop_and_wait();
+
+        let written = written_net_frames(&written);
+        let messages = exited_frames(&written);
+        // 깨우기를 썼다면 하드웨어가 한 번 더 돌아 둘째가 24 였다
+        assert_eq!(messages[..4], [&exited_with(CAPTURE_EXIT_ENCODER_OPEN_FAILED), &fell_back_to("software"), &exited_with(7), &exited_with(7)], "{messages:?}");
+        assert_eq!(DISPLAY_WAKES_FOR_ENCODER_OPEN_FAILURE_TEST.load(Ordering::SeqCst), 1, "{messages:?}");
+    }
+
+    #[test]
+    fn only_exits_that_a_dark_screen_cannot_cause_skip_the_wake() {
+        for code in [CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_NOT_IN_THIS_BUILD, CAPTURE_EXIT_BAD_ARGS] {
+            assert!(capture_exit_is_not_about_the_screen(Some(code)), "{code}");
+        }
+        // 원본 열기 실패 · 인코딩 실패 · 기한에 죽음(None) · 모르는 코드는 화면 탓일 수 있다
+        for code in [Some(crate::native_capture::CAPTURE_EXIT_SOURCE_OPEN_FAILED), Some(crate::native_capture::CAPTURE_EXIT_ENCODE_FAILED), None, Some(7)] {
+            assert!(!capture_exit_is_not_about_the_screen(code), "{code:?}");
+        }
     }
 
     #[test]
     fn a_capture_that_ends_while_the_desktop_is_elsewhere_keeps_its_encoder_and_waits() {
         let (net, written) = memory_net_writer();
-        let mut supervisor = CaptureSupervisor::spawn_thread(net, || true, |_| panic!("a screen saver is not an encoder failure")).unwrap();
+        let mut supervisor = supervisor_for_stand_ins(net, || true, None, |_| panic!("a screen saver is not an encoder failure"));
         let dying_child = std::env::current_exe().unwrap();
         let dying_spec = |encoder_name| CaptureChildSpec {
             encoder_name,
@@ -821,8 +910,9 @@ mod tests {
             source_fd: None,
         };
         supervisor.start(CaptureRequest { program: Some(dying_child), candidates: vec![dying_spec("first"), dying_spec("second")] });
-        // 실패로 셌다면 이 사이에 후보를 넘기고(알림) 백오프 끝에 포기했다(3.7초)
-        std::thread::sleep(Duration::from_millis(4_500));
+        wait_for_messages(&written, "the first run's end", |messages| !messages.is_empty());
+        // 실패로 셌다면 곧바로 둘째 후보를 띄웠고(알림), 옛 동작이면 1초 뒤 다시 띄웠다 — 돌던 자식은 정지가 거두며 메시지를 남긴다
+        std::thread::sleep(Duration::from_millis(2_500));
         supervisor.stop_and_wait();
 
         let written = written_net_frames(&written);
@@ -839,19 +929,18 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (net, written) = memory_net_writer();
         let probe = || DESKTOP_IS_ELSEWHERE_FOR_RETURN_TEST.load(Ordering::SeqCst);
-        let mut supervisor = CaptureSupervisor::spawn_thread(net, probe, |_| {}).unwrap();
+        let mut supervisor = supervisor_for_stand_ins(net, probe, None, |_| {});
         let program = Some(std::env::current_exe().unwrap());
         supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("only", 7)] });
-        std::thread::sleep(Duration::from_millis(1_800));
+        wait_for_messages(&written, "the first run's end", |messages| !messages.is_empty());
+        // 재기(1초 간격)를 한 번은 거친다. 딴 데 있는 동안 띄우지 않는 것은 위 시험이 정지로 거둬 확실히 잰다 — 여기서는 끝난 실행만 보인다
+        std::thread::sleep(Duration::from_millis(1_500));
         let while_away = exited_frames(&written_net_frames(&written)).len();
         DESKTOP_IS_ELSEWHERE_FOR_RETURN_TEST.store(false, Ordering::SeqCst);
-        // 다음 재기(1초 간격)에서 돌아온 것을 보고 다시 띄운다
-        std::thread::sleep(Duration::from_millis(2_500));
+        // 다음 재기에서 돌아온 것을 보고 다시 띄운다
+        wait_for_messages(&written, "a run after the desktop returned", |messages| messages.len() >= 2);
         supervisor.stop_and_wait();
-
-        let messages = exited_frames(&written_net_frames(&written)).len();
         assert_eq!(while_away, 1, "launched again while the desktop was away");
-        assert!(messages >= 2, "not launched again after the desktop returned: {messages}");
     }
 
     #[test]
@@ -918,11 +1007,11 @@ mod tests {
         for code in [CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED] {
             let (net, written) = memory_net_writer();
             // 입력 데스크톱은 사용자 것이다 — 원본이 거부된 것은 자식의 종료 코드로만 안다
-            let mut supervisor = CaptureSupervisor::spawn_thread(net, || false, |_| panic!("an unavailable screen is not an encoder failure")).unwrap();
+            let mut supervisor = supervisor_for_stand_ins(net, || false, None, |_| panic!("an unavailable screen is not an encoder failure"));
             let program = Some(std::env::current_exe().unwrap());
             supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("hardware", code), stand_in_exiting_with("software", code)] });
             // 인코더 탓으로 셌다면 첫 실행 뒤 곧바로 둘째 후보로 넘어간다(알림) — 하드웨어에서 소프트웨어로 잘못 내려앉는다
-            std::thread::sleep(Duration::from_millis(2_500));
+            wait_for_messages(&written, "two ends or a fallback", |messages| messages.len() >= 2);
             supervisor.stop_and_wait();
 
             let written = written_net_frames(&written);
