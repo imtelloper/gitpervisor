@@ -78,6 +78,30 @@ fn display_wake_before_counting_failure() -> Option<fn()> {
 fn capture_exit_is_not_about_the_screen(code: Option<i32>) -> bool {
     matches!(code, Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED | CAPTURE_EXIT_NOT_IN_THIS_BUILD | CAPTURE_EXIT_BAD_ARGS))
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum FailedCaptureRunVerdict {
+    WaitForTheScreen,
+    StartAsThisUserOnce,
+    CountAgainstTheEncoder,
+}
+
+/// 첫 프레임 전후로 실패한 실행을 어떻게 볼지. 입력 데스크톱이 딴 데 있어도 자식이 "인코더 탓"을 종료 코드로 말하면 센다 — 화면 탓으로 보고
+/// 같은 인코더를 기다리면 GPU 없는 PC 의 잠금 화면에서 h264_mf 가 24 로 끝나기를 끝없이 되풀이했다(2026-12-11 gpv-win11 VM, 2/2).
+/// 그때 "이 사용자로 한 번"도 보내지 않는다: 잠긴 동안 사용자 실행은 22 로 끝나 같은 고리로 돌아온다.
+fn judge_failed_capture_run(code: Option<i32>, desktop_is_elsewhere: bool, relayed_without_a_frame: bool) -> FailedCaptureRunVerdict {
+    let source_was_the_cause = matches!(code, Some(CAPTURE_EXIT_SOURCE_ACCESS_DENIED | CAPTURE_EXIT_SOURCE_CHANGED));
+    if source_was_the_cause {
+        return FailedCaptureRunVerdict::WaitForTheScreen;
+    }
+    if desktop_is_elsewhere {
+        return if capture_exit_is_not_about_the_screen(code) { FailedCaptureRunVerdict::CountAgainstTheEncoder } else { FailedCaptureRunVerdict::WaitForTheScreen };
+    }
+    if relayed_without_a_frame {
+        return FailedCaptureRunVerdict::StartAsThisUserOnce;
+    }
+    FailedCaptureRunVerdict::CountAgainstTheEncoder
+}
 /// 이 프로세스가 `--logon-child` 다 — 캡쳐 자식을 직접 SYSTEM 으로 띄운다(remote-logon-screen §4.2 · 검토 I5).
 fn logon_child_captures_directly() -> bool {
     #[cfg(windows)]
@@ -343,8 +367,9 @@ impl CaptureSupervision {
         // 화면 보호기 · UAC 동안 캡쳐는 인코더와 상관없이 바로 끝난다. 이것을 실패로 세면 하드웨어 → 소프트웨어로 내려가고 끝내 세션을
         // 끊는다(2026-11-30 ffmpeg 실측) — 후보를 그대로 두고 데스크톱이 돌아오기를 기다린다. `--capture` 자식은 원본 탓인 끝을 종료
         // 코드로 직접 말한다(접근 거부 · 모드 변경) — 입력 데스크톱을 다시 재기 전에 끝나도 같은 취급이다.
-        let source_was_the_cause = matches!(code, Some(CAPTURE_EXIT_SOURCE_ACCESS_DENIED | CAPTURE_EXIT_SOURCE_CHANGED));
-        if source_was_the_cause || (self.desktop_is_elsewhere)() {
+        let desktop_is_elsewhere = (self.desktop_is_elsewhere)();
+        let verdict = judge_failed_capture_run(code, desktop_is_elsewhere, relayed_without_a_frame);
+        if verdict == FailedCaptureRunVerdict::WaitForTheScreen {
             if wanted.desktop_retry_ms.is_none() {
                 agent_log!(
                     "capture stopped (exit code {code:?}) because the screen is not available (screen saver, UAC, lock or a mode change); retrying the same encoder until it returns"
@@ -356,7 +381,10 @@ impl CaptureSupervision {
             return;
         }
         wanted.desktop_retry_ms = None;
-        if relayed_without_a_frame {
+        if desktop_is_elsewhere {
+            agent_log!("capture ended (exit code {code:?}) while the input desktop is not the user's, but the exit code says the encoder failed; counting it against the encoder");
+        }
+        if verdict == FailedCaptureRunVerdict::StartAsThisUserOnce {
             // 화면 탓이 아닌데 SYSTEM 캡쳐가 한 장도 못 냈다 — 이 PC 에서는 SYSTEM 이 복제 · 인코딩을 못 하는 것일 수 있다(부록 D-7 의 가정).
             // 인코더 탓으로 세면 하드웨어 인코더를 버리거나 세션을 끊는다 — 세지 않고 다음 한 번은 이 사용자로 띄운다.
             agent_log!("the SYSTEM capture child ended (exit code {code:?}) without a frame for a reason other than the screen; the next try starts the capture child as this user");
@@ -920,6 +948,51 @@ mod tests {
         // 첫 실행 하나뿐이다 — 데스크톱이 딴 데 있는 동안은 1초마다 재기만 하고 띄우지 않는다(옛 동작: 1초마다 띄워 4개 이상)
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert!(matches!(messages[0], AgentToNetMessage::CaptureExited { code: Some(_) }), "{messages:?}");
+    }
+
+    /// 잠긴 GPU 없는 PC 의 순서(2026-12-11 VM) — 하드웨어 후보가 인코더를 못 열었다고 말하면 데스크톱이 딴 데 있어도 다음 후보로 간다.
+    #[test]
+    fn an_encoder_exit_while_the_desktop_is_elsewhere_falls_back_instead_of_waiting() {
+        for code in [CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_NOT_IN_THIS_BUILD, CAPTURE_EXIT_BAD_ARGS] {
+            let (net, written) = memory_net_writer();
+            let mut supervisor = supervisor_for_stand_ins(net, || true, None, |_| {});
+            let program = Some(std::env::current_exe().unwrap());
+            supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("hardware", code), stand_in_exiting_with("software", 7)] });
+            // 옛 동작이면 하드웨어를 1초 뒤 다시 띄워 둘째도 같은 코드였다
+            wait_for_messages(&written, "the end after the first run", |messages| messages.len() >= 2);
+            supervisor.stop_and_wait();
+
+            let written = written_net_frames(&written);
+            let messages = exited_frames(&written);
+            assert_eq!(messages[..2], [&exited_with(code), &fell_back_to("software")], "exit code {code}: {messages:?}");
+        }
+    }
+
+    #[test]
+    fn failed_capture_runs_are_judged_by_exit_code_and_desktop() {
+        use FailedCaptureRunVerdict::*;
+        let encoder_codes = [CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_NOT_IN_THIS_BUILD, CAPTURE_EXIT_BAD_ARGS].map(Some);
+        let screen_codes = [CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED].map(Some);
+        let ambiguous_codes = [Some(crate::native_capture::CAPTURE_EXIT_SOURCE_OPEN_FAILED), Some(7), None];
+        for relayed in [false, true] {
+            for elsewhere in [false, true] {
+                for code in screen_codes {
+                    assert_eq!(judge_failed_capture_run(code, elsewhere, relayed), WaitForTheScreen, "{code:?} elsewhere={elsewhere} relayed={relayed}");
+                }
+            }
+            for code in ambiguous_codes {
+                assert_eq!(judge_failed_capture_run(code, true, relayed), WaitForTheScreen, "{code:?} relayed={relayed}");
+            }
+            // 잠긴 동안의 SYSTEM 실행이 인코더 탓을 말하면 "이 사용자로 한 번"이 아니라 센다 — 사용자 실행은 잠금 화면을 못 본다
+            for code in encoder_codes {
+                assert_eq!(judge_failed_capture_run(code, true, relayed), CountAgainstTheEncoder, "{code:?} relayed={relayed}");
+            }
+        }
+        // 입력 데스크톱이 사용자 것이면 예전 그대로: 중계 실행은 이 사용자로 한 번, 아니면 센다
+        for code in encoder_codes.into_iter().chain(ambiguous_codes) {
+            assert_eq!(judge_failed_capture_run(code, false, true), StartAsThisUserOnce, "{code:?}");
+            assert_eq!(judge_failed_capture_run(code, false, false), CountAgainstTheEncoder, "{code:?}");
+        }
     }
 
     static DESKTOP_IS_ELSEWHERE_FOR_RETURN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
