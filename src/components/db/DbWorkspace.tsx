@@ -2,48 +2,39 @@ import { ensureMonacoTheme, monaco } from "../diff/monaco-setup";
 
 import { Editor } from "@monaco-editor/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Pencil, Play, Plus, Trash2, X } from "lucide-react";
+import { Columns2, Pencil, Play, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, isSqlEngine } from "../../lib/ipc";
 import { useDbEditTarget, useSettings, useTableMeta } from "../../queries";
-import { LIMIT_OPTIONS, useDb } from "../../stores/db";
-import type { RowOrigin } from "../../stores/db";
+import { isMod } from "../../lib/platform";
+import { LIMIT_OPTIONS, useDb, useTabSession } from "../../stores/db";
+import type { Pane, RowOrigin } from "../../stores/db";
 import { useUi } from "../../stores/ui";
 import { DbSidebar } from "./DbSidebar";
 import { editText, RowEditDialog, rowKeyOf } from "./RowEditDialog";
 import { registerSqlCompletion } from "./sql-completion";
 
-function QueryEditor() {
+// 다른 패널의 버튼·그리드를 누르면 먼저 그 패널로 포커스가 옮겨(DbPane 의 pointerdown 캡처) 아래 동작들은
+// 늘 평면 필드(= 누른 패널의 탭)에 작용한다. 화면에 그리는 값만 tabId 로 읽는다.
+function QueryEditor({ tabId }: { tabId: number }) {
   const msg = useMessages();
-  const queryText = useDb((s) => s.queryText);
-  const setQuery = useDb((s) => s.setQuery);
+  const queryText = useTabSession(tabId, "queryText");
+  const setTabQuery = useDb((s) => s.setTabQuery);
   const runQuery = useDb((s) => s.runQuery);
   const runExplain = useDb((s) => s.runExplain);
-  const running = useDb((s) => s.running);
+  const running = useTabSession(tabId, "running");
   const limit = useDb((s) => s.limit);
   const setLimit = useDb((s) => s.setLimit);
-  const activeDatabase = useDb((s) => s.activeDatabase);
-  const activeEngine = useDb((s) => s.activeEngine);
-  const activeTabId = useDb((s) => s.activeTabId);
-  const tabs = useDb((s) => s.tabs);
+  const activeDatabase = useTabSession(tabId, "activeDatabase");
+  const activeEngine = useTabSession(tabId, "activeEngine");
   const sql = isSqlEngine(activeEngine);
   const lang = sql ? "sql" : activeEngine === "redis" ? "plaintext" : "javascript";
   const dialect = sql ? "sql" : activeEngine === "redis" ? "redis" : "mongo-js";
   const { data: settings } = useSettings();
   const theme = ensureMonacoTheme(settings?.theme);
   const queryClient = useQueryClient();
-
-  // 닫힌 탭의 Monaco 모델을 버린다(에디터는 지금 탭 모델만 언마운트 때 치운다). 여기 두는 까닭: 자식인 Editor 의
-  // 모델 교체 effect 가 먼저 돈 뒤라, 방금 닫은 활성 탭 모델이 아직 에디터에 붙은 채로 버려지지 않는다.
-  useEffect(() => {
-    const live = new Set(tabs.map((t) => queryTabUri(t.id)));
-    for (const m of monaco.editor.getModels()) {
-      const uri = m.uri.toString();
-      if (uri.startsWith("inmemory://gp-db-query/") && !live.has(uri)) m.dispose();
-    }
-  }, [tabs]);
 
   return (
     <div className="flex h-[210px] shrink-0 flex-col border-b border-edge">
@@ -91,10 +82,10 @@ function QueryEditor() {
       <div className="min-h-0 flex-1">
         <Editor
           // 탭마다 모델을 따로 둔다 — 탭을 오가도 실행 취소 기록·커서가 섞이지 않는다.
-          path={queryTabUri(activeTabId)}
+          path={queryTabUri(tabId)}
           language={lang}
           value={queryText}
-          onChange={(v) => setQuery(v ?? "")}
+          onChange={(v) => setTabQuery(tabId, v ?? "")}
           theme={theme}
           options={{
             minimap: { enabled: false },
@@ -129,19 +120,25 @@ function QueryEditor() {
 const queryTabUri = (id: number) => `inmemory://gp-db-query/${id}`;
 
 /** 쿼리 탭 줄 — 테이블·프로시저를 누르면 탭이 하나씩 생긴다(사용자 요청 2026-11-19: SSMS 처럼). */
-function QueryTabs() {
+function QueryTabs({ pane }: { pane: Pane }) {
   const msg = useMessages();
-  const tabs = useDb((s) => s.tabs);
-  const activeTabId = useDb((s) => s.activeTabId);
+  const allTabs = useDb((s) => s.tabs);
+  const tabs = useMemo(() => allTabs.filter((t) => t.pane === pane), [allTabs, pane]);
+  const visibleId = useDb((s) => s.paneTabs[pane]);
+  const split = useDb((s) => s.paneTabs[1] !== null);
+  const focused = useDb((s) => s.focusedPane === pane);
   const switchTab = useDb((s) => s.switchTab);
   const closeTab = useDb((s) => s.closeTab);
   const newTab = useDb((s) => s.newTab);
+  const splitTab = useDb((s) => s.splitTab);
+  const splitLabel = pane === 0 ? msg.db.queryEditor.splitRight : msg.db.queryEditor.moveLeft;
 
   return (
-    <div className="flex h-8 shrink-0 items-stretch overflow-x-auto border-b border-edge bg-panel text-xs">
+    <div className="flex h-8 shrink-0 items-stretch border-b border-edge bg-panel text-xs">
+      <div className="flex min-w-0 flex-1 items-stretch overflow-x-auto">
       {tabs.map((t) => {
         const label = t.title ?? msg.db.queryEditor.untitledTab(t.id);
-        const active = t.id === activeTabId;
+        const active = t.id === visibleId;
         return (
           <div
             key={t.id}
@@ -149,9 +146,9 @@ function QueryTabs() {
             onClick={() => switchTab(t.id)}
             onAuxClick={(e) => e.button === 1 && closeTab(t.id)}
             title={label}
-            className={`group flex max-w-[220px] shrink-0 cursor-pointer items-center gap-1 border-r border-edge pl-3 pr-1 ${
+            className={`group flex max-w-[220px] shrink-0 cursor-pointer items-center gap-1 border-r border-t-2 border-r-edge pl-3 pr-1 ${
               active ? "bg-base text-fg" : "text-fg-muted hover:bg-raised hover:text-fg"
-            }`}
+            } ${active && focused && split ? "border-t-accent" : "border-t-transparent"}`}
           >
             <span className="min-w-0 truncate">{label}</span>
             <button
@@ -169,12 +166,22 @@ function QueryTabs() {
         );
       })}
       <button
-        onClick={newTab}
+        onClick={() => newTab(pane)}
         title={msg.db.queryEditor.newTab}
         aria-label={msg.db.queryEditor.newTab}
         className="shrink-0 px-2 text-fg-dim hover:bg-raised hover:text-fg"
       >
         <Plus size={13} />
+      </button>
+      </div>
+      <button
+        onClick={() => visibleId !== null && splitTab(visibleId)}
+        title={splitLabel}
+        aria-label={splitLabel}
+        data-db-split-pane={pane}
+        className="shrink-0 border-l border-edge px-2 text-fg-dim hover:bg-raised hover:text-fg"
+      >
+        <Columns2 size={13} />
       </button>
     </div>
   );
@@ -308,14 +315,14 @@ function GridMenuItem({
   );
 }
 
-function ResultGrid() {
+function ResultGrid({ tabId }: { tabId: number }) {
   const msg = useMessages();
   const g = msg.db.resultGrid;
-  const result = useDb((s) => s.result);
-  const error = useDb((s) => s.resultError);
-  const running = useDb((s) => s.running);
+  const result = useTabSession(tabId, "result");
+  const error = useTabSession(tabId, "resultError");
+  const running = useTabSession(tabId, "running");
   const limit = useDb((s) => s.limit);
-  const source = useDb((s) => s.resultSource);
+  const source = useTabSession(tabId, "resultSource");
   const updateRow = useDb((s) => s.updateRow);
   const deleteRow = useDb((s) => s.deleteRow);
   const askConfirm = useUi((s) => s.askConfirm);
@@ -850,9 +857,9 @@ function PlanTreeNode({
   );
 }
 
-function PlanView() {
+function PlanView({ tabId }: { tabId: number }) {
   const msg = useMessages();
-  const xml = useDb((s) => s.planXml);
+  const xml = useTabSession(tabId, "planXml");
   const closePlan = useDb((s) => s.closePlan);
   const nodes = useMemo(() => (xml ? parsePlan(xml) : []), [xml]);
   const total = nodes.reduce((m, n) => Math.max(m, parseFloat(n.cost) || 0), 0);
@@ -881,28 +888,66 @@ function PlanView() {
   );
 }
 
-function ResultArea() {
-  const planXml = useDb((s) => s.planXml);
-  return planXml ? <PlanView /> : <ResultGrid />;
+function ResultArea({ tabId }: { tabId: number }) {
+  const planXml = useTabSession(tabId, "planXml");
+  return planXml ? <PlanView tabId={tabId} /> : <ResultGrid tabId={tabId} />;
+}
+
+function DbPane({ pane }: { pane: Pane }) {
+  const tabId = useDb((s) => s.paneTabs[pane]);
+  const focusPane = useDb((s) => s.focusPane);
+  if (tabId === null) return null;
+  return (
+    <div
+      data-db-pane={pane}
+      // 캡처 단계 — 클릭·키보드 포커스가 자식 동작보다 먼저 이 패널의 탭을 활성으로 만든다.
+      onPointerDownCapture={() => focusPane(pane)}
+      onFocusCapture={() => focusPane(pane)}
+      className={`flex min-w-0 flex-1 flex-col ${pane === 1 ? "border-l border-edge" : ""}`}
+    >
+      <QueryTabs pane={pane} />
+      <QueryEditor tabId={tabId} />
+      <div className="min-h-0 flex-1">
+        <ResultArea tabId={tabId} />
+      </div>
+    </div>
+  );
 }
 
 export function DbWorkspace() {
   const rootRef = useRef<HTMLDivElement>(null);
-  // F5 = 쿼리 실행(Ctrl+Enter 와 같다). 캡처 단계에서 먹어야 Monaco·전역 F5(KeyboardShortcuts 의 전체 새로고침)·
-  // 웹뷰 새로고침으로 새지 않는다. DB 화면 안에 포커스가 있거나, 포커스가 body 로 빠졌는데 이 화면이 보일 때만.
+  const tabs = useDb((s) => s.tabs);
+  const split = useDb((s) => s.paneTabs[1] !== null);
+
+  // 닫힌 탭의 Monaco 모델을 버린다(에디터는 지금 탭 모델만 언마운트 때 치운다). 여기 두는 까닭: 자식인 Editor 의
+  // 모델 교체 effect 가 먼저 돈 뒤라, 방금 닫은 활성 탭 모델이 아직 에디터에 붙은 채로 버려지지 않는다.
+  useEffect(() => {
+    const live = new Set(tabs.map((t) => queryTabUri(t.id)));
+    for (const m of monaco.editor.getModels()) {
+      const uri = m.uri.toString();
+      if (uri.startsWith("inmemory://gp-db-query/") && !live.has(uri)) m.dispose();
+    }
+  }, [tabs]);
+
+  // F5 = 쿼리 실행(Ctrl+Enter 와 같다), Ctrl+W = 보고 있는 쿼리 탭 닫기. 캡처 단계에서 먹어야 Monaco·전역 단축키
+  // (KeyboardShortcuts 의 F5 전체 새로고침·Ctrl+W 뷰어 탭 닫기)·웹뷰 새로고침으로 새지 않는다.
+  // DB 화면 안에 포커스가 있거나, 포커스가 body 로 빠졌는데 이 화면이 보일 때만.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "F5" || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+      const f5 = e.key === "F5" && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
+      const closeKey = e.key.toLowerCase() === "w" && isMod(e) && !e.shiftKey && !e.altKey;
+      if (!f5 && !closeKey) return;
       const root = rootRef.current;
       const target = e.target instanceof Node ? e.target : null;
       const inside = !!root && !!target && root.contains(target);
       if (!root || (!inside && !(target === document.body && root.checkVisibility()))) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      // 행 수정·추가 창이 열려 있으면 결과를 갈아엎지 않는다.
+      // 행 수정·추가 창이 열려 있으면 결과를 갈아엎거나 탭을 닫지 않는다.
       if (e.repeat || (target instanceof Element && target.closest("[aria-modal=true]"))) return;
       const db = useDb.getState();
-      if (!db.running) void db.runQuery();
+      if (closeKey) db.closeTab(db.activeTabId);
+      else if (!db.running) void db.runQuery();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -911,12 +956,10 @@ export function DbWorkspace() {
   return (
     <div ref={rootRef} className="flex h-full min-w-0">
       <DbSidebar />
-      <div className="flex min-w-0 flex-1 flex-col bg-base">
-        <QueryTabs />
-        <QueryEditor />
-        <div className="min-h-0 flex-1">
-          <ResultArea />
-        </div>
+      {/* ponytail: 분할은 좌우 반반 고정 — 비율 끌기는 필요해지면 ResizeHandle 로. */}
+      <div className="flex min-w-0 flex-1 bg-base">
+        <DbPane pane={0} />
+        {split && <DbPane pane={1} />}
       </div>
     </div>
   );

@@ -30,6 +30,7 @@ import {
   useDbConnections,
   useDbDatabases,
   useDbProcedures,
+  useDbTableCounts,
   useDbTables,
   useDropDbTables,
   useTableMeta,
@@ -64,6 +65,17 @@ function EngineIcon({ engine }: { engine: DbEngine }) {
   return (
     <span className="flex h-[13px] w-[13px] shrink-0 items-center justify-center">
       <Icon size={size} color={color} className="shrink-0" />
+    </span>
+  );
+}
+
+/** 테이블 이름 오른쪽 행 수 — 숫자가 없으면(뷰·Redis 키·통계 없음) 아무것도 안 그린다. */
+function RowCount({ count }: { count: number | undefined }) {
+  const msg = useMessages();
+  if (count === undefined) return null;
+  return (
+    <span title={msg.db.sidebar.rowCountTitle(count)} className="ml-auto shrink-0 pl-2 text-[11px] tabular-nums text-fg-dim">
+      {count.toLocaleString()}
     </span>
   );
 }
@@ -132,12 +144,14 @@ function SqlTableNode({
   coll,
   engine,
   pick,
+  count,
 }: {
   connId: string;
   database: string;
   coll: string;
   engine: DbEngine;
   pick: TablePick;
+  count: number | undefined;
 }) {
   const msg = useMessages();
   const [open, setOpen] = useState(false);
@@ -166,10 +180,11 @@ function SqlTableNode({
             if (!e.ctrlKey && !e.metaKey && !e.shiftKey) void openCollection(connId, database, coll, engine);
           }}
           title={msg.db.sidebar.tablePreviewTitle(coll)}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5"
+          className={`flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 ${count === 0 ? "text-fg-dim opacity-60" : ""}`}
         >
           <Table2 size={13} className="shrink-0 text-fg-dim" />
           <span className="truncate">{coll}</span>
+          <RowCount count={count} />
         </div>
       </div>
       {open &&
@@ -305,12 +320,14 @@ function CollNode({
   coll,
   engine,
   pick,
+  count,
 }: {
   connId: string;
   database: string;
   coll: string;
   engine: DbEngine;
   pick: TablePick;
+  count: number | undefined;
 }) {
   const openCollection = useDb((s) => s.openCollection);
   // SQL 엔진은 테이블을 펼쳐 컬럼/키/인덱스 표시. Mongo 컬렉션·Redis 키는 단순 리프(클릭=미리보기).
@@ -322,6 +339,7 @@ function CollNode({
         coll={coll}
         engine={engine}
         pick={pick}
+        count={count}
       />
     );
   }
@@ -330,10 +348,11 @@ function CollNode({
       onClick={() => void openCollection(connId, database, coll, engine)}
       style={{ paddingLeft: 42 }}
       title={coll}
-      className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap py-0.5 pr-2 hover:bg-raised"
+      className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap py-0.5 pr-2 hover:bg-raised ${count === 0 ? "text-fg-dim opacity-60" : ""}`}
     >
       <Table2 size={13} className="shrink-0 text-fg-dim" />
-      <span>{coll}</span>
+      <span className="truncate">{coll}</span>
+      <RowCount count={count} />
     </div>
   );
 }
@@ -353,6 +372,7 @@ function DatabaseNode({
   const expanded = useDb((s) => s.expandedDbs.includes(dbKey(connId, database)));
   const toggleDb = useDb((s) => s.toggleDb);
   const { data: tables, isLoading } = useDbTables(connId, database, expanded);
+  const { data: counts } = useDbTableCounts(connId, database, expanded);
   const dropTables = useDropDbTables(connId, database);
   const [sel, setSel] = useState<Set<string>>(() => new Set());
   const anchor = useRef<string | null>(null);
@@ -462,6 +482,7 @@ function DatabaseNode({
               coll={t}
               engine={engine}
               pick={pickOf(t)}
+              count={counts?.[t]}
             />
           ))
         ))}

@@ -50,6 +50,7 @@ const ko = {
     dropTablesConfirm: "삭제",
     tablesDropped: (n: number) => `테이블 ${n}개를 삭제했습니다`,
     tablesDropFailed: (n: number, first: string) => `${n}개를 삭제하지 못했습니다 — ${first}`,
+    rowCountTitle: (n: number) => `행 ${n.toLocaleString()}개 (DB 통계 값 — 정확한 수는 COUNT(*))`,
   },
   queryEditor: {
     selectDbPrompt: "왼쪽에서 DB를 선택하세요",
@@ -64,7 +65,9 @@ const ko = {
     editorLoading: "에디터 로딩 중…",
     untitledTab: (n: number) => `쿼리 ${n}`,
     newTab: "새 쿼리 탭",
-    closeTab: "탭 닫기 (가운데 클릭)",
+    closeTab: "탭 닫기 (가운데 클릭 · Ctrl+W)",
+    splitRight: "오른쪽으로 분할",
+    moveLeft: "왼쪽 패널로 옮기기",
   },
   resultGrid: {
     running: "실행 중…",
@@ -176,6 +179,7 @@ export const dbText = defineText(ko, {
       dropTablesConfirm: "Drop",
       tablesDropped: (n) => `Dropped ${n} ${n === 1 ? "table" : "tables"}`,
       tablesDropFailed: (n, first) => `Couldn't drop ${n} ${n === 1 ? "table" : "tables"} — ${first}`,
+      rowCountTitle: (n) => `${n.toLocaleString()} ${n === 1 ? "row" : "rows"} (DB statistics — exact count needs COUNT(*))`,
     },
     queryEditor: {
       selectDbPrompt: "Select a DB on the left",
@@ -190,7 +194,9 @@ export const dbText = defineText(ko, {
       editorLoading: "Loading editor…",
       untitledTab: (n) => `Query ${n}`,
       newTab: "New query tab",
-      closeTab: "Close tab (middle-click)",
+      closeTab: "Close tab (middle-click · Ctrl+W)",
+      splitRight: "Split right",
+      moveLeft: "Move to left pane",
     },
     resultGrid: {
       running: "Running…",

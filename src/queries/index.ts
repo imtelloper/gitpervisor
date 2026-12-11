@@ -121,6 +121,15 @@ export function dbTablesQuery(connId: string, database: string) {
 export function useDbTables(connId: string, database: string, enabled: boolean) {
   return useQuery({ ...dbTablesQuery(connId, database), enabled });
 }
+/** 키를 db-tables 아래에 둔다 — 테이블 목록을 무효화하는 곳(DROP·연결 저장)이 행 수도 같이 새로 받게. */
+export function useDbTableCounts(connId: string, database: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["db-tables", connId, database, "counts"],
+    queryFn: () => ipc.dbTableCounts(connId, database),
+    enabled,
+    staleTime: 30_000,
+  });
+}
 /** 테이블 여러 개 DROP — 하나가 실패해도 나머지는 지우고, 실패는 모아 한 번에 알린다(useDeletePath 와 같은 규칙). */
 export function useDropDbTables(connId: string, database: string) {
   const qc = useQueryClient();

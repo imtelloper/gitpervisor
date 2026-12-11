@@ -3,7 +3,7 @@
 // 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
 // 최대화 · 전체 화면뿐이다(capabilities/remote-viewer.json).
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Keyboard, Languages, Lock, LockOpen, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Proportions, Unplug, X, ZoomIn } from "lucide-react";
+import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Keyboard, Languages, Lock, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Proportions, TimerReset, Unplug, X, ZoomIn } from "lucide-react";
 import { type Ref, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -285,6 +285,8 @@ export function RemoteViewerSessionControls({
   const msg = useMessages();
   const t = msg.remote.viewer;
   const link = view.link;
+  // fps · 전송량 · 화질 단 · 입력 지연은 진단할 때만 본다 — 늘 탭 줄에 두면 줄이 가득 차 버튼이 묻힌다(2026-12-11 사용자).
+  const [statsShown, setStatsShown] = useState(false);
   return (
     <>
       {link.phase === "connected" && (
@@ -302,18 +304,50 @@ export function RemoteViewerSessionControls({
             )}
             {t.permission(link.permission)}
           </span>
-          <span
-            data-gpv="remote-viewer-path"
-            data-path={view.path?.path ?? ""}
-            title={
-              view.path
-                ? `${t.pathTitle(view.path.path)}${typeof view.linkHealth?.rttMs === "number" ? ` ${t.appRttTitle(view.linkHealth.rttMs)}` : ""}`
-                : undefined
-            }
-            className="ml-1 flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-fg-muted"
-          >
-            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${remoteViewerPathDotCls(view.path?.path ?? null)}`} aria-hidden />
-            {view.path ? t.pathLine(view.path.path, view.path.rttMs) : t.pathUnknown}
+          <span className="relative ml-1 flex shrink-0 items-center">
+            <button
+              data-gpv="remote-viewer-path"
+              data-path={view.path?.path ?? ""}
+              aria-expanded={statsShown}
+              title={[
+                view.path &&
+                  `${t.pathTitle(view.path.path)}${typeof view.linkHealth?.rttMs === "number" ? ` ${t.appRttTitle(view.linkHealth.rttMs)}` : ""}`,
+                t.statsToggleTitle,
+                statsShown && t.videoStatsTitle,
+                statsShown && t.qualityTitle,
+                statsShown &&
+                  videoStats &&
+                  videoStats.inputEchoMs !== null &&
+                  t.inputEchoTitle(videoStats.inputEchoMs, videoStats.inputEchoMaxMs ?? videoStats.inputEchoMs, videoStats.inputEchoCount),
+              ]
+                .filter(Boolean)
+                .join("\n")}
+              // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setStatsShown((shown) => !shown)}
+              className={`font-mono tabular-nums ${remoteViewerToolBtnCls}`}
+            >
+              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${remoteViewerPathDotCls(view.path?.path ?? null)}`} aria-hidden />
+              {view.path ? t.pathLine(view.path.path, view.path.rttMs) : t.pathUnknown}
+            </button>
+            {/* 탭 줄 안에 펼치면 1920px 창에서도 [끊기] · 창 버튼이 밖으로 밀린다 — 원격 화면 위에 띄운다. 그 자리의 원격 조작을 막지 않게
+                마우스는 통과시킨다(그래서 수치 설명은 위 버튼의 툴팁에 붙였다). */}
+            {statsShown && (videoStats || view.quality) && (
+              <div
+                data-gpv="remote-viewer-stats-panel"
+                className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 flex flex-col gap-0.5 whitespace-nowrap rounded-md border border-edge bg-panel px-2 py-1 font-mono text-[11px] tabular-nums text-fg-muted shadow-lg"
+              >
+                {videoStats && <span data-gpv="remote-viewer-video-stats">{t.videoStatsLine(videoStats)}</span>}
+                {view.quality && (
+                  <span data-gpv="remote-viewer-quality" data-rung={view.quality.rung} data-boost={view.quality.boost}>
+                    {t.qualityLine(view.quality.rung, view.quality.boost, view.encoderFallback)}
+                  </span>
+                )}
+                {videoStats && videoStats.inputEchoMs !== null && (
+                  <span data-gpv="remote-viewer-input-echo">{t.inputEchoLine(videoStats.inputEchoMs)}</span>
+                )}
+              </div>
+            )}
           </span>
           {view.linkHealth?.unstable && (
             <span
@@ -326,51 +360,19 @@ export function RemoteViewerSessionControls({
               {t.linkUnstable}
             </span>
           )}
-          {videoStats && (
-            <span
-              data-gpv="remote-viewer-video-stats"
-              title={t.videoStatsTitle}
-              className="ml-2 shrink-0 font-mono text-[11px] tabular-nums text-fg-dim"
-            >
-              {t.videoStatsLine(videoStats)}
-            </span>
-          )}
-          {view.quality && (
-            <span
-              data-gpv="remote-viewer-quality"
-              data-rung={view.quality.rung}
-              data-boost={view.quality.boost}
-              title={t.qualityTitle}
-              className="ml-2 shrink-0 font-mono text-[11px] tabular-nums text-fg-dim"
-            >
-              {t.qualityLine(view.quality.rung, view.quality.boost, view.encoderFallback)}
-            </span>
-          )}
-          {videoStats && videoStats.inputEchoMs !== null && (
-            <span
-              data-gpv="remote-viewer-input-echo"
-              title={t.inputEchoTitle(videoStats.inputEchoMs, videoStats.inputEchoMaxMs ?? videoStats.inputEchoMs, videoStats.inputEchoCount)}
-              className="ml-2 shrink-0 font-mono text-[11px] tabular-nums text-fg-dim"
-            >
-              {t.inputEchoLine(videoStats.inputEchoMs)}
-            </span>
-          )}
           <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />
-          {link.displays.length > 0 && (
+          {link.displays.length > 1 && (
             <label
-              className={`relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent ${
-                link.displays.length > 1 ? "hover:border-fg-dim" : ""
-              }`}
+              className="relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent hover:border-fg-dim"
               title={t.displayLabel}
             >
               <Monitor size={12} className="pointer-events-none absolute left-2" aria-hidden />
               <select
                 data-gpv="remote-viewer-display-select"
                 aria-label={t.displayLabel}
-                disabled={link.displays.length < 2}
                 value={view.displayId ?? link.displays.find((d) => d.primary)?.id ?? link.displays[0].id}
                 onChange={(e) => onSelectDisplay(Number(e.target.value))}
-                className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none disabled:cursor-default disabled:pr-2.5"
+                className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none"
               >
                 {link.displays.map((display, index) => (
                   <option key={display.id} value={display.id} className="bg-panel">
@@ -378,7 +380,7 @@ export function RemoteViewerSessionControls({
                   </option>
                 ))}
               </select>
-              {link.displays.length > 1 && <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />}
+              <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />
             </label>
           )}
           {displayMode && (
@@ -513,13 +515,13 @@ export function RemoteViewerSessionControls({
               data-gpv="remote-viewer-clipboard"
               aria-pressed={clipboardSync.enabled}
               title={clipboardSync.enabled ? t.clipboardSyncOnTitle : t.clipboardSyncOffTitle}
+              aria-label={t.clipboardSync}
               // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
               onMouseDown={(e) => e.preventDefault()}
               onClick={clipboardSync.onToggle}
-              className={clipboardSync.enabled ? remoteViewerToolBtnCls : `${remoteViewerToolBtnBaseCls} text-fg-dim line-through hover:bg-raised hover:text-fg`}
+              className={clipboardSync.enabled ? remoteViewerToolBtnCls : `${remoteViewerToolBtnBaseCls} text-fg-dim hover:bg-raised hover:text-fg`}
             >
               {clipboardSync.enabled ? <ClipboardCheck size={12} aria-hidden /> : <ClipboardX size={12} aria-hidden />}
-              {t.clipboardSync}
             </button>
           )}
           {files && (
@@ -528,26 +530,26 @@ export function RemoteViewerSessionControls({
               data-availability={files.availability}
               disabled={files.availability !== "ready"}
               title={t.filesTitle(files.availability)}
+              aria-label={t.files}
               // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
               onMouseDown={(e) => e.preventDefault()}
               onClick={files.onOpen}
               className={`${remoteViewerToolBtnCls} disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-fg-muted`}
             >
               <FolderOpen size={12} aria-hidden />
-              {t.files}
             </button>
           )}
           {onSecureAttention && (
             <button
               data-gpv="remote-viewer-secure-attention"
               title={t.secureAttentionTitle}
+              aria-label={t.secureAttention}
               // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
               onMouseDown={(e) => e.preventDefault()}
               onClick={onSecureAttention}
               className={remoteViewerToolBtnCls}
             >
               <Keyboard size={12} aria-hidden />
-              {t.secureAttention}
             </button>
           )}
           {lock && (
@@ -555,24 +557,26 @@ export function RemoteViewerSessionControls({
               <button
                 data-gpv="remote-viewer-lock-now"
                 title={t.lockNowTitle}
+                aria-label={t.lockNow}
                 // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={lock.onLockNow}
                 className={remoteViewerToolBtnCls}
               >
                 <Lock size={12} aria-hidden />
-                {t.lockNow}
               </button>
               <button
                 data-gpv="remote-viewer-lock-on-end"
                 aria-pressed={lock.lockOnEnd}
                 title={lock.lockOnEnd ? t.lockOnEndOnTitle : t.lockOnEndOffTitle}
+                aria-label={t.lockOnEnd}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={lock.onToggleLockOnEnd}
                 className={lock.lockOnEnd ? `${remoteViewerToolBtnBaseCls} bg-accent/15 text-accent hover:bg-accent/25` : remoteViewerToolBtnCls}
               >
-                {lock.lockOnEnd ? <Lock size={12} aria-hidden /> : <LockOpen size={12} aria-hidden />}
-                {t.lockOnEnd}
+                {/* 켜져 있을 때만 이름을 보인다 — 켜 둔 것을 잊으면 안 되는 상태다 */}
+                {lock.lockOnEnd ? <Lock size={12} aria-hidden /> : <TimerReset size={12} aria-hidden />}
+                {lock.lockOnEnd && t.lockOnEnd}
               </button>
             </>
           )}
@@ -580,24 +584,25 @@ export function RemoteViewerSessionControls({
             <button
               data-gpv="remote-viewer-hangul"
               title={t.hangulToggleTitle}
+              aria-label={t.hangulToggle}
               // 포커스를 canvas 에 둔다 — 버튼이 가져가면 canvas blur 가 눌린 키를 전부 떼고, 다음 타자가 원격으로 안 간다
               onMouseDown={(e) => e.preventDefault()}
               onClick={onToggleHangul}
               className={remoteViewerToolBtnCls}
             >
               <Languages size={12} aria-hidden />
-              {t.hangulToggle}
             </button>
           )}
           <button
             data-gpv="remote-viewer-pause"
             aria-pressed={userPaused}
             title={userPaused ? t.resumeTitle : t.pauseTitle}
+            aria-label={userPaused ? t.resume : t.pause}
             onClick={onTogglePause}
             className={userPaused ? `${remoteViewerToolBtnBaseCls} bg-accent/15 text-accent hover:bg-accent/25` : remoteViewerToolBtnCls}
           >
             {userPaused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
-            {userPaused ? t.resume : t.pause}
+            {userPaused && t.resume}
           </button>
         </>
       )}

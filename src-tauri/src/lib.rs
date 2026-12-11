@@ -1829,6 +1829,7 @@ pub fn run() {
             db::db_disconnect,
             db::db_databases,
             db::db_tables,
+            db::db_table_counts,
             db::db_query,
             db::db_table_meta,
             db::db_explain,

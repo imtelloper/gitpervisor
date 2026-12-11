@@ -346,6 +346,36 @@ pub async fn db_tables(
     }
 }
 
+/// 사이드바 테이블 옆에 붙는 행 수 — 키는 db_tables 가 돌려준 이름 그대로. 뷰·Redis 키는 빠진다(셀 수 없거나 비싸다).
+/// SQLite 말고는 통계 값이라 COUNT(*) 를 테이블마다 돌지 않는다(큰 DB 에서 트리를 펼칠 때마다 전체 스캔이 된다).
+#[tauri::command]
+pub async fn db_table_counts(
+    state: State<'_, DbState>,
+    id: String,
+    database: String,
+) -> Result<HashMap<String, i64>, IpcError> {
+    match client_of(&state, &id)? {
+        DbClient::Mongo(c) => {
+            let db = c.database(&database);
+            let names = db
+                .list_collection_names()
+                .await
+                .map_err(|e| err(crate::i18n::text_db::db_list_collections_failed(e)))?;
+            let mut out = HashMap::new();
+            for n in names {
+                // 뷰·시계열 컬렉션은 estimatedDocumentCount 가 실패한다 — 그 칸만 숫자 없이 둔다.
+                if let Ok(cnt) = db.collection::<Document>(&n).estimated_document_count().await {
+                    out.insert(n, cnt as i64);
+                }
+            }
+            Ok(out)
+        }
+        DbClient::Mssql(c) => mssql_table_counts(&c, &database).await,
+        DbClient::Sql(pool, engine) => sql_table_counts(&pool, engine, &database).await,
+        DbClient::Redis(_) => Ok(HashMap::new()),
+    }
+}
+
 #[tauri::command]
 pub async fn db_query(
     state: State<'_, DbState>,
@@ -666,6 +696,26 @@ async fn mssql_tables(
     Ok(rows
         .iter()
         .filter_map(|r| r.try_get::<&str, _>(0).ok().flatten().map(str::to_string))
+        .collect())
+}
+
+async fn mssql_table_counts(
+    arc: &Arc<tokio::sync::Mutex<MssqlClient>>,
+    database: &str,
+) -> Result<HashMap<String, i64>, IpcError> {
+    // sys.partitions 의 힙(0)·클러스터드(1) 행 수 — SSMS 의 "행 수" 속성과 같은 출처, 테이블 스캔 없이 바로 나온다.
+    let d = database.replace(']', "]]");
+    let q = format!(
+        "SELECT s.name + '.' + t.name, CAST(SUM(p.rows) AS BIGINT) FROM [{d}].sys.tables t \
+         JOIN [{d}].sys.schemas s ON s.schema_id = t.schema_id \
+         JOIN [{d}].sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1) \
+         GROUP BY s.name, t.name"
+    );
+    let mut client = arc.lock().await;
+    let rows = run_rows(&mut client, &q).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| Some((gstr(r, 0), r.try_get::<i64, _>(1).ok().flatten()?)))
         .collect())
 }
 
@@ -1443,6 +1493,55 @@ async fn sql_tables(
     Ok(rows
         .iter()
         .filter_map(|r| r.try_get::<String, _>(0).ok())
+        .collect())
+}
+
+async fn sql_table_counts(
+    pool: &sqlx::AnyPool,
+    engine: DbEngine,
+    database: &str,
+) -> Result<HashMap<String, i64>, IpcError> {
+    let rows = match engine {
+        // n_live_tup 은 통계 수집기 값(커밋마다 갱신) — reltuples 는 ANALYZE 전엔 -1 이라 안 쓴다.
+        DbEngine::Postgres => sqlx::query(
+            "SELECT (schemaname || '.' || relname)::text, n_live_tup::bigint FROM pg_stat_user_tables",
+        )
+        .fetch_all(pool)
+        .await,
+        // InnoDB 의 table_rows 는 추정치다(정확한 수는 COUNT(*) 뿐).
+        DbEngine::Mysql => sqlx::query(
+            "SELECT table_name, CAST(table_rows AS SIGNED) FROM information_schema.tables \
+             WHERE table_schema = ? AND table_type = 'BASE TABLE'",
+        )
+        .bind(database)
+        .fetch_all(pool)
+        .await,
+        DbEngine::Sqlite => {
+            // SQLite 는 통계가 없다 — 로컬 파일이라 테이블마다 COUNT(*) 를 센다.
+            let names = sqlx::query(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| err(crate::i18n::text_db::db_list_tables_failed(e)))?;
+            let mut out = HashMap::new();
+            for n in names.iter().filter_map(|r| r.try_get::<String, _>(0).ok()) {
+                let q = format!("SELECT COUNT(*) FROM \"{}\"", n.replace('"', "\"\""));
+                let cnt: i64 = sqlx::query(&q)
+                    .fetch_one(pool)
+                    .await
+                    .and_then(|r| r.try_get(0))
+                    .map_err(|e| err(crate::i18n::text_db::db_list_tables_failed(e)))?;
+                out.insert(n, cnt);
+            }
+            return Ok(out);
+        }
+        _ => return Err(err(crate::i18n::text_db::db_internal_error())),
+    }
+    .map_err(|e| err(crate::i18n::text_db::db_list_tables_failed(e)))?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<Option<i64>, _>(1).ok()??)))
         .collect())
 }
 

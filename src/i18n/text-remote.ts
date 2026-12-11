@@ -854,6 +854,7 @@ const ko = {
       }
     },
     appRttTitle: (rttMs: number) => `원격 PC 앱까지의 응답 왕복: ${fmtInt(rttMs)}ms`,
+    statsToggleTitle: "누르면 fps · 전송량 · 화질 단 같은 자세한 수치를 펼치거나 접습니다",
     linkUnstable: "연결 불안정",
     linkUnstableTitle:
       "원격 PC에서 2.5초 넘게 아무 응답이 없습니다. 연결은 끊지 않고 기다립니다 — 망이 돌아오면 이 표시가 사라지고, 30초 동안 응답이 없으면 연결이 끊깁니다.",
@@ -1188,6 +1189,7 @@ export const remoteText = defineText(ko, {
         }
       },
       appRttTitle: (rttMs) => `Round trip to the app on the remote PC: ${fmtInt(rttMs)} ms`,
+      statsToggleTitle: "Click to show or hide detailed figures such as fps, bitrate and quality step",
       linkUnstable: "Unstable connection",
       linkUnstableTitle:
         "Nothing has come from the remote PC for over 2.5 s. The connection is kept while waiting — this goes away when the network comes back, and the connection ends after 30 s without a reply.",

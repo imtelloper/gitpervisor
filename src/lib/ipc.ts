@@ -3001,6 +3001,9 @@ export const ipc = {
     callMutating<string[]>("db_databases", { id }, 60_000),
   dbTables: (id: string, database: string) =>
     callMutating<string[]>("db_tables", { id, database }, 60_000),
+  // 테이블별 행 수(통계 값, 뷰·Redis 키는 빠진다). 조회만 — 큰 DB 는 느려 재시도하지 않는다.
+  dbTableCounts: (id: string, database: string) =>
+    call<Record<string, number>>("db_table_counts", { id, database }, { timeoutMs: 60_000, attempts: 1 }),
   dbQuery: (id: string, database: string, query: string, limit: number) =>
     callMutating<DbResult>("db_query", { id, database, query, limit }, 120_000),
   dbTableMeta: (id: string, database: string, table: string) =>
