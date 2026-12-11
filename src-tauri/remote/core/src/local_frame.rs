@@ -780,7 +780,7 @@ mod tests {
             assert_eq!(decode_local_json_body::<LogonLeaseRequest>(expected.as_bytes()), Ok(message));
         }
         let replies: [(LogonLeaseReply, &str); 4] = [
-            (LogonLeaseReply::Granted { lock_on_session_end: true, lock_if_no_session_within_ms: Some(120_000) }, r#"{"type":"Granted","lockOnSessionEnd":true,"lockIfNoSessionWithinMs":120000}"#),
+            (LogonLeaseReply::Granted { lock_on_session_end: true, lock_if_no_session_within_ms: Some(20_000) }, r#"{"type":"Granted","lockOnSessionEnd":true,"lockIfNoSessionWithinMs":20000}"#),
             (LogonLeaseReply::Granted { lock_on_session_end: false, lock_if_no_session_within_ms: None }, r#"{"type":"Granted","lockOnSessionEnd":false}"#),
             (
                 LogonLeaseReply::Status { endpoint_id: Some("EP".into()), relay_urls_hash: None, logon_peers: vec![], app_version: "0.24.0".into(), receiving: false },

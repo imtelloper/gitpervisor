@@ -202,7 +202,7 @@ BA 줄이 없어 승격 단계가 관찰 · 이름 바꾸기에 `SeBackupPrivile
   인계 성패는 net 의 세션 끝 알림(`SessionChanged`)으로 가른다 — net 은 끝을 판정한 즉시(도우미 잠금 확인 · 연결 끝맺음 전에) 알린다
   (0.95.13 실기 2b: 정리 뒤에 알려 뷰어가 0.46초 먼저 떠난 인계가 성공으로 남았다). **한계**: 뷰어 프로세스가 강제 종료되면(QUIC 종료 신호
   없음) net 은 유휴 시간 초과 전까지 끝을 모른다 — 그 사이 임대가 오면 `handoverSucceeded` 로 남는다(0.95.13 실기 2a). 보안은 임대의 잠금
-  깃발(GUI 의 120초 잠금)이 받친다.
+  깃발(GUI 의 20초 잠금)이 받친다.
 - 같은 사건을 Windows 이벤트 로그(Application)에도 한 줄 — 관리자가 앱 없이도 본다.
 - GUI의 접속 기록 화면은 사용자 `audit.log`와 서비스 `audit.log`를 시각순으로 합쳐 보인다(서비스 몫은 "로그인 화면" 표시). 다음 GUI 실행 때의
   부재 중 요약(본 설계서 §5.4)에 서비스 몫이 들어간다. 사용자는 서비스 기록을 못 지운다(읽기만).
@@ -352,7 +352,7 @@ Win10 · 11에서도 그 정책을 켠 PC는 같다). 잡에 `BREAKAWAY_OK`를 �
 - **콘솔 ID 모름**(전환 중): 뷰어 세션 · 인계 대기가 있으면 위 표의 "콘솔 모름"으로 기다린다. 끝낼 때 잠글 대상을 몰라 원격이 푼 데스크톱이 잠기지
   않고 남기 때문이다(0.95.9 실기 — 아래 §4.5 (5)). 이어 갈 세션도 잠글 책임도 없으면 지금처럼 쉼으로 간다.
 - **임대 요청이 인계 대기보다 먼저 오면**: "받음" + 뷰어 세션 + 콘솔 = 주인 · 풀림인 판정에 GUI의 `Acquire`가 이미 와 있으면 인계 대기를 거치지 않아도
-  인계로 본다 — `Granted { lockOnSessionEnd: true, lockIfNoSessionWithinMs: 120000 }`. 잠금 깃발 없는 임대로 원격이 푼 데스크톱을 넘기지 않는다.
+  인계로 본다 — `Granted { lockOnSessionEnd: true, lockIfNoSessionWithinMs: 20000 }`. 잠금 깃발 없는 임대로 원격이 푼 데스크톱을 넘기지 않는다.
 - **PRESHUTDOWN**(로그온 화면에서 원격이 [다시 시작]을 누른 경우 포함): 진행 중 세션에 `Bye { hostShutdown }` → 정리. 정지 처리 중에는 `SERVICE_STOP_PENDING`과
   대기 힌트를 보고한다.
 - net이 하나뿐인 것은 잡과 상태 기계가 보장한다. 재시작은 `remote_host_link.rs:host_net_restart_allowed`와 같은 빠른 실패 제한을 둔다. **시작할 때 이전
@@ -391,8 +391,8 @@ Win10 · 11에서도 그 정책을 켠 PC는 같다). 잡에 `BREAKAWAY_OK`를 �
 | 4 | 서비스 net이 `HelloAck.notices`에 `logonScreen` → 뷰어는 "이 PC에 로그인한 사용자가 없습니다 — 로그인하면 잠시 끊겼다가 다시 이어집니다"를 보이고 파일 · 클립보드 UI를 숨긴다 |
 | 5 | 원격이 암호를 친다(필요하면 툴바 Ctrl+Alt+Del). 입력 데스크톱이 Default로 넘어가면 도우미는 영상 보류 · 입력 버림(§4.2) → `WTS_SESSION_LOGON` · 콘솔 사용자 = 주인 → 서비스가 주인 확인 이벤트를 켜고 **인계 대기**(`handover.json`에 콘솔 세션 · 기한을 적는다) → 뷰어가 바탕화면을 본다 |
 | 6 | 서비스가 **이 경우에만**(인계 대기에 들어갈 때 뷰어 세션이 있었음) 주인 세션에 앱을 띄운다: `WTSQueryUserToken` → `CreateEnvironmentBlock` → `CreateProcessAsUserW("<설치 폴더>\gitpervisor.exe")`, 잡 밖 · 사용자 환경. 이미 떠 있으면 single-instance가 창만 앞으로 온다(§9-Q3) |
-| 7 | GUI `start_if_enabled` → 임대 요청 → 서비스가 `Bye { hostHandover }` · net 정지 · 도우미 정리(**잠그지 않는다** — 아래 잠금 규칙) · `Granted { lockOnSessionEnd: true, lockIfNoSessionWithinMs: 120000 }` → `handover.json` 지움 → 사용자 net 기동 |
-| 8 | 뷰어 자동 재접속 → 사용자 net: 그 기기는 `auto_approve` → `AutoGranted`(`host.rs:HostPolicy::on_hello`). GUI는 이 첫 세션에 "끝나면 잠금"을 켠다(기존 `NetToAgentMessage::LockOnEnd` — 지금은 뷰어가 켜는 것을 GUI 요청으로도 켜게 하는 제어 요청 하나를 더한다). 120초 안에 세션이 안 서면 GUI가 `LockWorkStation`(사용자 프로세스라 된다) |
+| 7 | GUI `start_if_enabled` → 임대 요청 → 서비스가 `Bye { hostHandover }` · net 정지 · 도우미 정리(**잠그지 않는다** — 아래 잠금 규칙) · `Granted { lockOnSessionEnd: true, lockIfNoSessionWithinMs: 20000 }` → `handover.json` 지움 → 사용자 net 기동 |
+| 8 | 뷰어 자동 재접속 → 사용자 net: 그 기기는 `auto_approve` → `AutoGranted`(`host.rs:HostPolicy::on_hello`). GUI는 이 첫 세션에 "끝나면 잠금"을 켠다(기존 `NetToAgentMessage::LockOnEnd` — 지금은 뷰어가 켜는 것을 GUI 요청으로도 켜게 하는 제어 요청 하나를 더한다). 사용자 net 이 뜬 뒤 20초 안에 세션이 안 서면 GUI가 `LockWorkStation`(사용자 프로세스라 된다) |
 | 9 | 인계가 실패하면(120초 안에 임대 없음 · 앱이 안 뜸 · 사용자 받기 꺼짐 · 승격 토큰이라 사용자 net이 거부 — §6 Server) 서비스가 `Bye { hostHandover }`로 끝내고 **콘솔을 잠근 뒤** 쉼 |
 
 **잠금 규칙(검토 H2 · I6)** — 지금 `session_guard.rs:end_session`은 `unattended || lock_on_end`면 끝나는 이유와 상관없이 잠근다(394행 `session_teardown_steps`).
@@ -400,7 +400,7 @@ Win10 · 11에서도 그 정책을 켠 PC는 같다). 잡에 `BREAKAWAY_OK`를 �
 
 | 끝나는 사유 | 잠금 |
 |---|---|
-| `hostHandover`이고 서비스가 `Granted`를 낸 뒤(인계 성공) | **안 잠근다** — 사용자 net이 이어받고, 그쪽이 "다음 세션 끝나면 잠금" + "120초 안 세션 없으면 잠금"을 맡는다 |
+| `hostHandover`이고 서비스가 `Granted`를 낸 뒤(인계 성공) | **안 잠근다** — 사용자 net이 이어받고, 그쪽이 "다음 세션 끝나면 잠금" + "net 이 뜬 뒤 20초 안 세션 없으면 잠금"을 맡는다 |
 | 그 밖 전부(뷰어 끊김 · 인계 실패 · 서비스 정지 · net 죽음 · `consoleUserChanged`) | 콘솔에 **풀린 사용자 세션이 있으면** 잠근다. 사용자 없는 로그온 화면이면 할 일이 없다 |
 
 - `consoleUserChanged`도 잠근다 — **검토(I6)와 다르다.** 검토는 `HostHandover`와 함께 잠금에서 빼자고 했다. 그러나 다른 계정의 로그온은 원격이 그
@@ -460,7 +460,7 @@ LOCK 사이 최대 1초는 "주인 · 풀림"으로 보이므로 상태 기계�
   이제는: None은 "콘솔 모름"으로 기다리고(§4.3) → 새 콘솔이 주인 세션이면(**잠김 포함** — 다시 붙은 세션은 풀리기 전 0.07~0.14초 "주인 · 잠김"으로
   보인다, 0.95.10 실기 3/3. 그 판은 풀림만 받아 옛 분기로 떨어져 세션을 끝냈고, 이어진 인계가 그 끝을 만나 실패로 처리돼 세션을 다시 끊었다) 이어 가다가 풀리면 같은 번호의 로그온과 같은 인계 대기로 간다(`handover.json` · 앱
   띄우기 — GUI가 이미 그 세션에 떠 있으면 single-instance가 창만 앞으로 올린다) → GUI가 3초 감시로 세션이 다시 활성이 된 것을 보고 임대를 되찾으면
-  (`remote_host_link.rs:follow_logon_lease_session`) 서비스가 인계 성공으로 `Granted { lockOnSessionEnd: true, lockIfNoSessionWithinMs: 120000 }` →
+  (`remote_host_link.rs:follow_logon_lease_session`) 서비스가 인계 성공으로 `Granted { lockOnSessionEnd: true, lockIfNoSessionWithinMs: 20000 }` →
   뷰어는 `hostHandover`로 자동 재접속한다. GUI의 요청이 인계 대기보다 먼저 와도 같다(§4.3). 새 콘솔이 **다른 사용자**면 지금대로 `consoleUserChanged`
   + 잠금 — 원격이 남의 자격 증명으로 로그온했을 수 있다. 판정 표: `logon_service_decision.rs:reconnecting_the_owners_disconnected_session_hands_over` ·
   `console_unknown_past_the_grace_ends_the_session_and_locks_once_known` · `console_unknown_then_another_users_session_ends_and_locks`.
@@ -468,7 +468,7 @@ LOCK 사이 최대 1초는 "주인 · 풀림"으로 보이므로 상태 기계�
   0.3~0.4초 뒤 그 세션과 함께 끝나 net 이 `captureFailed`로 세션을 끝냈고(뷰어는 이 사유로 다시 붙지 않는다) 서비스는 인계 실패로 잠갔다(3/3).
   이제는: 인계 대기에 드는 판정에서 도우미의 세션(관찰 `logon_agent_session` — 도우미가 끝나도 그 뷰어 세션 동안 남는다)이 인계 대기의 콘솔과 다르면
   곧바로 `Bye { hostHandover }`로 뷰어를 넘기고 net을 내린 채 **뷰어를 넘긴 인계 대기**(`HandoverPending.viewer_released`)로 남는다. 거기서 임대
-  요청 → 인계 성공 `Granted { lockOnSessionEnd: true, lockIfNoSessionWithinMs: 120000 }`(넘길 세션 · "인계됨"을 받을 도우미가 없어도 잠금 깃발), 기한
+  요청 → 인계 성공 `Granted { lockOnSessionEnd: true, lockIfNoSessionWithinMs: 20000 }`(넘길 세션 · "인계됨"을 받을 도우미가 없어도 잠금 깃발), 기한
   넘김 → 잠금, 다른 사용자 → 끊고 잠금, 로그온 화면 → 다시 받기, 주인이 다시 잠가도 기다림(세션이 있는 인계 대기와 같다), 콘솔 모름에서 돌아오면
   넘기지 않은 것으로 보고 잠근다. 도우미가 끝나기를 기다리지 않는 것은 그사이 뷰어가 스스로 끊기면 그것과 도우미 소멸을 가를 수 없어서다 — 세션이
   살아 있는 인계 대기에서 뷰어가 끊기면 도우미가 어디 있든 지금처럼 곧바로 인계 실패 잠금. net 은 로그온 모드에서 도우미 링크를 잃으면 서비스의
@@ -557,7 +557,7 @@ LOCK 사이 최대 1초는 "주인 · 풀림"으로 보이므로 상태 기계�
 | 회수 대기열 | 파일 추가만 · 형식이 회수 · 끄기뿐 | 심어서 할 수 있는 것은 회수뿐 |
 | 서비스 제어(검토 15/M2) | IU · SU의 `CR` 제거 · 제어 코드 128은 "다시 읽기"만 | — |
 | 다른 사용자가 로그온 | 주인 확인 전 Default 데스크톱은 영상 보류 · 입력 버림(§4.2) · 콘솔 사용자 ≠ 주인이면 끊고 잠금 | — (개정 전의 "첫 화면 몇 장" 틈이 없어졌다) |
-| 인계 실패 · 끊김 · 크래시 | 잠금 규칙 · `handover.json` 복구 · 사용자 쪽 "끝나면 잠금" + 120초 잠금 | 잠금 수단(`WTSDisconnectSession`/`LockWorkStation`)이 SYSTEM에서 실제로 잠그는지 미확인 |
+| 인계 실패 · 끊김 · 크래시 | 잠금 규칙 · `handover.json` 복구 · 사용자 쪽 "끝나면 잠금" + 20초 잠금 | 잠금 수단(`WTSDisconnectSession`/`LockWorkStation`)이 SYSTEM에서 실제로 잠그는지 미확인 |
 | SAS 정책 | 서비스가 직접 `SendSAS`(도우미는 청함 이벤트만) · 원래 값 기록 · 서비스 시작 때 되돌림 | — |
 | 백신 · SmartScreen | 서비스는 켤 때만 등록 · **무서명 그대로 진행(2026-12-09 사용자 결정 Q9)** · VM에서 Defender 반응을 본다(등록 · 시작 · 콘솔 도우미 · 캡쳐) · 막히면 설정 줄과 오류에 안내 문구("백신이 로그아웃 접속 서비스를 막았습니다 — 예외에 추가하거나 끄세요") | **Windows 빌드가 무서명이다**(CLAUDE.md) — 백신이 서비스나 도우미를 격리하면 그 PC에서는 기능이 안 된다 |
 | 표준 사용자 세션의 계정 간 경로(본 설계서 D-7 보안 검토 1(b) — 다른 관리자가 어깨너머 승격으로 띄운 창 · 자격 증명 창에도 입력이 닿음) | — | **2026-12-09 사용자 결정: 그대로 둔다.** 이 기능도 그 경로를 닫지 않는다. 로그온 화면 세션은 주인 확인 전에는 사용자 데스크톱에 입력하지 않으므로(§4.2) 그 경로를 넓히지도 않는다 |
@@ -735,7 +735,7 @@ Server VM은 없다 → Server 항목은 전부 "미실측".
 | **P4 서비스 본체** | `--logon-service`: SCM 디스패처(`ACCEPT_SESSIONCHANGE · STOP · PRESHUTDOWN`) · 정지 처리 · §4.3 상태 기계 · 저장소 검사(§3.2) · 회수 대기열 · net 기동(제한 토큰) · **net 메시지 계속 읽기** · 감사 · 이벤트 로그 · 시작 때 잔재 정리 | 상태 기계 표 전부(사용자 없음/주인 잠김/주인 풀림/타인 × 임대 × 세션 × 기한) · 저장소 SD · 리파스 · 크기 거절 · SDDL 문자열 · 회수 형식 | 서비스 수동 등록 → 로그오프 · 로그온 · 잠금에 따라 net 소켓이 열고 닫힘 · net 특권 확인 — **실기(부록 D-9)**: 로그오프 화면에서 받음 · 로그온 뒤 쉼 통과(0.95.7 · 0.95.8), 재부팅 뒤 서비스 5초 통과. 0.95.6에서 저장소 DACL에 SY 없음 → 3674a3a. net 특권 통과(0.95.6 · 저장소 ACL 우회 상태: LOCAL SERVICE · 무결성 High · 특권 SeChangeNotify 하나 · 세션 0) |
 | **P5 콘솔 도우미 + 등록 · 정지 훅** | `--logon-child` 시작 조건 · 파이프 stdio · 주인 확인 · 인계됨 이벤트 · **Winlogon 한정 규칙** · **직접 SYSTEM 캡쳐 경로** · 주입 데스크톱 따라가기 · SAS · **잠금 규칙과 예외** · 서비스의 도우미 핸들 수명. 함께: 승격 단계 `--gpv-remote-logon-access`(주인 토큰 · 한 번 읽기 · 확인 창 · 저장소 SD · `CreateServiceW` · SD에서 `CR` 제거) · NSIS PREINSTALL · PREUNINSTALL(검토 계획 — 정지 · 제거 훅은 VM 서비스 등록과 같이) | 인자 거절 · 시작 조건 순수 함수 · `session_guard` 잠금 예외(인계 성공만 안 잠금 · `LockOnEnd{false}` 무시) · Winlogon 한정 판정 순수 함수 · 훅 소스 단언(옛 exe를 부르지 않음 · `$SYSDIR\sc.exe`) | 로그오프 화면 · 재부팅 직후 · ARSO에서 보이고 로그온 · Ctrl+Alt+Del · 세션 중 net kill → 눌린 Shift 해제 · 타인 로그온 → 한 장도 안 나감 · 끊김 → 잠김 · UAC 1회로 켜기 · 끄기 · 일반 사용자가 저장소를 못 읽음 · 업데이트 정지 훅 — **실기(부록 D-9)**: 로그오프 화면 · 재부팅 직후 · 원격 로그온 · 세션 끝 잠금(`LockWorkStation`) · 꺼진 모니터(0.95.8 3/3) · 업데이트 정지 · 복귀 훅 통과. 0.95.6 한 잡 두 세션 → 3674a3a, 0.95.7 꺼진 모니터 `captureFailed` → dce06c1. ARSO · Ctrl+Alt+Del · net kill 뒤 Shift 해제 · 타인 로그온 · 일반 사용자 저장소 읽기 거부는 기록 없음(미실측) |
 | **P6 임대 · GUI** | `remote_host_link.rs`: 락 밖 임대 · "시작 중" 상태 · 스냅숏 · 내리는 변경 전파 · 회수 대기열 쓰기 · `Status` 어긋남 · 기기별 스위치 · i18n · `Win32_System_Pipes` | 임대 응답 해석 순수 함수 · `cargo test --lib` · `user_facing_korean_lives_in_i18n_modules` · e2e 66 | 앱 켜기/끄기에 따라 쉼/받음 · 기기 삭제가 즉시 사본에서 빠짐 · 서비스 정지 중 삭제 → 다음 받기 전에 반영 · 키를 바꾸면 사본 삭제 — **실기(부록 D-9)**: 앱 켜기 → 서비스 쉼 · 앱 끄기 → 받음, GUI 재시작 3회에 사본 유지(0.95.8) 통과. 0.95.7 빈 키로 사본 삭제 → dce06c1. 기기 삭제 즉시 반영 · 서비스 정지 중 삭제 · 키를 바꾸면 사본 삭제는 미실측 |
-| **P7 인계 · 자동 재접속** | 인계 대기 · `handover.json` · GUI 기동 · 세션 종료 통지 처리 · 뷰어 자동 재접속 정책(TS 순수 함수 — `hostHandover` · 같은 주소 · Busy 재시도) · 로그온 화면 · 넘겨받는 중 알림 UI · 120초 잠금 | `tests/remote/check-remote-frontend.mjs`에 재접속 정책 · e2e 74에 "`hostHandover` → 자동 재접속, 그 밖 사유 → 버튼만"(로컬 테스트 릴레이 · 가짜 도우미) | 시나리오 (1)~(6) · 인계 공백 시간 · 인계 실패 → 잠김 · 서비스 강제 종료 뒤 재시작 → 잠김 — **실기(부록 D-9)**: 시나리오 (1) 통과(첫 키프레임 712ms · 인계 뒤 재접속 약 30초 — 목표 10초보다 길다), 인계 실패 → 120초 잠금 통과, (2) 재부팅 직후 통과. 서비스 강제 종료 뒤 재시작 → 잠김 · (3) ARSO · (5) RDP/FUS · (6) 다른 사용자는 미실측 |
+| **P7 인계 · 자동 재접속** | 인계 대기 · `handover.json` · GUI 기동 · 세션 종료 통지 처리 · 뷰어 자동 재접속 정책(TS 순수 함수 — `hostHandover` · 같은 주소 · Busy 재시도) · 로그온 화면 · 넘겨받는 중 알림 UI · 인계 뒤 세션 없음 잠금(20초) | `tests/remote/check-remote-frontend.mjs`에 재접속 정책 · e2e 74에 "`hostHandover` → 자동 재접속, 그 밖 사유 → 버튼만"(로컬 테스트 릴레이 · 가짜 도우미) | 시나리오 (1)~(6) · 인계 공백 시간 · 인계 실패 → 잠김 · 서비스 강제 종료 뒤 재시작 → 잠김 — **실기(부록 D-9)**: 시나리오 (1) 통과(첫 키프레임 712ms · 인계 뒤 재접속 약 30초 — 목표 10초보다 길다), 인계 실패 → 120초 잠금 통과, (2) 재부팅 직후 통과. 서비스 강제 종료 뒤 재시작 → 잠김 · (3) ARSO · (5) RDP/FUS · (6) 다른 사용자는 미실측 |
 | **P8 업데이트 마무리** | POSTINSTALL refresh · 다음 앱 시작 때의 DISABLED 복구 안내 | 훅 소스 단언 | 서비스가 켜진 VM에서 조용한 업데이트 · passive 업데이트 · 제거 · 설치 강제 실패 뒤 다음 앱 시작의 안내 — **실기(부록 D-9)**: 서비스가 켜진 VM에서 업데이트 설치의 정지 · 복귀 통과(0.95.8). 시작 알림(P8 구현 2026-12-10) · 설치 강제 실패 뒤 안내 · 제거는 미실측 |
 | **P9 RDP · FUS** | §4.5 (5) · §9-Q12 결정 반영 | 세션 자리 판정 순수 함수(`only_a_disconnected_non_console_session_parks_the_lease`) · 서비스 판정(`a_released_lease_never_shows_another_users_console`) | 빠른 사용자 전환 · RDP(가능한 VM에서) — 구현 2026-12-10(§4.5 (5)), 실기 미실측 |
 | **P10 문서** | 본 설계서 부록 D-9 · `DOCS/TROUBLESHOOTING.md`(로그온 화면에 안 붙음 → 서비스 상태 · `audit.log` · 이벤트 로그 · 방화벽 · 프록시) | — | — |
@@ -775,7 +775,7 @@ L 단계의 자동 테스트는 이 개발기(Windows)의 `cargo test`로 도는
 | Q9 | 무서명 빌드에서 SYSTEM 서비스를 내보내는 것(본 설계서 §13-Q3) | 수용 / 서명 확보 뒤에만 / 이 기능 보류 | **결정됨(2026-12-09): 무서명 그대로 진행** — 켤 때만 등록 · VM에서 Defender 반응 확인 · 막히면 안내 문구(§6) |
 | (참고) | 본 설계서 D-7 보안 검토 1(b) — 표준 사용자 세션의 계정 간 경로 | 그대로 둠 / 막음 | **결정됨(2026-12-09): 그대로 둔다**(§6) |
 | Q10 | D-6 예약 작업을 이 서비스로 합치기 | 이번에 / 나중에(M2) / 안 함 | 나중에 |
-| Q11 | 인계 대기 기한 | 120초 / 다른 값 | 120초 — P0 11 · P7에서 재고 다시 정한다 |
+| Q11 | 인계 대기 기한 | 120초 / 다른 값 | 120초 — P0 11 · P7에서 재고 다시 정한다. **2026-12-11**: 인계 대기(서비스가 사용자 앱의 임대를 기다리는 기한)는 120초 그대로, 인계 성공 뒤 GUI 의 "세션 없으면 잠금"(`lockIfNoSessionWithinMs`)만 20초로 가른다 — 그 시계는 사용자 net 이 뜬 뒤에 시작해 남은 것은 뷰어 재시도뿐이고(실측 인계 공백 VM 3.5~5.5초 · 실물 PC 약 4초), 120초면 뷰어가 인계 중에 사라졌을 때 풀린 데스크톱이 2분 남는다(`LOGON_HANDOVER_RECONNECT_LOCK_MS`) |
 | Q12 | 주인 GUI가 **콘솔이 아닌 세션**(빠른 사용자 전환으로 끊긴 세션 · RDP)에 있을 때 임대 | 끊긴 세션이면 놓음 · 활성 RDP면 쥠 / 콘솔이 아니면 늘 놓음 / 늘 쥠(지금 동작) | 끊긴 세션이면 놓음 · 활성 RDP면 쥠 — 끊긴 세션의 net은 빈 화면만 보내므로 콘솔 로그온 화면을 서비스가 받는 편이 낫다. **2026-12-10 결정: 추천안**(사용자 확인 전 기본값 — P9 구현, 동작은 §4.5 (5)) |
 | Q13 | 로그온 화면 상한 | 기기당 시간당 6세션 · 사용자 데스크톱에 못 닿은 채 15분이면 끝 / 다른 값 / 없음 | 6 · 15분 |
 | Q14 | `consoleUserChanged`(다른 계정 로그온 · 콘솔 세션 바뀜)로 끝날 때 잠글까 | 풀린 사용자 세션이 있으면 잠금 / 잠그지 않음(검토 I6 제안) | 잠금 — 원격이 그 계정 암호로 로그온했을 수 있다. 앞에 사람이 있었다면 암호를 한 번 더 치는 것이 대가 |
@@ -812,7 +812,7 @@ root에서 사용자 세션을 잠그는 수단 · 백그라운드 항목 알림
 | I7 PREINSTALL에서 옛 exe에 새 인자 | `installer-hooks.nsh`의 PREINSTALL이 파일 교체 전임 확인 | 레지스트리 존재 확인 + `$SYSDIR\sc.exe` + 상태 폴링 | — |
 | I8 강제 종료가 크래시로 잡혀 실패 동작이 옛 exe 재시작 | 동의 | 정지 전 시작 유형 DISABLED · 실패 동작 끔, POSTINSTALL refresh와 다음 앱 시작 때 되돌림 | — |
 | H1 + 14 Winlogon 한정 | D-7 실측(LockApp은 Default) 확인 | 기본 데스크톱은 서비스의 주인 확인 이벤트 뒤에만 · 그 전 영상 보류 · 입력 버림 · "넘겨받는 중" 알림 | 7 |
-| H2 인계 실패 · 끊김 · 크래시에 풀린 콘솔 | 기존 `NetToAgentMessage::LockOnEnd` 확인 | 잠금 규칙 표 · `Granted{lockOnSessionEnd, lockIfNoSessionWithinMs}` · GUI 120초 잠금 · `handover.json` 복구 | 8 |
+| H2 인계 실패 · 끊김 · 크래시에 풀린 콘솔 | 기존 `NetToAgentMessage::LockOnEnd` 확인 | 잠금 규칙 표 · `Granted{lockOnSessionEnd, lockIfNoSessionWithinMs}` · GUI 20초 잠금 · `handover.json` 복구 | 8 |
 | H3 회수 · 키 교체 전파 | 동의 | 매 `Acquire` 스냅숏 교집합 · `endpointId` 다르면 끄고 사본 삭제 · 회수 대기열(추가만 · 회수 형식만) · 자동 재접속은 `hostHandover` + 같은 주소만 | — |
 | 9 ARSO | 앱 자동 시작 등록 없음 확인(grep) | Q5 기본 → 받음 · 상태 기계 둘째 줄 | 11 |
 | 11 `lpDesktop` NULL → 0xC0000142 | 동의(추론) — P0 2에서는 NULL도 떴다(재현 안 됨) | `""`(문서화된 쪽) | 2 |

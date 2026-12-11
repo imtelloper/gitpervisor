@@ -419,8 +419,8 @@ mod tests {
     #[test]
     fn granted_carries_the_handover_locks_and_anything_else_is_out_of_step() {
         assert_eq!(
-            logon_lease_grant(&LogonLeaseReply::Granted { lock_on_session_end: true, lock_if_no_session_within_ms: Some(120_000) }),
-            Some(LogonLeaseGrant { lock_next_session_on_end: true, lock_if_no_session_within: Some(Duration::from_secs(120)) })
+            logon_lease_grant(&LogonLeaseReply::Granted { lock_on_session_end: true, lock_if_no_session_within_ms: Some(20_000) }),
+            Some(LogonLeaseGrant { lock_next_session_on_end: true, lock_if_no_session_within: Some(Duration::from_secs(20)) })
         );
         assert_eq!(
             logon_lease_grant(&LogonLeaseReply::Granted { lock_on_session_end: false, lock_if_no_session_within_ms: None }),
