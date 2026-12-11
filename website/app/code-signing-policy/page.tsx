@@ -77,6 +77,13 @@ export default function CodeSigningPolicy() {
           produced and signed, who is allowed to approve a signature, and how you
           can verify a download yourself without trusting this page.
         </p>
+        <p className="mt-4 text-[15px] leading-relaxed text-muted">
+          Windows signing is not active yet; the project is applying to the
+          SignPath Foundation (see <Link href="#status">Current status</Link>).
+          If approved, Windows installers will be signed under this arrangement: Free
+          code signing provided by <Link href="https://signpath.io">SignPath.io</Link>,
+          certificate by <Link href="https://signpath.org">SignPath Foundation</Link>
+        </p>
 
         <div className="mt-10 space-y-12">
           <Section id="scope" title="What gets signed">
@@ -148,7 +155,9 @@ export default function CodeSigningPolicy() {
               <Link href={`https://github.com/${MAINTAINER}`}>{MAINTAINER}</Link>,
               who acts as author, reviewer, and approver. We state this plainly
               rather than implying a separation of duties that does not exist.
-              These controls apply:
+              In SignPath&apos;s terms: <span className="text-ink">Committers and
+              reviewers</span> — {MAINTAINER}; <span className="text-ink">Approvers</span>{" "}
+              — {MAINTAINER}. These controls apply:
             </p>
             <ul className="space-y-2 pl-5">
               <li className="list-disc marker:text-faint">
@@ -173,6 +182,61 @@ export default function CodeSigningPolicy() {
               If additional maintainers join, this page will be updated to
               separate the reviewer and approver roles.
             </p>
+          </Section>
+
+          <Section id="privacy" title="Privacy policy">
+            <p>
+              With the exceptions listed below, this program will not transfer
+              any information to other networked systems unless specifically
+              requested by the user or the person installing or operating it.
+              There is no telemetry, analytics, or crash reporting; crash logs
+              stay in a local log file.
+            </p>
+            <p>The application makes these connections on its own:</p>
+            <ul className="space-y-2 pl-5">
+              <li className="list-disc marker:text-faint">
+                <span className="text-ink">Update check.</span> A request to{" "}
+                <Code>github.com/{REPO}/releases/latest/download/latest.json</Code>{" "}
+                (the version manifest) at startup and periodically. It carries
+                no personal data beyond what any HTTPS request to GitHub
+                exposes. It can be turned off in Settings, and it is skipped in
+                development builds.
+              </li>
+              <li className="list-disc marker:text-faint">
+                <span className="text-ink">Claude usage meter.</span> Only if a
+                Claude Code login is present on the machine, the status bar asks{" "}
+                <Code>api.anthropic.com</Code> for the account&apos;s own usage
+                limits, using that login&apos;s token, every few minutes. Nothing
+                from your repositories or files is sent.
+              </li>
+              <li className="list-disc marker:text-faint">
+                <span className="text-ink">Background git fetch.</span> Runs{" "}
+                <Code>git fetch</Code> against the remotes of repositories you
+                registered, using your own git configuration and credentials. The
+                interval is set in Settings and can be turned off.
+              </li>
+            </ul>
+            <p>These happen only when you turn them on or click them:</p>
+            <ul className="space-y-2 pl-5">
+              <li className="list-disc marker:text-faint">
+                <span className="text-ink">Remote desktop.</span> Connects to the
+                relay server you configure, and only after you enable hosting on
+                a machine or start a viewing session.
+              </li>
+              <li className="list-disc marker:text-faint">
+                <span className="text-ink">Tool and model downloads.</span> Language
+                servers, ffmpeg, a portable Git, coding-agent tools, and local AI
+                models are downloaded from their public release hosts (GitHub,
+                npm, nodejs.org, Hugging Face and similar) only when you start
+                the download or installation yourself — a download or install
+                button, or the first launch of a tool that needs one.
+              </li>
+              <li className="list-disc marker:text-faint">
+                <span className="text-ink">Notifications and HTTP requests.</span>{" "}
+                Slack webhook messages (off by default) and the HTTP client tool
+                send only what you configure or type.
+              </li>
+            </ul>
           </Section>
 
           <Section id="verify" title="Verifying a download">
@@ -229,11 +293,14 @@ export default function CodeSigningPolicy() {
 
           <Section id="status" title="Current status">
             <p>
-              Windows Authenticode signing is being introduced. Releases up to and
-              including <Code>v0.3.5</Code> are unsigned on Windows, which is why
-              SmartScreen and some anti-malware products warn about them or delay
-              the install while they scan. Update signatures have been present on
-              all platforms since the updater shipped and are unaffected.
+              Windows Authenticode signing is not active yet. All releases
+              published so far are unsigned on Windows, which is why SmartScreen
+              and some anti-malware products warn about them or delay the install
+              while they scan. The project is preparing an application to the{" "}
+              <Link href="https://signpath.org">SignPath Foundation</Link> for
+              free code signing; nothing has been approved or signed. Update
+              signatures have been present on all platforms since the updater
+              shipped and are unaffected.
             </p>
             <p>
               This page will state the active signing provider and the first
@@ -243,7 +310,7 @@ export default function CodeSigningPolicy() {
         </div>
 
         <p className="mt-14 border-t border-line pt-6 text-sm text-faint">
-          Last updated 2026-08-04. This policy is versioned with the source; see
+          Last updated 2026-12-11. This policy is versioned with the source; see
           its history in <Link href={GITHUB_URL}>the repository</Link>.
         </p>
       </main>

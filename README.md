@@ -129,7 +129,7 @@ Grab the latest installer for your OS from the [**Releases**](https://github.com
 
 > **Requires `git ≥ 2.35` on your PATH** — the app uses your system git CLI. If git isn't found, Gitpervisor shows a guidance screen on launch instead of failing silently.
 >
-> Installers aren't OS code-signed yet, so on first launch Windows SmartScreen may warn you ("More info → Run anyway"). **Auto-updates, however, are cryptographically signed** (minisign) and verified against a public key pinned in the app before install.
+> Installers aren't OS code-signed yet, so on first launch Windows SmartScreen may warn you ("More info → Run anyway"). **Auto-updates, however, are cryptographically signed** (minisign) and verified against a public key pinned in the app before install. See the [**Code signing policy**](https://gitpervisor.aickyway.com/code-signing-policy) for how releases are built and what the app sends over the network.
 >
 > **macOS:** the app isn't Apple-notarized, so a `.dmg` downloaded in a browser is blocked on first launch (and since macOS 15, right-click → Open no longer gets around it). Install from Terminal instead — `curl` doesn't set the quarantine flag, so the app opens with a plain double-click:
 >

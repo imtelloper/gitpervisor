@@ -30,28 +30,57 @@ Signing, 월 $9.99)은 `DOCS/windows-code-signing.md` 참고. **둘은 택일이
 
 - ✅ **MIT 라이선스** (OSI 승인, 상용 듀얼라이선스 없음)
 - ✅ **공개 저장소** (`imtelloper/gitpervisor`, PUBLIC)
-- ✅ **이미 릴리스된 상태** (v0.3.5까지 공개 — "서명할 형태로 이미 배포 중"이어야 함)
-- ✅ **GitHub 호스티드 러너만 사용** (OSS는 self-hosted 러너 금지)
-- ✅ **번들 서드파티가 전부 OSS** — `resources/tools/`의 `biome.exe`·`ruff.exe` 둘 다 MIT.
-  (독점 바이너리가 하나라도 있으면 즉시 부적격)
+- ✅ **이미 릴리스된 상태** (2026-12-11 기준 v0.25.0, 릴리스 55개 — "서명할 형태로 이미 배포 중"이어야 함)
+- ✅ **GitHub 호스티드 러너만 사용**
+- ✅ **번들 서드파티가 전부 OSS** — `resources/tools/`의 `biome.exe`·`ruff.exe`(MIT), `resources/conpty`(Microsoft Terminal, MIT).
+  `binaries/`의 원격 도우미 둘(`gitpervisor-remote-agent` · `-net`)은 이 저장소의 소스에서 빌드한다.
+  (독점 바이너리가 하나라도 있으면 즉시 부적격 — 번들에 실행 파일을 더할 때마다 이 줄을 고친다)
+- ✅ **코드서명 정책 페이지** — `website/app/code-signing-policy/page.tsx`(2026-08 공개, 2026-12-11 약관 필수 항목 보완: 필수 문장 ·
+  약관 용어의 역할 · 개인정보 절). 푸터 링크 라벨 "Code signing policy", README Download 절에 링크.
+- ✅ **역할 정의** — 1인 프로젝트라 Committers and reviewers · Approvers 모두 `imtelloper`. 정책 페이지에 그렇게 밝혔다.
+- ✅ README에 기능 설명 (약관: "기능이 다운로드 페이지에 설명되어야 함")
 
-### 심사 전에 준비해야 할 것
+### 심사 전에 사용자가 할 것
 
-- ⬜ **코드서명 정책 페이지** — Foundation 약관이 프로젝트 홈페이지 게시를 요구한다.
-  → `website/app/code-signing-policy/page.tsx` 신설 (Phase 1)
-- ⬜ **GitHub 계정 MFA 활성화** — 약관 명시 의무
-- ⬜ **역할 정의** (Author / Reviewer / Approver). 1인 프로젝트면 본인이 전부 겸하되
-  신청서에 그렇게 밝힌다.
-- ⬜ README에 기능 설명 — 있음 ✅ (약관: "기능이 다운로드 페이지에 설명되어야 함")
+- ⬜ **GitHub 계정 2단계 인증 켜기** — 약관 명시 의무(SignPath 계정도)
+- ⬜ **신청서 제출** — https://signpath.org/apply (양식은 브라우저에서만 보인다). 적을 것: 저장소 URL · 홈페이지 ·
+  정책 페이지 URL(`https://gitpervisor.aickyway.com/code-signing-policy`) · 라이선스 MIT · 서명 대상(`*_x64-setup.exe`) · 1인 유지 사실
+
+### 약관에서 걸릴 수 있는 것 (https://signpath.org/terms, 2026-12-11 확인)
+
+| 약관 | 이 프로젝트 | 대응 |
+|---|---|---|
+| 개인정보 문장 "This program will not transfer any information to other networked systems unless specifically requested…" | 사용자가 시키지 않아도 나가는 연결이 셋 있다 — 업데이트 확인(GitHub) · Claude 사용량 표시(`api.anthropic.com`, Claude Code 로그인이 있을 때만) · 백그라운드 `git fetch`(등록한 레포의 원격) | 문장 앞에 "With the exceptions listed below"를 붙이고 정책 페이지에 셋을 열거했다. 심사에서 문제 삼으면: Claude 사용량 표시에 끄는 설정이 없다 — 그것부터 만든다 |
+| "No hacking tools" — "circumvent security measures of their execution environment" | 원격 데스크톱이 SYSTEM 서비스로 UAC 창 · 잠금 화면 · 로그온 화면을 조작한다. 사용자가 UAC로 승인해 켜는 기능이지만 **심사자가 어떻게 볼지는 모른다** | 신청서에 숨기지 않고 적는다(무엇을 · 왜 · 켤 때 UAC와 확인 창이 뜬다는 것) |
+| "Announce system changes" | 서비스 등록 · ProgramData 사본 | 켤 때 UAC + 확인 창(기기 목록 표시)이 있다 — 충족으로 본다 |
+| "Every release needs manual approval for signing" | 최근 릴리스 간격이 며칠이다 | 릴리스마다 웹에서 승인 한 번. 받아들인다 |
 
 ### 솔직한 리스크
 
-> **거절 가능성이 낮지 않다.** 저장소가 2026-06-12 생성(약 2개월), **스타 0개**다.
+> **거절 가능성이 낮지 않다.** 저장소가 2026-06-12 생성(약 6개월), **스타 3개 · 포크 0**이다(2026-12-11).
 > 약관의 "actively maintained"는 충족하지만, Foundation은 **프로젝트의 관련성(relevance)을
-> 주관적으로 심사**한다. 신생·저인지도 프로젝트가 보류되는 사례가 흔하다.
+> 주관적으로 심사**한다. 신생·저인지도 프로젝트가 보류되는 사례가 흔하다. 원격 제어 기능도 변수다(위 표).
 > 심사는 수일~수주 걸린다.
 
-**그래서 Phase 0을 먼저 한다.** 승인 메일을 받은 뒤에 Phase 1~3을 진행한다.
+**그래서 Phase 0을 먼저 한다.** 승인 메일을 받은 뒤에 Phase 3(CI)을 진행한다.
+
+### 나중에 저장소를 비공개로 바꾸면
+
+서명 조건은 신청 때 한 번이 아니라 **계속** 지켜야 한다(OSI 라이선스 · 독점 구성 요소 없음 · 소스에서 검증 가능한 빌드).
+
+- **SignPath**: 비공개 저장소의 빌드는 서명받을 수 없다. 약관은 위반 때 예고 없이 구독을 멈추거나 끝낼 수 있고 인증서를
+  "effective immediately or retroactively" 폐기할 수 있다고 적는다. 소급 폐기되면 **이미 내보낸 서명본까지 "폐기된 서명"**이 되어
+  무서명보다 나쁘게 막힌다. 그래서 비공개로 바꿀 거면 **먼저 SignPath에 알리고 구독을 끝낸 뒤** 바꾼다 — 말없이 바꾸지 않는다.
+  그 뒤 판은 다시 무서명이다. 약관에 "닫으면 알려라"는 문장은 없지만 조건이 계속 조건이라 같은 결과다.
+- **자동 업데이트가 전부 끊긴다**: 설치본에 박힌 주소가 `github.com/imtelloper/gitpervisor/releases/latest/download/latest.json`이다.
+  비공개 저장소의 릴리스 파일은 로그인 없이 못 받는다 → 이미 깔린 모든 판이 조용히 업데이트를 못 받는다. 사이트 다운로드 버튼도
+  같은 이유로 죽는다(`website/lib/github.ts`가 로그인 없이 릴리스 API를 읽는다).
+- **이미 나간 것은 못 거둔다**: MIT로 공개된 판은 계속 MIT다. 누가 받아 둔 소스 · 포크는 공개로 남는다(GitHub: 포크는 떼어져 공개 유지, 스타 · 워처는 지워진다).
+- **CI가 유료가 된다**: 공개 저장소는 표준 러너가 무료다. 비공개 개인 계정(Free)은 월 포함분이 정해져 있고 macOS 러너가 리눅스의 약 10배 단가다 —
+  25분짜리 4잡 릴리스를 한 달에 몇 번 돌리면 넘는다(정확한 한도는 바꿀 때 GitHub 요금 페이지로 다시 확인).
+
+**소스만 닫고 싶을 때의 가장 싼 길**: 이 저장소를 비공개로 뒤집지 말고, **소스를 새 비공개 저장소로 옮기고 이 저장소는 릴리스 전용으로 공개로 둔다.**
+업데이트 주소 · 사이트 · 기존 릴리스가 그대로 산다. 그래도 SignPath 서명은 끝나고(소스가 비공개), CI 비용은 든다.
 
 ---
 
@@ -96,7 +125,7 @@ windows-x86_64-nsis  -> Gitpervisor_0.3.5_x64-setup.exe
 
 ## 4. Phase 1 — 웹사이트 코드서명 정책 페이지
 
-`website/app/code-signing-policy/page.tsx` 신설. 약관 필수 항목:
+**끝남** — `website/app/code-signing-policy/page.tsx`(2026-08 신설, 2026-12-11 보완). 약관 필수 항목:
 
 - 서명 대상 바이너리 목록 (Windows `*_x64-setup.exe`)
 - 빌드·서명 파이프라인 설명 (GitHub Actions → SignPath, 원본 검증)

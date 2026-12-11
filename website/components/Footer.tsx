@@ -43,7 +43,7 @@ export function Footer() {
             href="/code-signing-policy"
             className="text-muted transition hover:text-ink"
           >
-            Code signing
+            Code signing policy
           </NextLink>
         </nav>
       </div>
