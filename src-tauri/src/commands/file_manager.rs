@@ -132,6 +132,7 @@ pub async fn fm_remote_delete(window: Window, remote: FileManagerRemote, paths: 
 }
 
 /// 전송 하나를 끝까지 돌고 요약을 돌려준다. `transfer_id` 는 호출부가 만든 id — 취소 · 충돌 답이 이것으로 가리킨다.
+/// `skip_identical` = 끊긴 전송을 잇는 호출(전송 목록의 [이어서 전송]) — `fm_transfer_execute` 주석.
 #[tauri::command(async)]
 pub async fn fm_transfer_run(
     window: Window,
@@ -140,6 +141,7 @@ pub async fn fm_transfer_run(
     direction: FmTransferDirection,
     items: Vec<FmTransferItem>,
     dest_dir: String,
+    skip_identical: bool,
     on_event: Channel<FmTransferEvent>,
 ) -> Result<FmTransferSummary, IpcError> {
     let label = file_manager_window_guard(&window)?;
@@ -149,7 +151,7 @@ pub async fn fm_transfer_run(
     let emit = |e: FmTransferEvent| {
         let _ = on_event.send(e);
     };
-    let result = fm_transfer_execute(&conn, direction, &items, &dest_dir, emit, &cancel, &mut answers).await;
+    let result = fm_transfer_execute(&conn, direction, &items, &dest_dir, skip_identical, emit, &cancel, &mut answers).await;
     fm::fm_transfer_end(&label, &transfer_id);
     result
 }

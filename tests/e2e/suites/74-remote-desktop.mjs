@@ -23,7 +23,7 @@
 // 시나리오 순서에는 이유가 있다 — 호스트 net 의 정책이 메모리에 남는다:
 //   · 승인 거절 뒤 그 기기는 30초(연속 3회면 10분) 동안 요청하지 못한다 → 거절은 맨 뒤쪽에 한 번만.
 //   · 제어 세션이 끝난 뒤 10분은 권한을 올리는 변경(기기 추가 · 켜기)이 Busy 다 → 기기 추가는 맨 앞, 삭제(내리는 변경)는 뒤.
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -164,13 +164,13 @@ const callIn = (c, cmd, args = {}, options = null) =>
 function fmIn(c, prod, remote, op, args) {
   const wrapper = {
     list: `ipc.fmRemoteList(remote, ${J(args.path)})`,
-    transfer: `ipc.fmTransferRun(${J(args.transferId)}, remote, ${J(args.direction)}, ${J(args.items)}, ${J(args.destDir)}, () => {})`,
+    transfer: `ipc.fmTransferRun(${J(args.transferId)}, remote, ${J(args.direction)}, ${J(args.items)}, ${J(args.destDir)}, ${J(!!args.skipIdentical)}, () => {})`,
   }[op];
   const raw = {
     list: ["fm_remote_list", `{ remote, path: ${J(args.path)} }`],
     transfer: [
       "fm_transfer_run",
-      `{ transferId: ${J(args.transferId)}, remote, direction: ${J(args.direction)}, items: ${J(args.items)}, destDir: ${J(args.destDir)}, onEvent: "__CHANNEL__:" + T.transformCallback(() => {}) }`,
+      `{ transferId: ${J(args.transferId)}, remote, direction: ${J(args.direction)}, items: ${J(args.items)}, destDir: ${J(args.destDir)}, skipIdentical: ${J(!!args.skipIdentical)}, onEvent: "__CHANNEL__:" + T.transformCallback(() => {}) }`,
     ],
   }[op];
   const call = prod
@@ -439,6 +439,52 @@ export async function run({ cdp: main, report: r, fix, port }) {
       `${tag}받기: 호스트 폴더의 파일이 이 PC 폴더에 원본과 같은 바이트로 생기고 .gpv-part 가 남지 않는다`,
       down.ok && down.r.done === 1 && down.r.failed === 0 && !!got && got.equals(fromHost) && partFilesIn(local).length === 0,
       `${down.ok ? J(down.r) : `${down.code} ${down.message}`} · 받은 쪽 ${got ? `${got.length}B` : "없음"} · 남은 part ${J(partFilesIn(local))}`,
+    );
+    // [이어서 전송] — 같은 항목을 skipIdentical 로 다시 돌리면 방금 다 옮긴 파일은 묻지 않고 건너뛴다. 실제 경로(호스트 목록의 크기 ·
+    // 수정 시각, 양쪽의 시각 복원)를 탄다 — 시각이 복원되지 않으면 같은 파일로 못 봐 충돌 질문에서 멈춘다(그때는 취소하고 빨갛다).
+    const resumed = [];
+    for (const [direction, src, destDir] of [["upload", join(local, "to-host.bin"), host], ["download", join(host, "from-host.bin"), local]]) {
+      const transferId = `gpv74-resume-${direction}-${Date.now()}`;
+      const again = await fmIn(fileWindow, prod, remote, "transfer", { transferId, direction, items: [{ path: src, isDir: false }], destDir, skipIdentical: true });
+      if (!again.ok) await callIn(fileWindow, "fm_transfer_cancel", { transferId });
+      resumed.push(again);
+    }
+    r.check(
+      `${tag}이어서 전송: 이미 다 옮긴 파일은 양방향 모두 묻지 않고 건너뛴다(완료 0 · 건너뜀 1) — 파일은 그대로다`,
+      resumed.every((a) => a.ok && a.r.done === 0 && a.r.skipped === 1 && a.r.failed === 0) &&
+        readFileSync(join(host, "to-host.bin")).equals(toHost) && readFileSync(join(local, "from-host.bin")).equals(fromHost),
+      resumed.map((a) => (a.ok ? J(a.r) : `${a.code} ${a.message}`)).join(" · "),
+    );
+    // 중간부터 잇기(remote-file-transfer-design §12 ②) — 받는 쪽에 원본과 **앞부분이 다른 바이트의** 조각을 원본 수정 시각(표식)으로 미리
+    // 둔다. 결과가 "조각 + 원본[조각 길이..]" 이면 정말 조각 뒤부터 갔다는 증거다(처음부터 갔으면 원본 그대로가 된다).
+    const resumeSource = randomBytes(200_000 + Math.floor(Math.random() * 100_000));
+    const planted = randomBytes(80_000);
+    const spliced = Buffer.concat([planted, resumeSource.subarray(planted.length)]);
+    writeFileSync(join(local, "resume-up.bin"), resumeSource);
+    writeFileSync(join(host, "resume-up.bin.gpv-part"), planted);
+    const upMtime = statSync(join(local, "resume-up.bin")).mtime;
+    utimesSync(join(host, "resume-up.bin.gpv-part"), upMtime, upMtime);
+    writeFileSync(join(host, "resume-down.bin"), resumeSource);
+    writeFileSync(join(local, "resume-down.bin.gpv-part"), planted);
+    const downMtime = statSync(join(host, "resume-down.bin")).mtime;
+    utimesSync(join(local, "resume-down.bin.gpv-part"), downMtime, downMtime);
+    const midway = [];
+    for (const [direction, src, destDir] of [["upload", join(local, "resume-up.bin"), host], ["download", join(host, "resume-down.bin"), local]]) {
+      const transferId = `gpv74-resume-mid-${direction}-${Date.now()}`;
+      const sent = await fmIn(fileWindow, prod, remote, "transfer", { transferId, direction, items: [{ path: src, isDir: false }], destDir });
+      if (!sent.ok) await callIn(fileWindow, "fm_transfer_cancel", { transferId });
+      midway.push(sent);
+    }
+    const readIfAny = (p) => (existsSync(p) ? readFileSync(p) : null);
+    const describeSpliced = (b) => (!b ? "없음" : b.equals(spliced) ? "조각+원본의 뒤" : b.equals(resumeSource) ? "처음부터 감(원본 그대로)" : `${b.length}B 다른 내용`);
+    const upSpliced = readIfAny(join(host, "resume-up.bin"));
+    const downSpliced = readIfAny(join(local, "resume-down.bin"));
+    r.check(
+      `${tag}중간부터 잇기: 받는 쪽에 표식(원본 수정 시각)이 찍힌 조각이 있으면 그 뒤부터만 옮긴다 — 양방향 모두 결과가 "조각 + 원본의 뒤"이고 .gpv-part 가 남지 않는다`,
+      midway.every((a) => a.ok && a.r.done === 1 && a.r.failed === 0) &&
+        !!upSpliced && upSpliced.equals(spliced) && !!downSpliced && downSpliced.equals(spliced) &&
+        partFilesIn(host).length === 0 && partFilesIn(local).length === 0,
+      `${midway.map((a) => (a.ok ? J(a.r) : `${a.code} ${a.message}`)).join(" · ")} · 보내기 ${describeSpliced(upSpliced)} · 받기 ${describeSpliced(downSpliced)} · 남은 part ${J([...partFilesIn(host), ...partFilesIn(local)])}`,
     );
   }
 
@@ -905,6 +951,21 @@ export async function run({ cdp: main, report: r, fix, port }) {
       J(typed).slice(0, 420),
     );
 
+    // 툴바 수치(fps · 전송량 · 화질 단)는 접힌 채 시작하고 경로 표시를 누르면 펼쳐진다 — 늘 펼쳐 두면 탭 줄이 가득 찬다(2026-12-11)
+    const statsShown = () => viewer.eval(`!!document.querySelector('[data-gpv="remote-viewer-video-stats"]')`);
+    const statsBefore = await statsShown();
+    await shot(viewer, "06-viewer-control-toolbar.png");
+    await click(viewer, '[data-gpv="remote-viewer-path"]');
+    const statsOpened = await poll(statsShown, (v) => v === true, 20, 250);
+    await shot(viewer, "07-viewer-control-toolbar-stats.png");
+    await click(viewer, '[data-gpv="remote-viewer-path"]');
+    const statsClosed = await poll(statsShown, (v) => v === false, 20, 250);
+    r.check(
+      "툴바 수치는 접힌 채 시작하고, 경로 표시를 누르면 펼쳐지고 다시 누르면 접힌다",
+      statsBefore === false && statsOpened === true && statsClosed === false,
+      `처음=${statsBefore} · 누른 뒤=${statsOpened} · 다시 누른 뒤=${statsClosed}`,
+    );
+
     // 툴바 [한/영] — 키 위치가 아니라 hangulToggle 하나로 간다. 누를 때 포커스를 가져가면 canvas blur 가 키를 떼고 타자가 끊긴다.
     const hangulMouseDownKeepsFocus = await viewer.eval(`(() => { const b = document.querySelector('[data-gpv="remote-viewer-hangul"]'); if (!b) return null;
       const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true }); b.dispatchEvent(ev); return ev.defaultPrevented; })()`);
@@ -1015,6 +1076,16 @@ export async function run({ cdp: main, report: r, fix, port }) {
       `${pictureDetail(pic3)} · ${J(moving3.hashes)}`,
     );
 
+    // 끊기기 전에 이 접속의 파일 창을 다시 열어 둔다 — 아래에서 "끊긴 접속의 전송은 재접속을 기다린다"를 그 창으로 잰다
+    {
+      const before = await docWindowsBefore(main);
+      const reopenedFiles = (await click(viewer, '[data-gpv="remote-viewer-files"]')) ? await newDocWindow(main, before) : null;
+      fileWindow = reopenedFiles ? await connectLabel(reopenedFiles.label, { port }).catch(() => null) : null;
+      const remote = { kind: "remoteDesktop", sessionId: await viewerSessionId() };
+      // 그 창의 fm_remote_open 이 끝나야 스토어에 연결이 선다
+      if (fileWindow && !(await poll(() => fmIn(fileWindow, prod, remote, "list", { path: makeFileDirs().host }), (v) => v.ok, 60, 250)).ok) fileWindow = null;
+    }
+
     // ── 호스트 쪽 [끊기](패널) ──
     await click(main, '[data-gpv="remote-button"]');
     const stopBtn = await poll(() => dom(main, '[data-gpv="remote-session-stop"]'), (v) => !!v, 40, 250);
@@ -1029,8 +1100,30 @@ export async function run({ cdp: main, report: r, fix, port }) {
     r.check("hostHandover 가 아닌 끝(bye:hostStopped)은 자동 재접속 없이 [다시 접속] 버튼만 나온다", !autoAfterStop && !!buttonAfterStop, `자동=${!!autoAfterStop} · 버튼=${!!buttonAfterStop}`);
     const ended3 = await poll(async () => lastSession(), (s) => s?.lines.at(-1)?.marker === "sessionEnd", 40, 250);
     r.check("호스트 쪽 [끊기] → 기록 파일 끝이 releaseAll · sessionEnd(hostStopped)", ended3?.lines.at(-2)?.marker === "releaseAll" && ended3.lines.at(-1).reason === "hostStopped", J(ended3?.lines.slice(-2)));
+    // 끊긴 접속에서 시작한 전송은 실패로 끝나지 않고 재접속을 기다린다(remote-file-transfer-design §12 ③) — 파일 창의 스토어로 실제 경로를
+    // 탄다. 엔진이 끊김을 "그 파일의 확인 실패"로 세면 기다림 줄이 안 나온다. X 를 누르면 기다리기가 멈춘다(5초 탐침 타이머도 같이).
+    if (r.check("끊기기 전에 다시 연 파일 창이 살아 있다", !!fileWindow)) {
+      const { host, local } = makeFileDirs();
+      writeFileSync(join(local, "while-cut.bin"), randomBytes(10_000));
+      const awaitingRow = () => dom(fileWindow, '[data-gpv="fm-transfer-awaiting-reconnect"]');
+      const enqueued = await fileWindow
+        .eval(`(async () => { const { useFileTransfers } = await import("/src/stores/fileTransfers.ts");
+          useFileTransfers.getState().enqueue("upload", [{ path: ${J(join(local, "while-cut.bin"))}, isDir: false }], ${J(host)}); return true; })()`)
+        .catch((e) => e.message);
+      const waiting = await poll(awaitingRow, (v) => !!v, 60, 250);
+      const cutJob = await fileWindow.eval(`(async () => { const { useFileTransfers } = await import("/src/stores/fileTransfers.ts");
+        const j = useFileTransfers.getState().jobs.at(-1); return j ? { status: j.status, summary: j.summary, error: j.error, awaiting: j.awaitingReconnect } : null; })()`);
+      r.check(
+        "끊긴 접속에서 시작한 전송은 실패가 아니라 '다시 연결되면 이어서 전송'으로 기다린다(요약 disconnected · 실패 0) — 파일은 가지 않았다",
+        !!waiting && cutJob?.awaiting === true && cutJob.summary?.disconnected === true && cutJob.summary.failed === 0 && !existsSync(join(host, "while-cut.bin")),
+        `올림=${enqueued} · ${J(cutJob)}`,
+      );
+      await click(fileWindow, '[data-gpv="fm-transfer-awaiting-reconnect"] button');
+      const stopped = await poll(awaitingRow, (v) => v === null, 20, 250);
+      r.check("기다림 줄의 X 를 누르면 기다리기가 멈추고 [이어서 전송] 버튼은 남는다", stopped === null && !!(await dom(fileWindow, '[data-gpv="fm-transfer-resume"]')), J(stopped));
+    }
     await main.eval(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
-    const addAfterSession = await callIn(main, "remote_host_peer_add", { viewerId: myViewerId, name: "gpv74-after-session", allowControl: true });
+    const addAfterSession =await callIn(main, "remote_host_peer_add", { viewerId: myViewerId, name: "gpv74-after-session", allowControl: true });
     r.check("제어 세션이 끝난 직후에도 [기기 추가]는 거부된다(BUSY — 10분)", addAfterSession.ok === false && addAfterSession.code === "BUSY",
       addAfterSession.ok ? "통과!" : `${addAfterSession.code}`);
 

@@ -1,10 +1,10 @@
-import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, FileArchive, X } from "lucide-react";
+import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, FileArchive, RotateCw, X } from "lucide-react";
 import { useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { formatBytes } from "../../lib/format";
 import type { FmConflictAnswer } from "../../lib/ipc";
-import { type FmJob, useFileTransfers } from "../../stores/fileTransfers";
+import { fmJobCanResume, type FmJob, useFileTransfers } from "../../stores/fileTransfers";
 
 const lastSegment = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
@@ -18,6 +18,7 @@ function jobPercent(job: FmJob): number {
 function JobCard({ job }: { job: FmJob }) {
   const t = useMessages().fileManager.transfers;
   const cancel = useFileTransfers((s) => s.cancel);
+  const resume = useFileTransfers((s) => s.resume);
   const [showFailures, setShowFailures] = useState(false);
   const task = job.task;
   const zip = task.kind === "zip";
@@ -84,9 +85,34 @@ function JobCard({ job }: { job: FmJob }) {
             s && (
               <span className={s.failed > 0 ? "text-danger" : "text-fg-dim"}>
                 {s.cancelled ? `${t.cancelled} · ` : ""}
+                {s.disconnected ? `${t.disconnected} · ` : ""}
                 {t.result(s.done, s.skipped, s.failed)}
               </span>
             )
+          )}
+          {job.awaitingReconnect && (
+            <div data-gpv="fm-transfer-awaiting-reconnect" className="mt-1 flex items-start gap-1 text-fg-muted">
+              <span className="min-w-0 flex-1">{t.awaitingReconnect}</span>
+              <button
+                title={t.stopAwaiting}
+                aria-label={t.stopAwaiting}
+                onClick={() => cancel(job.id)}
+                className="shrink-0 rounded p-0.5 text-fg-dim hover:bg-raised hover:text-fg"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
+          {fmJobCanResume(job) && (
+            <button
+              data-gpv="fm-transfer-resume"
+              title={t.resumeTitle}
+              onClick={() => resume(job.id)}
+              className="mt-1 flex items-center gap-1 rounded border border-edge px-2 py-0.5 text-fg-muted hover:bg-raised hover:text-fg"
+            >
+              <RotateCw size={11} aria-hidden />
+              {t.resume}
+            </button>
           )}
           {job.failures.length > 0 && (
             <>

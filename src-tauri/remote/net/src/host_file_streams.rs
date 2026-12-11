@@ -3,7 +3,7 @@
 //! 이 루프는 `HelloAck { files: true }` 를 보낸 연결에서만 돈다. 그 전 · 그 밖의 연결은 QUIC 이 양방향 스트림을 하나(제어)만 열게
 //! 해서 둘째 스트림이 생기지조차 않는다(`host_session` 이 이 연결의 한도를 올린다). 스트림마다 첫 프레임이 종류를 정하고, 종류마다
 //! 동시에 하나만 받는다(RPC 1 · 전송 1). 세션이 끝나면 태스크를 전부 중단한다 — 각 태스크의 지킴이(drop)가 송신 스트림을 reset 하고
-//! 쓰던 `.gpv-part` 를 지운다.
+//! 쓰던 `.gpv-part` 를 지운다(이어받기를 아는 뷰어의 올리기면 지우지 않고 표식을 찍어 남긴다 — §12).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::file_transfer_io::{copy_exact_file_bytes, FilePartWriter, FileSendStreamGuard};
+use crate::file_transfer_io::{copy_exact_file_bytes, file_read_error_is_peer_reset, FileCopyFailure, FilePartWriter, FileSendStreamGuard};
 use crate::host_file_audit::{HostFileAuditLog, HostFileAuditOp};
 use crate::host_file_zip::serve_host_file_zip;
 use crate::host_files::{host_file_open_for_download, host_file_rpc_answer, host_file_upload_target, HostFileTrash};
@@ -93,7 +93,7 @@ pub(crate) async fn serve_host_file_streams(conn: Connection, ctx: HostFileStrea
         }
     }
     let open = streams.len();
-    // 중단된 태스크의 지킴이가 송신 스트림을 reset 하고 `.gpv-part` 를 지운다 — 다 끝날 때까지 기다린다
+    // 중단된 태스크의 지킴이가 송신 스트림을 reset 하고 `.gpv-part` 를 지우거나 표식을 찍는다 — 다 끝날 때까지 기다린다
     streams.shutdown().await;
     if open > 0 {
         eprintln!("remote-net: session ended with {open} file stream(s) open, they were reset");
@@ -130,19 +130,19 @@ async fn serve_host_file_stream(send: SendStream, mut recv: RecvStream, ctx: Hos
             };
             serve_host_file_rpc(&mut send, &mut recv, &ctx).await;
         }
-        FileStreamOpen::Download { path } => {
+        FileStreamOpen::Download { path, offset } => {
             let Some(_slot) = HostFileStreamSlot::take(&transfer_busy) else {
                 eprintln!("remote-net: a second file transfer stream was reset");
                 return;
             };
-            serve_host_file_download(&mut send, &path, &ctx).await;
+            serve_host_file_download(&mut send, &path, offset, &ctx).await;
         }
-        FileStreamOpen::Upload { dir, name, size, mtime_ms, mode, overwrite } => {
+        FileStreamOpen::Upload { dir, name, size, mtime_ms, mode, overwrite, resume } => {
             let Some(_slot) = HostFileStreamSlot::take(&transfer_busy) else {
                 eprintln!("remote-net: a second file transfer stream was reset");
                 return;
             };
-            serve_host_file_upload(&mut send, &mut recv, HostFileUpload { dir, name, size, mtime_ms, mode, overwrite }, &ctx).await;
+            serve_host_file_upload(&mut send, &mut recv, HostFileUpload { dir, name, size, mtime_ms, mode, overwrite, resume }, &ctx).await;
         }
         // 묶기는 디스크를 받기 · 보내기만큼 오래 붙잡는다 — 같은 자리를 쓴다
         FileStreamOpen::Zip { dir, names, zip_name } => {
@@ -191,9 +191,22 @@ async fn serve_host_file_rpc(send: &mut FileSendStreamGuard, recv: &mut RecvStre
     }
 }
 
-async fn serve_host_file_download(send: &mut FileSendStreamGuard, path: &str, ctx: &HostFileStreamsContext) {
+/// 받기 이어받기(§12): 뷰어가 가진 조각 뒤(`offset`)부터 보낸다. 원본보다 긴 `offset` 은 거절한다.
+fn host_file_open_for_download_from(path: &str, offset: u64) -> Result<(std::fs::File, u64, Option<i64>, Option<u32>), FileWireError> {
+    use std::io::{Seek, SeekFrom};
+    let (mut file, size, mtime_ms, mode) = host_file_open_for_download(path)?;
+    if offset > size {
+        return Err(FileWireError::new(FileWireErrorCode::InvalidPath, format!("the resume offset {offset} is past the end of the {size}-byte file")));
+    }
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).map_err(|e| crate::file_transfer_io::file_wire_error_of_io(&e))?;
+    }
+    Ok((file, size, mtime_ms, mode))
+}
+
+async fn serve_host_file_download(send: &mut FileSendStreamGuard, path: &str, offset: u64, ctx: &HostFileStreamsContext) {
     let owned_path = path.to_string();
-    let opened = tokio::task::spawn_blocking(move || host_file_open_for_download(&owned_path))
+    let opened = tokio::task::spawn_blocking(move || host_file_open_for_download_from(&owned_path, offset))
         .await
         .unwrap_or_else(|e| Err(FileWireError::new(FileWireErrorCode::Io, format!("opening the file stopped: {e}"))));
     let (file, size, mtime_ms, mode) = match opened {
@@ -206,15 +219,16 @@ async fn serve_host_file_download(send: &mut FileSendStreamGuard, path: &str, ct
             return;
         }
     };
-    if write_wire_message_within(send.stream(), &FileDownloadHead::Ok { size, mtime_ms, mode }, FILE_STREAM_HEAD_MAX_BYTES).await.is_err() {
+    if write_wire_message_within(send.stream(), &FileDownloadHead::Ok { size, mtime_ms, mode, offset }, FILE_STREAM_HEAD_MAX_BYTES).await.is_err() {
         ctx.audit.record(HostFileAuditOp::Download, path, None, false);
         return;
     }
     let mut file = tokio::fs::File::from_std(file);
     // 보내는 도중 파일이 줄면 실패다 — 지킴이가 reset 해서 뷰어가 짧은 파일을 완성본으로 받지 않는다
-    match copy_exact_file_bytes(&mut file, send.stream(), size, false, |_| {}).await {
+    match copy_exact_file_bytes(&mut file, send.stream(), size - offset, false, |_| {}).await {
         Ok(()) => {
             send.finish();
+            // bytes 는 파일 크기다(이어 보낸 양이 아니다) — 감사 줄은 "무엇이 나갔나"를 적는다
             ctx.audit.record(HostFileAuditOp::Download, path, Some(size), true);
         }
         Err(failure) => {
@@ -231,6 +245,30 @@ struct HostFileUpload {
     mtime_ms: Option<i64>,
     mode: Option<u32>,
     overwrite: bool,
+    resume: bool,
+}
+
+/// 올리기의 받을 조각: 이어받기를 아는 뷰어 ∧ 원본 수정 시각을 알면(§12) 표식이 맞는 조각 뒤부터 · 남기기 모드, 아니면 지금처럼 0 부터 ·
+/// 놓이면 지움.
+async fn host_file_upload_part(target: &std::path::Path, upload: &HostFileUpload) -> std::io::Result<(FilePartWriter, u64)> {
+    match (upload.resume, upload.mtime_ms) {
+        (true, Some(mark_ms)) => {
+            let (mut part, offset) = FilePartWriter::resume_or_create(target, upload.size, Some(mark_ms)).await?;
+            part.keep_on_drop(mark_ms, None);
+            Ok((part, offset))
+        }
+        _ => Ok((FilePartWriter::create(target).await?, 0)),
+    }
+}
+
+/// 받다 멈춘 올리기의 조각을 남겨도 되는가(§12): 연결이 끊겼거나 · 오가지 않았으면 남긴다. 뷰어의 reset(사용자의 취소) · 크기 어긋남 ·
+/// 쓰기 오류는 버린다.
+fn host_upload_failure_keeps_part(failure: &FileCopyFailure) -> bool {
+    match failure {
+        FileCopyFailure::Read(e) => !file_read_error_is_peer_reset(e),
+        FileCopyFailure::Idle => true,
+        FileCopyFailure::SourceEndedEarly { .. } | FileCopyFailure::SourceTooLong | FileCopyFailure::Write(_) => false,
+    }
 }
 
 async fn serve_host_file_upload(send: &mut FileSendStreamGuard, recv: &mut RecvStream, upload: HostFileUpload, ctx: &HostFileStreamsContext) {
@@ -240,10 +278,10 @@ async fn serve_host_file_upload(send: &mut FileSendStreamGuard, recv: &mut RecvS
         .await
         .unwrap_or_else(|e| Err(FileWireError::new(FileWireErrorCode::Io, format!("checking the destination stopped: {e}"))));
     let prepared = match target {
-        Ok(target) => FilePartWriter::create(&target).await.map_err(|e| crate::file_transfer_io::file_wire_error_of_io(&e)),
+        Ok(target) => host_file_upload_part(&target, &upload).await.map_err(|e| crate::file_transfer_io::file_wire_error_of_io(&e)),
         Err(e) => Err(e),
     };
-    let mut part = match prepared {
+    let (mut part, offset) = match prepared {
         Ok(part) => part,
         Err(e) => {
             ctx.audit.record(HostFileAuditOp::Upload, &audit_path, None, false);
@@ -253,22 +291,27 @@ async fn serve_host_file_upload(send: &mut FileSendStreamGuard, recv: &mut RecvS
             return;
         }
     };
-    if write_wire_message_within(send.stream(), &FileUploadReply::Ok {}, FILE_STREAM_HEAD_MAX_BYTES).await.is_err() {
+    // 시작 응답을 못 보냈다 = 뷰어가 이미 떠났다 — 남기기 모드면 이어 쓴 것이 없어도 조각은 그대로 남는다(drop)
+    if write_wire_message_within(send.stream(), &FileUploadReply::Ok { offset }, FILE_STREAM_HEAD_MAX_BYTES).await.is_err() {
         ctx.audit.record(HostFileAuditOp::Upload, &audit_path, None, false);
         return;
     }
-    // 받은 양이 size 와 다르면(짧게 끝남 · 더 옴 · 뷰어의 취소 reset) `.gpv-part` 는 drop 이 지운다
-    let received = copy_exact_file_bytes(recv, part.file(), upload.size, true, |_| {}).await;
+    // 받은 양이 남은 크기와 다르면(짧게 끝남 · 더 옴 · 뷰어의 취소 reset) 조각을 지운다. 연결이 끊긴 것이면 남기기 모드에서 남긴다
+    let received = copy_exact_file_bytes(recv, part.file(), upload.size - offset, true, |_| {}).await;
     let finished = match received {
         Ok(()) => part.commit(upload.mtime_ms, upload.mode, upload.overwrite).await,
         Err(failure) => {
-            drop(part);
+            if host_upload_failure_keeps_part(&failure) {
+                part.leave_marked().await;
+            } else {
+                part.discard();
+            }
             Err(failure.wire_error())
         }
     };
     ctx.audit.record(HostFileAuditOp::Upload, &audit_path, finished.is_ok().then_some(upload.size), finished.is_ok());
     let reply = match finished {
-        Ok(()) => FileUploadReply::Ok {},
+        Ok(()) => FileUploadReply::Ok { offset: 0 },
         Err(e) => {
             eprintln!("remote-net: a {}-byte upload was not kept: {}", upload.size, e.message);
             FileUploadReply::Err(e)
@@ -299,5 +342,18 @@ mod tests {
         assert_eq!(pace.delay_before_next_ms(1_000), 1_000);
         // 몰림이 끝나면 다시 곧바로
         assert_eq!(pace.delay_before_next_ms(10_000), 0);
+    }
+
+    #[test]
+    fn a_stopped_upload_keeps_its_part_on_a_lost_link_but_not_on_the_viewers_reset() {
+        use iroh::endpoint::{ConnectionError, ReadError};
+        let lost = FileCopyFailure::Read(std::io::Error::from(ReadError::ConnectionLost(ConnectionError::TimedOut)));
+        assert!(host_upload_failure_keeps_part(&lost));
+        assert!(host_upload_failure_keeps_part(&FileCopyFailure::Idle));
+        let reset = FileCopyFailure::Read(std::io::Error::from(ReadError::Reset(VarInt::from_u32(0))));
+        assert!(!host_upload_failure_keeps_part(&reset), "뷰어의 reset 은 사용자의 취소다");
+        assert!(!host_upload_failure_keeps_part(&FileCopyFailure::SourceTooLong));
+        assert!(!host_upload_failure_keeps_part(&FileCopyFailure::SourceEndedEarly { done: 1 }));
+        assert!(!host_upload_failure_keeps_part(&FileCopyFailure::Write(std::io::Error::from(std::io::ErrorKind::StorageFull))));
     }
 }

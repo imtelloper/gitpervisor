@@ -1405,6 +1405,12 @@ fn viewer_file_session(link: &ViewerLink, session_id: u64) -> Result<(&ViewerTab
     Ok((tab, session))
 }
 
+/// 그 탭의 접속이 지금 파일을 쓸 수 있는가 — 전송이 시작조차 못 했을 때 "접속이 끝나서"인지(재접속 뒤 이어 가기) 다른 까닭(다른 전송이
+/// 진행 중 · 뷰어 net 이 바쁨)인지 가른다(file_manager/remote_desktop.rs `fm_rd_transfer_begin_failed`).
+pub(crate) fn viewer_file_session_is_open(session_id: u64) -> bool {
+    viewer_file_session(&viewer_link(), session_id).is_ok()
+}
+
 /// 그 탭의 호스트 이름(내가 붙인 것 — 파일 창 제목)을 주되, 파일을 쓸 수 있는 접속일 때만. `owner_window` 를 주면 그 창이 탭의 주인이어야
 /// 한다(뷰어 창의 [파일] — 창 A 의 스크립트가 창 B 의 탭으로 파일 창을 열지 못하게). 파일 창 자신은 주인이 아니라 주지 않는다.
 pub(crate) fn viewer_files_host_name(owner_window: Option<&str>, session_id: u64) -> Result<String, IpcError> {

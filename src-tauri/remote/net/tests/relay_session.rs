@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use gpv_remote_core::display_restore_file::{parse_display_restore_file, DISPLAY_RESTORE_FILE_NAME};
 use gpv_remote_core::flv::{flv_cursor_shape_tag, FlvCursorShape, FlvVideoItem, FlvVideoParser};
 use gpv_remote_core::file_wire::{
-    FileRpcOk, FileRpcOp, FileRpcReply, FileStreamOpen, FileUploadReply, FileWireEntryKind, FileWireError, FileWireErrorCode, FILE_LIST_PAGE_MAX_ENTRIES, FILE_STREAM_HEAD_MAX_BYTES,
+    FileDownloadHead, FileRpcOk, FileRpcOp, FileRpcReply, FileStreamOpen, FileUploadReply, FileWireEntryKind, FileWireError, FileWireErrorCode, FILE_LIST_PAGE_MAX_ENTRIES,
+    FILE_STREAM_HEAD_MAX_BYTES,
 };
 use gpv_remote_core::host_address::encode_viewer_id;
 use gpv_remote_core::host_control_messages::{
@@ -20,8 +21,8 @@ use gpv_remote_core::host_control_messages::{
     RemoteHostApprovalRequest, RemoteHostConfigPatch, RemoteHostDisplayModeChange, RemoteHostSession, RemoteHostStatus, RemoteRelayState,
 };
 use gpv_remote_core::local_frame::{
-    encode_local_version_frame, encode_local_video_frame, AgentToNetMessage, FileTransferResult, GuiToViewerNetMessage, LocalFrameKind, NetToAgentMessage, RemoteViewerDisconnectReason,
-    RemoteViewerLinkState, ViewerNetToGuiMessage,
+    encode_local_version_frame, encode_local_video_frame, AgentToNetMessage, FileDownloadResume, FileTransferResult, GuiToViewerNetMessage, LocalFrameKind, NetToAgentMessage,
+    RemoteViewerDisconnectReason, RemoteViewerLinkState, ViewerNetToGuiMessage,
 };
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
@@ -1709,14 +1710,62 @@ impl RawSession {
         self.endpoint.close().await;
     }
 
+    /// Bye 없이 연결을 닫는다(망이 끊긴 자리). 열린 파일 스트림은 **이것을 부른 뒤에** 놓아야 한다 — 이 QUIC 구현은 SendStream 의 drop 을
+    /// finish 로 처리해서, 먼저 놓으면 호스트가 "짧게 끝난 올리기"로 읽는다.
+    async fn lose_link(mut self) {
+        self.conn.close(iroh::endpoint::VarInt::from_u32(0), b"link lost");
+        self.agent.finish_session(RemoteSessionEndReason::ConnectionLost).await;
+        self.endpoint.close().await;
+    }
+
     /// upload 스트림을 열고 머리를 보내 시작 응답까지 받는다.
     async fn begin_upload(&self, dir: &Path, name: &str, size: u64) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
+        let (send, recv, offset) = self.begin_upload_resumable(dir, name, size, None, false).await;
+        assert_eq!(offset, 0);
+        (send, recv)
+    }
+
+    /// `resume` 을 실은 upload 머리(§12) — 시작 응답의 `offset` 을 같이 돌려준다.
+    async fn begin_upload_resumable(&self, dir: &Path, name: &str, size: u64, mtime_ms: Option<i64>, resume: bool) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream, u64) {
         let (mut send, mut recv) = within("an upload stream to open", self.conn.open_bi()).await.unwrap();
-        let head = FileStreamOpen::Upload { dir: path_text(dir), name: name.into(), size, mtime_ms: None, mode: None, overwrite: false };
+        let head = FileStreamOpen::Upload { dir: path_text(dir), name: name.into(), size, mtime_ms, mode: None, overwrite: false, resume };
         write_wire_message_within(&mut send, &head, FILE_STREAM_HEAD_MAX_BYTES).await.unwrap();
         let start = within("the upload start reply", read_wire_message_within::<_, FileUploadReply>(&mut recv, FILE_STREAM_HEAD_MAX_BYTES)).await.unwrap();
-        assert_eq!(start, Some(FileUploadReply::Ok {}));
-        (send, recv)
+        let Some(FileUploadReply::Ok { offset }) = start else { panic!("올리기가 시작되지 않았다: {start:?}") };
+        (send, recv, offset)
+    }
+
+    /// 머리부터 끝 응답까지 올리기 하나 — 시작 응답의 `offset` 뒤부터 보낸다. 그 `offset` 을 돌려준다.
+    async fn upload_resumable(&self, dir: &Path, name: &str, bytes: &[u8], mtime_ms: i64) -> u64 {
+        let (mut send, mut recv, offset) = self.begin_upload_resumable(dir, name, bytes.len() as u64, Some(mtime_ms), true).await;
+        send.write_all(&bytes[offset as usize..]).await.unwrap();
+        send.finish().unwrap();
+        let end = within("the upload end reply", read_wire_message_within::<_, FileUploadReply>(&mut recv, FILE_STREAM_HEAD_MAX_BYTES)).await.unwrap();
+        assert_eq!(end, Some(FileUploadReply::Ok { offset: 0 }), "{name}");
+        offset
+    }
+}
+
+fn set_file_mtime_ms(path: &Path, mtime_ms: i64) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_millis(mtime_ms as u64)).unwrap();
+}
+
+fn file_mtime_ms_of(path: &Path) -> i64 {
+    std::fs::metadata(path).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// 링크인 조각 — 이 PC 가 링크를 못 만들면(Windows 의 개발자 모드 · 관리자 권한 없음) None.
+fn try_symlink_file(target: &Path, link: &Path) -> Option<()> {
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, link);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    match made {
+        Ok(()) => Some(()),
+        Err(e) => {
+            eprintln!("symlinks cannot be made here, the link-part case is skipped: {e}");
+            None
+        }
     }
 }
 
@@ -1812,7 +1861,7 @@ async fn upload_and_download_carry_the_same_bytes_and_leave_an_audit_line() {
     std::fs::write(&local_source, &sent).unwrap();
     let mtime = std::time::UNIX_EPOCH + Duration::from_millis(1_650_000_000_123);
     std::fs::File::options().write(true).open(&local_source).unwrap().set_modified(mtime).unwrap();
-    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 1, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "up.bin".into(), overwrite: false }).await;
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 1, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "up.bin".into(), overwrite: false, resume: false }).await;
     let (result, progress) = file_transfer_end(&mut viewer, 1).await;
     assert_eq!(result, FileTransferResult::Ok);
     assert!(progress >= 1, "진행 통지가 하나도 없었다");
@@ -1820,10 +1869,10 @@ async fn upload_and_download_carry_the_same_bytes_and_leave_an_audit_line() {
     assert_eq!(std::fs::metadata(host_dir.join("up.bin")).unwrap().modified().unwrap(), mtime);
     assert!(part_files_in(&host_dir).is_empty());
     // 같은 이름은 덮어쓰기를 청하지 않으면 시작 응답에서 거절된다
-    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "up.bin".into(), overwrite: false }).await;
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "up.bin".into(), overwrite: false, resume: false }).await;
     assert!(matches!(file_transfer_end(&mut viewer, 2).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::Exists, .. })));
     // 호스트에 만들 수 없는 이름
-    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 3, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "../escape.bin".into(), overwrite: false }).await;
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 3, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "../escape.bin".into(), overwrite: false, resume: false }).await;
     assert!(matches!(file_transfer_end(&mut viewer, 3).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::InvalidPath, .. })));
     assert!(!paired.dir.0.join("escape.bin").exists());
 
@@ -1831,18 +1880,18 @@ async fn upload_and_download_carry_the_same_bytes_and_leave_an_audit_line() {
     let hosted = file_test_bytes(2 * 1024 * 1024 + 5, 2);
     std::fs::write(host_dir.join("down.bin"), &hosted).unwrap();
     let local_target = local_dir.join("down.bin");
-    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 4, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local_target), overwrite: false }).await;
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 4, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local_target), overwrite: false, resume: None }).await;
     assert_eq!(file_transfer_end(&mut viewer, 4).await.0, FileTransferResult::Ok);
     assert!(std::fs::read(&local_target).unwrap() == hosted, "이 PC 에 도착한 바이트가 다르다");
     assert!(part_files_in(&local_dir).is_empty());
     // 이미 있는 이름 — 호스트에 묻기 전에 거절된다
-    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 5, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local_target), overwrite: false }).await;
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 5, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local_target), overwrite: false, resume: None }).await;
     assert!(matches!(file_transfer_end(&mut viewer, 5).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::Exists, .. })));
     // 덮어쓰기를 청하면 바뀐다 · 폴더는 받지 않는다 · 없는 파일
-    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 6, remote_path: path_text(&host_dir.join("up.bin")), local_path: path_text(&local_target), overwrite: true }).await;
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 6, remote_path: path_text(&host_dir.join("up.bin")), local_path: path_text(&local_target), overwrite: true, resume: None }).await;
     assert_eq!(file_transfer_end(&mut viewer, 6).await.0, FileTransferResult::Ok);
     assert!(std::fs::read(&local_target).unwrap() == sent);
-    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 7, remote_path: path_text(&host_dir.join("missing")), local_path: path_text(&local_dir.join("missing")), overwrite: false }).await;
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 7, remote_path: path_text(&host_dir.join("missing")), local_path: path_text(&local_dir.join("missing")), overwrite: false, resume: None }).await;
     assert!(matches!(file_transfer_end(&mut viewer, 7).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::NotFound, .. })));
     assert!(!local_dir.join("missing").exists() && part_files_in(&local_dir).is_empty());
 
@@ -1863,7 +1912,7 @@ async fn a_view_only_session_gets_no_files_and_cannot_open_a_second_stream() {
     let (mut viewer, agent, session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::View).await;
     assert_eq!(session.permission, RemotePermission::View);
     assert_eq!(rpc_error_code(file_rpc(&mut viewer, 1, FileRpcOp::Roots).await), FileWireErrorCode::FilesNotAllowed);
-    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: "/x".into(), local_path: path_text(&paired.dir.0.join("x")), overwrite: false }).await;
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: "/x".into(), local_path: path_text(&paired.dir.0.join("x")), overwrite: false, resume: None }).await;
     assert!(matches!(file_transfer_end(&mut viewer, 1).await.0, FileTransferResult::Err(FileWireError { code: FileWireErrorCode::FilesNotAllowed, .. })));
     end_product_session(&mut paired, viewer, agent).await;
 
@@ -1916,7 +1965,7 @@ async fn uploads_shorter_or_longer_than_announced_leave_no_part_file() {
         let _finished_or_stopped = send.finish();
         let end = within("the upload end reply", read_wire_message_within::<_, FileUploadReply>(&mut recv, FILE_STREAM_HEAD_MAX_BYTES)).await;
         if sent_len == 100 {
-            assert_eq!(end.unwrap(), Some(FileUploadReply::Ok {}));
+            assert_eq!(end.unwrap(), Some(FileUploadReply::Ok { offset: 0 }));
             assert_eq!(std::fs::read(host_dir.join(name)).unwrap(), file_test_bytes(100, 3));
         } else {
             assert!(matches!(end, Ok(Some(FileUploadReply::Err(_)))), "{name}: {end:?}");
@@ -1947,6 +1996,176 @@ async fn ending_the_session_mid_upload_removes_the_part_file() {
     until_no_part_file_in(&host_dir, "the host to remove the part file of the ended session").await;
     assert!(!host_dir.join("half.bin").exists());
     drop(send);
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+// ── 이어받기(DOCS/remote-file-transfer-design.md §12 ②) ────────────────────────────────────────────────────────────────────────
+
+/// 연결이 끊긴 올리기는 표식(머리의 mtimeMs)을 찍은 조각을 남기고, 다음 세션의 같은 머리는 그 뒤부터 받는다. 표식이 다르거나 · 원본보다
+/// 길거나 · 링크인 조각은 잇지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_cut_by_a_lost_link_leaves_a_marked_part_that_the_next_session_resumes() {
+    let mut paired = PairedHost::start("files-resume-up", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    let source = file_test_bytes(1024 * 1024 + 333, 7);
+    let mark = 1_650_000_000_000i64;
+    let part = host_dir.join("big.bin.gpv-part");
+
+    let raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    let (mut send, recv, offset) = raw.begin_upload_resumable(&host_dir, "big.bin", source.len() as u64, Some(mark), true).await;
+    assert_eq!(offset, 0);
+    let sent = 300_000usize;
+    send.write_all(&source[..sent]).await.unwrap();
+    // 호스트가 다 써 둔 뒤에 끊는다 — 그래야 표식 뒤에 끝나는 쓰기가 없다(있으면 다음에 처음부터 받는 쪽으로 어긋날 뿐이다)
+    within("the host to write what was sent", async {
+        while std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0) < sent as u64 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    raw.lose_link().await;
+    within("the host to mark the part with the source's mtime", async {
+        while file_mtime_ms_of(&part) != mark {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    drop((send, recv));
+    assert_eq!(std::fs::read(&part).unwrap(), &source[..sent], "남은 조각은 보낸 앞부분이다");
+    assert!(!host_dir.join("big.bin").exists());
+
+    // 새 세션의 같은 머리 → 조각 뒤부터
+    let raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    assert_eq!(raw.upload_resumable(&host_dir, "big.bin", &source, mark).await, sent as u64);
+    assert!(std::fs::read(host_dir.join("big.bin")).unwrap() == source, "이어 받은 완성본이 원본과 다르다");
+    assert_eq!(file_mtime_ms_of(&host_dir.join("big.bin")), mark);
+    assert!(part_files_in(&host_dir).is_empty());
+
+    // 잇지 않는 조각: 표식이 다르다 · 원본보다 길다 · 링크다 — 0 부터 받아 원본 그대로가 된다
+    let small = file_test_bytes(50_000, 8);
+    std::fs::write(host_dir.join("other-mark.bin.gpv-part"), file_test_bytes(1000, 9)).unwrap();
+    set_file_mtime_ms(&host_dir.join("other-mark.bin.gpv-part"), mark + 60_000);
+    std::fs::write(host_dir.join("too-long.bin.gpv-part"), file_test_bytes(small.len() + 10, 9)).unwrap();
+    set_file_mtime_ms(&host_dir.join("too-long.bin.gpv-part"), mark);
+    let link_target = paired.dir.0.join("link-target.bin");
+    std::fs::write(&link_target, file_test_bytes(1000, 9)).unwrap();
+    set_file_mtime_ms(&link_target, mark);
+    let has_link = try_symlink_file(&link_target, &host_dir.join("link.bin.gpv-part")).is_some();
+    let mut names = vec!["other-mark.bin", "too-long.bin"];
+    if has_link {
+        names.push("link.bin");
+    }
+    for name in names {
+        assert_eq!(raw.upload_resumable(&host_dir, name, &small, mark).await, 0, "{name}");
+        assert!(std::fs::read(host_dir.join(name)).unwrap() == small, "{name}");
+    }
+    if has_link {
+        assert_eq!(std::fs::read(&link_target).unwrap(), file_test_bytes(1000, 9), "링크를 따라가 그 대상에 썼다");
+    }
+    assert!(part_files_in(&host_dir).is_empty());
+    raw.end().await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 받기 머리의 `offset` — 그 뒤부터만 오고 응답 머리에 실린다. 원본보다 뒤면 거절. 감사 줄의 bytes 는 파일 크기다.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_asked_from_an_offset_sends_only_the_rest() {
+    let mut paired = PairedHost::start("files-resume-down-raw", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    let hosted = file_test_bytes(200_000, 10);
+    let path = host_dir.join("down.bin");
+    std::fs::write(&path, &hosted).unwrap();
+    let raw = RawSession::start(&mut paired, RemotePermission::Control, RemoteApprovalDecision::Control, true).await;
+    let download_from = |offset: u64| {
+        let conn = raw.conn.clone();
+        let path = path_text(&path);
+        async move {
+            let (mut send, mut recv) = within("a download stream to open", conn.open_bi()).await.unwrap();
+            write_wire_message_within(&mut send, &FileStreamOpen::Download { path, offset }, FILE_STREAM_HEAD_MAX_BYTES).await.unwrap();
+            send.finish().unwrap();
+            let head = within("the download head", read_wire_message_within::<_, FileDownloadHead>(&mut recv, FILE_STREAM_HEAD_MAX_BYTES)).await.unwrap().unwrap();
+            let rest = within("the download body", recv.read_to_end(1024 * 1024)).await.unwrap();
+            (head, rest)
+        }
+    };
+    let (head, rest) = download_from(150_000).await;
+    assert!(matches!(head, FileDownloadHead::Ok { size: 200_000, offset: 150_000, .. }), "{head:?}");
+    assert!(rest == hosted[150_000..], "offset 뒤부터만 와야 한다");
+    let (head, rest) = download_from(200_000).await;
+    assert!(matches!(head, FileDownloadHead::Ok { offset: 200_000, .. }) && rest.is_empty(), "{head:?}");
+    let (head, rest) = download_from(200_001).await;
+    assert!(matches!(head, FileDownloadHead::Err(FileWireError { code: FileWireErrorCode::InvalidPath, .. })), "{head:?}");
+    assert!(rest.is_empty());
+    raw.end().await;
+    let lines = file_audit_lines(&paired);
+    assert_eq!(lines.iter().filter(|(op, _, bytes, ok)| op == "download" && *ok && *bytes == Some(200_000)).count(), 2, "{lines:?}");
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
+/// 제품 뷰어 net 경유의 이어받기: 받기는 이 PC 의 표식 찍힌 조각 뒤부터, 보내기는 호스트의 조각 뒤부터 — 조각의 내용을 원본과 다르게
+/// 두어 결과가 "조각 + 원본의 뒤"인지로 정말 중간부터 갔는지 잰다. 표식이 다르면 통째로 원본, 걷은 뒤 원본이 바뀌었으면 실패 + 조각 삭제.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_viewer_net_resumes_downloads_and_uploads_after_the_marked_part() {
+    let mut paired = PairedHost::start("files-resume-viewer", true).await;
+    let host_dir = paired.dir.0.join("host-files");
+    let local_dir = paired.dir.0.join("local-files");
+    std::fs::create_dir(&host_dir).unwrap();
+    std::fs::create_dir(&local_dir).unwrap();
+    let mark = 1_660_000_000_000i64;
+    let hosted = file_test_bytes(700_000, 11);
+    std::fs::write(host_dir.join("down.bin"), &hosted).unwrap();
+    set_file_mtime_ms(&host_dir.join("down.bin"), mark);
+    let (mut viewer, agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    let resume = Some(FileDownloadResume { size: hosted.len() as u64, mtime_ms: mark });
+
+    // 받기: 앞부분이 원본과 다른 조각 + 표식 → 결과 = 조각 + 원본[조각 길이..]
+    let local = local_dir.join("down.bin");
+    let local_part = local_dir.join("down.bin.gpv-part");
+    let planted = file_test_bytes(250_000, 12);
+    std::fs::write(&local_part, &planted).unwrap();
+    set_file_mtime_ms(&local_part, mark);
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local), overwrite: false, resume }).await;
+    assert_eq!(file_transfer_end(&mut viewer, 1).await.0, FileTransferResult::Ok);
+    let mut expected = planted.clone();
+    expected.extend_from_slice(&hosted[planted.len()..]);
+    assert!(std::fs::read(&local).unwrap() == expected, "받기가 조각 뒤부터 이어지지 않았다");
+    assert!(part_files_in(&local_dir).is_empty());
+
+    // 표식이 다른 조각은 버리고 통째로
+    std::fs::remove_file(&local).unwrap();
+    std::fs::write(&local_part, &planted).unwrap();
+    set_file_mtime_ms(&local_part, mark + 60_000);
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 2, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local), overwrite: false, resume }).await;
+    assert_eq!(file_transfer_end(&mut viewer, 2).await.0, FileTransferResult::Ok);
+    assert!(std::fs::read(&local).unwrap() == hosted);
+
+    // 걷은 뒤 원본이 바뀌었다(크기가 기대값과 다르다) — 실패하고 조각을 지운다
+    std::fs::write(&local_part, &planted).unwrap();
+    set_file_mtime_ms(&local_part, mark);
+    let changed = Some(FileDownloadResume { size: hosted.len() as u64 + 1, mtime_ms: mark });
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 3, remote_path: path_text(&host_dir.join("down.bin")), local_path: path_text(&local_dir.join("down.bin")), overwrite: true, resume: changed }).await;
+    assert!(matches!(file_transfer_end(&mut viewer, 3).await.0, FileTransferResult::Err(_)));
+    assert!(part_files_in(&local_dir).is_empty());
+
+    // 보내기: 호스트에 앞부분이 다른 조각 + 표식(이 PC 원본의 수정 시각) → 결과 = 조각 + 원본[조각 길이..]
+    let source = file_test_bytes(600_000, 13);
+    let local_source = local_dir.join("up.bin");
+    std::fs::write(&local_source, &source).unwrap();
+    set_file_mtime_ms(&local_source, mark);
+    let host_part = host_dir.join("up.bin.gpv-part");
+    let planted = file_test_bytes(200_000, 14);
+    std::fs::write(&host_part, &planted).unwrap();
+    set_file_mtime_ms(&host_part, mark);
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 4, local_path: path_text(&local_source), remote_dir: path_text(&host_dir), name: "up.bin".into(), overwrite: false, resume: true }).await;
+    assert_eq!(file_transfer_end(&mut viewer, 4).await.0, FileTransferResult::Ok);
+    let mut expected = planted.clone();
+    expected.extend_from_slice(&source[planted.len()..]);
+    assert!(std::fs::read(host_dir.join("up.bin")).unwrap() == expected, "보내기가 조각 뒤부터 이어지지 않았다");
+    assert!(part_files_in(&host_dir).is_empty());
+
+    end_product_session(&mut paired, viewer, agent).await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
@@ -2121,15 +2340,17 @@ async fn cancelling_a_transfer_from_the_viewer_leaves_no_part_file_on_either_sid
     drop(big);
     let (mut viewer, agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
 
+    // 이어받기를 건 전송이어도(제품 GUI 는 늘 건다 — §12) 사용자의 취소는 조각을 남기지 않는다: 받기는 취소 깃발, 보내기는 호스트가 본 reset
     let local_target = local_dir.join("big-down.bin.received");
-    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: path_text(&host_dir.join("big-down.bin")), local_path: path_text(&local_target), overwrite: false }).await;
+    let resume = Some(FileDownloadResume { size: 64 * 1024 * 1024, mtime_ms: file_mtime_ms_of(&host_dir.join("big-down.bin")) });
+    viewer.send(GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: path_text(&host_dir.join("big-down.bin")), local_path: path_text(&local_target), overwrite: false, resume }).await;
     file_transfer_first_progress(&mut viewer, 1).await;
     viewer.send(GuiToViewerNetMessage::FileTransferCancel { transfer_id: 1 }).await;
     assert_eq!(file_transfer_end(&mut viewer, 1).await.0, FileTransferResult::Cancelled);
     // 뷰어 쪽은 끝을 알리기 전에 지운다
     assert!(part_files_in(&local_dir).is_empty() && !local_target.exists());
 
-    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: path_text(&local_dir.join("big-up.bin")), remote_dir: path_text(&host_dir), name: "big-up.bin".into(), overwrite: false }).await;
+    viewer.send(GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: path_text(&local_dir.join("big-up.bin")), remote_dir: path_text(&host_dir), name: "big-up.bin".into(), overwrite: false, resume: true }).await;
     file_transfer_first_progress(&mut viewer, 2).await;
     viewer.send(GuiToViewerNetMessage::FileTransferCancel { transfer_id: 2 }).await;
     assert_eq!(file_transfer_end(&mut viewer, 2).await.0, FileTransferResult::Cancelled);

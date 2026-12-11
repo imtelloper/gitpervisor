@@ -257,10 +257,18 @@ pub enum GuiToViewerNetMessage {
     /// 호스트 파일 RPC 하나(DOCS/remote-file-transfer-design.md §7). 답은 `ViewerNetToGuiMessage::FileRpcReply` 로 같은 `id` 에 온다.
     FileRpc { id: u32, request: FileRpcOp },
     /// 원격 `remote_path` → 이 PC `local_path`. `local_path` 는 GUI 가 완성한 경로다 — 뷰어 net 은 호스트가 준 글자로 로컬 경로를
-    /// 만들지 않는다(FT3). `local_path + ".gpv-part"` 에 받아 크기가 맞을 때만 rename 한다.
-    FileDownload { transfer_id: u32, remote_path: String, local_path: String, overwrite: bool },
-    /// 이 PC `local_path` → 원격 `remote_dir` 안의 `name`.
-    FileUpload { transfer_id: u32, local_path: String, remote_dir: String, name: String, overwrite: bool },
+    /// 만들지 않는다(FT3). `local_path + ".gpv-part"` 에 받아 크기가 맞을 때만 rename 한다. `resume` 이 있으면 걷기가 본 원본의 크기 ·
+    /// 수정 시각과 표식이 맞는 조각을 이어 받는다(DOCS/remote-file-transfer-design.md §12).
+    FileDownload {
+        transfer_id: u32,
+        remote_path: String,
+        local_path: String,
+        overwrite: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<FileDownloadResume>,
+    },
+    /// 이 PC `local_path` → 원격 `remote_dir` 안의 `name`. `resume` = 호스트가 가진 조각 뒤부터 보낸다(§12).
+    FileUpload { transfer_id: u32, local_path: String, remote_dir: String, name: String, overwrite: bool, resume: bool },
     /// 원격 `remote_dir` 안의 `names` 를 같은 폴더의 `zip_name` 으로 묶는다(호스트가 자기 디스크에서 만든다 — `FileStreamOpen::Zip`).
     /// 전송 하나로 센다: 진행 · 끝 · 취소가 받기 · 보내기와 같은 메시지로 오가고, 그 앞에 `FileZipStarted` 가 한 번 온다.
     FileZip { transfer_id: u32, remote_dir: String, names: Vec<String>, zip_name: String },
@@ -273,6 +281,15 @@ pub enum GuiToViewerNetMessage {
     SetDisplayMode { display_id: u32, width: u32, height: u32 },
     /// 세션 도중 커서 선택을 바꿨다(`ViewerToHostMessage::VideoCursor`) — `on` = 영상에 커서를 그린다. 제어 세션이 아니면 뷰어 net 이 보내지 않는다.
     VideoCursor { on: bool },
+}
+
+/// 받기 이어받기의 기대값 — 걷기가 본 원본의 크기 · 수정 시각. 조각의 표식이 이것과 맞아야 잇고, 호스트의 응답 머리가 이것과 다르면
+/// (걷은 뒤 원본이 바뀌었다) 조각을 버리고 실패한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDownloadResume {
+    pub size: u64,
+    pub mtime_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -677,15 +694,25 @@ mod tests {
     #[test]
     fn file_link_messages_keep_their_json_shape() {
         use crate::file_wire::{FileRpcOk, FileWireErrorCode};
-        let shapes: [(GuiToViewerNetMessage, &str); 5] = [
+        let shapes: [(GuiToViewerNetMessage, &str); 6] = [
             (GuiToViewerNetMessage::FileRpc { id: 3, request: FileRpcOp::Stat { path: "/a".into() } }, r#"{"type":"FileRpc","id":3,"request":{"op":"stat","path":"/a"}}"#),
             (
-                GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: "/r".into(), local_path: r"C:\l".into(), overwrite: false },
+                GuiToViewerNetMessage::FileDownload { transfer_id: 1, remote_path: "/r".into(), local_path: r"C:\l".into(), overwrite: false, resume: None },
                 r#"{"type":"FileDownload","transferId":1,"remotePath":"/r","localPath":"C:\\l","overwrite":false}"#,
             ),
             (
-                GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: "/l".into(), remote_dir: r"C:\d".into(), name: "n".into(), overwrite: true },
-                r#"{"type":"FileUpload","transferId":2,"localPath":"/l","remoteDir":"C:\\d","name":"n","overwrite":true}"#,
+                GuiToViewerNetMessage::FileDownload {
+                    transfer_id: 1,
+                    remote_path: "/r".into(),
+                    local_path: "/l".into(),
+                    overwrite: true,
+                    resume: Some(FileDownloadResume { size: 9, mtime_ms: 1_700_000_000_000 }),
+                },
+                r#"{"type":"FileDownload","transferId":1,"remotePath":"/r","localPath":"/l","overwrite":true,"resume":{"size":9,"mtimeMs":1700000000000}}"#,
+            ),
+            (
+                GuiToViewerNetMessage::FileUpload { transfer_id: 2, local_path: "/l".into(), remote_dir: r"C:\d".into(), name: "n".into(), overwrite: true, resume: true },
+                r#"{"type":"FileUpload","transferId":2,"localPath":"/l","remoteDir":"C:\\d","name":"n","overwrite":true,"resume":true}"#,
             ),
             (
                 GuiToViewerNetMessage::FileZip { transfer_id: 4, remote_dir: "/d".into(), names: vec!["a".into(), "b".into()], zip_name: "a.zip".into() },

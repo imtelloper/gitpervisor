@@ -89,6 +89,12 @@ const ko = {
     itemsLabel: (first: string, n: number) => (n > 1 ? `${first} 외 ${n - 1}개` : first),
     zip: "원격에서 zip 으로 압축",
     clearEnded: "끝난 전송 지우기",
+    resume: "이어서 전송",
+    resumeTitle:
+      "같은 항목을 다시 전송합니다 — 이미 다 옮겨진 파일(크기 · 수정 시각이 같은 파일)은 건너뛰고 나머지만 옮깁니다. 원격 PC 의 앱이 새 판이면 끊긴 파일도 중간부터 이어 갑니다. 연결이 끊겼으면 다시 연결된 뒤에 누르세요",
+    disconnected: "연결 끊김",
+    awaitingReconnect: "연결이 끊겼습니다 — 다시 연결되면 자동으로 이어서 전송합니다",
+    stopAwaiting: "자동으로 이어서 전송하지 않기",
   },
   conflict: {
     title: "같은 이름이 있습니다",
@@ -200,6 +206,12 @@ export const fileManagerText = defineText(ko, {
       itemsLabel: (first: string, n: number) => (n > 1 ? `${first} and ${n - 1} more` : first),
       zip: "Compressing to zip on the remote",
       clearEnded: "Clear finished transfers",
+      resume: "Resume",
+      resumeTitle:
+        "Transfers the same items again — files already fully transferred (same size and modified time) are skipped and only the rest are sent. If the app on the remote PC is up to date, the file that was cut off also continues from where it stopped. If the connection dropped, press this after it reconnects",
+      disconnected: "Disconnected",
+      awaitingReconnect: "The connection dropped — the transfer resumes automatically once it reconnects",
+      stopAwaiting: "Don't resume automatically",
     },
     conflict: {
       title: "A file with that name exists",

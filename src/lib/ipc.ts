@@ -477,6 +477,8 @@ export interface FmTransferSummary {
   skipped: number;
   failed: number;
   cancelled: boolean;
+  /** 원격 데스크톱 접속이 끝나 거기서 멈췄다 — 그 파일은 실패로 세지 않았다(remote-file-transfer-design §12 ③) */
+  disconnected: boolean;
 }
 
 export interface FavoriteFolder {
@@ -2550,21 +2552,25 @@ export const ipc = {
   fmRemoteDelete: (remote: FileManagerRemote, paths: string[]) =>
     callMutating<void>("fm_remote_delete", { remote, paths }),
   /** 전송 하나를 끝까지 돈다(끝나야 resolve). `transferId` 는 호출부가 만든 uuid — 취소·충돌 답이 이것으로 가리킨다.
-   *  진행은 `onEvent`. 같은 Channel 을 재사용하지 않게 호출마다 새로 만든다. */
+   *  진행은 `onEvent`. 같은 Channel 을 재사용하지 않게 호출마다 새로 만든다.
+   *  `skipIdentical` = 끊긴 전송을 잇는다 — 받는 쪽에 크기·수정 시각이 같은 파일은 묻지 않고 건너뛴다. */
   fmTransferRun: (
     transferId: string,
     remote: FileManagerRemote,
     direction: FmTransferDirection,
     items: FmTransferItem[],
     destDir: string,
+    skipIdentical: boolean,
     onEvent: (e: FmTransferEvent) => void,
   ) => {
     const onEventChannel = new Channel<FmTransferEvent>();
     onEventChannel.onmessage = onEvent;
     return callMutating<FmTransferSummary>(
       "fm_transfer_run",
-      { transferId, remote, direction, items, destDir, onEvent: onEventChannel },
-      24 * 60 * 60_000,
+      { transferId, remote, direction, items, destDir, skipIdentical, onEvent: onEventChannel },
+      // 7일: 느린 망의 폴더 하나가 하루를 넘긴다(2026-12-11 실사용 130~158GB · 1.9MB/s ≈ 19~23시간) — 24시간이면 그 전송이
+      // 도는 중에 호출만 타임아웃으로 끝나 화면이 실패로 적는다.
+      7 * 24 * 60 * 60_000,
     );
   },
   /** 원격 PC 가 자기 디스크에서 `dir` 바로 아래 `names` 를 같은 폴더의 `zipName` 으로 묶는다(원격 데스크톱만, 이미 있으면 호스트가 거절).

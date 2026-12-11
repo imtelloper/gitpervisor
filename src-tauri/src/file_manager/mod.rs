@@ -110,6 +110,15 @@ impl FmRemoteConn {
         }
     }
 
+    /// 이 원격으로 가는 접속이 지금 끊겨 있는가 — 전송 엔진이 "그 파일의 실패"와 "접속이 끝남"을 가른다. SSH 는 끊김을 따로 세지 않는다
+    /// (재접속 뒤 자동 이어 가기는 원격 데스크톱만 — remote-file-transfer-design §12 ③).
+    pub(crate) fn fm_link_is_gone(&self) -> bool {
+        match self {
+            Self::Ssh(_) => false,
+            Self::RemoteDesktop(rd) => !crate::remote_viewer_link::viewer_file_session_is_open(rd.session_id),
+        }
+    }
+
     pub(crate) async fn fm_roots(&self) -> Result<Vec<String>, IpcError> {
         match self {
             Self::Ssh(ssh) => Ok(ssh.fm_ssh_roots().await),

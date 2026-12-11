@@ -31,9 +31,14 @@ pub const FILE_PART_SUFFIX: &str = ".gpv-part";
 pub enum FileStreamOpen {
     /// 이 뒤로 양쪽이 `FileRpcRequest` · `FileRpcResponse` 프레임을 주고받는다. 세션에 동시에 하나.
     Rpc,
-    /// 호스트 → `FileDownloadHead` → 날 바이트 `size` 개 → FIN.
-    Download { path: String },
-    /// 호스트 → `FileUploadReply`(시작) → 뷰어가 날 바이트 `size` 개 + FIN → 호스트 → `FileUploadReply`(끝).
+    /// 호스트 → `FileDownloadHead` → 날 바이트 `size - offset` 개 → FIN.
+    Download {
+        path: String,
+        /// 뷰어가 가진 `.gpv-part` 의 길이(§12 이어받기). 옛 호스트는 모르는 필드라 무시하고 응답 머리에 0 을 답한다.
+        #[serde(default, skip_serializing_if = "file_wire_is_zero")]
+        offset: u64,
+    },
+    /// 호스트 → `FileUploadReply`(시작) → 뷰어가 날 바이트 `size - offset` 개 + FIN → 호스트 → `FileUploadReply`(끝).
     Upload {
         dir: String,
         name: String,
@@ -44,6 +49,9 @@ pub enum FileStreamOpen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
         overwrite: bool,
+        /// 뷰어가 시작 응답의 `offset` 을 따를 줄 안다(§12). 없으면 호스트는 0 부터 받고 끝내지 못한 조각을 지운다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
     },
     /// `dir` 안의 항목 `names`(파일 · 폴더)를 같은 폴더의 `zip_name` 으로 묶는다 — 호스트가 자기 디스크에서 만든다. 뷰어는 머리만 보내고
     /// 송신을 끝낸다. 호스트 → `FileZipFrame`: `started` 한 번 → `progress` 여러 번 → `done` | `err` → FIN. 취소 = 뷰어가 스트림을 놓는다.
@@ -208,7 +216,7 @@ pub struct FileRpcResponse {
     pub reply: FileRpcReply,
 }
 
-/// `download` 의 응답 머리 — `ok` 뒤로 날 바이트 `size` 개가 온다.
+/// `download` 의 응답 머리 — `ok` 뒤로 날 바이트 `size - offset` 개가 온다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum FileDownloadHead {
@@ -218,16 +226,26 @@ pub enum FileDownloadHead {
         mtime_ms: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
+        /// 호스트가 실제로 건너뛴 길이(§12). 옛 호스트는 싣지 않는다(0).
+        #[serde(default, skip_serializing_if = "file_wire_is_zero")]
+        offset: u64,
     },
     Err(FileWireError),
 }
 
-/// `upload` 의 시작 응답과 끝 응답이 같은 모양이다.
+/// `upload` 의 시작 응답과 끝 응답이 같은 모양이다. `offset` 은 시작 응답에만 뜻이 있다 — 호스트가 가진 조각의 길이(§12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum FileUploadReply {
-    Ok {},
+    Ok {
+        #[serde(default, skip_serializing_if = "file_wire_is_zero")]
+        offset: u64,
+    },
     Err(FileWireError),
+}
+
+fn file_wire_is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]
@@ -242,8 +260,8 @@ mod tests {
     #[test]
     fn stream_heads_keep_their_json_shape_and_unknown_kinds_are_tolerated() {
         assert_eq!(json(&FileStreamOpen::Rpc), r#"{"type":"rpc"}"#);
-        assert_eq!(json(&FileStreamOpen::Download { path: r"C:\a.txt".into() }), r#"{"type":"download","path":"C:\\a.txt"}"#);
-        let upload = FileStreamOpen::Upload { dir: "/home/me".into(), name: "a.sh".into(), size: 12, mtime_ms: Some(1_700_000_000_000), mode: Some(0o755), overwrite: false };
+        assert_eq!(json(&FileStreamOpen::Download { path: r"C:\a.txt".into(), offset: 0 }), r#"{"type":"download","path":"C:\\a.txt"}"#);
+        let upload = FileStreamOpen::Upload { dir: "/home/me".into(), name: "a.sh".into(), size: 12, mtime_ms: Some(1_700_000_000_000), mode: Some(0o755), overwrite: false, resume: false };
         assert_eq!(json(&upload), r#"{"type":"upload","dir":"/home/me","name":"a.sh","size":12,"mtimeMs":1700000000000,"mode":493,"overwrite":false}"#);
         let frame = encode_wire_frame_within(&upload, FILE_STREAM_HEAD_MAX_BYTES).unwrap();
         assert_eq!(decode_control_frame_body::<FileStreamOpen>(&frame[4..]).unwrap(), upload);
@@ -262,12 +280,34 @@ mod tests {
             assert_eq!(serde_json::from_str::<FileZipFrame>(expected).unwrap(), frame);
         }
 
-        assert_eq!(json(&FileDownloadHead::Ok { size: 5, mtime_ms: Some(9), mode: None }), r#"{"ok":{"size":5,"mtimeMs":9}}"#);
+        assert_eq!(json(&FileDownloadHead::Ok { size: 5, mtime_ms: Some(9), mode: None, offset: 0 }), r#"{"ok":{"size":5,"mtimeMs":9}}"#);
         let err = FileDownloadHead::Err(FileWireError::new(FileWireErrorCode::UnsupportedPath, "no"));
         assert_eq!(json(&err), r#"{"err":{"code":"unsupportedPath","message":"no"}}"#);
         assert_eq!(serde_json::from_str::<FileDownloadHead>(&json(&err)).unwrap(), err);
-        assert_eq!(json(&FileUploadReply::Ok {}), r#"{"ok":{}}"#);
-        assert_eq!(serde_json::from_str::<FileUploadReply>(r#"{"ok":{}}"#).unwrap(), FileUploadReply::Ok {});
+        assert_eq!(json(&FileUploadReply::Ok { offset: 0 }), r#"{"ok":{}}"#);
+        assert_eq!(serde_json::from_str::<FileUploadReply>(r#"{"ok":{}}"#).unwrap(), FileUploadReply::Ok { offset: 0 });
+    }
+
+    #[test]
+    fn resume_fields_ride_only_when_set_and_old_shapes_read_as_defaults() {
+        // §12: 새 필드는 값이 있을 때만 실린다 — 옛 상대는 모르는 필드를 무시하고, 옛 모양은 기본값(0 · false)으로 읽힌다
+        let download = FileStreamOpen::Download { path: "/a".into(), offset: 4096 };
+        assert_eq!(json(&download), r#"{"type":"download","path":"/a","offset":4096}"#);
+        assert_eq!(serde_json::from_str::<FileStreamOpen>(&json(&download)).unwrap(), download);
+        assert_eq!(serde_json::from_str::<FileStreamOpen>(r#"{"type":"download","path":"/a"}"#).unwrap(), FileStreamOpen::Download { path: "/a".into(), offset: 0 });
+        let upload = FileStreamOpen::Upload { dir: "/d".into(), name: "n".into(), size: 9, mtime_ms: Some(5), mode: None, overwrite: true, resume: true };
+        assert_eq!(json(&upload), r#"{"type":"upload","dir":"/d","name":"n","size":9,"mtimeMs":5,"overwrite":true,"resume":true}"#);
+        assert_eq!(serde_json::from_str::<FileStreamOpen>(&json(&upload)).unwrap(), upload);
+        assert!(matches!(
+            serde_json::from_str::<FileStreamOpen>(r#"{"type":"upload","dir":"/d","name":"n","size":9,"overwrite":true}"#).unwrap(),
+            FileStreamOpen::Upload { resume: false, .. }
+        ));
+        let head = FileDownloadHead::Ok { size: 10, mtime_ms: Some(9), mode: None, offset: 3 };
+        assert_eq!(json(&head), r#"{"ok":{"size":10,"mtimeMs":9,"offset":3}}"#);
+        assert_eq!(serde_json::from_str::<FileDownloadHead>(&json(&head)).unwrap(), head);
+        assert_eq!(serde_json::from_str::<FileDownloadHead>(r#"{"ok":{"size":10}}"#).unwrap(), FileDownloadHead::Ok { size: 10, mtime_ms: None, mode: None, offset: 0 });
+        assert_eq!(json(&FileUploadReply::Ok { offset: 7 }), r#"{"ok":{"offset":7}}"#);
+        assert_eq!(serde_json::from_str::<FileUploadReply>(r#"{"ok":{"offset":7}}"#).unwrap(), FileUploadReply::Ok { offset: 7 });
     }
 
     #[test]
@@ -322,7 +362,7 @@ mod tests {
     fn head_and_rpc_frames_are_limited_before_their_body_is_read() {
         assert!(matches!(wire_frame_body_len_within((FILE_STREAM_HEAD_MAX_BYTES as u32 + 1).to_le_bytes(), FILE_STREAM_HEAD_MAX_BYTES), Err(RemoteWireError::FrameTooLarge { .. })));
         assert_eq!(wire_frame_body_len_within((FILE_RPC_FRAME_MAX_BYTES as u32).to_le_bytes(), FILE_RPC_FRAME_MAX_BYTES), Ok(FILE_RPC_FRAME_MAX_BYTES));
-        let huge_name = FileStreamOpen::Download { path: "a".repeat(FILE_STREAM_HEAD_MAX_BYTES) };
+        let huge_name = FileStreamOpen::Download { path: "a".repeat(FILE_STREAM_HEAD_MAX_BYTES), offset: 0 };
         assert!(encode_wire_frame_within(&huge_name, FILE_STREAM_HEAD_MAX_BYTES).is_err());
         // 한 페이지(1000개)가 이름 255바이트짜리여도 RPC 프레임 안에 든다 — 호스트는 그보다 큰 몫(이스케이프)을 바이트 예산으로 자른다
         let entries = vec![FileWireEntry { name: "가".repeat(85), kind: FileWireEntryKind::File, size: u64::MAX, mtime_ms: Some(i64::MAX) }; FILE_LIST_PAGE_MAX_ENTRIES];

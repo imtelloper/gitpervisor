@@ -11,7 +11,7 @@ use super::transfer_plan::fm_remote_join;
 use super::transfer_run::{FmFileOutcome, FmProgressMeter, FmTransferEvent, FmTransferSummary};
 use super::FmRemoteConn;
 use crate::error::{ErrorCode, IpcError};
-use crate::i18n::text_file_manager;
+use crate::i18n::{text_file_manager, text_remote};
 use crate::remote_viewer_link::ViewerFileTransferNews;
 
 /// zip 의 끝 → 요약과 마지막 이벤트. 취소는 `FileEnded` 를 보내지 않는다 — 받기 · 보내기의 엔진과 같다(화면은 `cancelled` 로 접는다).
@@ -24,6 +24,11 @@ fn fm_zip_finish(end: FmRdTransferEnd, zip_path: &str) -> (FmTransferSummary, Op
             ended(FmFileOutcome::Failed, Some(text_file_manager::fm_rd_zip_failed(zip_path, &reason))),
         ),
         FmRdTransferEnd::Cancelled => (FmTransferSummary { cancelled: true, ..Default::default() }, None),
+        // zip 은 호스트가 자기 디스크에서 만든다 — 이어서 할 조각이 없어 자동 이어 가기에 걸지 않고 실패로 적는다
+        FmRdTransferEnd::Disconnected => (
+            FmTransferSummary { failed: 1, ..Default::default() },
+            ended(FmFileOutcome::Failed, Some(text_file_manager::fm_rd_zip_failed(zip_path, &text_remote::remote_viewer_files_session_ended()))),
+        ),
     }
 }
 
@@ -99,5 +104,10 @@ mod tests {
         let (s, e) = fm_zip_finish(FmRdTransferEnd::Cancelled, r"C:\d\a.zip");
         assert_eq!(s, FmTransferSummary { cancelled: true, ..Default::default() });
         assert_eq!(e, None, "취소는 FileEnded 를 보내지 않는다");
+
+        // 끊김: zip 은 이을 조각이 없어 자동 이어 가기(disconnected)에 걸지 않고 실패로 적는다
+        let (s, e) = fm_zip_finish(FmRdTransferEnd::Disconnected, r"C:\d\a.zip");
+        assert_eq!(s, FmTransferSummary { failed: 1, ..Default::default() });
+        assert!(matches!(e, Some(FmTransferEvent::FileEnded { outcome: FmFileOutcome::Failed, .. })));
     }
 }

@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpv_remote_core::file_paths::{FILE_NAME_MAX_BYTES, HOST_FILE_PATH_MAX_BYTES};
@@ -16,14 +18,17 @@ use gpv_remote_core::file_wire::{
     FileDownloadHead, FileRpcOk, FileRpcOp, FileRpcReply, FileRpcRequest, FileRpcResponse, FileStreamOpen, FileUploadReply, FileWireError, FileWireErrorCode, FileZipFrame, FILE_LIST_PAGE_MAX_ENTRIES,
     FILE_RPC_FRAME_MAX_BYTES, FILE_RPC_REPLY_TIMEOUT_MS, FILE_STREAM_HEAD_MAX_BYTES, FILE_TRANSFER_IDLE_TIMEOUT_MS, FILE_TRANSFER_PROGRESS_PER_SECOND_MAX,
 };
-use gpv_remote_core::local_frame::{FileTransferResult, ViewerNetToGuiMessage};
+use gpv_remote_core::local_frame::{FileDownloadResume, FileTransferResult, ViewerNetToGuiMessage};
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncSeekExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::file_transfer_io::{copy_exact_file_bytes, file_mtime_ms, file_unix_mode, file_wire_error_of_io, FilePartWriter, FileSendStreamGuard};
+use crate::file_transfer_io::{
+    copy_exact_file_bytes, file_mtime_ms, file_part_marks_match, file_unix_mode, file_wire_error_of_io, FileCopyFailure, FilePartWriter, FileSendStreamGuard,
+};
 use crate::remote_frame_io::{read_wire_message_within, write_wire_message_within};
 use crate::viewer::ViewerGuiSink;
 
@@ -254,7 +259,53 @@ fn viewer_file_progress(sink: &ViewerGuiSink, pace: &mut ViewerFileProgressPace,
     }
 }
 
-async fn viewer_file_download(conn: Connection, sink: ViewerGuiSink, transfer_id: u32, remote_path: String, local_path: String, overwrite: bool) -> Result<(), FileWireError> {
+/// 받기를 어디부터 하나 — 호스트의 응답 머리를 본 뒤(§12).
+#[derive(Debug, PartialEq, Eq)]
+enum ViewerFileDownloadStart {
+    /// 요청한 자리부터(0 이면 처음부터) — 남은 조각을 그대로 잇는다.
+    At(u64),
+    /// 옛 호스트가 요청한 `offset` 을 모르고 0 을 답했다 — 조각을 버리고 처음부터.
+    FromZeroForOldHost,
+}
+
+/// 호스트를 믿지 않고 응답 머리를 견준다: (1) 걷은 뒤 원본이 바뀌었으면(크기 · 수정 시각이 기대값과 다르다) 실패 (2) 요청한 자리와 같으면
+/// 이어 받기 (3) 0 이 아닌 요청에 0 이면 옛 호스트 (4) 그 밖의 값(청하지 않은 자리 · 원본보다 뒤)은 실패.
+fn viewer_file_download_start(resume: Option<FileDownloadResume>, requested: u64, size: u64, mtime_ms: Option<i64>, offset: u64) -> Result<ViewerFileDownloadStart, FileWireError> {
+    if let Some(expected) = resume {
+        if size != expected.size || !file_part_marks_match(mtime_ms, Some(expected.mtime_ms)) {
+            return Err(viewer_file_error(FileWireErrorCode::Io, "the file on the host changed after it was listed — start the transfer again"));
+        }
+    }
+    if offset > size {
+        return Err(viewer_file_error(FileWireErrorCode::Io, "the host answered a resume offset past the end of the file"));
+    }
+    if offset == requested {
+        return Ok(ViewerFileDownloadStart::At(offset));
+    }
+    if offset == 0 {
+        return Ok(ViewerFileDownloadStart::FromZeroForOldHost);
+    }
+    Err(viewer_file_error(FileWireErrorCode::Io, "the host answered a resume offset that was not asked for"))
+}
+
+/// 받다 멈춘 조각을 남겨도 되는가(§12): 읽기 오류(연결 끊김 · 호스트의 reset — 세션 끝도 그렇게 온다) · 무진행은 남긴다. 크기 어긋남 ·
+/// 쓰기 오류는 버린다. 사용자의 취소는 여기를 지나지 않는다(future 가 놓인다 — `run_viewer_file_transfer`).
+fn viewer_download_failure_keeps_part(failure: &FileCopyFailure) -> bool {
+    match failure {
+        FileCopyFailure::Read(_) | FileCopyFailure::Idle => true,
+        FileCopyFailure::SourceEndedEarly { .. } | FileCopyFailure::SourceTooLong | FileCopyFailure::Write(_) => false,
+    }
+}
+
+struct ViewerFileDownload {
+    remote_path: String,
+    local_path: String,
+    overwrite: bool,
+    resume: Option<FileDownloadResume>,
+}
+
+async fn viewer_file_download(conn: Connection, sink: ViewerGuiSink, transfer_id: u32, download: ViewerFileDownload, discard_on_cancel: Arc<AtomicBool>) -> Result<(), FileWireError> {
+    let ViewerFileDownload { remote_path, local_path, overwrite, resume } = download;
     let local = PathBuf::from(local_path);
     if !local.is_absolute() {
         return Err(viewer_file_error(FileWireErrorCode::InvalidPath, "the destination on this computer must be an absolute path"));
@@ -263,21 +314,75 @@ async fn viewer_file_download(conn: Connection, sink: ViewerGuiSink, transfer_id
     if !overwrite && tokio::fs::symlink_metadata(&local).await.is_ok() {
         return Err(viewer_file_error(FileWireErrorCode::Exists, "an item with that name already exists on this computer"));
     }
+    let requested = match resume {
+        Some(expected) => FilePartWriter::resumable_len(&local, expected.size, Some(expected.mtime_ms)).await.map_err(|e| file_wire_error_of_io(&e))?,
+        None => 0,
+    };
     let (send, mut recv) = viewer_file_open_stream(&conn).await?;
     let mut send = FileSendStreamGuard::new(send);
-    write_wire_message_within(send.stream(), &FileStreamOpen::Download { path: remote_path }, FILE_STREAM_HEAD_MAX_BYTES).await.map_err(|e| viewer_file_link_error(&e))?;
+    write_wire_message_within(send.stream(), &FileStreamOpen::Download { path: remote_path, offset: requested }, FILE_STREAM_HEAD_MAX_BYTES).await.map_err(|e| viewer_file_link_error(&e))?;
     // 머리 뒤로 보낼 것이 없다 — 취소는 받는 쪽을 놓아(stop_sending) 알린다
     send.finish();
-    let (size, mtime_ms, mode) = match viewer_file_read_head::<FileDownloadHead>(&mut recv).await? {
-        FileDownloadHead::Ok { size, mtime_ms, mode } => (size, mtime_ms, mode),
+    let (size, mtime_ms, mode, offset) = match viewer_file_read_head::<FileDownloadHead>(&mut recv).await? {
+        FileDownloadHead::Ok { size, mtime_ms, mode, offset } => (size, mtime_ms, mode, offset),
         FileDownloadHead::Err(e) => return Err(e),
     };
-    let mut part = FilePartWriter::create(&local).await.map_err(|e| file_wire_error_of_io(&e))?;
+    let (mut part, offset) = match (viewer_file_download_start(resume, requested, size, mtime_ms, offset), resume) {
+        (Ok(ViewerFileDownloadStart::At(offset)), Some(expected)) if offset > 0 => {
+            // `requested` 를 잰 것과 같은 기대값으로 다시 연다 — 그사이 조각이 바뀌었으면 자리가 어긋나 믿지 않는다
+            let (part, found) = FilePartWriter::resume_or_create(&local, expected.size, Some(expected.mtime_ms)).await.map_err(|e| file_wire_error_of_io(&e))?;
+            if found != offset {
+                part.discard();
+                return Err(viewer_file_error(FileWireErrorCode::Io, "the partial file on this computer changed while resuming — start the transfer again"));
+            }
+            (part, offset)
+        }
+        // 처음부터 · 옛 호스트 — `create` 가 남은 조각을 지우고 새로 만든다(0 이 아닌 자리는 `resume` 이 있어야 청한다 — 위 갈래)
+        (Ok(_), _) => (FilePartWriter::create(&local).await.map_err(|e| file_wire_error_of_io(&e))?, 0),
+        (Err(e), _) => {
+            if resume.is_some() {
+                file_part_remove_leftover(&local).await;
+            }
+            return Err(e);
+        }
+    };
+    if let (Some(_), Some(mark_ms)) = (resume, mtime_ms) {
+        part.keep_on_drop(mark_ms, Some(discard_on_cancel));
+    }
     let mut pace = ViewerFileProgressPace::default();
-    // 머리의 size 를 넘는 바이트가 오면 실패다 — `.gpv-part` 는 drop 이 지우고, 놓인 수신 스트림이 호스트에 멈춤을 알린다
-    copy_exact_file_bytes(&mut recv, part.file(), size, true, |done| viewer_file_progress(&sink, &mut pace, transfer_id, done)).await.map_err(|failure| failure.wire_error())?;
-    // 권한 비트는 호스트가 유닉스일 때만 실려 오고, 이 PC 가 유닉스일 때만 적용된다
-    part.commit(mtime_ms, mode, overwrite).await
+    // 머리의 size 를 넘는 바이트가 오면 실패다 — 놓인 수신 스트림이 호스트에 멈춤을 알린다. 진행은 건너뛴 길이를 포함한다(GUI 의 누적이 파일 크기에 닿게)
+    let received = copy_exact_file_bytes(&mut recv, part.file(), size - offset, true, |done| viewer_file_progress(&sink, &mut pace, transfer_id, offset + done)).await;
+    match received {
+        // 권한 비트는 호스트가 유닉스일 때만 실려 오고, 이 PC 가 유닉스일 때만 적용된다
+        Ok(()) => part.commit(mtime_ms, mode, overwrite).await,
+        Err(failure) => {
+            if viewer_download_failure_keeps_part(&failure) {
+                part.leave_marked().await;
+            } else {
+                part.discard();
+            }
+            Err(failure.wire_error())
+        }
+    }
+}
+
+/// 걷은 뒤 원본이 바뀐 받기의 남은 조각을 지운다 — 다음에 엉뚱한 원본에 이어 붙지 않게(표식도 다시 맞지 않겠지만 남길 까닭이 없다).
+async fn file_part_remove_leftover(local: &std::path::Path) {
+    let mut part_name = local.file_name().unwrap_or_default().to_os_string();
+    part_name.push(gpv_remote_core::file_wire::FILE_PART_SUFFIX);
+    match tokio::fs::remove_file(local.with_file_name(part_name)).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("remote-net: a partial file of a changed source could not be removed: {e}"),
+    }
+}
+
+/// 호스트의 시작 응답 `offset` 을 믿지 않는다 — 원본보다 뒤 · 청하지 않은 이어받기는 실패다.
+fn viewer_file_upload_offset_checked(resume: bool, offset: u64, size: u64) -> Result<u64, FileWireError> {
+    if offset > size || (!resume && offset != 0) {
+        return Err(viewer_file_error(FileWireErrorCode::Io, "the host answered a resume offset that does not fit the file"));
+    }
+    Ok(offset)
 }
 
 struct ViewerFileUpload {
@@ -285,6 +390,7 @@ struct ViewerFileUpload {
     remote_dir: String,
     name: String,
     overwrite: bool,
+    resume: bool,
 }
 
 async fn viewer_file_upload(conn: Connection, sink: ViewerGuiSink, transfer_id: u32, upload: ViewerFileUpload) -> Result<(), FileWireError> {
@@ -296,17 +402,29 @@ async fn viewer_file_upload(conn: Connection, sink: ViewerGuiSink, transfer_id: 
     let size = meta.len();
     let (send, mut recv) = viewer_file_open_stream(&conn).await?;
     let mut send = FileSendStreamGuard::new(send);
-    let head = FileStreamOpen::Upload { dir: upload.remote_dir, name: upload.name, size, mtime_ms: file_mtime_ms(&meta), mode: file_unix_mode(&meta), overwrite: upload.overwrite };
+    let head = FileStreamOpen::Upload {
+        dir: upload.remote_dir,
+        name: upload.name,
+        size,
+        mtime_ms: file_mtime_ms(&meta),
+        mode: file_unix_mode(&meta),
+        overwrite: upload.overwrite,
+        resume: upload.resume,
+    };
     write_wire_message_within(send.stream(), &head, FILE_STREAM_HEAD_MAX_BYTES).await.map_err(|e| viewer_file_link_error(&e))?;
-    if let FileUploadReply::Err(e) = viewer_file_read_head::<FileUploadReply>(&mut recv).await? {
-        return Err(e);
+    let offset = match viewer_file_read_head::<FileUploadReply>(&mut recv).await? {
+        FileUploadReply::Ok { offset } => viewer_file_upload_offset_checked(upload.resume, offset, size)?,
+        FileUploadReply::Err(e) => return Err(e),
+    };
+    if offset > 0 {
+        file.seek(io::SeekFrom::Start(offset)).await.map_err(|e| file_wire_error_of_io(&e))?;
     }
     let mut pace = ViewerFileProgressPace::default();
     // 보내는 도중 이 PC 의 파일이 줄면 실패다 — 끝내지 못한 송신 스트림은 지킴이가 reset 해서 호스트가 `.gpv-part` 를 지운다
-    copy_exact_file_bytes(&mut file, send.stream(), size, false, |done| viewer_file_progress(&sink, &mut pace, transfer_id, done)).await.map_err(|failure| failure.wire_error())?;
+    copy_exact_file_bytes(&mut file, send.stream(), size - offset, false, |done| viewer_file_progress(&sink, &mut pace, transfer_id, offset + done)).await.map_err(|failure| failure.wire_error())?;
     send.finish();
     match viewer_file_read_head::<FileUploadReply>(&mut recv).await? {
-        FileUploadReply::Ok {} => Ok(()),
+        FileUploadReply::Ok { .. } => Ok(()),
         FileUploadReply::Err(e) => Err(e),
     }
 }
@@ -369,13 +487,29 @@ async fn viewer_file_zip(conn: Connection, sink: ViewerGuiSink, transfer_id: u32
 
 /// 전송 하나의 일생: 끝(성공 · 실패) 또는 취소 중 먼저 온 것. 취소면 `work` 가 놓이며 송신 스트림 reset · `.gpv-part` 삭제가 먼저
 /// 끝나고, 그 뒤에 GUI 가 끝을 듣는다.
-async fn run_viewer_file_transfer(sink: ViewerGuiSink, transfer_id: u32, cancel: oneshot::Receiver<()>, work: impl Future<Output = Result<(), FileWireError>>) {
+///
+/// 취소와 세션 끝의 중단(태스크 abort)은 둘 다 `work` 를 놓는 것이라 drop 만으로는 구별되지 않는다 — 이어받기 받기는 세션 끝에는 조각을
+/// 남기고 취소에는 지운다(§12). 그래서 취소일 때만 놓기 **전에** `discard_on_cancel` 을 세운다(select! 는 처리부를 돌기 전에 다른 갈래를
+/// 놓으므로 처리부에서 세우면 늦다). 보내는 쪽이 보내지 않고 놓인 것(세션 끝 — 이 태스크는 곧 중단된다)은 취소가 아니다.
+async fn run_viewer_file_transfer(
+    sink: ViewerGuiSink,
+    transfer_id: u32,
+    cancel: oneshot::Receiver<()>,
+    discard_on_cancel: Arc<AtomicBool>,
+    work: impl Future<Output = Result<(), FileWireError>>,
+) {
+    let cancelled = async move {
+        match cancel.await {
+            Ok(()) => discard_on_cancel.store(true, Ordering::Release),
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
     let result = tokio::select! {
         done = work => match done {
             Ok(()) => FileTransferResult::Ok,
             Err(e) => FileTransferResult::Err(viewer_file_error_cleaned(e)),
         },
-        _ = cancel => FileTransferResult::Cancelled,
+        () = cancelled => FileTransferResult::Cancelled,
     };
     let _gui_gone = sink.message(&ViewerNetToGuiMessage::FileTransferEnded { transfer_id, result }).await;
 }
@@ -433,30 +567,37 @@ impl ViewerFileSession {
         self.transfer.as_ref().filter(|transfer| !transfer.task.is_finished()).map(|_| viewer_file_error(FileWireErrorCode::Io, "another file transfer is in progress"))
     }
 
-    async fn start_transfer(&mut self, transfer_id: u32, work: impl Future<Output = Result<(), FileWireError>> + Send + 'static) {
+    /// `work` 는 취소 깃발(`run_viewer_file_transfer`)을 받아 전송 future 를 만든다 — 받기만 쓴다.
+    async fn start_transfer<F>(&mut self, transfer_id: u32, work: impl FnOnce(Arc<AtomicBool>) -> F)
+    where
+        F: Future<Output = Result<(), FileWireError>> + Send + 'static,
+    {
         if let Some(refusal) = self.transfer_refusal() {
             let _gui_gone = self.sink.message(&ViewerNetToGuiMessage::FileTransferEnded { transfer_id, result: FileTransferResult::Err(refusal) }).await;
             return;
         }
         let (cancel, cancelled) = oneshot::channel();
-        let task = tokio::spawn(run_viewer_file_transfer(self.sink.clone(), transfer_id, cancelled, work));
+        let discard_on_cancel = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(run_viewer_file_transfer(self.sink.clone(), transfer_id, cancelled, discard_on_cancel.clone(), work(discard_on_cancel)));
         self.transfer = Some(ViewerFileTransfer { transfer_id, cancel: Some(cancel), task });
     }
 
-    pub(crate) async fn download(&mut self, transfer_id: u32, remote_path: String, local_path: String, overwrite: bool) {
-        let work = viewer_file_download(self.conn.clone(), self.sink.clone(), transfer_id, remote_path, local_path, overwrite);
-        self.start_transfer(transfer_id, work).await;
+    pub(crate) async fn download(&mut self, transfer_id: u32, remote_path: String, local_path: String, overwrite: bool, resume: Option<FileDownloadResume>) {
+        let (conn, sink) = (self.conn.clone(), self.sink.clone());
+        let download = ViewerFileDownload { remote_path, local_path, overwrite, resume };
+        self.start_transfer(transfer_id, move |discard_on_cancel| viewer_file_download(conn, sink, transfer_id, download, discard_on_cancel)).await;
     }
 
-    pub(crate) async fn upload(&mut self, transfer_id: u32, local_path: String, remote_dir: String, name: String, overwrite: bool) {
-        let work = viewer_file_upload(self.conn.clone(), self.sink.clone(), transfer_id, ViewerFileUpload { local_path, remote_dir, name, overwrite });
-        self.start_transfer(transfer_id, work).await;
+    pub(crate) async fn upload(&mut self, transfer_id: u32, local_path: String, remote_dir: String, name: String, overwrite: bool, resume: bool) {
+        let work = viewer_file_upload(self.conn.clone(), self.sink.clone(), transfer_id, ViewerFileUpload { local_path, remote_dir, name, overwrite, resume });
+        // 보내기의 취소는 송신 스트림 reset 이고(호스트가 조각을 지운다) 이쪽에 지울 조각이 없다
+        self.start_transfer(transfer_id, |_| work).await;
     }
 
     /// 묶기도 전송 하나로 센다 — 동시에 하나 · 취소 · 허용 검사가 받기 · 보내기와 같다.
     pub(crate) async fn zip(&mut self, transfer_id: u32, remote_dir: String, names: Vec<String>, zip_name: String) {
         let work = viewer_file_zip(self.conn.clone(), self.sink.clone(), transfer_id, ViewerFileZip { remote_dir, names, zip_name });
-        self.start_transfer(transfer_id, work).await;
+        self.start_transfer(transfer_id, |_| work).await;
     }
 
     pub(crate) fn cancel(&mut self, transfer_id: u32) {
@@ -467,8 +608,8 @@ impl ViewerFileSession {
         }
     }
 
-    /// 세션이 끝났다: 태스크를 중단하고 기다린다 — 놓이는 전송이 송신 스트림을 reset 하고 `.gpv-part` 를 지운다. GUI 에는 전송의 끝을
-    /// 따로 알리지 않는다(`State { disconnected }` 가 간다).
+    /// 세션이 끝났다: 태스크를 중단하고 기다린다 — 놓이는 전송이 송신 스트림을 reset 하고 `.gpv-part` 를 지운다(이어받기 받기면 취소 깃발이
+    /// 서지 않아 표식을 찍어 남긴다 — §12). GUI 에는 전송의 끝을 따로 알리지 않는다(`State { disconnected }` 가 간다).
     pub(crate) async fn shutdown(&mut self) {
         let rpc = self.rpc.take().map(|(_, task)| task);
         let transfer = self.transfer.take().map(|transfer| transfer.task);
@@ -520,6 +661,45 @@ mod tests {
         let FileRpcReply::Err(e) = reply else { panic!("오류가 그대로 가야 한다") };
         assert_eq!(e.code, FileWireErrorCode::NotFound);
         assert!(e.message.starts_with("gonex") && e.message.chars().count() == PEER_TEXT_MAX_CHARS);
+    }
+
+    #[test]
+    fn a_download_resumes_only_where_it_asked_and_an_old_host_restarts_it_from_zero() {
+        use ViewerFileDownloadStart as Start;
+        let mark = 1_700_000_000_000;
+        let expected = Some(FileDownloadResume { size: 100, mtime_ms: mark });
+        assert_eq!(viewer_file_download_start(expected, 40, 100, Some(mark + 999), 40), Ok(Start::At(40)));
+        assert_eq!(viewer_file_download_start(expected, 0, 100, Some(mark), 0), Ok(Start::At(0)));
+        // 옛 호스트: 요청한 offset 을 모르고 0 을 답한다(필드를 싣지 않는다) — 조각을 버리고 처음부터
+        assert_eq!(viewer_file_download_start(expected, 40, 100, Some(mark), 0), Ok(Start::FromZeroForOldHost));
+        // 걷은 뒤 원본이 바뀌었다(크기 · 시각) · 시각을 안 준다
+        assert!(viewer_file_download_start(expected, 40, 101, Some(mark), 40).is_err());
+        assert!(viewer_file_download_start(expected, 40, 100, Some(mark + 5_000), 40).is_err());
+        assert!(viewer_file_download_start(expected, 40, 100, None, 40).is_err());
+        // 청하지 않은 자리 · 원본보다 뒤
+        assert!(viewer_file_download_start(expected, 40, 100, Some(mark), 30).is_err());
+        assert!(viewer_file_download_start(None, 0, 100, Some(mark), 30).is_err());
+        assert!(viewer_file_download_start(None, 0, 10, None, 11).is_err());
+        // 이어받기를 청하지 않은 받기는 지금 그대로
+        assert_eq!(viewer_file_download_start(None, 0, 100, None, 0), Ok(Start::At(0)));
+    }
+
+    #[test]
+    fn an_upload_start_offset_must_fit_the_file_and_be_asked_for() {
+        assert_eq!(viewer_file_upload_offset_checked(true, 40, 100), Ok(40));
+        assert_eq!(viewer_file_upload_offset_checked(true, 100, 100), Ok(100));
+        assert_eq!(viewer_file_upload_offset_checked(false, 0, 100), Ok(0));
+        assert!(viewer_file_upload_offset_checked(true, 101, 100).is_err());
+        assert!(viewer_file_upload_offset_checked(false, 40, 100).is_err());
+    }
+
+    #[test]
+    fn a_stopped_download_keeps_its_part_only_when_the_link_broke() {
+        assert!(viewer_download_failure_keeps_part(&FileCopyFailure::Read(io::Error::from(io::ErrorKind::ConnectionReset))));
+        assert!(viewer_download_failure_keeps_part(&FileCopyFailure::Idle));
+        assert!(!viewer_download_failure_keeps_part(&FileCopyFailure::SourceTooLong));
+        assert!(!viewer_download_failure_keeps_part(&FileCopyFailure::SourceEndedEarly { done: 3 }));
+        assert!(!viewer_download_failure_keeps_part(&FileCopyFailure::Write(io::Error::from(io::ErrorKind::StorageFull))));
     }
 
     #[tokio::test(start_paused = true)]

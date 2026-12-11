@@ -745,7 +745,7 @@ async fn viewer_session_on_connection(
                     }
                     ViewerHostMessageAction::ApplyClipboard(text) => (Ok(()), sink.message(&ViewerNetToGuiMessage::ClipboardText { text }).await),
                     // 이 뒤로 클립보드는 어느 쪽도 지나가지 않고(`granted`) 새 파일 요청은 `filesNotAllowed` 다. 진행 중이던 전송은 호스트가
-                    // 스트림을 reset 해서 실패로 끝난다 — 받던 파일의 `.gpv-part` 는 그 전송이 지운다
+                    // 스트림을 reset 해서 실패로 끝난다 — 받던 파일의 `.gpv-part` 는 그 전송이 지운다(이어받기 받기면 표식을 찍어 남긴다)
                     ViewerHostMessageAction::LowerToView => {
                         granted = Some(RemotePermission::View);
                         files.set_allowed(false);
@@ -801,12 +801,12 @@ async fn viewer_session_on_connection(
                         files.rpc(id, request).await;
                         Ok(())
                     }
-                    Some(GuiToViewerNetMessage::FileDownload { transfer_id, remote_path, local_path, overwrite }) => {
-                        files.download(transfer_id, remote_path, local_path, overwrite).await;
+                    Some(GuiToViewerNetMessage::FileDownload { transfer_id, remote_path, local_path, overwrite, resume }) => {
+                        files.download(transfer_id, remote_path, local_path, overwrite, resume).await;
                         Ok(())
                     }
-                    Some(GuiToViewerNetMessage::FileUpload { transfer_id, local_path, remote_dir, name, overwrite }) => {
-                        files.upload(transfer_id, local_path, remote_dir, name, overwrite).await;
+                    Some(GuiToViewerNetMessage::FileUpload { transfer_id, local_path, remote_dir, name, overwrite, resume }) => {
+                        files.upload(transfer_id, local_path, remote_dir, name, overwrite, resume).await;
                         Ok(())
                     }
                     Some(GuiToViewerNetMessage::FileZip { transfer_id, remote_dir, names, zip_name }) => {
@@ -899,7 +899,7 @@ async fn viewer_session_on_connection(
     if let Some(video_task) = video_task {
         video_task.abort();
     }
-    // 파일 태스크도 같다. 진행 중이던 받기의 `.gpv-part` 는 여기서 지워진다
+    // 파일 태스크도 같다. 진행 중이던 받기의 `.gpv-part` 는 여기서 지워진다(이어받기 받기면 표식을 찍어 남긴다 — §12)
     files.shutdown().await;
     if said_bye {
         // 세션 종료의 정본은 close 가 아니라 Bye 다 — 닿은 뒤에 닫는다

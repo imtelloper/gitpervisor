@@ -107,13 +107,14 @@ export default function FileManagerWindow({ remote }: { remote: FileManagerRemot
   }, [remote, attempt]);
 
   // 진행 중·대기 중인 전송이 있는 채로 창을 닫으려 하면 한 번 묻는다(설계 F10) — destroy() 는 CloseRequested 를 다시 발화시키지 않는다.
+  // 재접속을 기다리는 전송도 센다 — 창을 닫으면 자동 이어 가기가 말없이 사라진다.
   useEffect(() => {
     const win = getCurrentWebviewWindow();
     let off: (() => void) | undefined;
     let gone = false;
     void win
       .onCloseRequested((e) => {
-        if (!useFileTransfers.getState().jobs.some((j) => j.status !== "ended")) return;
+        if (!useFileTransfers.getState().jobs.some((j) => j.status !== "ended" || j.awaitingReconnect)) return;
         e.preventDefault();
         const w = t.window;
         useUi.getState().askConfirm({

@@ -197,6 +197,92 @@
 - **실기**(자동화 못 하는 것): 서로 다른 PC 두 대에서 1GB 파일 왕복 · 릴레이 경유 속도 · Windows ↔ Linux 이름 충돌
   (`a:b` 같은 이름이 "만들 수 없는 이름"으로 실패하는지).
 
+## 12. 이어받기(2026-12-11)
+
+사용자 요청: 130GB 폴더를 1.9MB/s 로 보내다(약 19시간) 끊기면 처음부터 다시가 아니라 이어서. 세 겹으로 한다.
+
+**① 파일 단위(와이어 변경 없음 · 옛 호스트에도 된다).** 전송 목록의 [이어서 전송] = 같은 항목을 `skip_identical`(file-manager-design
+§5-3 의 "같은 파일은 건너뛰기")을 건 채 다시 돈다. 다 옮긴 파일은 제 이름 · 제 수정 시각으로 놓여 있어 묻지 않고 건너뛴다.
+
+**② 파일 중간부터(양쪽이 새 판일 때).** 받는 쪽이 `.gpv-part` 를 남기고, 다음 전송에서 **받는 쪽이 어디부터 받을지 정한다.**
+
+- **남기는 조건**: 받는 쪽이 완성하지 못하고 놓일 때, 그 전송이 이어받기를 아는 상대의 것이고(`resume`) 원본 수정 시각을 알면
+  `.gpv-part` 를 지우지 않고 **수정 시각을 원본의 것으로 찍어 둔다(표식)**. 표식이 "이 조각은 그 원본의 앞부분"이라는 유일한 근거다 —
+  내용은 견주지 않는다("같은 파일" 판정과 같은 믿음: 크기 · 수정 시각). 표식을 못 찍고 죽으면(전원 차단 · 프로세스 강제 종료) 조각의
+  시각이 원본과 달라 다음에 처음부터 받는다 — 덜 내려간 꼬리를 믿는 일이 없다.
+- **지우는 경우(지금 그대로)**: 사용자의 취소(뷰어 net 이 스트림을 reset — 호스트는 읽기 오류 `ConnectionReset`) · 알린 크기보다
+  많이/적게 옴 · 쓰기 오류 · 길이 0. **남기는 경우**: 연결 끊김 · 60초 무진행 · 세션 끝의 태스크 중단.
+- **이어받을 조건**(받는 쪽이 본다): `.gpv-part` 가 링크가 아닌 일반 파일(`symlink_metadata`) ∧ 0 < 길이 ≤ 원본 크기 ∧ 조각의 수정
+  시각이 원본의 것과 2초 안(양쪽 다 아는 값). 아니면 지우고 0 부터.
+- **와이어**(모르는 필드는 양쪽 다 무시한다 — 버전은 그대로):
+
+  | 메시지 | 추가 | 뜻 |
+  |---|---|---|
+  | `upload` 머리(V→H) | `resume: bool`(기본 false) | 뷰어가 시작 응답의 `offset` 을 따를 줄 안다. 없으면 호스트는 지금처럼 0 부터 받고 끝나면 조각을 지운다 |
+  | `upload` 시작 응답(H→V) | `ok.offset: u64`(기본 0) | 호스트가 가진 조각의 길이 — 뷰어는 원본의 `offset` 부터 `size - offset` 바이트를 보낸다. 옛 호스트는 안 실어 0 |
+  | `download` 머리(V→H) | `offset: u64`(기본 0) | 뷰어가 가진 조각의 길이 |
+  | `download` 응답 머리(H→V) | `ok.offset: u64`(기본 0) | 호스트가 **실제로** 건너뛴 길이 — 그 뒤로 `size - offset` 바이트. 옛 호스트는 요청의 `offset` 을 무시하고 0 을 답한다(안 실음) → 뷰어는 조각을 버리고 0 부터 받는다. 요청과 다른 0 아닌 값은 오류 |
+
+  `download` 에서 뷰어 net 은 GUI 가 준 기대값(걷기가 본 크기 · 수정 시각)으로 조각의 표식을 보고, 응답 머리의 크기 · 수정 시각이 그
+  기대값과 다르면(걷은 뒤 원본이 바뀌었다) 조각을 지우고 실패로 끝낸다. 호스트는 `offset > size` 를 거절한다.
+- **로컬 프레임**: `FileUpload` 에 `resume: bool`, `FileDownload` 에 `resume: Option<{ size, mtime_ms }>`. 진행 통지의 `bytes_done` 은
+  건너뛴 길이를 포함한다(화면의 누적이 파일 크기에 닿게).
+- **남는 것**: 이어지지 못한 조각은 받는 쪽 폴더에 `이름.gpv-part` 로 남는다(목록에 보인다 — 지워도 된다). FT9 는 그대로다 — 조각이
+  완성본 이름으로 놓이는 일은 없다. 이어받기를 모르는 뷰어(`resume` 없음)와의 전송은 지금처럼 세션 끝에 지운다.
+
+**③ 재접속 뒤 자동으로.** 엔진은 원격 데스크톱 전송 중 접속이 끝난 것을 알면 남은 파일을 하나씩 실패시키지 않고 **거기서 멈추고**
+요약에 `disconnected: true` 를 싣는다. 파일 창은 그 전송을 "다시 연결되면 이어서 전송"으로 두고 5초마다 가벼운 요청(`fm_remote_roots`)
+으로 탭이 다시 붙었는지 본다 — 붙으면 ①을 스스로 누른다. 사용자가 X 로 기다리기를 멈출 수 있다. 자동은 접속이 끊긴 경우에만 건다
+(권한 오류 같은 실패에 걸면 끝없이 돈다). SSH 원격은 ①만이다.
+
+검증: net 통합 시험(끊긴 올리기를 이으면 조각 뒤부터만 온다 · 표식이 다르면 0 부터 · 취소는 지금처럼 지운다 · `resume` 없는 뷰어는
+지금 그대로 · 받기 대칭 · 옛 호스트 응답(`offset` 없음)이면 뷰어가 0 부터), e2e 74(실제 경로에서 앞부분이 **다른 바이트인** 조각을
+미리 두고 보내/받아 결과가 "조각 + 원본의 뒤"인지 — 정말 중간부터 갔다는 증거).
+
+**구현(2026-12-11)** — 이름으로 찾는다:
+
+- 조각: `FilePartWriter`(net `file_transfer_io.rs`)의 `resumable_len`(열지 않고 잴 길이) · `resume_or_create`(표식이 맞으면 append 로 열고
+  연 뒤 길이 · 종류를 다시 본다 — 본 뒤 바뀌었으면 처음부터) · `keep_on_drop(표식, 취소 깃발)`(남기기 모드) · `leave_marked`(실패를 받아
+  처리하는 곳의 확실한 남기기: flush → `into_std` → 표식) · `discard`(남기기 모드여도 지움). 이을 길이 판정은 순수 함수
+  `file_part_resume_offset`(허용 차 `FILE_PART_MARK_TOLERANCE_MS` = 2초). drop 의 남기기는 최선이다 — 쓰기가 진행 중이라 핸들을 못
+  넘겨받으면 경로로 다시 열어 찍고, 그 쓰기가 뒤에 끝나 시각이 바뀌면 다음에 처음부터 받는다(안전한 쪽). 빈 조각 · 못 찍은 조각은 지운다.
+- **reset 과 연결 끊김의 구별**: iroh 1.5(noq)의 `RecvStream` 은 `ReadError` 를 io 오류 안에 그대로 싣는다(`From<ReadError> for
+  io::Error` — reset 은 kind `ConnectionReset`, 끊김은 `NotConnected`). kind 보다 좁게 원래 값을 꺼내 본다:
+  `file_read_error_is_peer_reset`(`ReadError::Reset` 다운캐스트). 고정: 단위 테스트(`only_a_peer_reset_reads_as_a_reset…`) + 통합 시험
+  `an_upload_cut_by_a_lost_link_leaves_a_marked_part_that_the_next_session_resumes`(reset 없이 `conn.close` → 표식 찍힌 조각이 남는다) ·
+  `cancelling_a_transfer_from_the_viewer_leaves_no_part_file_on_either_side`(이어받기를 건 채 취소 → 양쪽 다 지운다).
+- 호스트: `host_file_upload_part`(`resume ∧ mtimeMs` 이면 이어받기 + 남기기) · `host_upload_failure_keeps_part`(읽기 오류 중 reset 이
+  아닌 것 · Idle → 남김, 나머지 → 버림) · 받기는 `host_file_open_for_download_from`(`offset > size` 면 `invalidPath`, 아니면 seek).
+  감사 줄의 bytes 는 이어 보낸 양이 아니라 파일 크기다.
+- 뷰어 net: 응답 머리 판정은 순수 함수 `viewer_file_download_start`(바뀐 원본 → 실패 + 조각 삭제 · 같은 자리 → 잇기 · 0 이 아닌 요청에 0
+  → 옛 호스트, 0 부터 · 그 밖 → 실패), 보내기의 시작 응답은 `viewer_file_upload_offset_checked`(원본보다 뒤 · 청하지 않은 offset 은
+  실패). 받기 실패의 남김 판정은 `viewer_download_failure_keeps_part`(읽기 오류 — 호스트의 reset 포함, 세션 끝이 그렇게 온다 — · Idle).
+  취소와 세션 끝 중단은 둘 다 future 를 놓는 것이라 `run_viewer_file_transfer` 가 **취소일 때만 놓기 전에** `discard_on_cancel` 을
+  세운다(select! 는 처리부보다 먼저 다른 갈래를 놓는다). 보내는 쪽이 보내지 않고 놓인 것(세션 끝 — 곧 중단된다)은 취소가 아니다.
+- GUI 엔진: 원격 데스크톱 받기 · 보내기는 늘 `resume` 을 싣는다(받기는 걷기의 `mtime_secs` 가 있을 때). 멈춤 판정은 순수 함수 둘 —
+  `fm_rd_transfer_end(None, false)` = `Disconnected`(수신기는 접속이 끝날 때만 끝 없이 닫힌다), `fm_rd_transfer_begin_failed(사유,
+  viewer_file_session_is_open(탭))` = 그 탭이 지금 파일을 못 쓰면 `Disconnected`, 쓸 수 있으면(뷰어 net 이 바쁨) 그 파일만 실패.
+  "다른 전송이 진행 중"은 뷰어 net 의 끝 소식(`Some(Err)`)으로 와서 끊김으로 세지 않는다. 요약은 `FmTransferSummary.disconnected`.
+  파일 사이의 확인 단계(받는 폴더 목록 · 있는지 묻기)에서 끊기면 그 파일은 "확인 실패"로 돌아온다 — 실행 루프가 실패한 파일마다
+  `FmRemoteConn::fm_link_is_gone()` 을 보고 끊겨 있으면 실패로 세지 않고 같은 멈춤으로 바꾼다(e2e 74 가 끊긴 접속에서 전송을 시작해 잰다).
+- 화면: `fmJobShouldAwaitReconnect`(src/stores/fileTransfers.ts — 원격 데스크톱 전송 ∧ (`disconnected` ∨ (전송 전체 오류 ∧ 직후
+  `fm_remote_roots` 실패)) ∧ 자동 횟수 < `FM_AUTO_RESUME_MAX`(50)). 기다리는 전송이 있는 동안만 스토어 구독이 5초 타이머를 켜고
+  `fmProbeReconnect` 가 `fm_remote_roots` 성공 시 `resume`(①)을 누른다. X = 기다리기만 멈춤. 기다리는 전송은 [끝난 전송 지우기]에서
+  남기고, 창 닫기 확인에도 센다.
+
+**설계와 달라진 점 · 남은 한계**
+
+- 남기기 모드여도 **완성하지 못한 commit**(다 받았는데 이름 충돌 · rename 실패)은 지운다 — 다 받은 조각이 완성본 이름을 못 얻은 것이라
+  남겨도 다음 전송이 같은 충돌로 끝난다.
+- **뷰어가 끝낸 세션**(탭 닫기 · 앱 종료)의 올리기: 뷰어 net 이 태스크를 중단하면 송신 지킴이가 reset 을 보내고, 호스트는 그것을 취소로
+  읽어 조각을 지운다. 남는 것은 reset 이 닿지 못하는 **진짜 끊김**(망 단절 · 절전)과 호스트 쪽 세션 끝이다. 사용자의 요청(긴 전송 중
+  망이 끊김)은 이쪽이다.
+- 파일 하나가 끊김 직전에 뷰어 net 의 읽기 오류(`Some(Err)`)로 먼저 끝나면 그 파일은 실패로 세고, 다음 파일에서 멈춘다(`disconnected`).
+  그 파일이 마지막이었으면 자동 기다리기에 걸리지 않는다 — [이어서 전송]은 보이고, 조각은 남아 있어 누르면 이어 간다.
+- zip 은 `Disconnected` 도 실패로 적는다(이을 조각이 없다 — 예전과 같은 문구).
+- 링크인 조각의 통합 시험은 링크를 만들 수 있는 곳에서만 돈다(Windows 개발자 모드 · 관리자 아니면 건너뛴다 — 순수 함수 시험이 종류
+  판정을 본다, 유닉스는 단위 시험이 링크를 따라가지 않는 것을 잰다).
+
 ## 11. 미결정 · 미실측
 
 | # | 내용 | 권장 |

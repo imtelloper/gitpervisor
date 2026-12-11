@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use gpv_remote_core::local_frame::GuiToViewerNetMessage;
+use gpv_remote_core::local_frame::{FileDownloadResume, GuiToViewerNetMessage};
 
 use super::remote_desktop::{FmRdRemote, FmRdTransferEnd};
 use super::remote_ssh::{fm_sftp_code, FmSshRemote};
@@ -100,6 +100,9 @@ pub struct FmTransferSummary {
     pub skipped: u64,
     pub failed: u64,
     pub cancelled: bool,
+    /// 원격 데스크톱 접속이 끝나 거기서 멈췄다(remote-file-transfer-design §12 ③) — 그 파일은 실패로 세지 않았다. 파일 창이 다시 붙기를
+    /// 기다렸다가 이어서 전송한다.
+    pub disconnected: bool,
 }
 
 // ── 진행 표시 ───────────────────────────────────────────────────────────────
@@ -139,6 +142,8 @@ enum FmFileResult {
     Skipped,
     Failed(String),
     Cancelled,
+    /// 원격 데스크톱 접속이 끝났다 — 남은 파일도 다 같은 까닭으로 실패할 것이라 거기서 멈춘다.
+    Disconnected,
 }
 
 enum FmConflictDecision {
@@ -165,11 +170,15 @@ struct FmTransferJob<'a, E> {
 }
 
 /// 전송 하나를 끝까지 돈다. `Err` = 시작하지 못했다(대상 폴더가 잘못됐다 · 항목이 상한을 넘었다).
+/// `skip_identical` = 처음부터 "같은 파일은 건너뛰기"(`fm_same_file`)를 건 채로 돈다 — 끊긴 전송의 [이어서 전송]이 쓴다: 앞서 다 옮긴
+/// 파일은 묻지 않고 건너뛰고, 덜 옮긴 파일은 받는 쪽에 제 이름으로 없어(`.gpv-part` 뿐이었다) 다시 간다 — 원격 데스크톱이고 양쪽이 새
+/// 판이면 그 조각 뒤부터(remote-file-transfer-design §12 ②), 아니면 처음부터.
 pub(crate) async fn fm_transfer_execute<E: FnMut(FmTransferEvent) + Send>(
     remote: &FmRemoteConn,
     direction: FmTransferDirection,
     items: &[FmTransferItem],
     dest_dir: &str,
+    skip_identical: bool,
     emit: E,
     cancel: &CancellationToken,
     answers: &mut mpsc::UnboundedReceiver<FmConflictReply>,
@@ -180,7 +189,7 @@ pub(crate) async fn fm_transfer_execute<E: FnMut(FmTransferEvent) + Send>(
         cancel,
         answers,
         sticky: None,
-        skip_identical: false,
+        skip_identical,
         dest_dirs: HashMap::new(),
         meter: FmProgressMeter { started: Instant::now(), last: None },
         bytes_done: 0,
@@ -222,13 +231,23 @@ pub(crate) async fn fm_transfer_execute<E: FnMut(FmTransferEvent) + Send>(
                 FmTransferDirection::Upload => job.fm_upload_file(file, dest_dir).await,
             },
         };
+        // 파일 사이의 확인 단계(받는 폴더 목록 · 있는지 묻기)에서 접속이 끝나면 그 파일은 "확인 실패"로 돌아온다 — 그대로 세면 남은
+        // 파일이 전부 같은 까닭으로 하나씩 실패하고 재접속 뒤 자동 이어 가기도 걸리지 않는다(작은 파일이 많은 폴더에서 흔한 자리다).
+        let result = match result {
+            FmFileResult::Failed(_) if file.blocked.is_none() && remote.fm_link_is_gone() => FmFileResult::Disconnected,
+            other => other,
+        };
         let (outcome, message) = match result {
             FmFileResult::Done => (FmFileOutcome::Done, None),
             FmFileResult::Skipped => (FmFileOutcome::Skipped, None),
             FmFileResult::Failed(m) => (FmFileOutcome::Failed, Some(m)),
-            // 끝나지 않은 파일은 FileEnded 를 보내지 않는다 — 화면은 반환값의 cancelled 로 나머지를 접는다.
+            // 끝나지 않은 파일은 FileEnded 를 보내지 않는다 — 화면은 반환값의 cancelled · disconnected 로 나머지를 접는다.
             FmFileResult::Cancelled => {
                 summary.cancelled = true;
+                break;
+            }
+            FmFileResult::Disconnected => {
+                summary.disconnected = true;
                 break;
             }
         };
@@ -240,13 +259,14 @@ pub(crate) async fn fm_transfer_execute<E: FnMut(FmTransferEvent) + Send>(
         (job.emit)(FmTransferEvent::FileEnded { index, outcome, message });
     }
     log::info!(
-        "[file-manager] transfer {direction:?} files={} bytes={} done={} skipped={} failed={} cancelled={}",
+        "[file-manager] transfer {direction:?} files={} bytes={} done={} skipped={} failed={} cancelled={} disconnected={}",
         plan.files.len(),
         job.bytes_done,
         summary.done,
         summary.skipped,
         summary.failed,
-        summary.cancelled
+        summary.cancelled,
+        summary.disconnected
     );
     Ok(summary)
 }
@@ -536,11 +556,13 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
         match remote {
             FmRemoteConn::Ssh(ssh) => self.fm_ssh_download_file(ssh, file, &parent, &dest, &display).await,
             FmRemoteConn::RemoteDesktop(rd) => {
+                // 원격 데스크톱 받기는 늘 이어받기를 건다(§12) — 걷기가 본 크기 · 수정 시각이 조각의 표식을 견줄 기대값이다
                 let start = |transfer_id| GuiToViewerNetMessage::FileDownload {
                     transfer_id,
                     remote_path: file.src.clone(),
                     local_path: dest.to_string_lossy().into_owned(),
                     overwrite,
+                    resume: file.mtime_secs.map(|secs| FileDownloadResume { size: file.bytes, mtime_ms: secs.saturating_mul(1000) }),
                 };
                 self.fm_rd_transfer_file(rd, file, &display, start).await
             }
@@ -643,7 +665,14 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
         let result = match remote {
             FmRemoteConn::Ssh(ssh) => self.fm_ssh_upload_file(ssh, file, &parent, &final_name, &dest, &display, overwrite).await,
             FmRemoteConn::RemoteDesktop(rd) => {
-                let start = |transfer_id| GuiToViewerNetMessage::FileUpload { transfer_id, local_path: file.src.clone(), remote_dir: parent.clone(), name: final_name.clone(), overwrite };
+                let start = |transfer_id| GuiToViewerNetMessage::FileUpload {
+                    transfer_id,
+                    local_path: file.src.clone(),
+                    remote_dir: parent.clone(),
+                    name: final_name.clone(),
+                    overwrite,
+                    resume: true,
+                };
                 self.fm_rd_transfer_file(rd, file, &display, start).await
             }
         };
@@ -749,6 +778,7 @@ impl<E: FnMut(FmTransferEvent) + Send> FmTransferJob<'_, E> {
             }
             FmRdTransferEnd::Failed(reason) => FmFileResult::Failed(text_file_manager::fm_rd_transfer_failed(display, &reason)),
             FmRdTransferEnd::Cancelled => FmFileResult::Cancelled,
+            FmRdTransferEnd::Disconnected => FmFileResult::Disconnected,
         }
     }
 }
@@ -820,8 +850,10 @@ mod tests {
         assert_eq!(d, FmTransferDirection::Download);
         let it: FmTransferItem = serde_json::from_str(r#"{"path":"/a","isDir":true}"#).unwrap();
         assert_eq!(it.path, "/a");
-        let s = FmTransferSummary { done: 1, skipped: 2, failed: 3, cancelled: true };
-        assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"done":1,"skipped":2,"failed":3,"cancelled":true}"#);
+        let s = FmTransferSummary { done: 1, skipped: 2, failed: 3, cancelled: true, disconnected: false };
+        assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"done":1,"skipped":2,"failed":3,"cancelled":true,"disconnected":false}"#);
+        let s = FmTransferSummary { done: 1, disconnected: true, ..Default::default() };
+        assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"done":1,"skipped":0,"failed":0,"cancelled":false,"disconnected":true}"#);
     }
 
     // ── 테스트 안 SFTP 서버 왕복 ────────────────────────────────────────────
@@ -892,6 +924,17 @@ mod tests {
         direction: FmTransferDirection,
         items: &[(&str, bool)],
         dest: &str,
+        on_event: impl FnMut(&FmTransferEvent, &CancellationToken, &mpsc::UnboundedSender<FmConflictReply>) + Send,
+    ) -> (FmTransferSummary, Vec<FmTransferEvent>) {
+        fm_run_with(rig, direction, items, dest, false, on_event)
+    }
+
+    fn fm_run_with(
+        rig: &FmTestRig,
+        direction: FmTransferDirection,
+        items: &[(&str, bool)],
+        dest: &str,
+        skip_identical: bool,
         mut on_event: impl FnMut(&FmTransferEvent, &CancellationToken, &mpsc::UnboundedSender<FmConflictReply>) + Send,
     ) -> (FmTransferSummary, Vec<FmTransferEvent>) {
         let cancel = CancellationToken::new();
@@ -904,6 +947,7 @@ mod tests {
             direction,
             &items,
             dest,
+            skip_identical,
             |e| {
                 on_event(&e, &cancel, &tx);
                 events.push(e);
@@ -986,7 +1030,7 @@ mod tests {
         std::fs::create_dir(&down).unwrap();
         let dest = down.to_string_lossy().into_owned();
         let (s, events) = fm_run(&rig, FmTransferDirection::Download, &[("/src", true), ("/top.txt", false)], &dest, fm_no_events);
-        assert_eq!(s, FmTransferSummary { done: 3, skipped: 0, failed: 0, cancelled: false });
+        assert_eq!(s, FmTransferSummary { done: 3, skipped: 0, failed: 0, cancelled: false, disconnected: false });
         assert_eq!(events[0], FmTransferEvent::Planned { files: 3, bytes: (big.len() + small.len() + 3) as u64 });
         assert_eq!(std::fs::read(down.join("src/big.bin")).unwrap(), big);
         assert_eq!(std::fs::read(down.join("src/sub/small.txt")).unwrap(), small);
@@ -1000,7 +1044,7 @@ mod tests {
         let src = down.join("src").to_string_lossy().into_owned();
         let top = down.join("top.txt").to_string_lossy().into_owned();
         let (s, _) = fm_run(&rig, FmTransferDirection::Upload, &[(&src, true), (&top, false)], "/up", fm_no_events);
-        assert_eq!(s, FmTransferSummary { done: 3, skipped: 0, failed: 0, cancelled: false });
+        assert_eq!(s, FmTransferSummary { done: 3, skipped: 0, failed: 0, cancelled: false, disconnected: false });
         assert_eq!(std::fs::read(root.join("up/src/big.bin")).unwrap(), big);
         assert_eq!(std::fs::read(root.join("up/src/sub/small.txt")).unwrap(), small);
         assert!(root.join("up/src/empty").is_dir());
@@ -1025,7 +1069,7 @@ mod tests {
                 tx.send(FmConflictReply { answer: answers.next().unwrap(), apply_to_rest: false, skip_identical: false }).unwrap();
             }
         });
-        assert_eq!(summary, FmTransferSummary { done: 2, skipped: 1, failed: 0, cancelled: false });
+        assert_eq!(summary, FmTransferSummary { done: 2, skipped: 1, failed: 0, cancelled: false, disconnected: false });
         assert_eq!(events.iter().filter(|e| matches!(e, FmTransferEvent::Conflict { .. })).count(), 3);
         assert_eq!(std::fs::read(root.join("dst/o.txt")).unwrap(), b"new");
         assert_eq!(std::fs::read(root.join("dst/s.txt")).unwrap(), b"old");
@@ -1091,7 +1135,7 @@ mod tests {
             }
         });
         assert_eq!(asked, ["/dst/1-same.txt", "/dst/3-newer.txt", "/dst/4-size.txt"], "같은 파일(2초 안)은 다시 묻지 않는다");
-        assert_eq!(summary, FmTransferSummary { done: 2, skipped: 2, failed: 0, cancelled: false });
+        assert_eq!(summary, FmTransferSummary { done: 2, skipped: 2, failed: 0, cancelled: false, disconnected: false });
         assert_eq!(std::fs::read(root.join("dst/1-same.txt")).unwrap(), b"abc");
         assert_eq!(std::fs::read(root.join("dst/2-same-fat.txt")).unwrap(), b"xyz");
         assert_eq!(std::fs::read(root.join("dst/3-newer.txt")).unwrap(), b"new");
@@ -1119,6 +1163,49 @@ mod tests {
         assert_eq!(std::fs::read(down.join("3-newer.txt")).unwrap(), b"new");
     }
 
+    /// [이어서 전송] — 끊긴 폴더 전송을 같은 항목으로 다시 돌리면 앞서 다 옮긴 파일은 묻지 않고 건너뛰고, 없는 파일만 옮긴다.
+    /// 이름만 같고 내용이 다른 파일은 지금처럼 묻는다(말없이 덮거나 빼지 않는다).
+    #[test]
+    fn fm_resume_skips_finished_files_without_asking_and_sends_the_rest() {
+        let rig = fm_test_rig(&[]);
+        let root = rig.remote_root.path();
+        const T: u64 = 1_700_000_000;
+        let src = rig.local.path().join("rec");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        fm_test_write_at(&src.join("1-done.bin"), b"first", T);
+        fm_test_write_at(&src.join("2-cut.bin"), b"second", T);
+        fm_test_write_at(&src.join("sub").join("3-later.bin"), b"third", T);
+        fm_test_write_at(&src.join("4-changed.bin"), b"newer", T + 60);
+        // 끊기기 전까지: 1 은 다 갔고(시각 복원까지), 2 는 받는 중이라 `.gpv-part` 뿐이었고, 3 은 아직이다. 4 는 이름만 같은 다른 파일.
+        std::fs::create_dir_all(root.join("dst/rec")).unwrap();
+        fm_test_write_at(&root.join("dst/rec/1-done.bin"), b"first", T);
+        fm_test_write_at(&root.join("dst/rec/4-changed.bin"), b"older", T);
+        let item = src.to_string_lossy().into_owned();
+        let mut asked = Vec::new();
+        let (summary, _) = fm_run_with(&rig, FmTransferDirection::Upload, &[(item.as_str(), true)], "/dst", true, |e, _, tx| {
+            if let FmTransferEvent::Conflict { path } = e {
+                asked.push(path.clone());
+                tx.send(FmConflictReply { answer: FmConflictAnswer::Overwrite, apply_to_rest: false, skip_identical: false }).unwrap();
+            }
+        });
+        assert_eq!(asked, ["/dst/rec/4-changed.bin"], "다 옮긴 파일은 묻지 않고, 내용이 다른 파일만 묻는다");
+        assert_eq!(summary, FmTransferSummary { done: 3, skipped: 1, failed: 0, cancelled: false, disconnected: false });
+        assert_eq!(std::fs::read(root.join("dst/rec/2-cut.bin")).unwrap(), b"second");
+        assert_eq!(std::fs::read(root.join("dst/rec/sub/3-later.bin")).unwrap(), b"third");
+        assert_eq!(std::fs::read(root.join("dst/rec/4-changed.bin")).unwrap(), b"newer");
+
+        // 한 번 더 이어도(전부 끝난 뒤) 아무것도 다시 옮기지 않는다 — 받기 방향도 같다
+        let (again, _) = fm_run_with(&rig, FmTransferDirection::Upload, &[(item.as_str(), true)], "/dst", true, fm_no_events);
+        assert_eq!(again, FmTransferSummary { done: 0, skipped: 4, failed: 0, cancelled: false, disconnected: false });
+        let down = rig.local.path().join("down");
+        std::fs::create_dir(&down).unwrap();
+        std::fs::create_dir(down.join("rec")).unwrap();
+        fm_test_write_at(&down.join("rec").join("1-done.bin"), b"first", T);
+        let (back, _) = fm_run_with(&rig, FmTransferDirection::Download, &[("/dst/rec", true)], &down.to_string_lossy(), true, fm_no_events);
+        assert_eq!(back, FmTransferSummary { done: 3, skipped: 1, failed: 0, cancelled: false, disconnected: false });
+        assert_eq!(std::fs::read(down.join("rec/sub/3-later.bin")).unwrap(), b"third");
+    }
+
     /// 올리기는 받는 폴더 목록을 한 번만 받는다(session-1). 목록을 받은 뒤 원격에 생긴 같은 이름은 덮지 않고 그 파일만 실패한다.
     #[test]
     fn fm_upload_never_overwrites_a_name_that_appeared_after_the_listing() {
@@ -1136,7 +1223,7 @@ mod tests {
                 std::fs::write(root.join("r/b.txt"), b"theirs").unwrap();
             }
         });
-        assert_eq!(summary, FmTransferSummary { done: 1, skipped: 0, failed: 1, cancelled: false }, "{events:?}");
+        assert_eq!(summary, FmTransferSummary { done: 1, skipped: 0, failed: 1, cancelled: false, disconnected: false }, "{events:?}");
         assert_eq!(std::fs::read(root.join("r/b.txt")).unwrap(), b"theirs", "덮어쓰지 않는다");
         assert_eq!(fm_files_under(&root.join("r")), ["a.txt", "b.txt"], "남은 .gpv-part 없음");
 

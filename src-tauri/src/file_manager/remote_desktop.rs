@@ -16,7 +16,9 @@ use super::{FileManagerRemote, FmEntry, FmEntryKind, FmPathStyle, FmRemoteConn, 
 use crate::commands::validate_new_name;
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::{text_file_manager, text_files, text_remote};
-use crate::remote_viewer_link::{viewer_file_rpc_begin, viewer_file_transfer_begin, viewer_files_host_name, viewer_net_send_to_session, ViewerFileTransferNews};
+use crate::remote_viewer_link::{
+    viewer_file_rpc_begin, viewer_file_session_is_open, viewer_file_transfer_begin, viewer_files_host_name, viewer_net_send_to_session, ViewerFileTransferNews,
+};
 
 /// 폴더 크기 하나에 방문할 폴더 상한 — 호스트가 RPC 를 초당 50건으로 늦춰(`FILE_RPC_PER_SECOND_MAX`) 3천 개면 1분이다.
 const FM_RD_SIZE_MAX_DIRS: usize = 3_000;
@@ -151,17 +153,31 @@ pub(crate) enum FmRdTransferEnd {
     /// 뷰어 net(또는 호스트)이 준 사유 — 문구에 넣을 텍스트.
     Failed(String),
     Cancelled,
+    /// 접속이 끝나서 끝났다 — 엔진은 그 파일을 실패로 세지 않고 멈춘다(remote-file-transfer-design §12 ③).
+    Disconnected,
 }
 
-/// 뷰어 net 이 알린 끝(`None` = 끝을 듣기 전에 접속이 끝났다)과 이쪽이 취소를 보냈는지로 전송 하나의 끝을 정한다. 취소를 보낸 뒤의 실패는
-/// 취소다 — 뷰어 net 은 취소를 스트림 reset 으로 하고, 그 reset 이 실패로 먼저 보고될 수 있다. 취소를 보냈어도 다 끝난 파일은 끝난 것이다.
+/// 뷰어 net 이 알린 끝(`None` = 끝을 듣기 전에 접속이 끝났다 — 수신기는 접속이 끝날 때만 끝 없이 닫힌다)과 이쪽이 취소를 보냈는지로 전송
+/// 하나의 끝을 정한다. 취소를 보낸 뒤의 실패는 취소다 — 뷰어 net 은 취소를 스트림 reset 으로 하고, 그 reset 이 실패로 먼저 보고될 수 있다.
+/// 취소를 보냈어도 다 끝난 파일은 끝난 것이다.
 pub(crate) fn fm_rd_transfer_end(ended: Option<FileTransferResult>, cancel_sent: bool) -> FmRdTransferEnd {
     match ended {
         Some(FileTransferResult::Ok) => FmRdTransferEnd::Done,
         Some(FileTransferResult::Cancelled) => FmRdTransferEnd::Cancelled,
         Some(FileTransferResult::Err(_)) | None if cancel_sent => FmRdTransferEnd::Cancelled,
         Some(FileTransferResult::Err(e)) => FmRdTransferEnd::Failed(e.message),
-        None => FmRdTransferEnd::Failed(text_remote::remote_viewer_files_session_ended().to_string()),
+        None => FmRdTransferEnd::Disconnected,
+    }
+}
+
+/// 전송을 뷰어 net 에 맡기지조차 못했다(`viewer_file_transfer_begin` 실패). 그 탭의 접속이 지금 파일을 못 쓰면(끊김 · 끝내는 중) 접속이
+/// 끝난 것이고, 쓸 수 있는데 실패했으면(뷰어 net 이 바쁨) 그 파일만의 실패다. "다른 전송이 진행 중"은 여기가 아니라 뷰어 net 의 끝
+/// 소식(`Some(Err)`)으로 온다 — 끊김으로 세지 않는다.
+pub(crate) fn fm_rd_transfer_begin_failed(reason: String, session_open: bool) -> FmRdTransferEnd {
+    if session_open {
+        FmRdTransferEnd::Failed(reason)
+    } else {
+        FmRdTransferEnd::Disconnected
     }
 }
 
@@ -332,7 +348,7 @@ impl FmRdRemote {
     ) -> FmRdTransferEnd {
         let (transfer_id, mut news) = match viewer_file_transfer_begin(self.session_id, start) {
             Ok(begun) => begun,
-            Err(e) => return FmRdTransferEnd::Failed(e.message),
+            Err(e) => return fm_rd_transfer_begin_failed(e.message, viewer_file_session_is_open(self.session_id)),
         };
         let mut cancel_sent = false;
         loop {
@@ -425,6 +441,14 @@ mod tests {
         assert_eq!(fm_rd_transfer_end(failed(), false), FmRdTransferEnd::Failed("reset".into()));
         assert_eq!(fm_rd_transfer_end(failed(), true), FmRdTransferEnd::Cancelled);
         assert_eq!(fm_rd_transfer_end(None, true), FmRdTransferEnd::Cancelled);
-        assert_eq!(fm_rd_transfer_end(None, false), FmRdTransferEnd::Failed(text_remote::remote_viewer_files_session_ended().to_string()));
+        // 끝 소식 없이 닫혔다 = 접속이 끝났다 — 실패가 아니라 멈춤(재접속 뒤 이어 간다)
+        assert_eq!(fm_rd_transfer_end(None, false), FmRdTransferEnd::Disconnected);
+    }
+
+    #[test]
+    fn fm_rd_begin_failures_count_as_disconnected_only_when_the_session_is_gone() {
+        assert_eq!(fm_rd_transfer_begin_failed("ended".into(), false), FmRdTransferEnd::Disconnected);
+        // 접속은 살아 있는데 뷰어 net 이 바빴다 — 그 파일만의 실패다(끊김으로 세면 자동 이어 가기가 헛돈다)
+        assert_eq!(fm_rd_transfer_begin_failed("busy".into(), true), FmRdTransferEnd::Failed("busy".into()));
     }
 }
