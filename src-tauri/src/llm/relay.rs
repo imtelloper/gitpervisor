@@ -81,9 +81,8 @@ fn accept_loop(listener: TcpListener, token: String, app: AppHandle, alive: Arc<
             Ok((stream, _)) => {
                 if CONNS.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
                     CONNS.fetch_sub(1, Ordering::Relaxed);
-                    let mut s = stream;
                     // 응답을 못 보내도 연결은 곧 닫힌다 — 상한 초과를 알리는 것 이상의 의미가 없다.
-                    let _ = write_simple(&mut s, 503, "too many connections");
+                    let _ = write_simple(&stream, 503, "too many connections");
                     continue;
                 }
                 let (token, app) = (token.clone(), app.clone());
@@ -195,7 +194,7 @@ fn reason(code: u16) -> &'static str {
 }
 
 /// OpenAI 형식 오류 본문 — OpenCode가 `error.message`를 화면에 그대로 보여 준다.
-fn write_simple(stream: &mut TcpStream, code: u16, message: &str) -> std::io::Result<()> {
+fn write_simple(mut stream: &TcpStream, code: u16, message: &str) -> std::io::Result<()> {
     let body = serde_json::json!({ "error": { "message": message, "type": "gitpervisor_relay" } }).to_string();
     write!(
         stream,
@@ -209,30 +208,33 @@ fn write_simple(stream: &mut TcpStream, code: u16, message: &str) -> std::io::Re
 /// 연결 하나 = 요청 하나(응답 후 닫는다 — keep-alive를 흉내 내지 않는다).
 /// `resolve`가 상류를 정하고(필요하면 서버 기동), `touch`가 유휴 타이머를 민다 — 테스트는 가짜를 넘긴다.
 fn handle_conn(
-    mut stream: TcpStream,
+    stream: TcpStream,
     token: &str,
     resolve: &dyn Fn() -> Result<Endpoint, IpcError>,
     touch: &dyn Fn(),
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // `try_clone()`으로 읽기 쪽을 따로 두지 마라 — Windows에서 복제 소켓은 NO_HANDLE_INHERIT를 무시하고
+    // 상속 가능으로 생긴다(실측). 그 사이 앱이 띄운 자식(resolve가 띄우는 llama-server, git, 터미널)이
+    // 핸들을 물고 가서, 우리가 닫아도 FIN이 안 나가다가 자식이 끝나는 순간 RST가 나간다(10054).
+    let mut reader = BufReader::new(&stream);
     let Some(req) = read_head(&mut reader)? else {
-        return write_simple(&mut stream, 400, "bad request");
+        return write_simple(&stream, 400, "bad request");
     };
     // 인증을 가장 먼저 — 토큰 없는 요청은 경로·본문을 보기 전에 끊는다(모델 기동도 하지 않는다).
     if req.headers.get("authorization").map(String::as_str) != Some(&format!("Bearer {token}")) {
-        return write_simple(&mut stream, 401, "unauthorized");
+        return write_simple(&stream, 401, "unauthorized");
     }
     if !allowed_path(&req.path) {
-        return write_simple(&mut stream, 404, "not found");
+        return write_simple(&stream, 404, "not found");
     }
     let method = match req.method.as_str() {
         "GET" => reqwest::Method::GET,
         "POST" => reqwest::Method::POST,
-        _ => return write_simple(&mut stream, 405, "method not allowed"),
+        _ => return write_simple(&stream, 405, "method not allowed"),
     };
     if req.headers.contains_key("transfer-encoding") {
-        return write_simple(&mut stream, 411, "length required");
+        return write_simple(&stream, 411, "length required");
     }
     let len: usize = req
         .headers
@@ -240,14 +242,14 @@ fn handle_conn(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if len > MAX_BODY {
-        return write_simple(&mut stream, 413, "payload too large");
+        return write_simple(&stream, 413, "payload too large");
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
 
     let ep = match resolve() {
         Ok(ep) => ep,
-        Err(e) => return write_simple(&mut stream, 503, &e.to_string()),
+        Err(e) => return write_simple(&stream, 503, &e.to_string()),
     };
     touch();
     let body = if len > 0 { rewrite_model(&body, &ep.model) } else { body };
@@ -258,6 +260,7 @@ fn handle_conn(
         .cloned()
         .unwrap_or_else(|| "application/json".to_string());
 
+    let mut stream = &stream;
     tauri::async_runtime::block_on(async {
         let mut rb = server::http()
             .request(method, &url)
@@ -268,7 +271,7 @@ fn handle_conn(
         }
         let mut resp = match rb.send().await {
             Ok(r) => r,
-            Err(e) => return write_simple(&mut stream, 502, &text_db::llm_relay_upstream_failed(e)),
+            Err(e) => return write_simple(stream, 502, &text_db::llm_relay_upstream_failed(e)),
         };
         let code = resp.status().as_u16();
         let ctype = resp
@@ -370,7 +373,8 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let h = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
-            let mut reader = BufReader::new(s.try_clone().unwrap());
+            // try_clone 금지 — handle_conn 의 주석과 같은 이유(상속된 복제 소켓 → 다른 테스트의 자식이 끝날 때 RST).
+            let mut reader = BufReader::new(&s);
             let mut head = String::new();
             let mut len = 0usize;
             loop {

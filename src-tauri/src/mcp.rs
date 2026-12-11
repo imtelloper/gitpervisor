@@ -182,7 +182,8 @@ type ToolCall<'a> = &'a dyn Fn(&str, &Value) -> Result<String, String>;
 
 fn handle_conn(mut stream: TcpStream, port: u16, token: &str, allow_writes: bool, call: ToolCall) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // try_clone 금지 — 상속되는 복제 소켓이 자식 종료 때 RST 를 낸다(`llm/relay.rs` handle_conn 주석).
+    let mut reader = BufReader::new(&stream);
     let Some(req) = read_head(&mut reader)? else {
         return respond(&mut stream, 400, None);
     };
