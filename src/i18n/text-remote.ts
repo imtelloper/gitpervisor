@@ -745,7 +745,7 @@ const ko = {
     limitCommon:
       "한 번에 한 기기만 접속하고 모니터 하나만 보입니다. 연결이 끊기면 다시 승인해야 합니다. 이 PC가 절전 중이거나 릴레이가 없으면 접속되지 않습니다.",
     limitWindows:
-      "Windows: 관리자 권한으로 뜬 창·UAC 확인 창·잠금 화면도 보이고 조작됩니다(설치본에서만). Ctrl+Alt+Del은 툴바 버튼으로 보냅니다. 로그아웃한 뒤의 로그온 화면은 아직 안 됩니다.",
+      "Windows: 관리자 권한으로 뜬 창·UAC 확인 창·잠금 화면도 보이고 조작됩니다(설치본에서만). Ctrl+Alt+Del은 툴바 버튼으로 보냅니다. 로그아웃한 뒤의 로그온 화면은 기기마다 '로그아웃 상태에서도 접속'을 켜야 보입니다.",
     limitMac: "macOS: 처음 접속을 받을 때 화면 기록·손쉬운 사용 권한을 이 PC 앞에서 허용해야 합니다.",
     limitLinux:
       "Linux: Wayland 세션(GNOME — Ubuntu 기본값)은 처음 접속을 받을 때 이 PC 화면에 뜨는 화면 공유 동의 창에서 원격 조작 허용을 켜고 [공유]를 눌러야 합니다(선택은 기억됩니다). X11(Xorg) 세션은 그 창 없이 받습니다.",
@@ -1078,7 +1078,7 @@ export const remoteText = defineText(ko, {
       limitCommon:
         "Only one device connects at a time and only one monitor is shown. After a disconnect, approval is needed again. This PC cannot be reached while asleep or without a relay.",
       limitWindows:
-        "Windows: windows running as administrator, UAC prompts and the lock screen are shown and controllable (installed version only). Ctrl+Alt+Del is sent with the toolbar button. The sign-in screen after signing out is not supported yet.",
+        "Windows: windows running as administrator, UAC prompts and the lock screen are shown and controllable (installed version only). Ctrl+Alt+Del is sent with the toolbar button. The sign-in screen after signing out is shown only for devices with 'Access while signed out' turned on.",
       limitMac:
         "macOS: the first time you receive a connection, Screen Recording and Accessibility permissions must be granted at this PC.",
       limitLinux:
