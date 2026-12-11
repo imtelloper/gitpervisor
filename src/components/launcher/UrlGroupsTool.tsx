@@ -1,4 +1,4 @@
-import { ExternalLink, Link2, Pencil, Plus, Trash2 } from "lucide-react";
+import { ChevronRight, ExternalLink, Link2, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -46,6 +46,12 @@ function UrlGroupsPanel() {
   const groups = settings?.urlGroups ?? [];
   /** 고치는 중인 묶음 id — "new" 는 새 묶음. */
   const [editing, setEditing] = useState<string | null>(null);
+  /** 주소 목록을 펼친 묶음 id — 펼친 주소는 하나씩 따로 연다. */
+  const [expanded, setExpanded] = useState<string | null>(null);
+
+  // 하나만 열 때는 크롬 새 창이 아니라 기본 브라우저의 새 탭이다 — 주소 하나에 창이 하나씩 생기면 번거롭다. 스킴은 Rust 가 검사한다.
+  const openOne = (url: string) =>
+    ipc.openExternalUrl(url).catch((e: unknown) => useUi.getState().pushToast("error", errorMessage(e)));
 
   const open = async (g: UrlGroup) => {
     const pushToast = useUi.getState().pushToast;
@@ -89,34 +95,65 @@ function UrlGroupsPanel() {
         editing === g.id ? (
           <UrlGroupEditor key={g.id} initial={g} onSave={save} onCancel={() => setEditing(null)} />
         ) : (
-          <div key={g.id} className="group/url flex items-center gap-2 rounded border border-edge px-2 py-1.5">
-            <div className="min-w-0 flex-1" title={g.urls.join("\n")}>
-              <div className="truncate font-medium">{g.name}</div>
-              <div className="truncate text-[10px] text-fg-dim">
-                {t.urlGroupsCount(g.urls.length)} · {g.urls[0]}
-              </div>
+          <div key={g.id} className="group/url rounded border border-edge px-2 py-1.5">
+            <div className="flex items-center gap-2">
+              <button
+                data-gpv="url-group-toggle"
+                aria-expanded={expanded === g.id}
+                onClick={() => setExpanded(expanded === g.id ? null : g.id)}
+                title={t.urlGroupsToggleUrls}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              >
+                <ChevronRight
+                  size={12}
+                  className={`shrink-0 text-fg-dim transition-transform ${expanded === g.id ? "rotate-90" : ""}`}
+                  aria-hidden
+                />
+                <div className="min-w-0">
+                  <div className="truncate font-medium">{g.name}</div>
+                  <div className="truncate text-[10px] text-fg-dim">
+                    {t.urlGroupsCount(g.urls.length)} · {g.urls[0]}
+                  </div>
+                </div>
+              </button>
+              <button
+                onClick={() => setEditing(g.id)}
+                title={t.urlGroupsEdit}
+                className="rounded p-1 text-fg-dim opacity-0 hover:bg-raised hover:text-fg group-hover/url:opacity-100"
+              >
+                <Pencil size={12} />
+              </button>
+              <button
+                onClick={() => remove(g)}
+                title={t.urlGroupsDelete}
+                className="rounded p-1 text-fg-dim opacity-0 hover:bg-raised hover:text-danger group-hover/url:opacity-100"
+              >
+                <Trash2 size={12} />
+              </button>
+              <button
+                data-gpv="url-group-open"
+                onClick={() => void open(g)}
+                className="flex shrink-0 items-center gap-1 rounded bg-accent px-2 py-1 text-[11px] font-semibold text-on-accent hover:opacity-90"
+              >
+                <ExternalLink size={11} /> {t.urlGroupsOpen}
+              </button>
             </div>
-            <button
-              onClick={() => setEditing(g.id)}
-              title={t.urlGroupsEdit}
-              className="rounded p-1 text-fg-dim opacity-0 hover:bg-raised hover:text-fg group-hover/url:opacity-100"
-            >
-              <Pencil size={12} />
-            </button>
-            <button
-              onClick={() => remove(g)}
-              title={t.urlGroupsDelete}
-              className="rounded p-1 text-fg-dim opacity-0 hover:bg-raised hover:text-danger group-hover/url:opacity-100"
-            >
-              <Trash2 size={12} />
-            </button>
-            <button
-              data-gpv="url-group-open"
-              onClick={() => void open(g)}
-              className="flex shrink-0 items-center gap-1 rounded bg-accent px-2 py-1 text-[11px] font-semibold text-on-accent hover:opacity-90"
-            >
-              <ExternalLink size={11} /> {t.urlGroupsOpen}
-            </button>
+            {expanded === g.id && (
+              <div className="mt-1.5 flex flex-col border-t border-edge pt-1">
+                {g.urls.map((url, i) => (
+                  <button
+                    key={`${i}:${url}`}
+                    data-gpv="url-group-url"
+                    onClick={() => void openOne(url)}
+                    title={t.urlGroupsOpenOne(url)}
+                    className="flex items-center gap-1.5 rounded px-1.5 py-1 text-left font-mono text-[11px] text-fg-muted hover:bg-raised hover:text-accent"
+                  >
+                    <ExternalLink size={10} className="shrink-0" aria-hidden />
+                    <span className="truncate">{url}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         ),
       )}
