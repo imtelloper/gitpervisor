@@ -13,10 +13,11 @@ pub const LOGON_HANDOVER_DEADLINE_MS: u64 = 120_000;
 
 /// 인계 성공의 `Granted.lockIfNoSessionWithinMs` — 사용자 앱의 호스트 net 이 뜬 뒤 뷰어가 다시 붙기를 기다리는 기한(§9-Q11 2026-12-11).
 /// 위 기한과 다른 것을 잰다: 이 시계는 앱이 이미 떠서 net 까지 세운 뒤에 시작하므로 남은 것은 뷰어의 인계 재시도뿐이다(간격
-/// `remote-viewer-handover-reconnect.ts` 0.5 · 1 · 1 · 2 · 4 · 8초, 실측 인계 공백 VM 3.5~5.5초 · 실물 PC 약 4초). 120초를 그대로 쓰면
-/// 뷰어가 인계 중에 사라졌을 때 원격이 푼 데스크톱이 net 이 뜬 뒤 2분 동안 풀린 채 남는다. 잘못 잠가도 뷰어는 잠금 화면에 다시 붙어
-/// 암호를 한 번 더 치면 되니 줄이는 쪽으로만 틀린다.
-pub const LOGON_HANDOVER_RECONNECT_LOCK_MS: u64 = 20_000;
+/// `remote-viewer-handover-reconnect.ts` 0.5 · 1 · 1 · 2 · 4 · 8초). 실측: net 이 뜬 뒤 세션이 서기까지 VM 4.2 · 11.3 · 10.6초 — 뷰어의
+/// 8.5초째 재시도가 붙은 것이다(2026-12-11). 20초였을 때는 그것이 한 번 더 빗나가면 다음 시도(인계 Bye 뒤 16.5초)가 연결 시간까지 더해
+/// 경계에 걸렸다 — 30초는 재시도 한 번의 여유다(그 다음 시도는 24.5초째). 120초를 그대로 쓰면 뷰어가 인계 중에 사라졌을 때 원격이 푼
+/// 데스크톱이 net 이 뜬 뒤 2분 동안 풀린 채 남는다. 잘못 잠가도 뷰어는 잠금 화면에 다시 붙어 암호를 한 번 더 치면 되니 줄이는 쪽으로만 틀린다.
+pub const LOGON_HANDOVER_RECONNECT_LOCK_MS: u64 = 30_000;
 
 /// 받는 중에 콘솔 번호를 잃었을 때 기다리는 상한. 잰 틈은 0.1초 남짓(P0 4)이라 넉넉하고, GUI 의 임대 대기 15초
 /// (`remote_logon_lease.rs:LOGON_LEASE_GRANT_TIMEOUT`)보다 짧아야 그사이 온 `Acquire` 가 시간 초과 전에 답을 받는다.
@@ -880,7 +881,7 @@ mod tests {
             )
         );
 
-        // 주인 GUI(이미 떠 있다)가 콘솔이 된 세션에서 임대를 되찾는다 → 인계 성공: 잠금 깃발 · 20초
+        // 주인 GUI(이미 떠 있다)가 콘솔이 된 세션에서 임대를 되찾는다 → 인계 성공: 잠금 깃발 · 30초
         let mut asked = at(Some(OWNER_SESSION), OWNER_UNLOCKED, T0 + 4_000);
         asked.lease = LogonLeaseState::Requested;
         let handed = decide_logon_service(back.next, &asked);
@@ -1011,7 +1012,7 @@ mod tests {
         let d = decide_logon_service(unlocked.next, &helper_gone);
         assert_eq!((d.next, d.actions.as_slice(), d.owner_confirmed), (unlocked.next, &[][..], true));
 
-        // GUI 가 3초 감시로 세션이 다시 활성인 것을 보고 임대를 청한다 → 인계 성공: 잠금 깃발 · 20초
+        // GUI 가 3초 감시로 세션이 다시 활성인 것을 보고 임대를 청한다 → 인계 성공: 잠금 깃발 · 30초
         let asked = LogonServiceObservation { lease: LogonLeaseState::Requested, now_ms: T0 + 3_500, ..helper_gone };
         let d = decide_logon_service(unlocked.next, &asked);
         assert_eq!(
