@@ -92,9 +92,16 @@ export function GitDialogBody({
   const active = sel[tab];
   // Monaco 청크를 모달이 그려진 뒤 쉬는 틈에 미리 받아 둔다 — 첫 파일 클릭이 번들 로드를 기다리지
   // 않게. 위 lazy 와 같은 지정자라 같은 청크다(이미 받은 창에서는 아무 일도 없다).
+  // WKWebView(macOS)에는 requestIdleCallback 이 없다 — 가드 없이 부르면 ReferenceError 로 모달이
+  // 통째로 오류 화면이 된다(2026-12-13). main.tsx 의 선로딩과 같은 꼴로 setTimeout 으로 물러난다.
   useEffect(() => {
-    const id = requestIdleCallback(() => void import("../diff/DiffViewer"));
-    return () => cancelIdleCallback(id);
+    const preloadDiffViewer = () => void import("../diff/DiffViewer");
+    if ("requestIdleCallback" in window) {
+      const id = window.requestIdleCallback(preloadDiffViewer);
+      return () => window.cancelIdleCallback(id);
+    }
+    const timer = setTimeout(preloadDiffViewer, 300);
+    return () => clearTimeout(timer);
   }, []);
   // DiffViewer가 정의 이동용으로 모듈 컨텍스트에 들고 있으므로 신원이 안정해야 한다.
   const onSelect = useCallback(
