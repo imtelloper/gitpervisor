@@ -612,3 +612,21 @@ pub fn hyperv_windows_only() -> &'static str {
         Lang::En => "Hyper-V is only available on Windows",
     }
 }
+
+// ── commands/display_sleep.rs — 기능 모음 [화면 끄기] ─────────────────────────
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // macOS 빌드에서만 쓴다
+pub fn display_sleep_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("화면을 끄지 못했습니다(pmset displaysleepnow): {err}"),
+        Lang::En => format!("Could not turn off the display (pmset displaysleepnow): {err}"),
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))] // 비 macOS 빌드에서만 쓴다
+pub fn display_sleep_macos_only() -> &'static str {
+    match lang() {
+        Lang::Ko => "화면 끄기는 macOS에서만 쓸 수 있습니다",
+        Lang::En => "Turning off the display is only available on macOS",
+    }
+}

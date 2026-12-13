@@ -1649,6 +1649,7 @@ pub fn run() {
             commands::hyperv_vm_action,
             commands::hyperv_connect,
             commands::hyperv_open_manager,
+            commands::display_sleep_now,
             commands::xlsx_read_sheet,
             commands::xlsx_save_cells,
             commands::docx_read,

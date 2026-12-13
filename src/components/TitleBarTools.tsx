@@ -7,6 +7,7 @@ import {
   LayoutGrid,
   Link2,
   Monitor,
+  MonitorOff,
   Network,
   RotateCcw,
   ScreenShare,
@@ -18,8 +19,10 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useMessages } from "../i18n/ui-language";
+import { isMac } from "../lib/platform";
 import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useOccludesWebview } from "../stores/occlusion";
+import { DisplaySleepButton } from "./launcher/DisplaySleepTool";
 import { FavoriteFilesButton } from "./launcher/FavoriteFilesTool";
 import { HyperVButton, useHyperVAvailable } from "./launcher/HyperVTool";
 import { NetworkConnectionsButton } from "./launcher/NetworkConnectionsTool";
@@ -49,6 +52,7 @@ const TITLEBAR_TOOL_IDS = [
   "files",
   "hyperv",
   "network",
+  "displaySleep",
 ] as const;
 export type TitleBarToolId = (typeof TITLEBAR_TOOL_IDS)[number];
 
@@ -69,6 +73,7 @@ const TOOL_ICON: Record<TitleBarToolId, LucideIcon> = {
   files: Star,
   hyperv: Monitor,
   network: Network,
+  displaySleep: MonitorOff,
 };
 
 export function normalizeTitleBarPins(raw: unknown): TitleBarToolId[] {
@@ -132,7 +137,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   }, [open]);
 
   const available = TITLEBAR_TOOL_IDS.filter(
-    (id) => (withAggregate || id !== "aggregate") && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv"),
+    (id) => (withAggregate || id !== "aggregate") && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (isMac || id !== "displaySleep"),
   );
   const t = msg.app.titleBar;
   const label: Record<TitleBarToolId, string> = {
@@ -148,6 +153,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
     files: t.favoriteFilesButton,
     hyperv: t.hypervButton,
     network: t.networkButton,
+    displaySleep: t.displaySleepButton,
   };
   const render = (id: TitleBarToolId, className?: string): ReactNode => {
     switch (id) {
@@ -163,6 +169,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
       case "files": return <FavoriteFilesButton className={className} />;
       case "hyperv": return <HyperVButton className={className} />;
       case "network": return <NetworkConnectionsButton className={className} />;
+      case "displaySleep": return <DisplaySleepButton className={className} />;
       default: {
         const never: never = id;
         return never;

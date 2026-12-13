@@ -2444,6 +2444,8 @@ export const ipc = {
     callMutating<HyperVVm[]>("hyperv_vm_action", { vmId, action }, 180_000),
   hypervConnect: (vmId: string) => callMutating<void>("hyperv_connect", { vmId }, 10_000),
   hypervOpenManager: () => callMutating<void>("hyperv_open_manager", {}, 10_000),
+  /** macOS 전용 — `pmset displaysleepnow`(commands/display_sleep.rs). 화면만 잠들고 Mac 은 깨어 있다. */
+  displaySleepNow: () => callMutating<void>("display_sleep_now", {}, 10_000),
   // 프리페치 배치 (worktree 전용) — background 레인(클릭에 양보), 재시도 없음, 짧은 타임아웃
   getWorktreeDiffs: (projectId: string, paths: string[]) =>
     call<FileDiff[]>(
