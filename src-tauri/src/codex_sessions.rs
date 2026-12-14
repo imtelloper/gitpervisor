@@ -716,15 +716,26 @@ const DETAIL_TAIL_BYTES: u64 = 24 * 1024 * 1024;
 /// 앞에서부터 한 줄씩 `f` 에 넘긴다. `max_line` 보다 긴 줄은 메모리에 모으지 않고 `None` 으로 알린다 — 한 줄이 수십 MB 일 수
 /// 있어 `read_until` 로는 파일 크기만큼 메모리를 잡는다. `f` 가 false 면 멈춘다.
 fn for_each_line_capped(rd: impl Read, max_line: usize, mut f: impl FnMut(Option<&[u8]>) -> bool) -> std::io::Result<()> {
+    for_each_line_capped_at(rd, max_line, |_, line, _| f(line))
+}
+
+/// [`for_each_line_capped`] 에 줄이 시작하는 바이트 위치(읽기 시작점 기준)와 줄바꿈으로 끝났는지를 더 준다 — 세션 검색 색인이
+/// 턴이 시작한 위치부터 다시 읽고, 쓰는 중인 마지막 줄을 건너뛰는 데 쓴다.
+pub(crate) fn for_each_line_capped_at(
+    rd: impl Read,
+    max_line: usize,
+    mut f: impl FnMut(u64, Option<&[u8]>, bool) -> bool,
+) -> std::io::Result<()> {
     let mut rd = BufReader::with_capacity(1 << 20, rd);
     let mut line = Vec::new();
     let mut overlong = false;
+    let (mut pos, mut start) = (0u64, 0u64);
     loop {
         let buf = rd.fill_buf()?;
         if buf.is_empty() {
             // 줄바꿈 없이 끝난 마지막 줄 — 쓰는 중이라 잘렸을 수 있지만 파싱이 걸러 낸다.
             if overlong || !line.is_empty() {
-                f((!overlong).then_some(line.as_slice()));
+                f(start, (!overlong).then_some(line.as_slice()), false);
             }
             return Ok(());
         }
@@ -741,12 +752,14 @@ fn for_each_line_capped(rd: impl Read, max_line: usize, mut f: impl FnMut(Option
             }
         }
         rd.consume(used);
+        pos += used as u64;
         if ends {
-            if !f((!overlong).then_some(line.as_slice())) {
+            if !f(start, (!overlong).then_some(line.as_slice()), true) {
                 return Ok(());
             }
             line.clear();
             overlong = false;
+            start = pos;
         }
     }
 }
@@ -777,17 +790,17 @@ fn history_head(line: &[u8], id: &str) -> Option<HistoryHead> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct HistoryMessage {
-    role: AgentSessionRole,
-    text: String,
-    at_ms: Option<i64>,
+pub(crate) struct HistoryMessage {
+    pub(crate) role: AgentSessionRole,
+    pub(crate) text: String,
+    pub(crate) at_ms: Option<i64>,
 }
 
 /// `event_msg/item_completed` 의 UserMessage(`content[type=text].text`, 붙인 그림은 `local_image`)·AgentMessage(`content[].text`,
 /// phase commentary·final_answer 둘 다 대화다) — 2026-11-25 이 기계 TUI rollout 3개의 키 구조 실측. 옛 형식
 /// (`event_msg/user_message`·`response_item/message`)은 이 기계에 0건이라 읽지 않는다. 맨 따옴표 `"type":"UserMessage"` 는
 /// JSON 구조에만 나온다(문자열 안의 따옴표는 이스케이프된다) — 파싱 전 거르기로만 쓰고 판정은 파싱한 구조로 한다.
-fn history_message(line: &[u8]) -> Option<HistoryMessage> {
+pub(crate) fn history_message(line: &[u8]) -> Option<HistoryMessage> {
     let user = memmem::find(line, br#""type":"UserMessage""#).is_some();
     if memmem::find(line, b"item_completed").is_none() || !(user || memmem::find(line, br#""type":"AgentMessage""#).is_some()) {
         return None;

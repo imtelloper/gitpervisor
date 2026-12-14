@@ -60,6 +60,7 @@ import {
   type SessionScope,
   type SessionSort,
 } from "./session-history";
+import { SessionTurnSearchResults, useSessionTurnSearch } from "./SessionTurnSearchResults";
 
 type Opener = { termId: string; projectId: string };
 
@@ -182,6 +183,7 @@ export function SessionHistoryBody({
     [groups, collapsed, searching],
   );
   const active = visible.find((a) => a.s.id === activeId) ?? visible[0] ?? null;
+  const turnSearch = useSessionTurnSearch(query, annotated, scope);
   // 버튼을 누른 터미널이 살아 있어야 "이 터미널에서 이어서"가 입력할 곳이 있다(열려 있는 동안 바뀌는 일은 드물다).
   const termLive = getTerminal(opener.termId)?.status === "live";
   const now = Date.now();
@@ -238,6 +240,17 @@ export function SessionHistoryBody({
       ?.scrollIntoView({ block });
 
   const toggleExpand = (id: string) => setExpandedId((cur) => (cur === id ? null : id));
+
+  // 내용 검색 결과에서 그 세션 행으로 — 제목·프롬프트 필터에 걸리지 않은 세션이면 검색어를 비워 목록에 드러낸다.
+  const goToSession = (id: string) => {
+    if (!visible.some((a) => a.s.id === id)) {
+      setQuery("");
+      setCollapsed(new Set());
+    }
+    setActiveId(id);
+    setExpandedId(id);
+    requestAnimationFrame(() => scrollToRow(id, "start"));
+  };
 
   const move = (d: 1 | -1) => {
     if (!visible.length) return;
@@ -300,7 +313,8 @@ export function SessionHistoryBody({
       );
     if (sessions.length === 0)
       return <EmptyState icon={MessagesSquare} title={t.emptyAllTitle} desc={t.emptyAllDesc} />;
-    if (groups.length === 0) {
+    // 내용에서만 찾은 것이 있으면 "일치하는 세션 없음" 대신 그 구역을 보인다.
+    if (groups.length === 0 && turnSearch.rows.length === 0) {
       // 다른 범위에 걸린 게 있으면 그리로 가는 버튼 — 범위가 좁아 못 찾는 경우가 대부분이다.
       const other = SCOPES.find((sc) => sc !== scope && counts[sc] > 0);
       return (
@@ -489,6 +503,13 @@ export function SessionHistoryBody({
 
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto">
         {body}
+        {sessions.length > 0 && (
+          <SessionTurnSearchResults
+            search={turnSearch}
+            hl={(text) => <Hl text={text} re={hlRe} />}
+            onGoToSession={goToSession}
+          />
+        )}
       </div>
 
       <div className="flex h-7 shrink-0 items-center gap-3 border-t border-edge px-3 text-[10px] text-fg-dim">

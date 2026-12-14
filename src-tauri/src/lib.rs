@@ -49,6 +49,7 @@ mod remote_viewer_menu;
 // 뷰어 창이 앞에 있는 동안 물리 Win 키를 이 PC 의 셸이 아니라 원격 PC 로(§7.2 — Windows 만 구현).
 mod remote_viewer_system_keys;
 mod report;
+mod session_search;
 mod state;
 mod stt;
 mod ssh;
@@ -1813,6 +1814,8 @@ pub fn run() {
             claude_sessions::agent_sessions_list,
             claude_sessions::agent_session_detail,
             claude_sessions::agent_session_reveal,
+            session_search::session_search_query,
+            session_search::session_search_status,
             claude_resume::agent_resume_take,
             claude_resume::agent_resume_forget,
             claude_term_model::agent_term_models,

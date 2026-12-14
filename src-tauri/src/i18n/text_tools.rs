@@ -581,6 +581,22 @@ pub fn codex_session_bad_id(id: &str) -> String {
     }
 }
 
+// ── session_search — 세션 내용 검색 색인 ─────────────────────────────────────
+
+pub fn session_search_db_open_failed(path: &str, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("세션 검색 색인을 열지 못했습니다 ({path}): {err}"),
+        Lang::En => format!("Failed to open the session search index ({path}): {err}"),
+    }
+}
+
+pub fn session_search_db_failed(path: &str, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("세션 검색 색인 작업 실패 ({path}): {err}"),
+        Lang::En => format!("Session search index operation failed ({path}): {err}"),
+    }
+}
+
 // ── commands/hyperv.rs — 기능 모음 [Hyper-V] ─────────────────────────────────
 
 pub fn hyperv_bad_vm_id(id: &str) -> String {

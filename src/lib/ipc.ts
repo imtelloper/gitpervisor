@@ -1789,6 +1789,33 @@ export interface AgentSessionDetail {
   cwdExists: boolean;
 }
 
+// ---- 세션 내용 검색(session_search/ · DOCS/session-search-design.md) ----
+export interface SessionSearchHit {
+  agent: SessionAgent;
+  sessionId: string;
+  projectDir: string; // Codex 는 빈 문자열
+  turnNo: number;
+  tsMs: number | null;
+  /** 프롬프트 앞 600자 + "\n" + 그 턴의 마지막 답 앞 1,800자. */
+  answerText: string;
+  /** 식별자 길에서 왜 걸렸는지 — 넓은 본문(도구 입력·중간 답) 속 질의 식별자 앞뒤 100자. answerText 에 없는 일치를 보여 준다. */
+  matchSnippet?: string;
+}
+/** 어느 길로 찾았나 — 식별자 질의는 넓은 본문, 그 밖은 좁은 본문 BM25(설계 §5). M2 가 "semantic" 을 더한다. */
+export type SessionSearchRoute = "identifier" | "keyword";
+export interface SessionSearchResult {
+  hits: SessionSearchHit[];
+  route: SessionSearchRoute;
+  /** 색인 갱신이 도는 중이면 진행률(파일 수), 아니면 null. */
+  indexing: { done: number; total: number } | null;
+}
+export interface SessionSearchStatus {
+  turns: number;
+  files: number;
+  indexing: boolean;
+  dbBytes: number;
+}
+
 // ---- 재시작 뒤 Claude·Codex 세션 이어서 열기(claude_resume.rs · DOCS/task/78) ----
 /** 세션을 기록·재개하는 에이전트 — Rust `SessionAgent`. */
 export type SessionAgent = "claude" | "codex";
@@ -3379,6 +3406,10 @@ export const ipc = {
   // 탐색기를 띄우는 부작용이 있다 — 재시도하면 창이 두 번 뜬다(revealPath 와 같은 이유).
   agentSessionReveal: (agent: SessionAgent, projectDir: string, id: string) =>
     callMutating<void>("agent_session_reveal", { agent, projectDir, id }),
+  // 세션 내용 검색 — 색인 갱신을 깨우기만 하고 지금 색인에 든 것으로 답한다(갱신은 한 번에 하나라 재시도해도 겹치지 않는다).
+  sessionSearchQuery: (query: string, limit?: number) =>
+    call<SessionSearchResult>("session_search_query", { query, limit }),
+  sessionSearchStatus: () => call<SessionSearchStatus>("session_search_status", {}),
   // 꺼내면 백엔드가 지운다(1회성) — 재시도하면 두 번째는 null 이라 이어서 열기를 잃는다.
   agentResumeTake: (termId: string) =>
     callMutating<AgentResumeRec | null>("agent_resume_take", { termId }),

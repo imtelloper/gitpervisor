@@ -103,6 +103,10 @@ const ko = {
   unsafeCwd: (cwd: string, command: string) =>
     `작업 경로에 셸 명령으로 안전하게 넘길 수 없는 문자가 있습니다. 직접 이동해 ${command} 를 실행하세요: ${cwd}`,
   cwdGone: (cwd: string) => `작업 경로가 더 이상 없어 이어서 열 수 없습니다(옮겼거나 지운 폴더): ${cwd}`,
+  contentHeading: (n: number) => `내용에서 찾음 (${fmtInt(n)})`,
+  contentIndexing: (done: number, total: number) => `대화 내용 색인 중… 파일 ${fmtInt(done)}/${fmtInt(total)}`,
+  contentFailed: "대화 내용을 검색하지 못했습니다",
+  goToSession: "세션으로 가기",
 };
 
 export const sessionsText = defineText(ko, {
@@ -190,5 +194,9 @@ export const sessionsText = defineText(ko, {
     unsafeCwd: (cwd, command) =>
       `The working directory contains characters that can't be passed to a shell safely. cd there yourself and run ${command}: ${cwd}`,
     cwdGone: (cwd) => `The working directory no longer exists (moved or deleted), so the session can't be resumed: ${cwd}`,
+    contentHeading: (n) => `Found in conversations (${fmtInt(n)})`,
+    contentIndexing: (done, total) => `Indexing conversations… ${fmtInt(done)}/${fmtInt(total)} files`,
+    contentFailed: "Couldn't search conversation contents",
+    goToSession: "Go to session",
   },
 });

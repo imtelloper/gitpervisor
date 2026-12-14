@@ -208,17 +208,17 @@ fn session_path(root: &Path, project_dir: &str, id: &str) -> Result<PathBuf, Ipc
 // ── 줄 분류·텍스트 추출 ────────────────────────────────────────────────────
 
 #[derive(Default)]
-struct LineKinds {
-    user: bool,
-    assistant: bool,
-    tool_result: bool,
+pub(crate) struct LineKinds {
+    pub(crate) user: bool,
+    pub(crate) assistant: bool,
+    pub(crate) tool_result: bool,
     ai_title: bool,
     custom_title: bool,
     session_owner: bool,
 }
 
 /// 줄에 나오는 모든 `"type":"…"` 를 한 번에 훑는다. tool_result 는 사용자 줄 안의 블록 — 사람이 쓴 글이 아니다.
-fn line_kinds(line: &[u8]) -> LineKinds {
+pub(crate) fn line_kinds(line: &[u8]) -> LineKinds {
     const KEY: &[u8] = br#""type":""#;
     let mut k = LineKinds::default();
     for at in memmem::find_iter(line, KEY) {
@@ -255,7 +255,7 @@ fn raw_timestamp_ms(line: &[u8]) -> Option<i64> {
 }
 
 /// `message.content` 의 글 — 문자열이거나 블록 배열(text 블록만 잇는다).
-fn message_text(v: &Value) -> Option<String> {
+pub(crate) fn message_text(v: &Value) -> Option<String> {
     match v.pointer("/message/content")? {
         Value::String(s) => Some(s.clone()),
         Value::Array(blocks) => Some(
@@ -270,10 +270,10 @@ fn message_text(v: &Value) -> Option<String> {
     }
 }
 
-struct Prompt {
+pub(crate) struct Prompt {
     /// 잡음 태그를 걷은 글 — 줄바꿈은 살려 둔다(상세 화면). 목록은 `collapse_ws` 로 한 줄로 만든다.
-    text: String,
-    at_ms: Option<i64>,
+    pub(crate) text: String,
+    pub(crate) at_ms: Option<i64>,
     cwd: Option<String>,
     git_branch: Option<String>,
     version: Option<String>,
@@ -282,7 +282,7 @@ struct Prompt {
 /// 사람이 친 프롬프트면 Some. `turnOrigin` 은 새 버전에만 있다 — 없는 줄(옛 버전·VS Code 확장의 `promptSource:"sdk"`)도
 /// 사람 프롬프트로 본다. 실측(2026-11-05): `turnOrigin:"human"` 만 세면 56개 중 40MB 짜리를 포함한 7개 세션이 통째로
 /// 빠졌다. 있으면 human·sdk 만 받는다(task_notification·peer·scheduled 등은 앱이 끼운 차례다).
-fn human_prompt(v: &Value) -> Option<Prompt> {
+pub(crate) fn human_prompt(v: &Value) -> Option<Prompt> {
     if v.get("type").and_then(Value::as_str) != Some("user") {
         return None;
     }
@@ -366,7 +366,7 @@ pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
 
 /// 텍스트가 있는 assistant 줄 → (모델, 글). `<synthetic>` 모델은 Claude Code 가 지어낸 줄(API 오류·"No response
 /// requested.")이라 대화로 치지 않는다.
-fn assistant_text(v: &Value) -> Option<(Option<String>, String)> {
+pub(crate) fn assistant_text(v: &Value) -> Option<(Option<String>, String)> {
     let model = v.pointer("/message/model").and_then(Value::as_str);
     if model == Some("<synthetic>") {
         return None;
@@ -378,12 +378,12 @@ fn assistant_text(v: &Value) -> Option<(Option<String>, String)> {
 
 // ── 목록 ────────────────────────────────────────────────────────────────────
 
-struct Transcript {
-    path: PathBuf,
-    project_dir: String,
-    id: String,
-    size: u64,
-    modified: SystemTime,
+pub(crate) struct Transcript {
+    pub(crate) path: PathBuf,
+    pub(crate) project_dir: String,
+    pub(crate) id: String,
+    pub(crate) size: u64,
+    pub(crate) modified: SystemTime,
 }
 
 fn list_in(root: &Path, cache: &mut BTreeMap<PathBuf, CachedSession>) -> Result<AgentSessionList, IpcError> {
@@ -430,7 +430,7 @@ fn list_in(root: &Path, cache: &mut BTreeMap<PathBuf, CachedSession>) -> Result<
 }
 
 /// `projects/<폴더>/<uuid>.jsonl` 만 — 같은 폴더의 `memory/`·서브에이전트 폴더·다른 파일은 세션이 아니다.
-fn find_transcripts(root: &Path) -> Result<Vec<Transcript>, IpcError> {
+pub(crate) fn find_transcripts(root: &Path) -> Result<Vec<Transcript>, IpcError> {
     let projects = match std::fs::read_dir(root) {
         Ok(rd) => rd,
         // Claude Code 를 한 번도 안 쓴 머신 — 오류가 아니라 0개다.
