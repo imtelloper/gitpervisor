@@ -6,6 +6,7 @@ import {
   GitBranch,
   HardDrive,
   Loader2,
+  MapIcon,
   MessageSquare,
   MessagesSquare,
   Play,
@@ -23,6 +24,7 @@ import { fmtDate, fmtDateTime } from "../../i18n/format-locale";
 import { agentName } from "../../i18n/text-git";
 import { currentMessages, useMessages } from "../../i18n/ui-language";
 import { copyText } from "../../lib/clipboard";
+import { openCodeMapWindow } from "../../lib/floating";
 import { formatBytes, relativeTime } from "../../lib/format";
 import {
   errorMessage,
@@ -50,6 +52,7 @@ import {
   matchesTokens,
   matchSnippet,
   modelLabel,
+  placeCwd,
   planResume,
   projectKeys,
   queryTokens,
@@ -695,11 +698,29 @@ function SessionDetail({
   const cwd = d?.cwd || s.cwd;
   const branch = d?.gitBranch || s.gitBranch;
   const model = modelLabel(s.model);
+  // 코드 지도는 등록 프로젝트 단위다 — 세션 cwd 를 품은 프로젝트(중첩이면 가장 깊은 것)가 없으면 열 곳이 없다.
+  const mapHome = placeCwd(cwd, projectKeys(projects), opener.projectId).home;
+  const tm = useMessages().codeMap;
 
   return (
     <div className="flex flex-col gap-3 pb-3 pl-7 pr-3 pt-1">
       <div className="flex flex-wrap items-center gap-1.5">
         <div className="flex-1" />
+        <GhostButton
+          onClick={() =>
+            mapHome &&
+            openCodeMapWindow(mapHome.id, mapHome.name, {
+              kind: "session",
+              agent: s.agent,
+              projectDir: s.projectDir,
+              id: s.id,
+            })
+          }
+          disabled={!mapHome}
+          title={mapHome ? tm.openFromSessionTitle : tm.openFromSessionNoProject}
+        >
+          <MapIcon size={11} /> {tm.openFromSession}
+        </GhostButton>
         <GhostButton onClick={() => copy(s.id, t.idCopied)}>
           <Copy size={11} /> {t.copyId}
         </GhostButton>
@@ -926,11 +947,23 @@ function Chip({
   );
 }
 
-function GhostButton({ onClick, children }: { onClick: () => void; children: ReactNode }) {
+function GhostButton({
+  onClick,
+  children,
+  disabled,
+  title,
+}: {
+  onClick: () => void;
+  children: ReactNode;
+  disabled?: boolean;
+  title?: string;
+}) {
   return (
     <button
       onClick={onClick}
-      className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
+      disabled={disabled}
+      title={title}
+      className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] text-fg-muted hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
     >
       {children}
     </button>

@@ -5,6 +5,7 @@ mod term_ssh;
 mod claude_usage;
 mod codex_sessions;
 mod codex_usage;
+mod code_map;
 mod commands;
 mod db;
 mod disk_scan;
@@ -1594,6 +1595,7 @@ pub fn run() {
             commands::worktree_remove,
             commands::get_statuses,
             commands::get_log,
+            commands::code_map_scan,
             commands::get_branches,
             commands::get_commit_detail,
             commands::get_file_diff,

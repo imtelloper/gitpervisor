@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronRight,
   ImageOff,
+  MapIcon,
   Palette,
   Plus,
   RefreshCw,
@@ -33,7 +34,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { openTerminalWith, type TerminalAgent, useStartAgent } from "../../lib/agent-launch";
-import { openLogWindow } from "../../lib/floating";
+import { openCodeMapWindow, openLogWindow } from "../../lib/floating";
 import type { OpenTarget, Project } from "../../lib/ipc";
 import { errorMessage, ipc, isIpcError } from "../../lib/ipc";
 import { usePanelWidth } from "../../lib/use-panel-width";
@@ -699,8 +700,8 @@ export function ProjectList() {
           style={{
             left: Math.min(menu.x, window.innerWidth - 320), // 세션 열기 항목이 프로젝트 이름을 담아 길다
             // 항목이 늘면 이 상수도 같이 늘려야 한다 — 안 그러면 마지막 항목이 화면 밖으로 나간다
-            // (항목 하나 ≈ 30px · 지금 18~19개 + 구분선 4개).
-            top: Math.max(8, Math.min(menu.y, window.innerHeight - 570)),
+            // (항목 하나 ≈ 30px · 지금 19~20개 + 구분선 4개).
+            top: Math.max(8, Math.min(menu.y, window.innerHeight - 600)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -742,6 +743,14 @@ export function ProjectList() {
               // 별도 OS 창 — 프로젝트당 하나(다시 누르면 포커스). 하단 Log 패널·Git 모달과 달리
               // 선택 프로젝트를 바꾸지 않아 지금 보던 화면을 가리지 않는다.
               openLogWindow(menu.project.id, menu.project.name);
+              setMenu(null);
+            }}
+          />
+          <MenuItem
+            icon={MapIcon}
+            label={msg.codeMap.name}
+            onClick={() => {
+              openCodeMapWindow(menu.project.id, menu.project.name);
               setMenu(null);
             }}
           />

@@ -168,13 +168,13 @@ pub fn agent_session_reveal(agent: SessionAgent, project_dir: String, id: String
     crate::commands::reveal(&path)
 }
 
-fn projects_root() -> Result<PathBuf, IpcError> {
+pub(crate) fn projects_root() -> Result<PathBuf, IpcError> {
     claude_config_dir()
         .map(|d| d.join("projects"))
         .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_tools::claude_config_dir_not_found()))
 }
 
-fn codex_root() -> Result<PathBuf, IpcError> {
+pub(crate) fn codex_root() -> Result<PathBuf, IpcError> {
     codex_sessions::codex_home().ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_tools::codex_home_not_found()))
 }
 
@@ -198,7 +198,7 @@ pub(crate) fn is_session_id(s: &str) -> bool {
         })
 }
 
-fn session_path(root: &Path, project_dir: &str, id: &str) -> Result<PathBuf, IpcError> {
+pub(crate) fn session_path(root: &Path, project_dir: &str, id: &str) -> Result<PathBuf, IpcError> {
     if !is_path_component(project_dir) || !is_session_id(id) {
         return Err(IpcError::new(ErrorCode::Io, text_tools::claude_session_bad_path()));
     }

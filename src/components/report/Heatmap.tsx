@@ -38,7 +38,8 @@ function weekdayLabels(msg: Messages): string[] {
   return [h.weekdayMon, "", h.weekdayWed, "", h.weekdayFri, "", ""];
 }
 
-const cellColor = (level: number) =>
+/** 코드 지도(CodeMapTreemap)도 같은 램프를 쓴다 — 같은 진하기는 어느 화면에서나 같은 색이어야 한다(code-map-design §3). */
+export const cellColor = (level: number) =>
   `color-mix(in oklch, var(--color-accent) ${MIX[level]}%, var(--color-panel))`;
 
 /** "9월 3일 · 커밋 4 · 프롬프트 12" — 네이티브 title이 곧 접근 가능한 이름이다. */

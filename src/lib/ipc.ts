@@ -1861,6 +1861,48 @@ export interface AgentTermModel {
   ultracode: boolean;
 }
 
+// ---- 코드 지도(commands/code_map.rs · DOCS/code-map-design.md §5) ----
+// 합계 · 단계 · 정렬은 Rust 가 한다 — 프런트는 배치(squarify)와 "바뀐 곳만" 거르기만 한다.
+export type CodeMapSource =
+  | { kind: "worktree" }
+  | { kind: "commit"; sha: string }
+  | { kind: "session"; agent: SessionAgent; projectDir: string; id: string }
+  | { kind: "churn"; days: number };
+/** 색 · "바뀐 곳만"의 넓이가 무엇 기준인가 — 세션 · 최근 변경은 고친 횟수다. */
+export type CodeMapMetric = "lines" | "touches";
+export interface CodeMapNode {
+  /** 경로 성분(합친 폴더는 "a/b"). 루트는 "". */
+  name: string;
+  isDir: boolean;
+  /** 전체 지도의 넓이(바이트, 이진 · 서브모듈은 고정값). 폴더는 합. */
+  weight: number;
+  added: number;
+  deleted: number;
+  touches: number;
+  /** 파일은 0 또는 1, 폴더는 합. */
+  changedFiles: number;
+  /** 0..=4. 폴더는 자식 중 최대. */
+  level: number;
+  binary: boolean;
+  /** 지금은 없는 파일(지운 파일 · 옛 커밋의 사라진 경로). */
+  missing: boolean;
+  /** 넓이 내림차순. 파일은 빈 배열. */
+  children: CodeMapNode[];
+}
+export interface CodeMapScan {
+  /** 짧은 sha. 빈 저장소면 null. */
+  head: string | null;
+  metric: CodeMapMetric;
+  root: CodeMapNode;
+  /** 세션: 저장소 밖 경로(앞 50개). */
+  offMapPaths: string[];
+  offMapCount: number;
+  /** 최근 변경: 읽은 커밋 수. */
+  commitCount: number;
+  /** 최근 변경: 3,000 커밋에서 잘림. */
+  truncated: boolean;
+}
+
 // ---- 파일 트리 ----
 export interface DirEntry {
   name: string;
@@ -3427,6 +3469,9 @@ export const ipc = {
   // 탐색기를 띄우는 부작용이 있다 — 재시도하면 창이 두 번 뜬다(revealPath 와 같은 이유).
   agentSessionReveal: (agent: SessionAgent, projectDir: string, id: string) =>
     callMutating<void>("agent_session_reveal", { agent, projectDir, id }),
+  // 코드 지도 — 세션(큰 기록 파일)·최근 변경(log --numstat)은 수 초 걸린다. 재시도하면 같은 스캔을 다시 돌리므로 1회.
+  codeMapScan: (projectId: string, source: CodeMapSource) =>
+    call<CodeMapScan>("code_map_scan", { projectId, source }, { attempts: 1, timeoutMs: 40_000 }),
   // 세션 내용 검색 — 색인 갱신을 깨우기만 하고 지금 색인에 든 것으로 답한다(갱신은 한 번에 하나라 재시도해도 겹치지 않는다).
   sessionSearchQuery: (query: string, limit?: number) =>
     call<SessionSearchResult>("session_search_query", { query, limit }),

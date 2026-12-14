@@ -35,6 +35,7 @@ import {
   docTarget,
   floatPoolReady,
   markDocWindow,
+  openCodeMapWindow,
   openDocWindow,
   openLogWindow,
   openReportWindow,
@@ -233,6 +234,7 @@ if (import.meta.env.DEV) {
     openDocWindow, // 문서 창 e2e 34 — 더블클릭이 부르는 것과 같은 계약을 직접 구동
     openReportWindow, // 리포트 창 e2e 48 ⑩ — 우클릭 메뉴가 부르는 것과 같은 계약
     openLogWindow, // git 로그 창 — 사이드바 우클릭 메뉴가 부르는 것과 같은 계약
+    openCodeMapWindow, // 코드 지도 창 e2e 79 — 사이드바 · 커밋 상세 · 세션 기록이 부르는 것과 같은 계약
     // 리포트 프롬프트 조립 e2e 48 ⑧ — LLM 없이 "무엇을 보내는가"만 잰다(순수 함수).
     report: { buildMessages, chatMessages, scopeKey },
     // 세션 이어서 열기 줄 조립 e2e 73 — 셸별 따옴표·거절 규칙은 보안 경계인데 TS 단위 테스트 러너가 없다(순수 함수).
@@ -285,10 +287,10 @@ function docWindowTree(id: string) {
     // 같은 limit·skip 이어야 캐시가 그대로 쓰인다. 브랜치는 프리페치하지 않는다: 이 창은
     // `BranchesPane`을 그리지 않아(LogWindow.tsx — Git 모달의 LogPanel 전용) 쓰이지 않는다.
     void docQc.prefetchInfiniteQuery(logQueryOptions(logProjectId));
-  } else if (t && !t.folder && !t.report && !t.fileManager && !opensInOwnViewer(t.path)) {
+  } else if (t && !t.folder && !t.report && !t.fileManager && !t.codeMap && !opensInOwnViewer(t.path)) {
     // 폴더 창(태스크 66)·리포트 창(67)은 프로젝트 상대경로 diff 를 읽지 않는다 — projectId 가
     // 빈 문자열이라 여기서 걸러 두지 않으면 뜰 때마다 실패할 게 뻔한 IPC 를 한 번씩 태운다.
-    // 자기 뷰어로 여는 파일(PDF·이미지 등)은 diff를 쓰지 않는다 — git spawn 0회.
+    // 자기 뷰어로 여는 파일(PDF·이미지 등)은 diff를 쓰지 않는다 — git spawn 0회. 코드 지도 창도 path 가 프로젝트 이름이다.
     const target = { mode: "file", path: t.path } as const;
     void docQc.prefetchQuery({
       queryKey: keys.diff(t.projectId, target),

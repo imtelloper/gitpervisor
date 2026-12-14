@@ -69,6 +69,9 @@ const PmWorkspace = lazy(() =>
 /** 양쪽 창 파일 매니저. 같은 이유로 lazy. */
 const FileManagerWindow = lazy(() => import("./components/filemanager/FileManagerWindow"));
 
+/** 코드 지도 창. 같은 이유로 lazy — 로그 창처럼 DiffViewer(→Monaco)를 끌고 온다. */
+const CodeMapWindow = lazy(() => import("./components/codemap/CodeMapWindow"));
+
 /**
  * `doc-<id>` 창의 갈림길 — 대상에 `report` 가 있으면 **작업 리포트 창**, `folder` 가 있으면
  * **폴더 목록 창**, 둘 다 없으면 파일 뷰어 창이다.
@@ -103,6 +106,18 @@ export function DocWindow({ docId }: { docId: string }) {
     return (
       <Suspense fallback={<Loading />}>
         <LogWindow projectId={target.log} name={target.path} />
+      </Suspense>
+    );
+  }
+  if (target?.codeMap) {
+    return (
+      <Suspense fallback={<Loading />}>
+        <CodeMapWindow
+          docId={docId}
+          projectId={target.projectId}
+          name={target.path}
+          initialSource={target.codeMap.source}
+        />
       </Suspense>
     );
   }

@@ -6,6 +6,7 @@ import {
   KanbanSquare,
   LayoutGrid,
   Link2,
+  MapIcon,
   Monitor,
   MonitorOff,
   Network,
@@ -22,6 +23,7 @@ import { useMessages } from "../i18n/ui-language";
 import { isMac } from "../lib/platform";
 import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useOccludesWebview } from "../stores/occlusion";
+import { CodeMapButton } from "./launcher/CodeMapTool";
 import { DisplaySleepButton } from "./launcher/DisplaySleepTool";
 import { FavoriteFilesButton } from "./launcher/FavoriteFilesTool";
 import { HyperVButton, useHyperVAvailable } from "./launcher/HyperVTool";
@@ -53,6 +55,7 @@ const TITLEBAR_TOOL_IDS = [
   "hyperv",
   "network",
   "displaySleep",
+  "codeMap",
 ] as const;
 export type TitleBarToolId = (typeof TITLEBAR_TOOL_IDS)[number];
 
@@ -74,6 +77,7 @@ const TOOL_ICON: Record<TitleBarToolId, LucideIcon> = {
   hyperv: Monitor,
   network: Network,
   displaySleep: MonitorOff,
+  codeMap: MapIcon,
 };
 
 export function normalizeTitleBarPins(raw: unknown): TitleBarToolId[] {
@@ -136,8 +140,10 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
     };
   }, [open]);
 
+  // 모아보기 창(withAggregate=false)에는 코드 지도가 없다 — 그 창의 selectedProjectId 는 창을 연 순간 localStorage 에서
+  // 읽은 값이라 메인 창의 선택을 따라가지 않는다("지금 프로젝트"가 아니다, code-map-design §7).
   const available = TITLEBAR_TOOL_IDS.filter(
-    (id) => (withAggregate || id !== "aggregate") && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (isMac || id !== "displaySleep"),
+    (id) => (withAggregate || (id !== "aggregate" && id !== "codeMap")) && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (isMac || id !== "displaySleep"),
   );
   const t = msg.app.titleBar;
   const label: Record<TitleBarToolId, string> = {
@@ -154,6 +160,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
     hyperv: t.hypervButton,
     network: t.networkButton,
     displaySleep: t.displaySleepButton,
+    codeMap: msg.codeMap.name,
   };
   const render = (id: TitleBarToolId, className?: string): ReactNode => {
     switch (id) {
@@ -170,6 +177,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
       case "hyperv": return <HyperVButton className={className} />;
       case "network": return <NetworkConnectionsButton className={className} />;
       case "displaySleep": return <DisplaySleepButton className={className} />;
+      case "codeMap": return <CodeMapButton className={className} />;
       default: {
         const never: never = id;
         return never;

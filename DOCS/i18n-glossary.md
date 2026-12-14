@@ -26,6 +26,7 @@
 | 워크스페이스 | Workspace | 프로젝트를 고르면 보이는 탭 영역 |
 | 로컬 LLM · AI | Local LLM · AI | 모델 이름은 번역하지 않는다 |
 | 메모리 경보 | Memory alert | health 배너 |
+| 코드 지도 | Code map | 저장소를 트리맵 한 장으로 그리고 바뀐 곳을 색으로 겹친 창(DOCS/code-map-design.md) |
 
 ## 1-1. 영상·자막 (태스크 72)
 

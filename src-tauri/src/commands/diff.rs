@@ -266,7 +266,7 @@ fn validate_rel_path(path: &str) -> Result<(), IpcError> {
 ///
 /// UTF-16 은 ASCII 문자마다 NUL 이 끼므로 NUL 검사만 하면 `.rc`·일부 로그처럼 실무에서 흔한
 /// UTF-16 파일이 전부 "바이너리 파일"로 빠진다. BOM 은 추측이 아니라 선언이므로 먼저 본다.
-fn looks_binary(bytes: &[u8]) -> bool {
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     !encoding::has_bom(bytes) && bytes.iter().take(8192).any(|&b| b == 0)
 }
 

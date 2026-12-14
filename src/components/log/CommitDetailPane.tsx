@@ -1,14 +1,15 @@
-import { Copy } from "lucide-react";
+import { Copy, MapIcon } from "lucide-react";
 
 import { fmtDateTime } from "../../i18n/format-locale";
 import { useMessages } from "../../i18n/ui-language";
 import { KIND_BADGE } from "../../lib/change-kind";
 import { copyWithToast } from "../../lib/clipboard";
+import { openCodeMapWindow } from "../../lib/floating";
 import { splitPath } from "../../lib/format";
 import { errorMessage } from "../../lib/ipc";
 import type { DiffTarget } from "../../lib/ipc";
 import { usePanelWidth } from "../../lib/use-panel-width";
-import { useCommitDetail } from "../../queries";
+import { useCommitDetail, useProjects } from "../../queries";
 import { selectActiveDiff, useUi } from "../../stores/ui";
 import { ResizeHandle } from "../common/ResizeHandle";
 
@@ -33,6 +34,7 @@ export function CommitDetailPane({
   const activeDiff = useUi(selectActiveDiff);
   const selectDiff = useUi((s) => s.selectDiff);
   const { data, isLoading, error } = useCommitDetail(projectId, sha);
+  const { data: projects } = useProjects();
   const { width, startResize } = usePanelWidth(
     "gp:commit-detail-width",
     320,
@@ -109,6 +111,14 @@ export function CommitDetailPane({
           </button>
           <div>{fmtDateTime(new Date(commit.authoredAt))}</div>
         </div>
+        <button
+          data-gpv="commit-open-code-map"
+          onClick={() => openCodeMapWindow(projectId, codeMapName(projectId, projects), { kind: "commit", sha: commit.sha })}
+          title={msg.codeMap.openFromCommitTitle}
+          className="mt-2 flex select-none items-center gap-1 rounded border border-edge px-2 py-0.5 text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
+        >
+          <MapIcon size={11} /> {msg.codeMap.openFromCommit}
+        </button>
       </div>
 
       <div className="p-1">
@@ -153,6 +163,13 @@ export function CommitDetailPane({
       </div>
     </Shell>
   );
+}
+
+/** 코드 지도 창 제목용 이름 — 중첩 저장소(`<top>::<rel>`)는 등록 목록에 없어 바깥 프로젝트 이름에 상대경로를 붙인다. */
+function codeMapName(projectId: string, projects: { id: string; name: string }[] | undefined): string {
+  const [top, rel] = projectId.split("::");
+  const name = projects?.find((p) => p.id === top)?.name ?? top;
+  return rel ? `${name}/${rel}` : name;
 }
 
 function Shell({

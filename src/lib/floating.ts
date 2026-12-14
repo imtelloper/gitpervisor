@@ -4,7 +4,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { currentMessages } from "../i18n/ui-language";
 import type { BrowserItem } from "../stores/browser";
 import type { ErdRoute } from "./erd-types";
-import type { FileManagerRemote } from "./ipc";
+import type { CodeMapSource, FileManagerRemote } from "./ipc";
 import { isPdf } from "./language-map";
 
 /**
@@ -40,7 +40,7 @@ export function floatPoolReady() {
 // ---- 파일 뷰어 창(doc-<id>) ----
 
 /** 창 라벨엔 경로를 못 넣어서(문자 집합 제한) 대상을 여기 적어 두고 새 창이 자기 id로 읽는다. */
-const DOC_KEY = "gp:doc-windows";
+export const DOC_KEY = "gp:doc-windows";
 /** 보관 상한 — 창이 닫혔는지 알 방법이 없어 개수로 자른다. 항목 하나가 수십 바이트라 넉넉하다. */
 const DOC_MAX = 20;
 
@@ -100,6 +100,12 @@ export interface DocTarget {
   pm?: true;
   /** 있으면 이 창은 **전역 메모장**(메모 | 할 일)이다(타이틀바 [메모장] 우클릭). 위 필드들과 같은 이유로 옵셔널. */
   memo?: true;
+  /**
+   * 있으면 이 창은 `projectId` 프로젝트의 **코드 지도**다(DOCS/code-map-design.md). `path` 는 창 제목용 프로젝트 이름.
+   * 이미 떠 있는 창에 다른 원천을 주면 그 창이 이 항목의 `storage` 이벤트를 받아 원천을 바꾼다(창 id 가 프로젝트마다 하나라서).
+   * 위 필드들과 같은 이유로 옵셔널이어야 한다.
+   */
+  codeMap?: { source: CodeMapSource };
 }
 
 /**
@@ -365,6 +371,28 @@ export function openLogWindow(projectId: string, name: string): void {
     size: [1240, 820],
   }).catch((e) => {
     console.error("로그 창 생성 실패:", e);
+  });
+}
+
+/**
+ * 프로젝트의 코드 지도를 **별도 OS 창**으로 연다(DOCS/code-map-design.md §7 — 기능 모음 · 사이드바 · 커밋 상세 · 세션 기록).
+ * 로그 창과 같은 규칙으로 프로젝트당 창 하나다. 이미 떠 있으면 Rust 는 포커스만 주므로, 새 원천은 localStorage 항목으로
+ * 넘기고 그 창이 `storage` 이벤트로 받아 바꾼다(CodeMapWindow).
+ */
+export function openCodeMapWindow(
+  projectId: string,
+  name: string,
+  source: CodeMapSource = { kind: "worktree" },
+): void {
+  const id = fnv16(`codemap:${projectId}`);
+  putDocTarget(id, { projectId, path: name, codeMap: { source } });
+  void invoke("open_doc_window", {
+    docId: id,
+    title: currentMessages().codeMap.windowTitle(name),
+    origin: window.location.origin,
+    size: [1240, 820],
+  }).catch((e) => {
+    console.error("코드 지도 창 생성 실패:", e);
   });
 }
 
