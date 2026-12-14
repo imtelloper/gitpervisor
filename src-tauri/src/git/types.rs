@@ -374,6 +374,9 @@ pub struct Settings {
     /// 기본 꺼짐 — 켜면 쓰기 도구(터미널 열기·입력 등)도 목록에 나온다. 요청마다 읽으므로 서버 재시작이 필요 없다
     /// (DOCS/agent-worktree-orchestration-design.md §4.1).
     pub mcp_allow_writes: bool,
+    /// 기본 꺼짐 — 켜면 읽기 도구 `search_sessions`(지난 Claude Code·Codex 대화 검색)가 목록에 나온다. 쓰기 토글과 독립이고
+    /// 요청마다 읽는다(DOCS/session-search-design.md §9).
+    pub mcp_session_search: bool,
 }
 
 impl Default for Settings {
@@ -436,6 +439,7 @@ impl Default for Settings {
             mcp_port: 47820,
             mcp_token: String::new(),
             mcp_allow_writes: false,
+            mcp_session_search: false,
         }
     }
 }

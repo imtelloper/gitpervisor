@@ -65,6 +65,21 @@ export function McpSection({ form, update, hl }: SectionProps) {
           </span>
         </label>
       </Hl>
+      <Hl id="mcpSessionSearch" hl={hl}>
+        <label className={`flex items-start gap-2 ${form.mcpEnabled ? "" : "opacity-50"}`}>
+          <input
+            type="checkbox"
+            checked={form.mcpSessionSearch}
+            disabled={!form.mcpEnabled}
+            onChange={(e) => update("mcpSessionSearch", e.target.checked)}
+            className="mt-0.5 accent-accent"
+          />
+          <span>
+            {msg.settings.mcp.sessionSearch}
+            <span className="block text-[11px] text-warn">{msg.settings.mcp.sessionSearchHint}</span>
+          </span>
+        </label>
+      </Hl>
       {form.mcpEnabled && (
         <>
           <Hl id="mcpPort" hl={hl}>

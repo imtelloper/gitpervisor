@@ -390,6 +390,9 @@ const ko = {
     allowWrites: "쓰기 도구 허용",
     allowWritesHint:
       "에이전트가 이 PC 에서 터미널을 열고 명령을 입력할 수 있고, 프로젝트(작업 관리)의 작업을 만들고 고치고 댓글을 달 수 있습니다. 입력·닫기는 MCP 로 연 터미널에만 됩니다.",
+    sessionSearch: "지난 세션 검색 허용",
+    sessionSearchHint:
+      "에이전트가 지난 Claude Code·Codex 대화 기록 전체를 검색해 읽습니다. 찾은 내용은 그 에이전트의 사업자에게 전송됩니다 — Claude 대화가 Codex 로, 또는 그 반대로 넘어갈 수 있습니다. 대화에 붙여 넣은 토큰·비밀번호가 섞여 있을 수 있습니다.",
     portLabel: "포트",
     portHint: "dev 앱과 둘 다 켜려면 서로 다른 포트를 쓰세요",
     tokenLabel: "토큰",
@@ -516,6 +519,7 @@ const ko = {
     },
     mcpEnabled: { label: "MCP 서버", keywords: ["mcp", "에이전트", "클로드", "커서", "연동"] },
     mcpAllowWrites: { label: "MCP 쓰기 도구", keywords: ["mcp", "쓰기", "터미널", "입력", "워크트리", "에이전트"] },
+    mcpSessionSearch: { label: "MCP 지난 세션 검색", keywords: ["mcp", "세션", "기록", "대화", "검색", "에이전트"] },
     mcpPort: { label: "MCP 포트", keywords: ["mcp", "포트"] },
     mcpToken: { label: "MCP 토큰", keywords: ["mcp", "토큰", "인증", "등록"] },
     appUpdate: { label: "앱 업데이트", keywords: ["업데이트", "버전", "새 버전", "설치"] },
@@ -906,6 +910,9 @@ export const settingsText = defineText(ko, {
       allowWrites: "Allow write tools",
       allowWritesHint:
         "Agents can open terminals on this PC and type commands into them, and create, edit and comment on tasks in Projects (task management). Typing and closing only work on terminals opened through MCP.",
+      sessionSearch: "Allow searching past sessions",
+      sessionSearchHint:
+        "Agents can search and read your entire past Claude Code and Codex conversation history. What they find is sent to that agent's provider — Claude conversations can reach Codex, and the other way round. Conversations may contain tokens or passwords you pasted in.",
       portLabel: "Port",
       portHint: "Use different ports if the dev app runs it too",
       tokenLabel: "Token",
@@ -1044,6 +1051,10 @@ export const settingsText = defineText(ko, {
       },
       mcpEnabled: { label: "MCP server", keywords: ["mcp", "agent", "claude", "cursor", "integration"] },
       mcpAllowWrites: { label: "MCP write tools", keywords: ["mcp", "write", "terminal", "input", "worktree", "agent"] },
+      mcpSessionSearch: {
+        label: "MCP past session search",
+        keywords: ["mcp", "session", "history", "conversation", "search", "agent"],
+      },
       mcpPort: { label: "MCP port", keywords: ["mcp", "port"] },
       mcpToken: { label: "MCP token", keywords: ["mcp", "token", "auth", "register"] },
       appUpdate: { label: "App update", keywords: ["update", "version", "upgrade"] },

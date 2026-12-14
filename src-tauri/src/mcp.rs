@@ -1,5 +1,6 @@
 //! 로컬 MCP 서버 — 앱이 켜져 있는 동안 에이전트(Claude Code·Cursor)에게 읽기 도구를 연다. 설정 `mcp_allow_writes` 를
-//! 켜면 쓰기 도구(터미널 열기·입력·닫기·워크트리 만들기 — `mcp_terminal_tools.rs`)도 연다.
+//! 켜면 쓰기 도구(터미널 열기·입력·닫기·워크트리 만들기 — `mcp_terminal_tools.rs`)도 연다. 지난 세션 검색(`search_sessions` —
+//! `mcp_session_search_tool.rs`)은 읽기 도구지만 설정 `mcp_session_search` 로 따로 켠다.
 //! 설계·보안 근거: `DOCS/mcp-server-design.md`, 쓰기 도구는 `DOCS/agent-worktree-orchestration-design.md` §4.
 //!
 //! 별도 프로세스(stdio)가 아니라 앱 안에서 받는 이유: 프로젝트·메모·터미널의 정본은 이 프로세스 메모리에만 있고,
@@ -145,8 +146,12 @@ fn accept_loop(listener: TcpListener, port: u16, token: String, app: AppHandle, 
             let _guard = ConnGuard;
             let call = |name: &str, args: &Value| tauri::async_runtime::block_on(call_tool(&app, name, args));
             // 연결 하나 = 요청 하나라 여기서 읽으면 요청마다 읽는 것이다 — 토글을 바꿔도 서버를 다시 띄울 필요가 없다.
-            let allow_writes = app.state::<AppState>().settings.read().unwrap_or_else(|e| e.into_inner()).mcp_allow_writes;
-            if let Err(e) = handle_conn(stream, port, &token, allow_writes, &call) {
+            let toggles = {
+                let state = app.state::<AppState>();
+                let s = state.settings.read().unwrap_or_else(|e| e.into_inner());
+                McpToggles { allow_writes: s.mcp_allow_writes, session_search: s.mcp_session_search }
+            };
+            if let Err(e) = handle_conn(stream, port, &token, toggles, &call) {
                 log::debug!("[mcp] 연결 종료: {e}"); // i18n-ok: 로그
             }
         });
@@ -180,7 +185,33 @@ pub fn mcp_status() -> McpStatus {
 
 type ToolCall<'a> = &'a dyn Fn(&str, &Value) -> Result<String, String>;
 
-fn handle_conn(mut stream: TcpStream, port: u16, token: &str, allow_writes: bool, call: ToolCall) -> std::io::Result<()> {
+/// 요청마다 설정에서 읽는 도구 토글 둘 — 서로 독립이다.
+#[derive(Clone, Copy)]
+struct McpToggles {
+    /// `mcp_allow_writes` — 쓰기 도구(`readOnlyHint: false`) 전부.
+    allow_writes: bool,
+    /// `mcp_session_search` — 읽기 도구 `search_sessions` 하나. 대화 기록 전체가 에이전트의 사업자에게 나가는 길이라 따로 켠다(설계 §9).
+    session_search: bool,
+}
+
+/// 토글에 막힌 도구면 거절 사유, 쓸 수 있으면 None. 막힌 도구는 목록에서도 뺀다.
+fn tool_refusal(def: &Value, toggles: McpToggles) -> Option<String> {
+    let name = def["name"].as_str().unwrap_or("");
+    if name == crate::mcp_session_search_tool::SEARCH_SESSIONS_TOOL && !toggles.session_search {
+        return Some(format!(
+            "`{name}` is turned off — the user can enable it in Gitpervisor Settings › AI › MCP server"
+        ));
+    }
+    if is_write_tool(def) && !toggles.allow_writes {
+        return Some(format!(
+            "`{name}` is a write tool and write tools are turned off — the user can enable them in \
+Gitpervisor Settings › AI › MCP server"
+        ));
+    }
+    None
+}
+
+fn handle_conn(mut stream: TcpStream, port: u16, token: &str, toggles: McpToggles, call: ToolCall) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     // try_clone 금지 — 상속되는 복제 소켓이 자식 종료 때 RST 를 낸다(`llm/relay.rs` handle_conn 주석).
     let mut reader = BufReader::new(&stream);
@@ -199,7 +230,7 @@ fn handle_conn(mut stream: TcpStream, port: u16, token: &str, allow_writes: bool
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
-    match dispatch(&body, allow_writes, call) {
+    match dispatch(&body, toggles, call) {
         Some(reply) => respond(&mut stream, 200, Some(&reply)),
         None => respond(&mut stream, 202, None),
     }
@@ -263,8 +294,8 @@ fn respond(stream: &mut TcpStream, code: u16, body: Option<&Value>) -> std::io::
 // ---- JSON-RPC ----
 
 /// 요청 하나를 처리한다. None = 응답 본문 없음(알림·클라이언트의 응답 → 202).
-/// `allow_writes` = 설정 `mcp_allow_writes` — 꺼져 있으면 쓰기 도구(`readOnlyHint: false`)는 목록에도 없고 불러도 거절한다.
-fn dispatch(body: &[u8], allow_writes: bool, call: ToolCall) -> Option<Value> {
+/// 토글(`McpToggles`)이 꺼진 도구는 목록에도 없고 불러도 거절한다(`tool_refusal`).
+fn dispatch(body: &[u8], toggles: McpToggles, call: ToolCall) -> Option<Value> {
     let msg: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return Some(rpc_error(Value::Null, -32700, "parse error")),
@@ -291,12 +322,12 @@ fn dispatch(body: &[u8], allow_writes: bool, call: ToolCall) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "gitpervisor", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": if allow_writes { format!("{INSTRUCTIONS}{WRITE_INSTRUCTIONS}") } else { INSTRUCTIONS.to_string() },
+                "instructions": if toggles.allow_writes { format!("{INSTRUCTIONS}{WRITE_INSTRUCTIONS}") } else { INSTRUCTIONS.to_string() },
             })
         }
         "ping" => json!({}),
         "tools/list" => {
-            let tools: Vec<Value> = tool_defs().into_iter().filter(|t| allow_writes || !is_write_tool(t)).collect();
+            let tools: Vec<Value> = tool_defs().into_iter().filter(|t| tool_refusal(t, toggles).is_none()).collect();
             json!({ "tools": tools })
         }
         "tools/call" => {
@@ -306,13 +337,9 @@ fn dispatch(body: &[u8], allow_writes: bool, call: ToolCall) -> Option<Value> {
             };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             // 도구 실패는 프로토콜 오류가 아니라 결과다 — 모델이 메시지를 읽고 인자를 고친다.
-            let result = if is_write_tool(&def) && !allow_writes {
-                Err(format!(
-                    "`{name}` is a write tool and write tools are turned off — the user can enable them in \
-Gitpervisor Settings › AI › MCP server"
-                ))
-            } else {
-                call(name, &args)
+            let result = match tool_refusal(&def, toggles) {
+                Some(refused) => Err(refused),
+                None => call(name, &args),
             };
             let (text, is_error) = match result {
                 Ok(t) => (t, false),
@@ -404,6 +431,7 @@ Returns `project:path:line: text`, at most 200 lines.",
     ];
     defs.extend(crate::mcp_terminal_tools::mcp_terminal_tool_defs());
     defs.extend(crate::mcp_pm_tools::mcp_pm_tool_defs());
+    defs.push(crate::mcp_session_search_tool::mcp_session_search_tool_def());
     defs
 }
 
@@ -561,6 +589,9 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Result<String, 
             }
             Ok(if out.is_empty() { "no memos".into() } else { out.join("\n") })
         }
+        crate::mcp_session_search_tool::SEARCH_SESSIONS_TOOL => {
+            crate::mcp_session_search_tool::call_mcp_search_sessions(app, &state, args).await
+        }
         n if n.starts_with("pm_") => crate::mcp_pm_tools::call_mcp_pm_tool(app, n, args),
         _ => crate::mcp_terminal_tools::call_mcp_terminal_tool(app, &state, name, args).await,
     }
@@ -587,7 +618,7 @@ fn display_name(names: &HashMap<String, String>, id: &str) -> String {
 }
 
 /// `project` 인자 해석 — 없으면 전체, 있으면 id 또는 이름(대소문자 무시) 하나.
-fn resolve(state: &AppState, arg: Option<&str>) -> Result<Vec<Project>, String> {
+pub(crate) fn resolve(state: &AppState, arg: Option<&str>) -> Result<Vec<Project>, String> {
     let all = projects(state);
     let Some(q) = arg.map(str::trim).filter(|q| !q.is_empty()) else {
         return Ok(all);
@@ -690,7 +721,7 @@ mod tests {
     #[test]
     fn mcp_dispatch_handles_lifecycle_and_tool_errors() {
         let call = |name: &str, _: &Value| if name == "list_projects" { Ok("[]".into()) } else { Err("boom".into()) };
-        let send = |v: Value| dispatch(v.to_string().as_bytes(), false, &call);
+        let send = |v: Value| dispatch(v.to_string().as_bytes(), toggles(false, false), &call);
 
         let init = send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
             .unwrap();
@@ -733,8 +764,17 @@ mod tests {
         let bad_tool = send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rm_rf"}})).unwrap();
         assert_eq!(bad_tool["error"]["code"], -32602);
         assert_eq!(send(json!({"jsonrpc":"2.0","id":7,"method":"nope"})).unwrap()["error"]["code"], -32601);
-        assert_eq!(dispatch(b"{not json", false, &call).unwrap()["error"]["code"], -32700);
-        assert_eq!(dispatch(b"[]", false, &call).unwrap()["error"]["code"], -32600);
+        assert_eq!(dispatch(b"{not json", toggles(false, false), &call).unwrap()["error"]["code"], -32700);
+        assert_eq!(dispatch(b"[]", toggles(false, false), &call).unwrap()["error"]["code"], -32600);
+    }
+
+    fn toggles(allow_writes: bool, session_search: bool) -> McpToggles {
+        McpToggles { allow_writes, session_search }
+    }
+
+    fn listed(toggles: McpToggles, call: ToolCall) -> Vec<String> {
+        let r = dispatch(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string().as_bytes(), toggles, call).unwrap();
+        r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     }
 
     #[test]
@@ -744,11 +784,7 @@ mod tests {
             called.borrow_mut().push(name.to_string());
             Ok("ok".to_string())
         };
-        let list = |allow: bool| -> Vec<String> {
-            let r = dispatch(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string().as_bytes(), allow, &call)
-                .unwrap();
-            r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
-        };
+        let list = |allow: bool| listed(toggles(allow, false), &call);
         let writes: Vec<String> =
             tool_defs().iter().filter(|t| is_write_tool(t)).map(|t| t["name"].as_str().unwrap().to_string()).collect();
         // 쓰기 도구가 하나도 없으면 아래 단언이 전부 공허하게 통과한다.
@@ -758,7 +794,7 @@ mod tests {
             assert!(!off.contains(w), "{w} 가 토글 꺼짐 목록에 있다");
             assert!(on.contains(w), "{w} 가 토글 켜짐 목록에 없다");
             let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":w,"arguments":{}}});
-            let r = dispatch(req.to_string().as_bytes(), false, &call).unwrap();
+            let r = dispatch(req.to_string().as_bytes(), toggles(false, true), &call).unwrap();
             assert_eq!(r["result"]["isError"], true, "{w} 가 토글 꺼짐인데 거절되지 않았다");
         }
         assert!(called.borrow().is_empty(), "꺼진 쓰기 도구가 실제로 불렸다: {:?}", called.borrow());
@@ -768,10 +804,41 @@ mod tests {
 
         let init = |allow: bool| {
             let req = json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{}});
-            dispatch(req.to_string().as_bytes(), allow, &call).unwrap()["result"]["instructions"].as_str().unwrap().to_string()
+            dispatch(req.to_string().as_bytes(), toggles(allow, false), &call).unwrap()["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .to_string()
         };
         assert!(!init(false).contains("send_terminal"));
         assert!(init(true).contains("send_terminal"));
+    }
+
+    /// `search_sessions` 는 읽기 도구지만 자기 토글 뒤에 있다 — 쓰기 토글과 네 조합 모두 독립인지. 꺼져 있으면 목록에 없고, 불러도
+    /// 실제 호출까지 가지 않는다.
+    #[test]
+    fn mcp_session_search_toggle_hides_and_refuses_independently_of_writes() {
+        let tool = crate::mcp_session_search_tool::SEARCH_SESSIONS_TOOL;
+        let called = std::cell::RefCell::new(Vec::<String>::new());
+        let call = |name: &str, _: &Value| {
+            called.borrow_mut().push(name.to_string());
+            Ok("ok".to_string())
+        };
+        let def = tool_defs().into_iter().find(|t| t["name"] == tool).expect("search_sessions 정의");
+        assert!(!is_write_tool(&def), "읽기 도구다 — 쓰기 토글에 묶이면 안 된다");
+        let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{"query":"x"}}});
+        for writes in [false, true] {
+            for search in [false, true] {
+                let names = listed(toggles(writes, search), &call);
+                assert_eq!(names.contains(&tool.to_string()), search, "writes={writes} search={search}: {names:?}");
+                assert_eq!(names.contains(&"send_terminal".to_string()), writes, "쓰기 도구는 이 토글과 무관하다");
+                called.borrow_mut().clear();
+                let r = dispatch(req.to_string().as_bytes(), toggles(writes, search), &call).unwrap();
+                assert_eq!(r["result"]["isError"], !search, "writes={writes} search={search}");
+                assert_eq!(called.borrow().len(), usize::from(search), "꺼져 있으면 실제로 부르지 않는다");
+            }
+        }
+        let refused = dispatch(req.to_string().as_bytes(), toggles(true, false), &call).unwrap();
+        assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("turned off"));
     }
 
     #[test]

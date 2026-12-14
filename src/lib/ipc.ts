@@ -380,6 +380,7 @@ export interface Settings {
   mcpPort: number; // 기본 47820 — 클라이언트 등록 명령에 박힌다
   mcpToken: string; // Bearer 토큰 — 켤 때 McpSection 이 만든다, 비면 서버가 안 뜬다
   mcpAllowWrites: boolean; // 기본 false — 쓰기 도구(터미널 열기·입력)를 연다(DOCS/agent-worktree-orchestration-design.md §4.1)
+  mcpSessionSearch: boolean; // 기본 false — 읽기 도구 search_sessions(지난 대화 검색)를 연다. 쓰기 토글과 독립(DOCS/session-search-design.md §9)
 }
 
 /** 저장된 설정 기준의 MCP 서버 상태 — 폼의 미저장 값과 다를 수 있다. */

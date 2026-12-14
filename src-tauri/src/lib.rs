@@ -22,6 +22,7 @@ mod mac_shell_launcher;
 mod mcp;
 mod mcp_terminal_tools;
 mod mcp_pm_tools;
+mod mcp_session_search_tool;
 mod monitor;
 mod notifications;
 mod office;
