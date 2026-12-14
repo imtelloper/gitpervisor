@@ -64,3 +64,7 @@ vite.config.d.ts
 
 # 사이트 개편 시안·앱 스크린샷(약 15MB) — 로컬에만 둔다. PNG가 git 히스토리에 영구히 남지 않게.
 /designs/website-v2/
+
+# Atlas(코드 구조 지도) — 모델(.atlas/model.json)만 남기고 빌드 산출물(페이지 · diff · 소스 사본)은 뺀다
+/.atlas/*
+!/.atlas/model.json

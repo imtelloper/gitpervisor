@@ -23,6 +23,7 @@ import { PromptHost } from "../common/PromptDialog";
 import { Toasts } from "../common/Toast";
 import { FloatTitleBar } from "../FloatTitleBar";
 import { CommitList } from "../log/CommitList";
+import { HtmlLiveView } from "../diff/HtmlLiveView";
 import { cellColor } from "../report/Heatmap";
 import { placeCwd, projectKeys, rowTitle } from "../sessions/session-history";
 import { CodeMapChangedFiles } from "./CodeMapChangedFiles";
@@ -38,6 +39,8 @@ const CHURN_DAYS = [7, 30, 90];
 type View = "all" | "changed";
 const VIEW_KEY = "gp:code-map-view";
 const readView = (): View => (localStorage.getItem(VIEW_KEY) === "changed" ? "changed" : "all");
+/** Atlas 플러그인이 만드는 한 장짜리 페이지(code-map-design §9.1) — 옆의 diffs.json · source.json 을 스스로 읽는다. */
+const ATLAS_PAGE = ".atlas/atlas.html";
 
 type SessionPick = { agent: SessionAgent; projectDir: string; id: string };
 /** 원천마다 고른 값을 따로 들고 있다 — 탭을 오가도 고른 커밋 · 세션 · 기간이 남는다. */
@@ -188,6 +191,19 @@ export function CodeMapWindow({
   });
   const commit = useCommitDetail(projectId, picks.kind === "commit" ? picks.sha : null);
 
+  // 페이지가 없는 것이 보통이라 실패(NOT_FOUND — 프리뷰 서버를 띄우기 전에 돌아온다)는 알리지 않고 탭만 감춘다.
+  const atlas = useQuery({
+    queryKey: ["code-map-atlas", projectId],
+    queryFn: () => ipc.previewLocalUrl(projectId, ATLAS_PAGE),
+    retry: false,
+    staleTime: Infinity,
+    refetchOnWindowFocus: true,
+  });
+  const [atlasOn, setAtlasOn] = useState(false);
+  // 자동으로 다시 읽지 않는다 — 페이지가 다시 그려지면 사용자가 펼쳐 둔 상자가 닫힌다. 다시 읽기는 [새로 고침]만.
+  const [atlasReload, setAtlasReload] = useState(0);
+  const showAtlas = atlasOn && atlas.isSuccess;
+
   const data = scan.data;
   const metric = data?.metric ?? "lines";
   const shownRoot = useMemo(() => {
@@ -321,18 +337,36 @@ export function CodeMapWindow({
               key={k}
               type="button"
               role="tab"
-              aria-selected={picks.kind === k}
+              aria-selected={!showAtlas && picks.kind === k}
               data-gpv="codemap-source"
               data-kind={k}
               title={kindTitle[k]}
-              onClick={() => changePicks((p) => ({ ...p, kind: k }))}
-              className={tabClass(picks.kind === k)}
+              onClick={() => {
+                setAtlasOn(false);
+                changePicks((p) => ({ ...p, kind: k }));
+              }}
+              className={tabClass(!showAtlas && picks.kind === k)}
             >
               {kindLabel[k]}
             </button>
           ))}
         </div>
-        {picks.kind === "churn" && (
+        {atlas.isSuccess && (
+          <div role="tablist" className="flex shrink-0 rounded-md border border-edge bg-base p-0.5">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={showAtlas}
+              data-gpv="codemap-atlas"
+              title={t.atlasTabTitle}
+              onClick={() => setAtlasOn(true)}
+              className={tabClass(showAtlas)}
+            >
+              {t.atlasTab}
+            </button>
+          </div>
+        )}
+        {!showAtlas && picks.kind === "churn" && (
           <div className="flex shrink-0 rounded-md border border-edge bg-base p-0.5">
             {CHURN_DAYS.map((d) => (
               <button
@@ -350,132 +384,154 @@ export function CodeMapWindow({
             ))}
           </div>
         )}
-        {picks.kind === "churn" && data && (
+        {!showAtlas && picks.kind === "churn" && data && (
           <span className="shrink-0 text-[11px] text-fg-dim">{t.churnCommits(data.commitCount)}</span>
         )}
-        {picks.kind === "commit" && picks.sha && (
+        {!showAtlas && picks.kind === "commit" && picks.sha && (
           <span className="min-w-0 truncate text-[11px] text-fg-dim">
             <span className="font-mono text-fg-muted">{picks.sha.slice(0, 7)}</span> {commit.data?.commit.subject ?? ""}
           </span>
         )}
         <div className="flex-1" />
-        {scan.isFetching && <Loader2 size={13} className="shrink-0 animate-spin text-fg-dim" aria-label={t.loading} />}
-        <div role="group" className="flex shrink-0 rounded-md border border-edge bg-base p-0.5">
-          {(["all", "changed"] as const).map((v) => (
-            <button
-              key={v}
-              type="button"
-              aria-pressed={view === v}
-              data-gpv="codemap-view"
-              data-view={v}
-              title={v === "all" ? t.viewAllTitle : t.viewChangedTitle}
-              onClick={() => changeView(v)}
-              className={tabClass(view === v)}
-            >
-              {v === "all" ? t.viewAll : t.viewChanged}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* 경로 줄 — 성분을 누르면 그 폴더로 돌아간다. 오른쪽은 지금 폴더의 합계(Rust 가 낸 값)와 색 범례. */}
-      <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-edge/60 bg-panel px-2 py-1 text-[11px] text-fg-dim">
-        <button
-          type="button"
-          data-gpv="codemap-crumb"
-          data-path=""
-          title={t.crumbTitle(name)}
-          onClick={() => enterDir("")}
-          className={`shrink-0 rounded px-1 py-0.5 hover:bg-raised ${herePath === "" ? "text-fg" : "hover:text-fg"}`}
-        >
-          {name}
-        </button>
-        {(here?.parts ?? []).map((seg, i, all) => {
-          const path = all.slice(0, i + 1).join("/");
-          return (
-            <span key={path} className="flex shrink-0 items-center gap-0.5">
-              <span className="text-fg-dim/60">›</span>
+        {!showAtlas && scan.isFetching && (
+          <Loader2 size={13} className="shrink-0 animate-spin text-fg-dim" aria-label={t.loading} />
+        )}
+        {showAtlas ? (
+          <button
+            type="button"
+            data-gpv="codemap-atlas-reload"
+            title={t.atlasReloadTitle}
+            onClick={() => setAtlasReload((n) => n + 1)}
+            className="shrink-0 rounded border border-edge px-2 py-0.5 text-[12px] text-fg-muted hover:bg-raised hover:text-fg"
+          >
+            {t.atlasReload}
+          </button>
+        ) : (
+          <div role="group" className="flex shrink-0 rounded-md border border-edge bg-base p-0.5">
+            {(["all", "changed"] as const).map((v) => (
               <button
+                key={v}
                 type="button"
-                data-gpv="codemap-crumb"
-                data-path={path}
-                title={t.crumbTitle(path)}
-                onClick={() => setDirParts(all.slice(0, i + 1))}
-                className={`rounded px-1 py-0.5 hover:bg-raised ${i === all.length - 1 ? "text-fg" : "hover:text-fg"}`}
+                aria-pressed={view === v}
+                data-gpv="codemap-view"
+                data-view={v}
+                title={v === "all" ? t.viewAllTitle : t.viewChangedTitle}
+                onClick={() => changeView(v)}
+                className={tabClass(view === v)}
               >
-                {seg}
+                {v === "all" ? t.viewAll : t.viewChanged}
               </button>
-            </span>
-          );
-        })}
-        <span data-gpv="codemap-summary" className="ml-auto shrink-0 pl-3 font-mono tabular-nums">
-          {summary}
-        </span>
-        <span
-          className="ml-3 flex shrink-0 items-center gap-0.5"
-          title={metric === "lines" ? t.legendTitleLines : t.legendTitleTouches}
-        >
-          <span className="mr-0.5">{t.legendLess}</span>
-          {[0, 1, 2, 3, 4].map((l) => (
-            <span
-              key={l}
-              style={{ background: cellColor(l) }}
-              className="inline-block h-2.5 w-2.5 rounded-[2px] border border-edge/70"
-            />
-          ))}
-          <span className="ml-0.5">{t.legendMore}</span>
-        </span>
+            ))}
+          </div>
+        )}
       </div>
 
-      {notes.length > 0 && (
-        <div data-gpv="codemap-limits" className="shrink-0 border-b border-edge/60 px-3 py-1 text-[11px] text-fg-dim">
-          {notes.map((n) => (
-            <div key={n}>{n}</div>
-          ))}
+      {showAtlas ? (
+        <div className="min-h-0 flex-1">
+          <HtmlLiveView projectId={projectId} path={ATLAS_PAGE} version={String(atlasReload)} dirty={false} />
         </div>
-      )}
+      ) : (
+        <>
+          {/* 경로 줄 — 성분을 누르면 그 폴더로 돌아간다. 오른쪽은 지금 폴더의 합계(Rust 가 낸 값)와 색 범례. */}
+          <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-edge/60 bg-panel px-2 py-1 text-[11px] text-fg-dim">
+            <button
+              type="button"
+              data-gpv="codemap-crumb"
+              data-path=""
+              title={t.crumbTitle(name)}
+              onClick={() => enterDir("")}
+              className={`shrink-0 rounded px-1 py-0.5 hover:bg-raised ${herePath === "" ? "text-fg" : "hover:text-fg"}`}
+            >
+              {name}
+            </button>
+            {(here?.parts ?? []).map((seg, i, all) => {
+              const path = all.slice(0, i + 1).join("/");
+              return (
+                <span key={path} className="flex shrink-0 items-center gap-0.5">
+                  <span className="text-fg-dim/60">›</span>
+                  <button
+                    type="button"
+                    data-gpv="codemap-crumb"
+                    data-path={path}
+                    title={t.crumbTitle(path)}
+                    onClick={() => setDirParts(all.slice(0, i + 1))}
+                    className={`rounded px-1 py-0.5 hover:bg-raised ${i === all.length - 1 ? "text-fg" : "hover:text-fg"}`}
+                  >
+                    {seg}
+                  </button>
+                </span>
+              );
+            })}
+            <span data-gpv="codemap-summary" className="ml-auto shrink-0 pl-3 font-mono tabular-nums">
+              {summary}
+            </span>
+            <span
+              className="ml-3 flex shrink-0 items-center gap-0.5"
+              title={metric === "lines" ? t.legendTitleLines : t.legendTitleTouches}
+            >
+              <span className="mr-0.5">{t.legendLess}</span>
+              {[0, 1, 2, 3, 4].map((l) => (
+                <span
+                  key={l}
+                  style={{ background: cellColor(l) }}
+                  className="inline-block h-2.5 w-2.5 rounded-[2px] border border-edge/70"
+                />
+              ))}
+              <span className="ml-0.5">{t.legendMore}</span>
+            </span>
+          </div>
 
-      <div className="flex min-h-0 flex-1">
-        {picks.kind === "commit" && (
-          <div className="flex w-[320px] shrink-0 flex-col overflow-hidden border-r border-edge">
-            <CommitList
-              projectId={projectId}
-              selectedSha={picks.sha}
-              onSelectCommit={(sha) => changePicks((p) => ({ ...p, sha }))}
-            />
-          </div>
-        )}
-        {picks.kind === "session" && (
-          <SessionPicker
-            projectId={projectId}
-            picked={picks.session}
-            onPick={(session) => changePicks((p) => ({ ...p, session }))}
-          />
-        )}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">{mapArea}</div>
-        <div className="flex w-[42%] min-w-[360px] max-w-[640px] shrink-0 flex-col border-l border-edge">
-          {/* 파일을 고르기 전에는 목록이 칸을 다 쓴다 — 40% 로 고정했을 때 빈 diff 자리가 화면의 절반을 차지했다. */}
-          <div className={sel ? "h-[40%] min-h-[120px] shrink-0 overflow-hidden border-b border-edge" : "min-h-0 flex-1 overflow-hidden"}>
-            <CodeMapChangedFiles
-              files={files}
-              metric={metric}
-              selected={sel?.target.path ?? null}
-              canOpen={canOpen}
-              onOpen={openFile}
-              onHover={setHover}
-              offMapPaths={data?.offMapPaths ?? []}
-              offMapCount={data?.offMapCount ?? 0}
-            />
-          </div>
-          {sel && (
-            <div className="min-h-0 flex-1">
-              <Suspense fallback={<EmptyState title={msg.git.diff.diffViewerLoading} />}>
-                <DiffViewer projectId={sel.repoId} target={sel.target} onOpenFile={onDiffOpen} />
-              </Suspense>
+          {notes.length > 0 && (
+            <div data-gpv="codemap-limits" className="shrink-0 border-b border-edge/60 px-3 py-1 text-[11px] text-fg-dim">
+              {notes.map((n) => (
+                <div key={n}>{n}</div>
+              ))}
             </div>
           )}
-        </div>
-      </div>
+
+          <div className="flex min-h-0 flex-1">
+            {picks.kind === "commit" && (
+              <div className="flex w-[320px] shrink-0 flex-col overflow-hidden border-r border-edge">
+                <CommitList
+                  projectId={projectId}
+                  selectedSha={picks.sha}
+                  onSelectCommit={(sha) => changePicks((p) => ({ ...p, sha }))}
+                />
+              </div>
+            )}
+            {picks.kind === "session" && (
+              <SessionPicker
+                projectId={projectId}
+                picked={picks.session}
+                onPick={(session) => changePicks((p) => ({ ...p, session }))}
+              />
+            )}
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">{mapArea}</div>
+            <div className="flex w-[42%] min-w-[360px] max-w-[640px] shrink-0 flex-col border-l border-edge">
+              {/* 파일을 고르기 전에는 목록이 칸을 다 쓴다 — 40% 로 고정했을 때 빈 diff 자리가 화면의 절반을 차지했다. */}
+              <div className={sel ? "h-[40%] min-h-[120px] shrink-0 overflow-hidden border-b border-edge" : "min-h-0 flex-1 overflow-hidden"}>
+                <CodeMapChangedFiles
+                  files={files}
+                  metric={metric}
+                  selected={sel?.target.path ?? null}
+                  canOpen={canOpen}
+                  onOpen={openFile}
+                  onHover={setHover}
+                  offMapPaths={data?.offMapPaths ?? []}
+                  offMapCount={data?.offMapCount ?? 0}
+                />
+              </div>
+              {sel && (
+                <div className="min-h-0 flex-1">
+                  <Suspense fallback={<EmptyState title={msg.git.diff.diffViewerLoading} />}>
+                    <DiffViewer projectId={sel.repoId} target={sel.target} onOpenFile={onDiffOpen} />
+                  </Suspense>
+                </div>
+              )}
+            </div>
+          </div>
+        </>
+      )}
       {/* 로그 창과 같은 이유로 이 창의 호스트를 둔다 — 스토어가 창마다 별개라 메인 창의 호스트가 대신 그려 주지 않는다. */}
       <Toasts />
       <ConfirmHost />

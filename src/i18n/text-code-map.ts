@@ -24,6 +24,10 @@ const ko = {
   sourceChurnTitle: "최근 며칠 동안 커밋이 건드린 곳",
   days: (n: number) => `${n}일`,
   daysTitle: (n: number) => `최근 ${n}일`,
+  atlasTab: "Atlas",
+  atlasTabTitle: "Atlas 가 만든 구조 지도(.atlas/atlas.html)를 엽니다",
+  atlasReload: "새로 고침",
+  atlasReloadTitle: "Atlas 를 다시 빌드한 뒤 누르면 새 지도를 읽습니다",
 
   viewAll: "전체 지도",
   viewChanged: "바뀐 곳만",
@@ -99,6 +103,10 @@ export const codeMapText = defineText(ko, {
     sourceChurnTitle: "What commits touched in the last few days",
     days: (n) => `${n}d`,
     daysTitle: (n) => `Last ${n} ${plural(n, "day", "days")}`,
+    atlasTab: "Atlas",
+    atlasTabTitle: "Open the structure map Atlas built (.atlas/atlas.html)",
+    atlasReload: "Reload",
+    atlasReloadTitle: "After rebuilding Atlas, click to load the new map",
 
     viewAll: "Whole map",
     viewChanged: "Changed only",

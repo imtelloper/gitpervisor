@@ -1,0 +1,1083 @@
+{
+  "name": "Gitpervisor",
+  "publish": false,
+  "open": [
+    "world"
+  ],
+  "exclude": [
+    "tests/**",
+    "scripts/**",
+    "website/**",
+    "designs/**",
+    "public/**",
+    "DOCS/**",
+    "installers/**",
+    "src-tauri/gen/**",
+    "src-tauri/binaries/**",
+    "src-tauri/icons/**",
+    "src-tauri/windows/**",
+    "src-tauri/build.rs",
+    "src-tauri/remote/bins/build.rs",
+    "src-tauri/remote/*/tests/**",
+    "vite.config.ts",
+    "**/*.config.*"
+  ],
+  "root": {
+    "id": "world",
+    "kind": "world",
+    "name": "Gitpervisor",
+    "children": [
+      {
+        "id": "dev",
+        "kind": "actor",
+        "name": "개발자",
+        "summary": "여러 저장소를 한 화면에서 다룬다"
+      },
+      {
+        "id": "gpv",
+        "kind": "system",
+        "name": "Gitpervisor",
+        "summary": "멀티 레포 Git 대시보드 데스크톱 앱",
+        "children": [
+          {
+            "id": "ui",
+            "kind": "container",
+            "name": "화면",
+            "summary": "React 화면, 창마다 같은 번들",
+            "children": [
+              {
+                "id": "ui-shell",
+                "name": "앱 뼈대",
+                "summary": "창, 타이틀바, 사이드바, 설정",
+                "children": [
+                  {
+                    "id": "ui-shell-window",
+                    "name": "창·레이아웃",
+                    "summary": "진입점, 타이틀바, 상태바, 단축키",
+                    "paths": [
+                      "src/App.tsx",
+                      "src/main.tsx",
+                      "src/DocWindow.tsx",
+                      "src/CaptureOverlay.tsx",
+                      "src/components/ErrorBoundary.tsx",
+                      "src/components/FloatTitleBar.tsx",
+                      "src/components/GitGate.tsx",
+                      "src/components/KeyboardShortcuts.tsx",
+                      "src/components/ProjectPathMissing.tsx",
+                      "src/components/StatusBar.tsx",
+                      "src/components/TaskCenter.tsx",
+                      "src/components/TitleBar.tsx",
+                      "src/components/TitleBarTools.tsx",
+                      "src/components/WindowControls.tsx",
+                      "src/components/toolbar/**",
+                      "src/lib/titlebar-tool-anchor.ts",
+                      "src/lib/engagement.ts",
+                      "src/lib/zoom.ts",
+                      "src/lib/zoom-width.ts",
+                      "src/stores/health.ts",
+                      "src/stores/updater.ts",
+                      "src/stores/ops.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-shell-sidebar",
+                    "name": "프로젝트 목록",
+                    "summary": "등록한 저장소와 태그, 워크트리",
+                    "paths": [
+                      "src/components/sidebar/**",
+                      "src/lib/project-color.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-shell-settings",
+                    "name": "설정·테마",
+                    "summary": "설정 창과 색 테마",
+                    "paths": [
+                      "src/components/settings/**",
+                      "src/lib/themes.ts",
+                      "src/lib/theme-apply.ts",
+                      "src/stores/customThemes.ts"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "ui-term",
+                "name": "터미널·세션",
+                "summary": "칸 나눈 터미널과 에이전트 세션",
+                "children": [
+                  {
+                    "id": "ui-term-pane",
+                    "name": "작업 칸·탭",
+                    "summary": "칸 나누기, 탭, 내장 브라우저 칸",
+                    "paths": [
+                      "src/components/workspace/**",
+                      "src/lib/pane-tree.ts",
+                      "src/lib/browser.ts",
+                      "src/stores/browser.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-term-engine",
+                    "name": "터미널 엔진",
+                    "summary": "xterm 그리기, 크기 동기화, 색",
+                    "paths": [
+                      "src/lib/terminal.ts",
+                      "src/lib/terminal-engine.ts",
+                      "src/lib/terminal-perf-log.ts",
+                      "src/lib/term-color-schemes.ts",
+                      "src/stores/terminals.ts",
+                      "src/stores/termThemes.ts",
+                      "src/stores/termTitles.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-term-agent",
+                    "name": "에이전트 세션",
+                    "summary": "Claude·Codex 실행, 알림, 지난 세션",
+                    "paths": [
+                      "src/lib/agent-launch.ts",
+                      "src/lib/agent-notify.ts",
+                      "src/lib/prompt-capture.ts",
+                      "src/lib/opencode.ts",
+                      "src/lib/mcp-terminal-events.ts",
+                      "src/lib/session-search-model.ts",
+                      "src/components/sessions/**",
+                      "src/stores/agentActivity.ts",
+                      "src/stores/promptHistory.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-term-float",
+                    "name": "모아보기·분리 창",
+                    "summary": "터미널을 모아 보거나 떼어 낸다",
+                    "paths": [
+                      "src/AggregateWindow.tsx",
+                      "src/FloatingTerminal.tsx",
+                      "src/components/AggregateTerminals.tsx",
+                      "src/lib/aggregate-window.ts",
+                      "src/lib/floating.ts"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "ui-git",
+                "name": "Git 작업",
+                "summary": "변경, 커밋, 기록, 코드 보기",
+                "children": [
+                  {
+                    "id": "ui-git-changes",
+                    "name": "변경·커밋",
+                    "summary": "스테이징, 커밋, Git 대화상자",
+                    "paths": [
+                      "src/components/changes/**",
+                      "src/components/git/**",
+                      "src/lib/change-kind.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-git-log",
+                    "name": "기록·브랜치",
+                    "summary": "커밋 목록, 브랜치, 커밋 상세",
+                    "paths": [
+                      "src/components/log/**"
+                    ]
+                  },
+                  {
+                    "id": "ui-git-code",
+                    "name": "코드 보기",
+                    "summary": "Monaco diff, LSP, 미리보기",
+                    "paths": [
+                      "src/components/diff/**",
+                      "src/lib/lsp/**",
+                      "src/lib/language-map.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-git-find",
+                    "name": "파일 찾기",
+                    "summary": "파일 트리, 전역 검색, 빠른 열기",
+                    "paths": [
+                      "src/components/tree/**",
+                      "src/components/search/**",
+                      "src/components/quickopen/**",
+                      "src/components/symbolsearch/**",
+                      "src/stores/search.ts",
+                      "src/stores/treeState.ts",
+                      "src/lib/treeImport.ts"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "ui-media",
+                "name": "문서·미디어",
+                "summary": "이미지, PDF, 오피스, 영상 보기·편집",
+                "children": [
+                  {
+                    "id": "ui-media-image",
+                    "name": "이미지 편집기",
+                    "summary": "레이어 편집, 주석, 변환",
+                    "paths": [
+                      "src/components/image/**",
+                      "src/lib/annotate/**",
+                      "src/stores/imageEditor.ts",
+                      "src/stores/imageLibrary.ts",
+                      "src/stores/imageConvertJobs.ts",
+                      "src/lib/avif-*.ts",
+                      "src/lib/image-codec.ts",
+                      "src/lib/jpeg-exif.ts",
+                      "src/lib/webp-exif.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-media-pdf",
+                    "name": "PDF",
+                    "summary": "PDF 보기, 주석, 서명, 저장",
+                    "paths": [
+                      "src/components/pdf/**",
+                      "src/lib/pdf/**"
+                    ]
+                  },
+                  {
+                    "id": "ui-media-office",
+                    "name": "오피스 문서",
+                    "summary": "docx·pptx·xlsx 보기와 편집",
+                    "paths": [
+                      "src/components/office/**",
+                      "src/lib/docx-*.ts",
+                      "src/lib/office-*.ts",
+                      "src/lib/pptx-*.ts",
+                      "src/lib/xlsx-*.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-media-video",
+                    "name": "영상·음성·자막",
+                    "summary": "재생, 자르기, 자동 자막",
+                    "paths": [
+                      "src/components/video/**",
+                      "src/components/audio/**",
+                      "src/lib/caption*.ts",
+                      "src/lib/stt.ts",
+                      "src/stores/captionDoc.ts",
+                      "src/stores/mediaQueue.ts",
+                      "src/stores/video*.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-media-folder",
+                    "name": "폴더·사진",
+                    "summary": "폴더 창 그리드와 사진 뷰어",
+                    "paths": [
+                      "src/components/folder/**",
+                      "src/lib/fav-thumb.ts"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "ui-tools",
+                "name": "개발 도구",
+                "summary": "ERD, DB, API, 작업 관리, 메모",
+                "children": [
+                  {
+                    "id": "ui-tools-erd",
+                    "name": "ERD·DB",
+                    "summary": "스키마 그림과 DB 질의 화면",
+                    "paths": [
+                      "src/components/erd/**",
+                      "src/lib/erd/**",
+                      "src/lib/erd-types.ts",
+                      "src/lib/sqlite-file.ts",
+                      "src/components/db/**",
+                      "src/stores/erd.ts",
+                      "src/stores/db.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-tools-api",
+                    "name": "API 클라이언트",
+                    "summary": "HTTP 요청 만들고 보내기",
+                    "paths": [
+                      "src/components/apiclient/**",
+                      "src/lib/apiclient.ts",
+                      "src/lib/method-color.ts",
+                      "src/stores/apiclient.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-tools-pm",
+                    "name": "작업 관리",
+                    "summary": "표, 간트, 달력 보기",
+                    "paths": [
+                      "src/components/pm/**",
+                      "src/lib/pm-*.ts",
+                      "src/stores/pm.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-tools-memo",
+                    "name": "메모·할 일",
+                    "summary": "메모장, 할 일, 이미지 붙이기",
+                    "paths": [
+                      "src/components/memo/**",
+                      "src/lib/memo-*.ts",
+                      "src/lib/todo-day.ts",
+                      "src/lib/drafts.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-tools-report",
+                    "name": "작업 리포트",
+                    "summary": "잔디, 기간 요약, LLM 번역",
+                    "paths": [
+                      "src/components/report/**",
+                      "src/lib/report.ts",
+                      "src/lib/report-schedule.ts",
+                      "src/lib/llm.ts",
+                      "src/lib/translate.ts",
+                      "src/stores/reportJobs.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-tools-files",
+                    "name": "파일 매니저·SSH",
+                    "summary": "양쪽 창 전송, SSH 호스트",
+                    "paths": [
+                      "src/components/filemanager/**",
+                      "src/components/ssh/**",
+                      "src/lib/fm-*.ts",
+                      "src/stores/fileTransfers.ts"
+                    ]
+                  },
+                  {
+                    "id": "ui-tools-launcher",
+                    "name": "도구 모음·코드 지도",
+                    "summary": "타이틀바 도구와 코드 트리맵",
+                    "paths": [
+                      "src/components/launcher/**",
+                      "src/components/codemap/**"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "ui-sysmon",
+                "name": "PC 관리",
+                "summary": "리소스, 디스크, 서비스, 네트워크 화면",
+                "paths": [
+                  "src/components/sysmon/**",
+                  "src/components/SysMonitor.tsx",
+                  "src/lib/disk-usage-report.ts"
+                ]
+              },
+              {
+                "id": "ui-remote",
+                "name": "원격 데스크톱",
+                "summary": "원격 PC 보기, 승인, 파일 감사",
+                "paths": [
+                  "src/components/remote/**",
+                  "src/lib/remote-*.ts",
+                  "src/stores/remote.ts"
+                ]
+              },
+              {
+                "id": "ui-common",
+                "quiet": true,
+                "name": "공용 화면 부품",
+                "summary": "IPC 래퍼, 다국어, 대화상자, 유틸",
+                "paths": [
+                  "src/components/common/**",
+                  "src/i18n/**",
+                  "src/lib/**",
+                  "src/stores/**",
+                  "src/queries/**"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "core",
+            "kind": "container",
+            "name": "코어",
+            "summary": "Rust 본체: Git, PTY, 파일, 시스템",
+            "children": [
+              {
+                "id": "core-boot",
+                "quiet": true,
+                "name": "앱 시작",
+                "summary": "플러그인 켜고 모든 커맨드 등록",
+                "paths": [
+                  "src-tauri/src/lib.rs",
+                  "src-tauri/src/main.rs",
+                  "src-tauri/src/commands/mod.rs"
+                ]
+              },
+              {
+                "id": "core-app",
+                "name": "설정·업데이트",
+                "summary": "설정, 진단, 알림, 자동 업데이트",
+                "paths": [
+                  "src-tauri/src/webview_guard.rs",
+                  "src-tauri/src/process_priority.rs",
+                  "src-tauri/src/mac_shell_launcher.rs",
+                  "src-tauri/src/notifications.rs",
+                  "src-tauri/src/update_*.rs",
+                  "src-tauri/src/commands/settings.rs",
+                  "src-tauri/src/commands/diagnostics.rs",
+                  "src-tauri/src/commands/open.rs",
+                  "src-tauri/src/commands/quarantine.rs"
+                ]
+              },
+              {
+                "id": "core-git",
+                "name": "Git 엔진",
+                "summary": "git 실행, 상태, 트리 감시, 코드 도구",
+                "children": [
+                  {
+                    "id": "core-git-repo",
+                    "name": "저장소 명령",
+                    "summary": "상태, diff, 로그, 커밋, 푸시",
+                    "paths": [
+                      "src-tauri/src/git/**",
+                      "src-tauri/src/fetch_scheduler.rs",
+                      "src-tauri/src/commands/status.rs",
+                      "src-tauri/src/commands/diff.rs",
+                      "src-tauri/src/commands/log.rs",
+                      "src-tauri/src/commands/actions.rs",
+                      "src-tauri/src/commands/sync.rs",
+                      "src-tauri/src/commands/check.rs",
+                      "src-tauri/src/commands/worktree.rs",
+                      "src-tauri/src/commands/projects.rs",
+                      "src-tauri/src/commands/search.rs",
+                      "src-tauri/src/commands/logo.rs",
+                      "src-tauri/src/commands/disk.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-git-tree",
+                    "name": "파일 트리·감시",
+                    "summary": "폴더 나열, 변경 감시, 파일 속성",
+                    "paths": [
+                      "src-tauri/src/watcher.rs",
+                      "src-tauri/src/commands/tree*.rs",
+                      "src-tauri/src/commands/file_kinds.rs",
+                      "src-tauri/src/commands/favorites.rs",
+                      "src-tauri/src/commands/os_file_type*.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-git-code",
+                    "name": "코드 도구",
+                    "summary": "LSP, 린트, 포매터 실행",
+                    "paths": [
+                      "src-tauri/src/lsp/**",
+                      "src-tauri/src/tools/**",
+                      "src-tauri/src/commands/lsp.rs",
+                      "src-tauri/src/commands/lint.rs",
+                      "src-tauri/src/commands/format.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-git-map",
+                    "name": "코드 지도",
+                    "summary": "트리맵용 파일 크기와 변경",
+                    "paths": [
+                      "src-tauri/src/code_map/**",
+                      "src-tauri/src/commands/code_map.rs"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "core-term",
+                "name": "터미널·에이전트",
+                "summary": "PTY, Claude·Codex 세션, MCP",
+                "children": [
+                  {
+                    "id": "core-term-pty",
+                    "name": "터미널 PTY",
+                    "summary": "셸 띄우기, 입출력, 크기",
+                    "paths": [
+                      "src-tauri/src/commands/terminal.rs",
+                      "src-tauri/src/commands/terminal/**",
+                      "src-tauri/src/term_ssh.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-term-agent",
+                    "name": "에이전트 세션",
+                    "summary": "Claude·Codex 기록, 사용량, 재개",
+                    "paths": [
+                      "src-tauri/src/claude_*.rs",
+                      "src-tauri/src/codex_*.rs",
+                      "src-tauri/src/commands/opencode.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-term-search",
+                    "name": "세션 검색",
+                    "summary": "지난 턴 색인과 의미 검색",
+                    "paths": [
+                      "src-tauri/src/session_search/**"
+                    ]
+                  },
+                  {
+                    "id": "core-term-mcp",
+                    "name": "MCP 서버",
+                    "summary": "에이전트에게 앱 도구를 연다",
+                    "paths": [
+                      "src-tauri/src/mcp*.rs"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "core-media",
+                "name": "문서·미디어",
+                "summary": "오피스 파싱, 영상 변환, 자막",
+                "children": [
+                  {
+                    "id": "core-media-office",
+                    "name": "오피스·PDF",
+                    "summary": "OOXML 읽기·쓰기, PDF 바이트",
+                    "paths": [
+                      "src-tauri/src/office/**",
+                      "src-tauri/src/commands/office.rs",
+                      "src-tauri/src/commands/raw_file.rs",
+                      "src-tauri/src/commands/fonts.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-media-video",
+                    "name": "영상·자막",
+                    "summary": "ffmpeg 변환, HLS, 녹화, whisper",
+                    "paths": [
+                      "src-tauri/src/commands/video*.rs",
+                      "src-tauri/src/commands/hls.rs",
+                      "src-tauri/src/commands/record.rs",
+                      "src-tauri/src/stt/**"
+                    ]
+                  },
+                  {
+                    "id": "core-media-image",
+                    "name": "이미지·캡처",
+                    "summary": "사진 변환, EXIF, OCR, 썸네일",
+                    "paths": [
+                      "src-tauri/src/commands/image_doc.rs",
+                      "src-tauri/src/commands/library.rs",
+                      "src-tauri/src/commands/still_image.rs",
+                      "src-tauri/src/commands/still_image_wic.rs",
+                      "src-tauri/src/commands/exif.rs",
+                      "src-tauri/src/commands/ocr.rs",
+                      "src-tauri/src/commands/capture.rs",
+                      "src-tauri/src/commands/thumb_protocol.rs"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "core-llm",
+                "name": "로컬 LLM",
+                "summary": "llama-server 받기, 띄우기, 중계",
+                "paths": [
+                  "src-tauri/src/llm/**"
+                ]
+              },
+              {
+                "id": "core-tools",
+                "name": "도구 백엔드",
+                "summary": "ERD, DB, HTTP, 작업, 파일 전송",
+                "children": [
+                  {
+                    "id": "core-tools-erd",
+                    "name": "ERD·DB",
+                    "summary": "DB 접속, 스키마 읽기, ERD 저장",
+                    "paths": [
+                      "src-tauri/src/commands/erd*.rs",
+                      "src-tauri/src/db.rs",
+                      "src-tauri/src/db/**"
+                    ]
+                  },
+                  {
+                    "id": "core-tools-pm",
+                    "name": "작업 관리·메모",
+                    "summary": "작업, 메모, 할 일 저장",
+                    "paths": [
+                      "src-tauri/src/commands/pm.rs",
+                      "src-tauri/src/commands/pm_store.rs",
+                      "src-tauri/src/commands/notes.rs",
+                      "src-tauri/src/commands/todos.rs",
+                      "src-tauri/src/commands/note_images.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-tools-web",
+                    "name": "API·브라우저",
+                    "summary": "HTTP 요청, 내장 브라우저, 미리보기",
+                    "paths": [
+                      "src-tauri/src/commands/http.rs",
+                      "src-tauri/src/commands/browser.rs",
+                      "src-tauri/src/commands/preview.rs",
+                      "src-tauri/src/commands/url_group.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-tools-files",
+                    "name": "파일 매니저·SSH",
+                    "summary": "로컬·SFTP·원격 파일 전송",
+                    "paths": [
+                      "src-tauri/src/file_manager/**",
+                      "src-tauri/src/ssh/**",
+                      "src-tauri/src/commands/file_manager.rs",
+                      "src-tauri/src/commands/ssh.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-tools-report",
+                    "name": "작업 리포트",
+                    "summary": "날짜별 활동과 기간 요약",
+                    "paths": [
+                      "src-tauri/src/report.rs"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "core-pc",
+                "name": "PC 관리",
+                "summary": "감시, 정리, 디스크 분석",
+                "children": [
+                  {
+                    "id": "core-pc-health",
+                    "name": "시스템 감시",
+                    "summary": "메모리·멈춤 경보, 사양, 프로세스",
+                    "paths": [
+                      "src-tauri/src/health/**",
+                      "src-tauri/src/monitor.rs",
+                      "src-tauri/src/sysinfo_static.rs",
+                      "src-tauri/src/proc_icons.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-pc-care",
+                    "name": "PC 정리·점검",
+                    "summary": "서비스, 시작 항목, 네트워크, VM",
+                    "paths": [
+                      "src-tauri/src/pc_care/**",
+                      "src-tauri/src/commands/hyperv.rs",
+                      "src-tauri/src/commands/display_sleep.rs"
+                    ]
+                  },
+                  {
+                    "id": "core-pc-disk",
+                    "name": "디스크 분석",
+                    "summary": "폴더 용량 훑기와 지우기",
+                    "paths": [
+                      "src-tauri/src/disk_scan.rs",
+                      "src-tauri/src/disk_scan/**"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "core-remote",
+                "name": "원격 연결",
+                "summary": "도우미 실행, 뷰어 창, 로그온 접근",
+                "paths": [
+                  "src-tauri/src/remote_*.rs",
+                  "src-tauri/src/commands/remote.rs"
+                ]
+              },
+              {
+                "id": "core-i18n",
+                "quiet": true,
+                "name": "문구",
+                "summary": "한국어·영어 메시지 함수",
+                "paths": [
+                  "src-tauri/src/i18n.rs",
+                  "src-tauri/src/i18n/**"
+                ]
+              },
+              {
+                "id": "core-base",
+                "quiet": true,
+                "name": "공용 바탕",
+                "summary": "앱 상태, 오류 타입, 로그, 인코딩",
+                "paths": [
+                  "src-tauri/src/state.rs",
+                  "src-tauri/src/error.rs",
+                  "src-tauri/src/log_queue.rs",
+                  "src-tauri/src/text/**"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "helper",
+            "kind": "container",
+            "name": "원격 도우미",
+            "summary": "별도 실행 파일: 연결과 화면 캡처",
+            "children": [
+              {
+                "id": "helper-core",
+                "name": "공용 프로토콜",
+                "summary": "메시지, 키 매핑, 화질 사다리",
+                "paths": [
+                  "src-tauri/remote/core/**"
+                ],
+                "quiet": true
+              },
+              {
+                "id": "helper-net",
+                "name": "연결(net)",
+                "summary": "iroh 연결, 호스트·뷰어 세션, 파일",
+                "children": [
+                  {
+                    "id": "helper-net-host",
+                    "name": "호스트 쪽",
+                    "summary": "접속 받기, 승인, 감사 기록",
+                    "paths": [
+                      "src-tauri/remote/net/src/host*.rs"
+                    ]
+                  },
+                  {
+                    "id": "helper-net-viewer",
+                    "name": "뷰어 쪽",
+                    "summary": "원격 PC 에 붙기",
+                    "paths": [
+                      "src-tauri/remote/net/src/viewer*.rs"
+                    ]
+                  },
+                  {
+                    "id": "helper-net-link",
+                    "name": "연결 바탕",
+                    "summary": "엔드포인트, 프레임, 전송 입출력",
+                    "paths": [
+                      "src-tauri/remote/net/**"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "helper-agent",
+                "name": "화면·입력(agent)",
+                "summary": "캡처, 인코딩, 입력 주입",
+                "children": [
+                  {
+                    "id": "helper-agent-capture",
+                    "name": "화면 캡처",
+                    "summary": "OS별 캡처와 H.264 인코딩",
+                    "paths": [
+                      "src-tauri/remote/agent/src/capture_*.rs",
+                      "src-tauri/remote/agent/src/h264_*.rs",
+                      "src-tauri/remote/agent/src/native_capture.rs",
+                      "src-tauri/remote/agent/src/displays_*.rs",
+                      "src-tauri/remote/agent/src/display_layout.rs",
+                      "src-tauri/remote/agent/src/portal_linux.rs"
+                    ]
+                  },
+                  {
+                    "id": "helper-agent-input",
+                    "name": "입력·클립보드",
+                    "summary": "키·마우스 주입, 클립보드",
+                    "paths": [
+                      "src-tauri/remote/agent/src/inject_*.rs",
+                      "src-tauri/remote/agent/src/input_relay_windows.rs",
+                      "src-tauri/remote/agent/src/host_clipboard.rs",
+                      "src-tauri/remote/agent/src/control_reach*.rs"
+                    ]
+                  },
+                  {
+                    "id": "helper-agent-desktop",
+                    "name": "데스크톱·로그온",
+                    "summary": "잠금, 로그온 서비스, 세션 지키기",
+                    "paths": [
+                      "src-tauri/remote/agent/**"
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "helper-bins",
+                "name": "실행 파일",
+                "summary": "net·agent 두 실행 파일 진입점",
+                "paths": [
+                  "src-tauri/remote/bins/**"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "store",
+            "kind": "datastore",
+            "name": "로컬 저장",
+            "summary": "설정·프로젝트 JSON, 세션 색인 SQLite",
+            "detect": {
+              "text": "\\bdata_root\\(|app_data_dir\\(|app_local_data_dir\\(",
+              "label": "파일"
+            }
+          }
+        ]
+      },
+      {
+        "id": "outside",
+        "kind": "outside",
+        "name": "바깥",
+        "summary": "앱이 부르거나 읽는 것",
+        "children": [
+          {
+            "id": "ext-git",
+            "kind": "external",
+            "name": "git 실행 파일",
+            "summary": "모든 Git 명령을 실행",
+            "detect": {
+              "text": "Command::new\\(git\\)",
+              "label": "실행"
+            }
+          },
+          {
+            "id": "ext-github",
+            "kind": "external",
+            "name": "GitHub",
+            "summary": "앱 업데이트, 도구 내려받기",
+            "detect": {
+              "packages": [
+                "@tauri-apps/plugin-updater",
+                "tauri_plugin_updater"
+              ],
+              "hosts": "github\\.com/(imtelloper|[\\w.-]+/[\\w.-]+/releases)",
+              "label": "HTTPS"
+            }
+          },
+          {
+            "id": "ext-agents",
+            "kind": "external",
+            "name": "Claude Code·Codex",
+            "summary": "세션 기록을 남기고 MCP 를 부른다",
+            "detect": {
+              "text": "CLAUDE_CONFIG_DIR|CODEX_HOME",
+              "label": "기록 읽기"
+            }
+          },
+          {
+            "id": "ext-ai",
+            "kind": "external",
+            "name": "로컬 AI 도구",
+            "summary": "llama-server, whisper-cli",
+            "detect": {
+              "text": "llama-server(\\.exe)?\"|whisper-cli(\\.exe)?\"",
+              "label": "실행"
+            }
+          },
+          {
+            "id": "ext-ffmpeg",
+            "kind": "external",
+            "name": "ffmpeg",
+            "summary": "영상·사진 변환과 녹화",
+            "detect": {
+              "text": "find_ffmpeg\\(|FfmpegBin|ffmpeg_raw\\(",
+              "label": "실행"
+            }
+          },
+          {
+            "id": "ext-db",
+            "kind": "external",
+            "name": "사용자 DB 서버",
+            "summary": "MSSQL, Postgres, MySQL, Mongo, Redis",
+            "detect": {
+              "packages": [
+                "tiberius",
+                "mongodb",
+                "redis"
+              ],
+              "text": "AnyPool",
+              "label": "SQL"
+            }
+          },
+          {
+            "id": "ext-ssh",
+            "kind": "external",
+            "name": "SSH 서버",
+            "summary": "터미널과 SFTP 접속 대상",
+            "detect": {
+              "packages": [
+                "russh",
+                "russh_sftp"
+              ],
+              "label": "SSH"
+            }
+          },
+          {
+            "id": "ext-relay",
+            "kind": "external",
+            "name": "원격 릴레이·상대 PC",
+            "summary": "iroh 로 원격 PC 와 잇는다",
+            "detect": {
+              "packages": [
+                "iroh",
+                "iroh_relay"
+              ],
+              "label": "QUIC"
+            }
+          },
+          {
+            "id": "ext-smtp",
+            "kind": "external",
+            "name": "메일 서버",
+            "summary": "알림 메일 보내기",
+            "detect": {
+              "packages": [
+                "lettre"
+              ],
+              "label": "SMTP"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "links": [
+    {
+      "from": "dev",
+      "to": "ui",
+      "label": "클릭·키 입력"
+    },
+    {
+      "from": "ui-shell",
+      "to": "core-app",
+      "label": "IPC"
+    },
+    {
+      "from": "ui-git",
+      "to": "core-git",
+      "label": "IPC"
+    },
+    {
+      "from": "core-git-tree",
+      "to": "ui-git",
+      "label": "이벤트"
+    },
+    {
+      "from": "ui-term",
+      "to": "core-term-pty",
+      "label": "IPC"
+    },
+    {
+      "from": "core-term-pty",
+      "to": "ui-term-engine",
+      "label": "출력 채널"
+    },
+    {
+      "from": "ui-term-agent",
+      "to": "core-term-agent",
+      "label": "IPC"
+    },
+    {
+      "from": "ui-media",
+      "to": "core-media",
+      "label": "IPC"
+    },
+    {
+      "from": "ui-tools",
+      "to": "core-tools",
+      "label": "IPC"
+    },
+    {
+      "from": "ui-sysmon",
+      "to": "core-pc",
+      "label": "IPC"
+    },
+    {
+      "from": "ui-remote",
+      "to": "core-remote",
+      "label": "IPC"
+    },
+    {
+      "from": "core-remote",
+      "to": "helper-bins",
+      "label": "자식 프로세스"
+    },
+    {
+      "from": "ext-agents",
+      "to": "core-term-mcp",
+      "label": "MCP"
+    },
+    {
+      "from": "src-tauri/src/session_search/index_db.rs",
+      "to": "store",
+      "label": "SQLite"
+    }
+  ],
+  "labels": [
+    {
+      "from": "src-tauri/src/**",
+      "to": "src-tauri/remote/**",
+      "label": "crate"
+    }
+  ],
+  "notes": {
+    "src-tauri/src/commands/projects.rs": "프로젝트 등록·삭제·목록, id로 경로 찾기",
+    "src-tauri/src/commands/status.rs": "모든 프로젝트의 git 상태를 한 번에 조회",
+    "src-tauri/src/commands/actions.rs": "스테이징, 되돌리기, 커밋 같은 변경 작업",
+    "src-tauri/src/commands/notes.rs": "메모 읽기·쓰기와 카테고리",
+    "src-tauri/src/commands/terminal.rs": "PTY 열기, 입력, 크기 변경, 출력 채널",
+    "src-tauri/src/commands/mod.rs": "커맨드 모듈 모음과 재수출",
+    "src-tauri/src/commands/disk.rs": "프로젝트와 빌드 산출물 용량",
+    "src-tauri/src/commands/log.rs": "커밋 로그와 브랜치 조회",
+    "src-tauri/src/commands/settings.rs": "설정 읽기·저장, UI 언어",
+    "src-tauri/src/commands/sync.rs": "fetch·pull·push 진행을 이벤트로 흘림",
+    "src-tauri/src/commands/open.rs": "외부 프로그램을 띄우는 유일한 경로",
+    "src-tauri/src/commands/diff.rs": "파일 diff 양쪽 내용 조회",
+    "src-tauri/src/commands/tree.rs": "폴더 항목을 펼칠 때마다 나열",
+    "src-tauri/src/git/mod.rs": "git 모듈 묶음",
+    "src-tauri/src/git/parse_log.rs": "git log 출력 파싱",
+    "src-tauri/src/git/parse_status.rs": "git status porcelain 출력 파싱",
+    "src-tauri/src/git/runner.rs": "git 실행 파일 찾기와 명령 실행",
+    "src-tauri/src/git/types.rs": "Git 결과 구조체와 오류 분류",
+    "src-tauri/src/tools/mod.rs": "외부 도구 러너 모듈",
+    "src-tauri/src/error.rs": "IPC 오류 코드와 오류 타입",
+    "src-tauri/src/db.rs": "DB 접속, 질의, 결과 행 수정",
+    "src-tauri/src/text/mod.rs": "텍스트 인코딩 모듈",
+    "src-tauri/src/monitor.rs": "CPU·메모리 실시간 수치",
+    "src-tauri/src/watcher.rs": "저장소 파일 변경 감시와 이벤트",
+    "src-tauri/src/state.rs": "앱 상태, 프로젝트·설정 JSON 읽기·쓰기",
+    "src/main.tsx": "창 종류별로 화면을 고르는 진입점",
+    "src/FloatingTerminal.tsx": "떼어 낸 터미널 창",
+    "src/components/TitleBar.tsx": "제목 표시줄과 도구 버튼",
+    "src/components/StatusBar.tsx": "하단 상태바: 사용량, 경보",
+    "src/components/GitGate.tsx": "git 없으면 안내 화면을 보인다",
+    "src/components/FloatTitleBar.tsx": "분리 창의 제목 표시줄",
+    "src/components/ErrorBoundary.tsx": "화면 오류를 잡아 대체 화면 표시",
+    "src/components/toolbar/Toolbar.tsx": "프로젝트 작업 도구 막대",
+    "src/components/sidebar/ProjectList.tsx": "사이드바 프로젝트 목록",
+    "src/components/sidebar/ProjectTagsDialog.tsx": "프로젝트 태그 편집",
+    "src/components/changes/ChangesPanel.tsx": "바뀐 파일 목록과 스테이징",
+    "src/components/changes/CommitForm.tsx": "커밋 메시지 입력과 커밋",
+    "src/components/log/BranchesPane.tsx": "브랜치 목록",
+    "src/components/tree/FileTreePanel.tsx": "프로젝트 파일 트리",
+    "src/components/tree/PathPropertiesDialog.tsx": "파일·폴더 속성 대화상자",
+    "src/components/search/SearchPanel.tsx": "git grep 전역 검색 화면",
+    "src/components/quickopen/QuickOpenHost.tsx": "파일 빠른 열기",
+    "src/components/symbolsearch/SymbolSearch.tsx": "심볼 검색",
+    "src/components/workspace/PaneTree.tsx": "칸 나누기 트리를 그린다",
+    "src/components/sessions/SessionHistoryDialog.tsx": "지난 Claude·Codex 세션 목록",
+    "src/components/sessions/SessionTurnSearchResults.tsx": "세션 턴 검색 결과",
+    "src/stores/agentActivity.ts": "터미널마다 도는 에이전트 감지",
+    "src/stores/updater.ts": "업데이트 확인과 설치",
+    "src/stores/ops.ts": "진행 중인 Git 작업 상태",
+    "src/lib/events.ts": "코어 이벤트를 받아 화면 캐시 갱신",
+    "src/lib/language-map.ts": "확장자를 편집기 언어로",
+    "src/lib/file-icon.tsx": "파일 종류별 아이콘",
+    "src/lib/logging.ts": "화면 오류를 코어 로그로 보냄",
+    "src/lib/format.ts": "크기·시간 표시 형식",
+    "src/components/common/HealthBanner.tsx": "메모리·멈춤 경보 띠",
+    "src/components/report/ReportView.tsx": "작업 리포트 화면",
+    "src/components/folder/PhotoViewer.tsx": "폴더 창 사진 뷰어",
+    "src/components/folder/FolderPeek.tsx": "폴더 내용 미리보기 팝업",
+    "src/components/apiclient/RequestBuilder.tsx": "HTTP 요청 작성 화면",
+    "src/components/apiclient/ResponsePanel.tsx": "HTTP 응답 보기"
+  }
+}

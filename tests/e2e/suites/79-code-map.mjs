@@ -5,6 +5,8 @@
 //   ③ 파일 칸을 누르면 diff 가 열린다 · 폴더 칸을 누르면 들어가고 경로 줄로 돌아온다
 //   ④ 작업트리에서 파일을 더 고치면(새 파일 포함) 창이 따라 바뀐다(repo://changed)
 //   ⑤ 이미 열린 창에 병합 커밋 원천으로 다시 열면 그 창이 원천을 바꾸고(storage 이벤트), 지도가 비지 않는다 · 병합 안내가 보인다
+//   ⑥ Atlas 탭(§9.1): .atlas/atlas.html 이 없으면 탭이 없고, 생기면 탭 → 루프백 프리뷰 iframe(그 주소가 실제로 그 페이지를 준다)
+//      → 원천 탭으로 트리맵 복귀
 //
 // 픽스처는 이 스위트 전용 최소 레포다 — 파일을 지우고 병합 커밋을 만들므로 공유 픽스처를 쓰면 다른 스위트의 status 단언과 엉킨다.
 // 단계 기대값은 설계 §4.5 의 절대 기준이다(줄 수: 1–9 → 1 · 10–49 → 2 · 50–199 → 3 · 200+ → 4).
@@ -85,6 +87,12 @@ export async function run({ cdp, report: r, port }) {
   let winLabel = null;
   let docId = null;
   let w = null;
+  const closeWindow = (label) =>
+    cdp
+      .eval(
+        `(async()=>{ try{ const m=await import(${J(WIN_API)}); for(const x of await m.getAllWebviewWindows()){ if(x.label===${J(label)}) await x.close(); } return true; }catch(e){ return false; } })()`,
+      )
+      .catch(() => {});
 
   try {
     const added = await cdp.invoke("add_project", { path: repo }, { timeoutMs: 30000 });
@@ -304,14 +312,82 @@ export async function run({ cdp, report: r, port }) {
     const visibleAfter = await docWindowsBefore(cdp);
     const extra = visibleAfter.visible.filter((l) => !before.visible.includes(l));
     r.check("다시 열어도 코드 지도 창은 하나", extra.length === 1 && extra[0] === winLabel, J(extra));
+
+    // ── ⑥ Atlas 탭 ───────────────────────────────────────────────────────────
+    // 맨 끝에 둔다 — .atlas/ 는 추적 안 하는 새 파일이라 앞 단언들의 작업트리 파일 수를 바꾼다.
+    const atlasState = () =>
+      evalW(`(()=>({
+        tab: !!document.querySelector('[data-gpv="codemap-atlas"]'),
+        atlasSel: document.querySelector('[data-gpv="codemap-atlas"]')?.getAttribute('aria-selected') ?? null,
+        srcSel: document.querySelector('[data-gpv="codemap-source"][aria-selected="true"]')?.dataset.kind ?? null,
+        src: document.querySelector('iframe')?.getAttribute('src') ?? null,
+        map: !!document.querySelector('[data-gpv="codemap-map"]'),
+      }))()`);
+    const noAtlas = await atlasState();
+    r.check("Atlas 페이지가 없으면 Atlas 탭이 없다", noAtlas?.tab === false, J(noAtlas));
+
+    const ATLAS_MARK = `gpv-e2e-atlas-${Date.now()}`;
+    put(".atlas/atlas.html", `<!DOCTYPE html><html><head><title>atlas</title></head><body><h1>${ATLAS_MARK}</h1></body></html>`);
+    // 존재 확인은 창이 뜰 때 한다 — 창을 닫았다 다시 연다(처음 열 때와 같은 길).
+    w.close();
+    w = null;
+    const closedLabel = winLabel;
+    await closeWindow(closedLabel);
+    await forgetDocTarget(cdp, docId);
+    await poll(
+      () => docWindowsBefore(cdp),
+      (v) => v && !v.visible.includes(closedLabel),
+      40,
+      250,
+    );
+    const before2 = await docWindowsBefore(cdp);
+    await cdp.eval(`window.__gpv.openCodeMapWindow(${J(projectId)}, "e2e-codemap")`);
+    const reopened = await newDocWindow(cdp, before2);
+    winLabel = reopened?.label ?? null;
+    docId = reopened?.docId ?? docId;
+    if (!r.check("코드 지도 창을 다시 연다", !!winLabel, J(reopened))) return;
+    w = await connectLabel(winLabel, { port: cdpPort }).catch(() => null);
+    if (!r.check("다시 연 창에 CDP 로 붙는다", !!w, winLabel)) return;
+
+    const withTab = await poll(atlasState, (v) => v && v.tab && v.map, 60, 500);
+    r.check("Atlas 페이지가 생기면 Atlas 탭이 생긴다", withTab?.tab === true, J(withTab));
+    r.check("탭을 누르기 전에는 트리맵이 보이고 Atlas 는 선택 안 됨", withTab?.map === true && withTab?.atlasSel === "false", J(withTab));
+
+    await click(`[data-gpv="codemap-atlas"]`);
+    const shown = await poll(atlasState, (v) => v && typeof v.src === "string" && !v.map, 40, 300);
+    r.check("Atlas 탭을 누르면 루프백 프리뷰 iframe 이 뜬다", (shown?.src ?? "").startsWith("http://127.0.0.1:"), J(shown));
+    r.check("Atlas 화면에서는 트리맵이 사라진다", shown?.map === false, J(shown));
+    r.check(
+      "Atlas 탭만 선택 상태(원천 탭은 선택 해제)",
+      shown?.atlasSel === "true" && shown?.srcSel === null,
+      J(shown),
+    );
+    const page = shown?.src
+      ? await fetch(shown.src)
+          .then(async (res) => ({ status: res.status, body: await res.text() }))
+          .catch((e) => ({ status: 0, body: String(e) }))
+      : null;
+    r.check(
+      "iframe 주소가 실제로 그 Atlas 페이지를 준다(200 · 표식)",
+      page?.status === 200 && page.body.includes(ATLAS_MARK),
+      J({ status: page?.status, head: page?.body?.slice(0, 160) }),
+    );
+
+    await click(`[data-gpv="codemap-source"][data-kind="worktree"]`);
+    const backToMap = await poll(atlasState, (v) => v && v.src === null && v.map, 40, 300);
+    r.check(
+      "원천 탭(작업트리)을 누르면 iframe 이 사라지고 트리맵이 돌아온다",
+      backToMap?.src === null && backToMap?.map === true,
+      J(backToMap),
+    );
+    r.check(
+      "작업트리 탭이 다시 선택 상태 · Atlas 는 해제",
+      backToMap?.srcSel === "worktree" && backToMap?.atlasSel === "false",
+      J(backToMap),
+    );
   } finally {
     w?.close();
-    if (winLabel)
-      await cdp
-        .eval(
-          `(async()=>{ try{ const m=await import(${J(WIN_API)}); for(const x of await m.getAllWebviewWindows()){ if(x.label===${J(winLabel)}) await x.close(); } return true; }catch(e){ return false; } })()`,
-        )
-        .catch(() => {});
+    if (winLabel) await closeWindow(winLabel);
     if (docId) await forgetDocTarget(cdp, docId);
     await cdp
       .eval(
