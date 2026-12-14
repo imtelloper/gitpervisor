@@ -3469,9 +3469,10 @@ export const ipc = {
   // 탐색기를 띄우는 부작용이 있다 — 재시도하면 창이 두 번 뜬다(revealPath 와 같은 이유).
   agentSessionReveal: (agent: SessionAgent, projectDir: string, id: string) =>
     callMutating<void>("agent_session_reveal", { agent, projectDir, id }),
-  // 코드 지도 — 세션(큰 기록 파일)·최근 변경(log --numstat)은 수 초 걸린다. 재시도하면 같은 스캔을 다시 돌리므로 1회.
+  // 코드 지도 — 큰 저장소는 git diff 만 20초 넘게 걸린다(추적 파일 9만 3천 개에서 실측). Rust 쪽 git 제한(60초)보다 길게 잡는다.
+  // 재시도하면 같은 스캔을 다시 돌리므로 1회.
   codeMapScan: (projectId: string, source: CodeMapSource) =>
-    call<CodeMapScan>("code_map_scan", { projectId, source }, { attempts: 1, timeoutMs: 40_000 }),
+    call<CodeMapScan>("code_map_scan", { projectId, source }, { attempts: 1, timeoutMs: 90_000 }),
   // 세션 내용 검색 — 색인 갱신을 깨우기만 하고 지금 색인에 든 것으로 답한다(갱신은 한 번에 하나라 재시도해도 겹치지 않는다).
   sessionSearchQuery: (query: string, limit?: number) =>
     call<SessionSearchResult>("session_search_query", { query, limit }),

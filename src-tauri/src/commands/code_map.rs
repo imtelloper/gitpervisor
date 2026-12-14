@@ -1,4 +1,4 @@
-//! 코드 지도 조회(DOCS/code-map-design.md §4 · §5). 바탕은 늘 HEAD 의 `ls-tree` 라 원천을 바꿔도 같은 폴더가 같은 자리에 있다.
+//! 코드 지도 조회(DOCS/code-map-design.md §4 · §5). 바탕은 늘 인덱스(추적 파일 전부)라 원천을 바꿔도 같은 폴더가 같은 자리에 있다.
 //! 캐시하지 않는다 — 바탕 + 작업트리 겹침이 이 저장소에서 120ms 안쪽이다(§2).
 
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use tauri::State;
 
 use super::projects::project_path;
 use crate::claude_resume::SessionAgent;
-use crate::code_map::numstat::{numstat_changes, parse_log_numstat_z, parse_ls_tree_long};
+use crate::code_map::numstat::{numstat_changes, parse_log_name_only_z, parse_ls_files_debug, TreeEntry};
 use crate::code_map::session_edits::{claude_session_edits, codex_session_edits, map_session_edits};
 use crate::code_map::{build_code_map_tree, CodeMapMetric, CodeMapNode, FileChange};
 use crate::error::{ErrorCode, IpcError};
@@ -19,8 +19,9 @@ use crate::state::AppState;
 
 /// HEAD 가 없는 저장소(커밋 0개)의 비교 대상 — git 의 빈 트리.
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-/// 677커밋에 1.2초 → 3,000커밋이면 5초 남짓(§5).
-const CHURN_TIMEOUT_SECS: u64 = 30;
+/// 지도의 git 조회 시간 제한. 앱의 기본 10초(`READ_TIMEOUT_SECS`)는 큰 저장소에 모자란다 — 추적 파일 9만 3천 개(5.3GB)인 저장소
+/// (germ)는 `git status` 가 12초, `git diff --numstat HEAD` 가 17~22초다(2026-12-14). 프런트의 IPC 제한(`codeMapScan`)은 이보다 길다.
+const CODE_MAP_GIT_TIMEOUT_SECS: u64 = 60;
 const CHURN_MAX_COMMITS: u32 = 3000;
 const UNTRACKED_COUNT_MAX_FILES: usize = 2000;
 const UNTRACKED_COUNT_MAX_BYTES: u64 = 1024 * 1024;
@@ -56,16 +57,13 @@ pub async fn code_map_scan(
     source: CodeMapSource,
 ) -> Result<CodeMapScan, IpcError> {
     let repo = project_path(&state, &project_id)?;
+    // 옮기거나 지운 프로젝트 폴더 — 그대로 두면 git 을 띄우다 "디렉터리 이름이 올바르지 않습니다(os error 267)"로 끝난다.
+    if !repo.is_dir() {
+        return Err(IpcError::new(ErrorCode::NotFound, text_code_map::code_map_project_folder_missing(repo.display())));
+    }
     ensure_git_work_tree(&repo).await?;
     let head = head_short_sha(&repo).await?;
-    let base = match head {
-        Some(_) => {
-            let out = git_read(&repo, &["ls-tree", "-r", "-l", "-z", "HEAD"], runner::READ_TIMEOUT_SECS).await?;
-            parse_ls_tree_long(&out)
-        }
-        // 빈 저장소 — 바탕은 비고 작업트리 겹침이 전부를 채운다(§4.1).
-        None => Vec::new(),
-    };
+    let base = parse_ls_files_debug(&git_read(&repo, &["ls-files", "-s", "--debug", "-z"], CODE_MAP_GIT_TIMEOUT_SECS).await?);
 
     let mut off_map = Vec::new();
     let (mut commit_count, mut truncated) = (0u32, false);
@@ -79,7 +77,7 @@ pub async fn code_map_scan(
             let out = runner::run_git(
                 Some(&repo),
                 &["show", "--numstat", "-z", "--format=", "--first-parent", "-M", &sha],
-                runner::READ_TIMEOUT_SECS,
+                CODE_MAP_GIT_TIMEOUT_SECS,
             )
             .await?;
             if out.code != 0 {
@@ -91,8 +89,8 @@ pub async fn code_map_scan(
             let changes = if head.is_some() {
                 let since = format!("--since={}.days.ago", days.clamp(1, 365));
                 let max = format!("--max-count={CHURN_MAX_COMMITS}");
-                let out = git_read(&repo, &["log", &since, "--numstat", "-z", "-M", "--format=%x01%H", &max], CHURN_TIMEOUT_SECS).await?;
-                let log = parse_log_numstat_z(&out);
+                let out = git_read(&repo, &["log", &since, "--name-only", "-z", "--format=%x01%H", &max], CODE_MAP_GIT_TIMEOUT_SECS).await?;
+                let log = parse_log_name_only_z(&out);
                 commit_count = log.commit_count;
                 truncated = log.commit_count >= CHURN_MAX_COMMITS;
                 log.changes
@@ -122,7 +120,8 @@ pub async fn code_map_scan(
     off_map.truncate(OFF_MAP_LIST_MAX);
     // 50k 파일 트리 조립 · 바뀐 파일 stat 은 async 일꾼 밖에서.
     let root = tokio::task::spawn_blocking(move || {
-        let mut changes = changes;
+        let (mut base, mut changes) = (base, changes);
+        fill_unknown_sizes(&repo, &mut base);
         mark_missing_files(&repo, &mut changes);
         build_code_map_tree(&base, &changes, metric)
     })
@@ -164,9 +163,9 @@ async fn head_short_sha(repo: &Path) -> Result<Option<String>, IpcError> {
 
 async fn worktree_changes(repo: &Path, has_head: bool) -> Result<BTreeMap<String, FileChange>, IpcError> {
     let against = if has_head { "HEAD" } else { EMPTY_TREE_SHA };
-    let diff = git_read(repo, &["diff", "--numstat", "-z", "-M", against], runner::READ_TIMEOUT_SECS).await?;
+    let diff = git_read(repo, &["diff", "--numstat", "-z", "-M", against], CODE_MAP_GIT_TIMEOUT_SECS).await?;
     let mut changes = numstat_changes(&diff);
-    let untracked = git_read(repo, &["ls-files", "-o", "--exclude-standard", "-z"], runner::READ_TIMEOUT_SECS).await?;
+    let untracked = git_read(repo, &["ls-files", "-o", "--exclude-standard", "-z"], CODE_MAP_GIT_TIMEOUT_SECS).await?;
     let paths: Vec<String> = untracked
         .split(|&b| b == 0)
         // `dir/` 꼴은 안에 든 다른 저장소다 — 그 저장소는 자기 projectId 로 따로 본다(§8).
@@ -174,15 +173,16 @@ async fn worktree_changes(repo: &Path, has_head: bool) -> Result<BTreeMap<String
         .map(|p| String::from_utf8_lossy(p).into_owned())
         .collect();
     let repo = repo.to_path_buf();
+    // 새 파일을 하나씩 읽으면 그게 조회 시간의 대부분이다 — 471개에 3초, 2,000개에 5초였다(crumble · nqvm-ais, 2026-12-14). 여러 스레드로 읽는다.
     let counted = tokio::task::spawn_blocking(move || {
-        paths
+        let (counted, uncounted) = paths.split_at(paths.len().min(UNTRACKED_COUNT_MAX_FILES));
+        let todo: Vec<&String> = counted.iter().collect();
+        let mut out: Vec<(String, FileChange)> = crate::claude_sessions::read_parallel(&todo, |path| count_untracked(&repo.join(path)))
             .into_iter()
-            .enumerate()
-            .map(|(i, path)| {
-                let change = if i < UNTRACKED_COUNT_MAX_FILES { count_untracked(&repo.join(&path)) } else { untracked_uncounted() };
-                (path, change)
-            })
-            .collect::<Vec<_>>()
+            .map(|(path, change)| (path.clone(), change))
+            .collect();
+        out.extend(uncounted.iter().map(|path| (path.clone(), untracked_uncounted())));
+        out
     })
     .await
     .map_err(|e| IpcError::new(ErrorCode::Io, text_code_map::code_map_task_failed(e)))?;
@@ -252,6 +252,16 @@ fn session_edits_of(agent: SessionAgent, project_dir: &str, id: &str) -> Result<
     })
 }
 
+/// 인덱스에 크기가 0 으로 적힌 항목은 빈 파일이거나 git 이 크기를 지워 둔 것(레이시 항목 · `--debug` 모양 변경)이다 — 그것만 stat 한다.
+/// 못 읽으면(지운 파일 등) 0 그대로 둔다. 넓이 계산이 0 을 1 로 올린다.
+fn fill_unknown_sizes(repo: &Path, base: &mut [TreeEntry]) {
+    for entry in base.iter_mut().filter(|e| e.size == Some(0)) {
+        if let Ok(meta) = std::fs::metadata(repo.join(&entry.path)) {
+            entry.size = Some(meta.len());
+        }
+    }
+}
+
 /// 지금 작업트리에 없는 파일은 빗금 칸이다(지운 파일 · 옛 커밋의 사라진 경로, §3). 바뀐 파일만 stat 한다.
 fn mark_missing_files(repo: &Path, changes: &mut BTreeMap<String, FileChange>) {
     for (path, change) in changes.iter_mut() {
@@ -269,7 +279,6 @@ fn mark_missing_files(repo: &Path, changes: &mut BTreeMap<String, FileChange>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code_map::numstat::TreeEntry;
 
     #[test]
     fn code_map_source_deserializes_ipc_shape() {
@@ -310,6 +319,17 @@ mod tests {
         runner::run_git(Some(dir.path()), &["init", "-q"], runner::READ_TIMEOUT_SECS).await.unwrap();
         ensure_git_work_tree(dir.path()).await.unwrap();
         assert_eq!(head_short_sha(dir.path()).await.unwrap(), None);
+    }
+
+    #[test]
+    fn code_map_zero_index_size_is_filled_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("racy.rs"), "12345").unwrap();
+        std::fs::write(dir.path().join("empty.rs"), "").unwrap();
+        let entry = |path: &str, size| TreeEntry { path: path.into(), size };
+        let mut base = [entry("racy.rs", Some(0)), entry("empty.rs", Some(0)), entry("gone.rs", Some(0)), entry("known.rs", Some(9)), entry("sub", None)];
+        fill_unknown_sizes(dir.path(), &mut base);
+        assert_eq!(base.map(|e| e.size), [Some(5), Some(0), Some(0), Some(9), None]);
     }
 
     #[test]
