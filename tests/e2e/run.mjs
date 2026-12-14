@@ -98,6 +98,8 @@ const SUITES = [
   "./suites/78-office.mjs",
   // 코드 지도 — 자기 전용 최소 레포(파일 삭제 · 병합 커밋)를 쓰고, 보기 설정(gp:code-map-view)은 되돌린다.
   "./suites/79-code-map.mjs",
+  // 세션 내용 검색 — 실제 ~/.claude/projects 에 자기 가짜 세션 폴더 하나만 만들고 지운다. MCP 서버를 잠깐 켜므로 설정을 스스로 되돌린다.
+  "./suites/80-session-search.mjs",
   // 잔디·요약. 자기 전용 레포를 따로 만들어 쓴다(공유 픽스처엔 앞선 스위트의 오늘 커밋이 쌓인다).
   "./suites/48-report.mjs",
   // 번역 본문 단언은 LLM(런타임+모델)이 준비된 경우에만 — 아니면 그 부분만 skip 한다.

@@ -186,7 +186,7 @@ export function SessionTurnSearchResults({
     );
   // 색인 · 임베딩 · 뜻 조회가 겹쳐 돌 수 있다 — 스피너 하나에 한 줄로 잇는다.
   const busyParts = [
-    search.indexing && t.contentIndexing(search.indexing.done, search.indexing.total),
+    search.indexing && search.indexing.total > 0 && t.contentIndexing(search.indexing.done, search.indexing.total),
     search.embedding && t.semanticEmbedding(search.embedding.done, search.embedding.total),
     search.semanticLoading && t.semanticSearching,
   ].filter((p): p is string => !!p);

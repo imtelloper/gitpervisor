@@ -155,7 +155,8 @@ fn format_session_hits(
         }
         out.push(h.answer_text.clone());
     }
-    if let Some(ix) = indexing {
+    // total 0 은 파일을 나열하는 중 — "0/0 files" 는 보이지 않는다.
+    if let Some(ix) = indexing.filter(|ix| ix.total > 0) {
         out.push(format!(
             "\nnote: the index is still being built ({}/{} files) — results may be incomplete; search again shortly.",
             ix.done, ix.total
@@ -250,6 +251,9 @@ mod tests {
         assert!(text.contains("still being built (3/10 files)"));
         assert!(text.trim_end().ends_with("note: meaning search failed (server failed to start) — keyword results only."));
         assert!(!text.contains("no matching turns"));
+        // 나열 중(total 0)에는 색인 중 문구가 붙지 않는다.
+        let listing = format_session_hits(&[], SessionSearchRoute::Keyword, Some(SessionSearchIndexing { done: 0, total: 0 }), None);
+        assert!(!listing.contains("still being built"), "{listing}");
         // 원본이 있는 턴에는 표시가 없다.
         assert_eq!(text.matches("original session file deleted").count(), 1);
     }

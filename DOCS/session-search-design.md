@@ -158,7 +158,7 @@ CREATE VIRTUAL TABLE turn_fts USING fts5(answer_tokens, keyword_tokens, content=
 
 **언제 도나**: 검색 질의가 올 때. 그 밖의 주기 작업은 두지 않는다. 질의 커맨드가 **바뀐 파일 목록을 먼저 구하고**
 (나열 + stat + 대조, 10ms 대) 처리는 백그라운드로 넘긴다. 응답의 `indexing` 은 바뀐 파일을 처리하는 동안만
-`{done, total}` 이다 — 화면은 그동안만 2초마다 다시 묻는다. 회차가 끝나고 15초 안에 온 질의는 나열을 건너뛴다
+`{done, total}` 이다(나열 중에는 total 0 — 화면은 그 글을 숨기되 다시 묻는다) — 화면은 그동안만 2초마다 다시 묻는다. 회차가 끝나고 15초 안에 온 질의는 나열을 건너뛴다
 (살아 있는 세션 파일은 계속 자라서, 이게 없으면 창이 열려 있는 내내 다시 색인한다). 한 번에 한 회차만 돈다.
 첫 색인은 이 PC 에서 25초(디버그 빌드, 5.5GB + 2.3GB), 바뀐 것이 없으면 수십 ms.
 
@@ -300,11 +300,16 @@ type SessionSemanticResult = { hits: SessionSearchHit[]; embedding: { done: numb
 - **순수 함수** `cargo test --lib session_search`: 턴 추출(Claude·Codex 고정 표본 — 진행 중인 마지막 턴, 덜 쓴 줄,
   서브에이전트 보고, 태그 제거), 토큰화(한글 바이그램·식별자), 순위 합산, 식별자 모양 판정, `parsed_offset` 이어 읽기.
 - **색인 DB**: 임시 폴더에 jsonl 을 만들고 → 색인 → 파일에 덧붙임 → 새 턴만 늘었는지, 줄어든 파일은 다시 만드는지.
-- **e2e** 한 스위트(미작성): 고정 세션 폴더로 키워드 검색 한 동선(모델 없이). 세션 루트는 `CLAUDE_CONFIG_DIR` ·
-  `CODEX_HOME` 으로 바꿀 수 있다. M1 은 격리 앱(`GPV_DATA_DIR`)에서 실제 기록으로 화면을 눌러 확인했다 — 거기서만
+- **e2e** `tests/e2e/suites/80-session-search.mjs`: 실제 `~/.claude/projects` 아래 자기 가짜 세션 폴더 하나(드라이버는
+  세션 루트를 가르지 않는다 — 48 과 같은 방식)에 실행마다 새로 만든 낱말을 심고 → 화면 키워드 검색 · 없는 낱말 0건 ·
+  MCP 토글(설정 화면 체크박스) · 원본 삭제 뒤 "원본 없음". 사용자의 실제 기록도 같이 색인되므로 단언은 그 낱말로 좁힌
+  결과에만 건다. 뜻 검색 모델이 있어도 없어도 통과한다(식별자 길만 단언). M1 은 격리 앱(`GPV_DATA_DIR`)에서 실제 기록으로 화면을 눌러 확인했다 — 거기서만
   드러난 것: 색인 중 표시가 안 꺼짐, 식별자 결과에 일치 이유가 안 보임, 뒤에 있는 창에서 진행률 조회가 멈춤.
 - **검색 품질**: `tests/bench/session-search/` 의 질의 표로 상위 3건 적중을 잰다(사람이 돌리는 벤치, CI 아님).
-- **세 OS**: 임베딩 서버 기동은 Windows 실측뿐이다. macOS(Metal)·Linux(Vulkan/CPU)는 **실기 필수**로 남긴다.
+- **세 OS**: Windows(Vulkan, 외장 GPU)와 Linux(우분투 데스크톱 24.04 VM · CPU 빌드 · HEAD 를 VM 안에서 deb 로 빌드,
+  2026-12-14)에서 실측했다. Linux: 설정 화면에서 모델 받기(605MB) → `search_sessions` 자연어 질의가 `matched by meaning`
+  으로 맞는 턴을 1위로(표현을 바꾼 질의 포함) · 서버 기동 → 준비 1초 · 유휴 60초 뒤 종료 · 설정에 "뜻 색인 6/6". 세션 기록
+  창의 검색 화면은 VM 에서 누르지 못했다(가상 마우스로 진입 버튼을 못 찾음 — 화면 코드는 OS 공통). macOS(Metal)는 **실기 필수**로 남긴다.
 
 ## 11. 단계
 
@@ -313,7 +318,7 @@ type SessionSemanticResult = { hits: SessionSearchHit[]; embedding: { done: numb
 | **M0 측정** | ① 번들 SQLite 의 FTS5 ② `keyword_text` 구성의 크기와 식별자 질의 적중 ③ 임베딩 서버를 줄인 인자로 띄웠을 때 메모리 · CPU 전용 처리량 ④ 순위 가중치 | 이 문서 §2 에 수치 추가, §4.1 · §5 · §6 의 "M0" 항목 확정 |
 | **M1 키워드** (2026-12-14 구현) | 턴 추출 · DB · 갱신 · 질의 커맨드 · 세션 기록 창 구역 | 모델 없이 검색된다. 단독으로 내보낼 수 있다 |
 | **M2 벡터** (2026-12-14 구현) | 모델 받기 · 임베딩 서버 · 뜻 검색 · 원본 없는 턴 보존 · 색인 지우기 | 벤치 자연어 질의 적중이 키워드 단독보다 높다 — 10 대 4(§2.2) |
-| **M3 MCP** (2026-12-14 구현) | `search_sessions` + 설정 토글 | 에이전트가 과거 턴을 찾아 인용한다 — 격리 앱의 MCP 서버에 직접 요청해 확인(토글 꺼짐: 목록에 없고 호출 거절 / 설정에서 켜고 끄면 재시작 없이 반영 / 식별자 · 뜻 검색 · `project` · `agent` · `limit` 상한). 실제 에이전트(Claude Code · Codex)에 등록해 쓰는 것은 안 해 봤다 |
+| **M3 MCP** (2026-12-14 구현) | `search_sessions` + 설정 토글 | 에이전트가 과거 턴을 찾아 인용한다 — 격리 앱의 MCP 서버에 직접 요청해 확인(토글 꺼짐: 목록에 없고 호출 거절 / 설정에서 켜고 끄면 재시작 없이 반영 / 식별자 · 뜻 검색 · `project` · `agent` · `limit` 상한). 실제 에이전트로도 확인(지어낸 세션 셋 · 격리 앱): Claude Code(`--mcp-config`)와 Codex CLI v0.174(`mcp_servers.gitpervisor` 의 `url` + `http_headers`)가 도구를 불러 근거 세션의 날짜 · 작업 폴더까지 인용했다 — Codex 가 Claude 세션 기록을 찾는 길 포함. 설정 화면에 Codex 용 `config.toml` 조각도 같이 보여 준다 |
 
 ## 12. 정해야 할 것
 
@@ -326,6 +331,6 @@ type SessionSemanticResult = { hits: SessionSearchHit[]; embedding: { done: numb
 
 (1~4 는 2026-12-14 권장안대로 확정 — 4 는 "남긴다".)
 
-**실측 못 한 것**: 임베딩 서버는 Windows(Vulkan, 외장 GPU)에서만 띄워 봤다. macOS(Metal) · Linux(CPU 빌드, systemd scope) ·
-GPU 없는 Windows 는 실기 필수다. e2e 스위트도 아직 없다 — 화면은 격리 앱에서 실제 기록으로 눌러 확인했다
-(모델 받기 · 취소 · 삭제, 뜻 결과가 붙는 과정, 색인 지우기, 원본을 지운 턴의 표시).
+**실측 못 한 것**: 임베딩 서버는 Windows(Vulkan, 외장 GPU)와 Linux(CPU 빌드, 우분투 VM — §10)에서 띄워 봤다.
+macOS(Metal) · GPU 없는 Windows 는 실기 필수다. 화면은 격리 앱에서 실제 기록으로 눌러 확인했고(모델 받기 · 취소 · 삭제,
+뜻 결과가 붙는 과정, 색인 지우기, 원본을 지운 턴의 표시), 회귀는 e2e 80 이 본다(§10).

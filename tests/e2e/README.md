@@ -46,6 +46,7 @@ GPV_E2E_PORT=29222 node tests/e2e/run.mjs
 | `09-db` | `db_list_connections`, `db_save_connection`, `db_connect`, `db_disconnect`, `db_databases`, `db_delete_connection`; `db_tables`/`db_query`/`db_table_meta`/`db_explain`/`db_procedures`/`db_proc_params`/`db_update_cell`/`db_delete_row`/`db_insert_row` (등록+가드 검증; 풀 CRUD 는 로컬 DB 서버 있을 때만) |
 | `10-codenav` | `find_definition` (정의 점프 — git grep -P 휴리스틱) |
 | `11-disk` | `get_target_sizes`, `clean_target` (cargo target 측정·정리 — 격리 픽스처에서만) |
+| `80-session-search` | `session_search_query`, `session_search_status`, MCP `search_sessions` (실제 `~/.claude/projects` 에 자기 가짜 세션 폴더 하나만 만들고 지운다) |
 
 > 모든 부정(오류 기대) 단언은 `E2E_TIMEOUT` 을 실패로 간주하지 않도록 실제 오류코드를 검사해 false-pass 를 막습니다.
 

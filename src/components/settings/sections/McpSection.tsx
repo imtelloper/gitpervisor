@@ -13,7 +13,7 @@ const newToken = () => crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID
 
 export function McpSection({ form, update, hl }: SectionProps) {
   const msg = useMessages();
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"claude" | "codex" | null>(null);
   // 저장 직후 바뀌는 값이라 짧게 다시 묻는다(로컬 조회 한 번 — 비용 없음). 섹션이 보일 때만 돈다.
   const { data: status } = useQuery({
     queryKey: ["mcp-status"],
@@ -21,6 +21,13 @@ export function McpSection({ form, update, hl }: SectionProps) {
     refetchInterval: 2_000,
   });
   const command = `claude mcp add --transport http gitpervisor http://127.0.0.1:${form.mcpPort}/mcp --header "Authorization: Bearer ${form.mcpToken}"`;
+  const codexConfig = `[mcp_servers.gitpervisor]\nurl = "http://127.0.0.1:${form.mcpPort}/mcp"\nhttp_headers = { Authorization = "Bearer ${form.mcpToken}" }`;
+  const copy = (which: "claude" | "codex", text: string) =>
+    void copyText(text).then((ok) => {
+      if (!ok) return;
+      setCopied(which);
+      setTimeout(() => setCopied((c) => (c === which ? null : c)), 1500);
+    });
   const saved = status?.running ? status.port === form.mcpPort : !form.mcpEnabled;
   const statusText = status?.error
     ? msg.settings.mcp.statusFailed(status.error)
@@ -111,15 +118,21 @@ export function McpSection({ form, update, hl }: SectionProps) {
             <div className="flex gap-2">
               <input readOnly value={command} className={`${inputCls} font-mono text-[11px]`} />
               <button
-                onClick={() =>
-                  void copyText(command).then((ok) => {
-                    setCopied(ok);
-                    if (ok) setTimeout(() => setCopied(false), 1500);
-                  })
-                }
+                onClick={() => copy("claude", command)}
                 className="shrink-0 rounded border border-edge px-2 py-1 text-fg-muted hover:bg-raised hover:text-fg"
               >
-                {copied ? msg.settings.mcp.copied : msg.settings.mcp.copy}
+                {copied === "claude" ? msg.settings.mcp.copied : msg.settings.mcp.copy}
+              </button>
+            </div>
+          </Field>
+          <Field label={msg.settings.mcp.codexConfigLabel}>
+            <div className="flex gap-2">
+              <pre className={`${inputCls} select-text overflow-x-auto whitespace-pre font-mono text-[11px]`}>{codexConfig}</pre>
+              <button
+                onClick={() => copy("codex", codexConfig)}
+                className="shrink-0 self-start rounded border border-edge px-2 py-1 text-fg-muted hover:bg-raised hover:text-fg"
+              >
+                {copied === "codex" ? msg.settings.mcp.copied : msg.settings.mcp.copy}
               </button>
             </div>
           </Field>

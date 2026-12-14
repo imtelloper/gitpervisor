@@ -239,11 +239,12 @@ impl SessionIndex {
         IpcError::new(ErrorCode::Io, text_tools::session_search_db_failed(&self.db_path, &e))
     }
 
-    /// 바뀐 파일을 처리하는 중일 때만 Some. 나열 중(total 0, 수 ms)은 None — "0/0" 을 보이지 않는다.
+    /// 회차가 도는 중이면 total 이 0(나열 중, 수 ms)이어도 Some — 그 구간에 도착한 질의도 화면이 색인 뒤에 다시 묻게 한다.
+    /// "0/0" 을 숨기는 것은 보여 주는 쪽(화면 · MCP 문구) 몫이다.
     fn indexing(&self) -> Option<SessionSearchIndexing> {
-        let total = self.total.load(Ordering::SeqCst);
-        (self.running.load(Ordering::SeqCst) && total > 0)
-            .then(|| SessionSearchIndexing { done: self.done.load(Ordering::SeqCst), total })
+        self.running
+            .load(Ordering::SeqCst)
+            .then(|| SessionSearchIndexing { done: self.done.load(Ordering::SeqCst), total: self.total.load(Ordering::SeqCst) })
     }
 }
 
@@ -1143,7 +1144,11 @@ mod tests {
         assert_eq!(index.indexing(), None);
         let running = index.try_begin_sync().unwrap();
         assert!(index.try_begin_sync().is_none(), "도는 중이면 새로 시작하지 않는다");
-        assert_eq!(index.indexing(), None, "나열 중(total 0)에는 진행률을 싣지 않는다 — 화면의 \"0/0\"");
+        assert_eq!(
+            index.indexing(),
+            Some(SessionSearchIndexing { done: 0, total: 0 }),
+            "나열 중(total 0)에도 Some — 그 구간에 온 질의도 화면이 다시 묻게"
+        );
         index.total.store(3, Ordering::SeqCst);
         assert_eq!(index.indexing(), Some(SessionSearchIndexing { done: 0, total: 3 }));
         drop(running);
