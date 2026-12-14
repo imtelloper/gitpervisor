@@ -56,6 +56,7 @@ pub async fn code_map_scan(
     source: CodeMapSource,
 ) -> Result<CodeMapScan, IpcError> {
     let repo = project_path(&state, &project_id)?;
+    ensure_git_work_tree(&repo).await?;
     let head = head_short_sha(&repo).await?;
     let base = match head {
         Some(_) => {
@@ -138,6 +139,20 @@ async fn git_read(repo: &Path, args: &[&str], timeout_secs: u64) -> Result<Vec<u
         return Err(IpcError::git(text_git_net::git_command_failed(args.first().copied().unwrap_or_default()), out.stderr));
     }
     Ok(out.stdout)
+}
+
+/// git 저장소가 아닌 폴더(다운로드 · 동영상 같은 탐색용 폴더)도 프로젝트로 등록된다. 여기서 안 가르면 `rev-parse HEAD` 실패가
+/// "커밋 없는 저장소"로 읽혀 뒤의 `git diff` 가 뜻 모를 "git diff 실패"로 끝난다(2026-12-14 Videos 폴더).
+async fn ensure_git_work_tree(repo: &Path) -> Result<(), IpcError> {
+    let out = runner::run_git(Some(repo), &["rev-parse", "--is-inside-work-tree"], runner::READ_TIMEOUT_SECS).await?;
+    if out.code == 0 && out.stdout_str().trim() == "true" {
+        return Ok(());
+    }
+    // run_git 이 LC_ALL=C 로 띄워 이 문구는 번역되지 않는다. 다른 실패(safe.directory 등)는 stderr 를 그대로 올린다.
+    if out.stderr.contains("not a git repository") {
+        return Err(IpcError::new(ErrorCode::NotARepo, text_code_map::code_map_not_a_git_repository(repo.display())));
+    }
+    Err(IpcError::git(text_git_net::git_command_failed("rev-parse"), out.stderr))
 }
 
 /// 커밋이 없는 저장소면 None — `rev-parse --verify -q` 는 그때 조용히 1 로 끝난다.
@@ -279,6 +294,22 @@ mod tests {
             assert!(v.get(key).is_some(), "{key} 없음: {v}");
         }
         assert!(v["head"].is_null());
+    }
+
+    #[tokio::test]
+    async fn code_map_plain_folder_is_not_a_repo_error() {
+        // 임시 폴더 위쪽에 저장소가 있으면 git 이 그걸 찾는다 — 그 환경에서는 잴 수 없으니 건너뛴다.
+        let dir = tempfile::tempdir().unwrap();
+        let inside = runner::run_git(Some(dir.path()), &["rev-parse", "--is-inside-work-tree"], runner::READ_TIMEOUT_SECS).await.unwrap();
+        if inside.code == 0 {
+            return;
+        }
+        let err = ensure_git_work_tree(dir.path()).await.unwrap_err();
+        assert!(matches!(err.code, ErrorCode::NotARepo), "{:?}", err.code);
+
+        runner::run_git(Some(dir.path()), &["init", "-q"], runner::READ_TIMEOUT_SECS).await.unwrap();
+        ensure_git_work_tree(dir.path()).await.unwrap();
+        assert_eq!(head_short_sha(dir.path()).await.unwrap(), None);
     }
 
     #[test]

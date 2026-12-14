@@ -4,6 +4,13 @@ use std::fmt::Display;
 
 use super::{lang, Lang};
 
+pub fn code_map_not_a_git_repository(path: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("git 저장소가 아닙니다: {path}"),
+        Lang::En => format!("Not a git repository: {path}"),
+    }
+}
+
 pub fn code_map_task_failed(e: impl Display) -> String {
     match lang() {
         Lang::Ko => format!("코드 지도 만들기 작업이 중단됐습니다: {e}"),

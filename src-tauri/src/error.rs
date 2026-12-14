@@ -3,8 +3,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
-    // 비-git 폴더 등록 허용 이후 현재 Rust에서는 발화하지 않지만, IPC 코드 안정성을 위해 유지.
-    #[allow(dead_code)]
+    // 비-git 폴더도 프로젝트로 등록된다 — git 이 있어야만 되는 조회(코드 지도)가 이 코드로 알린다.
     NotARepo,
     GitNotFound,
     DuplicateProject,

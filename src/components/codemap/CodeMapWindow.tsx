@@ -9,6 +9,7 @@ import { DOC_KEY, docTarget } from "../../lib/floating";
 import { relativeTime } from "../../lib/format";
 import {
   errorMessage,
+  isIpcError,
   ipc,
   type CodeMapNode,
   type CodeMapSource,
@@ -270,11 +271,14 @@ export function CodeMapWindow({
     mapArea = <EmptyState title={picks.kind === "commit" ? t.pickCommit : t.pickSession} />;
   } else if (scan.isPending) {
     mapArea = <EmptyState title={t.loading} />;
+  } else if (isIpcError(scan.error) && scan.error.code === "NOT_A_REPO") {
+    // git 저장소가 아닌 폴더(다운로드 · 동영상 같은 탐색용 폴더)도 프로젝트로 등록된다 — 고장이 아니므로 [다시 시도]를 달지 않는다.
+    mapArea = <EmptyState title={t.notARepo} desc={t.notARepoHint} />;
   } else if (scan.isError) {
     mapArea = (
       <EmptyState
         title={t.loadFailed}
-        desc={errorMessage(scan.error)}
+        desc={[errorMessage(scan.error), isIpcError(scan.error) ? scan.error.stderr?.trim().split("\n")[0] : null].filter(Boolean).join(" — ")}
         action={
           <button
             type="button"

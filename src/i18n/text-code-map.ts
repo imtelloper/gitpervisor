@@ -42,6 +42,8 @@ const ko = {
 
   loading: "지도를 그리는 중…",
   loadFailed: "지도를 불러오지 못했습니다",
+  notARepo: "git 저장소가 아닙니다",
+  notARepoHint: "코드 지도는 git 저장소의 변경을 그립니다. 폴더 크기는 디스크 사용량에서 볼 수 있습니다.",
   retry: "다시 시도",
   pickCommit: "왼쪽 목록에서 커밋을 고르세요",
   pickSession: "왼쪽 목록에서 세션을 고르세요",
@@ -116,6 +118,8 @@ export const codeMapText = defineText(ko, {
 
     loading: "Drawing the map…",
     loadFailed: "Couldn't load the map",
+    notARepo: "Not a git repository",
+    notARepoHint: "The code map draws changes in a git repository. For folder sizes, use Disk usage.",
     retry: "Retry",
     pickCommit: "Pick a commit from the list on the left",
     pickSession: "Pick a session from the list on the left",
