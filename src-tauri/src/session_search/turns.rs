@@ -44,6 +44,8 @@ pub(crate) struct SessionTurn {
     pub ts_ms: Option<i64>,
     pub answer_text: String,
     pub keyword_text: String,
+    /// Claude 는 프롬프트 줄의 `cwd`(세션 목록은 첫 프롬프트의 것을 쓴다), Codex 는 None(세션 메타에서 따로 얻는다).
+    pub cwd: Option<String>,
 }
 
 /// 글자 경계에서 잘라 `KEYWORD_TEXT_MAX_BYTES` 를 넘지 않게 붙인다.
@@ -67,6 +69,7 @@ struct TurnBuilder {
     start_offset: u64,
     ts_ms: Option<i64>,
     prompt: String,
+    cwd: Option<String>,
     last_reply: Option<String>,
     keyword: String,
     /// 이 턴에서 띄운 서브에이전트 호출 id — 그 tool_result 만 키워드에 넣는다.
@@ -74,10 +77,10 @@ struct TurnBuilder {
 }
 
 impl TurnBuilder {
-    fn new(turn_no: u32, start_offset: u64, ts_ms: Option<i64>, prompt: String) -> Self {
+    fn new(turn_no: u32, start_offset: u64, ts_ms: Option<i64>, prompt: String, cwd: Option<String>) -> Self {
         let mut keyword = String::new();
         push_keyword(&mut keyword, &prompt);
-        Self { turn_no, start_offset, ts_ms, prompt, last_reply: None, keyword, subagent_calls: Vec::new() }
+        Self { turn_no, start_offset, ts_ms, prompt, cwd, last_reply: None, keyword, subagent_calls: Vec::new() }
     }
 
     fn reply(&mut self, text: &str) {
@@ -93,6 +96,7 @@ impl TurnBuilder {
             ts_ms: self.ts_ms,
             answer_text: format!("{}\n{}", truncate_chars(&self.prompt, ANSWER_PROMPT_CHARS), reply),
             keyword_text: self.keyword,
+            cwd: self.cwd,
         }
     }
 }
@@ -105,12 +109,12 @@ struct TurnCollector {
 }
 
 impl TurnCollector {
-    fn start(&mut self, offset: u64, ts_ms: Option<i64>, prompt: String) {
+    fn start(&mut self, offset: u64, ts_ms: Option<i64>, prompt: String, cwd: Option<String>) {
         if let Some(t) = self.cur.take() {
             self.turns.push(t.finish());
         }
         let turn_no = self.first_turn_no + self.turns.len() as u32;
-        self.cur = Some(TurnBuilder::new(turn_no, offset, ts_ms, prompt));
+        self.cur = Some(TurnBuilder::new(turn_no, offset, ts_ms, prompt, cwd));
     }
 
     fn finish(mut self) -> Vec<SessionTurn> {
@@ -149,7 +153,7 @@ fn claude_line(c: &mut TurnCollector, offset: u64, line: &[u8]) {
         // 잘린 줄·깨진 줄은 읽을 수 없으니 건너뛴다.
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
         if let Some(p) = human_prompt(&v) {
-            c.start(offset, p.at_ms, p.text);
+            c.start(offset, p.at_ms, p.text, p.cwd);
         } else if let Some(t) = c.cur.as_mut() {
             // 서브에이전트 보고가 tool_result 가 아니라 user 줄(`isMeta`·`turnOrigin:"peer"` — human_prompt 가 거른다)로 오는 경로.
             // 보고 원문만 `origin.handbackReportText` 에 따로 있다(2026-12-14 이 기계 241/241). 머리의 안내문은 넣지 않는다.
@@ -224,7 +228,7 @@ pub(crate) fn codex_turns(rd: impl Read, start_offset: u64, first_turn_no: u32) 
 fn codex_line(c: &mut TurnCollector, offset: u64, line: &[u8]) {
     if let Some(m) = history_message(line) {
         match m.role {
-            AgentSessionRole::User => c.start(offset, m.at_ms, m.text),
+            AgentSessionRole::User => c.start(offset, m.at_ms, m.text, None),
             AgentSessionRole::Assistant => {
                 if let Some(t) = c.cur.as_mut() {
                     t.reply(&m.text);
@@ -318,6 +322,7 @@ mod tests {
         assert_eq!(t0.turn_no, 0);
         assert_eq!(t0.ts_ms, crate::claude_sessions::parse_rfc3339_ms("2026-12-01T00:01:00.000Z"));
         assert_eq!(t0.answer_text, "첫 질문 try_clone 은?\n마지막 답 final-reply", "마지막 답만 answer_text 에");
+        assert_eq!(t0.cwd.as_deref(), Some("F:\\repo"), "프롬프트 줄의 cwd");
         for want in ["첫 질문", "middle-reply", "final-reply", "cargo test --lib zzcmd", "subagent-final-report", "subagent-prompt", "리뷰", "notification-body"] {
             assert!(t0.keyword_text.contains(want), "keyword_text 에 {want:?} 없음: {}", t0.keyword_text);
         }

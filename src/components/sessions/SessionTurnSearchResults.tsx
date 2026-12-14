@@ -1,22 +1,34 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ChevronRight, CornerDownRight, Loader2, TextSearch, TriangleAlert } from "lucide-react";
+import { ChevronRight, CornerDownRight, Loader2, Sparkles, TextSearch, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { fmtDate, fmtDateTime } from "../../i18n/format-locale";
 import { agentName } from "../../i18n/text-git";
 import { useMessages } from "../../i18n/ui-language";
-import { errorMessage, ipc, type SessionSearchHit } from "../../lib/ipc";
-import { inScope, type AnnotatedSession, type SessionScope } from "./session-history";
+import { formatBytes } from "../../lib/format";
+import { errorMessage, ipc, type Project, type SessionSearchHit, type SessionSearchRoute } from "../../lib/ipc";
+import {
+  SESSION_SEARCH_MODEL_BYTES,
+  useSessionSearchModelDownload,
+  useSessionSearchStatus,
+} from "../../lib/session-search-model";
+import { inScope, placeCwd, type AnnotatedSession, type ProjectKey, type SessionScope } from "./session-history";
 
 const SEARCH_MIN_CHARS = 2;
 const SEARCH_DEBOUNCE_MS = 250;
-// 색인 중이면 들어가는 대로 결과가 늘어난다 — 진행률과 함께 다시 묻는다.
+// 색인 · 임베딩 중이면 들어가는 대로 결과가 늘어난다 — 진행률과 함께 다시 묻는다.
 const INDEXING_POLL_MS = 2_000;
+
+type Progress = { done: number; total: number };
 
 export interface TurnHitRow {
   hit: SessionSearchHit;
-  /** 대화상자의 세션 목록에 있는 세션이면 그 행 — 없으면("전체" 범위에서만 보인다) null. */
+  /** 대화상자의 세션 목록에 있는 세션이면 그 행 — 없으면(원본이 지워졌거나 목록 밖) null. */
   session: AnnotatedSession | null;
+  /** 작업 경로를 품은 등록 프로젝트 — 목록에 없는 hit 은 hit.cwd 로 정한다. */
+  home: Project | null;
+  /** 뜻 검색으로 찾았다(글자가 안 겹칠 수 있다). */
+  semantic: boolean;
 }
 
 export interface SessionTurnSearch {
@@ -25,18 +37,31 @@ export interface SessionTurnSearch {
   /** 결과를 낸 질의(디바운스 뒤). */
   query: string;
   rows: TurnHitRow[];
-  indexing: { done: number; total: number } | null;
+  indexing: Progress | null;
   error: unknown;
+  /** 키워드 조회가 고른 길 — 모델 안내 줄은 자연어(keyword) 질의에만 띄운다. */
+  route: SessionSearchRoute | null;
+  /** 뜻 검색 모델이 있는가(상태를 아직 모르면 null). */
+  modelInstalled: boolean | null;
+  semanticLoading: boolean;
+  /** 아직 임베딩 안 된 턴이 남아 있으면 진행률. */
+  embedding: Progress | null;
+  semanticError: unknown;
 }
+
+const rowKey = (h: SessionSearchHit) => `${h.agent}:${h.sessionId}:${h.turnNo}`;
 
 /**
  * 세션 내용 검색(DOCS/session-search-design.md §8) — 대화상자의 검색창 글을 그대로 받아 턴 단위로 찾는다. 범위(scope)는
- * 백엔드가 아니라 여기서 거른다: 대화상자가 이미 가진 세션 목록(annotated)과 sessionId 로 잇는다.
+ * 백엔드가 아니라 여기서 거른다: 목록에 있는 세션은 그 판정을, 없는 hit(원본이 지워진 턴)은 hit.cwd 를 같은 규칙으로 가른다.
+ * 뜻 검색은 키워드와 따로 돌아 늦게 오면 앞에 얹는다.
  */
 export function useSessionTurnSearch(
   query: string,
   annotated: readonly AnnotatedSession[],
   scope: SessionScope,
+  projects: readonly ProjectKey[],
+  openerProjectId: string,
 ): SessionTurnSearch {
   const trimmed = query.trim();
   const [debounced, setDebounced] = useState(trimmed);
@@ -45,34 +70,81 @@ export function useSessionTurnSearch(
     return () => clearTimeout(timer);
   }, [trimmed]);
   const idle = trimmed.length < SEARCH_MIN_CHARS;
-  const res = useQuery({
+  const enabled = !idle && debounced.length >= SEARCH_MIN_CHARS;
+  const status = useSessionSearchStatus(enabled);
+  const modelInstalled = status.data?.modelInstalled ?? null;
+  // 데이터에 질의를 같이 싣는다 — 두 조회가 따로 끝나니 keepPreviousData 의 옛 결과끼리 섞이지 않게 질의로 맞춰 본다.
+  const kw = useQuery({
     queryKey: ["session-search", debounced],
-    queryFn: () => ipc.sessionSearchQuery(debounced),
-    enabled: !idle && debounced.length >= SEARCH_MIN_CHARS,
+    queryFn: async () => ({ q: debounced, res: await ipc.sessionSearchQuery(debounced) }),
+    enabled,
     // 글자를 더 치는 동안 앞 결과를 비우지 않는다 — 구역이 깜빡이며 목록이 위아래로 뛴다.
     placeholderData: keepPreviousData,
-    refetchInterval: (q) => (q.state.data?.indexing ? INDEXING_POLL_MS : false),
+    refetchInterval: (q) => (q.state.data?.res.indexing ? INDEXING_POLL_MS : false),
     // 창이 뒤에 있으면 react-query 가 주기 조회를 멈춘다 — 첫 색인을 걸어 두고 다른 창을 보다 오면 "0/133" 에 멈춰 있다.
     refetchIntervalInBackground: true,
     retry: false,
     refetchOnWindowFocus: false,
   });
+  const semEnabled = enabled && modelInstalled === true;
+  const sem = useQuery({
+    queryKey: ["session-search-semantic", debounced],
+    queryFn: async () => ({ q: debounced, res: await ipc.sessionSearchSemanticQuery(debounced) }),
+    enabled: semEnabled,
+    placeholderData: keepPreviousData,
+    refetchInterval: (q) => (q.state.data?.res?.embedding ? INDEXING_POLL_MS : false),
+    refetchIntervalInBackground: true,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
   const byId = useMemo(() => new Map(annotated.map((a) => [a.s.id, a])), [annotated]);
-  const rows = useMemo(
-    () =>
-      (res.data?.hits ?? []).flatMap((hit): TurnHitRow[] => {
-        const session = byId.get(hit.sessionId) ?? null;
-        const shown = session ? inScope(session, scope) : scope === "all";
-        return shown ? [{ hit, session }] : [];
-      }),
-    [res.data, byId, scope],
-  );
-  return idle
-    ? { idle, query: debounced, rows: [], indexing: null, error: null }
-    : { idle, query: debounced, rows, indexing: res.data?.indexing ?? null, error: res.error };
+  // 질의가 바뀐 직후엔 한쪽만 새 결과일 수 있다 — 뜻 결과는 지금 보이는 키워드 결과와 같은 질의일 때만 얹는다.
+  const semHits =
+    semEnabled && kw.data && sem.data?.q === kw.data.q ? (sem.data.res?.hits ?? null) : null;
+  const rows = useMemo(() => {
+    const seen = new Set<string>();
+    const out: TurnHitRow[] = [];
+    const add = (hit: SessionSearchHit, semantic: boolean) => {
+      const key = rowKey(hit);
+      if (seen.has(key)) return;
+      seen.add(key);
+      const session = byId.get(hit.sessionId) ?? null;
+      const place = session ?? (hit.cwd ? placeCwd(hit.cwd, projects, openerProjectId) : null);
+      // cwd 를 모르는 hit 은 어느 프로젝트 것인지 가를 수 없어 "전체"에서만 보인다.
+      if (place ? inScope(place, scope) : scope === "all")
+        out.push({ hit, session, home: place?.home ?? null, semantic });
+    };
+    for (const h of semHits ?? []) add(h, true);
+    for (const h of kw.data?.res.hits ?? []) add(h, false);
+    return out;
+  }, [semHits, kw.data, byId, projects, openerProjectId, scope]);
+  if (idle)
+    return {
+      idle,
+      query: debounced,
+      rows: [],
+      indexing: null,
+      error: null,
+      route: null,
+      modelInstalled,
+      semanticLoading: false,
+      embedding: null,
+      semanticError: null,
+    };
+  return {
+    idle,
+    query: debounced,
+    rows,
+    indexing: kw.data?.res.indexing ?? null,
+    error: kw.error,
+    route: kw.data?.res.route ?? null,
+    modelInstalled,
+    // 이 질의의 뜻 결과가 아직 없다 — 서버 첫 기동은 3초쯤 걸린다. 임베딩 진행 중 주기 조회는 진행률이 대신 알린다.
+    semanticLoading: semEnabled && sem.data?.q !== debounced && !sem.isError,
+    embedding: semEnabled ? (sem.data?.res?.embedding ?? null) : null,
+    semanticError: semEnabled ? sem.error : null,
+  };
 }
-
-const rowKey = (h: SessionSearchHit) => `${h.agent}:${h.sessionId}:${h.turnNo}`;
 
 const ROW_SNIPPET_LEAD_CHARS = 40;
 
@@ -101,13 +173,8 @@ export function SessionTurnSearchResults({
 }) {
   const t = useMessages().sessions;
   const [expanded, setExpanded] = useState<string | null>(null);
+  const download = useSessionSearchModelDownload();
   if (search.idle) return null;
-  const progress = search.indexing && (
-    <span className="flex shrink-0 items-center gap-1 font-normal text-fg-dim">
-      <Loader2 size={11} className="animate-spin" />
-      {t.contentIndexing(search.indexing.done, search.indexing.total)}
-    </span>
-  );
   if (search.error)
     return (
       <div className="flex items-center gap-2 border-b border-edge px-3 py-2 text-[11px] text-danger">
@@ -117,23 +184,89 @@ export function SessionTurnSearchResults({
         </span>
       </div>
     );
+  // 색인 · 임베딩 · 뜻 조회가 겹쳐 돌 수 있다 — 스피너 하나에 한 줄로 잇는다.
+  const busyParts = [
+    search.indexing && t.contentIndexing(search.indexing.done, search.indexing.total),
+    search.embedding && t.semanticEmbedding(search.embedding.done, search.embedding.total),
+    search.semanticLoading && t.semanticSearching,
+  ].filter((p): p is string => !!p);
+  const progress = busyParts.length > 0 && (
+    <span className="flex min-w-0 items-center gap-1 font-normal text-fg-dim">
+      <Loader2 size={11} className="shrink-0 animate-spin" />
+      <span className="truncate" title={busyParts.join(" · ")}>
+        {busyParts.join(" · ")}
+      </span>
+    </span>
+  );
+  // 모델이 없을 때 자연어 질의에만 — 표현이 달라 못 찾은 때가 뜻 검색이 필요한 때다(키워드 0건이어도 보인다).
+  const modelLine = (search.modelInstalled === false && search.route === "keyword") || download.busy;
+  const notes = (modelLine || !!search.semanticError) && (
+    <div className="flex flex-col gap-0.5 border-b border-edge/50 px-3 py-1 text-[11px] text-fg-dim">
+      {!!search.semanticError && (
+        <div className="flex min-w-0 items-center gap-1.5 text-warn">
+          <TriangleAlert size={11} className="shrink-0" />
+          <span className="min-w-0 truncate" title={errorMessage(search.semanticError)}>
+            {t.semanticFailed} — {errorMessage(search.semanticError)}
+          </span>
+        </div>
+      )}
+      {modelLine && (
+        <div className="flex min-w-0 items-center gap-1.5">
+          {download.busy ? (
+            <>
+              <Loader2 size={11} className="shrink-0 animate-spin" />
+              <span className="min-w-0 truncate">{download.progressText}</span>
+              <button
+                onClick={download.cancel}
+                disabled={!download.canCancel}
+                className="shrink-0 rounded px-1.5 py-px text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-50"
+              >
+                {t.modelCancel}
+              </button>
+            </>
+          ) : (
+            <>
+              <Sparkles size={11} className="shrink-0" />
+              <span className="shrink-0">{t.modelHint} —</span>
+              <button
+                onClick={download.start}
+                title={t.modelDownloadTitle}
+                className="shrink-0 rounded px-1.5 py-px text-accent hover:bg-accent/15"
+              >
+                {t.modelDownload(formatBytes(SESSION_SEARCH_MODEL_BYTES))}
+              </button>
+              {download.error && (
+                <span className="min-w-0 truncate text-warn" title={download.error}>
+                  {t.modelDownloadFailed} — {download.error}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
   if (search.rows.length === 0)
-    return progress ? <div className="flex h-7 items-center px-3 text-[11px]">{progress}</div> : null;
+    return progress || notes ? (
+      <div>
+        {progress && <div className="flex h-7 items-center px-3 text-[11px]">{progress}</div>}
+        {notes}
+      </div>
+    ) : null;
   return (
     <section>
       <div className="sticky top-0 z-[1] flex h-7 w-full items-center gap-1.5 border-b border-edge bg-panel px-3 text-[11px]">
         <TextSearch size={12} className="shrink-0 text-fg-dim" />
         <span className="shrink-0 font-semibold text-fg">{t.contentHeading(search.rows.length)}</span>
-        <div className="flex-1" />
+        <div className="min-w-2 flex-1" />
         {progress}
       </div>
-      {search.rows.map(({ hit, session }) => {
+      {notes}
+      {search.rows.map(({ hit, session, home, semantic }) => {
         const key = rowKey(hit);
         const open = expanded === key;
-        const project =
-          session?.home?.name ||
-          session?.s.cwd?.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ||
-          hit.projectDir;
+        const cwd = session?.s.cwd ?? hit.cwd;
+        const project = home?.name || cwd?.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || hit.projectDir;
         const promptLine = hit.answerText.split("\n")[0];
         return (
           <div key={key} className={`border-b border-edge/50 ${open ? "bg-base/40" : ""}`}>
@@ -157,8 +290,24 @@ export function SessionTurnSearchResults({
                   {agentName(hit.agent)}
                 </span>
                 {project && (
-                  <span className="max-w-[10rem] shrink-0 truncate text-[11px] text-fg-muted" title={session?.s.cwd ?? project}>
+                  <span className="max-w-[10rem] shrink-0 truncate text-[11px] text-fg-muted" title={cwd ?? project}>
                     {project}
+                  </span>
+                )}
+                {semantic && (
+                  <span
+                    className="shrink-0 rounded bg-accent/15 px-1.5 py-px text-[10px] leading-4 text-accent"
+                    title={t.semanticBadgeTitle}
+                  >
+                    {t.semanticBadge}
+                  </span>
+                )}
+                {hit.sourceMissing && (
+                  <span
+                    className="shrink-0 rounded bg-warn/15 px-1.5 py-px text-[10px] leading-4 text-warn"
+                    title={t.sourceMissingTitle}
+                  >
+                    {t.sourceMissing}
                   </span>
                 )}
                 <span className="min-w-0 flex-1 truncate text-fg">{hl(promptLine)}</span>
@@ -181,7 +330,7 @@ export function SessionTurnSearchResults({
                 <div className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-edge bg-base px-2.5 py-1.5 text-[12px] leading-[18px] text-fg">
                   {hl(hit.answerText)}
                 </div>
-                {session && (
+                {session && !hit.sourceMissing && (
                   <div className="flex">
                     <button
                       onClick={() => onGoToSession(hit.sessionId)}

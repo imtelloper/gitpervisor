@@ -22,6 +22,7 @@ import { UpdateSection } from "./sections/UpdateSection";
 import { NotifySection } from "./sections/NotifySection";
 import { McpSection } from "./sections/McpSection";
 import { RemoteSection } from "./sections/RemoteSection";
+import { SessionSearchSection } from "./sections/SessionSearchSection";
 import { SttSection } from "./sections/SttSection";
 import { TerminalSection } from "./sections/TerminalSection";
 import {
@@ -577,6 +578,7 @@ export function SettingsDialog() {
                   onModelDelete={deleteSttModel}
                   onCancel={(name) => void ipc.llmDownloadCancel(name)}
                 />
+                <SessionSearchSection hl={hl} />
                 <McpSection form={form} update={update} hl={hl} />
               </>
             )}

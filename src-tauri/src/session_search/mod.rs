@@ -1,34 +1,44 @@
-//! 세션 내용 검색 M1(키워드) — 지난 Claude Code·Codex 세션의 턴을 SQLite FTS5 에 색인하고 세션 기록 창이 질의한다
-//! (DOCS/session-search-design.md). 모델·임베딩(M2)·MCP 도구(M3)는 아직 없다.
+//! 세션 내용 검색 — 지난 Claude Code·Codex 세션의 턴을 SQLite FTS5 에 색인하고 세션 기록 창이 질의한다
+//! (DOCS/session-search-design.md). M1 키워드 + M2 뜻 검색(bge-m3 임베딩 — 모델 파일이 있을 때만). MCP 도구(M3)는 아직 없다.
 //!
 //! 갱신은 질의가 깨운다(기다리지 않는다) — 첫 색인은 백그라운드로 최신 파일부터 돌고, 검색은 그때까지 들어간 것으로 답하며
 //! 진행률을 같이 돌려준다. 세션 파일은 뒤에 붙기만 하므로 파일마다 마지막 턴의 시작 위치부터 다시 읽는다 — 마지막 턴은
-//! 진행 중일 수 있어 매번 다시 만든다.
+//! 진행 중일 수 있어 매번 다시 만든다. 원본이 사라진 파일(Claude Code 가 한 달쯤 지난 기록을 지운다)의 턴은 남긴다.
+//! 임베딩은 키워드 색인 뒤에 최신 턴부터 백그라운드로 채운다 — 임베딩이 없는 턴도 키워드로는 바로 찾힌다.
 
+mod embed_server;
 mod index_db;
 mod search_tokens;
+mod semantic;
 mod turns;
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Manager};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Manager, State};
 
 use crate::claude_resume::SessionAgent;
 use crate::claude_sessions::find_transcripts;
 use crate::claude_usage::claude_config_dir;
 use crate::codex_sessions;
 use crate::error::{ErrorCode, IpcError};
-use crate::i18n::text_tools;
+use crate::i18n::{text_db, text_tools};
+use crate::llm::acquire;
+use crate::state::AppState;
+use embed_server::{SessionEmbedError, SESSION_EMBED_MODEL, SESSION_EMBED_PROGRESS_NAME};
 use index_db::IndexedSessionFile;
 use search_tokens::search_fts_query;
 use turns::SessionTurn;
+
+pub(crate) use embed_server::session_embed_server_kill;
 
 const SESSION_SEARCH_DEFAULT_LIMIT: u32 = 50;
 const SESSION_SEARCH_MAX_LIMIT: u32 = 200;
@@ -42,6 +52,10 @@ pub struct SessionSearchHit {
     pub turn_no: u32,
     pub ts_ms: Option<i64>,
     pub answer_text: String,
+    /// 그 세션의 작업 경로(색인할 때 적어 둔 값) — 원본이 없어도 화면이 범위를 가른다. 모르면 None.
+    pub cwd: Option<String>,
+    /// 원본 기록 파일이 디스크에서 사라졌다 — 이어서 열 수 없다.
+    pub source_missing: bool,
     /// 식별자 길에서 왜 걸렸는지 — `keyword_text` 안 질의 식별자 앞뒤 100자. `answer_text` 에 없는 일치를 보여 준다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_snippet: Option<String>,
@@ -82,6 +96,16 @@ pub struct SessionSearchResult {
     pub indexing: Option<SessionSearchIndexing>,
 }
 
+/// 뜻 검색 결과 — `session_search_query` 와 따로 온다(서버 첫 기동이 2.3~3.5초라 화면은 키워드 결과를 먼저 보여 준다).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSemanticResult {
+    /// 내적 상위 순. `matchSnippet` 은 없다.
+    pub hits: Vec<SessionSearchHit>,
+    /// 아직 이 모델로 처리 안 한 턴이 남아 있으면 진행률(턴 수), 다 했으면 null.
+    pub embedding: Option<SessionSearchIndexing>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchStatus {
@@ -89,11 +113,22 @@ pub struct SessionSearchStatus {
     pub files: u32,
     pub indexing: bool,
     pub db_bytes: u64,
+    /// 지금 모델로 임베딩이 있는 턴 수(모델이 없으면 0).
+    pub embedded_turns: u32,
+    pub model_installed: bool,
+    /// 설치돼 있으면 모델 파일 크기.
+    pub model_bytes: Option<u64>,
+    /// 임베딩 채우기가 도는 중인가.
+    pub embedding: bool,
+    /// 마지막 채우기가 서버를 못 써서 멈춘 사유(메모리 부족 · 런타임 없음 등). 다음 채우기가 성공하면 지워진다.
+    pub embed_error: Option<String>,
 }
 
 /// 회차가 끝난 뒤 이 안에 온 질의는 파일을 다시 나열하지 않는다. 살아 있는 세션 파일은 계속 자라므로, 없으면 화면이 열려 있는
 /// 내내(색인 중 2초 폴링) 다시 색인한다.
 const SESSION_SYNC_MIN_INTERVAL: Duration = Duration::from_secs(15);
+/// 채우기가 서버를 못 써서 멈추면 이만큼 다시 깨우지 않는다 — 질의마다 메모리 부족인 서버 기동을 되풀이하지 않게.
+const SESSION_EMBED_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(crate) struct SessionIndex {
     pool: SqlitePool,
@@ -106,6 +141,14 @@ pub(crate) struct SessionIndex {
     last_sync_end: Mutex<Option<Instant>>,
     /// 테스트가 줄이거나 늘린다(실제로 기다리지 않게).
     min_interval: Duration,
+    /// 색인을 쓰는 긴 작업(갱신 회차 · 임베딩 묶음)은 읽기로, 색인 지우기 · 모델 삭제는 쓰기로 잡는다 — 지우는 동안 옛 행·벡터가
+    /// 다시 써지지 않게. 긴 작업은 `generation` 이 바뀌면 다음 파일 · 묶음 앞에서 멈춘다(쓰기 쪽이 오래 기다리지 않게).
+    gate: tokio::sync::RwLock<()>,
+    generation: AtomicU64,
+    embedding: AtomicBool,
+    embed_error: Mutex<Option<String>>,
+    embed_failed_at: Mutex<Option<Instant>>,
+    embed_retry_interval: Duration,
 }
 
 /// 갱신이 도는 동안 쥐는 표 — 놓으면(패닉 포함) 다음 갱신이 시작할 수 있고, 끝난 시각이 남는다.
@@ -118,10 +161,21 @@ impl Drop for SessionSyncRunning<'_> {
     }
 }
 
-/// 처리할 회차 — 바뀐 파일과 각각 다시 읽기 시작할 (턴 번호, 바이트 위치).
+/// 처리할 회차 — 바뀐 파일과 각각 다시 읽기 시작할 (턴 번호, 바이트 위치). 문(gate)을 읽기로 쥐고 있다.
 struct SessionSyncJob<'a> {
     _running: SessionSyncRunning<'a>,
+    _gate: tokio::sync::RwLockReadGuard<'a, ()>,
+    generation: u64,
     files: Vec<(SessionFile, u32, u64)>,
+}
+
+/// 임베딩 채우기가 도는 동안 쥐는 표 — 동시에 하나만 돈다.
+struct SessionEmbedRunning<'a>(&'a SessionIndex);
+
+impl Drop for SessionEmbedRunning<'_> {
+    fn drop(&mut self) {
+        self.0.embedding.store(false, Ordering::SeqCst);
+    }
 }
 
 impl SessionIndex {
@@ -134,7 +188,38 @@ impl SessionIndex {
             total: AtomicU32::new(0),
             last_sync_end: Mutex::new(None),
             min_interval: SESSION_SYNC_MIN_INTERVAL,
+            gate: tokio::sync::RwLock::new(()),
+            generation: AtomicU64::new(0),
+            embedding: AtomicBool::new(false),
+            embed_error: Mutex::new(None),
+            embed_failed_at: Mutex::new(None),
+            embed_retry_interval: SESSION_EMBED_RETRY_INTERVAL,
         }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// 색인 지우기 · 모델 삭제 — 돌고 있는 갱신 · 채우기를 다음 파일 · 묶음 앞에서 멈추게 하고 문을 쓰기로 잡는다.
+    async fn stop_writers(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.gate.write().await
+    }
+
+    /// 이미 돌고 있거나 직전 채우기가 서버를 못 써서 멈춘 지 얼마 안 됐으면 None.
+    fn try_begin_embed_fill(&self) -> Option<SessionEmbedRunning<'_>> {
+        let failed = *self.embed_failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        if failed.is_some_and(|t| t.elapsed() < self.embed_retry_interval) {
+            return None;
+        }
+        self.embedding.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok()?;
+        Some(SessionEmbedRunning(self))
+    }
+
+    fn set_embed_error(&self, reason: Option<String>) {
+        *self.embed_failed_at.lock().unwrap_or_else(|e| e.into_inner()) = reason.as_ref().map(|_| Instant::now());
+        *self.embed_error.lock().unwrap_or_else(|e| e.into_inner()) = reason;
     }
 
     /// 동시에 한 번만 — 이미 돌고 있으면 None(그 회차가 끝까지 한다).
@@ -171,6 +256,8 @@ struct SessionFile {
     project_dir: String,
     size: u64,
     mtime_ms: i64,
+    /// Codex 는 세션 메타의 cwd(세션 기록 창과 같은 값). Claude 는 None — 첫 프롬프트 줄에서 읽는다.
+    cwd: Option<String>,
 }
 
 fn system_time_ms(t: std::time::SystemTime) -> i64 {
@@ -191,14 +278,15 @@ fn list_session_files(claude_projects_root: Option<&Path>, codex_home: Option<&P
                 project_dir: t.project_dir,
                 size: t.size,
                 mtime_ms: system_time_ms(t.modified),
+                cwd: None,
             });
         }
     }
     if let Some(home) = codex_home {
         for r in codex_sessions::list_rollouts(home) {
-            if !codex_sessions::meta_cached(&r.path).is_some_and(|m| m.interactive_root && m.id == r.id) {
+            let Some(meta) = codex_sessions::meta_cached(&r.path).filter(|m| m.interactive_root && m.id == r.id) else {
                 continue;
-            }
+            };
             files.push(SessionFile {
                 key: r.path.to_string_lossy().into_owned(),
                 path: r.path,
@@ -207,6 +295,8 @@ fn list_session_files(claude_projects_root: Option<&Path>, codex_home: Option<&P
                 project_dir: String::new(),
                 size: r.size,
                 mtime_ms: r.mtime_ms,
+                // 세션 기록 창(`codex_sessions` 의 head)과 같은 값 — `\\?\` 를 떼고, 비었으면 None.
+                cwd: Some(codex_sessions::strip_verbatim(&meta.cwd)).filter(|c| !c.is_empty()),
             });
         }
     }
@@ -227,9 +317,9 @@ fn join_error(e: tokio::task::JoinError) -> IpcError {
     IpcError::new(ErrorCode::Io, text_tools::agent_sessions_scan_failed(&e))
 }
 
-/// 회차를 연다 — 파일을 나열·stat 해 `indexed_file` 과 대조하고(이 기계 133개에 10ms 대), 사라진 파일의 행은 여기서 지운다.
-/// 이미 도는 중이거나 직전 회차가 `min_interval` 안에 끝났거나 바뀐 파일이 없으면 None. 루트는 인자로 받는다 — 테스트가 임시
-/// 폴더로 돌린다.
+/// 회차를 연다 — 파일을 나열·stat 해 `indexed_file` 과 대조한다(이 기계 133개에 10ms 대). 사라진 파일의 행은 지우지 않고
+/// `source_missing` 만 켠다(같은 경로가 다시 생기면 끈다 — 값이 바뀐 행만 쓴다). 이미 도는 중이거나 직전 회차가 `min_interval`
+/// 안에 끝났거나 바뀐 파일이 없으면 None. 루트는 인자로 받는다 — 테스트가 임시 폴더로 돌린다.
 async fn begin_session_sync<'a>(
     index: &'a SessionIndex,
     claude_projects_root: Option<&Path>,
@@ -238,6 +328,8 @@ async fn begin_session_sync<'a>(
     if index.synced_recently() {
         return Ok(None);
     }
+    let gate = index.gate.read().await;
+    let generation = index.generation();
     let Some(running) = index.try_begin_sync() else { return Ok(None) };
     let (claude_root, codex) = (claude_projects_root.map(Path::to_path_buf), codex_home.map(Path::to_path_buf));
     let files = tokio::task::spawn_blocking(move || list_session_files(claude_root.as_deref(), codex.as_deref()))
@@ -246,8 +338,11 @@ async fn begin_session_sync<'a>(
     let known = index_db::indexed_session_files(&index.pool).await.map_err(|e| index.db_error(e))?;
 
     let live: HashSet<&str> = files.iter().map(|f| f.key.as_str()).collect();
-    for gone in known.keys().filter(|k| !live.contains(k.as_str())) {
-        index_db::remove_session_file(&index.pool, gone).await.map_err(|e| index.db_error(e))?;
+    for (key, row) in &known {
+        let missing = !live.contains(key.as_str());
+        if row.source_missing != missing {
+            index_db::set_session_file_missing(&index.pool, key, missing).await.map_err(|e| index.db_error(e))?;
+        }
     }
 
     let changed: Vec<(SessionFile, u32, u64)> = files
@@ -269,12 +364,16 @@ async fn begin_session_sync<'a>(
         return Ok(None);
     }
     index.total.store(changed.len() as u32, Ordering::SeqCst);
-    Ok(Some(SessionSyncJob { _running: running, files: changed }))
+    Ok(Some(SessionSyncJob { _running: running, _gate: gate, generation, files: changed }))
 }
 
-/// 회차의 바뀐 파일을 최신 순으로 다시 읽어 넣는다. 끝나면(실패해도) 표가 풀리고 끝난 시각이 남는다.
+/// 회차의 바뀐 파일을 최신 순으로 다시 읽어 넣는다. 끝나면(실패해도) 표가 풀리고 끝난 시각이 남는다. 색인 지우기 · 모델 삭제가
+/// 세대를 올리면 다음 파일 앞에서 멈춘다 — 남은 파일은 다음 질의의 회차가 다시 찾는다.
 async fn run_session_sync(index: &SessionIndex, job: SessionSyncJob<'_>) -> Result<(), IpcError> {
     for (f, from_no, from_offset) in &job.files {
+        if index.generation() != job.generation {
+            break;
+        }
         let (path, agent, from_no, from_offset) = (f.path.clone(), f.agent, *from_no, *from_offset);
         let read = tokio::task::spawn_blocking(move || read_session_turns(&path, agent, from_offset, from_no)).await.map_err(join_error)?;
         let turns = match read {
@@ -296,6 +395,9 @@ async fn run_session_sync(index: &SessionIndex, job: SessionSyncJob<'_>) -> Resu
             mtime_ms: f.mtime_ms,
             last_turn_no,
             last_turn_offset,
+            // 처음부터 읽을 때만 턴에서 얻는다 — 증분으로 읽은 마지막 턴의 cwd 는 세션 목록이 쓰는 첫 프롬프트의 것이 아니다(None = 그대로).
+            cwd: f.cwd.clone().or_else(|| if from_no == 0 { turns.first().and_then(|t| t.cwd.clone()) } else { None }),
+            source_missing: false,
         };
         index_db::replace_session_turns(&index.pool, &row, from_no, &turns).await.map_err(|e| index.db_error(e))?;
         index.done.fetch_add(1, Ordering::SeqCst);
@@ -334,16 +436,18 @@ fn session_index_debug_dir(debug_build: bool, gpv_data_dir: Option<std::ffi::OsS
 }
 
 /// 바뀐 파일을 구해(수 ms) 있으면 처리를 백그라운드로 넘긴다 — 응답은 그 회차의 진행률을 싣는다. 실패는 로그로 남기고 지금
-/// 색인으로 답한다(검색 자체를 막지 않는다).
-async fn refresh_session_index(index: &'static SessionIndex) {
+/// 색인으로 답한다(검색 자체를 막지 않는다). 회차가 끝나면 새 턴의 임베딩을 깨운다.
+async fn refresh_session_index(app: &AppHandle, index: &'static SessionIndex) {
     let claude_root = claude_config_dir().map(|d| d.join("projects"));
     let codex_home = codex_sessions::codex_home();
     match begin_session_sync(index, claude_root.as_deref(), codex_home.as_deref()).await {
         Ok(Some(job)) => {
+            let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = run_session_sync(index, job).await {
                     log::warn!("[session-search] 색인 갱신 실패: {e}");
                 }
+                wake_session_embed_fill(&app, index);
             });
         }
         Ok(None) => {}
@@ -351,11 +455,126 @@ async fn refresh_session_index(index: &'static SessionIndex) {
     }
 }
 
+/// 임베딩 채우기를 하나만 돌리고 결과(사유)를 상태에 남긴다. 임베딩 호출은 주입 — 테스트가 llama 없이 돌린다.
+async fn fill_session_embeddings<F, Fut>(index: &SessionIndex, model_id: &str, embed: F)
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Vec<f32>>, SessionEmbedError>>,
+{
+    let Some(_running) = index.try_begin_embed_fill() else { return };
+    match semantic::run_session_embed_fill(index, model_id, embed).await {
+        Ok(()) => index.set_embed_error(None),
+        Err(reason) => {
+            log::warn!("[session-search] 임베딩 채우기 멈춤: {reason}");
+            index.set_embed_error(Some(reason));
+        }
+    }
+}
+
+/// 모델이 있으면 백그라운드 채우기를 깨운다(이미 돌면 그 회차가 끝까지 한다).
+fn wake_session_embed_fill(app: &AppHandle, index: &'static SessionIndex) {
+    if embed_server::installed_session_embed_model(app).is_none() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        fill_session_embeddings(index, SESSION_EMBED_MODEL.id, |inputs| {
+            let app = app.clone();
+            async move { embed_server::session_embed_texts(&app, inputs).await }
+        })
+        .await;
+    });
+}
+
 #[tauri::command(async)]
 pub async fn session_search_query(app: AppHandle, query: String, limit: Option<u32>) -> Result<SessionSearchResult, IpcError> {
     let index = session_index(&app).await?;
-    refresh_session_index(index).await;
+    refresh_session_index(&app, index).await;
     query_session_index(index, &query, limit.unwrap_or(SESSION_SEARCH_DEFAULT_LIMIT)).await
+}
+
+const SESSION_SEMANTIC_DEFAULT_LIMIT: u32 = 20;
+
+/// 뜻 검색 — 키워드 질의(`session_search_query`)와 별개다. 식별자 질의거나 모델이 없으면 null. 채우기가 도는 중이면 지금까지
+/// 임베딩된 턴으로 답하고 진행률을 싣는다. 이 호출이 채우기를 깨운다.
+#[tauri::command(async)]
+pub async fn session_search_semantic_query(
+    app: AppHandle,
+    query: String,
+    limit: Option<u32>,
+) -> Result<Option<SessionSemanticResult>, IpcError> {
+    if search_tokens::is_identifier_query(&query) || embed_server::installed_session_embed_model(&app).is_none() {
+        return Ok(None);
+    }
+    let index = session_index(&app).await?;
+    wake_session_embed_fill(&app, index);
+    let limit = limit.unwrap_or(SESSION_SEMANTIC_DEFAULT_LIMIT).clamp(1, SESSION_SEARCH_MAX_LIMIT);
+    let hits = if query.trim().is_empty() {
+        Vec::new()
+    } else {
+        semantic::semantic_session_hits(index, SESSION_EMBED_MODEL.id, &query, limit, |inputs| {
+            embed_server::session_embed_texts(&app, inputs)
+        })
+        .await
+        .map_err(|(SessionEmbedError::Rejected(m) | SessionEmbedError::Unavailable(m))| IpcError::new(ErrorCode::Io, m))?
+    };
+    let embedding = semantic::session_embed_progress(index, SESSION_EMBED_MODEL.id).await.map_err(|e| index.db_error(e))?;
+    Ok(Some(SessionSemanticResult { hits, embedding }))
+}
+
+/// 뜻 검색 모델(bge-m3, 635MB)을 받는다. llama-server 런타임이 없으면(로컬 LLM 을 한 번도 안 쓴 사람) 같은 흐름에서 먼저 받는다.
+/// 진행 채널 메시지는 `llm_*` 다운로드와 같은 꼴(`{name, phase, percent, message}`) — name 은 런타임 "runtime"·"runtime-cpu",
+/// 모델 "session-search-model". 취소는 `llm_download_cancel(name)`.
+#[tauri::command(async)]
+pub async fn session_search_model_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    on_progress: Channel<String>,
+) -> Result<SessionSearchStatus, IpcError> {
+    let backend = state.settings.read().unwrap_or_else(|e| e.into_inner()).llm_backend.clone();
+    let art = acquire::spec_for_backend(&backend)
+        .ok_or_else(|| IpcError::new(ErrorCode::ToolNotFound, text_db::llm_runtime_unsupported_platform()))?;
+    if let Err(e) = acquire::ensure_runtime(&app, state.inner(), &art, &on_progress).await {
+        let msg = e.to_string().replace('"', "'");
+        acquire::send_progress(&on_progress, art.progress_name, "error", None, Some(&msg));
+        return Err(e);
+    }
+    // 실패하면 error 진행은 download_model 이 보낸다.
+    acquire::download_model(&app, state.inner(), &SESSION_EMBED_MODEL, SESSION_EMBED_PROGRESS_NAME, &on_progress).await?;
+    let index = session_index(&app).await?;
+    index.set_embed_error(None);
+    wake_session_embed_fill(&app, index);
+    session_search_status_of(&app, index).await
+}
+
+/// 임베딩 서버를 내리고 모델 파일을 지우고 저장된 벡터를 비운다 — 뜻 검색이 꺼진다.
+#[tauri::command(async)]
+pub async fn session_search_model_delete(app: AppHandle) -> Result<SessionSearchStatus, IpcError> {
+    let index = session_index(&app).await?;
+    {
+        let _writers = index.stop_writers().await;
+        embed_server::session_embed_model_remove(&app).await?;
+        index_db::clear_session_embeddings(&index.pool).await.map_err(|e| index.db_error(e))?;
+        index.set_embed_error(None);
+    }
+    session_search_status_of(&app, index).await
+}
+
+/// 색인 지우기 — 행을 전부 버리고 DB 파일도 줄인다. 갱신 · 채우기가 도는 중이면 다음 파일 · 묶음 앞에서 멈추게 하고 기다린다.
+/// 다음 질의가 남아 있는 원본으로 다시 색인한다(원본이 지워진 턴은 돌아오지 않는다).
+#[tauri::command(async)]
+pub async fn session_search_index_reset(app: AppHandle) -> Result<SessionSearchStatus, IpcError> {
+    let index = session_index(&app).await?;
+    reset_session_index_now(index).await?;
+    session_search_status_of(&app, index).await
+}
+
+async fn reset_session_index_now(index: &SessionIndex) -> Result<(), IpcError> {
+    let _writers = index.stop_writers().await;
+    index_db::reset_session_index(&index.pool).await.map_err(|e| index.db_error(e))?;
+    *index.last_sync_end.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    index.set_embed_error(None);
+    Ok(())
 }
 
 /// 질의 → (길, 열 필터를 붙인 MATCH 식들 — 앞 식의 결과부터 채운다). 토큰이 없으면 식이 없다(검색하지 않는다).
@@ -416,21 +635,48 @@ async fn query_session_index(index: &SessionIndex, query: &str, limit: u32) -> R
 #[tauri::command(async)]
 pub async fn session_search_status(app: AppHandle) -> Result<SessionSearchStatus, IpcError> {
     let index = session_index(&app).await?;
+    session_search_status_of(&app, index).await
+}
+
+async fn session_search_status_of(app: &AppHandle, index: &SessionIndex) -> Result<SessionSearchStatus, IpcError> {
+    let model = embed_server::installed_session_embed_model(app);
+    // 방금 is_file 로 확인한 파일이라 stat 실패는 그사이 지워진 경합뿐 — 카탈로그 크기로 둔다.
+    session_index_status(index, model.map(|p| std::fs::metadata(p).map_or(SESSION_EMBED_MODEL.size, |m| m.len()))).await
+}
+
+/// `model_bytes` 가 Some 이면 모델이 설치돼 있다(뜻 검색 스위치 = 모델 파일).
+async fn session_index_status(index: &SessionIndex, model_bytes: Option<u64>) -> Result<SessionSearchStatus, IpcError> {
     let (turns, files, db_bytes) = index_db::session_index_counts(&index.pool).await.map_err(|e| index.db_error(e))?;
-    // 질의 응답의 indexing 과 같은 뜻 — 회차가 도는 중인가.
-    Ok(SessionSearchStatus { turns, files, indexing: index.running.load(Ordering::SeqCst), db_bytes })
+    let (embedded_turns, _, _) = index_db::session_embed_counts(&index.pool, SESSION_EMBED_MODEL.id).await.map_err(|e| index.db_error(e))?;
+    Ok(SessionSearchStatus {
+        turns,
+        files,
+        // 질의 응답의 indexing 과 같은 뜻 — 회차가 도는 중인가.
+        indexing: index.running.load(Ordering::SeqCst),
+        db_bytes,
+        embedded_turns,
+        model_installed: model_bytes.is_some(),
+        model_bytes,
+        embedding: index.embedding.load(Ordering::SeqCst),
+        embed_error: index.embed_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use std::cell::RefCell;
 
     const A: &str = "11111111-1111-4111-8111-111111111111";
     const B: &str = "22222222-2222-4222-8222-222222222222";
 
     fn prompt(text: &str) -> Value {
-        json!({"type": "user", "isSidechain": false, "turnOrigin": "human", "timestamp": "2026-12-01T00:01:00.000Z",
+        prompt_at(text, "2026-12-01T00:01:00.000Z")
+    }
+
+    fn prompt_at(text: &str, ts: &str) -> Value {
+        json!({"type": "user", "isSidechain": false, "turnOrigin": "human", "timestamp": ts, "cwd": "F:\\repo",
             "message": {"role": "user", "content": text}})
     }
 
@@ -470,7 +716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_search_index_appends_rebuilds_and_forgets_files() {
+    async fn session_search_index_appends_rebuilds_and_keeps_missing_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("projects");
         let file = root.join("F--repo").join(format!("{A}.jsonl"));
@@ -524,15 +770,259 @@ mod tests {
         assert!(search(&index, "rollback").await.is_empty());
         assert_eq!(search(&index, "shrunkword").await.len(), 1);
 
-        // 디스크에서 사라지면 행이 지워진다.
+        // 디스크에서 사라져도 행은 남고 sourceMissing 이 켜진다(Claude Code 가 지운 한 달 넘은 기록 — §12-4). cwd 는 색인할 때 적어 둔 값.
+        let before_missing = turn_rows(&index).await;
         std::fs::remove_file(&file).unwrap();
         sync(&index, &root).await;
-        assert!(turn_rows(&index).await.is_empty());
-        assert!(search(&index, "shrunkword").await.is_empty());
-        assert!(index_db::indexed_session_files(&index.pool).await.unwrap().is_empty());
+        assert_eq!(turn_rows(&index).await, before_missing, "행을 지우지 않는다");
+        let hits = search(&index, "shrunkword").await;
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].source_missing);
+        assert_eq!(hits[0].cwd.as_deref(), Some("F:\\repo"));
+        let j = serde_json::to_value(&hits[0]).unwrap();
+        assert_eq!((j["sourceMissing"].clone(), j["cwd"].clone()), (json!(true), json!("F:\\repo")));
+        assert!(index_db::indexed_session_files(&index.pool).await.unwrap()[&file_key(&file)].source_missing);
         let (turns, files, bytes) = index_db::session_index_counts(&index.pool).await.unwrap();
-        assert_eq!((turns, files), (0, 0));
+        assert_eq!((turns, files), (1, 1));
         assert!(bytes > 0);
+
+        // 같은 경로가 다시 생기면 꺼지고, 그 뒤는 size/mtime 대조가 맡는다.
+        write_lines(&file, &[prompt("돌아온 returnedword")], false);
+        sync(&index, &root).await;
+        let back = search(&index, "returnedword").await;
+        assert_eq!(back.len(), 1);
+        assert!(!back[0].source_missing);
+        assert!(!index_db::indexed_session_files(&index.pool).await.unwrap()[&file_key(&file)].source_missing);
+    }
+
+    fn file_key(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    // ── M2 임베딩 — 임베딩 호출을 가짜 함수로 주입해 llama 없이 결정적으로 시험한다 ──
+
+    const FAKE_WORDS: &[&str] = &["apple", "banana", "cherry", "durian"];
+
+    /// 낱말마다 축 하나 — 같은 낱말을 가진 글끼리 내적이 크다. 마지막 축은 0 벡터를 피하는 작은 값.
+    fn fake_vec(text: &str) -> Vec<f32> {
+        let mut v = vec![0.0; embed_server::SESSION_EMBED_DIM];
+        for (i, w) in FAKE_WORDS.iter().enumerate() {
+            if text.contains(w) {
+                v[i] = 1.0;
+            }
+        }
+        v[embed_server::SESSION_EMBED_DIM - 1] = 0.01;
+        v
+    }
+
+    type FakeEmbedOut = std::future::Ready<Result<Vec<Vec<f32>>, SessionEmbedError>>;
+
+    /// 받은 입력을 기록하는 가짜 임베딩. `reject` 가 든 입력이 있으면 서버가 거절한다(묶음째로도, 하나만 보내도).
+    fn fake_embed<'a>(calls: &'a RefCell<Vec<Vec<String>>>, reject: &'a str) -> impl FnMut(Vec<String>) -> FakeEmbedOut + 'a {
+        move |inputs| {
+            calls.borrow_mut().push(inputs.clone());
+            std::future::ready(if !reject.is_empty() && inputs.iter().any(|t| t.contains(reject)) {
+                Err(SessionEmbedError::Rejected("input is too large".into()))
+            } else {
+                Ok(inputs.iter().map(|t| fake_vec(t)).collect())
+            })
+        }
+    }
+
+    /// 턴 n 의 프롬프트에 낱말 FAKE_WORDS[n % 4], 시각은 n 분 — 최신 = 큰 n.
+    fn fruit_session(n: u32) -> Vec<Value> {
+        (0..n)
+            .flat_map(|i| {
+                let word = FAKE_WORDS[i as usize % FAKE_WORDS.len()];
+                [prompt_at(&format!("질문{i} {word}"), &format!("2026-12-01T00:{i:02}:00.000Z")), reply("답")]
+            })
+            .collect()
+    }
+
+    fn turn_nos(calls: &[String]) -> Vec<u32> {
+        calls.iter().map(|t| t.trim_start_matches("질문").split(' ').next().unwrap().parse().unwrap()).collect()
+    }
+
+    async fn embed_rows(index: &SessionIndex) -> Vec<(i64, Option<Vec<u8>>, Option<String>)> {
+        sqlx::query_as("SELECT turn_no, embedding, embed_model FROM turn ORDER BY turn_no").fetch_all(&index.pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_search_embed_fill_newest_first_and_semantic_top_by_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let mut index = test_index(dir.path()).await;
+        index.embed_retry_interval = Duration::ZERO;
+        let file = root.join("F--repo").join(format!("{A}.jsonl"));
+        let mut lines = fruit_session(10);
+        lines.extend([prompt_at("질문10 banana cherry", "2026-12-01T00:10:00.000Z"), reply("답")]);
+        write_lines(&file, &lines, false);
+        sync(&index, &root).await;
+
+        let calls = RefCell::new(Vec::new());
+        fill_session_embeddings(&index, "m1", fake_embed(&calls, "")).await;
+        let got: Vec<Vec<u32>> = calls.borrow().iter().map(|c| turn_nos(c)).collect();
+        assert_eq!(got, [vec![10, 9, 8, 7, 6, 5, 4, 3], vec![2, 1, 0]], "최신 턴부터, {}턴 묶음", semantic::SESSION_EMBED_BATCH);
+        let rows = embed_rows(&index).await;
+        assert!(rows.iter().all(|(_, e, m)| e.as_ref().is_some_and(|b| b.len() == 4 * 1024) && m.as_deref() == Some("m1")));
+        // BLOB 왕복 — 저장된 것은 정규화한 벡터 그대로다.
+        let want = semantic::normalize_session_embedding(fake_vec("질문9 banana")).unwrap();
+        assert_eq!(index_db::decode_session_embedding(rows[9].1.as_ref().unwrap()), want);
+        assert_eq!(index_db::encode_session_embedding(&want).len(), 4096);
+        assert_eq!(index.embed_error.lock().unwrap_or_else(|e| e.into_inner()).clone(), None);
+
+        // 다 했으면 부르지 않는다.
+        calls.borrow_mut().clear();
+        fill_session_embeddings(&index, "m1", fake_embed(&calls, "")).await;
+        assert!(calls.borrow().is_empty());
+        assert_eq!(semantic::session_embed_progress(&index, "m1").await.unwrap(), None);
+
+        // 내적 상위 순: banana 만 든 턴(9·5·1 — 같은 점수는 최신 행부터)이 banana+cherry 턴(10, 내적 0.71)보다 앞선다.
+        let hits = semantic::semantic_session_hits(&index, "m1", "banana", 4, fake_embed(&calls, "")).await.unwrap();
+        assert_eq!(hits.iter().map(|h| h.turn_no).collect::<Vec<_>>(), [9, 5, 1, 10]);
+        assert_eq!((hits[0].session_id.as_str(), hits[0].cwd.as_deref(), hits[0].match_snippet.as_deref()), (A, Some("F:\\repo"), None));
+
+        // 증분 갱신이 마지막 턴을 다시 만들면 그 턴만 다시 대상이 된다.
+        write_lines(&file, &[reply("덧붙인 답")], true);
+        sync(&index, &root).await;
+        assert_eq!(semantic::session_embed_progress(&index, "m1").await.unwrap(), Some(SessionSearchIndexing { done: 10, total: 11 }));
+        calls.borrow_mut().clear();
+        fill_session_embeddings(&index, "m1", fake_embed(&calls, "")).await;
+        assert_eq!(calls.borrow().iter().map(|c| turn_nos(c)).collect::<Vec<_>>(), [vec![10]]);
+
+        // 모델이 바뀌면 전부 다시.
+        calls.borrow_mut().clear();
+        fill_session_embeddings(&index, "m2", fake_embed(&calls, "")).await;
+        assert_eq!(calls.borrow().iter().map(Vec::len).sum::<usize>(), 11);
+        assert_eq!(index_db::session_embed_counts(&index.pool, "m1").await.unwrap(), (0, 0, 11));
+
+        // 모델 삭제는 임베딩을 비운다 — 상태의 embeddedTurns 도 0.
+        assert_eq!(session_index_status(&index, Some(1)).await.unwrap().embedded_turns, 0, "상태는 지금 모델(bge-m3) 기준");
+        index_db::clear_session_embeddings(&index.pool).await.unwrap();
+        assert!(embed_rows(&index).await.iter().all(|(_, e, m)| e.is_none() && m.is_none()));
+        assert_eq!(index_db::session_embed_counts(&index.pool, "m2").await.unwrap(), (0, 0, 11));
+    }
+
+    /// 거절된 입력은 그 턴만 건너뜀으로 표시돼 다시 보내지 않고 뜻 검색에서 빠진다. 둘 이상 묶음이 전부 거절되면 서버 탓 — 아무것도
+    /// 건너뜀으로 굳히지 않고 사유를 남기며, 재시도 간격 안에는 다시 돌지 않는다.
+    #[tokio::test]
+    async fn session_search_embed_fill_skips_rejected_input_but_not_a_broken_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let mut index = test_index(dir.path()).await;
+        index.embed_retry_interval = Duration::ZERO;
+        let file = root.join("F--repo").join(format!("{A}.jsonl"));
+        write_lines(&file, &[prompt("apple 하나"), reply("답"), prompt("toolong apple"), reply("답"), prompt("apple 셋"), reply("답")], false);
+        sync(&index, &root).await;
+
+        let calls = RefCell::new(Vec::new());
+        fill_session_embeddings(&index, "m1", fake_embed(&calls, "toolong")).await;
+        assert_eq!(calls.borrow().iter().map(Vec::len).collect::<Vec<_>>(), [3, 1, 1, 1], "묶음이 거절되면 하나씩");
+        let rows = embed_rows(&index).await;
+        assert_eq!(rows.iter().map(|(_, e, m)| (e.is_some(), m.as_deref())).collect::<Vec<_>>(), [
+            (true, Some("m1")),
+            (false, Some("m1")),
+            (true, Some("m1"))
+        ]);
+        calls.borrow_mut().clear();
+        fill_session_embeddings(&index, "m1", fake_embed(&calls, "toolong")).await;
+        assert!(calls.borrow().is_empty(), "건너뛴 턴 때문에 다시 부르지 않는다");
+        let hits = semantic::semantic_session_hits(&index, "m1", "apple", 10, fake_embed(&calls, "")).await.unwrap();
+        assert_eq!(hits.iter().map(|h| h.turn_no).collect::<Vec<_>>(), [2, 0], "건너뛴 턴은 검색에서 빠진다");
+        assert_eq!(semantic::session_embed_progress(&index, "m1").await.unwrap(), None);
+
+        // 묶음 전부가 거절 = 서버 탓.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path().join("projects");
+        let mut broken = test_index(dir2.path()).await;
+        broken.embed_retry_interval = Duration::from_secs(3600);
+        write_lines(&root2.join("F--repo").join(format!("{A}.jsonl")), &[prompt("toolong 1"), reply("답"), prompt("toolong 2"), reply("답")], false);
+        sync(&broken, &root2).await;
+        calls.borrow_mut().clear();
+        fill_session_embeddings(&broken, "m1", fake_embed(&calls, "toolong")).await;
+        assert!(embed_rows(&broken).await.iter().all(|(_, _, m)| m.is_none()), "건너뜀으로 굳히지 않는다");
+        let status = session_index_status(&broken, Some(1)).await.unwrap();
+        assert!(status.embed_error.as_deref().is_some_and(|e| e.contains("too large")), "{:?}", status.embed_error);
+        assert!((status.model_installed, status.embedding) == (true, false));
+        calls.borrow_mut().clear();
+        fill_session_embeddings(&broken, "m1", fake_embed(&calls, "")).await;
+        assert!(calls.borrow().is_empty(), "재시도 간격 안에는 다시 돌지 않는다(뜨거운 재시도 없음)");
+    }
+
+    /// 모델 삭제(문을 쓰기로 잡고 벡터를 비움)가 채우기 도중에 와도, 채우기는 그 묶음 뒤에 멈춰 비운 뒤에 다시 쓰지 않는다. 세대 확인을
+    /// 빼면 채우기가 문을 다시 잡아 남은 턴 · 첫 묶음까지 다시 채워 빨개진다.
+    #[tokio::test]
+    async fn session_search_embed_fill_stops_when_model_is_deleted_mid_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let mut index = test_index(dir.path()).await;
+        index.embed_retry_interval = Duration::ZERO;
+        write_lines(&root.join("F--repo").join(format!("{A}.jsonl")), &fruit_session(10), false);
+        sync(&index, &root).await;
+
+        // 묶음은 release 가 열릴 때까지 멈춰 있다. 한 번 열면 계속 열려 있다(멈추지 못한 채우기가 매달리지 않고 빨개지게).
+        let release = tokio::sync::Semaphore::new(0);
+        let entered = tokio::sync::Notify::new();
+        let slow_embed = |inputs: Vec<String>| {
+            let (release, entered) = (&release, &entered);
+            async move {
+                entered.notify_one();
+                release.acquire().await.expect("세마포어는 닫지 않는다").forget();
+                Ok::<_, SessionEmbedError>(inputs.iter().map(|t| fake_vec(t)).collect())
+            }
+        };
+        let delete = async {
+            entered.notified().await;
+            let writers = index.stop_writers();
+            tokio::pin!(writers);
+            // 쓰기 문은 묶음이 끝나야 열린다 — 그동안 묶음을 풀어 준다.
+            tokio::select! {
+                _ = &mut writers => panic!("묶음이 도는 중에 쓰기 문이 열리면 안 된다"),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => release.add_permits(64),
+            }
+            let _w = writers.await;
+            index_db::clear_session_embeddings(&index.pool).await.unwrap();
+        };
+        tokio::join!(fill_session_embeddings(&index, "m1", slow_embed), delete);
+        assert_eq!(index_db::session_embed_counts(&index.pool, "m1").await.unwrap(), (0, 0, 10));
+        assert!(!index.embedding.load(Ordering::SeqCst));
+    }
+
+    /// 색인 지우기: 행이 0 이 되고 DB 파일(본 파일 + WAL)이 실제로 줄며, 다음 동기화가 남아 있는 원본으로 다시 채운다. 원본이 지워진
+    /// 턴은 돌아오지 않는다.
+    #[tokio::test]
+    async fn session_search_index_reset_empties_and_shrinks_then_resyncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let index = test_index(dir.path()).await;
+        let filler = "채움 글 padding ".repeat(400);
+        for n in 0..30 {
+            let id = format!("{n:08}-1111-4111-8111-111111111111");
+            write_lines(&root.join("F--repo").join(format!("{id}.jsonl")), &[prompt(&format!("질문 {n} keepword")), reply(&filler)], false);
+        }
+        let gone = root.join("F--repo").join(format!("{B}.jsonl"));
+        write_lines(&gone, &[prompt("사라질 goneword"), reply("답")], false);
+        sync(&index, &root).await;
+        std::fs::remove_file(&gone).unwrap();
+        sync(&index, &root).await;
+        assert_eq!(search(&index, "goneword").await.len(), 1, "원본이 지워져도 남아 있다");
+        let disk = || {
+            let db = dir.path().join("s.db");
+            let wal = dir.path().join("s.db-wal");
+            std::fs::metadata(&db).map_or(0, |m| m.len()) + std::fs::metadata(&wal).map_or(0, |m| m.len())
+        };
+        let before = disk();
+
+        reset_session_index_now(&index).await.unwrap();
+        let (turns, files, _) = index_db::session_index_counts(&index.pool).await.unwrap();
+        assert_eq!((turns, files), (0, 0));
+        let after = disk();
+        assert!(after < before / 2, "디스크가 실제로 줄어야 한다: {before} → {after}");
+        assert!(!index.synced_recently(), "다음 질의가 바로 다시 나열한다");
+
+        sync(&index, &root).await;
+        assert_eq!(search(&index, "keepword").await.len(), 30);
+        assert!(search(&index, "goneword").await.is_empty(), "원본이 없는 턴은 돌아오지 않는다");
     }
 
     fn bash(command: &str) -> Value {
@@ -816,6 +1306,112 @@ mod tests {
         for (no, answer) in &prompts {
             println!("  #{no} {}", answer.lines().next().unwrap_or_default().chars().take(90).collect::<String>());
         }
+        index.pool.close().await;
+    }
+
+    /// 실기 측정에 쓸 llama-server — `GPV_LLAMA_SERVER`, 없으면 이 PC 에 설치된 앱(dev · 설치본)의 런타임. 읽어 실행만 한다.
+    fn real_machine_llama_server() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("GPV_LLAMA_SERVER") {
+            return Some(PathBuf::from(p));
+        }
+        let art = acquire::runtime_spec()?;
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        ["com.greathoon.gitpervisor.dev", "com.greathoon.gitpervisor"].iter().find_map(|id| {
+            let dir = local.join(id).join("llm").join(art.dir);
+            let exe = dir.join(art.exe_rel);
+            (dir.join(".ok").is_file() && exe.is_file()).then_some(exe)
+        })
+    }
+
+    /// 뜻 검색 실기 측정 — 이 PC 의 실제 세션을 **임시 폴더의 DB** 에 색인하고, 설치된 llama-server 로 bge-m3 를 띄워 ① 기동~첫 응답
+    /// ② 채우기 처리량 ③ 뜻 질의 지연 ④ `tests/bench/session-search/queries.json` 자연어 질의(gold 있는 것)의 상위 3건 적중을 뜻 검색 대
+    /// 키워드로 잰다. 여유 메모리 4GB 미만이면 돌지 않는다. 끝나면 서버를 내린다(Drop).
+    /// `GPV_SESSION_EMBED_MODEL=<bge-m3-q8_0.gguf> cargo test --lib session_search_real_machine_semantic -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn session_search_real_machine_semantic() {
+        let model = PathBuf::from(std::env::var_os("GPV_SESSION_EMBED_MODEL").expect("GPV_SESSION_EMBED_MODEL=<bge-m3-q8_0.gguf>"));
+        let exe = real_machine_llama_server().expect("llama-server 런타임을 못 찾음 — GPV_LLAMA_SERVER 로 지정");
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let free_gb = sys.available_memory() as f64 / (1u64 << 30) as f64;
+        assert!(free_gb >= 4.0, "여유 메모리 {free_gb:.1}GB < 4GB — 돌리지 않는다");
+        println!("exe={} free={free_gb:.1}GB", exe.display());
+
+        let dir = tempfile::tempdir().unwrap();
+        let index = test_index(dir.path()).await;
+        let claude_root = claude_config_dir().map(|d| d.join("projects"));
+        let codex_home = codex_sessions::codex_home();
+        let t = Instant::now();
+        if let Some(job) = begin_session_sync(&index, claude_root.as_deref(), codex_home.as_deref()).await.unwrap() {
+            run_session_sync(&index, job).await.unwrap();
+        }
+        let (turns, files, _) = index_db::session_index_counts(&index.pool).await.unwrap();
+        println!("index files={files} turns={turns} ({:?})", t.elapsed());
+
+        let size = std::fs::metadata(&model).unwrap().len();
+        let extra: Vec<String> =
+            embed_server::session_embed_server_args().into_iter().chain(embed_server::session_embed_gpu_args()).collect();
+        let silent = Channel::new(|_| Ok(()));
+        let t = Instant::now();
+        let session = crate::llm::server::launch_session(
+            &exe, &model, SESSION_EMBED_MODEL.id, 99, 2048, crate::llm::server::llama_threads(), size, &extra, &silent,
+        )
+        .await
+        .map_err(|(e, log, _, _)| format!("{e}\n{log}"))
+        .unwrap();
+        let (base, key) = (format!("http://127.0.0.1:{}", session.port()), session.api_key().to_string());
+        let first = embed_server::session_embed_request(&base, &key, &["첫 요청".to_string()]).await;
+        println!("① 기동~첫 응답 {:?} (pid={}, ok={}, extra={extra:?})", t.elapsed(), session.pid(), first.is_ok());
+
+        let embed = |inputs: Vec<String>| {
+            let (b, k) = (base.clone(), key.clone());
+            async move { embed_server::session_embed_request(&b, &k, &inputs).await }
+        };
+        let t = Instant::now();
+        let filled = semantic::run_session_embed_fill(&index, SESSION_EMBED_MODEL.id, embed).await;
+        let secs = t.elapsed().as_secs_f64();
+        let (embedded, processed, total) = index_db::session_embed_counts(&index.pool, SESSION_EMBED_MODEL.id).await.unwrap();
+        println!(
+            "② 채우기 {filled:?}: 임베딩 {embedded} · 건너뜀 {} · 전체 {total} — {secs:.1}초, {:.1}턴/초",
+            processed - embedded,
+            f64::from(embedded) / secs
+        );
+
+        let t = Instant::now();
+        let vecs = index_db::session_embeddings(&index.pool, SESSION_EMBED_MODEL.id).await.unwrap();
+        let read = t.elapsed();
+        let q = semantic::normalize_session_embedding(fake_vec("x")).unwrap();
+        let t = Instant::now();
+        std::hint::black_box(semantic::session_top_by_dot(&q, &vecs, 20));
+        println!("③ 벡터 읽기 {}개({:.1}MB) {read:?} · 전수 내적 {:?}", vecs.len(), (vecs.len() * 4096) as f64 / 1e6, t.elapsed());
+
+        let bench_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/bench/session-search/queries.json");
+        let bench: Value = serde_json::from_str(&std::fs::read_to_string(&bench_path).unwrap()).unwrap();
+        let hit_key = |h: &SessionSearchHit| format!("{}:{}", h.session_id, h.turn_no);
+        let (mut lat, mut n, mut sem_hits, mut kw_hits) = (Vec::new(), 0, 0, 0);
+        for q in bench["A"].as_array().unwrap() {
+            let text = q["text"].as_str().unwrap();
+            let gold: HashSet<String> = q["gold"].as_array().unwrap().iter().filter_map(|g| g.as_str().map(str::to_owned)).collect();
+            let t = Instant::now();
+            let sem = semantic::semantic_session_hits(&index, SESSION_EMBED_MODEL.id, text, 3, embed).await.unwrap();
+            lat.push(t.elapsed());
+            if gold.is_empty() {
+                continue;
+            }
+            let kw = query_session_index(&index, text, 3).await.unwrap();
+            let (s, k) = (sem.iter().any(|h| gold.contains(&hit_key(h))), kw.hits.iter().any(|h| gold.contains(&hit_key(h))));
+            n += 1;
+            sem_hits += usize::from(s);
+            kw_hits += usize::from(k);
+            println!("  A{} 뜻={s} 키워드={k} ({:?})", q["n"], kw.route);
+        }
+        lat.sort();
+        println!("③ 뜻 질의(임베딩+읽기+내적+행) p50={:?} max={:?} (n={})", lat[lat.len() / 2], lat.last().unwrap(), lat.len());
+        println!("④ 상위 3건 적중 (gold 있는 자연어 {n}건): 뜻 {sem_hits} · 키워드 {kw_hits}");
+        let pid = session.pid();
+        drop(session);
+        println!("임베딩 서버 pid={pid} 내림");
         index.pool.close().await;
     }
 }

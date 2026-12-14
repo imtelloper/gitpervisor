@@ -1798,10 +1798,14 @@ export interface SessionSearchHit {
   tsMs: number | null;
   /** 프롬프트 앞 600자 + "\n" + 그 턴의 마지막 답 앞 1,800자. */
   answerText: string;
+  /** 그 세션의 작업 경로(색인할 때 적어 둔 값) — 원본이 없어도 범위(이 프로젝트 · 등록 프로젝트)를 가른다. 모르면 null. */
+  cwd: string | null;
+  /** 원본 기록 파일이 디스크에서 사라졌다(Claude Code 가 오래된 기록을 지운다) — 이어서 열 수 없다. */
+  sourceMissing: boolean;
   /** 식별자 길에서 왜 걸렸는지 — 넓은 본문(도구 입력·중간 답) 속 질의 식별자 앞뒤 100자. answerText 에 없는 일치를 보여 준다. */
   matchSnippet?: string;
 }
-/** 어느 길로 찾았나 — 식별자 질의는 넓은 본문, 그 밖은 좁은 본문 BM25(설계 §5). M2 가 "semantic" 을 더한다. */
+/** 어느 길로 찾았나 — 식별자 질의는 넓은 본문, 그 밖은 좁은 본문 BM25(설계 §5). 뜻 검색은 별도 커맨드(sessionSearchSemanticQuery)다. */
 export type SessionSearchRoute = "identifier" | "keyword";
 export interface SessionSearchResult {
   hits: SessionSearchHit[];
@@ -1809,11 +1813,27 @@ export interface SessionSearchResult {
   /** 색인 갱신이 도는 중이면 진행률(파일 수), 아니면 null. */
   indexing: { done: number; total: number } | null;
 }
+/** 뜻 검색 결과 — 키워드 결과를 먼저 보여 주고 이것이 오면 앞에 얹는다(서버 첫 기동 2.3~3.5초). */
+export interface SessionSemanticResult {
+  /** 코사인 상위 순. matchSnippet 은 없다. */
+  hits: SessionSearchHit[];
+  /** 아직 임베딩 안 된 턴이 남아 있으면 진행률(턴 수), 다 했으면 null. */
+  embedding: { done: number; total: number } | null;
+}
 export interface SessionSearchStatus {
   turns: number;
   files: number;
   indexing: boolean;
   dbBytes: number;
+  /** 지금 모델로 임베딩이 있는 턴 수. */
+  embeddedTurns: number;
+  /** 뜻 검색 스위치 = 모델 파일의 존재(설정 키 없음). */
+  modelInstalled: boolean;
+  modelBytes: number | null;
+  /** 임베딩 채우기가 도는 중인가. */
+  embedding: boolean;
+  /** 마지막 채우기가 서버를 못 써서 멈춘 사유(메모리 부족 · 런타임 없음 등). */
+  embedError: string | null;
 }
 
 // ---- 재시작 뒤 Claude·Codex 세션 이어서 열기(claude_resume.rs · DOCS/task/78) ----
@@ -3410,6 +3430,25 @@ export const ipc = {
   sessionSearchQuery: (query: string, limit?: number) =>
     call<SessionSearchResult>("session_search_query", { query, limit }),
   sessionSearchStatus: () => call<SessionSearchStatus>("session_search_status", {}),
+  // 식별자 질의거나 모델이 없으면 null. 서버 첫 기동이 수 초(CPU 전용이면 채우기 묶음 뒤에 줄 서 더)라 기본 8초 타임아웃은
+  // 늘리고, 느린 서버에 같은 질의를 세 번 쌓지 않게 재시도는 하지 않는다.
+  sessionSearchSemanticQuery: (query: string, limit?: number) =>
+    call<SessionSemanticResult | null>(
+      "session_search_semantic_query",
+      { query, limit },
+      { timeoutMs: 60_000, attempts: 1 },
+    ),
+  // 진행 이름: 런타임 "runtime" | "runtime-cpu", 모델 "session-search-model" — 취소는 llmDownloadCancel(name).
+  // 재시도 절대 금지(중복 실행은 수백 MB 낭비).
+  sessionSearchModelDownload: (onProgress?: (p: LlmProgress) => void) =>
+    callMutating<SessionSearchStatus>(
+      "session_search_model_download",
+      { onProgress: progressChannel(onProgress) },
+      60 * 60_000,
+    ),
+  sessionSearchModelDelete: () => callMutating<SessionSearchStatus>("session_search_model_delete", {}),
+  // 도는 갱신 · 채우기를 멈추게 하고 기다린다 — 수 초 걸릴 수 있다.
+  sessionSearchIndexReset: () => callMutating<SessionSearchStatus>("session_search_index_reset", {}, 120_000),
   // 꺼내면 백엔드가 지운다(1회성) — 재시도하면 두 번째는 null 이라 이어서 열기를 잃는다.
   agentResumeTake: (termId: string) =>
     callMutating<AgentResumeRec | null>("agent_resume_take", { termId }),

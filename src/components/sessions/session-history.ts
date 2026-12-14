@@ -26,14 +26,37 @@ export function projectKeys(projects: readonly Project[]): ProjectKey[] {
   return projects.map((project) => ({ project, key: pathKey(project.path) }));
 }
 
-/** 세션 하나에 대한 범위·묶음 판정 — 목록이 바뀔 때만 계산하고 검색어가 바뀔 때는 재사용한다. */
-export interface AnnotatedSession {
-  s: AgentSession;
+/** 작업 경로 하나의 범위 판정 — 세션 목록에 없는 내용 검색 hit(원본 기록이 지워진 턴)도 같은 규칙으로 가른다. */
+export interface CwdPlacement {
   /** cwd 를 품은 등록 프로젝트(중첩이면 가장 깊은 것). */
   home: Project | null;
   /** home 아래 하위 폴더에서 연 세션이면 그 상대 경로(`/` 구분). */
   subdir: string | null;
   inOpener: boolean;
+}
+
+export function placeCwd(
+  cwd: string | null | undefined,
+  projects: readonly ProjectKey[],
+  openerProjectId: string,
+): CwdPlacement {
+  const opener = projects.find((p) => p.project.id === openerProjectId);
+  const cwdKey = cwd ? pathKey(cwd) : null;
+  let home: ProjectKey | null = null;
+  if (cwdKey)
+    for (const p of projects)
+      if (isUnder(cwdKey, p.key) && (!home || p.key.length > home.key.length)) home = p;
+  return {
+    home: home?.project ?? null,
+    subdir:
+      home && cwdKey && cwdKey !== home.key && cwd ? cwd.replace(/\\/g, "/").slice(home.key.length + 1) : null,
+    inOpener: !!(cwdKey && opener && isUnder(cwdKey, opener.key)),
+  };
+}
+
+/** 세션 하나에 대한 범위·묶음 판정 — 목록이 바뀔 때만 계산하고 검색어가 바뀔 때는 재사용한다. */
+export interface AnnotatedSession extends CwdPlacement {
+  s: AgentSession;
   haystack: string;
 }
 
@@ -42,29 +65,15 @@ export function annotateSessions(
   projects: readonly ProjectKey[],
   openerProjectId: string,
 ): AnnotatedSession[] {
-  const opener = projects.find((p) => p.project.id === openerProjectId);
-  return sessions.map((s) => {
-    const cwdKey = s.cwd ? pathKey(s.cwd) : null;
-    let home: ProjectKey | null = null;
-    if (cwdKey)
-      for (const p of projects)
-        if (isUnder(cwdKey, p.key) && (!home || p.key.length > home.key.length)) home = p;
-    const subdir =
-      home && cwdKey && cwdKey !== home.key && s.cwd
-        ? s.cwd.replace(/\\/g, "/").slice(home.key.length + 1)
-        : null;
-    return {
-      s,
-      home: home?.project ?? null,
-      subdir,
-      inOpener: !!(cwdKey && opener && isUnder(cwdKey, opener.key)),
-      // 종류(claude·codex)도 넣는다 — "codex" 로 검색하면 Codex 세션만 남는다.
-      haystack: [s.title, s.firstPrompt, s.lastPrompt, s.lastAgentText, s.gitBranch, s.cwd, s.id, s.agent]
-        .filter(Boolean)
-        .join("\n")
-        .toLowerCase(),
-    };
-  });
+  return sessions.map((s) => ({
+    s,
+    ...placeCwd(s.cwd, projects, openerProjectId),
+    // 종류(claude·codex)도 넣는다 — "codex" 로 검색하면 Codex 세션만 남는다.
+    haystack: [s.title, s.firstPrompt, s.lastPrompt, s.lastAgentText, s.gitBranch, s.cwd, s.id, s.agent]
+      .filter(Boolean)
+      .join("\n")
+      .toLowerCase(),
+  }));
 }
 
 /** 공백으로 나눈 낱말 전부를 포함해야 일치(AND) — 한 낱말 검색보다 좁히기 쉽다. */
@@ -76,7 +85,7 @@ export function matchesTokens(a: AnnotatedSession, tokens: readonly string[]): b
   return tokens.every((t) => a.haystack.includes(t));
 }
 
-export function inScope(a: AnnotatedSession, scope: SessionScope): boolean {
+export function inScope(a: Pick<CwdPlacement, "home" | "inOpener">, scope: SessionScope): boolean {
   if (scope === "all") return true;
   if (scope === "project") return a.inOpener;
   return a.home !== null;

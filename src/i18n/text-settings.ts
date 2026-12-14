@@ -337,6 +337,27 @@ const ko = {
     languageHint: "한국어만 쓰면 '한국어'로 고정하는 편이 감지 오류가 적습니다",
     deleteModelTitle: "음성 인식 모델 삭제",
   },
+  // AI › 세션 내용 검색 소제목. 모델 받기 버튼 · 진행 문구는 세션 기록 창과 같은 것(sessions)을 쓴다.
+  sessionSearch: {
+    heading: "세션 내용 검색",
+    intro:
+      "Claude·Codex 세션 기록 창에서 지난 대화의 내용을 찾습니다. 색인과 모델은 이 컴퓨터에만 두고, 인터넷은 모델을 받을 때만 씁니다.",
+    statusLine: (turns: number, size: string) => `대화 턴 ${fmtInt(turns)}개 · 색인 ${size}`,
+    embedded: (done: number, total: number) => `뜻 색인 ${fmtInt(done)}/${fmtInt(total)}`,
+    indexing: "색인 갱신 중…",
+    modelInstalled: (size: string) => `뜻 검색 모델 BGE-M3 설치됨 · ${size}`,
+    modelMissing: "뜻 검색 모델 없음 — 낱말이 겹치는 대화만 찾습니다",
+    modelDelete: "모델 삭제",
+    modelDeleteTitle: "뜻 검색 모델 삭제",
+    modelDeleteMessage: (size: string) =>
+      `BGE-M3 모델(${size})과 계산해 둔 뜻 색인을 지웁니다. 다시 쓰려면 모델을 새로 받아야 합니다.`,
+    indexReset: "색인 지우기",
+    indexResetTitle: "세션 내용 색인 지우기",
+    indexResetMessage:
+      "색인을 모두 지웁니다. 다음 검색 때 남아 있는 기록 파일로 다시 만들지만, 원본 기록이 지워진 대화의 턴은 다시 만들 수 없습니다.",
+    indexResetDone: "세션 내용 색인을 지웠습니다",
+    embedError: (reason: string) => `뜻 색인이 멈췄습니다 — ${reason}`,
+  },
   capture: {
     hotkeys: "단축키 — Ctrl+Shift+X 캡쳐 · Ctrl+Shift+Alt+X 녹화(다시 누르면 정지)",
     autoSave: "화면 캡쳐를 저장 폴더에도 PNG로 저장 (클립보드 복사는 항상)",
@@ -484,6 +505,14 @@ const ko = {
     sttRuntimeDownload: {
       label: "음성 인식 엔진 다운로드",
       keywords: ["음성", "자막", "엔진", "다운로드", "설치"],
+    },
+    sessionSearchModel: {
+      label: "세션 내용 검색 모델",
+      keywords: ["세션", "기록", "검색", "뜻", "의미", "임베딩", "모델", "bge"],
+    },
+    sessionSearchIndexReset: {
+      label: "세션 내용 색인 지우기",
+      keywords: ["세션", "기록", "검색", "색인", "인덱스", "지우기", "초기화", "용량"],
     },
     mcpEnabled: { label: "MCP 서버", keywords: ["mcp", "에이전트", "클로드", "커서", "연동"] },
     mcpAllowWrites: { label: "MCP 쓰기 도구", keywords: ["mcp", "쓰기", "터미널", "입력", "워크트리", "에이전트"] },
@@ -825,6 +854,26 @@ export const settingsText = defineText(ko, {
       languageHint: "If you only speak Korean, fixing it to Korean gives fewer detection errors",
       deleteModelTitle: "Delete speech recognition model",
     },
+    sessionSearch: {
+      heading: "Session content search",
+      intro:
+        "Finds past conversations by their content in the Claude & Codex session history. The index and model stay on this computer; the internet is used only to download the model.",
+      statusLine: (turns, size) => `${fmtInt(turns)} conversation ${plural(turns, "turn", "turns")} · index ${size}`,
+      embedded: (done, total) => `Meaning index ${fmtInt(done)}/${fmtInt(total)}`,
+      indexing: "Updating index…",
+      modelInstalled: (size) => `Meaning search model BGE-M3 installed · ${size}`,
+      modelMissing: "No meaning search model — only conversations that share words are found",
+      modelDelete: "Delete model",
+      modelDeleteTitle: "Delete meaning search model",
+      modelDeleteMessage: (size) =>
+        `Deletes the BGE-M3 model (${size}) and the computed meaning index. You'll need to download the model again to use it.`,
+      indexReset: "Clear index",
+      indexResetTitle: "Clear session content index",
+      indexResetMessage:
+        "Clears the whole index. The next search rebuilds it from the transcript files still on disk, but turns from conversations whose transcripts were deleted can't be rebuilt.",
+      indexResetDone: "Session content index cleared",
+      embedError: (reason) => `Meaning index stopped — ${reason}`,
+    },
     capture: {
       hotkeys: "Shortcuts — Ctrl+Shift+X capture · Ctrl+Shift+Alt+X record (press again to stop)",
       autoSave: "Also save screen captures as PNG in the save folder (always copied to the clipboard)",
@@ -984,6 +1033,14 @@ export const settingsText = defineText(ko, {
       sttRuntimeDownload: {
         label: "Download speech recognition engine",
         keywords: ["whisper", "whisper.cpp", "vad", "download", "brew"],
+      },
+      sessionSearchModel: {
+        label: "Session content search model",
+        keywords: ["session", "history", "search", "meaning", "semantic", "embedding", "model", "bge"],
+      },
+      sessionSearchIndexReset: {
+        label: "Clear session content index",
+        keywords: ["session", "history", "search", "index", "clear", "reset", "size"],
       },
       mcpEnabled: { label: "MCP server", keywords: ["mcp", "agent", "claude", "cursor", "integration"] },
       mcpAllowWrites: { label: "MCP write tools", keywords: ["mcp", "write", "terminal", "input", "worktree", "agent"] },

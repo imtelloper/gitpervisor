@@ -1194,6 +1194,7 @@ pub(crate) fn shutdown_children(app: &tauri::AppHandle) {
         shutdown_step("terminals", || commands::kill_all(state));
         shutdown_step("lsp", || commands::lsp_kill_all(state));
         shutdown_step("llm", || llm::llm_kill_all(state));
+        shutdown_step("session-search-embed", session_search::session_embed_server_kill);
         shutdown_step("browser", || commands::browser_kill_all(app, state));
         // 녹화가 video 보다 먼저 — ffmpeg 를 kill 하면 mp4 가 깨진다. 여기선 `q` 로 마무리해 저장까지 한다.
         shutdown_step("record", || commands::record_shutdown(app));
@@ -1816,6 +1817,10 @@ pub fn run() {
             claude_sessions::agent_session_reveal,
             session_search::session_search_query,
             session_search::session_search_status,
+            session_search::session_search_semantic_query,
+            session_search::session_search_model_download,
+            session_search::session_search_model_delete,
+            session_search::session_search_index_reset,
             claude_resume::agent_resume_take,
             claude_resume::agent_resume_forget,
             claude_term_model::agent_term_models,

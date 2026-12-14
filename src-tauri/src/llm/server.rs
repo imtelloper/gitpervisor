@@ -63,7 +63,7 @@ impl LlmSession {
         terminate_child(&self.child, self.pid);
     }
 
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
@@ -77,8 +77,24 @@ impl LlmSession {
             .join("\n")
     }
 
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn idle(&self) -> Duration {
+        self.last_activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+
     /// 아직 살아 있는가. `try_wait`이 Some을 주면 이미 끝난 것이고 그 호출이 좀비도 거둔다.
-    fn alive(&self) -> bool {
+    pub(crate) fn alive(&self) -> bool {
         !self.terminated.load(Ordering::SeqCst)
             && matches!(lock_child(&self.child).try_wait(), Ok(None))
     }
@@ -144,7 +160,7 @@ fn io(e: String) -> IpcError {
 }
 
 /// 준비 폴링·채팅이 공유하는 클라이언트(연결 재사용). 루프백 전용이라 프록시 설정도 그대로 둔다.
-pub(super) fn http() -> &'static reqwest::Client {
+pub(crate) fn http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(reqwest::Client::new)
 }
@@ -319,8 +335,9 @@ fn spawn_server(
     gpu_layers: u32,
     ctx: u32,
     threads: u32,
+    extra: &[String],
 ) -> Result<(Child, Arc<Mutex<VecDeque<String>>>), IpcError> {
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "-m".into(),
         model.to_string_lossy().into_owned(),
         "--host".into(),
@@ -343,6 +360,7 @@ fn spawn_server(
         api_key.to_string(),
         "--no-webui".into(),
     ];
+    args.extend_from_slice(extra);
 
     let (program, prefix) = systemd_scope_wrap(exe);
     let mut cmd = Command::new(program);
@@ -366,7 +384,7 @@ fn spawn_server(
     // GPU·메모리를 크게 쓰는 프로세스라 "그 시각에 무엇이 돌았나"를 로그로 가를 수 있게 남긴다
     // (2026-09-21 조사 때 유휴 종료 줄만 있고 기동 줄이 없어 시각을 못 맞췄다 — DOCS/task/71).
     log::info!(
-        "[llm] llama-server 기동 pid={} model={} ngl={gpu_layers} ctx={ctx} threads={threads}", // i18n-ok: 로그
+        "[llm] llama-server 기동 pid={} model={} ngl={gpu_layers} ctx={ctx} threads={threads} extra={extra:?}", // i18n-ok: 로그
         child.id(),
         model.file_name().map_or_else(|| model.to_string_lossy(), |n| n.to_string_lossy()),
     );
@@ -491,8 +509,38 @@ pub async fn ensure_server_ctx(
         s.terminate();
     }
 
+    let session = launch_llama_server(
+        app, state, &backend, &model_path, &model_id, model_size, gpu_layers, ctx, &[], &[], on_progress,
+    )
+    .await?;
+    let (port, api_key) = (session.port, session.api_key.clone());
+    *state.llm.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    Ok(Endpoint {
+        base: format!("http://127.0.0.1:{port}"),
+        key: Some(api_key),
+        model: model_id,
+    })
+}
+
+/// 메모리 검사 → 런타임 → 기동·준비 대기 → (Windows) GPU 빌드가 죽으면 CPU 빌드로 다시. 채팅 서버와 세션 검색 임베딩 서버
+/// (`session_search::embed_server`)가 같이 쓴다 — 레지스트리 등록은 호출자 몫이다. `extra` 는 두 빌드 모두에, `gpu_extra` 는
+/// CPU 빌드가 아닐 때만 붙는다(`-dev Vulkan0` 같은 장치 지정은 CPU 빌드에서 기동 실패다).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn launch_llama_server(
+    app: &AppHandle,
+    state: &AppState,
+    backend: &str,
+    model_path: &Path,
+    model_id: &str,
+    model_size: u64,
+    gpu_layers: u32,
+    ctx: u32,
+    extra: &[String],
+    gpu_extra: &[String],
+    on_progress: &Channel<String>,
+) -> Result<LlmSession, IpcError> {
     // 모자라면 띄우지 않는다 — 띄우면 이 앱이 아니라 시스템 전체가 스왑에 빠진다(memory_shortfall 주석).
-    // 옛 세션은 위에서 wait 까지 거뒀으니 그 몫은 이미 비어 있다.
+    // 옛 세션은 호출자가 wait 까지 거뒀으니 그 몫은 이미 비어 있다.
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     if let Some((need, avail)) = memory_shortfall(model_size, sys.available_memory(), sys.total_memory()) {
@@ -504,15 +552,17 @@ pub async fn ensure_server_ctx(
         return Err(IpcError::new(ErrorCode::Io, text_db::llm_not_enough_memory(need, avail)));
     }
 
-    let art = acquire::spec_for_backend(&backend).ok_or_else(|| {
+    let art = acquire::spec_for_backend(backend).ok_or_else(|| {
         IpcError::new(ErrorCode::ToolNotFound, text_db::llm_runtime_unsupported_platform())
     })?;
     let exe = acquire::installed_server(app, &art)
         .ok_or_else(|| IpcError::new(ErrorCode::ToolNotFound, text_db::llm_runtime_not_installed()))?;
     let threads = physical_threads();
+    let first_extra: Vec<String> =
+        extra.iter().chain(gpu_extra.iter().filter(|_| backend != "cpu")).cloned().collect();
 
-    match start_and_wait(state, &exe, &model_path, &model_id, gpu_layers, ctx, threads, model_size, on_progress).await {
-        Ok(ep) => Ok(ep),
+    match launch_session(&exe, model_path, model_id, gpu_layers, ctx, threads, model_size, &first_extra, on_progress).await {
+        Ok(session) => Ok(session),
         Err((err, log, died, elapsed)) => {
             // Windows Vulkan 폴백 — 이 태스크의 유일한 자동 복구 경로다(§3.3).
             if backend == "cpu" || !should_fallback_to_cpu(&log, died, elapsed) {
@@ -533,11 +583,9 @@ pub async fn ensure_server_ctx(
             // 그 폼의 다음 저장이 방금 기록한 폴백을 도로 덮는다(그러면 매번 Vulkan을 다시
             // 시도하고 매번 실패한다). 이벤트는 신호일 뿐, 진실은 재조회다(events.ts §10).
             let _ = app.emit("settings://changed", ());
-            start_and_wait(
-                state, &cpu_exe, &model_path, &model_id, gpu_layers, ctx, threads, model_size, on_progress,
-            )
-            .await
-            .map_err(|(e, _, _, _)| e)
+            launch_session(&cpu_exe, model_path, model_id, gpu_layers, ctx, threads, model_size, extra, on_progress)
+                .await
+                .map_err(|(e, _, _, _)| e)
         }
     }
 }
@@ -561,10 +609,10 @@ fn physical_threads() -> u32 {
         .max(1) as u32
 }
 
-/// 스폰 + 준비 대기 + 레지스트리 등록. 실패 시 폴백 판정에 필요한 재료(로그·사망 여부·경과)를 함께 돌려준다.
+/// 스폰 + 준비 대기. 실패 시 폴백 판정에 필요한 재료(로그·사망 여부·경과)를 함께 돌려준다. 세션 검색 실기 측정
+/// 테스트가 앱 없이 직접 부른다.
 #[allow(clippy::too_many_arguments)]
-async fn start_and_wait(
-    state: &AppState,
+pub(crate) async fn launch_session(
     exe: &std::path::Path,
     model_path: &std::path::Path,
     model_id: &str,
@@ -572,12 +620,13 @@ async fn start_and_wait(
     ctx: u32,
     threads: u32,
     model_size: u64,
+    extra: &[String],
     on_progress: &Channel<String>,
-) -> Result<Endpoint, (IpcError, String, bool, Duration)> {
+) -> Result<LlmSession, (IpcError, String, bool, Duration)> {
     let started = Instant::now();
     let port = free_port().map_err(|e| (e, String::new(), false, started.elapsed()))?;
     let api_key = random_key();
-    let (child, log_tail) = spawn_server(exe, model_path, port, &api_key, gpu_layers, ctx, threads)
+    let (child, log_tail) = spawn_server(exe, model_path, port, &api_key, gpu_layers, ctx, threads, extra)
         .map_err(|e| (e, String::new(), true, started.elapsed()))?;
     let session = LlmSession {
         pid: child.id(),
@@ -599,12 +648,13 @@ async fn start_and_wait(
         return Err((e, log, died, started.elapsed()));
     }
     session.touch();
-    *state.llm.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
-    Ok(Endpoint {
-        base: format!("http://127.0.0.1:{port}"),
-        key: Some(api_key),
-        model: model_id.to_string(),
-    })
+    Ok(session)
+}
+
+/// `launch_session` 이 쓰는 물리 코어 수 — 앱 밖에서 기동하는 실기 측정 테스트용.
+#[cfg(test)]
+pub(crate) fn llama_threads() -> u32 {
+    physical_threads()
 }
 
 /// 토큰이 흐르는 동안 유휴 타이머를 뒤로 민다(요청 시작·토큰마다 — §3.3).

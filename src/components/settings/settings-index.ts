@@ -134,6 +134,8 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { category: "ai", key: null, id: "llmModelDownload" },
   { category: "ai", key: null, id: "llmTest" },
   { category: "ai", key: null, id: "llmDeleteModels" },
+  { category: "ai", key: null, id: "sessionSearchModel" },
+  { category: "ai", key: null, id: "sessionSearchIndexReset" },
   { category: "ai", key: "llmProvider" },
   { category: "ai", key: "llmCustomModelPath" },
   { category: "ai", key: "llmExternalUrl" },

@@ -107,6 +107,25 @@ const ko = {
   contentIndexing: (done: number, total: number) => `대화 내용 색인 중… 파일 ${fmtInt(done)}/${fmtInt(total)}`,
   contentFailed: "대화 내용을 검색하지 못했습니다",
   goToSession: "세션으로 가기",
+  semanticBadge: "뜻",
+  semanticBadgeTitle: "낱말이 겹치지 않아도 뜻이 비슷해서 찾았습니다",
+  semanticSearching: "뜻으로 찾는 중…",
+  semanticEmbedding: (done: number, total: number) => `뜻 색인 ${fmtInt(done)}/${fmtInt(total)}`,
+  semanticFailed: "뜻으로 찾지 못했습니다",
+  modelHint: "뜻으로도 찾기",
+  modelDownload: (size: string) => `모델 받기 (${size})`,
+  modelDownloadTitle:
+    "BGE-M3 임베딩 모델(huggingface.co/ggml-org)을 받습니다. 대화 내용은 이 컴퓨터 밖으로 나가지 않습니다.",
+  modelDownloading: (runtime: boolean, percent: number | null) =>
+    `${runtime ? "런타임" : "모델"} 받는 중${percent != null ? ` ${percent}%` : "…"}`,
+  modelVerifying: "검증 중…",
+  modelExtracting: "압축 해제 중…",
+  modelPreparing: "준비 중…",
+  modelDownloadFailed: "모델을 받지 못했습니다",
+  modelCancel: "취소",
+  sourceMissing: "원본 없음",
+  sourceMissingTitle:
+    "기록 파일이 지워졌습니다(Claude Code 는 오래된 기록을 스스로 지웁니다) — 내용만 남아 있고 이어서 열 수 없습니다",
 };
 
 export const sessionsText = defineText(ko, {
@@ -198,5 +217,24 @@ export const sessionsText = defineText(ko, {
     contentIndexing: (done, total) => `Indexing conversations… ${fmtInt(done)}/${fmtInt(total)} files`,
     contentFailed: "Couldn't search conversation contents",
     goToSession: "Go to session",
+    semanticBadge: "meaning",
+    semanticBadgeTitle: "Found because the meaning is close, even though the words don't match",
+    semanticSearching: "Searching by meaning…",
+    semanticEmbedding: (done, total) => `Meaning index ${fmtInt(done)}/${fmtInt(total)}`,
+    semanticFailed: "Couldn't search by meaning",
+    modelHint: "Also search by meaning",
+    modelDownload: (size) => `Download model (${size})`,
+    modelDownloadTitle:
+      "Downloads the BGE-M3 embedding model (huggingface.co/ggml-org). Your conversations never leave this computer.",
+    modelDownloading: (runtime, percent) =>
+      `Downloading ${runtime ? "runtime" : "model"}${percent != null ? ` ${percent}%` : "…"}`,
+    modelVerifying: "Verifying…",
+    modelExtracting: "Extracting…",
+    modelPreparing: "Preparing…",
+    modelDownloadFailed: "Couldn't download the model",
+    modelCancel: "Cancel",
+    sourceMissing: "Source gone",
+    sourceMissingTitle:
+      "The transcript file was deleted (Claude Code removes old transcripts on its own) — only the text is left, so it can't be resumed",
   },
 });

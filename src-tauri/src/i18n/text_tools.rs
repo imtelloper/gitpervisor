@@ -597,6 +597,34 @@ pub fn session_search_db_failed(path: &str, err: &dyn Display) -> String {
     }
 }
 
+pub fn session_search_model_not_installed() -> &'static str {
+    match lang() {
+        Lang::Ko => "뜻 검색 모델이 설치되지 않았습니다",
+        Lang::En => "The semantic search model is not installed",
+    }
+}
+
+pub fn session_search_embed_request_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("임베딩 서버 요청 실패: {err}"),
+        Lang::En => format!("Embedding server request failed: {err}"),
+    }
+}
+
+pub fn session_search_embed_bad_response(what: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("임베딩 서버 응답 형식이 다릅니다: {what}"),
+        Lang::En => format!("Unexpected embedding server response: {what}"),
+    }
+}
+
+pub fn session_search_embed_dim_mismatch(got: usize, want: usize) -> String {
+    match lang() {
+        Lang::Ko => format!("임베딩 차원이 {got} 입니다 — {want} 이어야 합니다"),
+        Lang::En => format!("Embedding has {got} dimensions — expected {want}"),
+    }
+}
+
 // ── commands/hyperv.rs — 기능 모음 [Hyper-V] ─────────────────────────────────
 
 pub fn hyperv_bad_vm_id(id: &str) -> String {

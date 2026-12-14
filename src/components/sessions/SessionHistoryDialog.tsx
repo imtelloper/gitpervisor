@@ -153,9 +153,10 @@ export function SessionHistoryBody({
 
   const projectList = projects ?? [];
   const sessions = list.data?.sessions ?? EMPTY;
+  const keys = useMemo(() => projectKeys(projects ?? []), [projects]);
   const annotated = useMemo(
-    () => annotateSessions(sessions, projectKeys(projects ?? []), opener.projectId),
-    [sessions, projects, opener.projectId],
+    () => annotateSessions(sessions, keys, opener.projectId),
+    [sessions, keys, opener.projectId],
   );
   const tokens = useMemo(() => queryTokens(query), [query]);
   const searching = tokens.length > 0;
@@ -183,7 +184,7 @@ export function SessionHistoryBody({
     [groups, collapsed, searching],
   );
   const active = visible.find((a) => a.s.id === activeId) ?? visible[0] ?? null;
-  const turnSearch = useSessionTurnSearch(query, annotated, scope);
+  const turnSearch = useSessionTurnSearch(query, annotated, scope, keys, opener.projectId);
   // 버튼을 누른 터미널이 살아 있어야 "이 터미널에서 이어서"가 입력할 곳이 있다(열려 있는 동안 바뀌는 일은 드물다).
   const termLive = getTerminal(opener.termId)?.status === "live";
   const now = Date.now();
@@ -293,6 +294,16 @@ export function SessionHistoryBody({
     listRef.current?.scrollTo({ top: 0 });
   };
 
+  // 세션도 내용 hit 도 없으면 빈 상태가 목록을 채운다 — 내용 검색 구역(진행률 · 모델 안내 줄)은 그 위에 붙여야 보인다.
+  const noMatch = groups.length === 0 && turnSearch.rows.length === 0;
+  const turnResults = (
+    <SessionTurnSearchResults
+      search={turnSearch}
+      hl={(text) => <Hl text={text} re={hlRe} />}
+      onGoToSession={goToSession}
+    />
+  );
+
   const body = (() => {
     if (list.isPending)
       return (
@@ -314,21 +325,26 @@ export function SessionHistoryBody({
     if (sessions.length === 0)
       return <EmptyState icon={MessagesSquare} title={t.emptyAllTitle} desc={t.emptyAllDesc} />;
     // 내용에서만 찾은 것이 있으면 "일치하는 세션 없음" 대신 그 구역을 보인다.
-    if (groups.length === 0 && turnSearch.rows.length === 0) {
+    if (noMatch) {
       // 다른 범위에 걸린 게 있으면 그리로 가는 버튼 — 범위가 좁아 못 찾는 경우가 대부분이다.
       const other = SCOPES.find((sc) => sc !== scope && counts[sc] > 0);
       return (
-        <EmptyState
-          icon={searching ? SearchX : MessagesSquare}
-          title={searching ? t.emptySearchTitle(query.trim()) : t.emptyScopeTitle(scopeLabel(scope))}
-          action={
-            other && (
-              <GhostButton onClick={() => changeView(() => setPickedScope(other))}>
-                {t.showInScope(scopeLabel(other), counts[other])}
-              </GhostButton>
-            )
-          }
-        />
+        <div className="flex h-full flex-col">
+          {turnResults}
+          <div className="min-h-0 flex-1">
+            <EmptyState
+              icon={searching ? SearchX : MessagesSquare}
+              title={searching ? t.emptySearchTitle(query.trim()) : t.emptyScopeTitle(scopeLabel(scope))}
+              action={
+                other && (
+                  <GhostButton onClick={() => changeView(() => setPickedScope(other))}>
+                    {t.showInScope(scopeLabel(other), counts[other])}
+                  </GhostButton>
+                )
+              }
+            />
+          </div>
+        </div>
       );
     }
     return groups.map((g) => {
@@ -503,13 +519,7 @@ export function SessionHistoryBody({
 
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto">
         {body}
-        {sessions.length > 0 && (
-          <SessionTurnSearchResults
-            search={turnSearch}
-            hl={(text) => <Hl text={text} re={hlRe} />}
-            onGoToSession={goToSession}
-          />
-        )}
+        {sessions.length > 0 && !noMatch && turnResults}
       </div>
 
       <div className="flex h-7 shrink-0 items-center gap-3 border-t border-edge px-3 text-[10px] text-fg-dim">

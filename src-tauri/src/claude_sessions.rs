@@ -274,7 +274,7 @@ pub(crate) struct Prompt {
     /// 잡음 태그를 걷은 글 — 줄바꿈은 살려 둔다(상세 화면). 목록은 `collapse_ws` 로 한 줄로 만든다.
     pub(crate) text: String,
     pub(crate) at_ms: Option<i64>,
-    cwd: Option<String>,
+    pub(crate) cwd: Option<String>,
     git_branch: Option<String>,
     version: Option<String>,
 }
