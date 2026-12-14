@@ -334,7 +334,7 @@ export function PmTableView({ project, view }: { project: PmProject; view: PmVie
                 <CornerDownRight size={12} />
               </span>
             )}
-            <span className="truncate text-[13px] text-fg">{task.title}</span>
+            <span title={task.title} className="truncate text-[13px] text-fg">{task.title}</span>
           </span>
         );
       }

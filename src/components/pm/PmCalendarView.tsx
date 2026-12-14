@@ -292,7 +292,7 @@ export function PmCalendarView({ project, tasks, view }: { project: PmProject; t
                   <span className="shrink-0 font-mono text-[11px] text-fg-dim">
                     {project.key}-{t.seq}
                   </span>
-                  <span className="min-w-0 flex-1 truncate text-fg">{t.title}</span>
+                  <span title={t.title} className="min-w-0 flex-1 truncate text-fg">{t.title}</span>
                   {key === "overdue" && t.dueDate && (
                     <span className="shrink-0 text-[11px] text-danger">{pmShortDate(t.dueDate, today)}</span>
                   )}
@@ -319,7 +319,7 @@ export function PmCalendarView({ project, tasks, view }: { project: PmProject; t
                 <span className="shrink-0 font-mono text-[11px] text-fg-dim">
                   {project.key}-{t.seq}
                 </span>
-                <span className="min-w-0 truncate">{t.title}</span>
+                <span title={t.title} className="min-w-0 truncate">{t.title}</span>
               </PmMenuItem>
             ))}
           </div>
@@ -485,7 +485,7 @@ function PmCalendarBarView({
       }}
     >
       {!bar.continuesLeft && <span className={`${edge} left-0`} />}
-      <span className="min-w-0 truncate">{task.title}</span>
+      <span title={task.title} className="min-w-0 truncate">{task.title}</span>
       {!bar.continuesRight && <span className={`${edge} right-0`} />}
     </div>
   );

@@ -153,7 +153,7 @@ function PmAllTaskRow({ item, today }: { item: PmAllTaskItem; today: string }) {
       <span className="w-16 shrink-0 truncate font-mono text-[11px] text-fg-dim">
         {project.key}-{task.seq}
       </span>
-      <span className="min-w-0 truncate text-[13px] text-fg">{task.title}</span>
+      <span title={task.title} className="min-w-0 truncate text-[13px] text-fg">{task.title}</span>
       <PmTagChips project={project} ids={task.tagIds} max={3} />
       <div className="min-w-2 flex-1" />
       <PmAssigneeChips project={project} ids={task.assigneeIds} max={3} />

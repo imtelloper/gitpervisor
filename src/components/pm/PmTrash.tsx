@@ -36,7 +36,7 @@ export function PmTrash({ project }: { project: PmProject }) {
                 <span className="w-14 shrink-0 truncate font-mono text-[11px] text-fg-dim">
                   {project.key}-{t.seq}
                 </span>
-                <span className="min-w-0 flex-1 truncate text-[13px] text-fg">{t.title}</span>
+                <span title={t.title} className="min-w-0 flex-1 truncate text-[13px] text-fg">{t.title}</span>
                 {bundle > 0 && <span className="shrink-0 text-[11px] text-fg-dim">{msg.pm.trash.withSubtasks(bundle)}</span>}
                 <span className="shrink-0 text-[11px] text-fg-dim">
                   {msg.pm.trash.deletedAt(pmShortDateTime(t.deletedAt ?? ""))}

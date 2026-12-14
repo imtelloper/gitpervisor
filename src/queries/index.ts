@@ -1432,16 +1432,21 @@ export function useRemoveWorktree() {
 export function useUpdateProjectPath() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, path }: { id: string; path: string }) =>
+    // reconnect: 같은 경로로 다시 부른다 — 경로 재검사 · 감시 재등록 · 상태 재조회가 경로 수정과 똑같이 일어난다.
+    mutationFn: ({ id, path }: { id: string; path: string; reconnect?: boolean }) =>
       ipc.updateProjectPath(id, path),
-    onSuccess: (project) => {
+    onSuccess: (project, vars) => {
       qc.setQueryData<Project[]>(keys.projects, (old) =>
         (old ?? []).map((p) => (p.id === project.id ? project : p)),
       );
       void qc.invalidateQueries({ queryKey: keys.projects });
       void qc.invalidateQueries({ queryKey: ["dir"] });
       invalidateRepoData(qc);
-      useUi.getState().pushToast("success", currentMessages().lib.mutationToast.projectPathChanged(project.path));
+      const toast = currentMessages().lib.mutationToast;
+      useUi.getState().pushToast(
+        "success",
+        vars.reconnect ? toast.projectReconnected(project.path) : toast.projectPathChanged(project.path),
+      );
     },
     onError: (e) => useUi.getState().pushToast("error", errorMessage(e)),
   });

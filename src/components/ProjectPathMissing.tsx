@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { FolderX } from "lucide-react";
+import { FolderX, RefreshCw } from "lucide-react";
 
 import { useMessages } from "../i18n/ui-language";
 import type { Project } from "../lib/ipc";
@@ -30,6 +30,15 @@ export function ProjectPathMissing({ project }: { project: Project }) {
       desc={msg.app.projectPathMissing.desc(project.path)}
       action={
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => updatePath.mutate({ id: project.id, path: project.path, reconnect: true })}
+            disabled={updatePath.isPending}
+            title={msg.app.projectPathMissing.reconnectTitle}
+            className="inline-flex items-center gap-1.5 rounded-md border border-edge px-4 py-1.5 text-[13px] text-fg hover:bg-raised disabled:opacity-50"
+          >
+            <RefreshCw size={13} className={updatePath.isPending ? "animate-spin" : undefined} />
+            {msg.app.projectPathMissing.reconnect}
+          </button>
           <button
             onClick={() => void pickNewPath()}
             disabled={updatePath.isPending}

@@ -132,7 +132,7 @@ export function PmTaskRowView({
             window.clearTimeout(clickTimer.current ?? undefined);
             setEditing(true);
           }}
-          title={msg.pm.rows.titleHint}
+          title={`${task.title}\n\n${msg.pm.rows.titleHint}`}
           className="min-w-0 truncate text-left text-[13px] text-fg hover:underline"
         >
           {task.title}

@@ -46,6 +46,8 @@ const ko = {
     desc: (path: string) =>
       `${path} — 폴더를 옮겼다면 새 위치를 지정하고, 삭제했다면 프로젝트를 제거하세요.`,
     fixPath: "프로젝트 경로 수정",
+    reconnect: "재연결",
+    reconnectTitle: "같은 경로를 다시 확인합니다 — 드라이브를 다시 꽂았거나 네트워크 폴더가 돌아왔을 때",
     remove: "프로젝트 제거",
   },
   // 상태바 작업 버튼(TaskCenter) — 긴 작업 목록.
@@ -307,6 +309,8 @@ export const appText = defineText(ko, {
       desc: (path) =>
         `${path} — If you moved the folder, choose its new location. If you deleted it, remove the project.`,
       fixPath: "Fix project path",
+      reconnect: "Reconnect",
+      reconnectTitle: "Check the same path again — after reattaching a drive or when a network folder is back",
       remove: "Remove project",
     },
     tasks: {
