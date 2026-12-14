@@ -23,6 +23,15 @@ const remoteViewerFocusCls = "outline-none focus-visible:ring-1 focus-visible:ri
 const remoteViewerToolBtnBaseCls = `flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11px] transition-colors ${remoteViewerFocusCls}`;
 const remoteViewerToolBtnCls = `${remoteViewerToolBtnBaseCls} text-fg-muted hover:bg-raised hover:text-fg`;
 const remoteViewerDividerCls = "h-4 w-px shrink-0 bg-edge";
+// 창 폭이 줄면 글자부터 접는다(2026-12-14 사용자) — 2xl 아래는 select 를 아이콘 + ▾ 로(고른 값은 펼치거나 툴팁으로 본다), xl 아래는
+// 권한 · 경로 · 끊기 · 다시 시작 같은 버튼 글자를 숨긴다. 탭 줄은 언제나 창 폭이라 화면 폭 기준 접두어로 충분하다.
+const remoteViewerSelectBoxCls =
+  "relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent hover:border-fg-dim";
+const remoteViewerSelectCls =
+  "h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none max-2xl:w-12 max-2xl:text-transparent";
+// select 가 글자를 투명하게 접어도 펼친 목록은 읽혀야 한다 — option 은 select 의 글자색을 물려받는다.
+const remoteViewerOptionCls = "bg-panel text-fg";
+const remoteViewerNarrowHiddenCls = "max-xl:hidden";
 
 /** 스냅샷 [복사] · [파일로 저장]을 방금 누른 결과 — 잠깐 보인다. */
 export type RemoteViewerSnapshotResult = "copied" | "failed" | "saved" | "saveFailed";
@@ -302,7 +311,7 @@ export function RemoteViewerSessionControls({
             ) : (
               <Eye size={11} aria-hidden />
             )}
-            {t.permission(link.permission)}
+            <span className={remoteViewerNarrowHiddenCls}>{t.permission(link.permission)}</span>
           </span>
           <span className="relative ml-1 flex shrink-0 items-center">
             <button
@@ -328,7 +337,7 @@ export function RemoteViewerSessionControls({
               className={`font-mono tabular-nums ${remoteViewerToolBtnCls}`}
             >
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${remoteViewerPathDotCls(view.path?.path ?? null)}`} aria-hidden />
-              {view.path ? t.pathLine(view.path.path, view.path.rttMs) : t.pathUnknown}
+              <span className={remoteViewerNarrowHiddenCls}>{view.path ? t.pathLine(view.path.path, view.path.rttMs) : t.pathUnknown}</span>
             </button>
             {/* 탭 줄 안에 펼치면 1920px 창에서도 [끊기] · 창 버튼이 밖으로 밀린다 — 원격 화면 위에 띄운다. 그 자리의 원격 조작을 막지 않게
                 마우스는 통과시킨다(그래서 수치 설명은 위 버튼의 툴팁에 붙였다). */}
@@ -363,7 +372,7 @@ export function RemoteViewerSessionControls({
           <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />
           {link.displays.length > 1 && (
             <label
-              className="relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent hover:border-fg-dim"
+              className={remoteViewerSelectBoxCls}
               title={t.displayLabel}
             >
               <Monitor size={12} className="pointer-events-none absolute left-2" aria-hidden />
@@ -372,10 +381,10 @@ export function RemoteViewerSessionControls({
                 aria-label={t.displayLabel}
                 value={view.displayId ?? link.displays.find((d) => d.primary)?.id ?? link.displays[0].id}
                 onChange={(e) => onSelectDisplay(Number(e.target.value))}
-                className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none"
+                className={remoteViewerSelectCls}
               >
                 {link.displays.map((display, index) => (
-                  <option key={display.id} value={display.id} className="bg-panel">
+                  <option key={display.id} value={display.id} className={remoteViewerOptionCls}>
                     {t.displayOption(index + 1, display)}
                   </option>
                 ))}
@@ -385,7 +394,7 @@ export function RemoteViewerSessionControls({
           )}
           {displayMode && (
             <label
-              className="relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent hover:border-fg-dim"
+              className={remoteViewerSelectBoxCls}
               title={`${t.displayModeLabel} — ${t.displayModeHint}`}
             >
               <Proportions size={12} className="pointer-events-none absolute left-2" aria-hidden />
@@ -398,12 +407,12 @@ export function RemoteViewerSessionControls({
                   const mode = displayMode.choice.modes.find((m) => m.value === e.target.value);
                   if (mode) displayMode.onChange(displayMode.choice.displayId, mode.width, mode.height);
                 }}
-                className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none"
+                className={remoteViewerSelectCls}
               >
                 {/* 메뉴를 펼치면 맨 위에 보이는 한 줄 — 바꾼 해상도는 이 접속 동안만이다 */}
-                <optgroup label={t.displayModeHint} className="bg-panel">
+                <optgroup label={t.displayModeHint} className={remoteViewerOptionCls}>
                   {displayMode.choice.modes.map((mode) => (
-                    <option key={mode.value} value={mode.value} className="bg-panel">
+                    <option key={mode.value} value={mode.value} className={remoteViewerOptionCls}>
                       {mode.width}×{mode.height}
                     </option>
                   ))}
@@ -414,7 +423,7 @@ export function RemoteViewerSessionControls({
           )}
           {scale && (
             <label
-              className="relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent hover:border-fg-dim"
+              className={remoteViewerSelectBoxCls}
               title={t.scaleTitle}
             >
               <ZoomIn size={12} className="pointer-events-none absolute left-2" aria-hidden />
@@ -423,13 +432,13 @@ export function RemoteViewerSessionControls({
                 aria-label={t.scaleLabel}
                 value={String(scale.value)}
                 onChange={(e) => scale.onChange(REMOTE_VIEWER_SCALE_PERCENTS.find((p) => String(p) === e.target.value) ?? "fit")}
-                className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none"
+                className={remoteViewerSelectCls}
               >
-                <option value="fit" className="bg-panel">
+                <option value="fit" className={remoteViewerOptionCls}>
                   {t.scaleFit}
                 </option>
                 {REMOTE_VIEWER_SCALE_PERCENTS.map((percent) => (
-                  <option key={percent} value={String(percent)} className="bg-panel">
+                  <option key={percent} value={String(percent)} className={remoteViewerOptionCls}>
                     {t.scalePercent(percent)}
                   </option>
                 ))}
@@ -439,7 +448,7 @@ export function RemoteViewerSessionControls({
           )}
           {cursor && (
             <label
-              className="relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent hover:border-fg-dim"
+              className={remoteViewerSelectBoxCls}
               title={t.cursorTitle}
             >
               <MousePointer2 size={12} className="pointer-events-none absolute left-2" aria-hidden />
@@ -448,10 +457,10 @@ export function RemoteViewerSessionControls({
                 aria-label={t.cursorLabel}
                 value={cursor.value}
                 onChange={(e) => cursor.onChange(parseRemoteViewerCursorShape(e.target.value))}
-                className="h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none"
+                className={remoteViewerSelectCls}
               >
                 {REMOTE_VIEWER_CURSOR_SHAPES.map((shape) => (
-                  <option key={shape} value={shape} className="bg-panel">
+                  <option key={shape} value={shape} className={remoteViewerOptionCls}>
                     {({ remote: t.cursorRemote, arrow: t.cursorArrow, dot: t.cursorDot } satisfies Record<RemoteViewerCursorShape, string>)[shape]}
                   </option>
                 ))}
@@ -576,7 +585,7 @@ export function RemoteViewerSessionControls({
               >
                 {/* 켜져 있을 때만 이름을 보인다 — 켜 둔 것을 잊으면 안 되는 상태다 */}
                 {lock.lockOnEnd ? <Lock size={12} aria-hidden /> : <TimerReset size={12} aria-hidden />}
-                {lock.lockOnEnd && t.lockOnEnd}
+                {lock.lockOnEnd && <span className={remoteViewerNarrowHiddenCls}>{t.lockOnEnd}</span>}
               </button>
             </>
           )}
@@ -602,7 +611,7 @@ export function RemoteViewerSessionControls({
             className={userPaused ? `${remoteViewerToolBtnBaseCls} bg-accent/15 text-accent hover:bg-accent/25` : remoteViewerToolBtnCls}
           >
             {userPaused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
-            {userPaused && t.resume}
+            {userPaused && <span className={remoteViewerNarrowHiddenCls}>{t.resume}</span>}
           </button>
         </>
       )}
@@ -611,11 +620,13 @@ export function RemoteViewerSessionControls({
           {link.phase === "connected" && <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />}
           <button
             data-gpv="remote-viewer-disconnect"
+            title={t.disconnect}
+            aria-label={t.disconnect}
             onClick={onDisconnect}
             className={`flex h-6 shrink-0 items-center gap-1.5 rounded-md bg-danger/10 px-2.5 text-[11px] font-medium text-danger transition-colors hover:bg-danger/20 ${remoteViewerFocusCls} focus-visible:ring-danger`}
           >
             <Unplug size={12} aria-hidden />
-            {t.disconnect}
+            <span className={remoteViewerNarrowHiddenCls}>{t.disconnect}</span>
           </button>
         </>
       )}
