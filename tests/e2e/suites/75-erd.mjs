@@ -4,10 +4,10 @@
 // ④ 썸네일 "화면 캡처"(html-to-image) — 캔버스를 data URL 로 굽는다. PNG 내보내기와 같은 캡처 함수다.
 //
 // 두 모드로 돈다:
-//   dev 모드 — 화면 구동은 앱이 쓰는 그 스토어(`window.__gpv.erd`)를 부른다. 모아보기 "+" 메뉴·DB 사이드바 우클릭은 그
+//   dev 모드 — 화면 구동은 앱이 쓰는 그 스토어(`window.__gpv.erd`)를 부른다. 기능 모음 [ERD] 버튼·DB 사이드바 우클릭은 그
 //     스토어 함수를 부르는 한 줄짜리 배선이다. `import("/src/stores/erd.ts")` 로 끌어오면 안 된다 — 공유 vite 가 HMR 을
 //     내보낸 뒤면 앱은 `erd.ts?t=…` 를 써서 맨 URL 은 다른 사본이 된다(host "none" → 편집기 대신 ERD 창이 열려 4개가 빨갰다).
-//   prod 모드(`node tests/e2e/shard.mjs prod`) — 훅도 vite 모듈도 없다. 단축키·클릭만으로 모아보기 → "+" → ERD → 새 ERD →
+//   prod 모드(`node tests/e2e/shard.mjs prod`) — 훅도 vite 모듈도 없다. 단축키·클릭만으로 모아보기 → 기능 모음 [ERD] → 새 ERD →
 //     편집기까지 간다. 재는 것은 "릴리스 번들 + CSP 아래에서 React Flow 가 그려지고 html-to-image 캡처가 되는가"다
 //     (dev 창은 CSP 가 없어 원리상 못 본다 — tests/e2e/shard.mjs 머리 주석).
 
@@ -117,15 +117,16 @@ export async function run({ cdp, report: r, fix }) {
     // ── 편집기 열기 ──
     let editorId = null; // 지금 편집기에 열린 프로젝트
     if (prod) {
-      // 클릭·단축키만으로: 모아보기 → "+" → ERD → 새 ERD → 편집기
+      // 클릭·단축키만으로: 모아보기 → 기능 모음 [전체 도구] → ERD → 새 ERD → 편집기(ERD 는 2026-12-15 에 "+" 메뉴에서 기능 모음으로 옮겼다)
       if (!(await has(PLUS))) await toggleAggregate();
-      const plusShown = await waitFor(PLUS, 16);
-      await clickEl(PLUS);
-      await sleep(400);
-      const erdItem = await clickEl(`[...document.querySelectorAll("div.fixed button, div.fixed [role=menuitem]")].find((b) => b.innerText.trim() === "ERD")`);
+      const aggregateShown = await waitFor(PLUS, 16);
+      const shown = (gpv) => `[...document.querySelectorAll('[data-gpv="${gpv}"]')].find((b) => b.offsetParent !== null)`;
+      if (!(await has(shown("erd-tool-button")))) await clickEl(shown("titlebar-launcher"));
+      const erdTool = await waitFor(shown("erd-tool-button"), 12);
+      await clickEl(shown("erd-tool-button"));
       const NEW_BTN = `[...document.querySelectorAll("button")].find((b) => b.innerText.trim() === "새 ERD")`;
       const listShown = await waitFor(NEW_BTN);
-      r.check("(prod) 모아보기 단축키 → \"+\" 메뉴 → ERD 목록 화면", plusShown && erdItem && listShown, J({ plusShown, erdItem, listShown }));
+      r.check("(prod) 모아보기 단축키 → 기능 모음 [ERD] → ERD 목록 화면", aggregateShown && erdTool && listShown, J({ aggregateShown, erdTool, listShown }));
       if (!listShown) return;
       await clickEl(NEW_BTN);
       const INPUT = `document.querySelector('input[placeholder="예: 주문 관리 시스템 ERD"]')`;
