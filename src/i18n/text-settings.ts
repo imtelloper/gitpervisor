@@ -10,6 +10,11 @@ const ko = {
   general: {
     remoteRefreshLabel: "원격 새로고침 주기 (분)",
     remoteRefreshHint: "0 = 끔 · 기본 5분. 배경 fetch로 pull 받을 커밋(↓)을 자동 감지합니다",
+    archiveLevelLabel: "압축 강도",
+    archiveLevelHint: "폴더 창 우클릭 [압축]의 강도입니다. 빠르게는 크기가 조금 크고 몇 배 빠릅니다",
+    archiveLevelFast: "빠르게",
+    archiveLevelNormal: "보통",
+    archiveLevelMax: "최대(느림)",
     favoriteFoldersLabel: "즐겨찾기 폴더",
     favoriteFoldersHint:
       "타이틀바의 [폴더] 버튼에서 등록·삭제합니다. 등록한 폴더만 앱이 읽을 수 있습니다",
@@ -427,6 +432,7 @@ const ko = {
     remoteRefreshMinutes: { label: "원격 새로고침 주기", keywords: ["새로고침", "주기"] },
     confirmDiscard: { label: "되돌리기·삭제 확인", keywords: ["확인", "삭제", "되돌리기"] },
     gitPath: { label: "git 실행 파일 경로", keywords: ["경로", "실행"] },
+    archiveLevel: { label: "압축 강도", keywords: ["압축", "zip", "7z", "반디집"] },
     favoriteFolders: {
       label: "즐겨찾기 폴더",
       keywords: ["즐겨찾기", "폴더", "스크린샷", "다운로드", "바탕화면"],
@@ -536,6 +542,11 @@ export const settingsText = defineText(ko, {
       remoteRefreshLabel: "Remote refresh interval (minutes)",
       remoteRefreshHint:
         "0 = off · default 5 minutes. Background fetch detects commits to pull (↓) automatically",
+      archiveLevelLabel: "Compression level",
+      archiveLevelHint: "Used by [Compress] in the folder window menu. Fast makes slightly bigger files several times quicker",
+      archiveLevelFast: "Fast",
+      archiveLevelNormal: "Normal",
+      archiveLevelMax: "Maximum (slow)",
       favoriteFoldersLabel: "Favorite folders",
       favoriteFoldersHint:
         "Add and remove them from the [Folders] button in the title bar. The app can only read registered folders",
@@ -945,6 +956,7 @@ export const settingsText = defineText(ko, {
       remoteRefreshMinutes: { label: "Remote refresh interval", keywords: ["remote", "fetch", "pull"] },
       confirmDiscard: { label: "Confirm discard and delete", keywords: ["confirm", "discard"] },
       gitPath: { label: "git executable path", keywords: ["git", "path"] },
+      archiveLevel: { label: "Compression level", keywords: ["compress", "zip", "7z", "archive"] },
       favoriteFolders: {
         label: "Favorite folders",
         keywords: ["favorite", "folder", "screenshot", "download", "desktop"],

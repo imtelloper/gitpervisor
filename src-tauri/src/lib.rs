@@ -696,24 +696,14 @@ async fn open_sysmon_window(app: tauri::AppHandle, origin: String) -> Result<(),
 async fn open_aggregate_window(
     app: tauri::AppHandle,
     origin: String,
-    geom: Option<AggregateWindowGeom>,
+    geom: Option<SavedWindowGeom>,
 ) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("aggregate") {
         focus_window(&win);
         return Ok(());
     }
     let url = tauri::Url::parse(&origin).map_err(|e| i18n::text_system::window_origin_invalid(e))?;
-    // 모니터 목록은 메인 스레드 클로저 밖에서 읽는다 — 안에서 부르면 이벤트 루프에 자기 자신을 기다리는 요청을 보낸다.
-    let place = geom.filter(|g| {
-        let monitors: Vec<(i32, i32, u32, u32)> = match app.available_monitors() {
-            Ok(ms) => ms.iter().map(|m| (m.position().x, m.position().y, m.size().width, m.size().height)).collect(),
-            Err(e) => {
-                log::warn!("[aggregate] 모니터 목록 실패 — 기본 자리로 엽니다: {e}");
-                Vec::new()
-            }
-        };
-        geom_on_screen(g, &monitors)
-    });
+    let place = saved_geom_on_screen(&app, geom);
     let app2 = app.clone();
     app.run_on_main_thread(move || {
         let r = WebviewWindowBuilder::new(&app2, "aggregate", WebviewUrl::External(url))
@@ -730,7 +720,7 @@ async fn open_aggregate_window(
             .build();
         match (r, place) {
             (Err(e), _) => log::error!("모아보기 창 생성 실패: {e}"),
-            (Ok(win), Some(g)) => place_aggregate_window(&win, g),
+            (Ok(win), Some(g)) => place_saved_window(&win, g),
             (Ok(_), None) => {}
         }
     })
@@ -738,10 +728,10 @@ async fn open_aggregate_window(
     Ok(())
 }
 
-/// 모아보기 별도 창의 자리 — 물리 px(위치 = 바깥 왼쪽 위, 크기 = 안쪽). 프런트 `AggregateWindowGeom` 과 같은 모양.
+/// 별도 창(모아보기 · 프로젝트 창)의 지난 자리 — 물리 px(위치 = 바깥 왼쪽 위, 크기 = 안쪽). 프런트 `SavedWindowGeom` 과 같은 모양.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AggregateWindowGeom {
+struct SavedWindowGeom {
     x: i32,
     y: i32,
     w: u32,
@@ -749,11 +739,26 @@ struct AggregateWindowGeom {
     maximized: bool,
 }
 
+/// 지금 모니터 중 하나에 충분히 걸치는 지난 자리만 — 아니면 None(기본 자리). 모니터 목록은 메인 스레드 클로저 **밖**에서 읽는다 —
+/// 안에서 부르면 이벤트 루프에 자기 자신을 기다리는 요청을 보낸다.
+fn saved_geom_on_screen(app: &tauri::AppHandle, geom: Option<SavedWindowGeom>) -> Option<SavedWindowGeom> {
+    geom.filter(|g| {
+        let monitors: Vec<(i32, i32, u32, u32)> = match app.available_monitors() {
+            Ok(ms) => ms.iter().map(|m| (m.position().x, m.position().y, m.size().width, m.size().height)).collect(),
+            Err(e) => {
+                log::warn!("[window] 모니터 목록 실패 — 기본 자리로 엽니다: {e}");
+                Vec::new()
+            }
+        };
+        geom_on_screen(g, &monitors)
+    })
+}
+
 /// 어느 모니터와 가로 100px 이상 겹치고 **제목줄(창 위쪽 32px)이 그 모니터 안에** 있는가. 모니터를 뺐거나 배치를 바꾼 뒤
 /// 옛 자리에 띄우면 화면 밖 창이 되고, 커스텀 타이틀바(decorations(false) + FloatTitleBar)라 제목줄이 화면 밖이면 끌어올
 /// 방법이 없다 — 창 아래쪽만 100px 걸쳐도 통과시키던 판정은 위 모니터를 뺀 경우 창을 그대로 못 쓰게 만들었다.
 /// 최대화된 창은 모니터보다 8px 위에서 시작한다(Windows) — 16px 여유. `monitors` = (x, y, w, h) 물리 px.
-fn geom_on_screen(g: &AggregateWindowGeom, monitors: &[(i32, i32, u32, u32)]) -> bool {
+fn geom_on_screen(g: &SavedWindowGeom, monitors: &[(i32, i32, u32, u32)]) -> bool {
     const MIN_OVERLAP: i64 = 100;
     const TITLE_STRIP: i64 = 32;
     const MAXIMIZED_SLACK: i64 = 16;
@@ -770,20 +775,21 @@ fn geom_on_screen(g: &AggregateWindowGeom, monitors: &[(i32, i32, u32, u32)]) ->
 
 /// 물리 px 그대로 놓는다 — 논리 크기로 바꾸면 배율이 다른 모니터 사이에서 어긋난다. 위치를 먼저 옮겨야 배율이 다른
 /// 모니터로 넘어갈 때 OS 가 고친 크기(WM_DPICHANGED)를 뒤의 크기 지정이 덮는다.
-fn place_aggregate_window(win: &tauri::WebviewWindow, g: AggregateWindowGeom) {
+fn place_saved_window(win: &tauri::WebviewWindow, g: SavedWindowGeom) {
+    let label = win.label();
     if let Err(e) = win.set_position(tauri::PhysicalPosition::new(g.x, g.y)) {
-        log::warn!("[aggregate] 위치 복원 실패: {e}");
+        log::warn!("[window] {label} 위치 복원 실패: {e}");
     }
     if let Err(e) = win.set_size(tauri::PhysicalSize::new(g.w, g.h)) {
-        log::warn!("[aggregate] 크기 복원 실패: {e}");
+        log::warn!("[window] {label} 크기 복원 실패: {e}");
     }
     if g.maximized {
         if let Err(e) = win.maximize() {
-            log::warn!("[aggregate] 최대화 복원 실패: {e}");
+            log::warn!("[window] {label} 최대화 복원 실패: {e}");
         }
     }
     if let Err(e) = win.show() {
-        log::error!("[aggregate] 창 표시 실패: {e}");
+        log::error!("[window] {label} 창 표시 실패: {e}");
     }
     focus_window(win);
 }
@@ -810,12 +816,14 @@ fn project_window_name(app: &tauri::AppHandle, project_id: &str) -> Option<Strin
 }
 
 /// 프로젝트 하나의 터미널·브라우저만 따로 띄운다(모아보기 묶음 칩 · 사이드바 우클릭 "프로젝트 새 창으로 띄우기").
-/// 프로젝트마다 하나 — 이미 떠 있으면 포커스만. 자리는 기억하지 않는다(다시 열기는 프론트 restoreProjectWindows).
+/// 프로젝트마다 하나 — 이미 떠 있으면 포커스만. `geom` = 그 프로젝트 창의 지난 자리(프런트가 프로젝트별로 적어 둔다 ·
+/// 모아보기 창과 같은 판정). 다시 열기는 프런트 restoreProjectWindows.
 #[tauri::command(async)]
 fn open_project_window(
     app: tauri::AppHandle,
     origin: String,
     project_id: String,
+    geom: Option<SavedWindowGeom>,
 ) -> Result<(), error::IpcError> {
     use error::{ErrorCode, IpcError};
     let name = project_window_name(&app, &project_id)
@@ -828,6 +836,7 @@ fn open_project_window(
     }
     let url = tauri::Url::parse(&origin)
         .map_err(|e| IpcError::new(ErrorCode::Io, i18n::text_system::window_origin_invalid(e)))?;
+    let place = saved_geom_on_screen(&app, geom);
     let app2 = app.clone();
     app.run_on_main_thread(move || {
         let r = WebviewWindowBuilder::new(&app2, &label, WebviewUrl::External(url))
@@ -835,13 +844,17 @@ fn open_project_window(
             .inner_size(1100.0, 720.0)
             .min_inner_size(520.0, 320.0)
             .center()
+            // 지난 자리로 옮길 때는 숨긴 채 만든다 — 가운데에 한 번 그렸다가 뛰는 게 보인다.
+            .visible(place.is_none())
             // OS 기본 타이틀바 제거 — 프론트의 FloatTitleBar로 대체 (리사이즈 유지)
             .decorations(false)
             .background_color(tauri::window::Color(30, 31, 34, 255))
             .gpv_webview_env()
             .build();
-        if let Err(e) = r {
-            log::error!("프로젝트 창 생성 실패 {label}: {e}");
+        match (r, place) {
+            (Err(e), _) => log::error!("프로젝트 창 생성 실패 {label}: {e}"),
+            (Ok(win), Some(g)) => place_saved_window(&win, g),
+            (Ok(_), None) => {}
         }
     })
     .map_err(|e| IpcError::new(ErrorCode::Io, i18n::text_system::window_project_schedule_failed(e)))?;
@@ -1793,8 +1806,8 @@ pub fn run() {
             commands::fav_read,
             commands::fav_open,
             commands::fav_delete,
-            commands::fav_zip,
-            commands::fav_unzip,
+            commands::fav_archive,
+            commands::fav_extract,
             commands::fav_copy_files,
             commands::fav_start_os_drag,
             commands::fav_os_file_types,
@@ -2331,7 +2344,7 @@ mod tests {
     /// 지난 자리는 지금 모니터와 가로 100px 이상 겹치고 제목줄이 그 모니터 안일 때만 쓴다(태스크 78 D3).
     #[test]
     fn aggregate_geom_needs_100px_on_some_monitor() {
-        let g = |x, y, w, h| AggregateWindowGeom { x, y, w, h, maximized: false };
+        let g = |x, y, w, h| SavedWindowGeom { x, y, w, h, maximized: false };
         // 주 모니터 1920×1080 + 왼쪽 보조 모니터 2560×1440(배율이 달라 물리 좌표가 음수다).
         let mons = [(0, 0, 1920, 1080), (-2560, -200, 2560, 1440)];
         assert!(geom_on_screen(&g(100, 100, 1100, 720), &mons));

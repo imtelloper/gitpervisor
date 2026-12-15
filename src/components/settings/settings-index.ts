@@ -77,6 +77,7 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { category: "general", key: "remoteRefreshMinutes" },
   { category: "general", key: "confirmDiscard" },
   { category: "general", key: "gitPath" },
+  { category: "general", key: "archiveLevel" },
   { category: "general", key: "favoriteFolders" },
   { category: "general", key: "urlGroups" },
   { category: "general", key: "favoriteFiles" },

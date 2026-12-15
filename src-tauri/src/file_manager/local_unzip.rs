@@ -25,6 +25,35 @@ pub async fn fm_local_unzip(path: &str) -> Result<String, IpcError> {
         .map(|dest| dest.to_string_lossy().into_owned())
 }
 
+/// 폴더 창 [여기에 풀기] — 확장자로 zip · 7z 를 가른다. 둘 다 옆에 **새로 만든** 폴더에만 풀고, 실패하면 그 폴더를 치운다.
+pub(crate) fn fm_extract_beside(archive: &Path) -> Result<PathBuf, IpcError> {
+    let is_7z = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("7z"));
+    if is_7z { fm_un7z_beside(archive) } else { fm_unzip_beside(archive) }
+}
+
+/// 7z 항목 이름은 라이브러리의 `safe_join` 이 거른다(폴더 밖 · 절대 경로 · 링크를 거치는 경로를 거절 — zip 쪽과 같은 zip slip 방어).
+/// 암호 · bzip2 · PPMd 로 묶인 7z 는 기능을 꺼 두어(Cargo.toml) 풀기 실패로 알린다.
+fn fm_un7z_beside(archive: &Path) -> Result<PathBuf, IpcError> {
+    let shown = archive.to_string_lossy();
+    let failed = |code, reason: &dyn std::fmt::Display| IpcError::new(code, text_file_manager::fm_unzip_failed(&shown, reason));
+    let (Some(parent), Some(stem)) = (archive.parent(), archive.file_stem()) else {
+        return Err(IpcError::new(ErrorCode::Io, text_files::invalid_path()));
+    };
+    // 폴더를 만들기 전에 머리말을 읽어 본다 — 7z 가 아니거나 못 여는 파일이면 아무것도 남기지 않는다.
+    sevenz_rust2::ArchiveReader::open(archive, sevenz_rust2::Password::empty()).map_err(|e| failed(ErrorCode::Io, &e))?;
+    let dest = fm_unzip_new_folder(parent, &stem.to_string_lossy()).map_err(|e| failed(fm_io_code(&e), &e))?;
+    match sevenz_rust2::decompress_file(archive, &dest) {
+        Ok(()) => Ok(dest),
+        Err(reason) => {
+            // 방금 create_dir 로 새로 만든 폴더라 통째로 지워도 남의 것이 없다.
+            if let Err(e) = std::fs::remove_dir_all(&dest) {
+                log::warn!("[file-manager] could not remove the half-extracted folder {}: {e}", dest.display());
+            }
+            Err(failed(ErrorCode::Io, &reason))
+        }
+    }
+}
+
 pub(crate) fn fm_unzip_beside(zip_path: &Path) -> Result<PathBuf, IpcError> {
     let shown = zip_path.to_string_lossy();
     let failed = |code, reason: &dyn std::fmt::Display| IpcError::new(code, text_file_manager::fm_unzip_failed(&shown, reason));

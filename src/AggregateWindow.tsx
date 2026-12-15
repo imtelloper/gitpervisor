@@ -13,8 +13,8 @@ import { GitDialog } from "./components/git/GitDialog";
 import { SessionHistoryDialog } from "./components/sessions/SessionHistoryDialog";
 import { FileTreeDialog } from "./components/tree/FileTreeDialog";
 import { useMessages } from "./i18n/ui-language";
-import { announceAggregateWindow, persistAggregateWindowGeom } from "./lib/aggregate-window";
-import { announceProjectWindow } from "./lib/project-window";
+import { announceAggregateWindow, persistWindowGeom } from "./lib/aggregate-window";
+import { announceProjectWindow, projectWindowGeomKey } from "./lib/project-window";
 import { refreshTerminalThemes } from "./lib/terminal";
 import { useProjects, useSettings } from "./queries";
 import { useAgentScanner } from "./stores/agentActivity";
@@ -54,7 +54,7 @@ export function AggregateWindow({ onlyProjectId }: { onlyProjectId?: string } = 
   }, [onlyProjectId]);
 
   // 위치·크기·최대화를 적어 둔다 — 다음에 열 때(재시작 포함) 같은 모니터·같은 자리로 연다(태스크 78 D3). 프로젝트 창은 기억하지 않는다.
-  useEffect(() => (onlyProjectId ? undefined : persistAggregateWindowGeom()), [onlyProjectId]);
+  useEffect(() => persistWindowGeom(onlyProjectId ? projectWindowGeomKey(onlyProjectId) : undefined), [onlyProjectId]);
 
   // AI 작업 감지 — 이 창이 터미널을 가져온 동안 버퍼는 여기에만 있다. 여기서 스캔해 셀·칩을 물들이고 메인에도 보낸다.
   useAgentScanner(true);

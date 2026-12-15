@@ -307,6 +307,12 @@ export type NotifyMode = "off" | "project-inactive" | "terminal" | "always";
 /** UI 언어(판정 결과). 설정값은 여기에 "system"이 더해진다 — 해석은 Rust `i18n.rs` 한 곳에서만 한다. */
 export type UiLocale = "ko" | "en";
 
+/** 폴더 창 압축 형식 — Rust `FmArchiveFormat`. */
+export type ArchiveFormat = "zip" | "7z";
+/** 압축 강도 — Rust `FmArchiveLevel` · 설정 `archiveLevel`. */
+export type ArchiveLevel = "fast" | "normal" | "max";
+export const archiveLevelOf = (v: unknown): ArchiveLevel => (v === "normal" || v === "max" ? v : "fast");
+
 export interface Settings {
   uiLanguage: "system" | UiLocale; // UI 언어 — "system"이면 OS 표시 언어(DOCS/i18n-design.md §4.1)
   gitPath: string | null; // null/빈값 = PATH 자동 탐색
@@ -363,6 +369,8 @@ export interface Settings {
   sttLanguage: string; // whisper -l: "auto" | "ko" | "en" … (저장 시 소문자)
   /** 즐겨찾기 폴더 (태스크 66). **이 목록이 곧 백엔드의 허용 루트다** — `fav_*` 커맨드는 여기
    *  등록된 폴더 아래가 아니면 거부한다. 비어 있으면 폴더 창을 열 수 있는 경로가 없다. */
+  /** 폴더 창 [압축하기]의 강도(Rust `archive_level`). 모르는 값은 "fast" 로 본다(`archiveLevelOf`). */
+  archiveLevel: ArchiveLevel;
   favoriteFolders: FavoriteFolder[];
   urlGroups: UrlGroup[];
   favoriteFiles: FavoriteFile[];
@@ -2707,10 +2715,11 @@ export const ipc = {
    *  백엔드가 다른 `fav_*` 와 같은 허용 루트 검사를 거친다(commands/favorites.rs `fav_delete`). 여러 개는 전부 검사한 뒤
    *  한 번에 보낸다 — 하나라도 루트 밖이면 아무것도 지우지 않는다. */
   favDelete: (paths: string[]) => callMutating<void>("fav_delete", { paths }),
-  /** 폴더 창 [압축하기] — 같은 폴더의 항목들을 그 폴더의 `<이름>.zip`(있으면 번호)으로 묶고 zip 경로를 돌려준다(commands/favorites.rs `fav_zip`). */
-  favZip: (paths: string[]) => callMutating<string>("fav_zip", { paths }, 2 * 60 * 60_000),
-  /** 폴더 창 [여기에 풀기] — zip 옆 새 폴더에 풀고 그 경로를 돌려준다(`fav_unzip`). */
-  favUnzip: (path: string) => callMutating<string>("fav_unzip", { path }, 2 * 60 * 60_000),
+  /** 폴더 창 [압축하기] — 같은 폴더의 항목들을 그 폴더의 `<이름>.zip`·`.7z`(있으면 번호)로 묶고 만든 파일 경로를 돌려준다(commands/favorites.rs `fav_archive`). */
+  favArchive: (paths: string[], format: ArchiveFormat, level: ArchiveLevel) =>
+    callMutating<string>("fav_archive", { paths, format, level }, 2 * 60 * 60_000),
+  /** 폴더 창 [여기에 풀기] — zip · 7z 옆 새 폴더에 풀고 그 경로를 돌려준다(`fav_extract`). */
+  favExtract: (path: string) => callMutating<string>("fav_extract", { path }, 2 * 60 * 60_000),
   /** 폴더 창 ⌘C — 고른 항목을 **파일로** 클립보드에 올린다(Windows 는 `text` 도 함께). commands/favorites.rs `fav_copy_files`. */
   favCopyFiles: (paths: string[], text: string) => callMutating<void>("fav_copy_files", { paths, text }),
   /** 폴더 창 → 앱 밖·메인 창 트리로 OS 드래그(복사). `startOsFileDrag` 와 같은 이유로 callMutating. 왼쪽 버튼이 눌린 채 불러야 한다. */

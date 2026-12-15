@@ -1,5 +1,6 @@
 // 일반 설정 (태스크 18) — 원격 새로고침·확인 다이얼로그·git 경로. gitCheck 상태는 자체 쿼리.
 import { useMessages } from "../../../i18n/ui-language";
+import { archiveLevelOf } from "../../../lib/ipc";
 import { useGitCheck } from "../../../queries";
 import { Field, Hl, inputCls, type SectionProps } from "./shared";
 
@@ -38,6 +39,21 @@ export function GeneralSection({ form, update, hl }: SectionProps) {
             onChange={(e) => update("remoteRefreshMinutes", Number(e.target.value))}
             className={inputCls}
           />
+        </Field>
+      </Hl>
+
+      <Hl id="archiveLevel" hl={hl}>
+        <Field label={msg.settings.general.archiveLevelLabel} hint={msg.settings.general.archiveLevelHint}>
+          <select
+            data-gpv="settings-archive-level"
+            value={archiveLevelOf(form.archiveLevel)}
+            onChange={(e) => update("archiveLevel", archiveLevelOf(e.target.value))}
+            className={inputCls}
+          >
+            <option value="fast">{msg.settings.general.archiveLevelFast}</option>
+            <option value="normal">{msg.settings.general.archiveLevelNormal}</option>
+            <option value="max">{msg.settings.general.archiveLevelMax}</option>
+          </select>
         </Field>
       </Hl>
 

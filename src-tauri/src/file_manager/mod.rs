@@ -7,7 +7,7 @@
 
 pub mod local_files;
 pub mod local_unzip;
-pub mod local_zip;
+pub mod local_archive;
 pub mod remote_desktop;
 pub mod remote_ssh;
 pub mod remote_zip;

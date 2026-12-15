@@ -4,6 +4,7 @@ import { getAllWebviewWindows, getCurrentWebviewWindow } from "@tauri-apps/api/w
 import { create } from "zustand";
 
 import { useUi } from "../stores/ui";
+import { readWindowGeom } from "./aggregate-window";
 import { errorMessage } from "./ipc";
 
 /**
@@ -19,7 +20,7 @@ import { errorMessage } from "./ipc";
  * "켜짐"은 그 창이 마운트되며 알리고(announceProjectWindow), "꺼짐"은 Rust 의 Destroyed 훅이 모든 창에 보낸다(lib.rs).
  * 이벤트를 놓쳐도 되도록 포커스를 얻을 때마다 실제 창 목록으로 재확인한다(watchAggregateWindow 와 같은 두 겹).
  *
- * 앱을 끌 때 떠 있던 창은 다음 실행에서 다시 연다(restoreProjectWindows). 창 자리 · 크기는 기억하지 않는다.
+ * 앱을 끌 때 떠 있던 창은 다음 실행에서 다시 연다(restoreProjectWindows). 창 자리 · 크기는 프로젝트마다 기억한다(projectWindowGeomKey).
  */
 const EVENT = "project-window://state";
 
@@ -55,8 +56,20 @@ export const useProjectWindows = create<{ open: ReadonlySet<string>; ready: bool
 }));
 
 /** 프로젝트 창을 연다(이미 떠 있으면 포커스만 — 백엔드가 싱글턴 처리). 실패(지워진 프로젝트 등)는 토스트로 알린다. */
+/** 프로젝트 창마다의 지난 자리 — 창 자신이 적고(AggregateWindow 의 persistWindowGeom) 열 때 Rust 에 넘긴다.
+ *  ponytail: 지운 프로젝트의 항목은 남는다(한 줄짜리라 무해) — 쌓여서 문제가 되면 remove_project 때 지운다. */
+export const projectWindowGeomKey = (projectId: string) => `gp:project-window-geom:${projectId}`;
+
+function invokeOpenProjectWindow(projectId: string): Promise<void> {
+  return invoke<void>("open_project_window", {
+    origin: window.location.origin,
+    projectId,
+    geom: readWindowGeom(projectWindowGeomKey(projectId)),
+  });
+}
+
 export function openProjectWindow(projectId: string): void {
-  invoke<void>("open_project_window", { origin: window.location.origin, projectId }).catch((e: unknown) => {
+  invokeOpenProjectWindow(projectId).catch((e: unknown) => {
     console.error(`[project-window] 창 열기 실패 ${projectId}:`, e);
     useUi.getState().pushToast("error", errorMessage(e));
   });
@@ -100,7 +113,7 @@ export async function restoreProjectWindows(): Promise<void> {
   const already = await listOpenProjectWindows().catch(() => new Set<string>());
   for (const projectId of saved) {
     if (already.has(projectId)) continue;
-    await invoke<void>("open_project_window", { origin: window.location.origin, projectId }).catch((e: unknown) =>
+    await invokeOpenProjectWindow(projectId).catch((e: unknown) =>
       console.warn(`[project-window] 복원 실패 ${projectId}:`, e),
     );
   }

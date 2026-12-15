@@ -1,14 +1,17 @@
-//! 이 PC 에서 고른 항목을 zip 으로 묶기 — 폴더 창의 [압축하기](반디집의 "○○.zip 으로 압축", 사용자 요청 2026-12-15).
-//! 묻지 않고 같은 폴더에 `<이름>.zip` 을 만든다(있으면 `<이름> (1).zip`). 원격 쪽 묶기는 remote/net 의 `host_file_zip` 이 따로
-//! 한다 — 메인 exe 는 그 크레이트를 링크할 수 없어(Cargo.toml 주석) 같은 일을 여기서 짧게 다시 한다.
+//! 이 PC 에서 고른 항목을 zip · 7z 로 묶기 — 폴더 창의 [압축하기](반디집의 "○○.zip 으로 압축", 사용자 요청 2026-12-15).
+//! 묻지 않고 같은 폴더에 `<이름>.zip`·`<이름>.7z` 을 만든다(있으면 `<이름> (1).zip`). 강도는 설정 › 일반의 `archive_level`.
+//! 원격 쪽 묶기는 remote/net 의 `host_file_zip` 이 따로 한다 — 메인 exe 는 그 크레이트를 링크할 수 없어(Cargo.toml 주석) 같은
+//! 일을 여기서 짧게 다시 한다.
 //!
-//! 실패 · 중단이면 만들던 zip 을 지운다 — 반쯤 된 zip 을 조용히 남기지 않는다.
+//! 실패 · 중단이면 만들던 파일을 지운다 — 반쯤 된 압축 파일을 조용히 남기지 않는다.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Local, Timelike};
+use sevenz_rust2::encoder_options::Lzma2Options;
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
@@ -17,7 +20,54 @@ use super::transfer_plan::fm_keep_both_name;
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_file_manager;
 
-/// 다시 deflate 해도 줄지 않는 형식 — 그대로 담아(Stored) CPU 를 아낀다(원격 쪽 목록과 같은 생각).
+/// 압축 형식 — 프런트 `ArchiveFormat`("zip" | "7z").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub enum FmArchiveFormat {
+    #[serde(rename = "zip")]
+    Zip,
+    #[serde(rename = "7z")]
+    SevenZ,
+}
+
+impl FmArchiveFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+        }
+    }
+}
+
+/// 압축 강도 — 설정 `archive_level`("fast" | "normal" | "max"). 모르는 값은 프런트가 "fast" 로 보낸다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FmArchiveLevel {
+    Fast,
+    Normal,
+    Max,
+}
+
+impl FmArchiveLevel {
+    /// deflate 단계(zip) — 1 은 6 보다 몇 배 빠르고 조금 크다.
+    fn deflate(self) -> i64 {
+        match self {
+            Self::Fast => 1,
+            Self::Normal => 6,
+            Self::Max => 9,
+        }
+    }
+
+    /// LZMA2 프리셋(7z) — 7-Zip 의 "빠르게 · 보통 · 최고"와 같은 자리.
+    fn lzma2(self) -> u32 {
+        match self {
+            Self::Fast => 1,
+            Self::Normal => 5,
+            Self::Max => 9,
+        }
+    }
+}
+
+/// 다시 압축해도 줄지 않는 형식 — 그대로 담아(zip Stored · 7z COPY) CPU 를 아낀다(원격 쪽 목록과 같은 생각).
 const FM_ZIP_STORED_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mkv", "mov", "avi", "webm", "wmv", "mp3", "m4a", "aac", "flac", "ogg", "opus", "jpg", "jpeg", "png", "gif", "webp", "avif", "heic",
     "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "zst", "jar", "apk", "pdf", "docx", "xlsx", "pptx", "woff", "woff2",
@@ -30,8 +80,8 @@ struct FmZipEntry {
     is_dir: bool,
 }
 
-/// 같은 폴더의 항목들(이미 허용 루트 검사를 지난 절대 경로) → 만든 zip 의 절대 경로.
-pub fn fm_zip_beside(items: &[PathBuf]) -> Result<PathBuf, IpcError> {
+/// 같은 폴더의 항목들(이미 허용 루트 검사를 지난 절대 경로) → 만든 압축 파일의 절대 경로.
+pub fn fm_archive_beside(items: &[PathBuf], format: FmArchiveFormat, level: FmArchiveLevel) -> Result<PathBuf, IpcError> {
     let first = items.first().ok_or_else(|| IpcError::new(ErrorCode::Io, text_file_manager::fm_zip_nothing_selected()))?;
     let dir = first.parent().ok_or_else(|| IpcError::new(ErrorCode::Io, text_file_manager::fm_zip_nothing_selected()))?.to_path_buf();
     if items.iter().any(|p| p.parent() != Some(dir.as_path())) {
@@ -39,7 +89,7 @@ pub fn fm_zip_beside(items: &[PathBuf]) -> Result<PathBuf, IpcError> {
     }
     let names: Vec<String> = items.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
     let stem = fm_zip_stem(&names, first.is_dir(), &dir);
-    let wanted = format!("{stem}.zip");
+    let wanted = format!("{stem}.{}", format.extension());
     let taken = |c: &str| dir.join(c).symlink_metadata().is_ok();
     let zip_name = if taken(&wanted) { fm_keep_both_name(&wanted, taken) } else { Some(wanted.clone()) }
         .ok_or_else(|| IpcError::new(ErrorCode::AlreadyExists, text_file_manager::fm_name_exists(&dir.join(&wanted).to_string_lossy())))?;
@@ -50,11 +100,15 @@ pub fn fm_zip_beside(items: &[PathBuf]) -> Result<PathBuf, IpcError> {
     let entries = fm_zip_walk(&dir, &names).map_err(|e| failed(fm_io_code(&e), &e))?;
     // create_new — 그사이 같은 이름이 생겼으면 덮지 않는다.
     let file = File::create_new(&target).map_err(|e| failed(fm_io_code(&e), &e))?;
-    match fm_zip_write(file, &entries) {
+    let written = match format {
+        FmArchiveFormat::Zip => fm_zip_write(file, &entries, level),
+        FmArchiveFormat::SevenZ => fm_7z_write(file, &entries, level),
+    };
+    match written {
         Ok(()) => Ok(target),
         Err(reason) => {
             if let Err(e) = std::fs::remove_file(&target) {
-                log::warn!("[file-manager] could not remove the partial zip {}: {e}", target.display());
+                log::warn!("[file-manager] could not remove the partial archive {}: {e}", target.display());
             }
             Err(failed(ErrorCode::Io, &reason))
         }
@@ -92,14 +146,15 @@ fn fm_zip_walk(dir: &Path, names: &[String]) -> std::io::Result<Vec<FmZipEntry>>
     Ok(out)
 }
 
-fn fm_zip_options(entry: &FmZipEntry) -> SimpleFileOptions {
-    let stored = entry.is_dir
-        || entry.name.rsplit_once('.').is_some_and(|(s, ext)| !s.is_empty() && FM_ZIP_STORED_EXTENSIONS.iter().any(|k| k.eq_ignore_ascii_case(ext)));
-    // ponytail: deflate 1단계 — "빠른 압축"이 목적이라 6단계보다 몇 배 빠르고 크기는 조금 크다. 더 작게가 필요하면 단계를 옵션으로.
-    let mut options = if stored {
+fn fm_archive_precompressed(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(s, ext)| !s.is_empty() && FM_ZIP_STORED_EXTENSIONS.iter().any(|k| k.eq_ignore_ascii_case(ext)))
+}
+
+fn fm_zip_options(entry: &FmZipEntry, level: FmArchiveLevel) -> SimpleFileOptions {
+    let mut options = if entry.is_dir || fm_archive_precompressed(&entry.name) {
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
     } else {
-        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).compression_level(Some(1))
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).compression_level(Some(level.deflate()))
     };
     // 4GiB 를 넘는 영상이 흔하다 — 파일은 늘 zip64 로.
     options = options.large_file(!entry.is_dir);
@@ -116,10 +171,10 @@ fn fm_zip_local_time(t: std::time::SystemTime) -> Option<DateTime> {
     DateTime::from_date_and_time(year, l.month() as u8, l.day() as u8, l.hour() as u8, l.minute() as u8, l.second() as u8).ok()
 }
 
-fn fm_zip_write(file: File, entries: &[FmZipEntry]) -> Result<(), String> {
+fn fm_zip_write(file: File, entries: &[FmZipEntry], level: FmArchiveLevel) -> Result<(), String> {
     let mut zip = ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
     for entry in entries {
-        let options = fm_zip_options(entry);
+        let options = fm_zip_options(entry, level);
         if entry.is_dir {
             zip.add_directory(entry.name.as_str(), options).map_err(|e| e.to_string())?;
             continue;
@@ -132,13 +187,34 @@ fn fm_zip_write(file: File, entries: &[FmZipEntry]) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
+/// 7z 는 파일마다 따로 압축한다(non-solid) — 한 덩어리(solid)보다 조금 크지만 영상처럼 큰 파일을 담을 때 메모리를 쓰지 않는다.
+fn fm_7z_write(file: File, entries: &[FmZipEntry], level: FmArchiveLevel) -> Result<(), String> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u32);
+    // chunk 0 = 사전 크기 — 그보다 큰 파일만 조각으로 나눠 여러 스레드가 나눠 누른다.
+    let lzma2 = || vec![Lzma2Options::from_level_mt(level.lzma2(), threads, 0).into()];
+    let mut sz = ArchiveWriter::new(BufWriter::with_capacity(256 * 1024, file)).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let item = ArchiveEntry::from_path(&entry.path, entry.name.clone());
+        if entry.is_dir {
+            sz.push_archive_entry::<File>(item, None).map_err(|e| format!("{}: {e}", entry.name))?;
+            continue;
+        }
+        let methods = if fm_archive_precompressed(&entry.name) { vec![EncoderMethod::COPY.into()] } else { lzma2() };
+        sz.set_content_methods(methods);
+        let source = File::open(&entry.path).map_err(|e| format!("{}: {e}", entry.name))?;
+        sz.push_archive_entry(item, Some(source)).map_err(|e| format!("{}: {e}", entry.name))?;
+    }
+    let mut out = sz.finish().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
 
     #[test]
-    fn fm_zip_beside_names_by_selection_and_round_trips() {
+    fn fm_archive_beside_names_by_selection_and_round_trips() {
         let base = std::env::temp_dir().join(format!("gpv-fm-zip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dir = base.join("사진");
@@ -147,13 +223,13 @@ mod tests {
         std::fs::write(dir.join("sub").join("b.png"), b"png").unwrap();
 
         // 파일 하나 → 확장자 뗀 이름
-        let z1 = fm_zip_beside(&[dir.join("a.txt")]).unwrap();
+        let z1 = fm_archive_beside(&[dir.join("a.txt")], FmArchiveFormat::Zip, FmArchiveLevel::Fast).unwrap();
         assert_eq!(z1.file_name().unwrap(), "a.zip");
         // 같은 이름이 있으면 번호
-        let z2 = fm_zip_beside(&[dir.join("a.txt")]).unwrap();
+        let z2 = fm_archive_beside(&[dir.join("a.txt")], FmArchiveFormat::Zip, FmArchiveLevel::Fast).unwrap();
         assert_eq!(z2.file_name().unwrap(), "a (1).zip");
         // 여럿 → 폴더 이름, 하위 폴더까지 담긴다
-        let z3 = fm_zip_beside(&[dir.join("a.txt"), dir.join("sub")]).unwrap();
+        let z3 = fm_archive_beside(&[dir.join("a.txt"), dir.join("sub")], FmArchiveFormat::Zip, FmArchiveLevel::Fast).unwrap();
         assert_eq!(z3.file_name().unwrap(), "사진.zip");
         let mut ar = zip::ZipArchive::new(File::open(&z3).unwrap()).unwrap();
         let mut names: Vec<String> = (0..ar.len()).map(|i| ar.by_index(i).unwrap().name().to_string()).collect();
@@ -164,8 +240,16 @@ mod tests {
         assert_eq!(text, "hello hello hello");
 
         // 다른 폴더의 항목을 섞으면 거절
-        assert!(fm_zip_beside(&[dir.join("a.txt"), dir.join("sub").join("b.png")]).is_err());
-        assert!(fm_zip_beside(&[]).is_err());
+        assert!(fm_archive_beside(&[dir.join("a.txt"), dir.join("sub").join("b.png")], FmArchiveFormat::Zip, FmArchiveLevel::Fast).is_err());
+        assert!(fm_archive_beside(&[], FmArchiveFormat::Zip, FmArchiveLevel::Fast).is_err());
+
+        // 7z(최고 강도) — 같은 이름 규칙, 풀면 내용이 그대로다
+        let z4 = fm_archive_beside(&[dir.join("a.txt"), dir.join("sub")], FmArchiveFormat::SevenZ, FmArchiveLevel::Max).unwrap();
+        assert_eq!(z4.file_name().unwrap(), "사진.7z");
+        let out = super::super::local_unzip::fm_extract_beside(&z4).unwrap();
+        assert_eq!(out.file_name().unwrap(), "사진");
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello hello hello");
+        assert_eq!(std::fs::read(out.join("sub").join("b.png")).unwrap(), b"png");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -343,6 +343,8 @@ pub struct Settings {
     pub stt_language: String,
     /// 즐겨찾기 폴더 (태스크 66). **이 목록이 곧 `commands/favorites.rs` 의 허용 루트다** —
     /// 등록되지 않은 경로는 읽기·썸네일·열기가 전부 거부된다. 비어 있으면 폴더 창을 열 수 없다.
+    /// 폴더 창 [압축하기]의 강도: "fast"(기본 — 반디집식 빠른 압축) | "normal" | "max". 모르는 값은 프런트가 fast 로 본다.
+    pub archive_level: String,
     pub favorite_folders: Vec<FavoriteFolder>,
     pub url_groups: Vec<UrlGroup>,
     pub favorite_files: Vec<FavoriteFile>,
@@ -425,6 +427,7 @@ impl Default for Settings {
             llm_backend: "auto".to_string(),
             stt_model: "turbo-q5".to_string(),
             stt_language: "auto".to_string(),
+            archive_level: "fast".to_string(),
             favorite_folders: Vec::new(),
             url_groups: Vec::new(),
             favorite_files: Vec::new(),

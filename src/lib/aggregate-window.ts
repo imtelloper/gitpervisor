@@ -26,8 +26,8 @@ interface AggregateWindowState {
   shutdown?: boolean;
 }
 
-/** 별도 창의 마지막 위치·크기(물리 px)와 최대화 — Rust `open_aggregate_window` 의 `geom`(camelCase). */
-export interface AggregateWindowGeom {
+/** 별도 창(모아보기 · 프로젝트 창)의 마지막 위치·크기(물리 px)와 최대화 — Rust `SavedWindowGeom`(camelCase). */
+export interface SavedWindowGeom {
   x: number;
   y: number;
   w: number;
@@ -37,9 +37,10 @@ export interface AggregateWindowGeom {
 
 const GEOM_KEY = "gp:aggregate-window-geom";
 
-function readAggregateWindowGeom(): AggregateWindowGeom | null {
+/** `key` = 창마다의 저장 자리(모아보기 `gp:aggregate-window-geom` · 프로젝트 창 `projectWindowGeomKey`). */
+export function readWindowGeom(key: string): SavedWindowGeom | null {
   try {
-    const g = JSON.parse(localStorage.getItem(GEOM_KEY) || "null") as Partial<AggregateWindowGeom> | null;
+    const g = JSON.parse(localStorage.getItem(key) || "null") as Partial<SavedWindowGeom> | null;
     const int = (v: unknown): v is number => Number.isInteger(v);
     if (!g || !int(g.x) || !int(g.y) || !int(g.w) || !int(g.h) || g.w <= 0 || g.h <= 0) return null;
     return { x: g.x, y: g.y, w: g.w, h: g.h, maximized: g.maximized === true };
@@ -49,11 +50,11 @@ function readAggregateWindowGeom(): AggregateWindowGeom | null {
 }
 
 /** 모아보기 창을 연다(이미 떠 있으면 포커스만 — 백엔드가 싱글턴 처리). 위치는 지난번 것(있으면). */
-export function openAggregateWindow(geom: AggregateWindowGeom | null = readAggregateWindowGeom()): void {
+export function openAggregateWindow(geom: SavedWindowGeom | null = readWindowGeom(GEOM_KEY)): void {
   void invokeOpen(geom).catch((e) => console.error("모아보기 창 생성 실패:", e));
 }
 
-function invokeOpen(geom: AggregateWindowGeom | null): Promise<void> {
+function invokeOpen(geom: SavedWindowGeom | null): Promise<void> {
   return invoke<void>("open_aggregate_window", { origin: window.location.origin, geom });
 }
 
@@ -63,15 +64,16 @@ export function announceAggregateWindow(open: boolean): void {
   void emit(EVENT, payload).catch(() => {});
 }
 
-/** 모아보기 창 자신이 호출 — 옮기거나 크기를 바꿀 때마다(500ms 디바운스) 위치를 적는다. 정리 함수를 돌려준다. */
-export function persistAggregateWindowGeom(): () => void {
+/** 별도 창 자신이 호출 — 옮기거나 크기를 바꿀 때마다(500ms 디바운스) 위치를 `key` 에 적는다. 정리 함수를 돌려준다.
+ *  `key` 를 안 주면 모아보기 창 자리. */
+export function persistWindowGeom(key: string = GEOM_KEY): () => void {
   const win = getCurrentWindow();
   let timer = 0;
   const save = async () => {
     // 최소화 중엔 위치가 화면 밖(-32000)으로 읽힌다 — 그 값으로 덮으면 다음엔 기본 위치로 연다.
     if (await win.isMinimized()) return;
     const maximized = await win.isMaximized();
-    const prev = readAggregateWindowGeom();
+    const prev = readWindowGeom(key);
     // 최대화 중엔 최대화 전 크기를 남긴다 — 다음에 열어 최대화를 풀었을 때 화면 가득 찬 창이 아니게.
     let rect = prev && maximized ? prev : null;
     // 단 최대화한 채 다른 모니터로 옮겼으면(Win+Shift+→·위쪽 가장자리 스냅) 옛 자리는 **옛 모니터**다 — 그대로 남기면 다음에
@@ -94,19 +96,19 @@ export function persistAggregateWindowGeom(): () => void {
       const [pos, size] = await Promise.all([win.outerPosition(), win.innerSize()]);
       rect = { x: pos.x, y: pos.y, w: size.width, h: size.height, maximized };
     }
-    localStorage.setItem(GEOM_KEY, JSON.stringify({ ...rect, maximized }));
+    localStorage.setItem(key, JSON.stringify({ ...rect, maximized }));
   };
   const schedule = () => {
     clearTimeout(timer);
     timer = window.setTimeout(() => {
-      save().catch((e) => console.warn("[aggregate] 창 위치 저장 실패:", e));
+      save().catch((e) => console.warn(`[window] 창 위치 저장 실패 ${key}:`, e));
     }, 500);
   };
   const offs = [win.onMoved(schedule), win.onResized(schedule)];
   return () => {
     clearTimeout(timer);
     offs.forEach((p) =>
-      void p.then((f) => f()).catch((e) => console.warn("[aggregate] 창 이벤트 해제 실패:", e)),
+      void p.then((f) => f()).catch((e) => console.warn(`[window] 창 이벤트 해제 실패 ${key}:`, e)),
     );
   };
 }
@@ -186,7 +188,7 @@ export function saveAggregateView(view: AggregateView | null): void {
 export async function restoreAggregateWindow(): Promise<boolean> {
   bootOpenUntil = Date.now() + BOOT_OPEN_GRACE_MS;
   try {
-    await invokeOpen(readAggregateWindowGeom());
+    await invokeOpen(readWindowGeom(GEOM_KEY));
   } catch (e) {
     bootOpenUntil = 0;
     console.error("모아보기 창 복원 실패:", e);
