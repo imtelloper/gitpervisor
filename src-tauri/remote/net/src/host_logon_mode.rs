@@ -24,7 +24,7 @@ pub const LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS: u64 = 10_000;
 const LOGON_AGENT_PIPE_PREFIX: &str = r"\\.\pipe\";
 
 /// 시작 프레임을 메모리 상태로 옮긴다. 받기는 켜진 채로 시작한다(서비스가 net 을 띄웠다 = 받을 때다). 유휴 끊김은 끈다 — 사용자의
-/// `host.json` 값이 프레임에 없다. 틀린 것이 하나라도 있으면 통째로 거절한다(`HostStateDir::load_config` 와 같은 규칙).
+/// `host.json` 값이 프레임에 없다. 포트 매핑도 끈다 — 같은 이유이고, 서비스 계정이 사용자 모르게 라우터를 건드리지 않게 한다. 틀린 것이 하나라도 있으면 통째로 거절한다(`HostStateDir::load_config` 와 같은 규칙).
 pub fn host_logon_state_from_bootstrap(host_secret_key: &str, relay_urls: Vec<String>, peers: Vec<HostPeerRecord>) -> Result<(SecretKey, HostConfigFile), String> {
     let secret_key = secret_key_from_text(host_secret_key).ok_or("LogonBootstrap carries a host key that is not a key")?;
     // 릴레이 없이는 랑데부할 길이 없어 엔드포인트를 열지 않는다 — 그 net 은 떠 있기만 하고 아무도 받지 못한다
@@ -35,7 +35,7 @@ pub fn host_logon_state_from_bootstrap(host_secret_key: &str, relay_urls: Vec<St
     for record in &peers {
         decode_viewer_id(&record.peer.viewer_id).map_err(|e| format!("LogonBootstrap peer {}: {e}", record.peer.viewer_id))?;
     }
-    Ok((secret_key, HostConfigFile { enabled: true, relay_urls, peers, idle_disconnect_minutes: 0 }))
+    Ok((secret_key, HostConfigFile { enabled: true, relay_urls, peers, idle_disconnect_minutes: 0, port_mapping: false }))
 }
 
 /// net 이 여는 것은 이름 있는 파이프뿐이다 — 이름이 아니라 경로가 오면 파일을 여는 셈이 된다.
@@ -144,7 +144,7 @@ mod tests {
         let desk = peer(encode_viewer_id(&[1u8; 32]));
         let (key, config) = host_logon_state_from_bootstrap(&key_text, relays.clone(), vec![desk.clone()]).unwrap();
         assert_eq!(key.to_bytes(), [7u8; 32]);
-        assert_eq!(config, HostConfigFile { enabled: true, relay_urls: relays.clone(), peers: vec![desk.clone()], idle_disconnect_minutes: 0 });
+        assert_eq!(config, HostConfigFile { enabled: true, relay_urls: relays.clone(), peers: vec![desk.clone()], idle_disconnect_minutes: 0, port_mapping: false });
 
         for (key_text, relays, peers, complaint) in [
             ("not a key".to_string(), relays.clone(), vec![desk.clone()], "not a key"),

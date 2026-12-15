@@ -419,6 +419,7 @@ mod tests {
                 host_peer(4, "view-only", false, false, true),
             ],
             idle_disconnect_minutes: 0,
+            port_mapping: false,
         };
         let endpoint = encode_endpoint_id(&[7; ENDPOINT_ID_BYTES]);
         let config = remote_logon_store_config_from_host(&host, "S-1-5-21-1-2-3-1001", &endpoint, "2026-12-09T00:00:00Z".into());

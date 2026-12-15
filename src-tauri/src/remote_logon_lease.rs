@@ -382,6 +382,7 @@ mod tests {
                 })
                 .collect(),
             idle_disconnect_minutes: 0,
+            port_mapping: false,
         }
     }
 

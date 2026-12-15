@@ -330,7 +330,7 @@ impl HostPolicy {
     }
 
     /// 설정을 바꾸는 네 요청(`ConfigSet` · `PeerAdd` · `PeerUpdate` · `PeerRemove`)의 판정.
-    /// 올리는 변경 = 수신 켜기 · 릴레이 목록 변경 · 기기 추가 · 제어 허용이나 바로 접속을 켜는 수정. 내리는 변경은 언제나 된다.
+    /// 올리는 변경 = 수신 켜기 · 릴레이 목록 변경 · 포트 매핑 켜기 · 기기 추가 · 제어 허용이나 바로 접속을 켜는 수정. 내리는 변경은 언제나 된다.
     pub fn plan_config_request(&self, request: &HostControlRequest, now_ms: u64) -> Result<HostPlannedChange, HostControlFailure> {
         let busy_if_locked = |elevating: bool| if elevating && self.elevating_changes_locked(now_ms) { Err(host_control_failure(HostControlFailureCode::Busy, None)) } else { Ok(()) };
         let mut config = self.config.clone();
@@ -354,7 +354,8 @@ impl HostPolicy {
                 }
                 let new_idle_minutes = patch.idle_disconnect_minutes.map(|minutes| minutes.min(IDLE_DISCONNECT_MINUTES_MAX));
                 let loosens_idle = new_idle_minutes.is_some_and(|minutes| idle_disconnect_loosened(config.idle_disconnect_minutes, minutes));
-                busy_if_locked(turning_on || new_relay_urls.is_some() || loosens_idle)?;
+                let new_port_mapping = patch.port_mapping.filter(|on| *on != config.port_mapping);
+                busy_if_locked(turning_on || new_relay_urls.is_some() || loosens_idle || new_port_mapping == Some(true))?;
                 if let Some(minutes) = new_idle_minutes {
                     config.idle_disconnect_minutes = minutes;
                 }
@@ -363,11 +364,16 @@ impl HostPolicy {
                     config.relay_urls = urls.clone();
                     audit.push(RemoteAuditEvent::RelayChanged { relay_urls: urls.clone() });
                 }
+                if let Some(on) = new_port_mapping {
+                    config.port_mapping = on;
+                    audit.push(RemoteAuditEvent::PortMappingChanged { enabled: on });
+                }
                 if turning_on || turning_off {
                     config.enabled = turning_on;
                     audit.push(if turning_on { RemoteAuditEvent::HostEnabled } else { RemoteAuditEvent::HostDisabled });
                 }
-                let endpoint = match (turning_on, turning_off, new_relay_urls.is_some() && config.enabled) {
+                // 포트 매핑은 엔드포인트를 열 때 정해진다(iroh 에 실행 중 바꾸는 API 가 없다) — 바뀌면 다시 연다
+                let endpoint = match (turning_on, turning_off, (new_relay_urls.is_some() || new_port_mapping.is_some()) && config.enabled) {
                     (true, _, _) => HostEndpointChange::Open,
                     (_, true, _) => HostEndpointChange::Close,
                     (_, _, true) => HostEndpointChange::Rebind,
@@ -640,7 +646,7 @@ mod tests {
 
     /// 켜져 있고 기기 둘: desk(제어 허용) · laptop(보기만).
     fn policy_with_two_peers() -> HostPolicy {
-        let config = HostConfigFile { enabled: true, relay_urls: vec!["https://relay.example.com".into()], peers: vec![record(&DESK, "desk", true), record(&LAPTOP, "laptop", false)], idle_disconnect_minutes: 0 };
+        let config = HostConfigFile { enabled: true, relay_urls: vec!["https://relay.example.com".into()], peers: vec![record(&DESK, "desk", true), record(&LAPTOP, "laptop", false)], idle_disconnect_minutes: 0, port_mapping: false };
         HostPolicy::new(config, true, T0)
     }
 
@@ -864,8 +870,8 @@ mod tests {
 
     fn elevating_requests() -> Vec<HostControlRequest> {
         vec![
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec!["https://other.example.com".into()]) } },
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: Some(vec!["https://other.example.com".into()]) } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: Some(vec![]) } },
             HostControlRequest::PeerAdd { viewer_id: encode_viewer_id(&STRANGER), name: "new".into(), allow_control: false },
             HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "laptop".into(), allow_control: true, auto_approve: false, logon_access: None },
             HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: None },
@@ -874,9 +880,9 @@ mod tests {
 
     fn lowering_requests() -> Vec<HostControlRequest> {
         vec![
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(false), relay_urls: None } },
             // 이미 켜져 있고 릴레이도 그대로 — 바뀌는 것이 없다
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: Some(vec!["https://relay.example.com".into()]) } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(true), relay_urls: Some(vec!["https://relay.example.com".into()]) } },
             HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "renamed".into(), allow_control: false, auto_approve: false, logon_access: None },
             HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&LAPTOP), name: "renamed".into(), allow_control: false, auto_approve: false, logon_access: None },
             // 제어를 끄는 수정에 실린 바로 접속은 켜지지 않는다 — 올리는 변경이 아니다
@@ -920,7 +926,7 @@ mod tests {
     #[test]
     fn turning_reception_off_always_works_and_turning_it_back_on_is_an_elevating_change() {
         let mut policy = policy_with_two_peers();
-        let set_enabled = |enabled: bool| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(enabled), relay_urls: None } };
+        let set_enabled = |enabled: bool| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(enabled), relay_urls: None } };
         start_desk_session(&mut policy, 1, RemoteApprovalDecision::Control, T0);
         // 세션 중에도 끌 수 있다
         let off = policy.plan_config_request(&set_enabled(false), T0 + 1).unwrap();
@@ -988,6 +994,30 @@ mod tests {
     }
 
     #[test]
+    fn port_mapping_rebinds_the_endpoint_and_turning_it_on_is_an_elevating_change() {
+        let mut policy = policy_with_two_peers();
+        let set_mapping = |on: bool| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { port_mapping: Some(on), ..RemoteHostConfigPatch::default() } };
+        let on = policy.plan_config_request(&set_mapping(true), T0).unwrap();
+        assert_eq!((on.endpoint, on.audit.clone(), on.config.port_mapping), (HostEndpointChange::Rebind, vec![RemoteAuditEvent::PortMappingChanged { enabled: true }], true));
+        policy.commit_config(on.config);
+        // 같은 값은 아무것도 하지 않는다 — 엔드포인트를 다시 열지 않는다
+        let same = policy.plan_config_request(&set_mapping(true), T0).unwrap();
+        assert_eq!((same.endpoint, same.audit.len()), (HostEndpointChange::Keep, 0));
+        // 세션 중에도 끌 수는 있지만 켤 수는 없다
+        start_desk_session(&mut policy, 1, RemoteApprovalDecision::Control, T0 + 1);
+        let off = policy.plan_config_request(&set_mapping(false), T0 + 2).unwrap();
+        assert_eq!((off.endpoint, off.config.port_mapping), (HostEndpointChange::Rebind, false));
+        policy.commit_config(off.config);
+        assert_eq!(policy.plan_config_request(&set_mapping(true), T0 + 2).unwrap_err().code, HostControlFailureCode::Busy);
+        // 받기가 꺼져 있으면 값만 저장하고 열지 않는다
+        policy.on_connection_gone(1, T0 + 3);
+        let later = T0 + 3 + ELEVATION_LOCK_AFTER_CONTROL_SESSION_MS;
+        policy.commit_config(policy.plan_config_request(&HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { enabled: Some(false), ..RemoteHostConfigPatch::default() } }, later).unwrap().config);
+        let stored = policy.plan_config_request(&set_mapping(true), later).unwrap();
+        assert_eq!((stored.endpoint, stored.config.port_mapping), (HostEndpointChange::Keep, true));
+    }
+
+    #[test]
     fn idle_deadline_counts_minutes_from_the_last_input_and_zero_means_off() {
         assert!(!idle_deadline_passed(0, u64::MAX, 0));
         assert!(!idle_deadline_passed(1_000, 1_000 + 15 * 60_000 - 1, 15));
@@ -1004,11 +1034,11 @@ mod tests {
         let plan = |policy: &HostPolicy, request: HostControlRequest| policy.plan_config_request(&request, T0 + 7);
         let failure = |policy: &HostPolicy, request: HostControlRequest| plan(policy, request).unwrap_err();
 
-        let bad_relay = failure(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec!["http://relay.example.com".into()]) } });
+        let bad_relay = failure(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: Some(vec!["http://relay.example.com".into()]) } });
         assert_eq!((bad_relay.code, bad_relay.target.as_deref()), (HostControlFailureCode::InvalidRelayUrl, Some("http://relay.example.com")));
         let three = (0..3).map(|n| format!("https://r{n}.example.com")).collect();
-        assert_eq!(failure(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(three) } }).code, HostControlFailureCode::InvalidRelayUrl);
-        let rebind = plan(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) } }).unwrap();
+        assert_eq!(failure(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: Some(three) } }).code, HostControlFailureCode::InvalidRelayUrl);
+        let rebind = plan(&policy, HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: Some(vec![]) } }).unwrap();
         assert_eq!((rebind.endpoint, rebind.audit), (HostEndpointChange::Rebind, vec![RemoteAuditEvent::RelayChanged { relay_urls: vec![] }]));
 
         // 붙여 넣을 때 딸려 온 공백은 떼고, 같은 키는 한 번만

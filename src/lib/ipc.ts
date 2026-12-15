@@ -4300,13 +4300,16 @@ export interface RemoteHostConfig {
   relayUrls: string[];
   /** 제어 세션에 입력이 이만큼(분) 없으면 호스트가 끊는다. 0 = 끔(기본). */
   idleDisconnectMinutes: number;
+  /** 공유기에 포트를 열어 달라고 요청(UPnP · NAT-PMP · PCP) — 대칭형 NAT 뒤 상대와도 직결되게. 기본 끔. */
+  portMapping: boolean;
 }
 
-/** `remote_host_config_set` — 준 필드만 바꾼다. 켜기 · 릴레이 변경 · 유휴 끊김을 늘리거나 끄기는 권한을 올리는 변경(§5.7)이라 `BUSY` 로 거절될 수 있다. */
+/** `remote_host_config_set` — 준 필드만 바꾼다. 켜기 · 릴레이 변경 · 포트 매핑 켜기 · 유휴 끊김을 늘리거나 끄기는 권한을 올리는 변경(§5.7)이라 `BUSY` 로 거절될 수 있다. */
 export interface RemoteHostConfigPatch {
   enabled?: boolean;
   relayUrls?: string[];
   idleDisconnectMinutes?: number;
+  portMapping?: boolean;
 }
 
 /** `remote_host_address` — 호스트 키나 릴레이 URL 이 아직 없으면 둘 다 null. */
@@ -4636,4 +4639,5 @@ export type RemoteAuditEntry = { atMs: number } & (
   | { kind: "hostEnabled" }
   | { kind: "hostDisabled" }
   | { kind: "relayChanged"; relayUrls: string[] }
+  | { kind: "portMappingChanged"; enabled: boolean }
 );

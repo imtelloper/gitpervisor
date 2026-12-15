@@ -99,6 +99,7 @@ mod tests {
                 control_granted_before: false,
             }],
             idle_disconnect_minutes: 15,
+            port_mapping: false,
         };
         store.save_config(&config).unwrap();
         assert_eq!(store.load_config().unwrap(), config);
@@ -134,7 +135,7 @@ mod tests {
         }
         // 빠진 필드는 기본값이다(옛 파일 · 서비스 모드가 나중에 더할 필드와 함께 읽힌다)
         std::fs::write(dir.join(HOST_CONFIG_FILE_NAME), r#"{"enabled":true,"futureField":1}"#).unwrap();
-        assert_eq!(store.load_config().unwrap(), HostConfigFile { enabled: true, relay_urls: vec![], peers: vec![], idle_disconnect_minutes: 0 });
+        assert_eq!(store.load_config().unwrap(), HostConfigFile { enabled: true, relay_urls: vec![], peers: vec![], idle_disconnect_minutes: 0, port_mapping: false });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

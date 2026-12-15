@@ -365,7 +365,7 @@ impl HostRuntime {
                 return;
             }
         };
-        match bind_remote_endpoint(secret_key, relay_map, true, trust).await {
+        match bind_remote_endpoint(secret_key, relay_map, true, self.policy.config().port_mapping, trust).await {
             Ok(endpoint) => {
                 self.endpoint = Some(endpoint);
                 self.endpoint_opened_at = Some(Instant::now());
@@ -649,7 +649,7 @@ impl HostRuntime {
         let now_ms = epoch_ms_now();
         match request {
             HostControlRequest::Status => Ok(HostControlReply::Status { status: self.status_now() }),
-            HostControlRequest::ConfigGet => Ok(HostControlReply::Config { config: RemoteHostConfig { relay_urls: self.policy.config().relay_urls.clone(), idle_disconnect_minutes: self.policy.config().idle_disconnect_minutes } }),
+            HostControlRequest::ConfigGet => Ok(HostControlReply::Config { config: RemoteHostConfig { relay_urls: self.policy.config().relay_urls.clone(), idle_disconnect_minutes: self.policy.config().idle_disconnect_minutes, port_mapping: self.policy.config().port_mapping } }),
             HostControlRequest::Address => Ok(HostControlReply::Address { address: self.host_address() }),
             HostControlRequest::Peers => Ok(HostControlReply::Peers { peers: self.policy.peers() }),
             HostControlRequest::AuditTail { limit } => match self.audit.tail(limit as usize, now_ms) {
@@ -973,7 +973,7 @@ mod tests {
     async fn runtime_with_one_peer(label: &str) -> (HostRuntime, PathBuf, impl Sized) {
         let dir = scratch_state_dir(label);
         let peer = RemoteHostPeer { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None, auto_approve: false, logon_access: false };
-        HostStateDir::new(dir.clone()).save_config(&HostConfigFile { enabled: false, relay_urls: vec![], peers: vec![HostPeerRecord { peer, control_granted_before: false }], idle_disconnect_minutes: 0 }).unwrap();
+        HostStateDir::new(dir.clone()).save_config(&HostConfigFile { enabled: false, relay_urls: vec![], peers: vec![HostPeerRecord { peer, control_granted_before: false }], idle_disconnect_minutes: 0, port_mapping: false }).unwrap();
         let (mut gui_to_net, net_reader) = tokio::io::duplex(64 * 1024);
         let (net_writer, mut net_to_gui) = tokio::io::duplex(64 * 1024);
         let (gui_link, gui_side) = tokio::join!(open_host_gui_link(net_reader, net_writer, "test"), crate::remote_frame_io::open_local_link(&mut net_to_gui, &mut gui_to_net, "test"));
@@ -1065,7 +1065,7 @@ mod tests {
         service_side.unwrap();
         let (link, service_messages) = opened.unwrap();
         let peer = RemoteHostPeer { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, added_at_ms: 1, last_connected_at_ms: None, auto_approve: true, logon_access: true };
-        let config = HostConfigFile { enabled: true, relay_urls: vec![], peers: vec![HostPeerRecord { peer, control_granted_before: true }], idle_disconnect_minutes: 0 };
+        let config = HostConfigFile { enabled: true, relay_urls: vec![], peers: vec![HostPeerRecord { peer, control_granted_before: true }], idle_disconnect_minutes: 0, port_mapping: false };
         let setup = HostRuntimeSetup {
             app_version: "test".into(),
             agent_launcher: Arc::new(|| Box::pin(std::future::ready(Err(std::io::Error::other("no agent in this test"))))),

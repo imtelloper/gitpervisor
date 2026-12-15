@@ -552,7 +552,7 @@ async fn run_viewer_session(
     }
     let relay_map = relay_map_from_urls(&address.relay_urls).map_err(|url| ViewerSetupFailure(format!("relay URL {url} is not usable")))?;
     // 접속마다 엔드포인트를 새로 만든다(§4.5): 이 세션의 릴레이 맵이 "그 호스트의 릴레이"가 되고, 세션 티켓이 다음 접속으로 넘어가지 않는다
-    let endpoint = bind_remote_endpoint(secret_key, relay_map, false, options.relay_trust).await.map_err(|e| ViewerSetupFailure(format!("endpoint could not be bound: {e}")))?;
+    let endpoint = bind_remote_endpoint(secret_key, relay_map, false, false, options.relay_trust).await.map_err(|e| ViewerSetupFailure(format!("endpoint could not be bound: {e}")))?;
     conn_log.stage("bind", "");
     let reason = viewer_connect_and_run(&endpoint, host_addr, &start, gui_messages, sink, conn_log).await;
     conn_log.stage("end", &format!("reason={}", conn_log_value(&reason)));

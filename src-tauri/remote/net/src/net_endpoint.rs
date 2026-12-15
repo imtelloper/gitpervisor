@@ -1,6 +1,7 @@
 //! iroh 엔드포인트와 기기 키 — 호스트·뷰어 두 모드가 같이 쓰는 것(설계서 §4.2, §4.3).
 //!
-//! 구성은 양쪽 모두 `presets::Minimal`(주소 조회 없음) + `RelayMode::Custom` 이고 portmapper 는 피처째 빠져 있다.
+//! 구성은 양쪽 모두 `presets::Minimal`(주소 조회 없음) + `RelayMode::Custom` 이다. portmapper(UPnP · NAT-PMP · PCP)는 호스트 설정
+//! `port_mapping` 이 켜졌을 때만 쓴다 — iroh 기본값은 켬이라 끌 때도 반드시 명시한다.
 //! 0-RTT 는 쓰지 않는다(M0 N6): 세션 티켓을 저장하지 않고(`max_tls_tickets(0)`), 뷰어는 `connect()` 만, 호스트는
 //! `incoming` 의 핸드셰이크 완료만 기다린다 — iroh 에는 TLS 수준에서 early data 를 끄는 공개 API 가 없다.
 
@@ -16,7 +17,7 @@ use std::time::Duration;
 use gpv_remote_core::host_address::{decode_endpoint_id, encode_endpoint_id};
 use gpv_remote_core::wire::{RemoteConnectionPath, REMOTE_ALPN};
 use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
-use iroh::endpoint::{presets, BindError, Connection, QuicTransportConfig, VarInt};
+use iroh::endpoint::{presets, BindError, Connection, PortmapperConfig, QuicTransportConfig, VarInt};
 use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey};
 
 /// 릴레이가 불통이면 `Endpoint::close()` 가 17초 걸렸다(M0 W2, 평소 0~1ms) — 이 기한 뒤에는 drop 으로 넘어간다.
@@ -158,7 +159,9 @@ impl Resolver for RelayNamePrivateAddressGuard {
 
 const VIEWER_INITIAL_RTT: std::time::Duration = std::time::Duration::from_millis(100);
 
-pub async fn bind_remote_endpoint(secret_key: SecretKey, relay_map: RelayMap, accepts_sessions: bool, trust: RelayCertificateTrust) -> Result<Endpoint, BindError> {
+/// `port_mapping`: 공유기에 바깥 포트를 열어 달라고 요청한다. 매핑된 공인 주소는 직접 연결 후보로 상대에게 간다 — 상대가 대칭형 NAT
+/// 뒤여도 이 주소로는 직결이 선다. 대가는 UPnP 탐색(SSDP 멀티캐스트)이 macOS 등에서 방화벽 질문을 띄울 수 있다는 것.
+pub async fn bind_remote_endpoint(secret_key: SecretKey, relay_map: RelayMap, accepts_sessions: bool, port_mapping: bool, trust: RelayCertificateTrust) -> Result<Endpoint, BindError> {
     // 상대가 열 수 있는 스트림을 이 역할이 실제로 받는 만큼만 준다(릴레이의 QAD 연결은 iroh 가 따로 구성한다)
     let (bidi_streams, uni_streams) = if accepts_sessions { (HOST_ACCEPTS_CONTROL_STREAMS_MAX, 0) } else { (0, VIEWER_ACCEPTS_VIDEO_STREAMS_MAX) };
     let mut transport = QuicTransportConfig::builder().max_concurrent_bidi_streams(VarInt::from_u32(bidi_streams)).max_concurrent_uni_streams(VarInt::from_u32(uni_streams));
@@ -175,7 +178,8 @@ pub async fn bind_remote_endpoint(secret_key: SecretKey, relay_map: RelayMap, ac
         .relay_mode(RelayMode::Custom(relay_map))
         .max_tls_tickets(0)
         .transport_config(transport)
-        .dns_resolver(DnsResolver::custom(relay_names));
+        .dns_resolver(DnsResolver::custom(relay_names))
+        .portmapper_config(if port_mapping { PortmapperConfig::default() } else { PortmapperConfig::Disabled });
     if accepts_sessions {
         builder = builder.alpns(vec![REMOTE_ALPN.to_vec()]);
     }
@@ -223,7 +227,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_endpoint_does_not_use_a_relay_name_that_resolves_to_this_machine() {
-        let endpoint = bind_remote_endpoint(SecretKey::generate(), RelayMode::custom(Vec::<RelayUrl>::new()).relay_map(), false, RelayCertificateTrust::WebPki).await.unwrap();
+        let endpoint = bind_remote_endpoint(SecretKey::generate(), RelayMode::custom(Vec::<RelayUrl>::new()).relay_map(), false, false, RelayCertificateTrust::WebPki).await.unwrap();
         // iroh 가 릴레이 이름을 풀 때 쓰는 바로 그 리졸버에 묻는다
         let resolved = endpoint.dns_resolver().unwrap().lookup_ipv4_ipv6("localhost", Duration::from_secs(5)).await.map(|found| found.collect::<Vec<_>>());
         close_remote_endpoint(endpoint).await;

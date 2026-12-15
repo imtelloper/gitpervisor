@@ -255,7 +255,7 @@ impl HostGui {
     }
 
     async fn enable_and_wait_until_listening(&mut self) -> String {
-        assert_eq!(self.request(HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None } }).await, Ok(HostControlReply::Done));
+        assert_eq!(self.request(HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(true), relay_urls: None } }).await, Ok(HostControlReply::Done));
         within("the host to reach its relay", async {
             while !self.status().await.listening {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -388,7 +388,7 @@ fn host_addr_on_relay(host_address: &str, relay: &TestRelay) -> iroh::EndpointAd
 
 /// 제품의 뷰어 net 을 거치지 않는 맨 엔드포인트(구성은 뷰어와 같다) — 규약대로 굴지 않는 상대의 자리.
 async fn bare_viewer_endpoint(key_file: &Path, relay: &TestRelay) -> iroh::Endpoint {
-    bind_remote_endpoint(load_or_create_secret_key_file(key_file).unwrap(), relay.relay_map.clone(), false, RelayCertificateTrust::AnyCertificate).await.unwrap()
+    bind_remote_endpoint(load_or_create_secret_key_file(key_file).unwrap(), relay.relay_map.clone(), false, false, RelayCertificateTrust::AnyCertificate).await.unwrap()
 }
 
 /// 기한 안에 끝나지 않으면 true — 상대가 그 스트림을 열 한도를 주지 않았다.
@@ -530,7 +530,7 @@ async fn a_disabled_host_opens_nothing_but_still_answers_its_gui() {
     assert!(allowlist.starts_with("access.allowlist = [\"") && allowlist.matches('"').count() == 4, "{allowlist}");
 
     // 끄면 상태가 내려가고, 다시 떠도 꺼진 채다(정본은 host.json)
-    assert_eq!(host.request(HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } }).await, Ok(HostControlReply::Done));
+    assert_eq!(host.request(HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(false), relay_urls: None } }).await, Ok(HostControlReply::Done));
     let status = host.status().await;
     assert_eq!((status.enabled, status.listening), (false, false));
     assert_eq!(host.audit().await[..3], [RemoteAuditEvent::HostDisabled, RemoteAuditEvent::HostEnabled, RemoteAuditEvent::PeerAdded { name: "desk".into(), viewer_id, allow_control: true }]);
@@ -569,7 +569,7 @@ async fn an_approved_control_session_carries_video_out_and_input_in() {
     // 세션 중에는 권한을 올리는 변경이 잠긴다. 내리는 변경은 된다
     let other_viewer = viewer_id_of_key_file(&paired.dir.0.join("other-viewer.key"));
     assert_eq!(paired.host.request(peer_add(&other_viewer, "laptop", true)).await.unwrap_err().code, HostControlFailureCode::Busy);
-    let relay_change = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec!["https://other-relay.example.com".into()]) } };
+    let relay_change = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: Some(vec!["https://other-relay.example.com".into()]) } };
     assert_eq!(paired.host.request(relay_change).await.unwrap_err().code, HostControlFailureCode::Busy);
     let rename = HostControlRequest::PeerUpdate { viewer_id: paired.viewer_id.clone(), name: "desk (study)".into(), allow_control: true, auto_approve: false, logon_access: None };
     assert!(matches!(paired.host.request(rename).await, Ok(HostControlReply::Peer { peer }) if peer.name == "desk (study)" && peer.last_connected_at_ms.is_some()));
@@ -733,7 +733,7 @@ async fn a_device_that_is_not_paired_is_refused_before_any_application_byte() {
 
     // QUIC 수준에서도 본다: 연결이 서지 않으므로 제어 스트림을 열 연결이 없다 — 앱 데이터는 0바이트다
     let stranger_key = load_or_create_secret_key_file(&stranger_key_file).unwrap();
-    let endpoint = gpv_remote_net::net_endpoint::bind_remote_endpoint(stranger_key, paired.relay.relay_map.clone(), false, RelayCertificateTrust::AnyCertificate).await.unwrap();
+    let endpoint = gpv_remote_net::net_endpoint::bind_remote_endpoint(stranger_key, paired.relay.relay_map.clone(), false, false, RelayCertificateTrust::AnyCertificate).await.unwrap();
     let host_id = iroh::EndpointId::from_bytes(&gpv_remote_core::host_address::decode_host_address(&paired.host_address).unwrap().endpoint_id).unwrap();
     let refused = within("the host to refuse", endpoint.connect(iroh::EndpointAddr::new(host_id).with_relay_url(paired.relay.url.clone()), gpv_remote_core::wire::REMOTE_ALPN)).await;
     let error = refused.err().expect("미등록 키의 접속이 성립했다").to_string();
@@ -776,7 +776,7 @@ async fn turning_the_host_off_ends_the_session() {
     let (mut viewer, mut agent, _session) = paired.session(RemotePermission::View, RemoteApprovalDecision::View).await;
 
     // 끄기 요청은 세션 정리가 끝난 뒤에 답한다 — 그동안 도우미는 제 할 일을 한다
-    let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } };
+    let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(false), relay_urls: None } };
     let (turned_off, ()) = tokio::join!(paired.host.request(turn_off), agent.finish_session(RemoteSessionEndReason::HostDisabled));
     assert_eq!(turned_off, Ok(HostControlReply::Done));
     assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostDisabled });
@@ -794,7 +794,7 @@ async fn turning_the_host_off_ends_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handover_reconnect_reaches_a_host_that_comes_up_late_within_seconds() {
     let mut paired = PairedHost::start("handover-late", true).await;
-    let set_enabled = |enabled| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(enabled), relay_urls: None } };
+    let set_enabled = |enabled| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(enabled), relay_urls: None } };
     assert_eq!(paired.host.request(set_enabled(false)).await, Ok(HostControlReply::Done));
 
     let mut viewer = ViewerGui::connect_handover(&paired.viewer_key_file, &paired.host_address, RemotePermission::View, true).await;
@@ -841,7 +841,7 @@ async fn turning_the_host_off_leaves_no_udp_socket_behind() {
 
     let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
     assert!(udp_sockets_of_this_process() > while_listening, "뷰어 엔드포인트의 소켓이 더해져야 한다");
-    let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None } };
+    let turn_off = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(false), relay_urls: None } };
     let (turned_off, ()) = tokio::join!(paired.host.request(turn_off), agent.finish_session(RemoteSessionEndReason::HostDisabled));
     assert_eq!(turned_off, Ok(HostControlReply::Done));
     assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostDisabled });
@@ -1246,7 +1246,7 @@ async fn each_side_lets_the_other_open_only_the_streams_a_session_uses() {
     let relay = TestRelay::start().await;
     let host_key = load_or_create_secret_key_file(&dir.0.join(HOST_KEY_FILE_NAME)).unwrap();
     let host_addr = iroh::EndpointAddr::new(host_key.public()).with_relay_url(relay.url.clone());
-    let host = bind_remote_endpoint(host_key, relay.relay_map.clone(), true, RelayCertificateTrust::AnyCertificate).await.unwrap();
+    let host = bind_remote_endpoint(host_key, relay.relay_map.clone(), true, false, RelayCertificateTrust::AnyCertificate).await.unwrap();
     let viewer = bare_viewer_endpoint(&dir.0.join("remote-viewer.key"), &relay).await;
     let accept = async { host.accept().await.expect("the host endpoint is open").await.expect("the handshake completes") };
     let (on_host, on_viewer) = within("the two endpoints to connect", async { tokio::join!(accept, viewer.connect(host_addr, REMOTE_ALPN)) }).await;

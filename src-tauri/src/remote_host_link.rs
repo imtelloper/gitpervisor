@@ -711,7 +711,7 @@ fn host_reply_before_first_enable(request: &HostControlRequest) -> Option<HostCo
                 error: None,
             },
         }),
-        HostControlRequest::ConfigGet => Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect(), idle_disconnect_minutes: 0 } }),
+        HostControlRequest::ConfigGet => Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect(), idle_disconnect_minutes: 0, port_mapping: false } }),
         HostControlRequest::Address => Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } }),
         HostControlRequest::Peers => Some(HostControlReply::Peers { peers: Vec::new() }),
         HostControlRequest::AuditTail { .. } => Some(HostControlReply::Audit { entries: Vec::new() }),
@@ -1193,7 +1193,7 @@ mod tests {
         assert_eq!(status.relay, RemoteRelayState::NotConfigured);
         assert_eq!((status.session, status.pending_approval, status.error), (None, None, None));
         // 응답 변형이 요청과 맞아야 커맨드가 받는다
-        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect(), idle_disconnect_minutes: 0 } }));
+        assert_eq!(host_reply_before_first_enable(&HostControlRequest::ConfigGet), Some(HostControlReply::Config { config: RemoteHostConfig { relay_urls: DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect(), idle_disconnect_minutes: 0, port_mapping: false } }));
         assert_eq!(
             host_reply_before_first_enable(&HostControlRequest::Address),
             Some(HostControlReply::Address { address: RemoteHostAddress { address: None, allowlist_line: None } })
@@ -1204,7 +1204,7 @@ mod tests {
         // 바꾸는 요청은 여기서 답하지 않는다 — net 이 받아 host.json 에 남겨야 한다
         let viewer_id = || "gpv-rv1:AA".to_string();
         for change in [
-            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None } },
+            HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(true), relay_urls: None } },
             HostControlRequest::PeerAdd { viewer_id: viewer_id(), name: "desk".into(), allow_control: true },
             HostControlRequest::PeerUpdate { viewer_id: viewer_id(), name: "desk".into(), allow_control: false, auto_approve: false, logon_access: None },
             HostControlRequest::PeerRemove { viewer_id: viewer_id() },
@@ -1219,7 +1219,7 @@ mod tests {
 
     #[test]
     fn turning_reception_off_is_written_to_host_json_when_the_host_net_cannot_answer() {
-        let config_set = |enabled, relay_urls| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled, relay_urls } };
+        let config_set = |enabled, relay_urls| HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled, relay_urls } };
         assert!(request_only_turns_reception_off(&config_set(Some(false), None)));
         // 켜기 · 릴레이 변경이 섞인 요청은 올리는 변경이다 — net 없이 GUI 가 대신 쓰지 않는다
         for elevating in [config_set(Some(true), None), config_set(None, Some(vec![])), config_set(Some(false), Some(vec![])), HostControlRequest::Status] {

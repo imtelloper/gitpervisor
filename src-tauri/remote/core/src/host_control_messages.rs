@@ -129,6 +129,9 @@ pub struct RemoteHostConfig {
     /// 제어 세션에 입력이 이만큼(분) 없으면 끊는다. 0 = 끔(기본). 옛 net 의 응답에는 없다 — 끔이다.
     #[serde(default)]
     pub idle_disconnect_minutes: u32,
+    /// 옛 net 의 응답에는 없다 — 끔이다.
+    #[serde(default)]
+    pub port_mapping: bool,
 }
 
 /// 빠진 필드(None)는 "바꾸지 않음"이다. `relay_urls: Some(vec![])` 는 "릴레이를 지움".
@@ -142,6 +145,9 @@ pub struct RemoteHostConfigPatch {
     /// 늘리거나 끄는 것(0)은 권한을 올리는 변경이라 세션 잠금(§5.7 ①)에 걸린다. 줄이거나 처음 켜는 것은 언제나 된다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_disconnect_minutes: Option<u32>,
+    /// 켜기는 권한을 올리는 변경이라 세션 잠금(§5.7 ①)에 걸린다 — 라우터에 바깥으로 열린 포트가 생긴다. 끄기는 언제나 된다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_mapping: Option<bool>,
 }
 
 /// 유휴 끊김 시간의 상한(하루). 이보다 큰 값은 저장할 때 이 값으로 줄인다.
@@ -236,6 +242,7 @@ pub enum RemoteAuditEvent {
     HostEnabled,
     HostDisabled,
     RelayChanged { relay_urls: Vec<String> },
+    PortMappingChanged { enabled: bool },
 }
 
 /// §9.2 의 `remote_host_*` 커맨드와 1:1 이다(M1 몫).
@@ -433,7 +440,7 @@ mod tests {
         let old_peer: RemoteHostPeer = serde_json::from_str(r#"{"viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#).unwrap();
         assert_eq!(old_peer, desk_peer());
         assert_eq!(json_of(&RemoteHostAddress { address: None, allowlist_line: None }), r#"{"address":null,"allowlistLine":null}"#);
-        assert_eq!(json_of(&RemoteHostConfig { relay_urls: vec!["https://relay.example".into()], idle_disconnect_minutes: 15 }), r#"{"relayUrls":["https://relay.example"],"idleDisconnectMinutes":15}"#);
+        assert_eq!(json_of(&RemoteHostConfig { relay_urls: vec!["https://relay.example".into()], idle_disconnect_minutes: 15, port_mapping: true }), r#"{"relayUrls":["https://relay.example"],"idleDisconnectMinutes":15,"portMapping":true}"#);
         assert_eq!(json_of(&[RemoteApprovalDecision::View, RemoteApprovalDecision::Control, RemoteApprovalDecision::Reject]), r#"["view","control","reject"]"#);
         assert_eq!(
             json_of(&[RemoteRelayState::NotConfigured, RemoteRelayState::Connecting, RemoteRelayState::Connected, RemoteRelayState::Failed]),
@@ -514,18 +521,18 @@ mod tests {
 
     #[test]
     fn config_patch_fields_left_out_mean_unchanged() {
-        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>("{}").unwrap(), RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: None });
-        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>(r#"{"enabled":false}"#).unwrap(), RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(false), relay_urls: None });
+        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>("{}").unwrap(), RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: None });
+        assert_eq!(serde_json::from_str::<RemoteHostConfigPatch>(r#"{"enabled":false}"#).unwrap(), RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(false), relay_urls: None });
         // 빈 목록은 "바꾸지 않음"이 아니라 "지움"이다
         let clear_relays: RemoteHostConfigPatch = serde_json::from_str(r#"{"relayUrls":[]}"#).unwrap();
-        assert_eq!(clear_relays, RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) });
+        assert_eq!(clear_relays, RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: Some(vec![]) });
         assert_eq!(json_of(&clear_relays), r#"{"relayUrls":[]}"#);
         assert_eq!(json_of(&RemoteHostConfigPatch::default()), "{}");
         // 유휴 끊김 — 0 은 "바꾸지 않음"이 아니라 "끔"이다
         let idle_off: RemoteHostConfigPatch = serde_json::from_str(r#"{"idleDisconnectMinutes":0}"#).unwrap();
         assert_eq!(idle_off, RemoteHostConfigPatch { idle_disconnect_minutes: Some(0), ..RemoteHostConfigPatch::default() });
         // 이 필드 전의 net 이 돌려준 설정은 끔으로 읽는다
-        assert_eq!(serde_json::from_str::<RemoteHostConfig>(r#"{"relayUrls":[]}"#).unwrap(), RemoteHostConfig { relay_urls: vec![], idle_disconnect_minutes: 0 });
+        assert_eq!(serde_json::from_str::<RemoteHostConfig>(r#"{"relayUrls":[]}"#).unwrap(), RemoteHostConfig { relay_urls: vec![], idle_disconnect_minutes: 0, port_mapping: false });
     }
 
     #[test]
@@ -533,7 +540,7 @@ mod tests {
         let requests = [
             (HostControlRequest::Status, "Status"),
             (HostControlRequest::ConfigGet, "ConfigGet"),
-            (HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None } }, "ConfigSet"),
+            (HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: Some(true), relay_urls: None } }, "ConfigSet"),
             (HostControlRequest::Address, "Address"),
             (HostControlRequest::Peers, "Peers"),
             (HostControlRequest::PeerAdd { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true }, "PeerAdd"),
@@ -566,7 +573,7 @@ mod tests {
         // 로그온 접속을 건드리지 않는 수정(None)은 그 키를 싣지 않는다 — 이 필드 전의 net 이 읽는 모양 그대로다
         let keep = GuiToHostNetMessage { id: 9, request: HostControlRequest::PeerUpdate { viewer_id: "gpv-rv1:AA".into(), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: None } };
         assert_eq!(json_of(&keep), r#"{"id":9,"request":{"type":"PeerUpdate","viewerId":"gpv-rv1:AA","name":"desk","allowControl":true,"autoApprove":true}}"#);
-        let patch = GuiToHostNetMessage { id: 10, request: HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: None, relay_urls: Some(vec![]) } } };
+        let patch = GuiToHostNetMessage { id: 10, request: HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, port_mapping: None, enabled: None, relay_urls: Some(vec![]) } } };
         assert_eq!(json_of(&patch), r#"{"id":10,"request":{"type":"ConfigSet","patch":{"relayUrls":[]}}}"#);
     }
 

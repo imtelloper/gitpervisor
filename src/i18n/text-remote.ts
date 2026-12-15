@@ -242,6 +242,8 @@ function koAuditLine(entry: RemoteAuditEntry): string {
       return entry.relayUrls.length > 0
         ? `릴레이 URL 변경: ${entry.relayUrls.join(" ")}`
         : "릴레이 URL 지움";
+    case "portMappingChanged":
+      return entry.enabled ? "공유기 포트 열기 요청 켬" : "공유기 포트 열기 요청 끔";
     default: {
       const never: never = entry;
       return String(never);
@@ -282,6 +284,8 @@ function enAuditLine(entry: RemoteAuditEntry): string {
       return entry.relayUrls.length > 0
         ? `Relay URL changed: ${entry.relayUrls.join(" ")}`
         : "Relay URL cleared";
+    case "portMappingChanged":
+      return entry.enabled ? "Router port opening turned on" : "Router port opening turned off";
     default: {
       const never: never = entry;
       return String(never);
@@ -715,6 +719,10 @@ const ko = {
     idleHint:
       "제어 세션에 키보드 · 마우스 입력이 이만큼 없으면 이 PC가 연결을 끊습니다. 0 = 끄기. 보기 전용 세션은 끊지 않습니다. 원격 세션 중이거나 제어 세션이 끝난 뒤 10분 동안은 늘리거나 끌 수 없습니다(줄이기는 언제나 됩니다).",
     idleInvalid: (max: number) => `0~${max} 사이의 정수를 넣으세요`,
+    portMapping: "공유기에 포트 열기 요청(UPnP · NAT-PMP · PCP)",
+    portMappingOn: "요청하기",
+    portMappingHint:
+      "상대 PC가 깐깐한 공유기(대칭형 NAT) 뒤에 있어도 직접 연결되도록, 이 PC의 공유기에 바깥 포트를 열어 달라고 요청합니다. 공유기가 이 기능을 지원해야 하고, 통신사 공유기가 한 겹 더 있는 망(CGNAT)에서는 효과가 없습니다. 페어링하지 않은 기기는 열린 포트로 들어와도 연결 전에 버려집니다. 원격 세션 중이거나 제어 세션이 끝난 뒤 10분 동안은 켤 수 없습니다(끄기는 언제나 됩니다).",
     addressLabel: "이 PC의 호스트 주소",
     addressHint: "이 PC에 접속할 기기의 원격 패널에 붙여 넣는 값입니다. 비밀이 아닙니다.",
     addressMissing: "릴레이 URL을 넣고 받기를 켜면 만들어집니다",
@@ -1049,6 +1057,10 @@ export const remoteText = defineText(ko, {
       idleHint:
         "This PC ends a control session after this many minutes without keyboard or mouse input. 0 = off. View-only sessions are never ended. During a remote session, and for 10 minutes after a control session ends, it can only be lowered, not raised or turned off.",
       idleInvalid: (max) => `Enter a whole number from 0 to ${max}`,
+      portMapping: "Ask the router to open a port (UPnP · NAT-PMP · PCP)",
+      portMappingOn: "Ask",
+      portMappingHint:
+        "Asks this PC's router to open an outside port so devices behind strict routers (symmetric NAT) can still connect directly. The router must support it, and it has no effect behind carrier-grade NAT (CGNAT). Unregistered devices reaching the open port are dropped before connecting. During a remote session, and for 10 minutes after a control session ends, it can only be turned off, not on.",
       addressLabel: "This PC's host address",
       addressHint: "Paste this into the Remote panel of the device that will connect to this PC. It is not a secret.",
       addressMissing: "Created once you set a relay URL and turn on receiving",

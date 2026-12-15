@@ -12,8 +12,8 @@ local-test-relay = ["gpv-remote-core/dev-relay-urls", "iroh/test-utils"]
 
 [dependencies]
 gpv-remote-core = { path = "../core" }
-# M0 B1 이 잰 구성 그대로: portmapper·metrics 가 빠지고 aws-lc 없이 ring 만 쓴다.
-iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
+# M0 B1 이 잰 구성에 portmapper 만 더했다(호스트 설정 `port_mapping` 이 켤 때만 동작 — 대칭형 NAT 직결용). metrics 는 빠지고 aws-lc 없이 ring 만.
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "portmapper"] }
 # net = 로그온 모드가 서비스가 만든 이름 있는 파이프에 클라이언트로 붙는다(remote-logon-screen §4.1 ②).
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "io-std", "sync", "process", "fs", "net"] }
 serde = { version = "1", features = ["derive"] }

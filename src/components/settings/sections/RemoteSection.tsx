@@ -120,6 +120,11 @@ export function RemoteSection() {
       setRelayDraft(null);
       await reloadHostSide();
     });
+  const setPortMapping = (portMapping: boolean) =>
+    void hostAction.run(async () => {
+      await ipc.remoteHostConfigSet({ portMapping });
+      await reloadHostSide();
+    });
   const applyIdleMinutes = (idleDisconnectMinutes: number) =>
     void hostAction.run(async () => {
       await ipc.remoteHostConfigSet({ idleDisconnectMinutes });
@@ -274,6 +279,19 @@ export function RemoteSection() {
                 {idleMinutes === null && (
                   <div className="mt-1 text-[11px] text-warn">{t.idleInvalid(REMOTE_IDLE_DISCONNECT_MINUTES_MAX)}</div>
                 )}
+              </Field>
+              <Field label={t.portMapping} hint={t.portMappingHint}>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-gpv="remote-port-mapping"
+                    checked={c.portMapping}
+                    disabled={hostAction.busy}
+                    onChange={(e) => setPortMapping(e.target.checked)}
+                    className="accent-accent"
+                  />
+                  <span>{t.portMappingOn}</span>
+                </label>
               </Field>
             </>
           );

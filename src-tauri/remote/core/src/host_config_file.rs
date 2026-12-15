@@ -28,6 +28,9 @@ pub struct HostConfigFile {
     /// 제어 세션 유휴 끊김(분, 0 = 끔). 이 필드 전의 파일은 끔으로 읽는다.
     #[serde(default)]
     pub idle_disconnect_minutes: u32,
+    /// 공유기에 UDP 포트를 열어 달라고 요청한다(UPnP · NAT-PMP · PCP). 기본 끔 — 사용자 모르게 라우터 설정을 바꾸지 않는다(설계서 §13-Q11).
+    #[serde(default)]
+    pub port_mapping: bool,
 }
 
 impl HostConfigFile {
@@ -56,12 +59,14 @@ mod tests {
                 control_granted_before: false,
             }],
             idle_disconnect_minutes: 15,
+            port_mapping: true,
         };
         let json: serde_json::Value = serde_json::to_value(&config).unwrap();
         assert_eq!(json["peers"][0]["name"], "desk");
         assert_eq!(json["peers"][0]["controlGrantedBefore"], false);
         assert_eq!(json["relayUrls"][0], "https://relay.example.com");
         assert_eq!(json["idleDisconnectMinutes"], 15);
+        assert_eq!(json["portMapping"], true);
         assert_eq!(serde_json::from_value::<HostConfigFile>(json).unwrap(), config);
         assert_eq!(config.peer_index_of_key(&key), Some(0));
         assert_eq!(config.peer_index_of_key(&[8u8; ENDPOINT_ID_BYTES]), None);
