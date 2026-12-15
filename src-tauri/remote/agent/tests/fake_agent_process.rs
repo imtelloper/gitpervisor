@@ -39,6 +39,8 @@ fn main() {
         Some("--stand-in-net") => stand_in_net(Path::new(&args[1])),
         _ => {}
     }
+    // 시험 무늬 캡쳐 자식은 Cisco OpenH264 로 인코딩한다 — 이 프로세스가 둔 `GPV_OPENH264_LIB` 를 도우미 · 캡쳐 자식이 물려받는다
+    gpv_remote_agent::cisco_openh264_library_for_tests();
     the_token_check_mode_answers_with_its_exit_code_and_nothing_else();
     the_real_backend_lists_displays_without_capturing_or_locking();
     a_capture_child_without_a_first_frame_is_killed_at_the_deadline();

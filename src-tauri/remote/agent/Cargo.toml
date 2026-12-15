@@ -15,10 +15,11 @@ fake-agent = []
 [dependencies]
 gpv-remote-core = { path = "../core" }
 serde_json = "1"
-# `--capture` 모드의 소프트웨어 H.264 인코더(DOCS/remote-native-capture-design.md §3 · §5). 기본 피처 `source` 는 C 소스를 빌드해
-# 정적 링크한다 — 빌드 때도 실행 때도 아무것도 받지 않는다. x86 · x86_64 는 NASM 이 PATH 에 없으면 조용히 C 로만 빌드돼 약 5배
-# 느려진다(§8) — `remote/bins/build.rs` 가 release 에서 막는다.
-openh264 = "0.9"
+# `--capture` 모드의 소프트웨어 H.264 인코더(DOCS/remote-native-capture-design.md §3 · §5). 소스 빌드(기본 피처 `source`)는 켜지
+# 않는다 — 소스에서 빌드한 H.264 인코더를 배포하면 특허 사용료가 우리에게 온다. Cisco 가 배포한 바이너리를 메인 앱이 실행 중에
+# Cisco 서버에서 받고(remote_openh264_codec.rs), 캡쳐 자식이 `libloading` 으로 해시를 본 뒤 로드한다(h264_openh264.rs).
+# 메인 크레이트의 `remote_agent_openh264_is_never_built_from_source` 가 이 줄을 지킨다.
+openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 # 제어 세션의 클립보드 텍스트 동기화(host_clipboard.rs, 설계서 §7.7) — Windows · X11 · macOS 가 같은 코드다. 메인 패키지가 이미 쓰는
 # 3.6 이라 Cargo.lock 에 새 크레이트가 생기지 않는다. 기본 피처(이미지 · Wayland 데이터 제어)는 끈다 — 텍스트만 다룬다.
 arboard = { version = "3", default-features = false }

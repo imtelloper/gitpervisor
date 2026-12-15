@@ -44,7 +44,7 @@ export const CATEGORIES: { id: SettingsCategory; icon: LucideIcon }[] = [
   { id: "ai", icon: Sparkles },
   { id: "update", icon: ArrowUpCircle },
   // 원격 데스크톱 노출은 remote-availability.ts 하나가 정한다.
-  // 보안 설정이 Settings(settings.json)에 없어서(설계 §9.4) SETTINGS_INDEX 에는 항목이 없다.
+  // 보안 설정은 Settings(settings.json)에 없어서(설계 §9.4) SETTINGS_INDEX 에는 Cisco OpenH264 받기 하나만 있다.
   ...(isRemoteFeatureVisible() ? [{ id: "remote" as const, icon: ScreenShare }] : []),
 ];
 
@@ -160,6 +160,8 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { category: "update", key: null, id: "appUpdate" },
   { category: "update", key: null, id: "autoUpdateCheck" },
   { category: "update", key: null, id: "thirdPartyNotices" },
+  // 원격 — 화면 보내기용 Cisco OpenH264 코덱 받기(remote_openh264_codec.rs)
+  { category: "remote", key: "remoteCiscoOpenh264" },
 ];
 
 /**

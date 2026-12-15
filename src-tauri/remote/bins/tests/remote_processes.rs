@@ -269,6 +269,8 @@ struct HostNetLaunch<'a> {
 
 impl HostNetUnderTest {
     fn start(launch: &HostNetLaunch) -> Self {
+        // 가짜 도우미의 시험 무늬도 Cisco OpenH264 로 인코딩한다 — 이 프로세스가 둔 `GPV_OPENH264_LIB` 를 net → 도우미 → 캡쳐 자식이 물려받는다
+        gpv_remote_agent::cisco_openh264_library_for_tests();
         let mut args = os_args(&[&"--host", &"--state-dir", &launch.state_dir, &"--agent-exe", &REMOTE_AGENT_EXE]);
         if let Some(log) = launch.fake_agent_log {
             args.extend(os_args(&[&"--dev-local-relay", &"--dev-fake-agent-log", &log]));
@@ -323,7 +325,7 @@ impl HostNetUnderTest {
 
     /// 수신을 켜고 릴레이에 붙을 때까지 기다린 뒤 호스트 주소 문자열을 받는다.
     fn enable_and_get_address(&mut self) -> String {
-        let enable = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None } };
+        let enable = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: None, port_mapping: None } };
         assert_eq!(self.request(enable), Ok(HostControlReply::Done));
         let give_up_at = Instant::now() + STEP_TIMEOUT;
         while !self.status().listening {
@@ -924,7 +926,7 @@ fn without_the_dev_flag_a_self_signed_relay_is_not_trusted() {
 
     // dev 플래그 없이 띄운 호스트에 그 릴레이를 설정한다
     let mut host = HostNetUnderTest::start(&HostNetLaunch { state_dir: &scratch.file("remote-host"), fake_agent_log: None });
-    let configure = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: Some(self_signed_relay_urls) } };
+    let configure = HostControlRequest::ConfigSet { patch: RemoteHostConfigPatch { idle_disconnect_minutes: None, enabled: Some(true), relay_urls: Some(self_signed_relay_urls), port_mapping: None } };
     assert_eq!(host.request(configure), Ok(HostControlReply::Done));
     let configured_at = Instant::now();
     let status = loop {

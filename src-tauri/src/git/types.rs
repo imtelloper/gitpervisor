@@ -380,6 +380,9 @@ pub struct Settings {
     /// 기본 꺼짐 — 켜면 읽기 도구 `search_sessions`(지난 Claude Code·Codex 대화 검색)가 목록에 나온다. 쓰기 토글과 독립이고
     /// 요청마다 읽는다(DOCS/session-search-design.md §9).
     pub mcp_session_search: bool,
+    /// 원격 받기에서 Cisco 가 배포한 OpenH264 바이너리를 Cisco 서버에서 받아 쓴다(remote_openh264_codec.rs) — 하드웨어 인코더가 없는
+    /// PC 와 Linux 의 화면 보내기. 기본 켬. 끄면 받지 않고 받아 둔 파일도 지운다(Cisco 배포 조건: 사용자가 끌 수 있어야 한다).
+    pub remote_cisco_openh264: bool,
 }
 
 impl Default for Settings {
@@ -444,6 +447,7 @@ impl Default for Settings {
             mcp_token: String::new(),
             mcp_allow_writes: false,
             mcp_session_search: false,
+            remote_cisco_openh264: true,
         }
     }
 }

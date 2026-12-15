@@ -1,8 +1,8 @@
 //! 캡쳐 자식의 인자 조립(설계서 §6.1·§6.2·§6.7). 순수 함수만 둔다 — 스폰은 `capture_supervisor` 가, 디스플레이 열거는
 //! `displays_windows` · `displays_x11` · `displays_macos` 가 한다.
 //!
-//! 후보는 가짜 모드의 시험 무늬(도우미 자신의 `--capture` — `native_capture`), Windows 의 `--capture` 둘(하드웨어 MFT ·
-//! OpenH264), Linux X11 · Wayland(PipeWire) · macOS 의 `--capture` OpenH264 하나씩이다. 다른 후보는 그 OS · 장치에서 잰 뒤에 더한다 — 추측으로 미리 써 두지 않는다.
+//! 후보는 가짜 모드의 시험 무늬(도우미 자신의 `--capture` — `native_capture`), Windows 의 `--capture` 셋(하드웨어 MFT ·
+//! Windows 에 든 소프트웨어 MFT · OpenH264), macOS 의 `--capture` 둘(VideoToolbox · OpenH264), Linux X11 · Wayland(PipeWire) 의 `--capture` OpenH264 하나씩이다. 다른 후보는 그 OS · 장치에서 잰 뒤에 더한다 — 추측으로 미리 써 두지 않는다.
 
 use crate::desktop_backend::ViewerCaptureBox;
 
@@ -157,13 +157,17 @@ pub(crate) struct WindowsCaptureSource {
 }
 
 /// 하드웨어 후보의 이름(`HostNotice { encoderFallback }.detail` 과 로그). `--encoder` 값(`mf-hw`)이 아니라 인코더의 이름이다 —
-/// 소프트웨어 후보는 `openh264` 그대로다.
+/// OpenH264 후보는 `openh264` 그대로다.
 #[cfg(windows)]
 const WINDOWS_HARDWARE_ENCODER_NAME: &str = "h264_mf";
+/// Windows 에 든 Microsoft 소프트웨어 H.264 MFT 후보의 이름(`--encoder mf-sw`).
+#[cfg(windows)]
+const WINDOWS_SOFTWARE_MF_ENCODER_NAME: &str = "h264_mf_sw";
 
-/// Windows 의 후보를 시도 순서대로(DOCS/remote-native-capture-design.md §3.1): 캡쳐 어댑터의 하드웨어 H.264 MFT → OpenH264. 둘 다 도우미
-/// 자신의 `--capture` 다. 어댑터 제조사로 거르지 않는다 — MFT 열거가 캡쳐 어댑터의 LUID 로 거르고, 없으면 자식이 곧바로 끝나
-/// (`CAPTURE_EXIT_ENCODER_OPEN_FAILED`) 감독 루프가 다음 후보로 간다.
+/// Windows 의 후보를 시도 순서대로(DOCS/remote-native-capture-design.md §3.1): 캡쳐 어댑터의 하드웨어 H.264 MFT → Windows 에 든
+/// 소프트웨어 H.264 MFT → OpenH264. 셋 다 도우미 자신의 `--capture` 다. 어댑터 제조사로 거르지 않는다 — MFT 열거가 캡쳐 어댑터의 LUID 로
+/// 거르고, 없으면 자식이 곧바로 끝나(`CAPTURE_EXIT_ENCODER_OPEN_FAILED`) 감독 루프가 다음 후보로 간다. 소프트웨어 MFT 는 받을 것이 없어
+/// (OpenH264 는 Cisco 바이너리를 받아야 한다) 특권 프로세스에서도 쓸 수 있고, 크기 · fps 는 OpenH264 와 같은 CPU 인코딩 값이다.
 #[cfg(windows)]
 pub(crate) fn windows_capture_child_specs_for_source(source: &WindowsCaptureSource, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<crate::capture_supervisor::CaptureChildSpec> {
     use crate::capture_supervisor::CaptureChildSpec;
@@ -173,10 +177,12 @@ pub(crate) fn windows_capture_child_specs_for_source(source: &WindowsCaptureSour
     let (width, height) = capture_frame_size(source.width, source.height, rung, viewer_box);
     let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false };
     let (width, height) = software_encoder_frame_size(source.width, source.height, rung, viewer_box);
-    let software = NativeCaptureArgs { encoder: NativeCaptureEncoder::OpenH264, width, height, fps: rung_capture.software_fps, ..hardware };
+    let software_mf = NativeCaptureArgs { encoder: NativeCaptureEncoder::MfSoftware, width, height, fps: rung_capture.software_fps, ..hardware };
+    let openh264 = NativeCaptureArgs { encoder: NativeCaptureEncoder::OpenH264, ..software_mf };
     vec![
         CaptureChildSpec { encoder_name: WINDOWS_HARDWARE_ENCODER_NAME, args: hardware.to_child_args() },
-        CaptureChildSpec { encoder_name: software.encoder.name(), args: software.to_child_args() },
+        CaptureChildSpec { encoder_name: WINDOWS_SOFTWARE_MF_ENCODER_NAME, args: software_mf.to_child_args() },
+        CaptureChildSpec { encoder_name: openh264.encoder.name(), args: openh264.to_child_args() },
     ]
 }
 
@@ -213,16 +219,26 @@ pub(crate) fn pipewire_capture_child_spec(
     crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args(), source_fd: Some(source_fd) }
 }
 
-/// macOS 디스플레이 하나를 도우미 자신의 `--capture` 로 잡아 OpenH264 로 낸다(capture_macos.rs). 크기는 픽셀이다(Retina 는 포인트의
-/// 두 배) — 소프트웨어 상자(2560×1440) 안으로 줄인다. VideoToolbox(하드웨어) 후보는 재서 더한다.
+/// macOS 의 VideoToolbox 후보 이름(`--encoder vt`).
 #[cfg(target_os = "macos")]
-pub(crate) fn macos_capture_child_spec(display_id: u32, pixel_width: u32, pixel_height: u32, rung: u8, viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
+const MACOS_VIDEOTOOLBOX_ENCODER_NAME: &str = "h264_videotoolbox";
+
+/// macOS 디스플레이 하나를 도우미 자신의 `--capture` 로 잡는 후보를 시도 순서대로: VideoToolbox → OpenH264(capture_macos.rs).
+/// VideoToolbox 는 OS 에 들어 있어 받을 것이 없고 권한 있는 프로세스에서도 쓴다. 크기는 픽셀이다(Retina 는 포인트의 두 배) — 둘 다
+/// 소프트웨어 상자(2560×1440) 안으로 줄이고 소프트웨어 fps 다: VideoToolbox 를 실기에서 재기 전이라 OpenH264 와 같은 값으로 둔다.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_capture_child_specs(display_id: u32, pixel_width: u32, pixel_height: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<crate::capture_supervisor::CaptureChildSpec> {
+    use crate::capture_supervisor::CaptureChildSpec;
     use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder, NativeCaptureSource};
     let rung_capture = quality_rung_capture(rung);
     let (width, height) = software_encoder_frame_size(pixel_width, pixel_height, rung, viewer_box);
-    let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id }, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false };
-    crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args() }
+    let source = NativeCaptureSource::MacDisplay { display_id };
+    let videotoolbox = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::VideoToolbox, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false };
+    let openh264 = NativeCaptureArgs { encoder: NativeCaptureEncoder::OpenH264, ..videotoolbox };
+    vec![
+        CaptureChildSpec { encoder_name: MACOS_VIDEOTOOLBOX_ENCODER_NAME, args: videotoolbox.to_child_args() },
+        CaptureChildSpec { encoder_name: openh264.encoder.name(), args: openh264.to_child_args() },
+    ]
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -232,9 +248,22 @@ mod macos_tests {
     #[test]
     fn a_retina_display_is_captured_inside_the_software_box_at_the_rungs_fps() {
         let viewer_box = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
-        // 14인치 MacBook Pro 3024×1964 → 짧은 변 1440 이 먼저 닿는다
-        assert_eq!(macos_capture_child_spec(1, 3024, 1964, 0, viewer_box).args.join(" "), "--capture --source macos:1 --encoder openh264 --size 2218x1440 --fps 30 --max-kbps 8000");
-        assert_eq!(macos_capture_child_spec(1, 3024, 1964, 2, viewer_box).args.join(" "), "--capture --source macos:1 --encoder openh264 --size 1512x982 --fps 15 --max-kbps 1500");
+        let lines = |rung| macos_capture_child_specs(1, 3024, 1964, rung, viewer_box).into_iter().map(|spec| (spec.encoder_name, spec.args.join(" "))).collect::<Vec<_>>();
+        // 14인치 MacBook Pro 3024×1964 → 짧은 변 1440 이 먼저 닿는다. 두 후보는 인코더만 다르다
+        assert_eq!(
+            lines(0),
+            [
+                ("h264_videotoolbox", "--capture --source macos:1 --encoder vt --size 2218x1440 --fps 30 --max-kbps 8000".to_string()),
+                ("openh264", "--capture --source macos:1 --encoder openh264 --size 2218x1440 --fps 30 --max-kbps 8000".to_string()),
+            ]
+        );
+        assert_eq!(
+            lines(2),
+            [
+                ("h264_videotoolbox", "--capture --source macos:1 --encoder vt --size 1512x982 --fps 15 --max-kbps 1500".to_string()),
+                ("openh264", "--capture --source macos:1 --encoder openh264 --size 1512x982 --fps 15 --max-kbps 1500".to_string()),
+            ]
+        );
     }
 }
 
@@ -363,12 +392,13 @@ mod windows_tests {
     }
 
     #[test]
-    fn the_candidates_are_the_hardware_mft_then_openh264_with_the_rungs_size_fps_and_cap() {
+    fn the_candidates_are_the_hardware_mft_then_the_software_mft_then_openh264_with_the_rungs_size_fps_and_cap() {
         assert_eq!(
             lines(&UHD_ON_ADAPTER_0, 0, DEFAULT_BOX),
             [
                 ("h264_mf", "--capture --source dxgi:0:0 --encoder mf-hw --size 3840x2160 --fps 60 --max-kbps 8000".to_string()),
-                // 소프트웨어는 2560×1440 안으로 한 번 더 · 30fps(§8 D4)
+                // 소프트웨어 둘은 2560×1440 안으로 한 번 더 · 30fps(§8 D4)
+                ("h264_mf_sw", "--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 8000".to_string()),
                 ("openh264", "--capture --source dxgi:0:0 --encoder openh264 --size 2560x1440 --fps 30 --max-kbps 8000".to_string()),
             ]
         );
@@ -376,6 +406,7 @@ mod windows_tests {
             lines(&UHD_ON_ADAPTER_0, 1, DEFAULT_BOX),
             [
                 ("h264_mf", "--capture --source dxgi:0:0 --encoder mf-hw --size 2560x1440 --fps 30 --max-kbps 4000".to_string()),
+                ("h264_mf_sw", "--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 4000".to_string()),
                 ("openh264", "--capture --source dxgi:0:0 --encoder openh264 --size 2560x1440 --fps 30 --max-kbps 4000".to_string()),
             ]
         );
@@ -384,10 +415,11 @@ mod windows_tests {
             lines(&WindowsCaptureSource { adapter_index: 1, output_index: 2, width: 2560, height: 1600 }, 2, DEFAULT_BOX),
             [
                 ("h264_mf", "--capture --source dxgi:1:2 --encoder mf-hw --size 1280x800 --fps 15 --max-kbps 1500".to_string()),
+                ("h264_mf_sw", "--capture --source dxgi:1:2 --encoder mf-sw --size 1280x800 --fps 15 --max-kbps 1500".to_string()),
                 ("openh264", "--capture --source dxgi:1:2 --encoder openh264 --size 1280x800 --fps 15 --max-kbps 1500".to_string()),
             ]
         );
-        // 작게 선언한 뷰어 상자는 두 후보 모두에
+        // 작게 선언한 뷰어 상자는 세 후보 모두에
         let small = lines(&UHD_ON_ADAPTER_0, 0, ViewerCaptureBox { max_width: 1280, max_height: 800 });
         assert!(small.iter().all(|(_, line)| line.contains("--size 1280x720 ")), "{small:?}");
     }
@@ -407,14 +439,19 @@ mod windows_tests {
             for rung in 0..=2 {
                 for viewer_box in [DEFAULT_BOX, ViewerCaptureBox { max_width: 1280, max_height: 800 }] {
                     let specs = windows_capture_child_specs_for_source(source, rung, viewer_box);
-                    assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["h264_mf", "openh264"]);
+                    assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["h264_mf", "h264_mf_sw", "openh264"]);
                     for spec in specs {
                         let line = spec.args.join(" ");
                         // 도우미가 읽는 인자다 — 왕복이 되어야 자식이 뜬다
                         let parsed = parse_native_capture_args(&spec.args[1..]).unwrap_or_else(|problem| panic!("{problem}: {line}"));
                         assert_eq!(parsed.source, NativeCaptureSource::Dxgi { adapter_index: source.adapter_index, output_index: source.output_index }, "{line}");
-                        let software = parsed.encoder == NativeCaptureEncoder::OpenH264;
-                        assert_eq!(parsed.encoder == NativeCaptureEncoder::MfHardware, spec.encoder_name == "h264_mf", "{line}");
+                        let software = parsed.encoder != NativeCaptureEncoder::MfHardware;
+                        let expected = match spec.encoder_name {
+                            "h264_mf" => NativeCaptureEncoder::MfHardware,
+                            "h264_mf_sw" => NativeCaptureEncoder::MfSoftware,
+                            _ => NativeCaptureEncoder::OpenH264,
+                        };
+                        assert_eq!(parsed.encoder, expected, "{line}");
                         // 4:2:0 은 짝수만 담는다 · 뷰어 상자를 넘지 않는다 · 키우지 않는다 · 소프트웨어는 2560×1440 안
                         assert!(parsed.width % 2 == 0 && parsed.height % 2 == 0, "{line}");
                         assert!(parsed.width <= viewer_box.max_width && parsed.height <= viewer_box.max_height, "{line}");
@@ -427,7 +464,7 @@ mod windows_tests {
                 }
             }
         }
-        assert_eq!(checked, 60);
+        assert_eq!(checked, 90);
     }
 
     #[test]
@@ -437,6 +474,7 @@ mod windows_tests {
             boosted(0, true),
             [
                 ("h264_mf", "--capture --source dxgi:0:0 --encoder mf-hw --size 3840x2160 --fps 60 --max-kbps 16000".to_string()),
+                ("h264_mf_sw", "--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 16000".to_string()),
                 ("openh264", "--capture --source dxgi:0:0 --encoder openh264 --size 2560x1440 --fps 30 --max-kbps 16000".to_string()),
             ]
         );
@@ -463,6 +501,7 @@ mod windows_tests {
             specs(false),
             [
                 ("h264_mf", "--capture --source dxgi:0:0 --encoder mf-hw --size 3840x2160 --fps 60 --max-kbps 16000 --no-cursor".to_string()),
+                ("h264_mf_sw", "--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 16000 --no-cursor".to_string()),
                 ("openh264", "--capture --source dxgi:0:0 --encoder openh264 --size 2560x1440 --fps 30 --max-kbps 16000 --no-cursor".to_string()),
             ]
         );

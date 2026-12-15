@@ -41,6 +41,8 @@ mod x11 {
         if args.first().map(String::as_str) == Some("--capture") {
             std::process::exit(gpv_remote_agent::run_remote_agent(TEST_APP_VERSION, args));
         }
+        // 캡쳐 자식은 Cisco OpenH264 로 인코딩한다 — 이 프로세스가 둔 `GPV_OPENH264_LIB` 를 물려받는다
+        gpv_remote_agent::cisco_openh264_library_for_tests();
         let ignored_only = args.iter().any(|arg| arg == "--ignored");
         let with_ignored = ignored_only || args.iter().any(|arg| arg == "--include-ignored");
         if !ignored_only {

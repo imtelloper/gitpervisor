@@ -107,7 +107,7 @@ export async function run({ cdp, report: r }) {
   // ── ⑤ SETTINGS_INDEX 완전성 가드: getSettings 런타임 키 ↔ 인덱스 non-null key ──
   const runtimeKeys = Object.keys(orig).sort();
   const src = readFileSync(`${REPO}/src/components/settings/settings-index.ts`, "utf8");
-  const indexKeys = [...src.matchAll(/key:\s*"([a-zA-Z]+)"/g)].map((m) => m[1]);
+  const indexKeys = [...src.matchAll(/key:\s*"([a-zA-Z0-9]+)"/g)].map((m) => m[1]);
   const indexKeySet = new Set(indexKeys);
   const missing = runtimeKeys.filter((k) => !indexKeySet.has(k));
   r.check("⑤ SETTINGS_INDEX가 모든 Settings 키 커버", missing.length === 0, missing.length ? `누락: ${missing.join(",")}` : `${runtimeKeys.length}키 전부 커버`);

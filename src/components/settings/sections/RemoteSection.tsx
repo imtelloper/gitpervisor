@@ -8,10 +8,11 @@ import { useState } from "react";
 import { fmtDateTime } from "../../../i18n/format-locale";
 import type { Messages } from "../../../i18n/messages";
 import { useMessages } from "../../../i18n/ui-language";
-import { ipc, type RemoteHostPeer } from "../../../lib/ipc";
+import { ipc, type RemoteHostPeer, type RemoteOpenh264Status } from "../../../lib/ipc";
 import { isMac, isWindows } from "../../../lib/platform";
 import { remoteHostReceiveState, type RemoteHostReceiveState } from "../../../lib/remote-host-receive-state";
 import { parseRemoteRelayUrls, remoteIdTail } from "../../../lib/remote-pairing-ids";
+import { useSettings } from "../../../queries";
 import { REMOTE_QUERY_KEYS } from "../../../stores/remote";
 import { useUi } from "../../../stores/ui";
 import { RemoteAddDeviceDialog } from "../../remote/RemoteAddDeviceDialog";
@@ -25,7 +26,7 @@ import {
   useRemoteAction,
   useRemoteHostStatus,
 } from "../../remote/remote-panel-parts";
-import { Field, inputCls } from "./shared";
+import { Field, Hl, inputCls, type SectionProps } from "./shared";
 
 const REMOTE_AUDIT_TAIL_LIMIT = 50;
 // Rust `IDLE_DISCONNECT_MINUTES_MAX`(remote/core host_control_messages.rs) — net 도 이 값으로 자른다.
@@ -58,7 +59,83 @@ function remoteSettingsStateText(t: Messages["remote"]["settings"], state: Remot
   }
 }
 
-export function RemoteSection() {
+function remoteOpenh264StateText(t: Messages["remote"]["settings"], status: RemoteOpenh264Status): string {
+  switch (status.state) {
+    case "missing":
+      return t.openh264StateMissing;
+    case "downloading":
+      return t.openh264StateDownloading;
+    case "ready":
+      return t.openh264StateReady(status.version);
+    case "failed":
+      return t.openh264StateFailed(status.reason);
+    default: {
+      const never: never = status;
+      return never;
+    }
+  }
+}
+
+// 원격 섹션에서 유일하게 Settings(settings.json)에 사는 항목이라 설정 폼의 저장/취소를 탄다 — 끄면 저장할 때 백엔드가 받아 둔 파일을 지운다.
+// 고지 문장은 Cisco 배포 조건이라 한국어 화면에서도 영어 원문 그대로 둔다(번역하지 않는다).
+function RemoteCiscoOpenh264Field({ form, update, hl }: SectionProps) {
+  const msg = useMessages();
+  const t = msg.remote.settings;
+  const qc = useQueryClient();
+  const saved = useSettings().data?.remoteCiscoOpenh264;
+  const fetchAction = useRemoteAction();
+  // 받기를 켜면 백엔드가 뒤에서 받는다 — 섹션이 보이는 동안만 짧게 다시 묻는다(로컬 조회).
+  const status = useQuery({
+    queryKey: REMOTE_QUERY_KEYS.openh264Status,
+    queryFn: () => ipc.remoteOpenh264Status(),
+    refetchInterval: 2_000,
+  });
+  const fetchNow = () =>
+    void fetchAction.run(async () => {
+      await ipc.remoteOpenh264Fetch();
+      await qc.invalidateQueries({ queryKey: REMOTE_QUERY_KEYS.openh264Status });
+    });
+  const state = status.data?.state;
+  return (
+    <Hl id="remoteCiscoOpenh264" hl={hl}>
+      <Field label={t.openh264} hint={t.openh264Hint}>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            data-gpv="remote-openh264-enable"
+            checked={form.remoteCiscoOpenh264}
+            onChange={(e) => update("remoteCiscoOpenh264", e.target.checked)}
+            className="accent-accent"
+          />
+          <span data-gpv="remote-openh264-notice">OpenH264 Video Codec provided by Cisco Systems, Inc.</span>
+        </label>
+        <div className="mt-1 flex items-center gap-2 pl-6 text-[11px]">
+          <span
+            data-gpv="remote-openh264-state"
+            data-state={state ?? ""}
+            className={state === "failed" ? "text-warn" : "text-fg-dim"}
+          >
+            {status.data && remoteOpenh264StateText(t, status.data)}
+            {saved !== undefined && saved !== form.remoteCiscoOpenh264 && ` · ${t.openh264SaveFirst}`}
+          </span>
+          {saved && form.remoteCiscoOpenh264 && (state === "missing" || state === "failed") && (
+            <button
+              data-gpv="remote-openh264-fetch"
+              disabled={fetchAction.busy}
+              onClick={fetchNow}
+              className={remoteSectionBtnCls}
+            >
+              {state === "failed" ? t.openh264Retry : t.openh264Fetch}
+            </button>
+          )}
+        </div>
+        {fetchAction.error && <RemoteErrorLine text={msg.remote.actionFailed(fetchAction.error)} />}
+      </Field>
+    </Hl>
+  );
+}
+
+export function RemoteSection(props: SectionProps) {
   const msg = useMessages();
   const t = msg.remote.settings;
   const qc = useQueryClient();
@@ -298,6 +375,7 @@ export function RemoteSection() {
         }}
       </RemoteQueryGate>
       {hostAction.error && <RemoteErrorLine text={msg.remote.actionFailed(hostAction.error)} />}
+      <RemoteCiscoOpenh264Field {...props} />
       <RemoteQueryGate query={hostAddress}>
         {(a) => (
           <>

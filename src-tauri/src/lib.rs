@@ -34,6 +34,7 @@ mod proc_icons;
 mod process_priority;
 // 원격 데스크톱 — 호스트 net 을 자식으로 띄우고 stdio 프레임으로 말한다(DOCS/remote-desktop-design.md §3.2).
 mod remote_host_link;
+mod remote_openh264_codec;
 // 원격 접속 긴급 끊기 전역 단축키(§5.4) — 릴리스 빌드에만 등록한다.
 mod remote_host_panic_stop;
 // macOS: 받기를 켤 때 앱이 직접 화면 기록 · 손쉬운 사용 허용 창을 띄운다(도우미가 청하면 OS 가 띄우지 않는다).
@@ -1620,6 +1621,8 @@ pub fn run() {
             // 승인 요청의 OS 알림은 net 을 띄우기 전에 걸어 둔다 — 뜨자마자 온 요청도 놓치지 않게(§5.4).
             commands::notify_remote_host_approval_requests(app.handle());
             remote_host_link::start_if_enabled(app.handle());
+            // 받기가 켜져 있으면 Cisco OpenH264 를 뒤에서 받아 두고, 설정에서 껐으면 남은 것을 지운다(remote_openh264_codec.rs).
+            remote_openh264_codec::sync_cisco_openh264_in_background(app.handle());
             // 재시작 때 이어서 열 Claude 세션 — 지난 기록을 읽고 20초 주기 스냅샷을 시작한다(태스크 78).
             claude_resume::start(app.handle());
             // LSP 유휴 서버 리퍼 — 10분 방치된 언어 서버 종료(태스크 17 §3.4).
@@ -2034,6 +2037,8 @@ pub fn run() {
             commands::remote_host_status,
             commands::remote_host_config_get,
             commands::remote_host_config_set,
+            commands::remote_openh264_status,
+            commands::remote_openh264_fetch,
             commands::remote_host_address,
             commands::remote_host_peers,
             commands::remote_host_peer_add,
@@ -2563,6 +2568,37 @@ mod tests {
         assert!(offending.is_empty(), "도우미 크레이트가 네트워크 크레이트에 의존한다:\n{}", offending.join("\n"));
     }
 
+    /// H.264 특허: Cisco 가 사용료를 대신 내는 것은 Cisco 가 배포한 OpenH264 바이너리뿐이다(CLAUDE.md 「라이선스」). 소스로 빌드해
+    /// 실으면 그 몫이 우리에게 온다 — 도우미는 `libloading` 으로 받은 바이너리만 로드한다(remote_openh264_codec.rs).
+    #[test]
+    fn remote_agent_openh264_is_never_built_from_source() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let openh264_lines = |manifest_text: &str| -> Vec<String> {
+            manifest_text.lines().map(str::trim).filter(|line| !line.starts_with('#') && line.starts_with("openh264")).map(str::to_string).collect()
+        };
+        let built_from_source = |line: &str| !line.contains("default-features = false") || line.contains("\"source\"") || !line.contains("\"libloading\"");
+        // 판정 자체가 고장 나 있으면 아래 단언이 무엇이든 통과시킨다 — 걸려야 할 것이 걸리는지 먼저 본다.
+        assert_eq!(openh264_lines("# openh264 = \"0.9\"\nopenh264 = \"0.9\"\nserde = \"1\"\n"), ["openh264 = \"0.9\""]);
+        assert!(built_from_source("openh264 = \"0.9\""));
+        assert!(built_from_source("openh264 = { version = \"0.9\", default-features = false, features = [\"source\", \"libloading\"] }"));
+        assert!(!built_from_source("openh264 = { version = \"0.9\", default-features = false, features = [\"libloading\"] }"));
+
+        let agent_manifest = root.join("remote").join("agent").join("Cargo.toml");
+        let text = std::fs::read_to_string(&agent_manifest).expect("remote/agent/Cargo.toml");
+        let lines = openh264_lines(&text);
+        assert_eq!(lines.len(), 1, "{}: expected exactly one openh264 dependency line, found {lines:?}", agent_manifest.display());
+        assert!(
+            !built_from_source(&lines[0]),
+            "{}: openh264 must be `default-features = false, features = [\"libloading\"]` — building OpenH264 from source makes us liable \
+             for H.264 patent royalties that Cisco only covers for its own binaries: {}",
+            agent_manifest.display(),
+            lines[0]
+        );
+        // 다른 크레이트가 소스 빌드 피처를 켜도 잠금 파일에 어셈블러 빌드 도구가 다시 나타난다
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+        assert!(!lock.contains("name = \"nasm-rs\""), "Cargo.lock pulls nasm-rs again — something builds OpenH264 from source (H.264 patent)");
+    }
+
     /// 원격에서 받은 입력을 이 PC 에 넣는 길은 net → 도우미뿐이다(DOCS/remote-desktop-design.md §2.3 원칙 3) —
     /// 웹뷰가 부를 수 있는 커맨드로는 두지 않는다. 웹뷰의 스크립트 실행을 얻은 쪽이 그대로 입력을 넣게 된다.
     #[test]
@@ -2725,6 +2761,8 @@ mod tests {
             ("commands/remote.rs", "remote_host_status"),
             ("commands/remote.rs", "remote_host_config_get"),
             ("commands/remote.rs", "remote_host_config_set"),
+            ("commands/remote.rs", "remote_openh264_status"),
+            ("commands/remote.rs", "remote_openh264_fetch"), // 네트워크(Cisco 서버) · 디스크 쓰기
             ("commands/remote.rs", "remote_host_address"),
             ("commands/remote.rs", "remote_host_peers"),
             ("commands/remote.rs", "remote_host_peer_add"),

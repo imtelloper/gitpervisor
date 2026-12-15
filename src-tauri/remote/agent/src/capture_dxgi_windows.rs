@@ -1,6 +1,6 @@
 //! `--capture --source dxgi:<어댑터>:<출력>` 의 원본(DOCS/remote-native-capture-design.md §3.1 · §8): DXGI Desktop Duplication 으로 그
 //! 출력을 복제하고, 커서를 섞고, D3D11 비디오 프로세서로 내보낼 크기로 바꾼다. 하드웨어 경로는 NV12 텍스처를 GPU 에 둔 채 MFT
-//! (`h264_mf_windows`)에 넘기고, 소프트웨어 경로는 BGRA 를 CPU 로 읽어 OpenH264 에 넘긴다 — 축소는 두 경로 모두 GPU 가 한다.
+//! (`h264_mf_windows`)에 넘기고, 소프트웨어 경로는 BGRA 를 CPU 로 읽어 소프트웨어 MFT · OpenH264 에 넘긴다 — 축소는 두 경로 모두 GPU 가 한다.
 //! 화면 내용은 이 프로세스의 메모리를 지나 stdout 으로만 간다. 로그에는 크기 · 결과 코드만 쓴다(본 설계서 §11.6).
 
 use std::collections::VecDeque;
@@ -1043,7 +1043,7 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
 
 // ───────────────────────── 소프트웨어 경로: BGRA → CPU ─────────────────────────
 
-/// `--source dxgi:… --encoder openh264` 의 원본. 내보낼 크기의 BGRA 를 스테이징으로 읽어 낸다 — 축소는 GPU 가 하고, 비디오
+/// `--source dxgi:… --encoder mf-sw · openh264` 의 원본. 내보낼 크기의 BGRA 를 스테이징으로 읽어 낸다 — 축소는 GPU 가 하고, 비디오
 /// 프로세서가 없는 장치(GPU 없는 PC)에서만 CPU 가 한다.
 pub(crate) struct DxgiBgraSource {
     duplication: DxgiDesktopDuplication,

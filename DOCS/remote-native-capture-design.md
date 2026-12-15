@@ -78,10 +78,26 @@ ffmpeg 를 떼면 따라오는 것:
 | 변환(GPU 경로) | D3D11 비디오 프로세서(`ID3D11VideoProcessor`) — BGRA → NV12, 축소도 여기서 | 프레임이 GPU 를 떠나지 않는다 |
 | 변환(CPU 경로) | 스테이징 텍스처로 읽어 공용 BGRA → I420 | |
 | 인코더 ① | **Media Foundation 하드웨어 H.264 MFT** — 캡쳐 어댑터와 같은 어댑터의 것(NVIDIA NVENC · Intel QSV · AMD AMF 가 전부 MFT 로 나온다) | OS 내장. 벤더별 SDK 셋 대신 인터페이스 하나 |
-| 인코더 ② | **OpenH264**(소스째 정적 링크) | 하드웨어 MFT 가 없거나 못 열 때 · Windows N/KN(미디어 기능 팩 없음) |
+| 인코더 ② | **Microsoft H.264 소프트웨어 MFT**(`h264_mf_software_windows.rs`) | OS 내장 · 받을 것 없음. Windows N/KN · Media Foundation 없는 Server 에는 없다 |
+| 인코더 ③ | **OpenH264**(Cisco 바이너리를 실행 중에 로드 — §5 빌드) | 받아 두었을 때만 |
 
-후보 순서는 `[mf-hw, openh264]` — 지금의 `[nvenc|amf|qsv, x264]` 자리다. 어댑터 벤더로 거르는 표(`windows_capture_encoders_for_adapter`)는
-없어진다(MFT 열거가 어댑터 LUID 로 거른다).
+**인코더 후보(2026-12-15 — OS 마다 시도 순서, `capture_args.rs`)**
+
+| OS | 후보(`encoder_name`) | `--encoder` |
+|---|---|---|
+| Windows | `h264_mf` → `h264_mf_sw` → `openh264` | `mf-hw` · `mf-sw` · `openh264` |
+| macOS | `h264_videotoolbox` → `openh264` | `vt` · `openh264` |
+| Linux(X11 · Wayland) | `openh264` | `openh264` |
+
+- `openh264` 는 Cisco 바이너리를 받아 둔 비권한 프로세스에서만 후보에 남는다(`session_guard.rs` 의 `encoder_candidates_for_this_host` —
+  SYSTEM · 승격 · root 는 로드하지 않는다). 두 MFT · VideoToolbox 는 OS 것이라 권한 있는 프로세스(Windows 로그온 화면 · 권한 입력 중계,
+  맥 로그인 창)에서도 남는다.
+- 어댑터 벤더로 거르는 표는 없다(하드웨어 MFT 열거가 어댑터 LUID 로 거른다). 소프트웨어 후보(`h264_mf_sw` · `openh264` · macOS 둘 다)는
+  2560×1440 상자 · 소프트웨어 fps 다.
+- **macOS VideoToolbox — 실기 필수(맥)** `[미실측]`: Windows 개발기에서 `cargo check --target aarch64-apple-darwin` 까지만 했다. Mac 에서
+  볼 것: 넣은 장마다 그 장이 곧바로 나오는가(`VTCompressionSessionCompleteFrames` 로 맞춘 동기 계약) · 첫 장 뒤 IDR 이 없는가 · 상한
+  (`DataRateLimits`) · 버려진 장 · 로그인 창(LaunchDaemon/Agent) 컨텍스트에서 열리는가 · Intel Mac. 크기 · fps 는 잰 뒤에 하드웨어 값으로
+  올린다. 탐침: `.github/workflows/platform-probe.yml`.
 
 **GPU 가 없는 PC**(가상 머신 · 기본 디스플레이 어댑터로 도는 서버): `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` 를 단 11.x 장치를 만들지 못한다
 (`DXGI_ERROR_UNSUPPORTED`) — 접속하자마자 `captureFailed` 로 끝났다(2026-12-08 Hyper-V VM 실기). 그 플래그 없이 다시 만들면 소프트웨어
@@ -92,8 +108,8 @@ PC 가 나오면 붙인다). 실측: Windows 11 VM 1024×768, OpenH264 로 세�
 Windows.Graphics.Capture(WGC)를 쓰지 않는 이유: 커서 합성을 OS 가 해 주지만 Windows 10 에서는 캡쳐 중 노란 테두리를 끌 수 없고,
 지금 잰 수치 · 보안 데스크톱 동작이 전부 Desktop Duplication 기준이다.
 
-Microsoft 소프트웨어 H.264 MFT 를 후보에 넣지 않는 이유: 동기 MFT 라 코드 경로가 하나 더 생기는데, Linux 에 어차피 필요한 OpenH264 가
-같은 자리를 메운다. 단 §6 의 특허 결정이 (c)로 가면 이것이 Windows 의 소프트웨어 후보가 된다.
+Microsoft 소프트웨어 H.264 MFT 는 처음엔 넣지 않았다(OpenH264 가 같은 자리를 메웠다). §6 D1 이 (b)로 바뀌어 OpenH264 가 "받아 두었을
+때만"이 되면서 Windows 의 받을 것 없는 소프트웨어 후보로 넣었다(2026-12-15).
 
 ### 3.2 Linux X11
 
@@ -118,7 +134,7 @@ Microsoft 소프트웨어 H.264 MFT 를 후보에 넣지 않는 이유: 동기 M
 ```
 gitpervisor-remote-agent --capture
     --source   dxgi:<어댑터>:<출력> | x11:<x>,<y>,<w>x<h> | test-pattern
-    --encoder  mf-hw | openh264
+    --encoder  mf-hw | mf-sw | vt | openh264
     --size     <W>x<H>        # 내보낼 크기(짝수) — capture_frame_size 가 정한 값 그대로
     --fps      <n>            # 상한. 화면이 안 바뀌면 프레임을 내지 않는다
     --max-kbps <n>            # 단의 상한(8000 · 4000 · 1500). mf-hw 는 PeakConstrainedVBR/CBR + 버퍼 — 품질 모드는 상한을 안 지킨다(§8)
@@ -159,15 +175,17 @@ gitpervisor-remote-agent --capture
 의존성: `openh264 0.9`(새 크레이트 — C 소스 빌드라 `cc` 는 이미 있다), `windows 0.61` 에 피처 추가(`Win32_Graphics_Direct3D11` ·
 `Win32_Media_MediaFoundation` 등 — 새 크레이트 없음), `x11rb` 에 `shm` · `xfixes` 피처.
 
-빌드: OpenH264 의 어셈블리 최적화는 **NASM** 이 있어야 들어간다(없으면 C 로만 빌드돼 몇 배 느리다 `[가정]`). 릴리스 CI 세 OS 에 NASM
-설치 단계를 넣고, 빌드 산출물이 어셈블리 판인지 CI 가 확인한다(조용히 느린 판이 나가는 것을 막는다). 이 개발기에도 NASM 이 없다
-`[확인]`.
+빌드: **2026-12-15 부터 OpenH264 를 소스에서 빌드하지 않는다**(D1 이 (b)로 바뀌었다). 도우미는 `openh264` 를 `default-features = false` +
+`libloading` 으로 쓰고, 메인 앱이 Cisco 바이너리(2.7.0)를 Cisco 서버에서 받아 `app_local_data_dir/openh264/` 에 두고 net 에
+`GPV_OPENH264_LIB` 로 경로를 넘긴다(`src-tauri/src/remote_openh264_codec.rs`). 캡쳐 자식은 크레이트의 해시 허용 목록과 맞을 때만
+로드하고(`from_blob_path`), 권한 있는 프로세스(SYSTEM · 승격 · root)는 로드하지 않는다. 그래서 NASM · C 컴파일러가 빌드에 필요 없고,
+CI 의 NASM 설치 · 어셈블리 판 확인 단계와 `remote/bins/build.rs` 의 NASM 검사를 지웠다. 아래 기록의 NASM · C 판 이야기는 그 전의 것이다.
 
 ## 6. 정해야 할 것
 
 | # | 무엇 | 선택지 | 권장 |
 |---|---|---|---|
-| D1 | **소프트웨어 인코더의 H.264 특허** — OpenH264 는 소스가 BSD 지만, Cisco 가 특허 사용료를 대신 내는 것은 **Cisco 가 배포한 바이너리**뿐이다. 소스로 빌드해 넣으면 그 몫이 우리에게 온다. (하드웨어 MFT · VideoToolbox 는 OS · 장치 쪽에 이미 포함) | (a) 소스 정적 링크 — 설치 하나로 끝. 특허 사용료 의무는 직접 확인 / (b) Cisco 바이너리를 처음 쓸 때 받는다(약 1MB · Cisco 가 사용료 부담) — "받는 것 없음"이 깨진다 / (c) Windows 는 Microsoft 소프트웨어 MFT(OS 포함), Linux 만 (a) 또는 (b) | **(a) — 2026-12-01 사용자 결정: "소스로 넣는 게 맞다".** 지금의 libx264(GPL + 같은 특허)보다 나빠지지 않는다. 배포 규모가 커지면 (c)로 Windows 를 옮길 수 있게 인코더 후보는 이름으로 갈려 있다 |
+| D1 | **소프트웨어 인코더의 H.264 특허** — OpenH264 는 소스가 BSD 지만, Cisco 가 특허 사용료를 대신 내는 것은 **Cisco 가 배포한 바이너리**뿐이다. 소스로 빌드해 넣으면 그 몫이 우리에게 온다. (하드웨어 MFT · VideoToolbox 는 OS · 장치 쪽에 이미 포함) | (a) 소스 정적 링크 — 설치 하나로 끝. 특허 사용료 의무는 직접 확인 / (b) Cisco 바이너리를 처음 쓸 때 받는다(약 1MB · Cisco 가 사용료 부담) — "받는 것 없음"이 깨진다 / (c) Windows 는 Microsoft 소프트웨어 MFT(OS 포함), Linux 만 (a) 또는 (b) | ~~(a) — 2026-12-01 사용자 결정~~ → **(b) — 2026-12-15 사용자 결정**: 특허 위험은 무조건 피한다(CLAUDE.md 「라이선스」). 메인 앱이 Cisco 바이너리를 받고(설정 › 원격에서 끌 수 있다 · "OpenH264 Video Codec provided by Cisco Systems, Inc." 표시), 없으면 소프트웨어 후보가 빠진다. (c)(Windows MF 소프트웨어 · macOS VideoToolbox)는 다음 단계 |
 | D2 | **ffmpeg 경로를 언제 지우나** | (a) 네이티브가 실기 검증될 때까지 뒤 후보로 남긴다(있으면 쓴다) / (b) 한 번에 바꾼다 | **(b) — 2026-12-01 사용자 결정: "이제 ffmpeg 안 쓰고 자체적으로".** OS 마다 네이티브가 들어가는 단계(N2 · N3)에서 그 OS 의 ffmpeg 후보를 같이 지운다 — 뒤 후보로 남기지 않는다. N4 는 남은 공용 조각(`--capture-tool` 계약 · 문구) 정리다 |
 | D3 | **오늘 만든 "ffmpeg 자동 받기"**(미커밋) | (a) 버린다 / (b) v0.18.1 로 내보내 네이티브가 나올 때까지의 다리로 쓴다 | **(a) — 2026-12-01 사용자 결정, 변경을 버렸다.** 네이티브 Windows(N2)가 나올 때까지 v0.18.0 호스트는 ffmpeg 가 있어야 화면이 나온다 |
 | D4 | **4K 를 소프트웨어로** — OpenH264 는 x264 veryfast 보다 느리다. 4K 30fps 는 못 따라갈 수 있다 | 소프트웨어 후보의 내보내는 크기에 상한(예: 2560×1440)을 둔다 / 그대로 두고 품질 사다리에 맡긴다 | **상한 2560×1440**(N0 실측 — §8) |

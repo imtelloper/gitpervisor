@@ -73,7 +73,7 @@ fn display_wake_before_counting_failure() -> Option<fn()> {
         None
     }
 }
-/// 화면이 꺼져서는 날 수 없는 끝. `ENCODER_OPEN_FAILED` 는 원본을 연 뒤에만 나온다(`run_bgra_capture_with_openh264` · 하드웨어 경로의 MFT 열기).
+/// 화면이 꺼져서는 날 수 없는 끝. `ENCODER_OPEN_FAILED` 는 원본을 연 뒤에만 나온다(`open_bgra_h264_encoder` · 하드웨어 경로의 MFT 열기).
 /// 원본 열기 실패(`SOURCE_OPEN_FAILED`)는 넣지 않는다 — 잠든 모니터가 출력에서 빠지면 출력 열거부터 실패하고, 깨우면 돌아온다.
 fn capture_exit_is_not_about_the_screen(code: Option<i32>) -> bool {
     matches!(code, Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED | CAPTURE_EXIT_NOT_IN_THIS_BUILD | CAPTURE_EXIT_BAD_ARGS))
@@ -263,6 +263,12 @@ impl RelayCaptureChoice {
     #[cfg_attr(not(windows), allow(unused_variables))]
     fn start(&mut self, spec: &CaptureChildSpec, run: u64, net: &NetFrameWriter, events: &mpsc::Sender<CaptureSupervisorEvent>) -> Option<RunningCaptureChild> {
         if std::mem::take(&mut self.skip_once) || !relay_capture_is_available() {
+            return None;
+        }
+        // 중계가 띄우는 SYSTEM 캡쳐는 Cisco OpenH264 를 로드하지 않는다(h264_openh264.rs — 권한 상승 통로) — 보내 봐야 인코더 실패로
+        // 끝나 후보를 깎는다. 이 사용자로 띄우면 보안 화면에서는 접근 거부로 끝나 화면이 돌아오기를 기다린다. 두 MFT(하드웨어 ·
+        // Windows 에 든 소프트웨어 `h264_mf_sw`)는 받은 파일을 로드하지 않으므로 중계로 보낸다.
+        if spec.encoder_name == crate::native_capture::NativeCaptureEncoder::OpenH264.name() {
             return None;
         }
         #[cfg(windows)]
@@ -1295,6 +1301,8 @@ mod tests {
     /// 받지 못한다(libtest 가 인자를 먼저 읽는다). 소스보다 오래된 exe 를 재면 고치기 전의 코드를 재므로 멈춘다.
     #[cfg(windows)]
     fn real_capture_agent_exe() -> PathBuf {
+        // 띄우는 도우미 · 캡쳐 자식이 이 프로세스의 `GPV_OPENH264_LIB` 를 물려받아 소프트웨어 후보를 쓴다
+        crate::cisco_openh264_library_for_tests();
         let agent = std::env::var_os("GPV_REMOTE_TEST_AGENT").map_or_else(
             // target/<프로필>/deps/<이 테스트>.exe → target/<프로필>/gitpervisor-remote-agent.exe
             || std::env::current_exe().unwrap().parent().and_then(Path::parent).unwrap().join("gitpervisor-remote-agent.exe"),
@@ -1441,8 +1449,10 @@ mod tests {
         let _flashing = FlashingTestWindow::show_at(40, 40);
         let viewer_box = crate::desktop_backend::ViewerCaptureBox { max_width: VIEWER_MAX_WIDTH_DEFAULT, max_height: VIEWER_MAX_HEIGHT_DEFAULT };
         for rung in 0..=2u8 {
-            let software_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box).into_iter().filter(|spec| spec.encoder_name == "openh264").collect();
-            for candidates in [backend.capture_child_specs(primary.id, rung, viewer_box), software_only] {
+            // 소프트웨어 후보 둘(Windows 의 MFT · OpenH264)도 하나씩 — 목록 그대로면 앞 후보가 채택돼 뒤 후보를 재지 않는다
+            let mf_software_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box).into_iter().filter(|spec| spec.encoder_name == "h264_mf_sw").collect();
+            let openh264_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box).into_iter().filter(|spec| spec.encoder_name == "openh264").collect();
+            for candidates in [backend.capture_child_specs(primary.id, rung, viewer_box), mf_software_only, openh264_only] {
                 let candidate_names: Vec<&str> = candidates.iter().map(|spec| spec.encoder_name).collect();
                 let run = capture_the_real_screen(&agent, candidates, CAPTURE_FOR);
                 let streamed_for = CAPTURE_FOR.saturating_sub(run.first_frame_after);
@@ -1458,13 +1468,12 @@ mod tests {
                     run.codec
                 );
                 // 열거한 크기가 물리 픽셀이 아니면(DPI 인식 선언이 빠지면) 여기서 어긋난다 — Desktop Duplication 은 언제나 물리 픽셀을 낸다
-                let software = run.adopted_encoder == "openh264";
+                let software = run.adopted_encoder != "h264_mf";
                 let expected_size = if software { software_encoder_frame_size } else { capture_frame_size }(primary.width, primary.height, rung, viewer_box);
                 assert_eq!(run.picture, expected_size, "rung {rung} {}", run.adopted_encoder);
                 // 감독 루프의 첫 프레임 기한(2초) — 넘기면 실제 세션에서는 다음 후보로 내려간다
                 assert!(run.first_frame_after < Duration::from_millis(ENCODER_FIRST_FRAME_TIMEOUT_MS), "rung {rung} {}: {:?}", run.adopted_encoder, run.first_frame_after);
-                // 창이 계속 바뀌므로 상한 fps 의 1/4 은 넘게 나온다. OpenH264 가 C 판으로 굽혔으면(NASM 실패 — 빌드 스크립트가 조용히 내려간다,
-                // §7 N4) 1440p 가 초당 6장 남짓이라 여기서 빨개진다.
+                // 창이 계속 바뀌므로 상한 fps 의 1/4 은 넘게 나온다. 어셈블리 없는 OpenH264 면 1440p 가 초당 6장 남짓이라 여기서 빨개진다.
                 let least_fps = f64::from(if software { [30, 30, 15] } else { [60, 30, 15] }[usize::from(rung)]) / 4.0;
                 assert!(run.frames as f64 >= least_fps * streamed_for.as_secs_f64(), "rung {rung} {}: {} frames", run.adopted_encoder, run.frames);
                 let max_kbps = MAX_KBPS_BY_RUNG[usize::from(rung)];

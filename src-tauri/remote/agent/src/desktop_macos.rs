@@ -186,7 +186,7 @@ impl MacDesktop {
         self.captured = display_output_for_id(&displays, display_id).copied();
         self.input.aim_pointer_at(self.captured.as_ref().map(pointer_target_of));
         let Some(display) = self.captured else { return Vec::new() };
-        vec![crate::capture_args::macos_capture_child_spec(display.id, display.pixel_width, display.pixel_height, rung, viewer_box)]
+        crate::capture_args::macos_capture_child_specs(display.id, display.pixel_width, display.pixel_height, rung, viewer_box)
     }
 
     /// 다시 세는 값은 싸고(디스플레이 몇 개의 질의) 캡쳐가 쓰는 바로 그 목록이라 놓치는 변화가 없다.
@@ -262,9 +262,11 @@ mod tests {
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert!(recorded.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         let specs = desktop.capture_child_specs(primary, 0, DEFAULT_BOX);
-        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["openh264"]);
+        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["h264_videotoolbox", "openh264"]);
         let main = enumerate_macos_displays().into_iter().find(|display| display.primary).unwrap();
-        assert!(specs[0].args.windows(2).any(|pair| pair[0] == "--source" && pair[1] == format!("macos:{}", main.id)), "{:?}", specs[0].args);
+        for spec in &specs {
+            assert!(spec.args.windows(2).any(|pair| pair[0] == "--source" && pair[1] == format!("macos:{}", main.id)), "{:?}", spec.args);
+        }
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         let corner = (main.bounds.origin.x + main.bounds.size.width - 1.0, main.bounds.origin.y + main.bounds.size.height - 1.0);
         assert!(matches!(recorded.lock().unwrap_or_else(|e| e.into_inner())[..], [MacInjectedInput::Mouse { x, y, .. }] if (x, y) == corner));

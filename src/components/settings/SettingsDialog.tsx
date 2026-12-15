@@ -584,7 +584,7 @@ export function SettingsDialog() {
             )}
             {category === "update" && <UpdateSection hl={hl} />}
             {/* 범주 버튼은 remote-availability 가 숨긴다 — 여기까지 오는 길(사이드바·패널의 [원격 설정])이 그 뒤에 있다. */}
-            {category === "remote" && <RemoteSection />}
+            {category === "remote" && <RemoteSection form={form} update={update} hl={hl} />}
           </div>
         </div>
 

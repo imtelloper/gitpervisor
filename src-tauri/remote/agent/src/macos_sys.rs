@@ -201,6 +201,146 @@ extern "C" {
     pub(crate) fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
 }
 
+// `--capture --encoder vt` 의 VideoToolbox H.264 인코더(h264_videotoolbox_macos.rs). 이름 · 인자 순서 · 폭은 SDK 헤더
+// (VTCompressionSession.h · VTSession.h · VTErrors.h · VTCompressionProperties.h · CMTime.h · CMSampleBuffer.h · CMBlockBuffer.h ·
+// CMFormatDescription.h · CVPixelBuffer.h · CVImageBuffer.h · CFNumber.h · CFArray.h) 그대로다. 이 개발기는 Mac 이 아니라 컴파일만 된다 —
+// 선언이 틀리면 Mac 에서야 죽는다.
+pub(crate) type OSStatus = i32;
+/// MacTypes.h 의 `Boolean` = unsigned char(C99 `bool` 이 아니다).
+pub(crate) type Boolean = u8;
+pub(crate) type OSType = u32;
+pub(crate) type CFAllocatorRef = *const c_void;
+pub(crate) type CFNumberRef = *const c_void;
+/// `CF_ENUM(CFIndex, CFNumberType)` — 32비트가 아니다.
+pub(crate) type CFNumberType = CFIndex;
+pub(crate) type CVReturn = i32;
+pub(crate) type CVOptionFlags = u64;
+pub(crate) type CVPixelBufferRef = *const c_void;
+pub(crate) type CMSampleBufferRef = *const c_void;
+pub(crate) type CMBlockBufferRef = *const c_void;
+pub(crate) type CMFormatDescriptionRef = *const c_void;
+/// FourCharCode.
+pub(crate) type CMVideoCodecType = u32;
+pub(crate) type VTCompressionSessionRef = *const c_void;
+/// `CF_OPTIONS(UInt32, VTEncodeInfoFlags)`.
+pub(crate) type VTEncodeInfoFlags = u32;
+pub(crate) type VTCompressionOutputCallback =
+    Option<unsafe extern "C" fn(output_callback_ref_con: *mut c_void, source_frame_ref_con: *mut c_void, status: OSStatus, info_flags: VTEncodeInfoFlags, sample_buffer: CMSampleBufferRef)>;
+
+/// CMTime.h 는 `#pragma pack(push, 4)` 아래에 있다 — 크기 24, 정렬 4. 필드 자리는 자연 정렬과 같지만 정렬까지 헤더에 맞춘다.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+pub(crate) struct CMTime {
+    pub(crate) value: i64,
+    pub(crate) timescale: i32,
+    pub(crate) flags: u32,
+    pub(crate) epoch: i64,
+}
+
+pub(crate) const kCMTimeFlags_Valid: u32 = 1;
+/// CoreMedia 가 내보내는 `kCMTimeInvalid` 와 같은 값(모든 필드 0)을 직접 만든다 — 값으로 넘기는 구조체라 전역을 읽을 까닭이 없다.
+pub(crate) const kCMTimeInvalid: CMTime = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
+pub(crate) const kCMVideoCodecType_H264: CMVideoCodecType = u32::from_be_bytes(*b"avc1");
+pub(crate) const kCVPixelFormatType_32BGRA: OSType = u32::from_be_bytes(*b"BGRA");
+pub(crate) const kCVReturnSuccess: CVReturn = 0;
+pub(crate) const kVTEncodeInfo_FrameDropped: VTEncodeInfoFlags = 1 << 1;
+pub(crate) const kCFNumberSInt64Type: CFNumberType = 4;
+
+#[link(name = "VideoToolbox", kind = "framework")]
+extern "C" {
+    pub(crate) fn VTCompressionSessionCreate(
+        allocator: CFAllocatorRef,
+        width: i32,
+        height: i32,
+        codec_type: CMVideoCodecType,
+        encoder_specification: CFDictionaryRef,
+        source_image_buffer_attributes: CFDictionaryRef,
+        compressed_data_allocator: CFAllocatorRef,
+        output_callback: VTCompressionOutputCallback,
+        output_callback_ref_con: *mut c_void,
+        compression_session_out: *mut VTCompressionSessionRef,
+    ) -> OSStatus;
+    /// 첫 인자는 `VTSessionRef`(= CFTypeRef) — 압축 세션을 그대로 넘긴다.
+    pub(crate) fn VTSessionSetProperty(session: CFTypeRef, property_key: CFStringRef, property_value: CFTypeRef) -> OSStatus;
+    pub(crate) fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
+    pub(crate) fn VTCompressionSessionEncodeFrame(
+        session: VTCompressionSessionRef,
+        image_buffer: CVPixelBufferRef,
+        presentation_time_stamp: CMTime,
+        duration: CMTime,
+        frame_properties: CFDictionaryRef,
+        source_frame_ref_con: *mut c_void,
+        info_flags_out: *mut VTEncodeInfoFlags,
+    ) -> OSStatus;
+    pub(crate) fn VTCompressionSessionCompleteFrames(session: VTCompressionSessionRef, complete_until_presentation_time_stamp: CMTime) -> OSStatus;
+    pub(crate) fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
+
+    pub(crate) static kVTCompressionPropertyKey_RealTime: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
+    pub(crate) static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_H264EntropyMode: CFStringRef;
+    pub(crate) static kVTH264EntropyMode_CABAC: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    pub(crate) fn CMSampleBufferDataIsReady(sbuf: CMSampleBufferRef) -> Boolean;
+    pub(crate) fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
+    pub(crate) fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
+    pub(crate) fn CMSampleBufferGetSampleAttachmentsArray(sbuf: CMSampleBufferRef, create_if_necessary: Boolean) -> CFArrayRef;
+    pub(crate) fn CMBlockBufferGetDataLength(the_buffer: CMBlockBufferRef) -> usize;
+    pub(crate) fn CMBlockBufferCopyDataBytes(the_source_buffer: CMBlockBufferRef, offset_to_data: usize, data_length: usize, destination: *mut c_void) -> OSStatus;
+    /// 포인터 · 크기 · 개수 · 길이 접두 출력은 각각 NULL 이어도 된다(헤더의 CM_NULLABLE). 마지막은 C `int`.
+    pub(crate) fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        video_desc: CMFormatDescriptionRef,
+        parameter_set_index: usize,
+        parameter_set_pointer_out: *mut *const u8,
+        parameter_set_size_out: *mut usize,
+        parameter_set_count_out: *mut usize,
+        nal_unit_header_length_out: *mut i32,
+    ) -> OSStatus;
+
+    pub(crate) static kCMSampleAttachmentKey_NotSync: CFStringRef;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    pub(crate) fn CVPixelBufferCreate(
+        allocator: CFAllocatorRef,
+        width: usize,
+        height: usize,
+        pixel_format_type: OSType,
+        pixel_buffer_attributes: CFDictionaryRef,
+        pixel_buffer_out: *mut CVPixelBufferRef,
+    ) -> CVReturn;
+    pub(crate) fn CVPixelBufferLockBaseAddress(pixel_buffer: CVPixelBufferRef, lock_flags: CVOptionFlags) -> CVReturn;
+    pub(crate) fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVPixelBufferRef, unlock_flags: CVOptionFlags) -> CVReturn;
+    pub(crate) fn CVPixelBufferGetBaseAddress(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
+    pub(crate) fn CVPixelBufferGetBytesPerRow(pixel_buffer: CVPixelBufferRef) -> usize;
+
+    pub(crate) static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    pub(crate) static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    pub(crate) static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    pub(crate) fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    pub(crate) fn CFNumberCreate(allocator: CFAllocatorRef, the_type: CFNumberType, value_ptr: *const c_void) -> CFNumberRef;
+    pub(crate) fn CFArrayCreate(allocator: CFAllocatorRef, values: *const *const c_void, num_values: CFIndex, call_backs: *const c_void) -> CFArrayRef;
+    pub(crate) static kCFTypeArrayCallBacks: c_void;
+    pub(crate) static kCFBooleanFalse: CFTypeRef;
+}
+
 /// `CFStringCreateWithCString` 으로 만든 문자열 — 놓을 때 `CFRelease`. None = 만들지 못했다.
 pub(crate) struct OwnedCFString(pub(crate) CFStringRef);
 

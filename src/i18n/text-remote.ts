@@ -496,7 +496,10 @@ function koHostNotice(notice: RemoteHostNotice): string {
         ? `원격 PC의 인코더가 바뀌었습니다: ${notice.detail}`
         : "원격 PC의 인코더가 바뀌었습니다.";
     case "captureToolMissing":
-      return "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요.";
+      // detail "openh264" = 그 PC 에 쓸 수 있는 H.264 인코더가 없다(Cisco OpenH264 를 아직 안 받았거나 껐다 — session_guard.rs)
+      return notice.detail === "openh264"
+        ? "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다 — 원격 PC의 설정 › 원격에서 OpenH264 코덱을 받아야 화면을 보낼 수 있습니다."
+        : "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요.";
     case "pinFailuresSinceLastSession":
       return notice.detail
         ? `지난 접속 이후 PIN 입력이 ${notice.detail}회 실패했습니다.`
@@ -543,7 +546,9 @@ function enHostNotice(notice: RemoteHostNotice): string {
         ? `The remote PC switched encoders: ${notice.detail}`
         : "The remote PC switched encoders.";
     case "captureToolMissing":
-      return "The app on the remote PC is out of date — update it.";
+      return notice.detail === "openh264"
+        ? "The remote PC has no H.264 encoder it can use — download the OpenH264 codec in Settings › Remote on that PC to send its screen."
+        : "The app on the remote PC is out of date — update it.";
     case "pinFailuresSinceLastSession":
       return notice.detail
         ? `PIN entry failed ${notice.detail} times since the last connection.`
@@ -719,6 +724,16 @@ const ko = {
     idleHint:
       "제어 세션에 키보드 · 마우스 입력이 이만큼 없으면 이 PC가 연결을 끊습니다. 0 = 끄기. 보기 전용 세션은 끊지 않습니다. 원격 세션 중이거나 제어 세션이 끝난 뒤 10분 동안은 늘리거나 끌 수 없습니다(줄이기는 언제나 됩니다).",
     idleInvalid: (max: number) => `0~${max} 사이의 정수를 넣으세요`,
+    openh264: "OpenH264 코덱 받기",
+    openh264Hint:
+      "Cisco 서버에서 직접 받습니다(약 1MB). 하드웨어 인코더가 없는 PC와 Linux에서 이 PC의 화면을 보내는 데 씁니다. 끄면 받지 않고 받아 둔 파일도 지웁니다.",
+    openh264StateMissing: "아직 받지 않았습니다",
+    openh264StateDownloading: "받는 중…",
+    openh264StateReady: (version: string) => `준비됨 (${version})`,
+    openh264StateFailed: (reason: string) => `받지 못했습니다: ${reason}`,
+    openh264SaveFirst: "저장하면 적용됩니다",
+    openh264Fetch: "지금 받기",
+    openh264Retry: "다시 시도",
     portMapping: "공유기에 포트 열기 요청(UPnP · NAT-PMP · PCP)",
     portMappingOn: "요청하기",
     portMappingHint:
@@ -1057,6 +1072,16 @@ export const remoteText = defineText(ko, {
       idleHint:
         "This PC ends a control session after this many minutes without keyboard or mouse input. 0 = off. View-only sessions are never ended. During a remote session, and for 10 minutes after a control session ends, it can only be lowered, not raised or turned off.",
       idleInvalid: (max) => `Enter a whole number from 0 to ${max}`,
+      openh264: "Download the OpenH264 codec",
+      openh264Hint:
+        "Downloaded directly from Cisco's server (about 1 MB). Used to send this PC's screen on PCs without a hardware encoder and on Linux. Turning it off stops downloading and deletes the downloaded file.",
+      openh264StateMissing: "Not downloaded yet",
+      openh264StateDownloading: "Downloading…",
+      openh264StateReady: (version) => `Ready (${version})`,
+      openh264StateFailed: (reason) => `Download failed: ${reason}`,
+      openh264SaveFirst: "Applies when you save",
+      openh264Fetch: "Download now",
+      openh264Retry: "Retry",
       portMapping: "Ask the router to open a port (UPnP · NAT-PMP · PCP)",
       portMappingOn: "Ask",
       portMappingHint:

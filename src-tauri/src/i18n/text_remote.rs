@@ -533,3 +533,61 @@ pub fn remote_host_file_audit_read_failed(path: impl Display, e: impl Display) -
         Lang::En => format!("Could not read the file history ({path}): {e}"),
     }
 }
+
+// ── Cisco OpenH264 코덱 받기(remote_openh264_codec.rs) ─────────────────────────
+
+pub fn remote_openh264_no_binary_for_this_pc() -> &'static str {
+    match lang() {
+        Lang::Ko => "Cisco 가 이 운영체제 · CPU 용 OpenH264 를 배포하지 않습니다",
+        Lang::En => "Cisco does not publish OpenH264 for this operating system and CPU",
+    }
+}
+
+pub fn remote_openh264_turned_off() -> &'static str {
+    match lang() {
+        Lang::Ko => "설정 › 원격에서 OpenH264 코덱 받기가 꺼져 있습니다",
+        Lang::En => "Downloading the OpenH264 codec is turned off in Settings › Remote",
+    }
+}
+
+pub fn remote_openh264_folder_unusable(err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("OpenH264 코덱을 둘 폴더를 찾지 못했습니다: {err}"),
+        Lang::En => format!("Could not find the folder for the OpenH264 codec: {err}"),
+    }
+}
+
+pub fn remote_openh264_download_failed(url: impl Display, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("OpenH264 코덱을 받지 못했습니다({url}): {err}"),
+        Lang::En => format!("Could not download the OpenH264 codec ({url}): {err}"),
+    }
+}
+
+pub fn remote_openh264_too_large(what: impl Display, limit_bytes: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("OpenH264 코덱 파일이 상한({limit_bytes} 바이트)보다 커서 받지 않았습니다: {what}"),
+        Lang::En => format!("The OpenH264 codec file is larger than the limit ({limit_bytes} bytes) and was not used: {what}"),
+    }
+}
+
+pub fn remote_openh264_unpack_failed(url: impl Display, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("받은 OpenH264 코덱의 압축을 풀지 못했습니다({url}): {err}"),
+        Lang::En => format!("Could not unpack the downloaded OpenH264 codec ({url}): {err}"),
+    }
+}
+
+pub fn remote_openh264_hash_mismatch(url: impl Display, got: impl Display, expected: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("받은 OpenH264 코덱이 Cisco 가 배포한 파일과 다릅니다 — 쓰지 않았습니다({url}): SHA-256 {got}, 기대 {expected}"),
+        Lang::En => format!("The downloaded OpenH264 codec is not the file Cisco published and was not used ({url}): SHA-256 {got}, expected {expected}"),
+    }
+}
+
+pub fn remote_openh264_install_failed(path: impl Display, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("OpenH264 코덱을 저장하지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not save the OpenH264 codec ({path}): {err}"),
+    }
+}

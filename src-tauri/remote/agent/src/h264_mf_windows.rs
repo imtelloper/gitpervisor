@@ -35,21 +35,21 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use crate::native_capture::{CursorShapeInbox, FlvStreamWriter, CAPTURE_EXIT_ENCODE_FAILED};
 
 /// MF 샘플 시각의 단위(100ns)로 1ms.
-const MF_TICKS_PER_MS: i64 = 10_000;
+pub(crate) const MF_TICKS_PER_MS: i64 = 10_000;
 
 /// 하드웨어 MFT 에 거는 값(§8 실측). 순수 함수라 벤더 차이로 바꿀 때 테스트가 값을 본다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MfHardwareRateControl {
-    mode: u32,
-    mean_bps: u32,
-    max_bps: u32,
-    buffer_bits: u32,
+pub(crate) struct MfHardwareRateControl {
+    pub(crate) mode: u32,
+    pub(crate) mean_bps: u32,
+    pub(crate) max_bps: u32,
+    pub(crate) buffer_bits: u32,
 }
 
 /// 품질 모드(Quality)는 상한을 지키지 않는다 — NVIDIA 에서 상한 1000k 에 1614k, 4K 첫 IDR 0.7~1MB(8Mbps 링크에서 첫 화면이 0.7~1초
 /// 늦는다). PeakConstrainedVBR 평균 6M · 최대 8M · 버퍼 2Mbit(250ms)에서 4K 60fps 깜빡이는 화면이 3005k, 첫 IDR 160KB 였다(§8 · 스파이크
 /// `vbv`). 버퍼를 주지 않으면 드라이버 기본값이 88Mbit 라 첫 IDR 이 커진다. 같은 비율을 단의 상한(8000 · 4000 · 1500)에 건다.
-fn mf_hardware_rate_control(max_kbps: u32) -> MfHardwareRateControl {
+pub(crate) fn mf_hardware_rate_control(max_kbps: u32) -> MfHardwareRateControl {
     let max_bps = max_kbps.saturating_mul(1000);
     MfHardwareRateControl {
         mode: eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
@@ -59,7 +59,7 @@ fn mf_hardware_rate_control(max_kbps: u32) -> MfHardwareRateControl {
     }
 }
 
-fn mf_variant_u32(value: u32) -> VARIANT {
+pub(crate) fn mf_variant_u32(value: u32) -> VARIANT {
     let mut variant = VARIANT::default();
     // SAFETY: 기본값(VT_EMPTY)에 형과 값을 같이 적는다 — 해제할 자원이 없는 형이다.
     unsafe {
@@ -69,7 +69,7 @@ fn mf_variant_u32(value: u32) -> VARIANT {
     variant
 }
 
-fn mf_variant_bool(value: bool) -> VARIANT {
+pub(crate) fn mf_variant_bool(value: bool) -> VARIANT {
     let mut variant = VARIANT::default();
     // SAFETY: 위와 같다.
     unsafe {
@@ -80,11 +80,11 @@ fn mf_variant_bool(value: bool) -> VARIANT {
 }
 
 /// 인코더 속성 하나. `required` 가 거부되면 이 MFT 로는 상한을 지킬 수 없다 — 열지 못한 것으로 친다.
-struct MfCodecProperty {
-    name: &'static str,
-    key: GUID,
-    value: VARIANT,
-    required: bool,
+pub(crate) struct MfCodecProperty {
+    pub(crate) name: &'static str,
+    pub(crate) key: GUID,
+    pub(crate) value: VARIANT,
+    pub(crate) required: bool,
 }
 
 /// PCI 벤더 ID — NVIDIA.
@@ -168,12 +168,12 @@ pub(crate) struct MfHardwareH264Encoder {
     cursor_shapes: CursorShapeInbox,
 }
 
-fn join_com_multithreaded_apartment() -> Result<(), String> {
+pub(crate) fn join_com_multithreaded_apartment() -> Result<(), String> {
     // S_FALSE(이미 MTA)도 성공이다. RPC_E_CHANGED_MODE 면 이 스레드가 STA 라 비동기 MFT 를 부를 수 없다.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(|error| format!("COM did not start in the multithreaded apartment: {error}"))
 }
 
-fn mft_friendly_name(activate: &IMFActivate) -> String {
+pub(crate) fn mft_friendly_name(activate: &IMFActivate) -> String {
     let (mut text, mut length) = (PWSTR::null(), 0);
     match unsafe { activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut text, &mut length) } {
         Ok(()) => {
@@ -207,7 +207,7 @@ fn hardware_h264_encoder_on_adapter(adapter_luid: LUID) -> Result<IMFActivate, S
     activates.into_iter().next().ok_or_else(|| format!("no hardware H.264 encoder on the capture adapter (LUID {:08x}:{:08x})", adapter_luid.HighPart, adapter_luid.LowPart))
 }
 
-fn video_media_type(subtype: &GUID, (width, height): (u32, u32), fps: u32) -> windows::core::Result<IMFMediaType> {
+pub(crate) fn video_media_type(subtype: &GUID, (width, height): (u32, u32), fps: u32) -> windows::core::Result<IMFMediaType> {
     let media_type = unsafe { MFCreateMediaType()? };
     unsafe {
         media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;

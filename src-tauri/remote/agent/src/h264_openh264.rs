@@ -1,9 +1,23 @@
-//! `--capture` 모드의 소프트웨어 H.264 인코더 — OpenH264(소스째 정적 링크, DOCS/remote-native-capture-design.md §3 · §6 D1).
-//! 입력은 CPU 의 BGRA 프레임이다. 하드웨어 인코더(N2 의 `h264_mf_windows`)는 GPU 텍스처를 받아 모양이 달라 trait 로 묶지 않는다.
+//! `--capture` 모드의 소프트웨어 H.264 인코더 — Cisco 가 배포한 OpenH264 바이너리를 실행 중에 로드한다(DOCS/remote-native-capture-design.md
+//! §3 · §6 D1). 소스에서 빌드해 싣지 않는 이유는 H.264 특허다 — Cisco 가 사용료를 내는 것은 Cisco 바이너리를 사용자 기기가 Cisco 서버에서
+//! 직접 받을 때뿐이다(받는 일은 메인 앱의 remote_openh264_codec.rs). 입력은 CPU 의 BGRA 프레임이다(`BgraH264Encoder`).
 
+use std::path::{Path, PathBuf};
+
+use crate::native_capture::BgraH264Encoder;
+use gpv_remote_core::cisco_openh264::{judge_cisco_openh264_library, CiscoOpenh264Unusable, GPV_OPENH264_LIB};
 use openh264::encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, MatrixCoefficients, RateControlMode, UsageType, VuiConfig};
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 use openh264::{OpenH264API, Timestamp};
+
+/// 이 프로세스가 로드할 Cisco 라이브러리(`GPV_OPENH264_LIB`). 후보 목록을 만들 때(session_guard)와 캡쳐 자식이 인코더를 열기 전
+/// (native_capture) 둘 다 본다. 권한 있는 프로세스(SYSTEM · 승격 · root — 로그온 화면 서비스 · 권한 입력 중계가 띄운 캡쳐)는 언제나 Err 다:
+/// 사용자가 쓸 수 있는 폴더의 라이브러리를 그 권한으로 로드하면, 해시를 본 뒤 로드하기 전에 파일 · 정션을 바꿔치는 권한 상승 통로가 된다.
+/// 토큰을 못 읽어도 권한 있는 것으로 본다(`agent_child_mode_refusal`).
+pub(crate) fn cisco_openh264_library_for_this_process() -> Result<PathBuf, CiscoOpenh264Unusable> {
+    let configured = std::env::var_os(GPV_OPENH264_LIB);
+    judge_cisco_openh264_library(configured.as_deref(), crate::agent_child_mode_refusal().is_some(), Path::is_file)
+}
 
 /// `codec_app_def.h` 의 ENCODER_OPTION_TRACE_LEVEL · WELS_LOG_QUIET. 크레이트가 다시 내보내지 않는 값이라 옮겨 적는다.
 const OPENH264_ENCODER_OPTION_TRACE_LEVEL: i32 = 25;
@@ -19,7 +33,9 @@ pub(crate) struct OpenH264ScreenEncoder {
 
 impl OpenH264ScreenEncoder {
     /// `width` · `height` 는 짝수여야 한다(4:2:0). OpenH264 는 첫 `encode` 에서야 매개변수를 검사하므로 크기는 여기서 미리 거른다.
-    pub(crate) fn open(width: u32, height: u32, fps: u32, max_kbps: u32) -> Result<Self, String> {
+    /// `library` 는 Cisco 바이너리다 — 크레이트에 든 허용 목록과 SHA-256 이 맞을 때만 로드된다(`from_blob_path`, 검사를 건너뛰는
+    /// `_unchecked` 는 쓰지 않는다).
+    pub(crate) fn open(library: &Path, width: u32, height: u32, fps: u32, max_kbps: u32) -> Result<Self, String> {
         // 3840x2160(세로 2160x3840)을 넘으면 크레이트가 첫 encode 에서 거절한다 — 레벨 5.2 가 상한이다.
         if width % 2 != 0 || height % 2 != 0 || width == 0 || height == 0 || width.max(height) > 3840 || width.min(height) > 2160 {
             return Err(format!("OpenH264 cannot encode a {width}x{height} picture"));
@@ -39,7 +55,8 @@ impl OpenH264ScreenEncoder {
             // `read_bgra8` 는 BT.601 제한 범위 행렬로 바꾼다(크레이트 rgb2yuv.rs 의 0.257 · 0.504 · 0.098) — VUI 의 행렬도 그것으로 적는다.
             // BT.709 행렬이라 적으면 디코더가 채도 높은 색을 틀리게 되돌린다. 원색 · 전달 특성은 화면(sRGB)의 BT.709 그대로다.
             .vui(VuiConfig::bt709().matrix_coefficients(MatrixCoefficients::Smpte170M));
-        let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|error| format!("OpenH264 did not start: {error}"))?;
+        let api = OpenH264API::from_blob_path(library).map_err(|error| format!("the Cisco OpenH264 library {} was not loaded: {error}", library.display()))?;
+        let mut encoder = Encoder::with_api_config(api, config).map_err(|error| format!("OpenH264 did not start: {error}"))?;
         // 기본 로그 수준은 경고라 초기화 때마다 매개변수 보정 경고 몇 줄을 stderr(= 도우미 로그)에 쓴다. 초기화는 첫 encode 에서
         // 일어나므로 그 전에 끈다. 실패는 OpenH264 의 반환 코드로 오고 그것은 우리 로그에 남는다.
         let mut quiet = OPENH264_WELS_LOG_QUIET;
@@ -51,10 +68,11 @@ impl OpenH264ScreenEncoder {
         let (width, height) = (width as usize, height as usize);
         Ok(Self { encoder, yuv: YUVBuffer::new(width, height), width, height, annexb: Vec::new() })
     }
+}
 
-    /// 한 장을 인코딩해 Annex B 로 돌려준다. 비어 있으면 레이트 컨트롤이 이 장을 건너뛰었다. `ts_ms` 는 실행 시작부터의 캡쳐 시각이다 —
-    /// 레이트 컨트롤이 프레임 간격을 이것으로 잰다.
-    pub(crate) fn encode_bgra(&mut self, bgra: &[u8], ts_ms: u32) -> Result<&[u8], String> {
+impl BgraH264Encoder for OpenH264ScreenEncoder {
+    /// 레이트 컨트롤이 프레임 간격을 `ts_ms` 로 잰다.
+    fn encode_bgra(&mut self, bgra: &[u8], ts_ms: u32) -> Result<&[u8], String> {
         if bgra.len() != self.width * self.height * 4 {
             return Err(format!("a {}x{} frame needs {} BGRA bytes, got {}", self.width, self.height, self.width * self.height * 4, bgra.len()));
         }
@@ -62,9 +80,8 @@ impl OpenH264ScreenEncoder {
         self.encode_last_picture(ts_ms)
     }
 
-    /// 마지막으로 `encode_bgra` 에 넣은 그림을 다시 인코딩한다(정지 직후 화질 보정 장). 변환한 YUV 를 그대로 쓴다 — BGRA 를 장마다
-    /// 따로 보관하면 1440p 에서 14.7MB 를 매 장 복사해야 한다. 첫 `encode_bgra` 전에는 검은 그림이다.
-    pub(crate) fn encode_last_picture(&mut self, ts_ms: u32) -> Result<&[u8], String> {
+    /// 변환한 YUV 를 그대로 쓴다 — BGRA 를 장마다 따로 보관하면 1440p 에서 14.7MB 를 매 장 복사해야 한다. 첫 `encode_bgra` 전에는 검은 그림이다.
+    fn encode_last_picture(&mut self, ts_ms: u32) -> Result<&[u8], String> {
         let encoded = self.encoder.encode_at(&self.yuv, Timestamp::from_millis(u64::from(ts_ms))).map_err(|error| format!("OpenH264 did not encode a frame: {error}"))?;
         self.annexb.clear();
         encoded.write_vec(&mut self.annexb);
@@ -84,7 +101,7 @@ mod rate_control_tests {
     /// 품질 모드도 상한 밑이라(실측 266k) 상한을 지키는지 가리지 못한다. 시계는 흉내만 낸다 — 타임스탬프를 33ms 씩 올린다.
     fn encode_five_seconds(max_kbps: u32, noisy: bool) -> (u64, u32) {
         let (width, height) = (1280, 720);
-        let mut encoder = OpenH264ScreenEncoder::open(width, height, FPS, max_kbps).unwrap();
+        let mut encoder = OpenH264ScreenEncoder::open(&crate::cisco_openh264_library_for_tests(), width, height, FPS, max_kbps).unwrap();
         let mut source = TestPatternSource::new(width, height);
         let (mut bytes, mut skipped) = (0usize, 0);
         for frame_index in 0..FPS * SECONDS {
@@ -196,7 +213,7 @@ pub(crate) mod still_picture_measure {
 }
 
 #[cfg(test)]
-mod still_picture_tests {
+pub(crate) mod still_picture_tests {
     use super::still_picture_measure::*;
     use super::*;
     use openh264::formats::YUVSource;
@@ -209,7 +226,7 @@ mod still_picture_tests {
         let (width, height) = MEASURE_SIZE;
         for (fps, max_kbps) in [(30, 8_000), (30, 4_000)] {
             let bgra_of = |index: usize| -> Vec<u8> { moving_screen_luma(index).into_iter().flat_map(|v| [v, v, v, 255]).collect() };
-            let mut encoder = OpenH264ScreenEncoder::open(width as u32, height as u32, fps, max_kbps).unwrap();
+            let mut encoder = OpenH264ScreenEncoder::open(&crate::cisco_openh264_library_for_tests(), width as u32, height as u32, fps, max_kbps).unwrap();
             let moving = 2 * fps as usize;
             let (mut stream, mut outputs) = (Vec::new(), Vec::new());
             let mut still = Vec::new();
@@ -237,7 +254,7 @@ mod still_picture_tests {
         }
     }
 
-    const SCROLL_LINE_HEIGHT: usize = 18;
+    pub(crate) const SCROLL_LINE_HEIGHT: usize = 18;
     const SCROLL_CELL_WIDTH: usize = 9;
 
     fn scroll_mix(mut x: u64) -> u64 {
@@ -346,7 +363,7 @@ mod still_picture_tests {
         use std::io::Read;
         let (width, height) = size;
         let luma_of = gray_to_luma_table();
-        let mut encoder = OpenH264ScreenEncoder::open(width as u32, height as u32, fps, max_kbps).unwrap();
+        let mut encoder = OpenH264ScreenEncoder::open(&crate::cisco_openh264_library_for_tests(), width as u32, height as u32, fps, max_kbps).unwrap();
         let (mut frames, mut bytes, mut encode_ms, mut stream) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut bgra, mut shown) = (Vec::new(), None);
         while let Some(frame) = next_frame(&bytes) {
@@ -568,14 +585,14 @@ mod still_picture_tests {
 mod build_speed_tests {
     use super::*;
 
-    /// x86 에서 NASM 이 실패하면 OpenH264 가 경고 없이 C 판으로 굽힌다(DOCS/remote-native-capture-design.md §7 N4 · §8 — 1080p 전체
-    /// 스크롤이 C 판 약 70ms, 어셈블리 판 약 15ms). 이 target 폴더의 빌드가 어느 쪽인지 한 줄로 잰다:
+    /// 1080p 전체 스크롤 한 장의 인코딩 시간(DOCS/remote-native-capture-design.md §8 — C 판 약 70ms, 어셈블리 판 약 15ms). 소스 빌드 시절에는
+    /// NASM 이 실패하면 조용히 C 판이 됐다 — 지금은 Cisco 바이너리(어셈블리 판)를 로드하므로 이 PC 의 속도만 잰다:
     /// `cargo test -p gpv-remote-agent openh264_is_the_assembly_build -- --ignored --nocapture`. 다른 일로 바쁜 PC 에서는 느리게 나올 수 있다.
     #[test]
     #[ignore = "measures this machine's build of OpenH264 — run by hand"]
     fn openh264_is_the_assembly_build() {
         let (width, height) = (1920usize, 1080usize);
-        let mut encoder = OpenH264ScreenEncoder::open(width as u32, height as u32, 30, 8_000).unwrap();
+        let mut encoder = OpenH264ScreenEncoder::open(&crate::cisco_openh264_library_for_tests(), width as u32, height as u32, 30, 8_000).unwrap();
         // 글자 줄 비슷한 무늬를 장마다 8줄씩 올린다 — 화면 전체가 바뀐다.
         let texture_rows = height * 2;
         let texture: Vec<u8> = (0..width * texture_rows)
@@ -602,6 +619,6 @@ mod build_speed_tests {
         times.sort();
         let p50 = times[times.len() / 2];
         println!("OpenH264 1920x1080 full-screen scroll: p50 {:.1}ms (assembly build ~15ms, C build ~70ms)", p50.as_secs_f64() * 1000.0);
-        assert!(p50 < std::time::Duration::from_millis(30), "p50 {p50:?} — OpenH264 looks like the C build (check openh264-sys2's build output for \"Failed to compile NASM\")");
+        assert!(p50 < std::time::Duration::from_millis(30), "p50 {p50:?} — OpenH264 encodes like a build without assembly");
     }
 }

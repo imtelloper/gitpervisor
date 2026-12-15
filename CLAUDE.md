@@ -150,8 +150,13 @@ New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\com.greathoon.gitpervisor.d
     없는 세트를 import하면 빌드가 멈춘다 — 라이선스를 보고 추가하라.
   - 분류 요약만 보려면 `node scripts/third-party-notices.mjs --list`.
 - **특허는 저작권 고지로 해결되지 않는다.** H.264 · HEVC · AAC 같은 코덱을 소스에서 빌드해 배포하면 특허 사용료 문제가 따로 생긴다
-  (Cisco가 사용료를 내 주는 건 Cisco가 배포한 OpenH264 바이너리뿐이다). 새로 넣지 말고, 기존 것은 OS 코덱이나
-  Cisco 바이너리를 실행 중에 받는 방식으로 옮긴다.
+  (Cisco가 사용료를 내 주는 건 Cisco가 배포한 OpenH264 바이너리뿐이다). 코덱은 OS 것(Media Foundation · VideoToolbox)을
+  먼저 쓰고, 없을 때만 Cisco 바이너리를 실행 중에 받아 쓴다.
+  - 원격 도우미가 이 구조다(2026-12-15). OpenH264는 `libloading` 피처로만 쓰고 `source` 피처를 켜지 않는다 —
+    `remote_agent_openh264_is_never_built_from_source` 테스트가 잡는다.
+  - Cisco 조건 셋을 지운다고 정리하지 마라: Cisco 서버에서 직접 받기 · 사용자가 끌 수 있기(설정 › 원격) ·
+    "OpenH264 Video Codec provided by Cisco Systems, Inc." 표시.
+  - Cisco 라이브러리는 권한 있는 프로세스(SYSTEM · 승격 · root)에서 로드하지 않는다 — 사용자 폴더의 DLL이라 권한 상승 통로가 된다.
 - **실행 중 받는 외부 도구**(FFmpeg · whisper.cpp · llama.cpp · LSP · Node.js · AI 모델)는 각 배포처에서 직접 받는다.
   우리 릴리스 · 서버에 다시 올려 재배포하지 마라 — 그 순간 GPL 등 그 도구의 배포 의무가 우리에게 온다.
 

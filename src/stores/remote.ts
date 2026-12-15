@@ -19,6 +19,7 @@ export const REMOTE_QUERY_KEYS = {
   hostAddress: ["remote-host-address"],
   hostPeers: ["remote-host-peers"],
   hostAudit: ["remote-host-audit"],
+  openh264Status: ["remote-openh264-status"],
   logonAccess: ["remote-logon-access"],
   logonLease: ["remote-logon-lease"],
   viewerIdentity: ["remote-viewer-identity"],
