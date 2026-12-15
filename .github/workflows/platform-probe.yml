@@ -52,4 +52,6 @@ jobs:
       - name: Remote agent encoders (Cisco OpenH264 load, VideoToolbox)
         if: ${{ !cancelled() }}
         working-directory: src-tauri
-        run: cargo test -p gpv-remote-agent --features fake-agent --lib -- --nocapture native_capture:: h264_ capture_args:: capture_test_pattern::
+        # 한 줄 스칼라로 쓰면 `:: ` 가 YAML 매핑으로 읽혀 워크플로 파일이 통째로 거절된다.
+        run: |
+          cargo test -p gpv-remote-agent --features fake-agent --lib -- --nocapture native_capture:: h264_ capture_args:: capture_test_pattern::
