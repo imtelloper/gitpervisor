@@ -8,7 +8,9 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  FileArchive,
   Folder,
+  FolderArchive,
   FolderOpen,
   FolderSearch,
   Image as ImageIcon,
@@ -51,7 +53,7 @@ import {
 import { favProjectId, openDocWindow } from "../../lib/floating";
 import { isPlayable, viewsInApp } from "../../lib/language-map";
 import { fileIcon, folderIcon } from "../../lib/file-icon";
-import { favRecentMs, ipc, type FavEntry, type OsFileType } from "../../lib/ipc";
+import { errorMessage, favRecentMs, ipc, type FavEntry, type OsFileType } from "../../lib/ipc";
 import { useOsFileTypes } from "../../lib/os-file-type";
 import { compareSortValues, SortLabel, type SortDir, type SortValue, type TableSort } from "../sysmon/sort-table";
 import { joinPathsForPrompt, validateEntryName } from "../../lib/path";
@@ -474,6 +476,42 @@ export default function FolderWindow({
   );
 
   /** 라이트박스에서 지우면 닫지 않고 다음 장(끝이면 앞 장)으로 넘어간다 — 한 장씩 보며 골라내는 동선. */
+  /** 반디집식 빠른 압축 — 묻지 않고 같은 폴더에 zip 을 만든다(이름이 겹치면 번호, Rust `fm_zip_beside`). */
+  const zipEntries = useCallback(
+    (list: FavEntry[]) => {
+      if (!list.length) return;
+      const ui = useUi.getState();
+      const t = currentMessages().folder.window;
+      const toast = ui.pushToast("info", t.zipping, undefined, { durationMs: null });
+      void ipc
+        .favZip(list.map((e) => join(dir, e.name)))
+        .then((zip) => {
+          ui.pushToast("success", t.zipDone(fileNameOf(zip)));
+          if (dirNow.current === dir) void load();
+        })
+        .catch((err) => ui.pushToast("error", errorMessage(err)))
+        .finally(() => ui.dismissToast(toast));
+    },
+    [dir, join, load],
+  );
+
+  const unzipEntry = useCallback(
+    (e: FavEntry) => {
+      const ui = useUi.getState();
+      const t = currentMessages().folder.window;
+      const toast = ui.pushToast("info", t.unzipping, undefined, { durationMs: null });
+      void ipc
+        .favUnzip(join(dir, e.name))
+        .then((folder) => {
+          ui.pushToast("success", t.unzipDone(fileNameOf(folder)));
+          if (dirNow.current === dir) void load();
+        })
+        .catch((err) => ui.pushToast("error", errorMessage(err)))
+        .finally(() => ui.dismissToast(toast));
+    },
+    [dir, join, load],
+  );
+
   const trashLightbox = useCallback(() => {
     const i = images.findIndex((e) => e.name === lightbox);
     if (i < 0) return;
@@ -712,6 +750,9 @@ export default function FolderWindow({
           onOpenInApp={!menu.entry.isDir && viewsInApp(menu.entry.name) ? () => openInApp(menu.entry) : undefined}
           count={picked.has(menu.entry.name) ? pickedShown.length : 1}
           onTrash={() => trashEntries(picked.has(menu.entry.name) ? pickedShown : [menu.entry])}
+          zipName={zipNameFor(picked.has(menu.entry.name) ? pickedShown : [menu.entry], dir)}
+          onZip={() => zipEntries(picked.has(menu.entry.name) ? pickedShown : [menu.entry])}
+          onUnzipHere={!menu.entry.isDir && /\.zip$/i.test(menu.entry.name) ? () => unzipEntry(menu.entry) : undefined}
           onOpen={() =>
             void ipc.favOpen(join(dir, menu.entry.name), "default").catch(() => {
               useUi.getState().pushToast("error", msg.folder.window.openFailed);
@@ -868,6 +909,15 @@ function writeView(root: string, v: View) {
   } catch {
     /* 용량 초과 — 보기 설정은 다음에 기본값으로 뜰 뿐이다 */
   }
+}
+
+const fileNameOf = (p: string) => p.split(/[\\/]/).pop() ?? p;
+
+/** 메뉴에 보일 zip 이름 — Rust `fm_zip_stem` 과 같은 규칙(하나면 그 이름, 파일은 확장자 뗌 · 여럿이면 폴더 이름). 번호는 만들 때 붙는다. */
+function zipNameFor(list: FavEntry[], dir: string): string {
+  const one = list.length === 1 ? list[0] : null;
+  const stem = one ? (one.isDir ? one.name : one.name.replace(/(.)\.[^.]*$/, "$1")) : fileNameOf(dir.replace(/[\\/]+$/, ""));
+  return `${stem || "archive"}.zip`;
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -1529,9 +1579,17 @@ function ItemMenu({
   onOpenInApp,
   count,
   onTrash,
+  zipName,
+  onZip,
+  onUnzipHere,
   onOpen,
   onReveal,
 }: {
+  /** 만들 zip 의 이름(번호 붙기 전) — 메뉴 줄에 보인다. */
+  zipName: string;
+  onZip: () => void;
+  /** .zip 파일일 때만 — 없으면 줄을 안 그린다. */
+  onUnzipHere?: () => void;
   /** 앱 뷰어로 볼 수 있는 파일일 때만 — 없으면 줄을 안 그린다. */
   onOpenInApp?: () => void;
   x: number;
@@ -1577,7 +1635,7 @@ function ItemMenu({
         left: Math.min(x, window.innerWidth - 220),
         top: Math.max(
           0,
-          Math.min(y, window.innerHeight - 264 - (videoTime ? 32 : 0) - (onEdit ? 32 : 0) - (onOpenInApp ? 32 : 0)),
+          Math.min(y, window.innerHeight - 264 - 41 - (onUnzipHere ? 32 : 0) - (videoTime ? 32 : 0) - (onEdit ? 32 : 0) - (onOpenInApp ? 32 : 0)),
         ),
       }}
       onClick={(e) => e.stopPropagation()}
@@ -1619,6 +1677,11 @@ function ItemMenu({
       <Row icon={<Pencil size={14} />} label={msg.folder.window.menuRename} hint="F2" onClick={run(onRename)} />
       <Row icon={<ExternalLink size={14} />} label={msg.folder.menuOpenDefault} onClick={run(onOpen)} />
       <Row icon={<FolderOpen size={14} />} label={msg.folder.menuReveal} onClick={run(onReveal)} />
+      <div className="my-1 border-t border-edge" />
+      <Row icon={<FileArchive size={14} />} label={msg.folder.window.menuZip(zipName)} onClick={run(onZip)} />
+      {onUnzipHere && (
+        <Row icon={<FolderArchive size={14} />} label={msg.folder.window.menuUnzipHere} onClick={run(onUnzipHere)} />
+      )}
       <div className="my-1 border-t border-edge" />
       <Row
         icon={<Trash2 size={14} />}

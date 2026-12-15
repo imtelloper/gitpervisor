@@ -14,6 +14,7 @@ import {
   type Pane as PaneOf,
   type SplitDir,
 } from "../lib/pane-tree";
+import { PROJECT_WINDOW_LABEL_PREFIX } from "../lib/project-window";
 import { detachTerminalKeepPty, disposeTerminal, onTermExit } from "../lib/terminal";
 import { readZoomWidth, type ZoomWidth } from "../lib/zoom-width";
 import { usePromptHistory } from "./promptHistory";
@@ -57,7 +58,10 @@ const WINDOW_LABEL = (() => {
 })();
 const ROLE: WindowRole =
   WINDOW_LABEL === "main" ? "main" : WINDOW_LABEL.startsWith("float-") ? "float" : "mirror";
-export const IS_AGGREGATE_WINDOW = WINDOW_LABEL === "aggregate";
+/** 모아보기를 그리는 별도 창 — 전체 모아보기(`aggregate`) 또는 프로젝트 하나만 거른 프로젝트 창(`project-<id>`).
+ *  둘 다 헤더 닫기 = 창 닫기이고, 세션 이어서 열기가 메인의 선택 프로젝트를 바꾸지 않는다. */
+export const IS_AGGREGATE_WINDOW =
+  WINDOW_LABEL === "aggregate" || WINDOW_LABEL.startsWith(PROJECT_WINDOW_LABEL_PREFIX);
 
 /** 보조 창이 메인에 내리는 터미널 변경 명령 — 스토어 액션과 1:1. */
 export type TerminalsCmd =

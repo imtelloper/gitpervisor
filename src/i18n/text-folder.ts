@@ -74,6 +74,12 @@ const ko = {
     menuTrashMany: (n: number) => `휴지통으로 보내기 (${n}개)`,
     trashedMany: (n: number) => `${n}개를 휴지통으로 보냈습니다`,
     pickedCount: (n: number) => `${n}개 선택`,
+    menuZip: (name: string) => `"${name}" 으로 압축`,
+    menuUnzipHere: "여기에 풀기",
+    zipping: "압축하는 중…",
+    zipDone: (name: string) => `${name} 을 만들었습니다`,
+    unzipping: "압축을 푸는 중…",
+    unzipDone: (folder: string) => `${folder} 폴더에 풀었습니다`,
   },
   // 사진 뷰어(PhotoViewer) — 이름은 옛 라이트박스 그대로 둔다(같은 자리의 같은 기능).
   lightbox: {
@@ -212,6 +218,12 @@ export const folderText = defineText(ko, {
       menuTrashMany: (n) => `Move ${n} ${plural(n, "item", "items")} to trash`,
       trashedMany: (n) => `Moved ${n} ${plural(n, "item", "items")} to trash`,
       pickedCount: (n) => `${n} selected`,
+      menuZip: (name) => `Compress to "${name}"`,
+      menuUnzipHere: "Extract here",
+      zipping: "Compressing…",
+      zipDone: (name) => `Created ${name}`,
+      unzipping: "Extracting…",
+      unzipDone: (folder) => `Extracted into ${folder}`,
     },
     lightbox: {
       rotateLeftTitle: "Rotate view 90° left (Shift+R) — the file is unchanged",

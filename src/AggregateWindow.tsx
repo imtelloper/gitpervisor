@@ -14,8 +14,9 @@ import { SessionHistoryDialog } from "./components/sessions/SessionHistoryDialog
 import { FileTreeDialog } from "./components/tree/FileTreeDialog";
 import { useMessages } from "./i18n/ui-language";
 import { announceAggregateWindow, persistAggregateWindowGeom } from "./lib/aggregate-window";
+import { announceProjectWindow } from "./lib/project-window";
 import { refreshTerminalThemes } from "./lib/terminal";
-import { useSettings } from "./queries";
+import { useProjects, useSettings } from "./queries";
 import { useAgentScanner } from "./stores/agentActivity";
 
 /**
@@ -27,10 +28,15 @@ import { useAgentScanner } from "./stores/agentActivity";
  *
  * 창을 닫아도 PTY는 살아 있다 — 라벨이 `float-`가 아니라 Rust의 Destroyed 핸들러가 세션을
  * 종료하지 않기 때문. 닫히면 메인이 다시 이어받는다.
+ *
+ * `onlyProjectId` = 프로젝트 창(label=`project-<id>`) — 같은 창을 그 프로젝트 셀만 거른 것이다(lib/project-window.ts).
+ * 모달 호스트 목록을 두 벌로 두지 않으려고 이 컴포넌트를 같이 쓴다. 제목은 프로젝트 이름, 자리는 기억하지 않는다.
  */
-export function AggregateWindow() {
+export function AggregateWindow({ onlyProjectId }: { onlyProjectId?: string } = {}) {
   const msg = useMessages();
   const { data: settings } = useSettings();
+  const { data: projects } = useProjects();
+  const projectName = onlyProjectId ? projects?.find((p) => p.id === onlyProjectId)?.name : undefined;
   // 사용량 막대의 리셋 남은 시간용 시계 — 메인 상태 줄과 같은 30초 간격.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -43,11 +49,12 @@ export function AggregateWindow() {
   // 갇혔다(2026-09-02 실측). 효과 정리에서도 보내지 않는다 — StrictMode 이중 마운트가 true·true·false
   // 순서로 도착해 창이 열려 있는데 마지막 false가 남았다(같은 날 실측).
   useEffect(() => {
-    announceAggregateWindow(true);
-  }, []);
+    if (onlyProjectId) announceProjectWindow(onlyProjectId);
+    else announceAggregateWindow(true);
+  }, [onlyProjectId]);
 
-  // 위치·크기·최대화를 적어 둔다 — 다음에 열 때(재시작 포함) 같은 모니터·같은 자리로 연다(태스크 78 D3).
-  useEffect(() => persistAggregateWindowGeom(), []);
+  // 위치·크기·최대화를 적어 둔다 — 다음에 열 때(재시작 포함) 같은 모니터·같은 자리로 연다(태스크 78 D3). 프로젝트 창은 기억하지 않는다.
+  useEffect(() => (onlyProjectId ? undefined : persistAggregateWindowGeom()), [onlyProjectId]);
 
   // AI 작업 감지 — 이 창이 터미널을 가져온 동안 버퍼는 여기에만 있다. 여기서 스캔해 셀·칩을 물들이고 메인에도 보낸다.
   useAgentScanner(true);
@@ -62,12 +69,15 @@ export function AggregateWindow() {
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-base">
       <FloatTitleBar
-        title={msg.windows.aggregateWindow.title}
-        badge={msg.windows.aggregateWindow.badge}
+        title={onlyProjectId ? (projectName ?? "") : msg.windows.aggregateWindow.title}
+        badge={onlyProjectId ? msg.windows.projectWindow.badge : msg.windows.aggregateWindow.badge}
         // 메인 TitleBar 가운데와 같은 도구 줄(모아보기 토글만 뺌 — 이 창이 모아보기다). 이 창엔 TitleBar가 없어서, 없으면 스크린샷
         // 경로를 집거나 메모를 열려고 메인 창으로 건너가야 한다. 버튼은 TitleBar 것을 그대로 쓴다(두 벌이면 한쪽만 고쳐진다).
+        // 프로젝트 창엔 두지 않는다 — 한 프로젝트를 보는 창이고, 도구 줄의 DB·리포트는 전체 모아보기 몫이다.
         center={
-          <TitleBarTools withAggregate={false} dataGpv="aggregate-titlebar-tools" />
+          onlyProjectId ? undefined : (
+            <TitleBarTools withAggregate={false} dataGpv="aggregate-titlebar-tools" />
+          )
         }
         actions={
           <div className="mr-2 flex min-w-0 shrink text-[11px] text-fg-dim">
@@ -76,7 +86,7 @@ export function AggregateWindow() {
         }
       />
       <div className="min-h-0 flex-1">
-        <AggregateTerminals />
+        <AggregateTerminals onlyProjectId={onlyProjectId} />
       </div>
       {/* 이 창에도 확인 모달·토스트가 필요하다 — 터미널 닫기 확인(askConfirm)이 이 창에서 뜨고,
           셀의 프롬프트 목록 복사는 성공/실패를 알려야 한다. 스토어는 창마다 별개라

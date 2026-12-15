@@ -113,7 +113,7 @@ export default function App() {
 
   // 선택 테마를 <html data-theme>로 적용 — CSS 변수 오버라이드가 전체 팔레트를 바꾼다
   useEffect(() => {
-    const theme = settings?.theme ?? "darcula";
+    const theme = settings?.theme ?? "material-monokai";
     document.documentElement.dataset.theme = theme;
     // 다음 실행의 첫 페인트용 캐시 — main.tsx가 렌더 전에 선적용해 시작 플래시를 없앤다
     try {

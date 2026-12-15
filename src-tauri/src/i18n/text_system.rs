@@ -804,6 +804,29 @@ pub fn window_title_aggregate() -> &'static str {
     }
 }
 
+/// 프로젝트 창(`project-<id>`) — 그 프로젝트의 터미널·브라우저만 모아 보는 별도 창.
+pub fn window_title_project(name: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("{name} — 프로젝트 창"),
+        Lang::En => format!("{name} — Project window"),
+    }
+}
+
+/// 프로젝트 id 에 창 라벨로 쓸 수 없는 문자가 있다(UUID 가 아닌, 손으로 고친 projects.json 등).
+pub fn window_project_id_invalid(id: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("프로젝트 창을 열 수 없는 id 입니다: {id}"),
+        Lang::En => format!("Cannot open a project window for this id: {id}"),
+    }
+}
+
+pub fn window_project_schedule_failed(err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("프로젝트 창 예약 실패: {err}"),
+        Lang::En => format!("Failed to schedule project window: {err}"),
+    }
+}
+
 pub fn window_title_screen_capture() -> &'static str {
     match lang() {
         Lang::Ko => "화면 캡쳐",

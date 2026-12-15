@@ -788,6 +788,66 @@ fn place_aggregate_window(win: &tauri::WebviewWindow, g: AggregateWindowGeom) {
     focus_window(win);
 }
 
+/// 프로젝트 창 라벨 접두사 — `project-<projectId>`, 그 프로젝트의 터미널·브라우저 셀만 모아 보는 별도 창.
+/// **`float-`와 달라야 한다** — Destroyed 훅의 float 분기가 라벨 뒷부분을 PTY paneId로 보고 세션을 죽인다.
+/// 이 창도 모아보기 창처럼 메인이 만든 PTY 에 붙기만 하고, 닫히면 원래 주인이 이어받는다(lib/project-window.ts).
+const PROJECT_WINDOW_LABEL_PREFIX: &str = "project-";
+
+/// 프로젝트 창 라벨. Tauri 라벨 허용 문자(`a-zA-Z0-9-/:_`) 밖의 id 는 None — 프로젝트 id 는 UUID 라 늘 통과하지만,
+/// 손으로 고친 projects.json 의 id 가 창 생성 실패로 조용히 끝나지 않게 먼저 거른다. `/`·`:` 는 받지 않는다 — 프런트가
+/// 라벨에서 id 를 도로 떼어 쓰므로(THIS_PROJECT_WINDOW_ID) 그대로 왕복하는 문자만 둔다.
+fn project_window_label(project_id: &str) -> Option<String> {
+    let ok = !project_id.is_empty()
+        && project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| format!("{PROJECT_WINDOW_LABEL_PREFIX}{project_id}"))
+}
+
+/// 라벨 `project-<id>` 의 프로젝트 이름 — 창 제목용. 프로젝트가 지워졌으면 None.
+fn project_window_name(app: &tauri::AppHandle, project_id: &str) -> Option<String> {
+    let state = app.try_state::<AppState>()?;
+    let projects = state.projects.read().unwrap_or_else(|e| e.into_inner());
+    projects.iter().find(|p| p.id == project_id).map(|p| p.name.clone())
+}
+
+/// 프로젝트 하나의 터미널·브라우저만 따로 띄운다(모아보기 묶음 칩 · 사이드바 우클릭 "프로젝트 새 창으로 띄우기").
+/// 프로젝트마다 하나 — 이미 떠 있으면 포커스만. 자리는 기억하지 않는다(다시 열기는 프론트 restoreProjectWindows).
+#[tauri::command(async)]
+fn open_project_window(
+    app: tauri::AppHandle,
+    origin: String,
+    project_id: String,
+) -> Result<(), error::IpcError> {
+    use error::{ErrorCode, IpcError};
+    let name = project_window_name(&app, &project_id)
+        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, i18n::text_git_net::project_not_found()))?;
+    let label = project_window_label(&project_id)
+        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, i18n::text_system::window_project_id_invalid(&project_id)))?;
+    if let Some(win) = app.get_webview_window(&label) {
+        focus_window(&win);
+        return Ok(());
+    }
+    let url = tauri::Url::parse(&origin)
+        .map_err(|e| IpcError::new(ErrorCode::Io, i18n::text_system::window_origin_invalid(e)))?;
+    let app2 = app.clone();
+    app.run_on_main_thread(move || {
+        let r = WebviewWindowBuilder::new(&app2, &label, WebviewUrl::External(url))
+            .title(i18n::text_system::window_title_project(&name))
+            .inner_size(1100.0, 720.0)
+            .min_inner_size(520.0, 320.0)
+            .center()
+            // OS 기본 타이틀바 제거 — 프론트의 FloatTitleBar로 대체 (리사이즈 유지)
+            .decorations(false)
+            .background_color(tauri::window::Color(30, 31, 34, 255))
+            .gpv_webview_env()
+            .build();
+        if let Err(e) = r {
+            log::error!("프로젝트 창 생성 실패 {label}: {e}");
+        }
+    })
+    .map_err(|e| IpcError::new(ErrorCode::Io, i18n::text_system::window_project_schedule_failed(e)))?;
+    Ok(())
+}
+
 /// 파일 하나를 별도 OS 창으로 띄운다(파일트리 우클릭 → 새 창으로 열기).
 ///
 /// **직접 만드는 창의 라벨이 `float-`로 시작하면 안 된다** — Destroyed 핸들러의 float 분기가 그
@@ -1078,6 +1138,15 @@ pub(crate) fn retitle_aux_windows(app: &tauri::AppHandle) {
             i18n::text_system::window_title_aggregate()
         } else if label == commands::CAPTURE_OVERLAY_LABEL {
             i18n::text_system::window_title_screen_capture()
+        } else if let Some(name) = label
+            .strip_prefix(PROJECT_WINDOW_LABEL_PREFIX)
+            .and_then(|id| project_window_name(app, id))
+        {
+            // 제목만 String 이라 여기서 바로 쓴다 — 아래 공용 줄은 &'static str 만 받는다.
+            if let Err(e) = win.set_title(&i18n::text_system::window_title_project(&name)) {
+                log::warn!("[i18n] 창 제목 갱신 실패 {label}: {e}");
+            }
+            continue;
         } else {
             continue;
         };
@@ -1128,6 +1197,7 @@ const AUX_WINDOW_LABELS: [&str; 4] = ["sysmon", "aggregate", commands::REC_FRAME
 fn is_secondary_window(label: &str) -> bool {
     label.starts_with(FLOAT_LABEL_PREFIX)
         || label.starts_with(DOC_LABEL_PREFIX)
+        || label.starts_with(PROJECT_WINDOW_LABEL_PREFIX)
         || AUX_WINDOW_LABELS.contains(&label)
         || remote_viewer_link::is_remote_viewer_window_label(label)
 }
@@ -1703,6 +1773,7 @@ pub fn run() {
             float_redock_begin,
             open_sysmon_window,
             open_aggregate_window,
+            open_project_window,
             open_doc_window,
             prepare_relaunch,
             update_apply::update_download_and_launch_installer,
@@ -1722,6 +1793,8 @@ pub fn run() {
             commands::fav_read,
             commands::fav_open,
             commands::fav_delete,
+            commands::fav_zip,
+            commands::fav_unzip,
             commands::fav_copy_files,
             commands::fav_start_os_drag,
             commands::fav_os_file_types,
@@ -2129,6 +2202,16 @@ pub fn run() {
                             serde_json::json!({ "open": false, "shutdown": shutdown }),
                         );
                     });
+                } else if let Some(project_id) = label.strip_prefix(PROJECT_WINDOW_LABEL_PREFIX) {
+                    // 프로젝트 창의 "꺼짐" — 모아보기 창과 같은 이유로 여기서 알린다(창 자신의 beforeunload 는 유실된다).
+                    // 메인 **과 모아보기 창** 둘 다 들어야 한다: 그 프로젝트 터미널을 원래 주인이 다시 붙인다. PTY 는 그대로다.
+                    shutdown_step("project-window-close", || {
+                        let shutdown = SHUTDOWN_DONE.load(std::sync::atomic::Ordering::SeqCst);
+                        let _ = window.app_handle().emit(
+                            "project-window://state",
+                            serde_json::json!({ "projectId": project_id, "open": false, "shutdown": shutdown }),
+                        );
+                    });
                 } else if remote_viewer_link::is_remote_viewer_window_label(label) {
                     // 창을 닫으면 페이지는 끊기를 부르지 못한다 — 그 창의 탭(뷰어 net)을 여기서 전부 끝낸다(§11.4). 다른 창의 탭은 그대로다.
                     // 세션을 떼어 내기만 하고 net 의 종료는 다른 스레드가 기다린다(이 훅은 메인 이벤트 루프다).
@@ -2229,6 +2312,20 @@ mod tests {
         }
         let stem = remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL_STEM;
         assert!(!stem.starts_with(FLOAT_LABEL_PREFIX) && !stem.starts_with(DOC_LABEL_PREFIX));
+        // 프로젝트 창: 메인과 같이 닫히되 float 분기에 걸려 그 프로젝트 PTY 를 죽이면 안 된다(모아보기 창과 같은 이유)
+        let project = project_window_label("0b6c1c62-7d0e-4d2a-9a51-2f3c4d5e6f70").expect("UUID 는 라벨이 된다");
+        assert!(is_secondary_window(&project));
+        assert!(!project.starts_with(FLOAT_LABEL_PREFIX) && !project.starts_with(DOC_LABEL_PREFIX));
+        assert!(!PROJECT_WINDOW_LABEL_PREFIX.starts_with(FLOAT_LABEL_PREFIX));
+    }
+
+    /// 라벨에 못 쓰는 문자(`.`·공백·한글)와 라벨에서 도로 떼어 쓸 때 어긋나는 `/`·`:` 는 거절한다.
+    #[test]
+    fn project_window_label_rejects_unsafe_ids() {
+        assert_eq!(project_window_label("abc-1_2").as_deref(), Some("project-abc-1_2"));
+        for bad in ["", "a b", "a.b", "a/b", "a:b", "프로젝트"] {
+            assert_eq!(project_window_label(bad), None, "{bad:?}");
+        }
     }
 
     /// 지난 자리는 지금 모니터와 가로 100px 이상 겹치고 제목줄이 그 모니터 안일 때만 쓴다(태스크 78 D3).

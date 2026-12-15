@@ -25,7 +25,7 @@ pub async fn fm_local_unzip(path: &str) -> Result<String, IpcError> {
         .map(|dest| dest.to_string_lossy().into_owned())
 }
 
-fn fm_unzip_beside(zip_path: &Path) -> Result<PathBuf, IpcError> {
+pub(crate) fn fm_unzip_beside(zip_path: &Path) -> Result<PathBuf, IpcError> {
     let shown = zip_path.to_string_lossy();
     let failed = |code, reason: &dyn std::fmt::Display| IpcError::new(code, text_file_manager::fm_unzip_failed(&shown, reason));
     let (Some(parent), Some(stem)) = (zip_path.parent(), zip_path.file_stem()) else {

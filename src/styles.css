@@ -96,6 +96,32 @@
   --color-untrk: #e8a447;
 }
 
+/* Material Monokai Pro — Material Theme UI 의 "Monokai Pro" 배색(바탕 #2d2a2e · 사이드바 #221f22 · 강조 노랑 #ffd866).
+ * 새 설치의 기본 테마다(git/types.rs Settings::default). */
+:root[data-theme="material-monokai"] {
+  --color-base: #2d2a2e;
+  --color-panel: #221f22;
+  --color-raised: #403e41;
+  --color-selection: #5b595c;
+  --color-edge: #403e41;
+  --color-accent: #ffd866;
+  --color-accent-hover: #ffe28c;
+  --color-on-accent: #2d2a2e; /* 밝은 노랑 accent 위엔 어두운 글자 */
+
+  --color-fg: #fcfcfa;
+  --color-fg-muted: #c1c0c0;
+  --color-fg-dim: #939293; /* 바탕 위 4.7:1 · 사이드바 위 5.3:1 */
+
+  --color-ok: #a9dc76;
+  --color-warn: #fc9867;
+  --color-danger: #ff6188;
+
+  --color-mod: #78dce8;
+  --color-add: #a9dc76;
+  --color-del: #939293;
+  --color-untrk: #fc9867;
+}
+
 /* Dracula — 공식 스펙(draculatheme.com): background/foreground/8색이 고정 정의. */
 :root[data-theme="dracula"] {
   --color-base: #282a36; /* 공식 background */

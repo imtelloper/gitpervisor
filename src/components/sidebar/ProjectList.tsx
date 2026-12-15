@@ -8,6 +8,7 @@ import {
   Code2,
   Copy,
   Download,
+  ExternalLink,
   FolderOpen,
   FolderPlus,
   FolderSync,
@@ -35,6 +36,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMessages } from "../../i18n/ui-language";
 import { openTerminalWith, type TerminalAgent, useStartAgent } from "../../lib/agent-launch";
 import { openCodeMapWindow, openLogWindow } from "../../lib/floating";
+import { openProjectWindow } from "../../lib/project-window";
 import type { OpenTarget, Project } from "../../lib/ipc";
 import { errorMessage, ipc, isIpcError } from "../../lib/ipc";
 import { usePanelWidth } from "../../lib/use-panel-width";
@@ -700,8 +702,8 @@ export function ProjectList() {
           style={{
             left: Math.min(menu.x, window.innerWidth - 320), // 세션 열기 항목이 프로젝트 이름을 담아 길다
             // 항목이 늘면 이 상수도 같이 늘려야 한다 — 안 그러면 마지막 항목이 화면 밖으로 나간다
-            // (항목 하나 ≈ 30px · 지금 19~20개 + 구분선 4개).
-            top: Math.max(8, Math.min(menu.y, window.innerHeight - 600)),
+            // (항목 하나 ≈ 30px · 지금 20~21개 + 구분선 4개).
+            top: Math.max(8, Math.min(menu.y, window.innerHeight - 630)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -724,6 +726,15 @@ export function ProjectList() {
             icon={Bot}
             label={msg.app.aggregate.openCodeSessionIn(menu.project.name)}
             onClick={() => handleNewSession(menu.project, "opencode")}
+          />
+          <MenuItem
+            icon={ExternalLink}
+            label={msg.app.aggregate.openProjectWindow}
+            onClick={() => {
+              // 그 프로젝트의 터미널·브라우저만 별도 창으로 — 떠 있는 동안 메인의 그 터미널은 "다른 창에서 표시 중"으로 접힌다.
+              openProjectWindow(menu.project.id);
+              setMenu(null);
+            }}
           />
           <div className="my-1 border-t border-edge" />
           <MenuItem

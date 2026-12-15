@@ -1,5 +1,6 @@
 import {
   CalendarDays,
+  Database,
   FolderOpen,
   Grip,
   History,
@@ -15,6 +16,7 @@ import {
   Server,
   Star,
   StickyNote,
+  Workflow,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -24,6 +26,7 @@ import { isMac } from "../lib/platform";
 import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useOccludesWebview } from "../stores/occlusion";
 import { CodeMapButton } from "./launcher/CodeMapTool";
+import { DbToolButton, ErdToolButton } from "./launcher/DbErdTools";
 import { DisplaySleepButton } from "./launcher/DisplaySleepTool";
 import { FavoriteFilesButton } from "./launcher/FavoriteFilesTool";
 import { HyperVButton, useHyperVAvailable } from "./launcher/HyperVTool";
@@ -56,6 +59,8 @@ const TITLEBAR_TOOL_IDS = [
   "network",
   "displaySleep",
   "codeMap",
+  "db",
+  "erd",
 ] as const;
 export type TitleBarToolId = (typeof TITLEBAR_TOOL_IDS)[number];
 
@@ -78,6 +83,8 @@ const TOOL_ICON: Record<TitleBarToolId, LucideIcon> = {
   network: Network,
   displaySleep: MonitorOff,
   codeMap: MapIcon,
+  db: Database,
+  erd: Workflow,
 };
 
 export function normalizeTitleBarPins(raw: unknown): TitleBarToolId[] {
@@ -161,6 +168,8 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
     network: t.networkButton,
     displaySleep: t.displaySleepButton,
     codeMap: msg.codeMap.name,
+    db: msg.app.aggregate.dbTab,
+    erd: msg.erd.entry.tab,
   };
   const render = (id: TitleBarToolId, className?: string): ReactNode => {
     switch (id) {
@@ -178,6 +187,8 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
       case "network": return <NetworkConnectionsButton className={className} />;
       case "displaySleep": return <DisplaySleepButton className={className} />;
       case "codeMap": return <CodeMapButton className={className} />;
+      case "db": return <DbToolButton className={className} />;
+      case "erd": return <ErdToolButton className={className} />;
       default: {
         const never: never = id;
         return never;

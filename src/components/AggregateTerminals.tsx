@@ -53,8 +53,10 @@ import {
 import { AGGREGATE_ZOOM_KEY } from "../lib/aggregate-window";
 import { agentOf, runWithAgent, type TerminalAgent } from "../lib/agent-launch";
 import { openDbWindow, openErdWindow } from "../lib/floating";
+import { AGGREGATE_OPEN_DB_EVENT } from "./launcher/DbErdTools";
 import { copyWithToast } from "../lib/clipboard";
 import { translateRequest } from "../lib/translate";
+import { openProjectWindow, useProjectWindows } from "../lib/project-window";
 import { readZoomWidth, type ZoomWidth, zoomWidthFrac } from "../lib/zoom-width";
 import { useProjects, useSettings } from "../queries";
 import { useAgentActivity } from "../stores/agentActivity";
@@ -305,10 +307,19 @@ function layoutModeTitle(mode: AggregateLayout, msg: Messages): string {
  * 호스트를 이 그리드 셀로 옮겨 붙인다. 닫으면 워크스페이스가 다시 마운트되며 호스트를 되찾는다.
  * 브라우저 셀은 BrowserPane 재사용 — 같은 id의 네이티브 webview/iframe이 셀 위치로 따라온다.
  */
-export function AggregateTerminals() {
+export function AggregateTerminals({ onlyProjectId }: { onlyProjectId?: string } = {}) {
   const msg = useMessages();
   const setAggregateOpen = useUi((s) => s.setAggregateOpen);
-  const { data: projects } = useProjects();
+  const { data: allProjects } = useProjects();
+  // 프로젝트 창이면 그 프로젝트만 — "+" 메뉴도 그 프로젝트에만 만든다.
+  const projects = useMemo(
+    () => (onlyProjectId ? allProjects?.filter((p) => p.id === onlyProjectId) : allProjects),
+    [allProjects, onlyProjectId],
+  );
+  // 프로젝트 창이 가져간 프로젝트 — 그 셀은 여기서 뺀다(같은 PTY 를 두 창이 attach 하면 서로 뺏는다, lib/project-window.ts).
+  // 목록을 받기 전(ready=false)엔 아무 셀도 그리지 않는다 — 그 사이 붙으면 떠 있는 프로젝트 창의 출력을 뺏는다.
+  const projectWindows = useProjectWindows((s) => s.open);
+  const projectWindowsReady = useProjectWindows((s) => s.ready);
   // 색은 전역 배정(사이드바와 같은 슬롯)에서 출발해, 지금 모아보기에 함께 뜬 프로젝트끼리 비슷한
   // 색이면 그쪽만 옮긴다(spreadProjectSlots) — 칩 몇 개 안에서 청록·청록처럼 겹쳐 헷갈렸다.
   const { pal, slots } = useProjectPaletteSlots();
@@ -344,7 +355,7 @@ export function AggregateTerminals() {
   const reportActive = useUi((s) => s.reportOpen && s.aggregateReportActive);
   const setReportActive = useUi((s) => s.setAggregateReportActive);
   const closeReport = useUi((s) => s.closeReport);
-  // DB 탭 — "+" 메뉴가 만든다. 리포트와 같은 자리(그리드 위를 덮는다)이고 둘 중 하나만 앞에 온다:
+  // DB 탭 — 기능 모음 [DB] 가 만든다(DbErdTools AGGREGATE_OPEN_DB_EVENT). 리포트와 같은 자리(그리드 위를 덮는다)이고 둘 중 하나만 앞에 온다:
   // 리포트가 앞이면 DB 는 뒤로 숨는다(TitleBar 리포트 버튼은 이 상태를 모르고 리포트만 켠다).
   // 모아보기를 닫으면 같이 사라진다 — 연결은 백엔드가 들고 있어 다시 열면 그대로다.
   const [dbTab, setDbTab] = useState(false);
@@ -354,7 +365,6 @@ export function AggregateTerminals() {
   const erdActive = useErd((s) => s.tabOpen && s.front) && !reportActive;
   const setErdFront = useErd((s) => s.setFront);
   const closeErdTab = useErd((s) => s.closeTab);
-  const openErdRoute = useErd((s) => s.openRoute);
   // 이 화면이 마운트된 동안만 ERD 를 탭으로 그린다 — 닫히면 "ERD 보기"는 ERD 창을 연다.
   useEffect(() => {
     useErd.setState({ host: "tab" });
@@ -367,6 +377,15 @@ export function AggregateTerminals() {
     setDbTab(true);
     setDbFront(true);
   };
+  // 기능 모음 [DB] — 이 화면이 떠 있는 동안은 창 대신 여기 탭으로 연다. showDb 는 setState 뿐이라 매 렌더 새로 걸어도 된다.
+  useEffect(() => {
+    const onOpenDb = (e: Event) => {
+      e.preventDefault();
+      showDb();
+    };
+    window.addEventListener(AGGREGATE_OPEN_DB_EVENT, onOpenDb);
+    return () => window.removeEventListener(AGGREGATE_OPEN_DB_EVENT, onOpenDb);
+  });
   const showErd = () => {
     setReportActive(false);
     setDbFront(false);
@@ -422,22 +441,44 @@ export function AggregateTerminals() {
         title: item.title,
       });
     }
+    // 이 창이 그릴 셀만 — 프로젝트 창은 자기 프로젝트만, 나머지는 프로젝트 창이 가져간 프로젝트를 뺀다.
+    const mine = out.filter((c) =>
+      onlyProjectId ? c.projectId === onlyProjectId : projectWindowsReady && !projectWindows.has(c.projectId),
+    );
     // 같은 프로젝트끼리 붙인다 — 탭 생성 순서 그대로면 프로젝트가 뒤섞여 칩 바에서 무엇이
     // 어디 소속인지 읽히지 않는다(색 막대와 짝이 되는 그룹핑의 나머지 절반).
     // 이름 오름차순, 같은 프로젝트 안에서는 원래 순서 유지 — Array#sort는 stable이다.
-    out.sort((a, b) => a.projName.localeCompare(b.projName, "ko"));
+    mine.sort((a, b) => a.projName.localeCompare(b.projName, "ko"));
     const spread = spreadProjectSlots(
-      out.map((c) => c.projName).filter((n) => slots.has(n)),
+      mine.map((c) => c.projName).filter((n) => slots.has(n)),
       slots,
     );
-    return out.map((c) => {
+    return mine.map((c) => {
       const slot = spread.get(c.projName);
       return { ...c, color: slot === undefined ? NO_COLOR : pal[slot] };
     });
-  }, [terminals, projects, homePath, byTerminal, sessionTitles, browserItems, browserTabIds, pal, slots, msg]);
+  }, [
+    terminals,
+    projects,
+    homePath,
+    byTerminal,
+    sessionTitles,
+    browserItems,
+    browserTabIds,
+    pal,
+    slots,
+    msg,
+    onlyProjectId,
+    projectWindows,
+    projectWindowsReady,
+  ]);
 
   // 선택 집합 — 지난번에 숨긴 칸만 빼고 연다(initialSelection). 칸이 아직 없으면 생길 때 정한다(아래 효과).
-  const [restored] = useState(readRestoredCells);
+  // 숨김·확대 기록은 전체 모아보기(메인 안·별도 창) 것이다 — 프로젝트 창은 자기 칸을 전부 보이며 열고 그 기록을 읽지도
+  // 쓰지도 않는다(같은 키를 한 프로젝트만으로 덮으면 다른 프로젝트의 숨김이 사라진다).
+  const [restored] = useState(() =>
+    onlyProjectId ? { hidden: new Set<string>() as ReadonlySet<string>, zoom: null } : readRestoredCells(),
+  );
   const [selected, setSelected] = useState<Set<string>>(() =>
     all.length ? initialSelection(all, restored.hidden) : new Set(),
   );
@@ -486,7 +527,7 @@ export function AggregateTerminals() {
   // 숨김·확대를 적는다(숨김 = 지금 있는 칸 − 선택). 초기 선택 전엔 적지 않는다 — 칸이 아직 없을 때
   // 빈 값으로 덮으면 지난번 기록이 사라진다.
   useEffect(() => {
-    if (!initedRef.current) return;
+    if (!initedRef.current || onlyProjectId) return;
     try {
       localStorage.setItem(HIDDEN_KEY, JSON.stringify(all.filter((c) => !selected.has(c.id)).map((c) => c.id)));
       if (zoomed) localStorage.setItem(ZOOM_KEY, zoomed);
@@ -495,7 +536,7 @@ export function AggregateTerminals() {
     } catch (e) {
       console.warn("[aggregate] 숨김·확대 저장 실패 — 이번 실행 동안만 유지된다:", e);
     }
-  }, [all, selected, zoomed, zoomWidth]);
+  }, [all, selected, zoomed, zoomWidth, onlyProjectId]);
 
   // 사라진 터미널/브라우저는 선택에서 제거
   useEffect(() => {
@@ -994,8 +1035,6 @@ export function AggregateTerminals() {
           projects={projects}
           onCreateTerminal={addTerminal}
           onCreateBrowser={addBrowser}
-          onOpenDb={showDb}
-          onOpenErd={() => openErdRoute({ kind: "list" })}
         />
         {/* 셀 크기 균등 복구 + 모드 선택. 클릭은 지금 모드로 균등 정렬(드래그로 흐트러진 fr 비율과
             확대 상태를 함께 되돌린다 — 확대를 안 풀면 눌러도 화면이 그대로라 고장으로 보인다),
@@ -1330,6 +1369,19 @@ export function AggregateTerminals() {
                 label={msg.app.aggregate.openCodeSessionIn(groupMenu.name)}
                 onClick={() => addAgentTerminal(cells[0].projectId, "opencode")}
               />
+              {/* 이 프로젝트의 셀만 따로 띄운다 — 띄우는 순간 이 화면에선 그 묶음이 빠진다(lib/project-window.ts 소유권).
+                  프로젝트 창 안에선 이미 그 창이라 감춘다. */}
+              {!onlyProjectId && (
+                <MenuRow
+                  icon={<ExternalLink size={13} />}
+                  label={msg.app.aggregate.openProjectWindow}
+                  onClick={() => {
+                    setGroupMenu(null);
+                    setHovered(NO_HOVER);
+                    openProjectWindow(cells[0].projectId);
+                  }}
+                />
+              )}
               {/* 묶음 단위 닫기 — 종류가 섞이므로 "터미널/브라우저"가 아니라 "탭"으로 부른다. */}
               <MenuItem
                 icon={<X size={13} />}
@@ -1458,6 +1510,7 @@ export function AggregateTerminals() {
           onNewClaude={() => addAgentTerminal(chipMenu.cell.projectId, "claude")}
           onNewCodex={() => addAgentTerminal(chipMenu.cell.projectId, "codex")}
           onNewOpenCode={() => addAgentTerminal(chipMenu.cell.projectId, "opencode")}
+          onOpenProjectWindow={onlyProjectId ? undefined : () => openProjectWindow(chipMenu.cell.projectId)}
           onFloat={
             chipMenu.cell.kind === "browser"
               ? () => popOutBrowser(chipMenu.cell.id)
@@ -1509,6 +1562,7 @@ function ChipMenu({
   onNewCodex,
   onNewOpenCode,
   onFloat,
+  onOpenProjectWindow,
   onCloseCell,
 }: {
   cell: CellMeta;
@@ -1531,6 +1585,8 @@ function ChipMenu({
   /** 같은 프로젝트에 OpenCode 세션 셀 — `onNewTerminal`이 있을 때만 의미가 있다. */
   onNewOpenCode?: () => void;
   onFloat?: () => void;
+  /** 이 셀 프로젝트의 프로젝트 창 — 탭 모으기를 끈 칩에도 묶음 메뉴와 같은 항목을 둔다. 프로젝트 창 안에선 넘기지 않는다. */
+  onOpenProjectWindow?: () => void;
   onCloseCell?: () => void;
 }) {
   const msg = useMessages();
@@ -1570,7 +1626,7 @@ function ChipMenu({
           0,
           Math.min(
             y,
-            window.innerHeight - (onTranslate ? 376 : 344) - clipboardHeight,
+            window.innerHeight - (onTranslate ? 376 : 344) - (onOpenProjectWindow ? 32 : 0) - clipboardHeight,
           ),
         ),
       }}
@@ -1656,6 +1712,13 @@ function ChipMenu({
           icon={<ExternalLink size={14} />}
           label={msg.app.aggregate.floatToWindow}
           onClick={run(onFloat)}
+        />
+      )}
+      {onOpenProjectWindow && (
+        <MenuItem
+          icon={<ExternalLink size={14} />}
+          label={msg.app.aggregate.openProjectWindow}
+          onClick={run(onOpenProjectWindow)}
         />
       )}
       {onCloseCell && (
@@ -1824,16 +1887,11 @@ function NewCellButton({
   projects,
   onCreateTerminal,
   onCreateBrowser,
-  onOpenDb,
-  onOpenErd,
 }: {
   projects: Project[] | undefined;
   /** home=true 면 프로젝트 폴더 대신 사용자 홈에서 연다 — projectId 는 칩 묶음용. */
   onCreateTerminal: (projectId: string, initialInput?: InitialInput, home?: boolean) => void;
   onCreateBrowser: (projectId: string) => void;
-  /** DB 는 프로젝트에 속하지 않아 프로젝트 고르기를 거치지 않는다. ERD 도 같다. */
-  onOpenDb: () => void;
-  onOpenErd: () => void;
 }) {
   const msg = useMessages();
   const selectedProjectId = useUi((s) => s.selectedProjectId);
@@ -1931,23 +1989,6 @@ function NewCellButton({
                   icon={<Globe size={14} />}
                   label={newCellLabel("browser", msg)}
                   onClick={() => pickKind("browser")}
-                />
-                <div className="my-1 border-t border-edge/60" />
-                <MenuRow
-                  icon={<Database size={14} />}
-                  label={msg.app.aggregate.dbTab}
-                  onClick={() => {
-                    close();
-                    onOpenDb();
-                  }}
-                />
-                <MenuRow
-                  icon={<Workflow size={14} />}
-                  label={msg.erd.entry.tab}
-                  onClick={() => {
-                    close();
-                    onOpenErd();
-                  }}
                 />
               </>
             ) : (

@@ -1,4 +1,4 @@
-// 테마 시스템 e2e — 6개 테마 id 각각에 대해 set_settings → DOM 반영을 단언한다.
+// 테마 시스템 e2e — 내장 테마 id 각각에 대해 set_settings → DOM 반영을 단언한다.
 // styles.css `[data-theme]` 블록 ↔ themes.ts THEMES 엔트리의 짝 누락은 --color-base가
 // 잡는다: 블록이 빠지면 기본(darcula) 값이 그대로라 "6개 전부 상이" 검사에서 겹쳐 실패.
 // 열린 xterm에는 refreshTerminalThemes 재적용을 .xterm-scrollable-element 배경색으로
@@ -96,7 +96,7 @@ export async function run({ cdp, report: r, fix }) {
   const canMeasureTint = fgOk && floorsOk && bridge.hues > 0;
 
   const orig = await cdp.invoke("get_settings");
-  const origTheme = orig.theme || "darcula";
+  const origTheme = orig.theme || "material-monokai";
   const origSel = await cdp.eval(`window.__gpv.ui.getState().selectedProjectId`);
   let tabId = null;
 

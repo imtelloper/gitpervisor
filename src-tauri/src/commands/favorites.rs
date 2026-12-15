@@ -847,6 +847,35 @@ pub fn fav_delete(state: State<'_, AppState>, paths: Vec<String>) -> Result<(), 
         .map_err(|e| IpcError::new(ErrorCode::Io, text_files::fav_trash_failed(e)))
 }
 
+/// 폴더 창 [압축하기] — 고른 항목(같은 폴더)을 그 폴더의 `<이름>.zip` 으로 묶고 만든 zip 의 경로를 돌려준다.
+/// 원본도 zip 이 생길 폴더도 허용 루트 안이어야 한다 — 루트 자신을 고르면 zip 이 루트 밖(부모)에 생기므로 그 폴더도 검사한다.
+#[tauri::command(async)]
+pub async fn fav_zip(state: State<'_, AppState>, paths: Vec<String>) -> Result<String, IpcError> {
+    let (favs, projects) = roots(&state);
+    let items = fav_delete_targets(&paths, &favs, &projects)?;
+    if let Some(dir) = items.first().and_then(|p| p.parent()) {
+        allowed_in(dir, &favs, &projects)?;
+    }
+    tokio::task::spawn_blocking(move || crate::file_manager::local_zip::fm_zip_beside(&items))
+        .await
+        .map_err(|e| IpcError::new(ErrorCode::Io, crate::i18n::text_file_manager::fm_zip_failed(&paths.join(", "), &e)))?
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// 폴더 창 [여기에 풀기] — zip 옆에 새 폴더를 만들어 푼다(파일 매니저의 `fm_local_unzip` 과 같은 본체 · 같은 zip slip 검사).
+#[tauri::command(async)]
+pub async fn fav_unzip(state: State<'_, AppState>, path: String) -> Result<String, IpcError> {
+    let (favs, projects) = roots(&state);
+    let zip = allowed_in(Path::new(&path), &favs, &projects)?;
+    if let Some(dir) = zip.parent() {
+        allowed_in(dir, &favs, &projects)?;
+    }
+    tokio::task::spawn_blocking(move || crate::file_manager::local_unzip::fm_unzip_beside(&zip))
+        .await
+        .map_err(|e| IpcError::new(ErrorCode::Io, crate::i18n::text_file_manager::fm_unzip_failed(&path, &e)))?
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 fn fav_delete_targets(paths: &[String], favs: &[String], projects: &[String]) -> Result<Vec<PathBuf>, IpcError> {
     paths.iter().map(|p| allowed_in(Path::new(p), favs, projects)).collect()
 }

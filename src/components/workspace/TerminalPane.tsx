@@ -30,6 +30,7 @@ import {
   snapshotSelection,
   unmountTerminalView,
 } from "../../lib/terminal";
+import { useProjectWindows } from "../../lib/project-window";
 import { translateRequest } from "../../lib/translate";
 import { useOccludesWebview } from "../../stores/occlusion";
 import { usePromptHistory } from "../../stores/promptHistory";
@@ -70,17 +71,21 @@ export function TerminalPane({
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   // 분할 배치에서 이웃 브라우저 pane의 네이티브 webview가 이 메뉴를 덮는다 — 열린 동안 숨긴다.
   useOccludesWebview(!!menu);
-  // 모아보기 별도 창이 이 PTY의 출력을 가져간 상태 — 여기 xterm은 갱신되지 않으므로 "멈춘 화면"을
-  // 보여주는 대신 어디서 보고 있는지 알린다(창을 닫으면 자동으로 되돌아온다).
-  const takenByWindow = useUi((s) => s.aggregateWindowOpen);
+  // 모아보기 별도 창이나 이 프로젝트의 프로젝트 창이 이 PTY의 출력을 가져간 상태 — 여기 xterm은 갱신되지
+  // 않으므로 "멈춘 화면"을 보여주는 대신 어디서 보고 있는지 알린다(창을 닫으면 자동으로 되돌아온다).
+  const takenByAggregate = useUi((s) => s.aggregateWindowOpen);
+  const takenByProjectWindow = useProjectWindows((s) => s.open.has(projectId));
+  const takenByWindow = takenByAggregate || takenByProjectWindow;
+  // 프로젝트 창 목록을 아직 못 받았다 — 받기 전에 붙으면 떠 있는 프로젝트 창의 출력을 뺏는다(lib/project-window.ts).
+  const projectWindowsReady = useProjectWindows((s) => s.ready);
 
   useEffect(() => {
     let cancelled = false;
     const el = ref.current;
-    // 모아보기 별도 창이 이 PTY를 보고 있는 동안엔 손대지 않는다 — createTerminal이
+    // 다른 창이 이 PTY를 보고 있는 동안엔 손대지 않는다 — createTerminal이
     // "세션 있으면 attach"라서, 여기서 부르면 아직 안 열어본 탭을 클릭하는 순간 출력을
     // **도로 뺏어와** 저쪽 창의 셀이 죽는다. 창이 닫히면 이 효과가 다시 돌며 이어받는다.
-    if (takenByWindow) return;
+    if (takenByWindow || !projectWindowsReady) return;
     // createTerminal은 무거운 xterm 엔진(~441kB)을 동적 import하므로 async — 로드 후 attach.
     // 첫 터미널 탭에서만 엔진 청크가 로드되고, 이후 생성은 즉시 반환된다.
     void createTerminal({ id: paneId, projectId, fontSize, label: terminalLabel(paneId) }).then(() => {
@@ -97,7 +102,7 @@ export function TerminalPane({
     };
     // fontSize는 생성 시점에만 쓰인다
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paneId, takenByWindow]);
+  }, [paneId, takenByWindow, projectWindowsReady]);
 
   return (
     <div
@@ -134,7 +139,11 @@ export function TerminalPane({
       {takenByWindow && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 bg-base/90 text-xs text-fg-muted">
           <LayoutGrid size={18} className="text-accent" />
-          <span>{msg.git.terminalPane.shownInAggregateWindow}</span>
+          <span>
+            {takenByAggregate
+              ? msg.git.terminalPane.shownInAggregateWindow
+              : msg.git.terminalPane.shownInProjectWindow}
+          </span>
           <span className="text-[11px] text-fg-dim">
             {msg.git.terminalPane.returnsWhenWindowCloses}
           </span>

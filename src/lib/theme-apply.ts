@@ -60,6 +60,27 @@ export const BUILTIN_TOKENS: Record<ThemeName, Record<ThemeToken, string>> = {
     del: "#76869c",
     untrk: "#e8a447",
   },
+  // styles.css `:root[data-theme="material-monokai"]`
+  "material-monokai": {
+    base: "#2d2a2e",
+    panel: "#221f22",
+    raised: "#403e41",
+    selection: "#5b595c",
+    edge: "#403e41",
+    accent: "#ffd866",
+    "accent-hover": "#ffe28c",
+    "on-accent": "#2d2a2e",
+    fg: "#fcfcfa",
+    "fg-muted": "#c1c0c0",
+    "fg-dim": "#939293",
+    ok: "#a9dc76",
+    warn: "#fc9867",
+    danger: "#ff6188",
+    mod: "#78dce8",
+    add: "#a9dc76",
+    del: "#939293",
+    untrk: "#fc9867",
+  },
   // styles.css :67-89
   dracula: {
     base: "#282a36",

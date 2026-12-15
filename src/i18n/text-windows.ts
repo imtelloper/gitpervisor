@@ -8,6 +8,9 @@ const ko = {
     title: "터미널 모아보기",
     badge: "모아보기",
   },
+  projectWindow: {
+    badge: "프로젝트",
+  },
   app: {
     closeConfirmTitle: "터미널이 실행 중입니다",
     closeConfirmMessage: (n: number) =>
@@ -71,6 +74,9 @@ export const windowsText = defineText(ko, {
     aggregateWindow: {
       title: "Terminal aggregate view",
       badge: "Aggregate",
+    },
+    projectWindow: {
+      badge: "Project",
     },
     app: {
       closeConfirmTitle: "Terminals are running",

@@ -426,19 +426,27 @@ export function refreshTerminalThemes(): void {
  * PTY 출력 소비자는 하나뿐이라(`term_attach`가 sink를 교체) 모아보기 별도 창이 열리면 이 창의
  * 터미널은 출력이 끊긴다. 그 창이 닫힐 때 호출해 원래 채널로 다시 붙인다 — xterm 인스턴스와
  * 스크롤백은 그대로였으므로 화면 손실 없이 이어진다(끊긴 동안의 출력은 저쪽 창이 받았다).
+ *
+ * `ofProject` = 다시 붙일 프로젝트만 고른다. 프로젝트 창(lib/project-window.ts)이 아직 가진 프로젝트를 여기서 붙이면
+ * 그 창의 출력을 뺏는다. 이미 이 창에 붙어 있는 터미널에 다시 불러도 무해하다 — 새 채널로 sink 를 갈아 끼울 뿐이다.
  */
-export function reattachAllTerminals(): void {
+export function reattachAllTerminals(ofProject: (projectId: string) => boolean = () => true): void {
   const live = [...registry.values()].filter(
-    (i) => i.status === "live" && i.channel,
+    (i) => i.status === "live" && i.channel && ofProject(i.projectId),
   );
   if (live.length === 0) return;
   for (const inst of live) {
+    // **비우고 되그린다.** 저 창이 갖고 있던 동안의 출력은 이 xterm 에 없다 — 그냥 이어 붙이면 그 사이가 통째로 빠진
+    // 화면이 된다(2026-12-15 프로젝트 창 실측: 창에서 친 명령이 메인 기록에 없었다). 최근 출력(Rust TermTail 256KB)을 받아
+    // 새로 붙는 xterm 과 같은 길로 다시 그린다 — 크기 맞춤도 writeTerminalReplay 가 한다.
+    inst.term.reset();
     // **채널을 새로 만든다.** 쓰던 것을 다시 넘기면 인덱스가 어긋나 출력이 통째로 멎는다
     // (attachOutputChannel 주석 — 이 함수의 원래 구현이 정확히 그 버그였다).
     void invoke("term_attach", {
       termId: inst.id,
-      onData: attachOutputChannel(inst),
-    }).catch(() => {});
+      replay: true,
+      onData: attachOutputChannel(inst, true),
+    }).catch((e: unknown) => console.warn(`[terminal] reattach failed ${inst.id}:`, e));
   }
   // **크기도 되돌려야 한다.** 저쪽 창은 자기 셀 크기로 PTY를 줄여 놓았는데, 이쪽 xterm은 내내
   // 큰 상태였으므로 `fit()`이 아무것도 바꾸지 않아 `onResize`가 안 뜬다 → PTY가 작은 채로 남아

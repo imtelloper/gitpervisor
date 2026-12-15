@@ -121,6 +121,22 @@ pub fn fm_name_exists(path: &str) -> String {
     }
 }
 
+// ── zip 묶기(이 PC · 폴더 창) ────────────────────────────────────────────────
+
+pub fn fm_zip_failed(path: &str, err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("압축하지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not compress ({path}): {err}"),
+    }
+}
+
+pub fn fm_zip_mixed_folders() -> &'static str {
+    match lang() {
+        Lang::Ko => "같은 폴더에 있는 항목만 함께 압축할 수 있습니다",
+        Lang::En => "Only items in the same folder can be compressed together",
+    }
+}
+
 // ── zip 풀기(이 PC) ──────────────────────────────────────────────────────────
 
 pub fn fm_unzip_failed(path: &str, err: &dyn Display) -> String {

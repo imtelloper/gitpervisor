@@ -226,6 +226,7 @@ const ko = {
   },
   terminalPane: {
     shownInAggregateWindow: "모아보기 창에서 표시 중",
+    shownInProjectWindow: "프로젝트 창에서 표시 중",
     returnsWhenWindowCloses: "그 창을 닫으면 여기로 돌아옵니다",
     processExited: "프로세스가 종료되었습니다",
     restart: "재시작",
@@ -529,6 +530,7 @@ export const gitText = defineText(ko, {
     },
     terminalPane: {
       shownInAggregateWindow: "Shown in the Aggregate window",
+      shownInProjectWindow: "Shown in the project window",
       returnsWhenWindowCloses: "Close that window to bring it back here",
       processExited: "Process exited",
       restart: "Restart",

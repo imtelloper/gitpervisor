@@ -212,7 +212,7 @@ export function SettingsDialog() {
 
   // 저장 없이 닫기 — 프리뷰로 바꾼 테마를 저장값으로 복원. 배경클릭·X·취소·Esc 4경로 전부 이 함수.
   const closeWithoutSave = () => {
-    const saved = settings?.theme ?? "darcula";
+    const saved = settings?.theme ?? "material-monokai";
     if (document.documentElement.dataset.theme !== saved) {
       document.documentElement.dataset.theme = saved;
       refreshTerminalThemes();

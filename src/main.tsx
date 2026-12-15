@@ -31,6 +31,7 @@ import {
   watchAggregateWindow,
 } from "./lib/aggregate-window";
 import { armEngagementTracking } from "./lib/engagement";
+import { THIS_PROJECT_WINDOW_ID, useProjectWindows, restoreProjectWindows, watchProjectWindows } from "./lib/project-window";
 import {
   docTarget,
   floatPoolReady,
@@ -321,8 +322,11 @@ function floatWindowTree(paneId: string) {
   );
 }
 
-if (label === "aggregate") {
-  // 터미널 모아보기 전용 창 — 메인의 살아있는 PTY에 재연결해 보여주는 "터미널 벽".
+if (label === "aggregate" || THIS_PROJECT_WINDOW_ID) {
+  // 터미널 모아보기 전용 창 — 메인의 살아있는 PTY에 재연결해 보여주는 "터미널 벽". 프로젝트 창(`project-<id>`)은
+  // 같은 창을 그 프로젝트 셀만 거른 것이다(lib/project-window.ts).
+  // 모아보기 창은 프로젝트 창이 가져간 프로젝트를 그리지 않는다 — 렌더 전에 구독해야 목록을 받기 전에 붙지 않는다.
+  if (!THIS_PROJECT_WINDOW_ID) watchProjectWindows();
   const aggQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   // 셀 헤더의 로고는 메인 창에서 지정한다 — 이 창의 캐시는 그 무효화를 못 듣는다(태스크 54 §1).
   attachLogoEvents(aggQc);
@@ -333,7 +337,7 @@ if (label === "aggregate") {
     <React.StrictMode>
       <QueryClientProvider client={aggQc}>
         <ErrorBoundary>
-          <AggregateWindow />
+          <AggregateWindow onlyProjectId={THIS_PROJECT_WINDOW_ID ?? undefined} />
         </ErrorBoundary>
       </QueryClientProvider>
     </React.StrictMode>,
@@ -455,10 +459,23 @@ if (label === "aggregate") {
       // 한쪽이 멈춘 화면이 된다. 벽은 이제 저 창이 담당한다.
       ui.setAggregateOpen(false);
     } else {
-      reattachAllTerminals();
+      // 프로젝트 창이 아직 가진 프로젝트는 그대로 둔다 — 여기서 붙이면 그 창의 출력을 뺏는다.
+      const taken = useProjectWindows.getState().open;
+      reattachAllTerminals((projectId) => !taken.has(projectId));
     }
   };
   watchAggregateWindow(onAggregateWindow);
+  // 프로젝트 창 — 떠 있는 동안 그 프로젝트 터미널을 그 창이 갖는다(TerminalPane takenByWindow · 메인 안 모아보기는 그 셀을 뺀다).
+  // 닫히면 그 프로젝트만 다시 붙인다. 모아보기 창이 떠 있으면 그 창이 주인이라 그쪽이 다시 그린다(그 창도 같은 이벤트를 듣는다).
+  watchProjectWindows(
+    (closedId) => {
+      if (useUi.getState().aggregateWindowOpen) return;
+      reattachAllTerminals((projectId) => projectId === closedId);
+    },
+    { persist: true },
+  );
+  // 지난번 떠 있던 프로젝트 창을 되살린다 — 위 구독이 유예 동안 그 프로젝트 터미널을 붙이지 않으므로 순서가 이래야 한다.
+  void restoreProjectWindows();
   if (bootAggregateView === "window")
     void restoreAggregateWindow().then((ok) => {
       if (!ok) onAggregateWindow(false); // 메인이 터미널을 도로 맡고, 구독이 키를 지운다

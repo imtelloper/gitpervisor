@@ -7,6 +7,7 @@ import { currentMessages } from "../i18n/ui-language";
 import { handOffBrowser } from "../lib/browser";
 import { openBrowserWindow } from "../lib/floating";
 import { ipc } from "../lib/ipc";
+import { PROJECT_WINDOW_LABEL_PREFIX } from "../lib/project-window";
 import { collectByContent, useTerminals } from "./terminals";
 
 // gp:browser localStorage는 **메인 창만** 쓴다 — 보조 창들은 같은 origin의 공유 키를 쓰므로, 보조 창이 자기
@@ -27,8 +28,13 @@ export const THIS_WINDOW_LABEL = (() => {
     return "main";
   }
 })();
+// 프로젝트 창(`project-<id>`)은 모아보기 창을 한 프로젝트로 거른 것이라 같은 역할이다(lib/project-window.ts).
 const ROLE: BrowserWindowRole =
-  THIS_WINDOW_LABEL === "main" ? "main" : THIS_WINDOW_LABEL === "aggregate" ? "aggregate" : "other";
+  THIS_WINDOW_LABEL === "main"
+    ? "main"
+    : THIS_WINDOW_LABEL === "aggregate" || THIS_WINDOW_LABEL.startsWith(PROJECT_WINDOW_LABEL_PREFIX)
+      ? "aggregate"
+      : "other";
 
 // external=네이티브 자식 webview(github/google 등), iframe=localhost dev 프리뷰(React <iframe>)
 export type BrowserMode = "native" | "iframe";

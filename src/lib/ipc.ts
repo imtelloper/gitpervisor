@@ -2707,6 +2707,10 @@ export const ipc = {
    *  백엔드가 다른 `fav_*` 와 같은 허용 루트 검사를 거친다(commands/favorites.rs `fav_delete`). 여러 개는 전부 검사한 뒤
    *  한 번에 보낸다 — 하나라도 루트 밖이면 아무것도 지우지 않는다. */
   favDelete: (paths: string[]) => callMutating<void>("fav_delete", { paths }),
+  /** 폴더 창 [압축하기] — 같은 폴더의 항목들을 그 폴더의 `<이름>.zip`(있으면 번호)으로 묶고 zip 경로를 돌려준다(commands/favorites.rs `fav_zip`). */
+  favZip: (paths: string[]) => callMutating<string>("fav_zip", { paths }, 2 * 60 * 60_000),
+  /** 폴더 창 [여기에 풀기] — zip 옆 새 폴더에 풀고 그 경로를 돌려준다(`fav_unzip`). */
+  favUnzip: (path: string) => callMutating<string>("fav_unzip", { path }, 2 * 60 * 60_000),
   /** 폴더 창 ⌘C — 고른 항목을 **파일로** 클립보드에 올린다(Windows 는 `text` 도 함께). commands/favorites.rs `fav_copy_files`. */
   favCopyFiles: (paths: string[], text: string) => callMutating<void>("fav_copy_files", { paths, text }),
   /** 폴더 창 → 앱 밖·메인 창 트리로 OS 드래그(복사). `startOsFileDrag` 와 같은 이유로 callMutating. 왼쪽 버튼이 눌린 채 불러야 한다. */
