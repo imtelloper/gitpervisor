@@ -94,16 +94,26 @@ ffmpeg 를 떼면 따라오는 것:
   맥 로그인 창)에서도 남는다.
 - 어댑터 벤더로 거르는 표는 없다(하드웨어 MFT 열거가 어댑터 LUID 로 거른다). 소프트웨어 후보(`h264_mf_sw` · `openh264` · macOS 둘 다)는
   2560×1440 상자 · 소프트웨어 fps 다.
-- **macOS VideoToolbox — 실기 필수(맥)** `[미실측]`: Windows 개발기에서 `cargo check --target aarch64-apple-darwin` 까지만 했다. Mac 에서
-  볼 것: 넣은 장마다 그 장이 곧바로 나오는가(`VTCompressionSessionCompleteFrames` 로 맞춘 동기 계약) · 첫 장 뒤 IDR 이 없는가 · 상한
-  (`DataRateLimits`) · 버려진 장 · 로그인 창(LaunchDaemon/Agent) 컨텍스트에서 열리는가 · Intel Mac. 크기 · fps 는 잰 뒤에 하드웨어 값으로
-  올린다. 탐침: `.github/workflows/platform-probe.yml`.
+- **macOS VideoToolbox — GitHub 러너(macOS arm64) 실측 통과(2026-12-15, `platform-probe`)**: 넣은 장마다 그 장이 곧바로 나오고 첫 장만
+  SPS · PPS · IDR 이다(`videotoolbox_returns_each_picture_at_once_with_one_idr_at_the_head`). Cisco `.dylib`(arm64) · Linux `.so` 도 같은
+  회차에서 해시 확인을 지나 로드 · 인코딩했고, Linux 는 도우미 캡쳐 자식이 Xvfb 화면을 잡는 것까지 통과했다(`x11_capture_process`).
+  `[미실측]` 실제 Mac 의 화면 · 로그인 창(LaunchDaemon/Agent) 컨텍스트 · Intel Mac · 상한(`DataRateLimits`)이 실제 화면에서 지켜지는가.
+  크기 · fps 는 잰 뒤에 하드웨어 값으로 올린다.
+- **Windows N · KN 판(Media Feature Pack 없음 — mfplat.dll 이 없다)**: 도우미는 `mfplat.dll` 을 지연 로드하고(`remote/bins/build.rs`) 두 MFT 는
+  열기 전에 DLL 유무를 본다(`media_foundation_available`) — 없으면 종료 코드 24 로 끝나 `openh264` 로 내려간다. **권한 있는 프로세스에는
+  남는 후보가 없다**: 잠금 화면 · UAC 창 · 로그온 화면은 보이지 않는다(뷰어는 "화면을 기다리는 중…", 입력은 닿는다 — 2026-12-16 VM 에서
+  mfplat.dll 이름을 바꿔 실측). 해결은 그 PC 에 Media Feature Pack 을 까는 것이다(`DOCS/TROUBLESHOOTING.md` §22). Cisco 라이브러리를
+  SYSTEM 에 로드시키는 식으로 메우지 마라(§5 빌드 — 권한 상승 통로).
 
 **GPU 가 없는 PC**(가상 머신 · 기본 디스플레이 어댑터로 도는 서버): `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` 를 단 11.x 장치를 만들지 못한다
 (`DXGI_ERROR_UNSUPPORTED`) — 접속하자마자 `captureFailed` 로 끝났다(2026-12-08 Hyper-V VM 실기). 그 플래그 없이 다시 만들면 소프트웨어
 렌더러 장치가 나오고 Desktop Duplication 은 그대로 된다. 그 장치에는 비디오 프로세서가 없으므로 인코더 ①은 바로 실패해 ②로 내려가고,
 축소는 CPU(`capture_frame_scale.rs` — X11 · macOS 가 쓰는 것)가 한다. 회전한 화면은 이 경로에서 열지 않는다(CPU 회전이 없다 — 그런
 PC 가 나오면 붙인다). 실측: Windows 11 VM 1024×768, OpenH264 로 세션이 붙고 화면이 나온다(뷰어에는 "인코더가 바뀌었습니다" 안내가 한 번 뜬다).
+2026-12-16 다시 잰 것(시험 판 0.96.0, Windows 11 VM 호스트 ↔ Windows 10 VM 뷰어): 평소 데스크톱 · UAC 창 · 잠금 화면(접속한 채 잠그기 ·
+잠긴 상태에서 새 접속) · 로그온 화면(로그오프 · 재부팅 직후 · 원격 로그온 뒤 인계) 모두 `h264_mf` 실패(24) → `h264_mf_sw` 로 화면이 왔다 —
+SYSTEM 프로세스에서도 Microsoft 소프트웨어 MFT 가 열린다. 로그온 화면 첫 키프레임 684~722ms. SYSTEM 캡쳐 자식에 `--encoder openh264` 를
+주면 스스로 거절한다(24). 증거: `F:\gpv-update-test\results\remote-session\mfsw-20261216\`.
 
 Windows.Graphics.Capture(WGC)를 쓰지 않는 이유: 커서 합성을 OS 가 해 주지만 Windows 10 에서는 캡쳐 중 노란 테두리를 끌 수 없고,
 지금 잰 수치 · 보안 데스크톱 동작이 전부 Desktop Duplication 기준이다.

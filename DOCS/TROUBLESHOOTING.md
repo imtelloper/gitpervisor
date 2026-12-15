@@ -1063,3 +1063,19 @@ uprobe:/lib/x86_64-linux-gnu/libc.so.6:exit, uprobe:/lib/x86_64-linux-gnu/libc.s
   ```
   `remote-logon` 폴더에는 호스트 키 사본이 있다 — 서비스를 지웠으면 같이 지운다. `rmdir` 전에 그 폴더가 정션이 아닌지(`dir /al C:\ProgramData\Gitpervisor`)
   본다.
+
+---
+
+## 22. 원격: 화면이 안 온다 — 인코더(OpenH264 코덱 · Windows N/KN 판)
+
+원격 호스트는 H.264 인코더를 차례로 시도한다: Windows 는 GPU 인코더 → Windows 내장 소프트웨어 인코더 → OpenH264, macOS 는
+VideoToolbox → OpenH264, Linux 는 OpenH264 뿐이다. OpenH264 는 앱에 들어 있지 않고 **Cisco 서버에서 받아 쓴다**(H.264 특허 — 설계
+`DOCS/remote-native-capture-design.md` §3.1 · §5).
+
+- **뷰어에 "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다"**: 호스트 PC 의 설정 › 원격 「OpenH264 코덱 받기」를 본다. 꺼져 있으면 켜고,
+  "받지 못했습니다"면 [다시 시도] — `ciscobinary.openh264.org` 로 나가는 HTTPS 가 막힌 망이면 못 받는다. Linux 호스트는 이것이 있어야만
+  화면을 보낸다.
+- **Windows N · KN 판 호스트에서 잠금 화면 · UAC 창 · 로그온 화면만 안 보인다**(뷰어가 "화면을 기다리는 중…"에 머문다 — 입력은 닿는다):
+  그 판에는 Media Foundation 이 없어 Windows 내장 인코더를 못 쓰고, 권한 있는 프로세스는 OpenH264 를 로드하지 않는다. 호스트 PC 에
+  **Media Feature Pack** 을 깐다(설정 › 앱 › 선택적 기능 › 기능 추가 › "미디어 기능 팩", 재부팅). 평소 데스크톱은 OpenH264 로 나온다.
+- 어느 인코더가 골라졌는지는 호스트 PC 로그(`Gitpervisor.log`)의 `capture child spawned encoder=…` 줄로 본다.
