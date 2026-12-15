@@ -3182,6 +3182,7 @@ dependencies = [
  "gpv-remote-core",
  "iroh",
  "iroh-relay",
+ "portmapper",
  "serde",
  "serde_json",
  "tokio",

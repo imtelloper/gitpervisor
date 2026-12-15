@@ -234,6 +234,26 @@ mod tests {
         assert!(resolved.as_ref().is_ok_and(|found| found.is_empty()), "localhost resolved to {resolved:?}");
     }
 
+    /// 실기 전용 — 이 PC 의 공유기에 묻고, 켠 엔드포인트를 잠시 띄워 둔다(공개 릴레이 n0 에 붙는다):
+    /// `cargo test -p gpv-remote-net --lib real_router_port_mapping -- --ignored --nocapture`.
+    /// ① 공유기가 UPnP · PCP · NAT-PMP 중 무엇을 받는지 ② `port_mapping` 을 켠 엔드포인트가 `GPV_PORTMAP_HOLD_SECS`(기본 20)초 떠 있는
+    /// 동안 공유기의 매핑 표(Windows: `HNetCfg.NATUPnP` 의 StaticPortMappingCollection)에 그 UDP 포트가 생기는지를 밖에서 본다.
+    /// 공유기가 셋 다 끈 망 · CGNAT 뒤는 ①이 전부 false 다 — 실패가 아니라 그 망의 성질이라 단언하지 않는다.
+    #[tokio::test]
+    #[ignore]
+    async fn real_router_port_mapping() {
+        let probe = portmapper::Client::new(portmapper::Config::default()).probe().await;
+        eprintln!("router probe: {probe:?}");
+        let relay_map = relay_map_from_urls(&gpv_remote_core::host_control_messages::DEFAULT_HOST_RELAY_URLS.iter().map(|url| url.to_string()).collect::<Vec<_>>()).unwrap();
+        let endpoint = bind_remote_endpoint(SecretKey::generate(), relay_map, true, true, RelayCertificateTrust::WebPki).await.unwrap();
+        eprintln!("port_mapping=true bound={:?}", endpoint.bound_sockets());
+        let hold = std::env::var("GPV_PORTMAP_HOLD_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(20);
+        tokio::time::sleep(Duration::from_secs(hold)).await;
+        let public: Vec<_> = endpoint.addr().ip_addrs().copied().filter(|addr| !is_this_machine_or_private_network(addr.ip())).collect();
+        eprintln!("public candidates={public:?}");
+        close_remote_endpoint(endpoint).await;
+    }
+
     #[test]
     fn key_file_is_created_once_and_read_back_the_same() {
         let dir = std::env::temp_dir().join(format!("gpv-rnet-key-{}-{:?}", std::process::id(), std::thread::current().id()));

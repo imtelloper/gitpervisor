@@ -26,6 +26,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 # 기한 테스트가 가상 시계로 돈다(start_paused).
 tokio = { version = "1", features = ["test-util"] }
+# 실기 전용 `real_router_port_mapping` 이 공유기에 직접 묻는다 — iroh 가 끌어오는 것과 같은 판 · 같은 피처.
+portmapper = { version = "=0.20.2", default-features = false }
 # 통합 테스트의 allowlist 릴레이(AccessControl)만 쓴다.
 iroh-relay = { version = "=1.5.0", default-features = false, features = ["tls-ring", "server"] }
 

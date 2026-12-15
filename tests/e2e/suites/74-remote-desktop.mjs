@@ -610,6 +610,21 @@ export async function run({ cdp: main, report: r, fix, port }) {
       await click(main, '[data-gpv="remote-add-device-submit"]');
       const row = await poll(() => dom(main, `[data-gpv="remote-peer-row"][data-viewer-id=${J(myViewerId)}]`), (v) => !!v, 40, 250);
       if (!r.check("기기 추가 → 목록에 그 기기가 생긴다", !!row && row.text.includes(PEER_NAME), row?.text.slice(0, 80))) return;
+      // 공유기 포트 열기 요청 — 켜면 host.json 에 남고 엔드포인트를 다시 열어도 받는 중으로 돌아온다. 끄고 다음으로 간다.
+      const mapBox = await poll(() => dom(main, '[data-gpv="remote-port-mapping"]'), (v) => !!v, 20, 250);
+      r.check("설정 › 원격: 공유기 포트 열기 요청 체크박스가 있고 처음엔 꺼져 있다", mapBox?.checked === false, J(mapBox));
+      for (const want of [true, false]) {
+        await click(main, '[data-gpv="remote-port-mapping"]');
+        const cfg = await poll(() => callIn(main, "remote_host_config_get"), (c) => c.ok && c.r.portMapping === want, 40, 250);
+        const back = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && s.r.listening === true, 120, 250);
+        const ticked = await poll(() => dom(main, '[data-gpv="remote-port-mapping"]'), (v) => v?.checked === want, 20, 250);
+        r.check(`포트 열기 요청 ${want ? "켜기" : "끄기"}: 저장되고 · 다시 열린 엔드포인트가 받는 중이고 · 체크박스가 따라온다`,
+          cfg.ok && cfg.r.portMapping === want && back.ok && back.r.listening === true && ticked?.checked === want,
+          `${J(cfg.ok ? cfg.r : cfg.message)} · listening=${back.ok && back.r.listening} · checked=${ticked?.checked}`);
+      }
+      const audit = await callIn(main, "remote_host_audit_tail", { limit: 20 });
+      const mapLines = audit.ok ? audit.r.filter((e) => e.kind === "portMappingChanged").map((e) => e.enabled) : null;
+      r.check("감사 기록에 포트 열기 요청 켬 · 끔이 남는다(최신이 먼저: 끔 → 켬)", J(mapLines) === J([false, true]), J(audit.ok ? mapLines : audit.message));
       if (process.env.GPV_E2E_SHOTS) {
         await main.eval(`document.querySelector('[data-gpv="remote-peer-row"]')?.scrollIntoView({ block: "center" })`);
         await sleep(400);
