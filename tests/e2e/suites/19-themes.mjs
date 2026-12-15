@@ -96,7 +96,7 @@ export async function run({ cdp, report: r, fix }) {
   const canMeasureTint = fgOk && floorsOk && bridge.hues > 0;
 
   const orig = await cdp.invoke("get_settings");
-  const origTheme = orig.theme || "material-monokai";
+  const origTheme = orig.theme || "monokai-soft";
   const origSel = await cdp.eval(`window.__gpv.ui.getState().selectedProjectId`);
   let tabId = null;
 

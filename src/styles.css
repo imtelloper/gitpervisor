@@ -96,30 +96,31 @@
   --color-untrk: #e8a447;
 }
 
-/* Material Monokai Pro — Material Theme UI 의 "Monokai Pro" 배색(바탕 #2d2a2e · 사이드바 #221f22 · 강조 노랑 #ffd866).
+/* Monokai Soft — 원조 Monokai 의 색 배치(분홍 키워드 · 노랑 문자열 · 초록 함수)를 따른 자체 배색. 따뜻한 회갈색 바탕 #2a2826 ·
+ * 사이드바 #201e1c · 강조 노랑 #f4cf6a. 유료 테마(Monokai Pro 등)의 색값을 옮겨 오지 마라 — 이름 · 값 모두 우리 것이어야 한다.
  * 새 설치의 기본 테마다(git/types.rs Settings::default). */
-:root[data-theme="material-monokai"] {
-  --color-base: #2d2a2e;
-  --color-panel: #221f22;
-  --color-raised: #403e41;
-  --color-selection: #5b595c;
-  --color-edge: #403e41;
-  --color-accent: #ffd866;
-  --color-accent-hover: #ffe28c;
-  --color-on-accent: #2d2a2e; /* 밝은 노랑 accent 위엔 어두운 글자 */
+:root[data-theme="monokai-soft"] {
+  --color-base: #2a2826;
+  --color-panel: #201e1c;
+  --color-raised: #3b3835;
+  --color-selection: #55514c;
+  --color-edge: #3b3835;
+  --color-accent: #f4cf6a;
+  --color-accent-hover: #f8dc8e;
+  --color-on-accent: #2a2826; /* 밝은 노랑 accent 위엔 어두운 글자 */
 
-  --color-fg: #fcfcfa;
-  --color-fg-muted: #c1c0c0;
-  --color-fg-dim: #939293; /* 바탕 위 4.7:1 · 사이드바 위 5.3:1 */
+  --color-fg: #f3f0e8;
+  --color-fg-muted: #bfbab2;
+  --color-fg-dim: #96918a; /* 바탕 위 4.7:1 · 사이드바 위 5.3:1 */
 
-  --color-ok: #a9dc76;
-  --color-warn: #fc9867;
-  --color-danger: #ff6188;
+  --color-ok: #9fd474;
+  --color-warn: #f39a62;
+  --color-danger: #f2647f;
 
-  --color-mod: #78dce8;
-  --color-add: #a9dc76;
-  --color-del: #939293;
-  --color-untrk: #fc9867;
+  --color-mod: #6fd0dc;
+  --color-add: #9fd474;
+  --color-del: #96918a;
+  --color-untrk: #f39a62;
 }
 
 /* Dracula — 공식 스펙(draculatheme.com): background/foreground/8색이 고정 정의. */

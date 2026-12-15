@@ -11,7 +11,7 @@ import { currentMessages } from "../i18n/ui-language";
 export type ThemeName =
   | "darcula"
   | "monokai"
-  | "material-monokai"
+  | "monokai-soft"
   | "light"
   | "dracula"
   | "nord"
@@ -94,14 +94,15 @@ export const THEMES: readonly ThemeMeta[] = [
     monacoTheme: "gitpervisor-monokai",
     swatch: ["#070a11", "#4fb4e6", "#6cd07f", "#f0556a"],
   },
-  // Material Theme UI 의 "Monokai Pro" 배색(사용자 요청 2026-12-15 — 새 설치의 기본 테마, git/types.rs Settings::default).
+  // 원조 Monokai 색 배치를 따른 자체 배색(사용자 요청 2026-12-15 — 새 설치의 기본 테마, git/types.rs Settings::default).
+  // 유료 테마 이름(Monokai Pro · Material Theme)과 그 색값은 쓰지 않는다.
   // 위 "monokai" 는 로고에 맞춘 파랑·검정 변형이라 따로 둔다.
   {
-    id: "material-monokai",
-    label: "Material Monokai Pro",
+    id: "monokai-soft",
+    label: "Monokai Soft",
     kind: "dark",
-    monacoTheme: "gitpervisor-material-monokai",
-    swatch: ["#2d2a2e", "#ffd866", "#a9dc76", "#ff6188"],
+    monacoTheme: "gitpervisor-monokai-soft",
+    swatch: ["#2a2826", "#f4cf6a", "#9fd474", "#f2647f"],
   },
   {
     id: "dracula",

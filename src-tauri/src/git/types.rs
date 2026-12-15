@@ -254,8 +254,8 @@ pub struct Settings {
     pub remote_refresh_minutes: u32,
     pub diff_font_size: u32,
     pub confirm_discard: bool,
-    /// UI 테마 이름 ("darcula" | "monokai" | "material-monokai" | "light" | "dracula" | "nord" | "solarized-light").
-    /// 새 설치의 기본은 material-monokai(사용자 요청 2026-12-15).
+    /// UI 테마 이름 ("darcula" | "monokai" | "monokai-soft" | "light" | "dracula" | "nord" | "solarized-light").
+    /// 새 설치의 기본은 monokai-soft(사용자 요청 2026-12-15).
     /// 자유 문자열 통과 — 검증·렌더는 프론트(themes.ts, 미지 id는 darcula 폴백)가 담당.
     pub theme: String,
     /// 임베디드 터미널 셸 (null/빈값 = 자동: pwsh→powershell→cmd / $SHELL)
@@ -388,7 +388,7 @@ impl Default for Settings {
             remote_refresh_minutes: 5,
             diff_font_size: 13,
             confirm_discard: true,
-            theme: "material-monokai".to_string(),
+            theme: "monokai-soft".to_string(),
             terminal_shell: None,
             terminal_font_size: 13,
             terminal_start_agent: String::new(),
