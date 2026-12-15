@@ -1807,6 +1807,7 @@ pub fn run() {
             commands::fav_open,
             commands::fav_delete,
             commands::fav_archive,
+            commands::open_third_party_notices,
             commands::fav_extract,
             commands::fav_copy_files,
             commands::fav_start_os_drag,

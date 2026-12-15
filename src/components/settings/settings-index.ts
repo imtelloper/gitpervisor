@@ -159,6 +159,7 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   // 업데이트 (즉시 액션 — key null)
   { category: "update", key: null, id: "appUpdate" },
   { category: "update", key: null, id: "autoUpdateCheck" },
+  { category: "update", key: null, id: "thirdPartyNotices" },
 ];
 
 /**

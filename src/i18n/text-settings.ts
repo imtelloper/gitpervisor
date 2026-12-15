@@ -200,6 +200,8 @@ const ko = {
   },
   update: {
     heading: "업데이트",
+    thirdPartyNotices: "오픈소스 라이선스",
+    thirdPartyNoticesHint: "이 앱에 들어 있는 오픈소스 구성 요소와 각 라이선스 전문을 엽니다",
     currentVersion: "현재 버전",
     newVersionBadge: "새 버전",
     upToDate: "최신 버전입니다",
@@ -531,6 +533,7 @@ const ko = {
     mcpToken: { label: "MCP 토큰", keywords: ["mcp", "토큰", "인증", "등록"] },
     appUpdate: { label: "앱 업데이트", keywords: ["업데이트", "버전", "새 버전", "설치"] },
     autoUpdateCheck: { label: "시작 시 자동 확인", keywords: ["자동", "확인", "업데이트"] },
+    thirdPartyNotices: { label: "오픈소스 라이선스", keywords: ["라이선스", "라이센스", "오픈소스", "고지", "저작권"] },
   },
 };
 
@@ -730,6 +733,8 @@ export const settingsText = defineText(ko, {
     },
     update: {
       heading: "Updates",
+      thirdPartyNotices: "Open-source licenses",
+      thirdPartyNoticesHint: "Opens the list of open-source components in this app with their full license texts",
       currentVersion: "Current version",
       newVersionBadge: "New",
       upToDate: "You're up to date",
@@ -1073,6 +1078,7 @@ export const settingsText = defineText(ko, {
       mcpToken: { label: "MCP token", keywords: ["mcp", "token", "auth", "register"] },
       appUpdate: { label: "App update", keywords: ["update", "version", "upgrade"] },
       autoUpdateCheck: { label: "Check automatically at startup", keywords: ["auto", "check"] },
+      thirdPartyNotices: { label: "Open-source licenses", keywords: ["license", "open source", "notice", "copyright"] },
     },
   },
 });

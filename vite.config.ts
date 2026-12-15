@@ -1,13 +1,15 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+// 오픈소스 고지 대상(번들에 실제로 들어간 npm 패키지)을 적는다 — scripts/third-party-notices.mjs
+import { gpvBundledPackages } from "./scripts/vite-bundled-packages.mjs";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), gpvBundledPackages()],
 
   // @jsquash/avif는 emscripten 글루 + .wasm을 동적 import한다. esbuild 사전번들에 끌려가면
   // 코덱 wasm 경로 해석이 깨지므로 제외해 런타임 동적 import 그대로 둔다(AVIF 인코딩 전용).
@@ -20,6 +22,7 @@ export default defineConfig(async () => ({
   // worker.format("iife")는 코드 스플리팅과 충돌하므로 ES 모듈 워커로 빌드한다(Chromium 지원).
   worker: {
     format: "es",
+    plugins: () => [gpvBundledPackages()],
   },
 
   build: {

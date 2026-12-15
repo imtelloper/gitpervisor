@@ -32,7 +32,8 @@
     "createUpdaterArtifacts": true,
     "resources": {
       "resources/tools/*": "tools",
-      "resources/conpty": "conpty"
+      "resources/conpty": "conpty",
+      "resources/THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt"
     },
     "publisher": "imtelloper <newtype9556@gmail.com>",
     "copyright": "Copyright © 2026 imtelloper",

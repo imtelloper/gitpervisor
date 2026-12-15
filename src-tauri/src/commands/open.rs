@@ -352,6 +352,22 @@ pub fn reveal_path(path: String) -> Result<(), IpcError> {
     reveal(p)
 }
 
+/// 설정 › 업데이트 [오픈소스 라이선스] — 설치본에 실린 `THIRD_PARTY_NOTICES.txt`(scripts/third-party-notices.mjs 가 만든다)를
+/// 기본 앱으로 연다. 경로는 앱 리소스 폴더로 고정 — 프런트에서 받는 값이 없다.
+#[tauri::command(async)]
+pub fn open_third_party_notices(app: tauri::AppHandle) -> Result<(), IpcError> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .resource_dir()
+        .map_err(|e| IpcError::new(ErrorCode::NotFound, text_tools::third_party_notices_missing(&e)))?;
+    let path = dir.join("THIRD_PARTY_NOTICES.txt");
+    if !path.is_file() {
+        return Err(IpcError::new(ErrorCode::NotFound, text_tools::third_party_notices_missing(&path.display())));
+    }
+    run_file(&path)
+}
+
 /// 레포 안 파일을 탐색기에서 선택해 연다(오디오 플레이어 → 파일 위치 열기). reveal_path와 달리 경로가 프론트에서
 /// 오므로 resolve_in_repo로 레포 안만 허용한다. 그쪽이 dunce 정규화라 Windows에서도 `\\?\` 없는 경로가 나온다 —
 /// `explorer /select,`에 `\\?\` 경로를 주면 선택 없이 바탕 화면을 연다(2026-09-28 실측).

@@ -2,12 +2,12 @@
 // 백엔드 Settings 스키마를 건드리지 않는다. 실제 확인·다운로드·설치는 useUpdater(Tauri updater).
 import { useQueryClient } from "@tanstack/react-query";
 import { getVersion } from "@tauri-apps/api/app";
-import { ArrowUpCircle, CheckCircle2, Download, RefreshCw } from "lucide-react";
+import { ArrowUpCircle, CheckCircle2, Download, FileText, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useMessages } from "../../../i18n/ui-language";
 import { relativeTime } from "../../../lib/format";
-import type { RemoteHostStatus } from "../../../lib/ipc";
+import { errorMessage, ipc, type RemoteHostStatus } from "../../../lib/ipc";
 import { isWindows } from "../../../lib/platform";
 import { REMOTE_QUERY_KEYS } from "../../../stores/remote";
 import { useUi } from "../../../stores/ui";
@@ -167,6 +167,23 @@ export function UpdateSection({ hl }: { hl: Set<string> }) {
               </span>
             )}
           </div>
+        </div>
+      </Hl>
+
+      {/* 설치본에 실린 THIRD_PARTY_NOTICES.txt — 배포물에 든 오픈소스의 라이선스 전문(scripts/third-party-notices.mjs). */}
+      <Hl id="thirdPartyNotices" hl={hl}>
+        <div className="space-y-1">
+          <button
+            data-gpv="settings-third-party-notices"
+            onClick={() =>
+              void ipc.openThirdPartyNotices().catch((e: unknown) => useUi.getState().pushToast("error", errorMessage(e)))
+            }
+            className="flex items-center gap-1.5 rounded border border-edge px-2.5 py-1 text-[12px] text-fg-muted hover:bg-raised hover:text-fg"
+          >
+            <FileText size={12} />
+            {msg.settings.update.thirdPartyNotices}
+          </button>
+          <div className="text-[11px] text-fg-dim">{msg.settings.update.thirdPartyNoticesHint}</div>
         </div>
       </Hl>
     </div>

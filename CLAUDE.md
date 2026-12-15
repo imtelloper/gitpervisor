@@ -129,6 +129,34 @@ New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\com.greathoon.gitpervisor.d
 
 ---
 
+## 라이선스 — 무조건 확인하고, 걸릴 수 있으면 피한다
+
+사용자 지시(2026-12-15): **라이선스 문제가 될 수 있는 것은 "아마 괜찮다"로 넘기지 말고 무조건 피한다.**
+"Material Monokai Pro" 테마가 유료 상품(Monokai Pro)의 이름과 색값을 그대로 옮겨 커밋·푸시까지 나갔다가 Monokai Soft로 바꿨다.
+
+- **넣기 전에 확인한다** — 새 Cargo·npm 의존성, 복사해 온 코드, 아이콘 세트, 폰트, 이미지, 테마 색값 전부.
+  - 쓸 수 있는 것: MIT · Apache-2.0 · BSD · ISC · Zlib · Unicode · CC0 · BSL-1.0 · MPL-2.0(그 파일을 고치지 않고 쓸 때).
+  - 쓰지 않는 것:
+    - GPL · AGPL · LGPL만 있는 라이브러리(Rust는 정적 링크라 LGPL도 걸린다).
+    - CC BY-NC · CC BY-SA, 출처가 불분명한 것.
+    - 유료·상용 상품의 이름이나 값(테마 · 폰트 · 아이콘).
+  - CC BY는 출처 표기 의무가 생기므로 피한다.
+- **사용자가 상용 제품 이름을 말해도 그대로 가져오지 않는다.** 자체 이름 · 자체 값으로 만들고, 그렇게 했다고 보고한다.
+- **고지 파일**: `src-tauri/resources/THIRD_PARTY_NOTICES.txt`를 설치본에 싣고, 설정 › 업데이트 [오픈소스 라이선스]에서 연다.
+  - `scripts/third-party-notices.mjs`가 만든다. `npm run build` 끝에서 다시 생성되므로 CI 릴리스는 늘 최신이다.
+  - 의존성을 바꿨으면 `npm run build`(또는 `node scripts/third-party-notices.mjs`, vite 빌드 뒤)로 다시 만들어 함께 커밋한다.
+    dev 빌드는 커밋된 파일을 싣는다.
+  - react-icons 세트는 세트마다 라이선스가 다르다(Font Awesome · Game Icons는 CC BY). 스크립트의 `REACT_ICON_SETS`에
+    없는 세트를 import하면 빌드가 멈춘다 — 라이선스를 보고 추가하라.
+  - 분류 요약만 보려면 `node scripts/third-party-notices.mjs --list`.
+- **특허는 저작권 고지로 해결되지 않는다.** H.264 · HEVC · AAC 같은 코덱을 소스에서 빌드해 배포하면 특허 사용료 문제가 따로 생긴다
+  (Cisco가 사용료를 내 주는 건 Cisco가 배포한 OpenH264 바이너리뿐이다). 새로 넣지 말고, 기존 것은 OS 코덱이나
+  Cisco 바이너리를 실행 중에 받는 방식으로 옮긴다.
+- **실행 중 받는 외부 도구**(FFmpeg · whisper.cpp · llama.cpp · LSP · Node.js · AI 모델)는 각 배포처에서 직접 받는다.
+  우리 릴리스 · 서버에 다시 올려 재배포하지 마라 — 그 순간 GPL 등 그 도구의 배포 의무가 우리에게 온다.
+
+---
+
 ## 빌드
 
 ```bash
@@ -159,6 +187,10 @@ npm run tauri build -- --bundles deb    # 로컬 검증은 deb만으로 충분
   따로 둬야 하면(dev 앱이 target을 잠금 등) `src-tauri/target/<용도>` 하위 폴더 하나를 재사용한다(`e2e-prod`처럼).
   같은 폴더의 동시 빌드는 cargo가 잠금으로 줄 세울 뿐 깨지지 않는다. 레포 밖에 만든 빌드 폴더·워크트리는
   만든 세션이 작업 끝에 지운다(워크트리를 지우면 그 안의 target도 같이 사라진다).
+
+- **`vite.config.js`(gitignore)가 남아 있으면 vite가 `vite.config.ts` 대신 그것을 읽는다.** 2026-09-03에 한 번 컴파일된 것이
+  이 개발기에 남아 있었다 — 그 뒤 `.ts`에 더한 설정(`optimizeDeps`의 `pdfjs-dist`, 번들 패키지 기록 플러그인)이 로컬에서만 빠졌다.
+  `npm run build`는 `--config vite.config.ts`로 고정했다. dev(`vite`)가 이상하면 그 파일부터 확인하라.
 
 - **Linux 빌드는 `openssl-sys`를 vendored로 고정**해 뒀다(`src-tauri/Cargo.toml`).
   native-tls(tiberius/sqlx/lettre/redis)가 시스템 openssl을 요구하는데 `libssl-dev`가 없는

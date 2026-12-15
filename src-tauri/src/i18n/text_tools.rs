@@ -359,6 +359,14 @@ pub fn open_in_project_path_not_found() -> &'static str {
     }
 }
 
+/// 설정 › 업데이트 [오픈소스 라이선스] — 설치본에 고지 파일이 없다(리소스 누락) 또는 리소스 폴더를 못 찾았다.
+pub fn third_party_notices_missing(path: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("오픈소스 고지 파일을 찾을 수 없습니다: {path}"),
+        Lang::En => format!("Open-source notices file not found: {path}"),
+    }
+}
+
 pub fn reveal_path_not_found() -> &'static str {
     match lang() {
         Lang::Ko => "경로를 찾을 수 없습니다",

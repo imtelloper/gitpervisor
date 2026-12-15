@@ -2722,6 +2722,8 @@ export const ipc = {
   favExtract: (path: string) => callMutating<string>("fav_extract", { path }, 2 * 60 * 60_000),
   /** 폴더 창 ⌘C — 고른 항목을 **파일로** 클립보드에 올린다(Windows 는 `text` 도 함께). commands/favorites.rs `fav_copy_files`. */
   favCopyFiles: (paths: string[], text: string) => callMutating<void>("fav_copy_files", { paths, text }),
+  /** 설정 › 업데이트 [오픈소스 라이선스] — 설치본의 THIRD_PARTY_NOTICES.txt 를 기본 앱으로 연다(commands/open.rs). 외부 앱을 띄우니 callMutating. */
+  openThirdPartyNotices: () => callMutating<void>("open_third_party_notices", {}),
   /** 폴더 창 → 앱 밖·메인 창 트리로 OS 드래그(복사). `startOsFileDrag` 와 같은 이유로 callMutating. 왼쪽 버튼이 눌린 채 불러야 한다. */
   favStartOsDrag: (paths: string[]) => callMutating<boolean>("fav_start_os_drag", { paths }),
   /** 폴더 창 아이콘·유형 이름 — 질의 순서대로 돌려준다(lib/os-file-type.ts). macOS·Linux 는 메인 스레드에서 그려 첫 회가
