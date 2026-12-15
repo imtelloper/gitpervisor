@@ -168,6 +168,26 @@ pub(crate) struct MfHardwareH264Encoder {
     cursor_shapes: CursorShapeInbox,
 }
 
+/// Windows N · KN 판은 Media Feature Pack 이 없으면 mfplat.dll 이 없다. 도우미 exe 는 그것을 지연 로드하므로(remote/bins/build.rs) MF 함수를
+/// 처음 부르기 전에 반드시 이것을 거친다 — 건너뛰면 지연 로드 실패 예외(0xC06D007E)로 캡쳐 자식이 죽어, 열기 실패 종료 코드로 다음 인코더
+/// 후보(openh264)로 넘어가지 못한다.
+pub(crate) fn media_foundation_available() -> Result<(), String> {
+    system32_library_loads("mfplat.dll")
+        .map_err(|error| format!("Media Foundation is not on this Windows (mfplat.dll: {error}) — N and KN editions need the Media Feature Pack"))
+}
+
+fn system32_library_loads(name: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // System32 에서만 찾는다 — 작업 폴더 · PATH 의 같은 이름 DLL 을 읽으면 안 된다. 놓지 않는다: 곧 지연 로드가 이 모듈을 그대로 쓴다.
+    // SAFETY: wide 는 NUL 로 끝난다.
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn join_com_multithreaded_apartment() -> Result<(), String> {
     // S_FALSE(이미 MTA)도 성공이다. RPC_E_CHANGED_MODE 면 이 스레드가 STA 라 비동기 MFT 를 부를 수 없다.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(|error| format!("COM did not start in the multithreaded apartment: {error}"))
@@ -243,6 +263,7 @@ impl MfHardwareH264Encoder {
         output: impl std::io::Write + Send + 'static,
     ) -> Result<(Self, Vec<&'static str>), String> {
         let max_kbps = rate.max_bps / 1000;
+        media_foundation_available()?;
         join_com_multithreaded_apartment()?;
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|error| format!("MFStartup failed: {error}"))?;
         let activate = hardware_h264_encoder_on_adapter(adapter_luid)?;
@@ -525,6 +546,13 @@ impl<W: std::io::Write> MfEventPump<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_system32_library_is_reported_not_loaded() {
+        // N · KN 판의 mfplat.dll 이 없는 경우를 흉내 낸다 — 확인이 실패를 돌려줘야 지연 로드 예외 대신 다음 인코더로 간다.
+        assert!(system32_library_loads("gpv-no-such-library-for-test.dll").is_err());
+        assert!(system32_library_loads("kernel32.dll").is_ok());
+    }
 
     #[test]
     fn the_rate_control_is_peak_constrained_with_a_quarter_second_buffer() {
@@ -973,6 +1001,7 @@ mod tests {
 
     /// 하드웨어 H.264 MFT 가 있는 어댑터마다 (어댑터 이름, MFT 이름, 장치). 없는 어댑터는 무엇이 막혔는지 찍고 건너뛴다.
     fn measure_hardware_rigs(size: (usize, usize)) -> Vec<(String, String, MfMeasureRig)> {
+        media_foundation_available().unwrap();
         join_com_multithreaded_apartment().unwrap();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.unwrap();
         let mut rigs = Vec::new();

@@ -22,8 +22,8 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use crate::h264_mf_windows::{
-    join_com_multithreaded_apartment, mf_hardware_rate_control, mf_variant_bool, mf_variant_u32, mft_friendly_name, video_media_type, MfCodecProperty,
-    MfHardwareRateControl, MF_TICKS_PER_MS,
+    join_com_multithreaded_apartment, media_foundation_available, mf_hardware_rate_control, mf_variant_bool, mf_variant_u32, mft_friendly_name,
+    video_media_type, MfCodecProperty, MfHardwareRateControl, MF_TICKS_PER_MS,
 };
 use crate::native_capture::BgraH264Encoder;
 
@@ -140,6 +140,7 @@ impl MfSoftwareH264Encoder {
         }
         let size = (width, height);
         let rate = mf_software_rate_control(max_kbps);
+        media_foundation_available()?;
         join_com_multithreaded_apartment()?;
         // SAFETY: 프로세스에 한 번이든 여러 번이든 받는다(참조 수를 센다). 끝에 MFShutdown 은 부르지 않는다 — 하드웨어 경로와 같다.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|error| format!("MFStartup failed: {error}"))?;
