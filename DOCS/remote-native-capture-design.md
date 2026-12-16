@@ -78,14 +78,14 @@ ffmpeg 를 떼면 따라오는 것:
 | 변환(GPU 경로) | D3D11 비디오 프로세서(`ID3D11VideoProcessor`) — BGRA → NV12, 축소도 여기서 | 프레임이 GPU 를 떠나지 않는다 |
 | 변환(CPU 경로) | 스테이징 텍스처로 읽어 공용 BGRA → I420 | |
 | 인코더 ① | **Media Foundation 하드웨어 H.264 MFT** — 캡쳐 어댑터와 같은 어댑터의 것(NVIDIA NVENC · Intel QSV · AMD AMF 가 전부 MFT 로 나온다) | OS 내장. 벤더별 SDK 셋 대신 인터페이스 하나 |
-| 인코더 ② | **Microsoft H.264 소프트웨어 MFT**(`h264_mf_software_windows.rs`) | OS 내장 · 받을 것 없음. Windows N/KN · Media Foundation 없는 Server 에는 없다 |
-| 인코더 ③ | **OpenH264**(Cisco 바이너리를 실행 중에 로드 — §5 빌드) | 받아 두었을 때만 |
+| 인코더 ② | **OpenH264**(Cisco 바이너리를 실행 중에 로드 — §5 빌드) | 받아 두었을 때만 |
+| 인코더 ③ | **Microsoft H.264 소프트웨어 MFT**(`h264_mf_software_windows.rs`) | OS 내장 · 받을 것 없음. Windows N/KN · Media Foundation 없는 Server 에는 없다 |
 
-**인코더 후보(2026-12-15 — OS 마다 시도 순서, `capture_args.rs`)**
+**인코더 후보(2026-12-16 — OS 마다 시도 순서, `capture_args.rs`)**
 
 | OS | 후보(`encoder_name`) | `--encoder` |
 |---|---|---|
-| Windows | `h264_mf` → `h264_mf_sw` → `openh264` | `mf-hw` · `mf-sw` · `openh264` |
+| Windows | `h264_mf` → `openh264` → `h264_mf_sw` | `mf-hw` · `openh264` · `mf-sw` |
 | macOS | `h264_videotoolbox` → `openh264` | `vt` · `openh264` |
 | Linux(X11 · Wayland) | `openh264` | `openh264` |
 
@@ -94,6 +94,16 @@ ffmpeg 를 떼면 따라오는 것:
   맥 로그인 창)에서도 남는다.
 - 어댑터 벤더로 거르는 표는 없다(하드웨어 MFT 열거가 어댑터 LUID 로 거른다). 소프트웨어 후보(`h264_mf_sw` · `openh264` · macOS 둘 다)는
   2560×1440 상자 · 소프트웨어 fps 다.
+- **Windows 에서 `openh264` 가 `h264_mf_sw` 보다 앞이다(2026-12-16 사용자 결정)** — GPU 없는 PC 의 평소 데스크톱을 0.26 까지 쓰던 인코더로
+  돌린다. 실측(이 개발기, 릴리스 빌드, 같은 입력, 30fps): 한 장 인코딩 1코어 1440p `mf-sw` 30.0ms(p95 37.9) 대 `openh264` 11.5ms, 2코어
+  1440p 14.0 대 10.8ms, 전체 코어는 같다. 1500k · 15fps 단에서 1080p 54px 스크롤이 멈춘 뒤 2초 동안 `mf-sw` 는 18.9dB 에 머물고 `openh264` 는
+  38.1dB 로 회복한다. 움직이는 동안 화질은 `mf-sw` 가 낫다(1080p 54px 8000k 42.1 대 38.6dB).
+- **보안 화면 대역**(`capture_supervisor.rs` 의 `security_screen_stand_in`): 지금 후보가 `openh264` 이고 입력 데스크톱이 보안 화면(UAC ·
+  잠금)이고 권한 입력 중계가 SYSTEM 캡쳐를 띄울 수 있으면, 그 실행만 뒤 후보 중 `openh264` 가 아닌 첫 후보(`h264_mf_sw`)를 중계로 띄운다.
+  후보는 `openh264` 그대로다(뷰어에 encoderFallback 을 보내지 않는다) — 데스크톱이 돌아오면 대역이 화면 탓 코드로 끝나고 다음 실행은
+  `openh264` 가 이 사용자로 뜬다. 대역은 세지 않는다: 인코더 탓(24 · 빌드에 없음 · 인자)으로 끝나면 그 요청에서 대역을 접고 `openh264` 를
+  이 사용자로 띄운다(22 → 데스크톱 대기). 중계가 대역을 띄우지 못하면 `openh264` 로 간다. 대역의 프레임은 `openh264` 를 채택하지 않는다.
+  이 규칙이 없으면 GPU 없는 PC 의 UAC · 잠금 화면이 보이지 않는다(0.27.0 은 `h264_mf_sw` 가 앞이라 중계로 떠서 보였다).
 - **macOS VideoToolbox — GitHub 러너(macOS arm64) 실측 통과(2026-12-15, `platform-probe`)**: 넣은 장마다 그 장이 곧바로 나오고 첫 장만
   SPS · PPS · IDR 이다(`videotoolbox_returns_each_picture_at_once_with_one_idr_at_the_head`). Cisco `.dylib`(arm64) · Linux `.so` 도 같은
   회차에서 해시 확인을 지나 로드 · 인코딩했고, Linux 는 도우미 캡쳐 자식이 Xvfb 화면을 잡는 것까지 통과했다(`x11_capture_process`).

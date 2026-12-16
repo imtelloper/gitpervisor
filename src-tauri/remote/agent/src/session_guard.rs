@@ -112,7 +112,7 @@ struct SessionCapture {
     cursor: bool,
     viewer_box: ViewerCaptureBox,
     /// Cisco OpenH264 를 쓸 수 없어 그 후보를 뺐다 — 남은 후보(Windows 의 하드웨어 · 소프트웨어 MFT)까지 다 실패하면 세션을 끝내지 않고
-    /// 그 사유를 알린다. 그때는 띄울 후보가 하나도 남지 않았고, 코덱을 받으면 OpenH264 가 다음 후보가 된다.
+    /// 그 사유를 알린다. 그때는 띄울 후보가 하나도 남지 않았고, 코덱을 받으면 다음 캡쳐부터 OpenH264 가 후보에 든다.
     openh264_left_out: bool,
 }
 
@@ -1208,11 +1208,11 @@ mod encoder_candidate_tests {
         // 쓸 수 있으면 그대로
         assert_eq!(names(encoder_candidates_for_this_host(vec![spec("h264_mf"), spec("openh264")], Ok(()))), Ok((vec!["h264_mf", "openh264"], false)));
         // Windows: 두 MFT 가 남고, 뺐다는 것을 기억한다(그것까지 실패하면 세션을 두고 사유를 알린다) — 소프트웨어 MFT 는 빼지 않는다
-        let windows = || vec![spec("h264_mf"), spec("h264_mf_sw"), spec("openh264")];
+        let windows = || vec![spec("h264_mf"), spec("openh264"), spec("h264_mf_sw")];
         assert_eq!(names(encoder_candidates_for_this_host(windows(), missing())), Ok((vec!["h264_mf", "h264_mf_sw"], true)));
-        assert_eq!(names(encoder_candidates_for_this_host(windows(), Ok(()))), Ok((vec!["h264_mf", "h264_mf_sw", "openh264"], false)));
+        assert_eq!(names(encoder_candidates_for_this_host(windows(), Ok(()))), Ok((vec!["h264_mf", "openh264", "h264_mf_sw"], false)));
         // 소프트웨어 MFT 하나만 남아도 안내는 띄우지 않는다
-        assert_eq!(names(encoder_candidates_for_this_host(vec![spec("h264_mf_sw"), spec("openh264")], missing())), Ok((vec!["h264_mf_sw"], true)));
+        assert_eq!(names(encoder_candidates_for_this_host(vec![spec("openh264"), spec("h264_mf_sw")], missing())), Ok((vec!["h264_mf_sw"], true)));
         // macOS: VideoToolbox 는 OS 에 들어 있어 빼지 않는다(로그인 창의 권한 있는 프로세스에서도)
         assert_eq!(names(encoder_candidates_for_this_host(vec![spec("h264_videotoolbox"), spec("openh264")], missing())), Ok((vec!["h264_videotoolbox"], true)));
         // Linux · 가짜: 후보가 사라진다 — 디스플레이가 없는 것이 아니라 인코더가 없는 것이다

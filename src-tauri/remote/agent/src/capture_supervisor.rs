@@ -84,23 +84,42 @@ enum FailedCaptureRunVerdict {
     WaitForTheScreen,
     StartAsThisUserOnce,
     CountAgainstTheEncoder,
+    /// 보안 화면 대역(`security_screen_stand_in`)이 끝났다 — 지금 후보(openh264)의 실행이 아니므로 세지 않고 지금 후보로 다시 띄운다.
+    /// `stand_in_unusable` = 대역의 인코더가 못 열렸다: 이 요청에서는 대역을 더 쓰지 않는다.
+    StandInEnded { stand_in_unusable: bool },
 }
 
 /// 첫 프레임 전후로 실패한 실행을 어떻게 볼지. 입력 데스크톱이 딴 데 있어도 자식이 "인코더 탓"을 종료 코드로 말하면 센다 — 화면 탓으로 보고
 /// 같은 인코더를 기다리면 GPU 없는 PC 의 잠금 화면에서 h264_mf 가 24 로 끝나기를 끝없이 되풀이했다(2026-12-11 gpv-win11 VM, 2/2).
 /// 그때 "이 사용자로 한 번"도 보내지 않는다: 잠긴 동안 사용자 실행은 22 로 끝나 같은 고리로 돌아온다.
-fn judge_failed_capture_run(code: Option<i32>, desktop_is_elsewhere: bool, relayed_without_a_frame: bool) -> FailedCaptureRunVerdict {
+/// 대역이 인코더 탓으로 끝난 것을 openh264 의 실패로 세면 Windows N 판(Media Foundation 없음)에서 잠긴 동안 openh264 를 버리고 마지막
+/// 후보까지 태워 세션이 끝난다.
+fn judge_failed_capture_run(code: Option<i32>, desktop_is_elsewhere: bool, relayed_without_a_frame: bool, stand_in: bool) -> FailedCaptureRunVerdict {
     let source_was_the_cause = matches!(code, Some(CAPTURE_EXIT_SOURCE_ACCESS_DENIED | CAPTURE_EXIT_SOURCE_CHANGED));
-    if source_was_the_cause {
+    if source_was_the_cause || (desktop_is_elsewhere && !capture_exit_is_not_about_the_screen(code)) {
         return FailedCaptureRunVerdict::WaitForTheScreen;
     }
+    if stand_in {
+        return FailedCaptureRunVerdict::StandInEnded { stand_in_unusable: capture_exit_is_not_about_the_screen(code) };
+    }
     if desktop_is_elsewhere {
-        return if capture_exit_is_not_about_the_screen(code) { FailedCaptureRunVerdict::CountAgainstTheEncoder } else { FailedCaptureRunVerdict::WaitForTheScreen };
+        return FailedCaptureRunVerdict::CountAgainstTheEncoder;
     }
     if relayed_without_a_frame {
         return FailedCaptureRunVerdict::StartAsThisUserOnce;
     }
     FailedCaptureRunVerdict::CountAgainstTheEncoder
+}
+
+/// 지금 후보가 openh264 인데 입력 데스크톱이 보안 화면(UAC · 잠금)이고 중계가 SYSTEM 캡쳐를 띄울 수 있으면, 이번 실행만 뒤 후보 중 openh264 가
+/// 아닌 첫 후보(Windows 의 `h264_mf_sw`)를 중계로 띄운다 — 그 번호. openh264 는 SYSTEM 에 로드하지 않으므로(권한 상승 통로) 이 사용자로
+/// 띄우면 보안 화면을 못 보고 22 로만 끝난다. 후보는 openh264 그대로다: 데스크톱이 돌아오면 대역이 화면 탓으로 끝나고 다음 실행은 openh264 다.
+fn security_screen_stand_in(candidate_names: &[&str], current: usize, relay_available: bool, desktop_is_elsewhere: bool, stand_in_unusable: bool) -> Option<usize> {
+    let openh264 = crate::native_capture::NativeCaptureEncoder::OpenH264.name();
+    if candidate_names.get(current) != Some(&openh264) || !relay_available || !desktop_is_elsewhere || stand_in_unusable {
+        return None;
+    }
+    (current + 1..candidate_names.len()).find(|&index| candidate_names[index] != openh264)
 }
 /// 이 프로세스가 `--logon-child` 다 — 캡쳐 자식을 직접 SYSTEM 으로 띄운다(remote-logon-screen §4.2 · 검토 I5).
 fn logon_child_captures_directly() -> bool {
@@ -223,12 +242,14 @@ struct WantedCapture {
     /// 화면 깨우기 재시도를 이미 쓴 후보. 요청마다 한 번이면 GPU 없는 PC 에서 첫 후보(h264_mf)가 그것을 써 버려, 세션 시작의 깨우기가
     /// 듣지 않았을 때 OpenH264 에는 남지 않는다(0.95.8 VM — 설계서 D-9 의 알려진 한계).
     display_woken_for_candidate: Option<usize>,
+    /// 보안 화면 대역이 인코더 탓으로 끝났다 — 이 요청에서는 대역을 더 쓰지 않고 openh264 를 이 사용자로 띄운다(22 → 데스크톱 대기 규칙).
+    stand_in_unusable: bool,
 }
 
 enum CapturePhase {
     Idle,
-    /// `first_frame_deadline` 은 첫 프레임이 나오면 None 이 된다.
-    Running { child: RunningCaptureChild, first_frame_deadline: Option<Instant> },
+    /// `first_frame_deadline` 은 첫 프레임이 나오면 None 이 된다. `stand_in` = 보안 화면 대역의 실행이다(`security_screen_stand_in`).
+    Running { child: RunningCaptureChild, first_frame_deadline: Option<Instant>, stand_in: bool },
     WaitingToRetry { until: Instant },
 }
 
@@ -266,8 +287,8 @@ impl RelayCaptureChoice {
             return None;
         }
         // 중계가 띄우는 SYSTEM 캡쳐는 Cisco OpenH264 를 로드하지 않는다(h264_openh264.rs — 권한 상승 통로) — 보내 봐야 인코더 실패로
-        // 끝나 후보를 깎는다. 이 사용자로 띄우면 보안 화면에서는 접근 거부로 끝나 화면이 돌아오기를 기다린다. 두 MFT(하드웨어 ·
-        // Windows 에 든 소프트웨어 `h264_mf_sw`)는 받은 파일을 로드하지 않으므로 중계로 보낸다.
+        // 끝나 후보를 깎는다. 그래서 openh264 가 지금 후보인 동안 보안 화면이면 감독 루프가 그 실행만 뒤의 `h264_mf_sw` 를 대역으로 여기에
+        // 넘긴다(`security_screen_stand_in`). 두 MFT(하드웨어 · Windows 에 든 소프트웨어)는 받은 파일을 로드하지 않으므로 중계로 보낸다.
         if spec.encoder_name == crate::native_capture::NativeCaptureEncoder::OpenH264.name() {
             return None;
         }
@@ -320,7 +341,7 @@ impl CaptureSupervision {
                 Some(CaptureSupervisorEvent::Start { request_id, request }) => {
                     self.stop_running_child();
                     let fallback = EncoderFallback::new(request.candidates.len());
-                    self.wanted = Some(WantedCapture { request_id, request, fallback, desktop_retry_ms: None, display_woken_for_candidate: None });
+                    self.wanted = Some(WantedCapture { request_id, request, fallback, desktop_retry_ms: None, display_woken_for_candidate: None, stand_in_unusable: false });
                     self.launch_current_candidate();
                 }
                 Some(CaptureSupervisorEvent::Stop { stopped }) => {
@@ -330,10 +351,13 @@ impl CaptureSupervision {
                     let _ = stopped.send(());
                 }
                 Some(CaptureSupervisorEvent::FirstFrame { run }) => {
-                    if let (CapturePhase::Running { child, first_frame_deadline }, Some(wanted)) = (&mut self.phase, &mut self.wanted) {
+                    if let (CapturePhase::Running { child, first_frame_deadline, stand_in }, Some(wanted)) = (&mut self.phase, &mut self.wanted) {
                         if child.run == run {
                             *first_frame_deadline = None;
-                            wanted.fallback.on_first_frame();
+                            // 대역의 프레임은 openh264 를 채택하지 않는다 — 데스크톱이 돌아온 뒤 openh264 의 첫 실패가 채택 단계로 세지게 둔다
+                            if !*stand_in {
+                                wanted.fallback.on_first_frame();
+                            }
                             wanted.desktop_retry_ms = None;
                         }
                     }
@@ -363,7 +387,7 @@ impl CaptureSupervision {
     }
 
     fn finish_failed_run(&mut self, exit_grace: Duration, failure: fn(&mut EncoderFallback) -> EncoderFallbackStep) {
-        let CapturePhase::Running { child, first_frame_deadline } = std::mem::replace(&mut self.phase, CapturePhase::Idle) else { return };
+        let CapturePhase::Running { child, first_frame_deadline, stand_in } = std::mem::replace(&mut self.phase, CapturePhase::Idle) else { return };
         // `--logon-child` 에는 "이 사용자로 띄우기"가 없다(그 사용자가 SYSTEM 이다) — 인코더 탓 규칙을 그대로 탄다
         let ended_without_a_frame = first_frame_deadline.is_some();
         let relayed_without_a_frame = child.is_relayed() && ended_without_a_frame && !logon_child_captures_directly();
@@ -374,7 +398,7 @@ impl CaptureSupervision {
         // 끊는다(2026-11-30 ffmpeg 실측) — 후보를 그대로 두고 데스크톱이 돌아오기를 기다린다. `--capture` 자식은 원본 탓인 끝을 종료
         // 코드로 직접 말한다(접근 거부 · 모드 변경) — 입력 데스크톱을 다시 재기 전에 끝나도 같은 취급이다.
         let desktop_is_elsewhere = (self.desktop_is_elsewhere)();
-        let verdict = judge_failed_capture_run(code, desktop_is_elsewhere, relayed_without_a_frame);
+        let verdict = judge_failed_capture_run(code, desktop_is_elsewhere, relayed_without_a_frame, stand_in);
         if verdict == FailedCaptureRunVerdict::WaitForTheScreen {
             if wanted.desktop_retry_ms.is_none() {
                 agent_log!(
@@ -387,6 +411,15 @@ impl CaptureSupervision {
             return;
         }
         wanted.desktop_retry_ms = None;
+        if let FailedCaptureRunVerdict::StandInEnded { stand_in_unusable } = verdict {
+            // 곧바로 다시 띄워도 대역이 되풀이되지 않는다: 데스크톱이 딴 데 있으면 여기 온 것은 인코더 탓뿐이라 대역을 접었고, 돌아왔으면 대역을 고르지 않는다
+            wanted.stand_in_unusable |= stand_in_unusable;
+            agent_log!(
+                "the security-screen stand-in ended (exit code {code:?}); not counted against the current encoder{}",
+                if stand_in_unusable { ", and this capture uses no stand-in again (its encoder failed)" } else { "" }
+            );
+            return self.launch_current_candidate();
+        }
         if desktop_is_elsewhere {
             agent_log!("capture ended (exit code {code:?}) while the input desktop is not the user's, but the exit code says the encoder failed; counting it against the encoder");
         }
@@ -445,6 +478,7 @@ impl CaptureSupervision {
         };
         let run = self.next_run;
         self.next_run += 1;
+        let mut stand_in = false;
         let spawned = match &wanted.request.program {
             // `--logon-child`: 이 SYSTEM 프로세스가 판정한 입력 데스크톱에 직접 띄운다. 띄우지 않으면(Winlogon 한정 규칙의 보류 · 실패) 이 사용자로
             // 띄우는 길로 가지 않는다 — 그것은 사용자 데스크톱(winsta0\default)을 잡는다. 잠시 뒤 다시 본다
@@ -466,16 +500,30 @@ impl CaptureSupervision {
                     return;
                 }
             },
-            Some(program) => match self.relay_choice.start(spec, run, &self.net, &self.events) {
-                Some(relayed) => Ok(relayed),
-                None => RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display())),
-            },
+            Some(program) => {
+                let names: Vec<&str> = wanted.request.candidates.iter().map(|spec| spec.encoder_name).collect();
+                let stand_in_index = security_screen_stand_in(&names, wanted.fallback.candidate(), relay_capture_is_available(), (self.desktop_is_elsewhere)(), wanted.stand_in_unusable);
+                // 대역을 중계가 띄우지 못하면 대역을 이 사용자로 띄우지 않는다 — 지금 후보(openh264)로 간다
+                let relayed = match stand_in_index.map(|index| &wanted.request.candidates[index]) {
+                    Some(stand_in_spec) => {
+                        agent_log!("the input desktop is a security screen and {} does not run as SYSTEM; trying {} through the elevated input relay for this run", spec.encoder_name, stand_in_spec.encoder_name);
+                        let relayed = self.relay_choice.start(stand_in_spec, run, &self.net, &self.events);
+                        stand_in = relayed.is_some();
+                        relayed
+                    }
+                    None => self.relay_choice.start(spec, run, &self.net, &self.events),
+                };
+                match relayed {
+                    Some(relayed) => Ok(relayed),
+                    None => RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display())),
+                }
+            }
             None => Err("this agent's own path could not be read at startup, so it cannot start its capture child".to_string()),
         };
         match spawned {
             Ok(child) => {
                 let first_frame_deadline = Some(Instant::now() + self.first_frame_timeout);
-                self.phase = CapturePhase::Running { child, first_frame_deadline };
+                self.phase = CapturePhase::Running { child, first_frame_deadline, stand_in };
             }
             Err(problem) => {
                 // 도우미 자신을 못 띄우는 것은 다시 해도 같고 인코더 탓도 아니다 — 재시도 · 다음 후보 없이 포기한다(세션은 captureFailed).
@@ -980,25 +1028,83 @@ mod tests {
         let encoder_codes = [CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_NOT_IN_THIS_BUILD, CAPTURE_EXIT_BAD_ARGS].map(Some);
         let screen_codes = [CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED].map(Some);
         let ambiguous_codes = [Some(crate::native_capture::CAPTURE_EXIT_SOURCE_OPEN_FAILED), Some(7), None];
-        for relayed in [false, true] {
-            for elsewhere in [false, true] {
-                for code in screen_codes {
-                    assert_eq!(judge_failed_capture_run(code, elsewhere, relayed), WaitForTheScreen, "{code:?} elsewhere={elsewhere} relayed={relayed}");
+        for stand_in in [false, true] {
+            for relayed in [false, true] {
+                for elsewhere in [false, true] {
+                    for code in screen_codes {
+                        assert_eq!(judge_failed_capture_run(code, elsewhere, relayed, stand_in), WaitForTheScreen, "{code:?} elsewhere={elsewhere} relayed={relayed} stand_in={stand_in}");
+                    }
+                }
+                for code in ambiguous_codes {
+                    assert_eq!(judge_failed_capture_run(code, true, relayed, stand_in), WaitForTheScreen, "{code:?} relayed={relayed} stand_in={stand_in}");
                 }
             }
-            for code in ambiguous_codes {
-                assert_eq!(judge_failed_capture_run(code, true, relayed), WaitForTheScreen, "{code:?} relayed={relayed}");
-            }
+        }
+        for relayed in [false, true] {
             // 잠긴 동안의 SYSTEM 실행이 인코더 탓을 말하면 "이 사용자로 한 번"이 아니라 센다 — 사용자 실행은 잠금 화면을 못 본다
             for code in encoder_codes {
-                assert_eq!(judge_failed_capture_run(code, true, relayed), CountAgainstTheEncoder, "{code:?} relayed={relayed}");
+                assert_eq!(judge_failed_capture_run(code, true, relayed, false), CountAgainstTheEncoder, "{code:?} relayed={relayed}");
             }
         }
         // 입력 데스크톱이 사용자 것이면 예전 그대로: 중계 실행은 이 사용자로 한 번, 아니면 센다
         for code in encoder_codes.into_iter().chain(ambiguous_codes) {
-            assert_eq!(judge_failed_capture_run(code, false, true), StartAsThisUserOnce, "{code:?}");
-            assert_eq!(judge_failed_capture_run(code, false, false), CountAgainstTheEncoder, "{code:?}");
+            assert_eq!(judge_failed_capture_run(code, false, true, false), StartAsThisUserOnce, "{code:?}");
+            assert_eq!(judge_failed_capture_run(code, false, false, false), CountAgainstTheEncoder, "{code:?}");
         }
+        // 보안 화면 대역은 화면 탓이 아니면 어느 갈래로도 세지 않는다 — 인코더 탓이면 이 요청에서 대역을 접는다(Windows N 판: mf-sw 가 24)
+        for relayed in [false, true] {
+            for elsewhere in [false, true] {
+                for code in encoder_codes {
+                    assert_eq!(judge_failed_capture_run(code, elsewhere, relayed, true), StandInEnded { stand_in_unusable: true }, "{code:?} elsewhere={elsewhere} relayed={relayed}");
+                }
+            }
+            for code in ambiguous_codes {
+                assert_eq!(judge_failed_capture_run(code, false, relayed, true), StandInEnded { stand_in_unusable: false }, "{code:?} relayed={relayed}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_security_screen_stand_in_is_the_first_later_candidate_that_is_not_openh264_and_only_while_it_can_help() {
+        let windows = ["h264_mf", "openh264", "h264_mf_sw"];
+        let mut checked = 0;
+        for current in 0..=windows.len() {
+            for relay in [false, true] {
+                for elsewhere in [false, true] {
+                    for unusable in [false, true] {
+                        let wanted = current == 1 && relay && elsewhere && !unusable;
+                        let expected = wanted.then_some(2);
+                        assert_eq!(security_screen_stand_in(&windows, current, relay, elsewhere, unusable), expected, "current={current} relay={relay} elsewhere={elsewhere} unusable={unusable}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 32);
+        // 뒤에 openh264 가 아닌 후보가 없으면 대역도 없다 — Windows N 판에서 OpenH264 를 뺀 목록 · 다른 OS
+        for names in [&["h264_mf", "openh264"][..], &["openh264"], &["h264_videotoolbox", "openh264"], &["openh264", "openh264"]] {
+            assert_eq!(security_screen_stand_in(names, names.len() - 1, true, true, false), None, "{names:?}");
+        }
+        // 앞 후보는 대역이 아니다(이미 버린 것) — 뒤에서 처음 만나는 것
+        assert_eq!(security_screen_stand_in(&["h264_mf_sw", "openh264", "x", "y"], 1, true, true, false), Some(2));
+        assert_eq!(security_screen_stand_in(&["h264_mf_sw", "openh264"], 1, true, true, false), None);
+    }
+
+    /// 중계가 없으면(테스트 프로세스 · Linux · macOS) 대역을 고르지 않는다 — openh264 가 이 사용자로 떠서 22 로 끝나고 후보를 그대로 둔 채 기다린다.
+    #[test]
+    fn without_a_relay_openh264_waits_for_the_screen_instead_of_starting_a_stand_in() {
+        let (net, written) = memory_net_writer();
+        let mut supervisor = supervisor_for_stand_ins(net, || true, None, |_| panic!("a locked screen is not an encoder failure"));
+        let program = Some(std::env::current_exe().unwrap());
+        let candidates = vec![stand_in_exiting_with("openh264", CAPTURE_EXIT_SOURCE_ACCESS_DENIED), stand_in_exiting_with("h264_mf_sw", 7)];
+        supervisor.start(CaptureRequest { program, candidates });
+        wait_for_messages(&written, "the first run's end", |messages| !messages.is_empty());
+        std::thread::sleep(Duration::from_millis(1_500));
+        supervisor.stop_and_wait();
+
+        let written = written_net_frames(&written);
+        let messages = exited_frames(&written);
+        assert_eq!(messages, [&exited_with(CAPTURE_EXIT_SOURCE_ACCESS_DENIED)], "{messages:?}");
     }
 
     static DESKTOP_IS_ELSEWHERE_FOR_RETURN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
