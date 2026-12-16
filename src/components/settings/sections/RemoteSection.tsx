@@ -2,6 +2,7 @@
 // 기기 목록의 정본은 settings.json 이 아니라 호스트 net 의 host.json 이라(§9.4) 설정 모달의 저장/취소를 타지 않는다.
 // "내가 접속하는 PC"는 여기가 아니라 타이틀바 원격 패널에 있다 — 여기는 한 번 정하는 보안 설정만.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { open } from "@tauri-apps/plugin-dialog";
 import { Pencil, Trash2 } from "lucide-react";
 import { useState } from "react";
 
@@ -95,7 +96,17 @@ function RemoteCiscoOpenh264Field({ form, update, hl }: SectionProps) {
       await ipc.remoteOpenh264Fetch();
       await qc.invalidateQueries({ queryKey: REMOTE_QUERY_KEYS.openh264Status });
     });
+  // 인터넷이 안 되는 PC — 다른 PC 에서 Cisco 서버의 파일을 받아 옮겨 온다(우리가 재배포하지 않는다). 검증은 백엔드가 받기와 같게 한다.
+  const importFromFile = () =>
+    void fetchAction.run(async () => {
+      const picked = await open({ multiple: false, directory: false, title: t.openh264ImportDialogTitle });
+      if (typeof picked !== "string") return;
+      await ipc.remoteOpenh264Import(picked);
+      await qc.invalidateQueries({ queryKey: REMOTE_QUERY_KEYS.openh264Status });
+    });
   const state = status.data?.state;
+  const offlineUrl = status.data?.state === "missing" || status.data?.state === "failed" ? status.data.url : null;
+  const canFetch = saved && form.remoteCiscoOpenh264 && offlineUrl !== null;
   return (
     <Hl id="remoteCiscoOpenh264" hl={hl}>
       <Field label={t.openh264} hint={t.openh264Hint}>
@@ -118,17 +129,33 @@ function RemoteCiscoOpenh264Field({ form, update, hl }: SectionProps) {
             {status.data && remoteOpenh264StateText(t, status.data)}
             {saved !== undefined && saved !== form.remoteCiscoOpenh264 && ` · ${t.openh264SaveFirst}`}
           </span>
-          {saved && form.remoteCiscoOpenh264 && (state === "missing" || state === "failed") && (
-            <button
-              data-gpv="remote-openh264-fetch"
-              disabled={fetchAction.busy}
-              onClick={fetchNow}
-              className={remoteSectionBtnCls}
-            >
-              {state === "failed" ? t.openh264Retry : t.openh264Fetch}
-            </button>
+          {canFetch && (
+            <>
+              <button
+                data-gpv="remote-openh264-fetch"
+                disabled={fetchAction.busy}
+                onClick={fetchNow}
+                className={remoteSectionBtnCls}
+              >
+                {state === "failed" ? t.openh264Retry : t.openh264Fetch}
+              </button>
+              <button
+                data-gpv="remote-openh264-import"
+                disabled={fetchAction.busy}
+                onClick={importFromFile}
+                className={remoteSectionBtnCls}
+              >
+                {t.openh264Import}
+              </button>
+            </>
           )}
         </div>
+        {canFetch && (
+          <div className="mt-1 space-y-1 pl-6 text-[11px] text-fg-dim">
+            <div>{t.openh264OfflineHint}</div>
+            <RemoteCopyField value={offlineUrl} gpv="remote-openh264-url" />
+          </div>
+        )}
         {fetchAction.error && <RemoteErrorLine text={msg.remote.actionFailed(fetchAction.error)} />}
       </Field>
     </Hl>

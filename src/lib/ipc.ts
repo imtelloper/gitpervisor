@@ -3891,6 +3891,8 @@ export const ipc = {
   remoteOpenh264Status: () => call<RemoteOpenh264Status>("remote_openh264_status"),
   // 받기가 끝날 때까지 기다린다(약 1MB · 백엔드 시한 2분).
   remoteOpenh264Fetch: () => callMutating<RemoteOpenh264Status>("remote_openh264_fetch", {}, 180_000),
+  // 인터넷이 안 되는 PC — 사용자가 옮겨 온 Cisco 파일(.bz2 또는 푼 라이브러리)을 검증해 놓는다.
+  remoteOpenh264Import: (path: string) => callMutating<RemoteOpenh264Status>("remote_openh264_import", { path }),
   remoteHostPeers: () => call<RemoteHostPeer[]>("remote_host_peers"),
   remoteHostPeerAdd: (viewerId: string, name: string, allowControl: boolean) =>
     callMutating<RemoteHostPeer>("remote_host_peer_add", { viewerId, name, allowControl }),
@@ -4323,12 +4325,13 @@ export interface RemoteHostConfig {
   portMapping: boolean;
 }
 
-/** `remote_openh264_status` — 받아 둔 Cisco OpenH264(remote_openh264_codec.rs). failed 는 마지막 받기의 사유다. */
+/** `remote_openh264_status` — 받아 둔 Cisco OpenH264(remote_openh264_codec.rs). failed 는 마지막 받기의 사유다.
+ *  `url` = 이 PC 가 받아야 할 Cisco 주소 — 인터넷이 안 되는 PC 는 다른 PC 에서 받아 [파일에서 가져오기]로 넣는다. */
 export type RemoteOpenh264Status =
-  | { state: "missing" }
+  | { state: "missing"; url: string }
   | { state: "downloading" }
   | { state: "ready"; version: string }
-  | { state: "failed"; reason: string };
+  | { state: "failed"; reason: string; url: string };
 
 /** `remote_host_config_set` — 준 필드만 바꾼다. 켜기 · 릴레이 변경 · 포트 매핑 켜기 · 유휴 끊김을 늘리거나 끄기는 권한을 올리는 변경(§5.7)이라 `BUSY` 로 거절될 수 있다. */
 export interface RemoteHostConfigPatch {

@@ -734,6 +734,10 @@ const ko = {
     openh264SaveFirst: "저장하면 적용됩니다",
     openh264Fetch: "지금 받기",
     openh264Retry: "다시 시도",
+    openh264Import: "파일에서 가져오기",
+    openh264ImportDialogTitle: "Cisco OpenH264 코덱 파일 고르기",
+    openh264OfflineHint:
+      "인터넷이 안 되는 PC면 다른 PC에서 이 주소의 파일을 받아 옮긴 뒤 [파일에서 가져오기]로 고르세요(받은 .bz2 그대로 골라도 됩니다).",
     portMapping: "공유기에 포트 열기 요청(UPnP · NAT-PMP · PCP)",
     portMappingOn: "요청하기",
     portMappingHint:
@@ -1082,6 +1086,10 @@ export const remoteText = defineText(ko, {
       openh264SaveFirst: "Applies when you save",
       openh264Fetch: "Download now",
       openh264Retry: "Retry",
+      openh264Import: "Import from file",
+      openh264ImportDialogTitle: "Choose the Cisco OpenH264 codec file",
+      openh264OfflineHint:
+        "If this PC has no internet, download the file at this address on another PC, move it here, and choose it with [Import from file] (the downloaded .bz2 works as is).",
       portMapping: "Ask the router to open a port (UPnP · NAT-PMP · PCP)",
       portMappingOn: "Ask",
       portMappingHint:

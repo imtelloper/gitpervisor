@@ -681,6 +681,13 @@ pub async fn remote_openh264_fetch(app: AppHandle) -> Result<crate::remote_openh
     crate::remote_openh264_codec::cisco_openh264_status(&app)
 }
 
+/// [파일에서 가져오기] — 인터넷이 안 되는 PC 용. 사용자가 다른 PC 에서 Cisco 서버의 파일을 받아 옮겨 온 것을 검증해 놓는다.
+#[tauri::command(async)]
+pub async fn remote_openh264_import(app: AppHandle, path: PathBuf) -> Result<crate::remote_openh264_codec::RemoteOpenh264Status, IpcError> {
+    crate::remote_openh264_codec::import_cisco_openh264(&app, &path).await?;
+    crate::remote_openh264_codec::cisco_openh264_status(&app)
+}
+
 #[tauri::command(async)]
 pub fn remote_host_address(app: AppHandle) -> Result<RemoteHostAddress, IpcError> {
     match host_net_reply(&app, HostControlRequest::Address)? {

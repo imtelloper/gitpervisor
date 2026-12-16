@@ -585,6 +585,39 @@ pub fn remote_openh264_hash_mismatch(url: impl Display, got: impl Display, expec
     }
 }
 
+pub fn remote_openh264_import_read_failed(path: impl Display, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("OpenH264 코덱 파일을 읽지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not read the OpenH264 codec file ({path}): {err}"),
+    }
+}
+
+pub fn remote_openh264_import_not_a_file(path: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("파일이 아닙니다 — Cisco 에서 받은 OpenH264 코덱 파일을 고르세요: {path}"),
+        Lang::En => format!("Not a file — choose the OpenH264 codec file downloaded from Cisco: {path}"),
+    }
+}
+
+pub fn remote_openh264_import_unpack_failed(path: impl Display, err: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!("고른 OpenH264 코덱 파일의 압축을 풀지 못했습니다({path}): {err}"),
+        Lang::En => format!("Could not unpack the chosen OpenH264 codec file ({path}): {err}"),
+    }
+}
+
+/// 다른 OS · CPU 용 Cisco 파일을 고른 경우가 대부분이다 — 이 PC 가 받아야 할 주소(곧 파일 이름)를 같이 보인다.
+pub fn remote_openh264_import_hash_mismatch(path: impl Display, expected_url: impl Display, got: impl Display, expected: impl Display) -> String {
+    match lang() {
+        Lang::Ko => format!(
+            "고른 파일이 이 PC 용 Cisco OpenH264 코덱이 아닙니다 — 쓰지 않았습니다({path}). 이 PC 에는 {expected_url} 파일이 필요합니다: SHA-256 {got}, 기대 {expected}"
+        ),
+        Lang::En => format!(
+            "The chosen file is not the Cisco OpenH264 codec for this PC and was not used ({path}). This PC needs {expected_url}: SHA-256 {got}, expected {expected}"
+        ),
+    }
+}
+
 pub fn remote_openh264_install_failed(path: impl Display, err: impl Display) -> String {
     match lang() {
         Lang::Ko => format!("OpenH264 코덱을 저장하지 못했습니다({path}): {err}"),

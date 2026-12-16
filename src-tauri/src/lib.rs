@@ -2039,6 +2039,7 @@ pub fn run() {
             commands::remote_host_config_set,
             commands::remote_openh264_status,
             commands::remote_openh264_fetch,
+            commands::remote_openh264_import,
             commands::remote_host_address,
             commands::remote_host_peers,
             commands::remote_host_peer_add,
@@ -2763,6 +2764,7 @@ mod tests {
             ("commands/remote.rs", "remote_host_config_set"),
             ("commands/remote.rs", "remote_openh264_status"),
             ("commands/remote.rs", "remote_openh264_fetch"), // 네트워크(Cisco 서버) · 디스크 쓰기
+            ("commands/remote.rs", "remote_openh264_import"), // 사용자가 고른 파일 읽기(최대 16MB) · 디스크 쓰기
             ("commands/remote.rs", "remote_host_address"),
             ("commands/remote.rs", "remote_host_peers"),
             ("commands/remote.rs", "remote_host_peer_add"),
