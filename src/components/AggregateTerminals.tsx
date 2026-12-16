@@ -1378,7 +1378,7 @@ export function AggregateTerminals({ onlyProjectId }: { onlyProjectId?: string }
                   onClick={() => {
                     setGroupMenu(null);
                     setHovered(NO_HOVER);
-                    openProjectWindow(cells[0].projectId);
+                    openProjectWindow(cells[0].projectId, "aggregate");
                   }}
                 />
               )}
@@ -1510,7 +1510,7 @@ export function AggregateTerminals({ onlyProjectId }: { onlyProjectId?: string }
           onNewClaude={() => addAgentTerminal(chipMenu.cell.projectId, "claude")}
           onNewCodex={() => addAgentTerminal(chipMenu.cell.projectId, "codex")}
           onNewOpenCode={() => addAgentTerminal(chipMenu.cell.projectId, "opencode")}
-          onOpenProjectWindow={onlyProjectId ? undefined : () => openProjectWindow(chipMenu.cell.projectId)}
+          onOpenProjectWindow={onlyProjectId ? undefined : () => openProjectWindow(chipMenu.cell.projectId, "aggregate")}
           onFloat={
             chipMenu.cell.kind === "browser"
               ? () => popOutBrowser(chipMenu.cell.id)

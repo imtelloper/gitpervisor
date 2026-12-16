@@ -296,6 +296,7 @@ const ko = {
     newOpenCodeTerminal: "OpenCode 세션으로 새 터미널",
     newBrowser: "새 브라우저",
     newApiClient: "새 API 클라이언트",
+    endSideBySide: "나란히 보기 끝내기",
   },
   worktree: {
     menuCreate: "새 워크트리…",
@@ -600,6 +601,7 @@ export const gitText = defineText(ko, {
       newOpenCodeTerminal: "New terminal with an OpenCode session",
       newBrowser: "New browser",
       newApiClient: "New API client",
+      endSideBySide: "Stop viewing side by side",
     },
     worktree: {
       menuCreate: "New worktree…",

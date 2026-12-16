@@ -5,9 +5,15 @@ import {
   ExternalLink,
   FileText,
   Globe,
+  PanelBottom,
+  PanelBottomClose,
+  PanelRight,
+  PanelRightClose,
   Plus,
   Send,
   Sparkles,
+  SplitSquareHorizontal,
+  SplitSquareVertical,
   Tag,
   Terminal as TerminalIcon,
   X,
@@ -16,17 +22,20 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "re
 
 import { useMessages } from "../../i18n/ui-language";
 import { openTerminalWith } from "../../lib/agent-launch";
+import { getTerminal } from "../../lib/terminal";
+import type { SplitDir } from "../../lib/pane-tree";
 import { useSettings } from "../../queries";
 import { useAgentActivity } from "../../stores/agentActivity";
 import { useApiClient } from "../../stores/apiclient";
 import { useBrowsers } from "../../stores/browser";
 import { useOccludesWebview } from "../../stores/occlusion";
-import { collectPanes, useTerminals } from "../../stores/terminals";
+import { collectPanes, IS_AGGREGATE_WINDOW, useTerminals } from "../../stores/terminals";
 import { useTermTitles } from "../../stores/termTitles";
 import { selectActiveDiff, useUi } from "../../stores/ui";
 import { BrowserPane } from "./BrowserPane";
 import { Favicon } from "./Favicon";
 import { PaneTreeRoot } from "./PaneTree";
+import { Divider } from "./SplitView";
 import { askSessionTitle } from "./TermSessionControls";
 import { MenuItem as PaneMenuItem } from "./TerminalPane";
 import { ViewerTab } from "./ViewerTab";
@@ -44,10 +53,11 @@ const ApiClientTab = lazy(() =>
 
 /** 중앙 워크스페이스 — Viewer ↔ DB ↔ 터미널 탭 전환 (설계 §16.6, §17). */
 export function WorkspaceTabs({ projectId }: { projectId: string }) {
+  const msg = useMessages();
   const allTerminals = useTerminals((s) => s.terminals);
   const terminals = allTerminals.filter((t) => t.projectId === projectId);
   const sessionTitles = useTermTitles((s) => s.byTerminal);
-  const active = useTerminals((s) => s.activeTab[projectId]) ?? "viewer";
+  const activeTab = useTerminals((s) => s.activeTab[projectId]) ?? "viewer";
   const setActiveTab = useTerminals((s) => s.setActiveTab);
   const openTerminal = useTerminals((s) => s.openTerminal);
   const closeTab = useTerminals((s) => s.closeTab);
@@ -73,11 +83,43 @@ export function WorkspaceTabs({ projectId }: { projectId: string }) {
   const popOutBrowser = useBrowsers((s) => s.popOut);
   const apiTabIds = useApiClient((s) => s.tabIds);
   const apiItems = useApiClient((s) => s.items);
-  const apiTabs = apiTabIds
+  // API 클라이언트는 메인 창에서만 — 저장을 메인만 하므로(stores/apiclient.ts) 프로젝트 창에서 고치면 조용히 사라진다.
+  const apiTabs = (IS_AGGREGATE_WINDOW ? [] : apiTabIds)
     .map((id) => apiItems[id])
     .filter((t): t is NonNullable<typeof t> => !!t && t.projectId === projectId);
   const openApiClient = useApiClient((s) => s.openTab);
   const closeApiClient = useApiClient((s) => s.closeTab);
+  // 오른쪽·아래쪽에 나란히 둔 터미널(stores/terminals.ts SideTerminal) — activeTab 이 그 터미널이어도 왼쪽(위쪽)은 보던 탭을 그린다.
+  const side = useTerminals((s) => s.sideTerminal[projectId]);
+  const dockTerminal = useTerminals((s) => s.dockTerminal);
+  const undockTerminal = useTerminals((s) => s.undockTerminal);
+  const setSideRatio = useTerminals((s) => s.setSideRatio);
+  const setDraggingSplit = useTerminals((s) => s.setDraggingSplit);
+  const sideTab = side && terminals.find((t) => t.id === side.tabId);
+  const sideBelow = side?.dir === "col";
+  const SideIcon = sideBelow ? PanelBottom : PanelRight;
+  const SideCloseIcon = sideBelow ? PanelBottomClose : PanelRightClose;
+  const sideFocused = !!sideTab && activeTab === sideTab.id;
+  const leftTab = sideFocused ? side.main : activeTab;
+  // 없는 탭을 가리키면 뷰어 — 프로젝트 창은 새 탭을 메인이 만들어 돌려줄 때까지, 또 다른 창이 그 탭을 닫았을 때 그렇다.
+  const active =
+    (leftTab === "db" && dbOpen) || [...terminals, ...browsers, ...apiTabs].some((t) => t.id === leftTab)
+      ? leftTab
+      : "viewer";
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const sideRef = useRef<HTMLDivElement>(null);
+  const sidePaneId = sideTab?.activePaneId;
+  // 탭 줄·단축키로 쓰는 쪽을 바꾸면 키 입력도 따라간다(반대로 눌러서 바꾼 쪽은 아래 onFocusCapture 가 activeTab 에 적는다).
+  useEffect(() => {
+    const inside = !!sideRef.current?.contains(document.activeElement);
+    if (sideFocused && !inside && sidePaneId) getTerminal(sidePaneId)?.term.focus();
+    else if (!sideFocused && inside && document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    // sidePaneId 는 일부러 뺐다 — 칸을 눌러 활성 칸이 바뀔 때는 xterm 이 스스로 포커스를 잡는다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sideFocused]);
+  const focusSide = (tab: string) => {
+    if (sideTab && activeTab !== tab) setActiveTab(projectId, tab);
+  };
   // 터미널 탭별 AI 작업 상태 — 패널(paneId)별 상태를 탭 단위로 집계해 무지개 배경 표시
   const byTerminal = useAgentActivity((s) => s.byTerminal);
   const tabAgentClass = (t: (typeof terminals)[number]): string => {
@@ -127,8 +169,8 @@ export function WorkspaceTabs({ projectId }: { projectId: string }) {
         {terminals.map((t) => (
           <TabChip
             key={t.id}
-            active={active === t.id}
-            icon={<TerminalIcon size={13} />}
+            active={active === t.id || sideTab?.id === t.id}
+            icon={sideTab?.id === t.id ? <SideIcon size={13} /> : <TerminalIcon size={13} />}
             label={t.title}
             // 분할 탭이면 활성 패널의 제목 — 패널마다의 제목은 그 패널의 호버 칩에 보인다.
             sub={sessionTitles[t.activePaneId]}
@@ -180,11 +222,19 @@ export function WorkspaceTabs({ projectId }: { projectId: string }) {
           // 이 메뉴는 종류를 고르는 곳이라 "새 터미널"은 설정 기본값과 무관하게 셸이다.
           onNewOpenCode={() => openTerminalWith(projectId, "opencode")}
           onNewBrowser={() => openBrowser(projectId)}
-          onNewApiClient={() => openApiClient(projectId)}
+          onNewApiClient={IS_AGGREGATE_WINDOW ? undefined : () => openApiClient(projectId)}
         />
       </div>
 
-      <div className="min-h-0 flex-1">
+      <div ref={bodyRef} className={`flex min-h-0 flex-1 ${sideBelow ? "flex-col" : ""}`}>
+        {/* 이 래퍼는 나란히 보기가 아닐 때도 있다 — 켜고 끌 때 뷰어·DB·브라우저가 다시 마운트되지 않게. */}
+        <div
+          data-gpv="workspace-main"
+          className="min-h-0 min-w-0 shrink-0 grow-0 overflow-hidden"
+          style={{ flexBasis: sideTab ? `${side.ratio * 100}%` : "100%" }}
+          onMouseDownCapture={() => focusSide(active)}
+          onFocusCapture={() => focusSide(active)}
+        >
         <div className={active === "viewer" ? "h-full" : "hidden"}>
           <ViewerTab projectId={projectId} />
         </div>
@@ -222,6 +272,41 @@ export function WorkspaceTabs({ projectId }: { projectId: string }) {
             </Suspense>
           </div>
         ))}
+        </div>
+        {sideTab && (
+          <>
+            <Divider
+              dir={sideBelow ? "col" : "row"}
+              splitId={projectId}
+              containerRef={bodyRef}
+              setRatio={setSideRatio}
+              setDraggingSplit={setDraggingSplit}
+            />
+            <div
+              ref={sideRef}
+              data-gpv="workspace-side"
+              className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+              onMouseDownCapture={() => focusSide(sideTab.id)}
+              onFocusCapture={() => focusSide(sideTab.id)}
+            >
+              <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-edge bg-panel px-2 text-xs text-fg">
+                <TerminalIcon size={13} className="shrink-0" />
+                <span className="min-w-0 truncate">{sideTab.title}</span>
+                <button
+                  onClick={() => undockTerminal(projectId)}
+                  title={msg.git.workspaceTabs.endSideBySide}
+                  aria-label={msg.git.workspaceTabs.endSideBySide}
+                  className="ml-auto shrink-0 rounded p-1 text-fg-dim hover:bg-raised hover:text-fg"
+                >
+                  <SideCloseIcon size={13} />
+                </button>
+              </div>
+              <div className="min-h-0 flex-1">
+                <PaneTreeRoot tab={sideTab} projectId={projectId} fontSize={fontSize} />
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
       {tabMenu && (
@@ -241,6 +326,13 @@ export function WorkspaceTabs({ projectId }: { projectId: string }) {
           onSessionTitle={
             tabMenu.kind === "terminal" ? () => askSessionTitle(tabMenu.paneId) : undefined
           }
+          dockedDir={
+            tabMenu.kind === "terminal" && sideTab?.id === tabMenu.tabId ? (sideBelow ? "col" : "row") : null
+          }
+          onDock={
+            tabMenu.kind === "terminal" ? (dir) => dockTerminal(projectId, tabMenu.tabId, dir) : undefined
+          }
+          onUndock={() => undockTerminal(projectId)}
         />
       )}
     </section>
@@ -256,6 +348,9 @@ function TabMenu({
   onFloat,
   onCloseTab,
   onSessionTitle,
+  dockedDir,
+  onDock,
+  onUndock,
 }: {
   x: number;
   y: number;
@@ -265,6 +360,11 @@ function TabMenu({
   onCloseTab: () => void;
   /** 터미널 탭만 — 활성 패널의 세션 제목. */
   onSessionTitle?: () => void;
+  /** 이 터미널을 지금 나란히 둔 자리 — 그 방향 항목은 감추고 끝내기를 보인다. */
+  dockedDir: SplitDir | null;
+  /** 터미널 탭만 — 보던 화면 옆(row)·아래(col)에 나란히 두기. */
+  onDock?: (dir: SplitDir) => void;
+  onUndock: () => void;
 }) {
   const msg = useMessages();
   useEffect(() => {
@@ -286,7 +386,7 @@ function TabMenu({
       className="fixed z-50 min-w-52 rounded-md border border-edge bg-panel py-1 text-[13px] shadow-xl"
       style={{
         left: Math.min(x, window.innerWidth - 220),
-        top: Math.min(y, window.innerHeight - 130),
+        top: Math.min(y, window.innerHeight - 212),
       }}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
@@ -295,6 +395,27 @@ function TabMenu({
       <div className="my-1 border-t border-edge" />
       {onSessionTitle && (
         <PaneMenuItem icon={<Tag size={14} />} label={msg.git.termSession.sessionTitleMenu} onClick={run(onSessionTitle)} />
+      )}
+      {onDock && dockedDir !== "row" && (
+        <PaneMenuItem
+          icon={<SplitSquareHorizontal size={14} />}
+          label={msg.git.paneMenu.splitRight}
+          onClick={run(() => onDock("row"))}
+        />
+      )}
+      {onDock && dockedDir !== "col" && (
+        <PaneMenuItem
+          icon={<SplitSquareVertical size={14} />}
+          label={msg.git.paneMenu.splitDown}
+          onClick={run(() => onDock("col"))}
+        />
+      )}
+      {dockedDir && (
+        <PaneMenuItem
+          icon={dockedDir === "col" ? <PanelBottomClose size={14} /> : <PanelRightClose size={14} />}
+          label={msg.git.workspaceTabs.endSideBySide}
+          onClick={run(onUndock)}
+        />
       )}
       <PaneMenuItem
         icon={<ExternalLink size={14} />}
@@ -327,7 +448,8 @@ function NewTabControls({
   onNewCodex: () => void;
   onNewOpenCode: () => void;
   onNewBrowser: () => void;
-  onNewApiClient: () => void;
+  /** 없으면 항목을 감춘다(프로젝트 창). */
+  onNewApiClient?: () => void;
 }) {
   const msg = useMessages();
   const [menu, setMenu] = useState(false);
@@ -418,14 +540,16 @@ function NewTabControls({
                 setMenu(false);
               }}
             />
-            <MenuItem
-              icon={<Send size={14} />}
-              label={msg.git.workspaceTabs.newApiClient}
-              onClick={() => {
-                onNewApiClient();
-                setMenu(false);
-              }}
-            />
+            {onNewApiClient && (
+              <MenuItem
+                icon={<Send size={14} />}
+                label={msg.git.workspaceTabs.newApiClient}
+                onClick={() => {
+                  onNewApiClient();
+                  setMenu(false);
+                }}
+              />
+            )}
           </div>
         </>
       )}

@@ -330,6 +330,8 @@ export const useBrowsers = create<BrowsersState>((set, get) => ({
     const id = opts?.id ?? crypto.randomUUID();
     if (ROLE === "aggregate") {
       sendBrowsersCmd({ op: "openBrowser", id, projectId, url, preview, title: opts?.title });
+      // 프로젝트 창의 탭 줄은 새 탭을 앞에 둔다(메인의 활성 탭은 그대로다 — 아래 browsers://cmd).
+      if (opts?.activate !== false) useTerminals.getState().setActiveTab(projectId, id);
       return id; // 호출부는 이 id로 그리드에 넣는다 — 같은 id가 storage로 돌아온다
     }
     const item = { ...makeItem(id, projectId, url), preview };

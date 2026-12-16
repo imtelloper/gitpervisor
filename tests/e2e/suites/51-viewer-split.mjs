@@ -1,6 +1,6 @@
 // 태스크 64 — 뷰어 우클릭 → 패널 분할(코드 나란히 보기).
 //
-// 지키는 계약 아홉:
+// 지키는 계약 열:
 //   ① Monaco **본문** 우클릭에서 앱 메뉴가 뜬다 — 뷰어 리프가 주는 `suppressContextMenu`.
 //      켜져 있으면 코드 위에서는 Monaco 자체 메뉴가 떠서 분할 메뉴에 닿을 수 없다(설계 §3.5).
 //      Monaco 메뉴를 끈 대가로 "선택 영역 번역"(태스크 61)이 사라지면 안 되므로 pane 메뉴가
@@ -19,6 +19,8 @@
 //   ⑨ 파일 탭 바는 **패널마다** 그 패널 안에 붙는다(2026-09-17 사용자 요청 — 설계 64 §3.3 끝).
 //      같은 파일을 두 패널에 열면 탭도 둘이고, 한쪽 X는 그쪽만 닫는다. 분할 중에 패널의
 //      마지막 탭을 닫으면 패널도 닫히고, 한 칸뿐이면 빈 패널로 남는다.
+//
+//   ⑩ 파일 탭 우클릭 메뉴의 분할 넷은 **짚은 탭의 파일**을 새 패널에 연다(본문 메뉴의 분할은 빈 패널 — ②).
 //
 // **앱을 리로드하지 않는다** — 사용자가 쓰고 있는 dev 앱이라 ⑦은 localStorage 기록으로 확인한다.
 // 시작 시 뷰어를 알려진 단일 패널(gpv-e2e-pane)로 만들고, 끝나면 원래 레이아웃을 되돌린다.
@@ -595,6 +597,52 @@ export async function run({ cdp, report: r, fix }) {
         merged.mirror === "file:src/app.txt",
       `click=${closedLast} ${J(merged)}`,
     );
+
+    // ── ⑩ 파일 탭 우클릭 → 분할: 그 탭의 파일이 새 패널에 열리고 원래 탭은 남는다 ──────────
+    // 활성 탭이 아닌 쪽을 짚는다 — "보던 파일"이 아니라 "짚은 탭"이 열리는지 보려는 것이다.
+    await openFile("src/pane-b.txt");
+    const tabMenuOf = (paneId, path) =>
+      cdp.eval(`(()=>{
+        const host = document.querySelector('[data-viewer-pane=' + JSON.stringify(${J(paneId)}) + ']');
+        const tab = host && Array.from(host.querySelectorAll('div[title]'))
+          .find(e => e.className.includes('border-b-2') && e.getAttribute('title') === ${J(path)});
+        if (!tab) return 'none';
+        const b = tab.getBoundingClientRect();
+        tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: b.left + 5, clientY: b.top + 5 }));
+        return 'ok';
+      })()`);
+    for (const [label, dir, newFirst] of [
+      ["오른쪽으로 분할", "row", false],
+      ["왼쪽으로 분할", "row", true],
+      ["아래로 분할", "col", false],
+      ["위로 분할", "col", true],
+    ]) {
+      await poll(() => paneTabs(PANE_A), (v) => same(v, ["src/app.txt", "src/pane-b.txt"]), 20, 250);
+      await tabMenuOf(PANE_A, "src/app.txt");
+      await poll(() => menuItem(label), (v) => v === "enabled", 12, 250);
+      const clicked = await clickMenu(label);
+      const v10 = await poll(view, (v) => v?.ids?.length === 2, 16, 250);
+      const np = v10?.ids?.find((id) => id !== PANE_A);
+      const tabs10 = await poll(() => paneTabs(np), (v) => same(v, ["src/app.txt"]), 16, 250);
+      const tabsA = await paneTabs(PANE_A);
+      const layout = await cdp.eval(`(()=>{ const l = window.__gpv.ui.getState().viewerLayout; return { dir: l.dir, first: l.a?.paneId }; })()`);
+      r.check(
+        `⑩ 탭 메뉴 '${label}' → 짚은 파일이 새 패널에 열리고 원래 패널은 그대로`,
+        clicked === "ok" &&
+          layout.dir === dir &&
+          (layout.first === np) === newFirst &&
+          v10.active === np &&
+          v10.byPane[np] === "file:src/app.txt" &&
+          v10.byPane[PANE_A] === "file:src/pane-b.txt" &&
+          same(tabs10, ["src/app.txt"]) &&
+          same(tabsA, ["src/app.txt", "src/pane-b.txt"]),
+        `click=${clicked} ${J(layout)} ${J(v10)} 새=${J(tabs10)} A=${J(tabsA)}`,
+      );
+      await closeTabIn(np, "src/app.txt");
+      await poll(view, (v) => v?.ids?.length === 1, 16, 250);
+    }
+    await closeTabIn(PANE_A, "src/pane-b.txt");
+    await poll(() => paneTabs(PANE_A), (v) => same(v, ["src/app.txt"]), 16, 250);
 
     // 반대쪽 경계 — 한 칸뿐이면 마지막 탭을 닫아도 패널은 남고 빈 상태가 된다(뷰어가 통째로 사라지지 않게).
     const closedSolo = await closeTabIn(PANE_A, "src/app.txt");

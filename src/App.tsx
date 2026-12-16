@@ -6,7 +6,6 @@ import { FolderGit2 } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 
 import { AggregateTerminals } from "./components/AggregateTerminals";
-import { ChangesPanel } from "./components/changes/ChangesPanel";
 import { ConfirmHost } from "./components/common/ConfirmDialog";
 import { PromptHost } from "./components/common/PromptDialog";
 import { ConnectionDialog } from "./components/db/ConnectionDialog";
@@ -15,16 +14,12 @@ import { Toasts } from "./components/common/Toast";
 import { TranslateHost } from "./components/common/TranslateCard";
 import { GitDialog } from "./components/git/GitDialog";
 import { GitGate } from "./components/GitGate";
-import { GlobalShortcuts, KeyboardShortcuts } from "./components/KeyboardShortcuts";
+import { GlobalShortcuts } from "./components/KeyboardShortcuts";
 import { QuickOpenHost } from "./components/quickopen/QuickOpenHost";
-import { SearchPanel } from "./components/search/SearchPanel";
 import { SymbolSearch } from "./components/symbolsearch/SymbolSearch";
-import { useSearch } from "./stores/search";
-import { LogPanel } from "./components/log/LogPanel";
 import { MemoDialog } from "./components/memo/MemoDialog";
 import { SettingsDialog } from "./components/settings/SettingsDialog";
 import { ProjectList } from "./components/sidebar/ProjectList";
-import { ProjectPathMissing } from "./components/ProjectPathMissing";
 import { RemoteHostApprovalDialog } from "./components/remote/RemoteHostApprovalDialog";
 import { useRemoteLogonStartupNotice } from "./components/settings/sections/RemoteLogonAccess";
 import { ReportView } from "./components/report/ReportView";
@@ -32,11 +27,10 @@ import { StatusBar } from "./components/StatusBar";
 import { TitleBar } from "./components/TitleBar";
 import { HealthBanner } from "./components/common/HealthBanner";
 import { bumpLaunchCount, StarPrompt } from "./components/common/StarPrompt";
-import { Toolbar } from "./components/toolbar/Toolbar";
 import { SessionHistoryDialog } from "./components/sessions/SessionHistoryDialog";
 import { FileTreeDialog } from "./components/tree/FileTreeDialog";
 import { FileTreePanel } from "./components/tree/FileTreePanel";
-import { WorkspaceTabs } from "./components/workspace/WorkspaceTabs";
+import { ProjectWorkspace } from "./components/workspace/ProjectWorkspace";
 import { currentMessages, useMessages } from "./i18n/ui-language";
 import { useAgentNotifications } from "./lib/agent-notify";
 import { openDocWindow } from "./lib/floating";
@@ -52,7 +46,6 @@ import {
   useProjectRootsPrefetch,
   useProjects,
   useSettings,
-  useStatus,
 } from "./queries";
 import { useTerminals } from "./stores/terminals";
 import { useUi } from "./stores/ui";
@@ -64,14 +57,6 @@ const ImageEditor = lazy(() => import("./components/image/ImageEditor"));
 // 업데이트 재확인 주기 — 릴리스는 주 1회도 안 나오고 요청은 latest.json 1회 fetch라
 // 더 촘촘히 볼 이유가 없다. 절전에서 깨어나 늦게 발화해도 무해하다.
 const UPDATE_RECHECK_MS = 12 * 60 * 60_000;
-
-// status_of 의 경로 소실 오류(Rust `text_git_net::project_path_not_found`) — 오류 코드가 없어 문구로 판정한다.
-// Rust 가 그 문구를 현재 언어로 만들므로 두 언어를 다 받는다(언어를 바꾼 직후 캐시에 옛 언어 문구가 남아도 맞게).
-// 화면에 보이지 않는 비교값이다.
-const PATH_MISSING_ERRORS = new Set([
-  "프로젝트 경로를 찾을 수 없습니다", // i18n-ok: Rust status_of 오류와 비교(표시 안 함)
-  "Project path not found",
-]);
 
 /** 절대경로가 등록된 프로젝트 안이면 그 프로젝트와 `/` 상대경로. Windows 는 대소문자·구분자가 섞여 와서 정규화해 비교한다. */
 function projectFileOf(projects: Project[] | undefined, abs: string): { projectId: string; rel: string } | null {
@@ -100,7 +85,6 @@ export default function App() {
   const aggregateOpen = useUi((s) => s.aggregateOpen);
   const reportOpen = useUi((s) => s.reportOpen);
   const imageEditorPath = useUi((s) => s.imageEditorPath);
-  const searchOpen = useSearch((s) => s.open);
 
   const { data: settings } = useSettings();
   // 자동 fetch는 Rust 스케줄러(fetch_scheduler.rs)가 담당 — 포커스 복귀 트리거는
@@ -241,8 +225,10 @@ export default function App() {
     // 폴더 창·미리보기에서 여러 장을 골라 보내면 `paths`(공백으로 이어 한 번에 붙인다).
     const un = listen<{ path?: string; paths?: string[] }>("fav:paste-path", (e) => {
       const ts = useTerminals.getState();
-      const tabId = ts.activeTab[useUi.getState().selectedProjectId ?? ""];
-      const tab = ts.terminals.find((t) => t.id === tabId);
+      const pid = useUi.getState().selectedProjectId ?? "";
+      const tab =
+        ts.terminals.find((t) => t.id === ts.activeTab[pid]) ??
+        ts.terminals.find((t) => t.id === ts.sideTerminal[pid]?.tabId); // 코드 옆에 나란히 둔 터미널
       // **레지스트리에 실제로 붙어 있는 터미널을 고른다.** 스토어의 탭만 보고 고르면 안 된다 —
       // 선택된 프로젝트에 터미널 탭이 없으면 `terminals[0]`(다른 프로젝트의 탭)이 잡히는데,
       // 그 탭은 마운트돼 있지 않아 xterm 인스턴스가 없다 → 화면에 터미널이 멀쩡히 보이는데도
@@ -263,10 +249,6 @@ export default function App() {
   }, []);
 
   const selected = projects?.find((p) => p.id === selectedProjectId) ?? null;
-
-  // 선택 프로젝트의 경로 소실(폴더 이동/삭제) 감지 — 문구는 백엔드 status_of와 동일(단일 진실).
-  const { data: selStatus } = useStatus(selectedProjectId);
-  const pathMissing = !!selStatus?.error && PATH_MISSING_ERRORS.has(selStatus.error);
 
   // 첫 로드 시 첫 프로젝트 자동 선택, 선택된 프로젝트가 제거되면 선택 정리
   useEffect(() => {
@@ -302,19 +284,8 @@ export default function App() {
                   <AggregateTerminals />
                 ) : reportOpen ? (
                   <ReportView />
-                ) : selected && pathMissing ? (
-                  <ProjectPathMissing project={selected} />
                 ) : selected ? (
-                  <>
-                    <Toolbar project={selected} />
-                    <div className="flex min-h-0 flex-1">
-                      <ChangesPanel projectId={selected.id} />
-                      <WorkspaceTabs projectId={selected.id} />
-                    </div>
-                    {searchOpen && <SearchPanel projectId={selected.id} />}
-                    <LogPanel projectId={selected.id} />
-                    <KeyboardShortcuts projectId={selected.id} />
-                  </>
+                  <ProjectWorkspace project={selected} />
                 ) : (
                   <EmptyState
                     icon={FolderGit2}

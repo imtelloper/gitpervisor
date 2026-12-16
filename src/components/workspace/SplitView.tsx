@@ -49,7 +49,7 @@ export function SplitView<L extends PaneLeafBase>({
   );
 }
 
-function Divider({
+export function Divider({
   dir,
   splitId,
   containerRef,

@@ -329,7 +329,17 @@ let toastSeq = 0;
 // 뷰어 탭 + 프로젝트별 활성 파일 영속(재시작 후 복원). 프로젝트 전환 시엔 store가 그대로 유지되고,
 // 재시작 시 이 loader가 localStorage에서 복원한다. worktree/index 대상은 재시작 후 stale일 수 있으나
 // DiffViewer가 없는/안 바뀐 파일을 무해하게 처리한다(사용자가 닫으면 됨).
-const VIEWER_KEY = "gp:viewer-tabs";
+const MAIN_VIEWER_KEY = "gp:viewer-tabs";
+const WINDOW_LABEL = (() => {
+  try {
+    return getCurrentWebviewWindow().label;
+  } catch {
+    return "main"; // Tauri 밖(vite 단독)
+  }
+})();
+// 프로젝트 창(`project-<id>`)은 자기 뷰어 탭을 **자기 키**에 적는다 — 메인 키에 쓰면 아래 저장부 주석의 유실이 그대로 난다.
+// 처음 열 때는 메인이 보던 그 프로젝트 탭으로 시작한다. 접두사는 lib/project-window.ts 와 같다(거기가 이 파일을 import 해 순환이다).
+const VIEWER_KEY = WINDOW_LABEL.startsWith("project-") ? `${MAIN_VIEWER_KEY}:${WINDOW_LABEL}` : MAIN_VIEWER_KEY;
 
 /** 영속 레이아웃 검증 — 손상 값은 throw 하지 않고 기본(단일 리프)으로 강등한다. */
 function isViewerPane(v: unknown): v is Pane<ViewerLeaf> {
@@ -364,7 +374,7 @@ function loadPersistedViewer(): {
   activeDiffByProject: UiState["activeDiffByProject"];
 } & Pick<UiState, "viewerLayout" | "viewerActivePaneId" | "viewerByPane"> {
   try {
-    const raw = localStorage.getItem(VIEWER_KEY);
+    const raw = localStorage.getItem(VIEWER_KEY) ?? localStorage.getItem(MAIN_VIEWER_KEY);
     const p = raw ? JSON.parse(raw) : null;
     if (!p || typeof p !== "object")
       return { viewerTabs: [], activeDiffByProject: {}, ...freshViewerPanes() };
@@ -555,14 +565,8 @@ function dropViewerPane(s: UiState, paneId: string): Partial<UiState> | null {
 
 /** 모아보기 **별도 창**인가 — 그 창엔 aggregateOpen 이 없어도 화면이 곧 모아보기다(toggleReport).
  *  stores/terminals 의 IS_AGGREGATE_WINDOW 와 같은 판정인데, 거기를 정적으로 import 하면
- *  ui → terminals → lib/terminal → ui 순환이라 여기서 라벨을 직접 본다(SKIP_VIEWER_PERSIST 와 같은 방식). */
-const IN_AGGREGATE_WINDOW = (() => {
-  try {
-    return getCurrentWebviewWindow().label === "aggregate";
-  } catch {
-    return false;
-  }
-})();
+ *  ui → terminals → lib/terminal → ui 순환이라 여기서 라벨을 직접 본다. */
+const IN_AGGREGATE_WINDOW = WINDOW_LABEL === "aggregate";
 
 export const useUi = create<UiState>((set) => ({
   // 마지막 선택 프로젝트를 복원한다 — 재시작 시 그 프로젝트(+복구된 터미널 탭)로 바로 진입
@@ -633,8 +637,11 @@ export const useUi = create<UiState>((set) => ({
   prompt: null,
   // 프로젝트 전환 시 diff·커밋 선택은 초기화하되 Log 패널 펼침 상태는 유지
   selectProject: (id) => {
-    if (id) localStorage.setItem("gp:selected-project", id);
-    else localStorage.removeItem("gp:selected-project");
+    // 다음 실행에서 고를 프로젝트는 메인 창 것이다 — 프로젝트 창은 부팅 때마다 자기 프로젝트를 고른다(main.tsx).
+    if (WINDOW_LABEL === "main") {
+      if (id) localStorage.setItem("gp:selected-project", id);
+      else localStorage.removeItem("gp:selected-project");
+    }
     set((s) => {
       // 이 프로젝트에서 마지막에 보던 파일로 복원(없으면 null). 전역 selectedDiff가 프로젝트별로
       // 기억되는 효과. 워크스페이스 뷰(viewer/db/terminal)는 terminals.activeTab이 별도로 복원.
@@ -1023,19 +1030,12 @@ export const useUi = create<UiState>((set) => ({
 
 // 뷰어 탭 + 프로젝트별 활성 파일 영속 — 두 슬라이스가 바뀔 때만 기록(참조 비교로 잦은 UI 변화 무시).
 //
-// **메인 창만 기록한다.** 보조 창(플로팅·모아보기·문서 창)의 store는 그 창이 열린 순간의
+// **메인 창(과 자기 키를 쓰는 프로젝트 창)만 기록한다.** 보조 창(플로팅·모아보기·문서 창)의 store는 그 창이 열린 순간의
 // localStorage 스냅샷이고 그 뒤 메인 창이 연 탭은 반영되지 않는다 — 보조 창에서 selectDiff가
 // 한 번이라도 불리면(모아보기 창의 Git 모달 안 DiffViewer, doc 창의 "편집" 등) 그 낡은 스냅샷이
 // 통째로 기록돼 **메인 창이 그 뒤 연 탭이 재시작 후 전부 사라진다.**
 // 제외 목록이 아니라 "main만"으로 판정한다 — 목록식이던 때 리소스 모니터(sysmon)·캡처 창이 빠져 있었다.
-const SKIP_VIEWER_PERSIST = (() => {
-  try {
-    return getCurrentWebviewWindow().label !== "main";
-  } catch {
-    return false;
-  }
-})();
-if (!SKIP_VIEWER_PERSIST) {
+if (WINDOW_LABEL === "main" || VIEWER_KEY !== MAIN_VIEWER_KEY) {
   let prevTabs = persistedViewer.viewerTabs;
   let prevActive = persistedViewer.activeDiffByProject;
   // 분할 레이아웃도 같은 항목에 넣는다 — 재시작 후 패널 배치와 각 패널의 파일이 돌아온다.

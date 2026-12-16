@@ -324,15 +324,23 @@ function floatWindowTree(paneId: string) {
 
 if (label === "aggregate" || THIS_PROJECT_WINDOW_ID) {
   // 터미널 모아보기 전용 창 — 메인의 살아있는 PTY에 재연결해 보여주는 "터미널 벽". 프로젝트 창(`project-<id>`)은
-  // 같은 창을 그 프로젝트 셀만 거른 것이다(lib/project-window.ts).
+  // 한 프로젝트의 작업 화면이거나 그 셀만 거른 모아보기다(lib/project-window.ts).
   // 모아보기 창은 프로젝트 창이 가져간 프로젝트를 그리지 않는다 — 렌더 전에 구독해야 목록을 받기 전에 붙지 않는다.
   if (!THIS_PROJECT_WINDOW_ID) watchProjectWindows();
-  const aggQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  // 셀 헤더의 로고는 메인 창에서 지정한다 — 이 창의 캐시는 그 무효화를 못 듣는다(태스크 54 §1).
-  attachLogoEvents(aggQc);
-  attachProjectsEvents(aggQc);
-  // 이 창에도 메모장 버튼이 있다 — 메인 창에서 고친 메모·할 일을 따라간다.
-  attachMemoTodoEvents(aggQc);
+  // networkMode — 메인과 같은 이유(오프라인이면 파일 트리가 "비어 있음"으로 보인다).
+  const aggQc = new QueryClient({ defaultOptions: { queries: { retry: false, networkMode: "always" } } });
+  if (THIS_PROJECT_WINDOW_ID) {
+    // 작업 화면이 파일 트리·변경 목록·뷰어를 그린다 — 메인과 같은 신호로 다시 읽는다.
+    attachRepoEvents(aggQc, THIS_PROJECT_WINDOW_ID);
+    // 공유 localStorage 에서 읽은 선택은 메인이 보던 프로젝트다 — 뷰어 탭·빠른 열기·메모가 이 프로젝트를 보게 한다.
+    useUi.getState().selectProject(THIS_PROJECT_WINDOW_ID);
+  } else {
+    // 셀 헤더의 로고는 메인 창에서 지정한다 — 이 창의 캐시는 그 무효화를 못 듣는다(태스크 54 §1).
+    attachLogoEvents(aggQc);
+    attachProjectsEvents(aggQc);
+    // 이 창에도 메모장 버튼이 있다 — 메인 창에서 고친 메모·할 일을 따라간다.
+    attachMemoTodoEvents(aggQc);
+  }
   renderAfterUiLanguage(
     <React.StrictMode>
       <QueryClientProvider client={aggQc}>

@@ -268,8 +268,9 @@ export function queryKeyTouchesProject(
   return changedIds.some((id) => sameOrNestedProject(keyProjectId, id));
 }
 
-/** 백엔드 이벤트 구독 — 앱 시작 시 1회. 이벤트는 신호일 뿐, 진실은 상태 재조회 (§10). */
-export function attachRepoEvents(qc: QueryClient) {
+/** 백엔드 이벤트 구독 — 창 시작 시 1회(메인·프로젝트 창). 이벤트는 신호일 뿐, 진실은 상태 재조회 (§10).
+ *  `onlyProjectId` = 프로젝트 창 — 그 창의 status 캐시엔 자기 프로젝트뿐이라, 남의 프로젝트가 저장될 때마다 git 을 띄우지 않는다. */
+export function attachRepoEvents(qc: QueryClient, onlyProjectId?: string) {
   attachVideoEvents(qc);
   attachLogoEvents(qc);
   attachProjectsEvents(qc);
@@ -310,7 +311,10 @@ export function attachRepoEvents(qc: QueryClient) {
       // 레포마다 git 프로세스를 띄우는 배치다(프로젝트 21개 실측 22.5초 — status.rs 주석).
       // 파일 하나 저장할 때마다 그게 도는 구조였다. 실패하면 예전처럼 전체 무효화로 떨어진다.
       const touched = [...changedProjects];
-      void refreshChangedStatuses(qc, touched);
+      void refreshChangedStatuses(
+        qc,
+        onlyProjectId ? touched.filter((id) => sameOrNestedProject(onlyProjectId, id)) : touched,
+      );
       // `diff`도 **바뀐 프로젝트로 한정**한다(태스크 69 §4) — 뷰어는 늘 마운트돼 있어, 전역으로
       // 지우면 남의 프로젝트가 저장될 때마다 지금 열린 파일의 git diff가 다시 돈다. 히스토리
       // 계열은 predicate가 전역으로 통과시킨다(이유는 `WATCHER_SCOPED_KINDS` 주석).

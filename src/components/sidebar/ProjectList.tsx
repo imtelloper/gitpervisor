@@ -731,8 +731,8 @@ export function ProjectList() {
             icon={ExternalLink}
             label={msg.app.aggregate.openProjectWindow}
             onClick={() => {
-              // 그 프로젝트의 터미널·브라우저만 별도 창으로 — 떠 있는 동안 메인의 그 터미널은 "다른 창에서 표시 중"으로 접힌다.
-              openProjectWindow(menu.project.id);
+              // 파일 트리·뷰어·터미널 탭이 다 있는 작업 화면으로 — 떠 있는 동안 메인의 그 터미널은 "다른 창에서 표시 중"으로 접힌다.
+              openProjectWindow(menu.project.id, "workspace");
               setMenu(null);
             }}
           />

@@ -98,7 +98,9 @@ export function KeyboardShortcuts({ projectId }: { projectId: string }) {
           return;
         }
         const terms = ts.terminals.filter((t) => t.projectId === pid);
-        if (terms.length) ts.setActiveTab(pid, terms[terms.length - 1].id);
+        // 옆에 나란히 둔 터미널이 있으면 그리로 — 마지막 탭을 왼쪽에 띄우면 보던 코드가 가려진다.
+        const target = ts.sideTerminal[pid]?.tabId ?? terms[terms.length - 1]?.id;
+        if (target) ts.setActiveTab(pid, target);
         else openTerminalWith(pid, agentRef.current);
         return;
       }

@@ -10,14 +10,20 @@ import { FloatTitleBar } from "./components/FloatTitleBar";
 import { AgentUsageBars } from "./components/StatusBar";
 import { TitleBarTools } from "./components/TitleBarTools";
 import { GitDialog } from "./components/git/GitDialog";
+import { MemoDialog } from "./components/memo/MemoDialog";
+import { QuickOpenHost } from "./components/quickopen/QuickOpenHost";
 import { SessionHistoryDialog } from "./components/sessions/SessionHistoryDialog";
+import { SymbolSearch } from "./components/symbolsearch/SymbolSearch";
 import { FileTreeDialog } from "./components/tree/FileTreeDialog";
+import { FileTreePanel } from "./components/tree/FileTreePanel";
+import { ProjectWorkspace } from "./components/workspace/ProjectWorkspace";
 import { useMessages } from "./i18n/ui-language";
 import { announceAggregateWindow, persistWindowGeom } from "./lib/aggregate-window";
-import { announceProjectWindow, projectWindowGeomKey } from "./lib/project-window";
+import { announceProjectWindow, projectWindowGeomKey, useProjectWindowView } from "./lib/project-window";
 import { refreshTerminalThemes } from "./lib/terminal";
 import { useProjects, useSettings } from "./queries";
 import { useAgentScanner } from "./stores/agentActivity";
+import { useUi } from "./stores/ui";
 
 /**
  * 터미널 모아보기 전용 창(label="aggregate") — 보조 모니터에 띄우는 터미널 벽.
@@ -29,8 +35,9 @@ import { useAgentScanner } from "./stores/agentActivity";
  * 창을 닫아도 PTY는 살아 있다 — 라벨이 `float-`가 아니라 Rust의 Destroyed 핸들러가 세션을
  * 종료하지 않기 때문. 닫히면 메인이 다시 이어받는다.
  *
- * `onlyProjectId` = 프로젝트 창(label=`project-<id>`) — 같은 창을 그 프로젝트 셀만 거른 것이다(lib/project-window.ts).
- * 모달 호스트 목록을 두 벌로 두지 않으려고 이 컴포넌트를 같이 쓴다. 제목은 프로젝트 이름, 자리는 기억하지 않는다.
+ * `onlyProjectId` = 프로젝트 창(label=`project-<id>`, lib/project-window.ts) — 사이드바에서 열었으면 파일 트리 + 작업 화면
+ * (ProjectWindowWorkspace), 모아보기에서 열었으면 그 프로젝트 셀만 거른 모아보기. 모달 호스트 목록을 두 벌로 두지 않으려고
+ * 이 컴포넌트를 같이 쓴다. 제목은 프로젝트 이름, 자리는 프로젝트마다 기억한다.
  */
 export function AggregateWindow({ onlyProjectId }: { onlyProjectId?: string } = {}) {
   const msg = useMessages();
@@ -53,7 +60,7 @@ export function AggregateWindow({ onlyProjectId }: { onlyProjectId?: string } = 
     else announceAggregateWindow(true);
   }, [onlyProjectId]);
 
-  // 위치·크기·최대화를 적어 둔다 — 다음에 열 때(재시작 포함) 같은 모니터·같은 자리로 연다(태스크 78 D3). 프로젝트 창은 기억하지 않는다.
+  // 위치·크기·최대화를 적어 둔다 — 다음에 열 때(재시작 포함) 같은 모니터·같은 자리로 연다(태스크 78 D3).
   useEffect(() => persistWindowGeom(onlyProjectId ? projectWindowGeomKey(onlyProjectId) : undefined), [onlyProjectId]);
 
   // AI 작업 감지 — 이 창이 터미널을 가져온 동안 버퍼는 여기에만 있다. 여기서 스캔해 셀·칩을 물들이고 메인에도 보낸다.
@@ -86,7 +93,7 @@ export function AggregateWindow({ onlyProjectId }: { onlyProjectId?: string } = 
         }
       />
       <div className="min-h-0 flex-1">
-        <AggregateTerminals onlyProjectId={onlyProjectId} />
+        {onlyProjectId ? <ProjectWindowBody projectId={onlyProjectId} /> : <AggregateTerminals />}
       </div>
       {/* 이 창에도 확인 모달·토스트가 필요하다 — 터미널 닫기 확인(askConfirm)이 이 창에서 뜨고,
           셀의 프롬프트 목록 복사는 성공/실패를 알려야 한다. 스토어는 창마다 별개라
@@ -106,6 +113,35 @@ export function AggregateWindow({ onlyProjectId }: { onlyProjectId?: string } = 
       <ConnectionDialog />
       {/* 칩 메뉴의 '선택 영역 번역' 카드도 이 창 안에 뜬다(태스크 61). */}
       <TranslateHost />
+    </div>
+  );
+}
+
+/** 프로젝트 창의 본문 — 어디서 열었느냐에 따라 작업 화면 또는 이 프로젝트만 거른 모아보기. */
+function ProjectWindowBody({ projectId }: { projectId: string }) {
+  const view = useProjectWindowView(projectId);
+  return view === "workspace" ? (
+    <ProjectWindowWorkspace projectId={projectId} />
+  ) : (
+    <AggregateTerminals onlyProjectId={projectId} />
+  );
+}
+
+/** 메인 창에서 프로젝트 목록을 뺀 나머지 — 파일 트리 + 작업 화면. 이 화면의 단축키·버튼이 여는 모달도 여기서만 띄운다. */
+function ProjectWindowWorkspace({ projectId }: { projectId: string }) {
+  const { data: projects } = useProjects();
+  const project = projects?.find((p) => p.id === projectId);
+  const fileTreeOpen = useUi((s) => s.fileTreeOpen);
+  if (!project) return null; // 목록을 받기 전, 또는 다른 창에서 지운 프로젝트
+  return (
+    <div className="flex h-full">
+      {fileTreeOpen && <FileTreePanel projectId={projectId} />}
+      <main className="flex min-w-0 flex-1 flex-col">
+        <ProjectWorkspace project={project} />
+      </main>
+      <QuickOpenHost />
+      <SymbolSearch />
+      <MemoDialog />
     </div>
   );
 }

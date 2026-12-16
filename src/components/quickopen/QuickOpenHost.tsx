@@ -4,7 +4,7 @@ import { useCallback, useMemo } from "react";
 import { useMessages } from "../../i18n/ui-language";
 import { fuzzyMatch } from "../../lib/fuzzy";
 import { ipc } from "../../lib/ipc";
-import { useStatuses } from "../../queries";
+import { useProjectStatuses } from "../../queries";
 import { useUi } from "../../stores/ui";
 import { QuickPick, type QuickPickItem } from "../common/QuickPick";
 
@@ -30,7 +30,7 @@ export function QuickOpenHost() {
   const aggregateOpen = useUi((s) => s.aggregateOpen);
   const selectDiff = useUi((s) => s.selectDiff);
   const viewerTabs = useUi((s) => s.viewerTabs);
-  const { data: statuses } = useStatuses();
+  const { data: statuses } = useProjectStatuses(selectedProjectId);
 
   // 선택 프로젝트의 임베디드(중첩) 저장소 — 합성 id + relPath
   const embedded = useMemo(

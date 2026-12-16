@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, ListX, X, XSquare } from "lucide-react";
+import { ExternalLink, ListX, SplitSquareHorizontal, SplitSquareVertical, X, XSquare } from "lucide-react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { openDocWindow } from "../../lib/floating";
 import type { DiffTarget } from "../../lib/ipc";
+import { collectPanes, type SplitDir } from "../../lib/pane-tree";
 import { useOccludesWebview } from "../../stores/occlusion";
 import type { ViewerFileTab } from "../../stores/ui";
-import { useUi, viewerTabKey } from "../../stores/ui";
+import { useUi, VIEWER_MAX_PANES, viewerTabKey } from "../../stores/ui";
 
 /** 탭 표기 — 파일명 + 모드 힌트(diff/staged/커밋은 배지로 구분, 파일 보기는 이름만). */
 function tabLabel(target: DiffTarget): { name: string; hint: string | null } {
@@ -36,12 +37,20 @@ export function ViewerFileTabs({ projectId, paneId }: { projectId: string; paneI
   const viewerTabs = useUi((s) => s.viewerTabs);
   const activeDiff = useUi((s) => s.viewerByPane[paneId] ?? null);
   const closeViewerTab = useUi((s) => s.closeViewerTab);
+  const panesFull = useUi((s) => collectPanes(s.viewerLayout).length >= VIEWER_MAX_PANES);
 
   const tabs = viewerTabs.filter((t) => t.outerId === projectId && t.paneId === paneId);
   // 탭 클릭은 **이 패널에** 연다 — selectDiff는 활성 패널로 가므로 먼저 이 패널을 활성으로.
   const open = (t: ViewerFileTab) => {
     const ui = useUi.getState();
     ui.setViewerActivePane(paneId);
+    ui.selectDiff(t.target, t.repoId);
+  };
+  /** 이 패널을 나누고 그 탭의 파일을 새 패널에 연다(원래 탭은 남는다). 본문 메뉴·단축키의 분할은 빈 패널이 생기는 것과
+   *  다르다 — 탭을 짚어 나누는 것은 그 파일을 옆에 두려는 것이다. splitViewerPane이 새 패널을 활성으로 만든다. */
+  const splitWith = (t: ViewerFileTab, dir: SplitDir, newFirst: boolean) => {
+    const ui = useUi.getState();
+    ui.splitViewerPane(paneId, dir, newFirst);
     ui.selectDiff(t.target, t.repoId);
   };
   /** 이 패널·이 프로젝트의 탭 전부 닫기. 분할 중이면 마지막 탭에서 패널도 닫힌다(closeViewerTab 계약). */
@@ -73,7 +82,13 @@ export function ViewerFileTabs({ projectId, paneId }: { projectId: string; paneI
   if (tabs.length === 0) return null;
 
   const menuItemCls =
-    "flex w-full items-center gap-2 px-3 py-1.5 text-left text-fg-muted hover:bg-raised hover:text-fg";
+    "flex w-full items-center gap-2 px-3 py-1.5 text-left text-fg-muted hover:bg-raised hover:text-fg disabled:pointer-events-none disabled:opacity-40";
+  const splitItems = [
+    { label: msg.git.paneMenu.splitRight, Icon: SplitSquareHorizontal, dir: "row", newFirst: false },
+    { label: msg.git.paneMenu.splitLeft, Icon: SplitSquareHorizontal, dir: "row", newFirst: true },
+    { label: msg.git.paneMenu.splitDown, Icon: SplitSquareVertical, dir: "col", newFirst: false },
+    { label: msg.git.paneMenu.splitUp, Icon: SplitSquareVertical, dir: "col", newFirst: true },
+  ] as const;
 
   return (
     <>
@@ -155,8 +170,8 @@ export function ViewerFileTabs({ projectId, paneId }: { projectId: string; paneI
             className="fixed min-w-44 rounded-md border border-edge bg-panel py-1 text-[13px] shadow-xl"
             style={{
               left: Math.min(menu.x, window.innerWidth - 200),
-              // 항목 4개 × 31.5 + 패딩·테두리 ≈ 135 — 항목이 늘면 이 값도 같이 올린다(안 그러면 아래에서 잘린다).
-              top: Math.min(menu.y, window.innerHeight - 140),
+              // 항목 8개 × 31.5 + 구분선 2 × 9 + 패딩·테두리 ≈ 280 — 항목이 늘면 이 값도 같이 올린다(안 그러면 아래에서 잘린다).
+              top: Math.max(0, Math.min(menu.y, window.innerHeight - 290)),
             }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -191,6 +206,22 @@ export function ViewerFileTabs({ projectId, paneId }: { projectId: string; paneI
               <ListX size={14} className="shrink-0" />
               {msg.git.viewerTabs.closeAll}
             </button>
+            <div className="my-1 border-t border-edge" />
+            {splitItems.map(({ label, Icon, dir, newFirst }) => (
+              <button
+                key={label}
+                className={menuItemCls}
+                disabled={panesFull}
+                onClick={() => {
+                  splitWith(menu.tab, dir, newFirst);
+                  setMenu(null);
+                }}
+              >
+                <Icon size={14} className="shrink-0" />
+                {label}
+              </button>
+            ))}
+            <div className="my-1 border-t border-edge" />
             <button
               className={menuItemCls}
               onClick={() => {

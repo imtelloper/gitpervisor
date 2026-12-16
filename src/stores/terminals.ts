@@ -14,7 +14,7 @@ import {
   type Pane as PaneOf,
   type SplitDir,
 } from "../lib/pane-tree";
-import { PROJECT_WINDOW_LABEL_PREFIX } from "../lib/project-window";
+import { PROJECT_WINDOW_LABEL_PREFIX, THIS_PROJECT_WINDOW_ID } from "../lib/project-window";
 import { detachTerminalKeepPty, disposeTerminal, onTermExit } from "../lib/terminal";
 import { readZoomWidth, type ZoomWidth } from "../lib/zoom-width";
 import { usePromptHistory } from "./promptHistory";
@@ -43,6 +43,8 @@ function dropPane(paneId: string): void {
 //  - mirror  : 그 밖의 보조 창 전부(모아보기·문서 창·리소스 모니터·캡처). **불러옴**(모아보기는 그리드에
 //              메인의 터미널을 그려야 한다) + 저장 안 함. 메인이 이후 만든 터미널은 storage 이벤트로
 //              따라간다(아래 구독). **변경은 메인에 위임한다**(terminals://cmd) — 아래 sendTerminalsCmd.
+//              로컬에 먼저 쓰지 않는다: 프로젝트 창(작업 화면)의 분할·비율·확대까지 전부 메인 결과를 기다려야
+//              먼저 쓴 값을 낡은 storage 반영이 되돌리는 일이 없다. 예외는 activeTab 하나 — 창마다 보는 탭이 다르다.
 //
 // "main"은 라벨이 main인 창 **하나뿐**이어야 한다. 예전엔 float-·aggregate가 아니면 전부 main으로 봐서
 // 리소스 모니터·문서 창·캡처 창도 저장하고 terminals://cmd를 같이 실행했다 — Tauri는 `listen()`(대상 Any)
@@ -67,7 +69,24 @@ export const IS_AGGREGATE_WINDOW =
 export type TerminalsCmd =
   | { op: "openTerminal"; projectId: string; paneId: string; tabId?: string; home?: boolean; ssh?: TermTabSsh }
   | { op: "closePane"; tabId: string; paneId: string }
-  | { op: "floatPane"; tabId: string; paneId: string };
+  | { op: "floatPane"; tabId: string; paneId: string }
+  | { op: "closeTab"; tabId: string }
+  | { op: "closeProjectTerminals"; projectId: string }
+  | {
+      op: "splitPane";
+      tabId: string;
+      paneId: string;
+      dir: SplitDir;
+      newFirst: boolean;
+      content: PaneKind;
+      newPaneId: string;
+    }
+  | { op: "splitGrid"; tabId: string; paneId: string; count: number }
+  | { op: "setActivePane"; tabId: string; paneId: string }
+  | { op: "toggleMaximize"; tabId: string; paneId: string }
+  | { op: "zoomPane"; tabId: string; paneId: string; width: ZoomWidth }
+  | { op: "setRatio"; tabId: string; splitId: string; ratio: number }
+  | { op: "setPaneContent"; tabId: string; paneId: string; content: PaneKind };
 
 /** 보조 창 → 메인. 메인만 스토어를 저장하므로 변경은 메인이 하고, 결과는 storage 이벤트로 돌아온다. */
 export const sendTerminalsCmd = (cmd: TerminalsCmd) =>
@@ -174,6 +193,26 @@ function migrateLeafContent(node: Pane): Pane {
 
 export { collectByContent, collectPanes };
 
+/** 워크스페이스 오른쪽(row)·아래쪽(col)에 나란히 둔 터미널 탭. 왼쪽·위쪽에는 나머지 탭 중 하나가 보인다. activeTab 은 그 둘 중 **지금 쓰는 쪽**이다 —
+ *  단축키(분할·닫기)와 탭 닫기가 activeTab 하나만 보면 되게 한다. */
+export interface SideTerminal {
+  tabId: string;
+  dir: SplitDir;
+  /** 왼쪽(위쪽)에 보이는 탭 — activeTab 이 이 터미널(tabId)인 동안에도 거기 무엇을 그릴지 알아야 한다. */
+  main: string;
+  /** 왼쪽(위쪽)이 차지하는 비율(0.1~0.9). */
+  ratio: number;
+}
+
+/** 이 탭을 닫은 뒤 볼 탭 — 왼쪽(이전) 터미널, 없으면 오른쪽 이웃, 남은 터미널이 없으면 viewer. 나란히 둔 터미널이면
+ *  왼쪽에 보이던 탭 그대로. `terminals` 는 닫는 탭을 아직 포함한 목록이다. */
+function tabAfterClose(terminals: TermTab[], tab: TermTab, side: SideTerminal | undefined): string {
+  if (side?.tabId === tab.id) return side.main;
+  const sibs = terminals.filter((t) => t.projectId === tab.projectId);
+  const idx = sibs.findIndex((t) => t.id === tab.id);
+  return (sibs[idx - 1] ?? sibs[idx + 1])?.id ?? "viewer";
+}
+
 /** 탭 제목 — 분할이면 칸 번호를 붙인다("터미널 (1/2)"). 그 탭의 칸이 아니면 undefined.
  *  PTY 이름(`terminalLabel`)과 플로팅 창 분할 칸 헤더(PaneTree)가 같은 이름을 쓴다. */
 function paneLabelIn(t: TermTab, paneId: string): string | undefined {
@@ -208,6 +247,14 @@ interface TerminalsState {
   closeTab: (tabId: string) => void;
   closeProjectTerminals: (projectId: string) => void;
   setActiveTab: (projectId: string, tab: string) => void;
+  /** 프로젝트별로 나란히 둔 터미널 탭. activeTab 처럼 창마다 자기 것이다(보조 창이 메인에 위임하지 않는다). */
+  sideTerminal: Record<string, SideTerminal>;
+  /** 이 터미널 탭을 오른쪽(row)·아래쪽(col)에 나란히 둔다 — 보던 탭은 그대로 남는다(그 터미널을 보던 중이면 viewer).
+   *  이미 나란히 둔 터미널이면 자리만 옮긴다. */
+  dockTerminal: (projectId: string, tabId: string, dir: SplitDir) => void;
+  /** 나란히 보기를 끝낸다 — 터미널은 닫지 않고 함께 보이던 탭만 남는다. */
+  undockTerminal: (projectId: string) => void;
+  setSideRatio: (projectId: string, ratio: number) => void;
   /** DB 탐색기 탭이 열린 프로젝트들 */
   dbProjects: string[];
   openDbTab: (projectId: string) => void;
@@ -218,6 +265,8 @@ interface TerminalsState {
     dir: SplitDir,
     newFirst: boolean,
     content?: PaneKind,
+    /** 보조 창의 위임이 쓴다 — 그 창이 이미 이 id 로 초기 입력을 예약했다. */
+    newPaneId?: string,
   ) => string; // 새 패널 id — 에이전트 초기 입력 예약용(lib/agent-launch.ts)
   /** 활성 패널을 기준으로 탭 레이아웃을 N개(2/4/8) 터미널 그리드로 한 번에 구성 */
   splitGrid: (tabId: string, paneId: string, count: number) => void;
@@ -248,6 +297,7 @@ interface PersistedTerminals {
   terminals: TermTab[];
   activeTab: Record<string, string>;
   dbProjects: string[];
+  sideTerminal: Record<string, SideTerminal>;
 }
 function loadPersistedTerminals(): PersistedTerminals {
   try {
@@ -264,17 +314,18 @@ function loadPersistedTerminals(): PersistedTerminals {
         activeTab:
           p.activeTab && typeof p.activeTab === "object" ? p.activeTab : {},
         dbProjects: Array.isArray(p.dbProjects) ? p.dbProjects : [],
+        sideTerminal: p.sideTerminal && typeof p.sideTerminal === "object" ? p.sideTerminal : {},
       };
     }
   } catch {
     /* 손상된 데이터는 빈 상태로 무시 */
   }
-  return { terminals: [], activeTab: {}, dbProjects: [] };
+  return { terminals: [], activeTab: {}, dbProjects: [], sideTerminal: {} };
 }
 
 const persisted =
   ROLE === "float"
-    ? { terminals: [], activeTab: {}, dbProjects: [] }
+    ? { terminals: [], activeTab: {}, dbProjects: [], sideTerminal: {} }
     : loadPersistedTerminals();
 
 export const useTerminals = create<TerminalsState>((set, get) => ({
@@ -282,6 +333,7 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
   activeTab: persisted.activeTab,
   paneStatus: {},
   dbProjects: persisted.dbProjects,
+  sideTerminal: persisted.sideTerminal,
   draggingSplit: false,
   setDraggingSplit: (v) => set({ draggingSplit: v }),
 
@@ -308,6 +360,7 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
     const paneId = ids?.paneId ?? crypto.randomUUID();
     if (ROLE === "mirror") {
       sendTerminalsCmd({ op: "openTerminal", projectId, tabId, paneId, home: ids?.home, ssh: ids?.ssh });
+      get().setActiveTab(projectId, tabId); // 프로젝트 창의 탭 줄 — 탭이 storage 로 돌아오면 바로 그 탭이 보인다
       return { tabId, paneId }; // 호출부는 이 id로 selected에 넣는다 — 같은 id가 storage로 돌아온다
     }
     const n = get().terminals.filter((t) => t.projectId === projectId).length + 1;
@@ -337,17 +390,16 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
 
   closeTab: (tabId) => {
     const tab = get().terminals.find((t) => t.id === tabId);
+    if (ROLE === "mirror") {
+      if (tab && get().activeTab[tab.projectId] === tabId)
+        get().setActiveTab(tab.projectId, tabAfterClose(get().terminals, tab, get().sideTerminal[tab.projectId]));
+      return sendTerminalsCmd({ op: "closeTab", tabId });
+    }
     if (tab) collectPanes(tab.layout).forEach((p) => dropPane(p));
     set((s) => {
       const activeTab = { ...s.activeTab };
-      if (tab && activeTab[tab.projectId] === tabId) {
-        // 활성 터미널 탭을 닫으면 왼쪽(이전) 터미널 탭으로 순차 포커스 이동한다 — 없으면 오른쪽
-        // 이웃, 남은 터미널이 없으면 viewer로. (s.terminals는 아직 닫는 탭을 포함한 상태)
-        const sibs = s.terminals.filter((t) => t.projectId === tab.projectId);
-        const idx = sibs.findIndex((t) => t.id === tabId);
-        const next = sibs[idx - 1] ?? sibs[idx + 1] ?? null;
-        activeTab[tab.projectId] = next ? next.id : "viewer";
-      }
+      if (tab && activeTab[tab.projectId] === tabId)
+        activeTab[tab.projectId] = tabAfterClose(s.terminals, tab, s.sideTerminal[tab.projectId]);
       const paneStatus = { ...s.paneStatus };
       if (tab) collectPanes(tab.layout).forEach((p) => delete paneStatus[p]);
       return {
@@ -359,6 +411,7 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
   },
 
   closeProjectTerminals: (projectId) => {
+    if (ROLE === "mirror") return sendTerminalsCmd({ op: "closeProjectTerminals", projectId });
     const tabs = get().terminals.filter((t) => t.projectId === projectId);
     tabs.forEach((t) => collectPanes(t.layout).forEach((p) => dropPane(p)));
     set((s) => {
@@ -379,8 +432,40 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
   setActiveTab: (projectId, tab) =>
     set((s) => ({ activeTab: { ...s.activeTab, [projectId]: tab } })),
 
-  splitPane: (tabId, paneId, dir, newFirst, content = "terminal") => {
-    const newPaneId = crypto.randomUUID();
+  dockTerminal: (projectId, tabId, dir) =>
+    set((s) => {
+      const old = s.sideTerminal[projectId];
+      const active = s.activeTab[projectId] ?? "viewer";
+      const left = old && active === old.tabId ? old.main : active;
+      return {
+        sideTerminal: {
+          ...s.sideTerminal,
+          [projectId]: { tabId, dir, main: left === tabId ? "viewer" : left, ratio: old?.dir === dir ? old.ratio : 0.5 },
+        },
+        activeTab: { ...s.activeTab, [projectId]: tabId },
+      };
+    }),
+
+  undockTerminal: (projectId) =>
+    set((s) => {
+      const { [projectId]: old, ...sideTerminal } = s.sideTerminal;
+      if (!old) return {};
+      return s.activeTab[projectId] === old.tabId
+        ? { sideTerminal, activeTab: { ...s.activeTab, [projectId]: old.main } }
+        : { sideTerminal };
+    }),
+
+  setSideRatio: (projectId, ratio) =>
+    set((s) => {
+      const side = s.sideTerminal[projectId];
+      return side ? { sideTerminal: { ...s.sideTerminal, [projectId]: { ...side, ratio } } } : {};
+    }),
+
+  splitPane: (tabId, paneId, dir, newFirst, content = "terminal", newPaneId = crypto.randomUUID()) => {
+    if (ROLE === "mirror") {
+      sendTerminalsCmd({ op: "splitPane", tabId, paneId, dir, newFirst, content, newPaneId });
+      return newPaneId;
+    }
     set((s) => ({
       terminals: s.terminals.map((t) =>
         t.id === tabId
@@ -404,6 +489,7 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
   },
 
   splitGrid: (tabId, paneId, count) => {
+    if (ROLE === "mirror") return sendTerminalsCmd({ op: "splitGrid", tabId, paneId, count });
     const tab = get().terminals.find((t) => t.id === tabId);
     if (!tab) return;
     const cols = count >= 8 ? 4 : 2; // 2→2×1, 4→2×2, 8→4×2
@@ -441,9 +527,11 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
       const paneStatus = { ...s.paneStatus };
       delete paneStatus[paneId];
       if (layout === null) {
-        // 패널이 이 하나뿐이던 탭 → 탭 제거 + Viewer로 전환
+        // 패널이 이 하나뿐이던 탭 → 탭 제거 + Viewer로 전환(나란히 둔 터미널이었으면 왼쪽에 보이던 탭)
         const activeTab = { ...s.activeTab };
-        if (activeTab[tab.projectId] === tabId) activeTab[tab.projectId] = "viewer";
+        const side = s.sideTerminal[tab.projectId];
+        if (activeTab[tab.projectId] === tabId)
+          activeTab[tab.projectId] = side?.tabId === tabId ? side.main : "viewer";
         return {
           terminals: s.terminals.filter((t) => t.id !== tabId),
           activeTab,
@@ -474,22 +562,26 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
     openFloatingWindow(paneId, tab.projectId);
   },
 
-  setPaneContent: (tabId, paneId, content) =>
+  setPaneContent: (tabId, paneId, content) => {
+    if (ROLE === "mirror") return sendTerminalsCmd({ op: "setPaneContent", tabId, paneId, content });
     set((s) => ({
       terminals: s.terminals.map((t) =>
         t.id === tabId
           ? { ...t, layout: setContentAt(t.layout, paneId, content) }
           : t,
       ),
-    })),
+    }));
+  },
 
   closePane: (tabId, paneId) => {
-    if (ROLE === "mirror")
-      return sendTerminalsCmd({ op: "closePane", tabId, paneId });
-    dropPane(paneId);
     const tab = get().terminals.find((t) => t.id === tabId);
+    const layout = tab ? removePane(tab.layout, paneId) : null;
+    if (ROLE === "mirror") {
+      if (tab && layout === null) return get().closeTab(tabId); // 마지막 칸 — 이 창이 볼 다음 탭도 정해야 한다
+      return sendTerminalsCmd({ op: "closePane", tabId, paneId });
+    }
+    dropPane(paneId);
     if (!tab) return;
-    const layout = removePane(tab.layout, paneId);
     if (layout === null) {
       get().closeTab(tabId);
       return;
@@ -519,14 +611,21 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
     });
   },
 
-  setActivePane: (tabId, paneId) =>
+  setActivePane: (tabId, paneId) => {
+    if (ROLE === "mirror") {
+      // 칸을 누를 때마다 불린다 — 이미 활성이면 메인을 깨우지 않는다.
+      if (get().terminals.find((t) => t.id === tabId)?.activePaneId === paneId) return;
+      return sendTerminalsCmd({ op: "setActivePane", tabId, paneId });
+    }
     set((s) => ({
       terminals: s.terminals.map((t) =>
         t.id === tabId ? { ...t, activePaneId: paneId } : t,
       ),
-    })),
+    }));
+  },
 
-  toggleMaximize: (tabId, paneId) =>
+  toggleMaximize: (tabId, paneId) => {
+    if (ROLE === "mirror") return sendTerminalsCmd({ op: "toggleMaximize", tabId, paneId });
     set((s) => ({
       terminals: s.terminals.map((t) =>
         t.id === tabId
@@ -536,23 +635,30 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
             }
           : t,
       ),
-    })),
+    }));
+  },
 
   paneZoomWidth: readZoomWidth(PANE_ZOOM_WIDTH_KEY),
   zoomPane: (tabId, paneId, width) => {
     localStorage.setItem(PANE_ZOOM_WIDTH_KEY, width);
+    if (ROLE === "mirror") {
+      set({ paneZoomWidth: width }); // 폭은 창마다 들고 있는 값이라 여기서도 바꾼다
+      return sendTerminalsCmd({ op: "zoomPane", tabId, paneId, width });
+    }
     set((s) => ({
       paneZoomWidth: width,
       terminals: s.terminals.map((t) => (t.id === tabId ? { ...t, maximizedPaneId: paneId } : t)),
     }));
   },
 
-  setRatio: (tabId, splitId, ratio) =>
+  setRatio: (tabId, splitId, ratio) => {
+    if (ROLE === "mirror") return sendTerminalsCmd({ op: "setRatio", tabId, splitId, ratio });
     set((s) => ({
       terminals: s.terminals.map((t) =>
         t.id === tabId ? { ...t, layout: setRatioAt(t.layout, splitId, ratio) } : t,
       ),
-    })),
+    }));
+  },
 
   setPaneStatus: (paneId, status) =>
     set((s) => ({ paneStatus: { ...s.paneStatus, [paneId]: status } })),
@@ -572,12 +678,30 @@ if (ROLE === "main")
           terminals: s.terminals,
           activeTab: s.activeTab,
           dbProjects: s.dbProjects,
+          sideTerminal: s.sideTerminal,
         }),
       );
     } catch {
       /* localStorage 불가 환경 무시 */
     }
   });
+
+// 나란히 둔 터미널을 activeTab·탭 목록에 맞춘다 — activeTab 을 바꾸는 액션이 여럿이라(새 터미널·DB·닫기·storage 반영)
+// 액션마다 끼워 넣지 않고 여기 한 곳에서 한다. **저장 구독보다 뒤에 둔다** — 앞이면 여기서 고친 값이 저장된 뒤에
+// 저장 구독이 고치기 전 스냅샷으로 덮어쓴다.
+useTerminals.subscribe((s, prev) => {
+  if (s.activeTab === prev.activeTab && s.terminals === prev.terminals) return;
+  const next = { ...s.sideTerminal };
+  let changed = false;
+  for (const [projectId, side] of Object.entries(s.sideTerminal)) {
+    const active = s.activeTab[projectId] ?? "viewer";
+    if (!s.terminals.some((t) => t.id === side.tabId)) delete next[projectId];
+    else if (active !== side.tabId && active !== side.main) next[projectId] = { ...side, main: active };
+    else continue;
+    changed = true;
+  }
+  if (changed) useTerminals.setState({ sideTerminal: next });
+});
 
 // 보조 창(모아보기·플로팅)이 보낸 변경 명령을 메인이 대신 실행한다 — 스토어를 저장하는 창이
 // 메인 하나뿐이라, 변경도 메인이 해야 결과가 영속되고 다른 창에 storage로 퍼진다.
@@ -588,6 +712,19 @@ if (ROLE === "main")
       ts.openTerminal(c.projectId, { tabId: c.tabId, paneId: c.paneId, home: c.home, ssh: c.ssh });
     else if (c.op === "closePane") ts.closePane(c.tabId, c.paneId);
     else if (c.op === "floatPane") ts.floatPane(c.tabId, c.paneId);
+    else if (c.op === "closeTab") ts.closeTab(c.tabId);
+    else if (c.op === "closeProjectTerminals") ts.closeProjectTerminals(c.projectId);
+    else if (c.op === "splitPane") ts.splitPane(c.tabId, c.paneId, c.dir, c.newFirst, c.content, c.newPaneId);
+    else if (c.op === "splitGrid") ts.splitGrid(c.tabId, c.paneId, c.count);
+    else if (c.op === "setActivePane") ts.setActivePane(c.tabId, c.paneId);
+    else if (c.op === "toggleMaximize") ts.toggleMaximize(c.tabId, c.paneId);
+    else if (c.op === "zoomPane") ts.zoomPane(c.tabId, c.paneId, c.width);
+    else if (c.op === "setRatio") ts.setRatio(c.tabId, c.splitId, c.ratio);
+    else if (c.op === "setPaneContent") ts.setPaneContent(c.tabId, c.paneId, c.content);
+    else {
+      const never: never = c;
+      console.error("알 수 없는 터미널 위임:", never);
+    }
   });
 
 // 보조 창(mirror)은 메인이 저장한 내용을 따라간다 — storage 이벤트는 **다른 창**에서만 발화하므로
@@ -598,10 +735,18 @@ if (ROLE === "mirror")
     try {
       const p = JSON.parse(e.newValue) as Partial<PersistedTerminals>;
       if (!Array.isArray(p.terminals)) return;
-      useTerminals.setState({
-        terminals: p.terminals.map((t) => ({ ...t, layout: migrateLeafContent(t.layout) })),
-        activeTab: p.activeTab && typeof p.activeTab === "object" ? p.activeTab : {},
-      });
+      const prev = useTerminals.getState();
+      const terminals = p.terminals.map((t) => ({ ...t, layout: migrateLeafContent(t.layout) }));
+      // 닫혔거나 분리 창으로 나간 칸 — 이 창의 xterm 을 치운다(PTY 는 메인·새 창 몫). 남겨 두면 같은 paneId 가 되돌아올 때
+      // createTerminal 이 출력이 끊긴 옛 인스턴스를 그대로 돌려준다.
+      const kept = new Set(terminals.flatMap((t) => collectPanes(t.layout)));
+      for (const t of prev.terminals)
+        for (const paneId of collectPanes(t.layout)) if (!kept.has(paneId)) detachTerminalKeepPty(paneId);
+      const activeTab = p.activeTab && typeof p.activeTab === "object" ? { ...p.activeTab } : {};
+      // 프로젝트 창이 보는 탭은 그 창 것이다 — 메인에서 탭을 바꿔도 따라가지 않는다.
+      if (THIS_PROJECT_WINDOW_ID)
+        activeTab[THIS_PROJECT_WINDOW_ID] = prev.activeTab[THIS_PROJECT_WINDOW_ID] ?? "viewer";
+      useTerminals.setState({ terminals, activeTab });
     } catch {
       /* 손상된 값 무시 */
     }

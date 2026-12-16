@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getAllWebviewWindows, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 
 import { useUi } from "../stores/ui";
@@ -8,7 +9,12 @@ import { readWindowGeom } from "./aggregate-window";
 import { errorMessage } from "./ipc";
 
 /**
- * 프로젝트 창(label=`project-<projectId>`) — 프로젝트 하나의 터미널·브라우저 셀만 모아 보는 별도 창.
+ * 프로젝트 창(label=`project-<projectId>`) — 프로젝트 하나만 따로 띄운 별도 창.
+ *
+ * ## 화면 두 가지 — 어디서 열었느냐가 정한다(2026-12-16 사용자 지시)
+ * 사이드바 프로젝트 목록에서 열면 **작업 화면**(파일 트리·툴바·변경·뷰어·터미널 탭 — components/workspace/ProjectWorkspace),
+ * 모아보기 칩에서 열면 **모아보기**(그 프로젝트 셀만 거른 그리드). 창은 프로젝트마다 하나다 — 둘을 따로 띄우면 같은 PTY 를
+ * 서로 뺏는다. 이미 떠 있는데 다른 쪽에서 열면 그 창의 화면만 바뀐다(useProjectWindowView 가 storage 로 듣는다).
  *
  * ## 소유권
  * 모아보기 별도 창과 같은 소유권 이전이다(lib/aggregate-window.ts 머리 주석 — PTY 출력 소비자는 하나뿐).
@@ -55,7 +61,25 @@ export const useProjectWindows = create<{ open: ReadonlySet<string>; ready: bool
   ready: true,
 }));
 
-/** 프로젝트 창을 연다(이미 떠 있으면 포커스만 — 백엔드가 싱글턴 처리). 실패(지워진 프로젝트 등)는 토스트로 알린다. */
+export type ProjectWindowView = "workspace" | "aggregate";
+
+const viewKey = (projectId: string) => `gp:project-window-view:${projectId}`;
+
+/** 기록이 없으면 모아보기 — 이 구분이 생기기 전(v0.27)에 떠 있던 창은 전부 모아보기였다. */
+function readProjectWindowView(projectId: string): ProjectWindowView {
+  return localStorage.getItem(viewKey(projectId)) === "workspace" ? "workspace" : "aggregate";
+}
+
+function subscribeStorage(onChange: () => void): () => void {
+  window.addEventListener("storage", onChange);
+  return () => window.removeEventListener("storage", onChange);
+}
+
+/** 프로젝트 창 자신이 그릴 화면 — 여는 쪽(openProjectWindow)이 적은 값을 따라간다. */
+export function useProjectWindowView(projectId: string): ProjectWindowView {
+  return useSyncExternalStore(subscribeStorage, () => readProjectWindowView(projectId));
+}
+
 /** 프로젝트 창마다의 지난 자리 — 창 자신이 적고(AggregateWindow 의 persistWindowGeom) 열 때 Rust 에 넘긴다.
  *  ponytail: 지운 프로젝트의 항목은 남는다(한 줄짜리라 무해) — 쌓여서 문제가 되면 remove_project 때 지운다. */
 export const projectWindowGeomKey = (projectId: string) => `gp:project-window-geom:${projectId}`;
@@ -68,7 +92,10 @@ function invokeOpenProjectWindow(projectId: string): Promise<void> {
   });
 }
 
-export function openProjectWindow(projectId: string): void {
+/** 프로젝트 창을 `view` 화면으로 연다(이미 떠 있으면 화면만 바꾸고 포커스 — 창은 백엔드가 싱글턴 처리). 실패(지워진 프로젝트
+ *  등)는 토스트로 알린다. 화면은 재시작 복원도 그대로 따른다. */
+export function openProjectWindow(projectId: string, view: ProjectWindowView): void {
+  localStorage.setItem(viewKey(projectId), view);
   invokeOpenProjectWindow(projectId).catch((e: unknown) => {
     console.error(`[project-window] 창 열기 실패 ${projectId}:`, e);
     useUi.getState().pushToast("error", errorMessage(e));
