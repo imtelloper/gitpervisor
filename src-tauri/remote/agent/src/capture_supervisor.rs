@@ -651,12 +651,37 @@ impl RunningCaptureChild {
 
     /// 이미 끝난 자식에는 둘 다 아무 일도 하지 않는다.
     fn kill_and_wait(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let CaptureChildProcess::Local(child) = &mut self.child;
+            ask_capture_child_to_finish(child, MACOS_CAPTURE_STOP_GRACE);
+        }
         if let Err(error) = self.child.kill() {
             agent_log!("capture child {} was not killed: {error}", self.child.id());
         }
         if let Err(error) = self.child.wait() {
             agent_log!("capture child {} was not reaped: {error}", self.child.id());
         }
+    }
+}
+
+/// 긁던 한 장(약 30ms, 바쁘면 100ms 안팎)과 프레임 사이의 쉼(15fps 에서 67ms)을 넉넉히 덮는다. 넘기면 그냥 죽인다.
+#[cfg(target_os = "macos")]
+const MACOS_CAPTURE_STOP_GRACE: Duration = Duration::from_millis(700);
+
+/// 캡쳐 자식에 SIGTERM 을 보내고 스스로 끝나기를 기다린다 — 긁는 도중에 죽이면 macOS 가 화면 기록 허용 창을 또 띄운다
+/// (`capture_macos::finish_the_grab_before_stopping`).
+#[cfg(target_os = "macos")]
+fn ask_capture_child_to_finish(child: &mut Child, grace: Duration) {
+    // 이미 거둔 자식의 번호는 남의 것일 수 있다 — 아직 우리 자식일 때만 보낸다.
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    // SAFETY: 아직 거두지 않은 우리 자식의 번호다.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let give_up_at = Instant::now() + grace;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < give_up_at {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -879,6 +904,30 @@ mod tests {
             assert!(Instant::now() < give_up_at, "{what} did not happen within {STAND_IN_WAIT_LIMIT:?}: {messages:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// 긁는 도중에 죽이지 않는다: 하던 일을 마친 자식은 스스로 끝나고, 듣지 않는 자식은 기한 뒤에 그냥 돌려준다(부르는 쪽이 죽인다).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macos_capture_child_is_asked_to_finish_before_it_is_killed() {
+        let shell = |script: &str| {
+            let mut child = Command::new("/bin/sh").args(["-c", script]).stdout(Stdio::piped()).spawn().unwrap();
+            // 덫을 건 뒤에 신호를 보낸다
+            let mut ready = [0u8; 1];
+            child.stdout.as_mut().unwrap().read_exact(&mut ready).unwrap();
+            child
+        };
+        let mut finishing = shell("trap 'sleep 0.1; exit 7' TERM; echo r; while :; do sleep 0.02; done");
+        ask_capture_child_to_finish(&mut finishing, Duration::from_secs(5));
+        assert_eq!(finishing.try_wait().unwrap().and_then(|status| status.code()), Some(7));
+
+        let mut deaf = shell("trap '' TERM; echo r; while :; do sleep 0.02; done");
+        let asked_at = Instant::now();
+        ask_capture_child_to_finish(&mut deaf, Duration::from_millis(200));
+        assert!(asked_at.elapsed() >= Duration::from_millis(200));
+        assert!(deaf.try_wait().unwrap().is_none());
+        deaf.kill().unwrap();
+        deaf.wait().unwrap();
     }
 
     #[test]

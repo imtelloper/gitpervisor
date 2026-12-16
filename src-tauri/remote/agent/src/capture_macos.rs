@@ -6,14 +6,34 @@
 //! 바탕화면만 담긴다 — 끝내지 않고 그대로 내고, 도우미가 뷰어에 `permissionNeeded` 를 알린다.
 //! 실측(2026-12-02, macOS 27.2 · 3024×1964): 긁기 약 26ms + 행 복사 약 6ms.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::capture_frame_scale::BgraBoxScaler;
 use crate::macos_sys::*;
-use crate::native_capture::{CaptureBgraSource, NativeCaptureArgs, CAPTURE_EXIT_SOURCE_CHANGED, CAPTURE_EXIT_SOURCE_OPEN_FAILED};
+use crate::native_capture::{CaptureBgraSource, NativeCaptureArgs, CAPTURE_EXIT_OK, CAPTURE_EXIT_SOURCE_CHANGED, CAPTURE_EXIT_SOURCE_OPEN_FAILED};
 
 /// 화면이 그대로여도 이 간격마다 한 장 낸다(`next_frame` 의 주석).
 const MACOS_UNCHANGED_RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// 감독이 끝내라고 했다(SIGTERM).
+static CAPTURE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn note_capture_stop_request(_signal: libc::c_int) {
+    CAPTURE_STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+/// SIGTERM 을 받으면 긁던 장을 마치고 스스로 끝낸다. **긁는 도중에 죽으면 안 된다**: macOS 의 화면 기록 데몬(replayd)은 한 장마다 부른
+/// 프로세스의 실행 파일을 찾아 허용 기록과 견주는데, 그사이 사라졌으면 못 찾고(`Error resolving binary path and audit token`) 처음 보는
+/// 앱으로 쳐 "bypass the system private window picker" 창을 띄운다 — 허용을 눌러도 다음에 또 뜬다(2026-12-16 실사례 · 시스템 로그).
+fn finish_the_grab_before_stopping() {
+    // SAFETY: 처리기는 원자값 하나만 쓴다(async-signal-safe).
+    unsafe { libc::signal(libc::SIGTERM, note_capture_stop_request as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+}
+
+fn capture_stop_requested() -> bool {
+    CAPTURE_STOP_REQUESTED.load(Ordering::Relaxed)
+}
 
 fn display_is_active(display_id: CGDirectDisplayID) -> bool {
     crate::displays_macos::enumerate_macos_displays().iter().any(|display| display.id == display_id)
@@ -116,6 +136,7 @@ pub(crate) struct MacCaptureSource {
 impl MacCaptureSource {
     /// Err = 종료 코드(사유는 로그에 남겼다).
     pub(crate) fn open(display_id: CGDirectDisplayID, request: &NativeCaptureArgs) -> Result<Self, i32> {
+        finish_the_grab_before_stopping();
         // `CGDisplayCreateImage` 는 없는 번호에도 그림을 돌려준다(실측 — 엉뚱한 화면을 낸다). 켜진 디스플레이인지 먼저 본다.
         if !display_is_active(display_id) {
             agent_log!("capture: display {display_id} is not there");
@@ -150,6 +171,9 @@ impl MacCaptureSource {
 
 impl CaptureBgraSource for MacCaptureSource {
     fn next_frame(&mut self, _wait_until: Instant) -> Result<Option<&[u8]>, i32> {
+        if capture_stop_requested() {
+            return Err(CAPTURE_EXIT_OK);
+        }
         // 뽑힌 모니터에도 그림이 나오므로(위 `open` 의 주석) 사라졌는지는 목록으로 본다.
         if !display_is_active(self.display_id) {
             agent_log!("capture: display {} went away", self.display_id);

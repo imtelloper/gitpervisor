@@ -317,15 +317,63 @@ pub fn avcc_from_parameter_sets(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn sps_picture_size(nal: &[u8]) -> Result<AvcPictureSize, AvcBitstreamError> {
+    let rbsp = sps_rbsp(nal)?;
+    let mut bits = RbspBitReader { bytes: &rbsp, bit_pos: 0 };
+    let (picture, _) = read_sps_before_vui(&mut bits)?;
+    let fps = if bits.bit()? { vui_frames_per_second(&mut bits)? } else { 0 };
+    Ok(AvcPictureSize { fps, ..picture })
+}
+
+/// 프레임 순서를 바꾸지 않는 인코더의 SPS 에 그 사실을 적는다(VUI `bitstream_restriction` — `max_num_reorder_frames` 0). VideoToolbox 는
+/// 재정렬을 꺼도 이것을 적지 않는다. 없으면 디코더는 순서가 바뀔 수 있다고 보고 레벨이 허락하는 만큼(2016x1308 이면 10장) 쥐고 있다가
+/// 내놓는다(Chrome 하드웨어 디코더 실측, 1512x982: 5장 · 177ms → 적은 뒤 0장 · 2ms). 뷰어는 그것을 "밀렸다"고 보고 새 실행을 청하므로
+/// 맥 호스트의 캡쳐가 몇 초마다 다시 떴다(2026-12-16, v0.27.1).
+/// None = 이미 적혀 있거나 이 파서가 모르는 모양이다 — 부르는 쪽은 원래 것을 쓴다.
+pub fn sps_declaring_no_frame_reordering(nal: &[u8]) -> Option<Vec<u8>> {
+    let rbsp = sps_rbsp(nal).ok()?;
+    let mut bits = RbspBitReader { bytes: &rbsp, bit_pos: 0 };
+    let (_, max_num_ref_frames) = read_sps_before_vui(&mut bits).ok()?;
+    let vui_flag_at = bits.bit_pos;
+    let mut out = RbspBitWriter::default();
+    if bits.bit().ok()? {
+        skip_vui_to_bitstream_restriction(&mut bits).ok()?;
+        let restriction_flag_at = bits.bit_pos;
+        if bits.bit().ok()? {
+            return None;
+        }
+        out.copy_head(&rbsp, restriction_flag_at);
+    } else {
+        out.copy_head(&rbsp, vui_flag_at);
+        // vui_parameters_present_flag, 그리고 그 안의 앞 여덟 항목(화면비 ~ pic_struct)은 전부 없음
+        out.bits(1, 1);
+        out.bits(0, 8);
+    }
+    out.bits(1, 1); // bitstream_restriction_flag
+    out.bits(1, 1); // motion_vectors_over_pic_boundaries_flag
+    // 앞의 넷은 이 항목이 없을 때 규격이 치는 값 그대로다(H.264 E.2.1) — 뜻이 달라지는 것은 뒤의 둘뿐이다
+    for value in [2, 1, 16, 16] {
+        out.ue(value); // max_bytes_per_pic_denom · max_bits_per_mb_denom · log2_max_mv_length_{horizontal,vertical}
+    }
+    out.ue(0); // max_num_reorder_frames
+    out.ue(max_num_ref_frames.max(1)); // max_dec_frame_buffering — 참조 수보다 작을 수 없다
+    out.bits(1, 1); // rbsp_stop_one_bit
+    let mut rewritten = vec![nal[0]];
+    push_with_emulation_prevention(&mut rewritten, &out.bytes);
+    Some(rewritten)
+}
+
+fn sps_rbsp(nal: &[u8]) -> Result<Vec<u8>, AvcBitstreamError> {
+    let (&header, escaped) = nal.split_first().ok_or(AvcBitstreamError::MalformedConfig)?;
+    if header & 0x1f != NAL_TYPE_SPS {
+        return Err(AvcBitstreamError::MalformedConfig);
+    }
+    Ok(remove_emulation_prevention_bytes(escaped))
+}
+
+/// SPS 를 `vui_parameters_present_flag` 바로 앞까지 읽는다. 돌려주는 것은 그림 크기(fps 0)와 max_num_ref_frames.
+fn read_sps_before_vui(bits: &mut RbspBitReader<'_>) -> Result<(AvcPictureSize, u32), AvcBitstreamError> {
     use AvcBitstreamError::MalformedConfig;
     let not_allowed = |field: &'static str, value: u32| AvcBitstreamError::SpsNotAllowed { field, value };
-    let (&header, escaped) = nal.split_first().ok_or(MalformedConfig)?;
-    if header & 0x1f != NAL_TYPE_SPS {
-        return Err(MalformedConfig);
-    }
-    let rbsp = remove_emulation_prevention_bytes(escaped);
-    let mut bits = RbspBitReader { bytes: &rbsp, bit_pos: 0 };
-
     let profile_idc = bits.bits(8)?;
     if !matches!(profile_idc, AVC_PROFILE_BASELINE | AVC_PROFILE_MAIN | AVC_PROFILE_HIGH) {
         return Err(not_allowed("profile_idc", profile_idc));
@@ -344,7 +392,7 @@ fn sps_picture_size(nal: &[u8]) -> Result<AvcPictureSize, AvcBitstreamError> {
         if bits.bit()? {
             for list in 0..8 {
                 if bits.bit()? {
-                    skip_scaling_list(&mut bits, if list < 6 { 16 } else { 64 })?;
+                    skip_scaling_list(bits, if list < 6 { 16 } else { 64 })?;
                 }
             }
         }
@@ -387,7 +435,6 @@ fn sps_picture_size(nal: &[u8]) -> Result<AvcPictureSize, AvcBitstreamError> {
             *side = bits.ue()?;
         }
     }
-    let fps = if bits.bit()? { vui_frames_per_second(&mut bits)? } else { 0 };
 
     // 필드 부호화면 맵 유닛 하나가 두 줄이다
     let rows_per_map_unit = if frame_mbs_only { 1 } else { 2 };
@@ -399,17 +446,50 @@ fn sps_picture_size(nal: &[u8]) -> Result<AvcPictureSize, AvcBitstreamError> {
         let cut = near.checked_add(far)?.checked_mul(unit)?;
         coded.checked_sub(cut).filter(|left| *left >= 1)
     };
-    Ok(AvcPictureSize {
+    let picture = AvcPictureSize {
         width: cropped(coded_width, crop_unit_x, crop[0], crop[1]).ok_or(MalformedConfig)?,
         height: cropped(coded_height, crop_unit_y, crop[2], crop[3]).ok_or(MalformedConfig)?,
         coded_width,
         coded_height,
-        fps,
-    })
+        fps: 0,
+    };
+    Ok((picture, max_num_ref_frames))
+}
+
+/// VUI 를 `bitstream_restriction_flag` 바로 앞까지 지난다. HRD 항목이 있으면 거절한다 — 이 함수를 쓰는 인코더(VideoToolbox)는 내지 않는다.
+fn skip_vui_to_bitstream_restriction(bits: &mut RbspBitReader<'_>) -> Result<(), AvcBitstreamError> {
+    skip_vui_before_timing(bits)?;
+    if bits.bit()? {
+        bits.bits(32)?; // num_units_in_tick
+        bits.bits(32)?; // time_scale
+        bits.bit()?; // fixed_frame_rate_flag
+    }
+    let (nal_hrd, vcl_hrd) = (bits.bit()?, bits.bit()?);
+    if nal_hrd || vcl_hrd {
+        return Err(AvcBitstreamError::MalformedConfig);
+    }
+    bits.bit()?; // pic_struct_present_flag
+    Ok(())
 }
 
 /// VUI 를 timing_info 까지만 읽는다(H.264 E.1.1). 그 뒤는 해상도와 무관하다.
 fn vui_frames_per_second(bits: &mut RbspBitReader<'_>) -> Result<u32, AvcBitstreamError> {
+    skip_vui_before_timing(bits)?;
+    if !bits.bit()? {
+        return Ok(0);
+    }
+    let num_units_in_tick = u64::from(bits.bits(32)?);
+    let time_scale = u64::from(bits.bits(32)?);
+    if num_units_in_tick == 0 {
+        return Ok(0);
+    }
+    // time_scale 은 필드 단위라 프레임률의 두 배다. 29.97(60000/1001)이 29 가 되지 않게 반올림한다
+    let fps = (time_scale + num_units_in_tick) / (2 * num_units_in_tick);
+    Ok(if fps <= 240 { fps as u32 } else { 0 })
+}
+
+/// VUI 의 화면비 · 오버스캔 · 영상 신호 · 색차 위치 — `timing_info_present_flag` 바로 앞까지.
+fn skip_vui_before_timing(bits: &mut RbspBitReader<'_>) -> Result<(), AvcBitstreamError> {
     const ASPECT_RATIO_EXTENDED_SAR: u32 = 255;
     if bits.bit()? && bits.bits(8)? == ASPECT_RATIO_EXTENDED_SAR {
         bits.bits(32)?; // sar_width + sar_height
@@ -427,17 +507,7 @@ fn vui_frames_per_second(bits: &mut RbspBitReader<'_>) -> Result<u32, AvcBitstre
         bits.ue()?;
         bits.ue()?; // chroma_sample_loc_type_{top,bottom}_field
     }
-    if !bits.bit()? {
-        return Ok(0);
-    }
-    let num_units_in_tick = u64::from(bits.bits(32)?);
-    let time_scale = u64::from(bits.bits(32)?);
-    if num_units_in_tick == 0 {
-        return Ok(0);
-    }
-    // time_scale 은 필드 단위라 프레임률의 두 배다. 29.97(60000/1001)이 29 가 되지 않게 반올림한다
-    let fps = (time_scale + num_units_in_tick) / (2 * num_units_in_tick);
-    Ok(if fps <= 240 { fps as u32 } else { 0 })
+    Ok(())
 }
 
 fn skip_scaling_list(bits: &mut RbspBitReader<'_>, entries: usize) -> Result<(), AvcBitstreamError> {
@@ -466,6 +536,52 @@ fn remove_emulation_prevention_bytes(escaped: &[u8]) -> Vec<u8> {
         rbsp.push(byte);
     }
     rbsp
+}
+
+/// `remove_emulation_prevention_bytes` 의 반대 — `00 00` 뒤의 0~3 앞에 03 을 끼운다.
+fn push_with_emulation_prevention(nal: &mut Vec<u8>, rbsp: &[u8]) {
+    let mut zeros = 0;
+    for &byte in rbsp {
+        if zeros >= 2 && byte <= 3 {
+            nal.push(3);
+            zeros = 0;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        nal.push(byte);
+    }
+}
+
+#[derive(Default)]
+struct RbspBitWriter {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl RbspBitWriter {
+    /// `rbsp` 의 앞 `bit_count` 비트를 그대로 옮긴다(비어 있을 때만 부른다).
+    fn copy_head(&mut self, rbsp: &[u8], bit_count: usize) {
+        for at in 0..bit_count {
+            self.bits(u32::from(rbsp[at / 8] >> (7 - at % 8) & 1), 1);
+        }
+    }
+
+    fn bits(&mut self, value: u32, count: u32) {
+        for shift in (0..count).rev() {
+            if self.bit_len % 8 == 0 {
+                self.bytes.push(0);
+            }
+            self.bytes[self.bit_len / 8] |= ((value >> shift & 1) as u8) << (7 - self.bit_len % 8);
+            self.bit_len += 1;
+        }
+    }
+
+    /// 부호 없는 지수 골롬 — 작은 값만 쓴다.
+    fn ue(&mut self, value: u32) {
+        let code = value + 1;
+        let code_bits = 32 - code.leading_zeros();
+        self.bits(0, code_bits - 1);
+        self.bits(code, code_bits);
+    }
 }
 
 struct RbspBitReader<'a> {
@@ -843,6 +959,50 @@ mod tests {
         assert_eq!(avcc_from_parameter_sets(&[0x67, 0x42, 0xc0], &pps), None);
         assert_eq!(avcc_from_parameter_sets(&sps, &vec![0x68; 0x1_0000]), None);
         assert_eq!(avcc_from_parameter_sets(&vec![0x67; 0x1_0000], &pps), None);
+    }
+
+    /// 손으로 푼 답과 견준다: 재정렬 제한이 붙고, 그 앞의 비트 · 해상도 · fps 는 그대로다.
+    #[test]
+    fn a_videotoolbox_sps_gains_the_no_reordering_declaration_and_nothing_else_changes() {
+        // VideoToolbox(macOS 27.2) 가 낸 SPS: 2016x1308 30fps 4000k · 1512x982 15fps 1500k — VUI 는 있고 bitstream_restriction 은 없다
+        for (hex, width, height) in [("27640032ac56807e0297ee6a02020204", 2016, 1308), ("27640028ac56805f07de59a6a020202040", 1512, 982)] {
+            let sps = bytes_from_hex(hex);
+            let rewritten = sps_declaring_no_frame_reordering(&sps).unwrap();
+            let (before, after) = (sps_picture_size(&sps).unwrap(), sps_picture_size(&rewritten).unwrap());
+            assert_eq!((after.width, after.height), (width, height));
+            assert_eq!(before, after);
+            assert_eq!(restriction_of(&rewritten), Some((0, 1)), "max_num_reorder_frames · max_dec_frame_buffering");
+            assert_eq!(restriction_of(&sps), None);
+            // 두 번 고치지 않는다
+            assert_eq!(sps_declaring_no_frame_reordering(&rewritten), None);
+            // 뷰어의 검사를 그대로 지난다
+            assert!(avc_stream_shape(&avcc_from_parameter_sets(&rewritten, &[0x28, 0xee, 0x3c, 0xb0]).unwrap()).is_ok());
+        }
+        // VUI 가 아예 없는 SPS
+        let bare = handmade_sps(77, None, 3);
+        let rewritten = sps_declaring_no_frame_reordering(&bare).unwrap();
+        assert_eq!(sps_picture_size(&bare).unwrap(), sps_picture_size(&rewritten).unwrap());
+        assert_eq!(restriction_of(&rewritten), Some((0, 3)));
+        // 이미 적는 인코더(x264 · OpenH264)와 SPS 가 아닌 것은 건드리지 않는다
+        assert_eq!(sps_declaring_no_frame_reordering(&bytes_from_hex(OPENH264_SPS)), None);
+        assert_eq!(sps_declaring_no_frame_reordering(&[0x68, 0xce, 0x0f, 0xc8]), None);
+        assert_eq!(sps_declaring_no_frame_reordering(&[]), None);
+    }
+
+    fn restriction_of(nal: &[u8]) -> Option<(u32, u32)> {
+        let rbsp = sps_rbsp(nal).unwrap();
+        let mut bits = RbspBitReader { bytes: &rbsp, bit_pos: 0 };
+        read_sps_before_vui(&mut bits).unwrap();
+        if !bits.bit().unwrap() {
+            return None;
+        }
+        skip_vui_to_bitstream_restriction(&mut bits).unwrap();
+        if !bits.bit().unwrap() {
+            return None;
+        }
+        bits.bit().unwrap();
+        (0..4).for_each(|_| assert!(bits.ue().is_ok()));
+        Some((bits.ue().unwrap(), bits.ue().unwrap()))
     }
 
     #[test]

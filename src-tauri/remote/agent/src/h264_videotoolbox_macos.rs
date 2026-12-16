@@ -206,7 +206,9 @@ unsafe fn append_videotoolbox_sample(status: OSStatus, info_flags: VTEncodeInfoF
                 return Err(format!("the H.264 parameter set {index} of {set_count} could not be read (OSStatus {got})"));
             }
             // 형식 설명이 쥔 바이트다 — 샘플이 사는 이 콜백 동안 유효하다.
-            parameter_sets.push(std::slice::from_raw_parts(set, size));
+            let set = std::slice::from_raw_parts(set, size);
+            // VideoToolbox 는 재정렬을 꺼도 SPS 에 적지 않는다 — 적지 않으면 뷰어의 디코더가 여러 장을 쥐고 늦게 내놓는다
+            parameter_sets.push(gpv_remote_core::avc::sps_declaring_no_frame_reordering(set).unwrap_or_else(|| set.to_vec()));
         }
         if parameter_sets.is_empty() {
             return Err("VideoToolbox returned a keyframe without SPS/PPS".to_string());
@@ -223,6 +225,7 @@ unsafe fn append_videotoolbox_sample(status: OSStatus, info_flags: VTEncodeInfoF
         return Err(format!("CMBlockBufferCopyDataBytes({length} bytes) failed (OSStatus {copied})"));
     }
     let nal_length_bytes = usize::try_from(nal_length_bytes).map_err(|_| format!("VideoToolbox declared a {nal_length_bytes} byte NAL length prefix"))?;
+    let parameter_sets: Vec<&[u8]> = parameter_sets.iter().map(Vec::as_slice).collect();
     videotoolbox_avcc_to_annexb(&avcc, nal_length_bytes, &parameter_sets, annexb)?;
     Ok(true)
 }
@@ -516,6 +519,8 @@ mod tests {
             let unit = annexb_access_unit_to_avcc(&annexb);
             if index == 0 {
                 assert!(unit.sps.is_some() && unit.pps.is_some() && unit.keyframe, "the first unit carries SPS, PPS and an IDR: {unit:?}");
+                // None = 재정렬 없음이 이미 적혀 있다(없으면 뷰어가 새 실행을 되풀이해 청한다)
+                assert_eq!(gpv_remote_core::avc::sps_declaring_no_frame_reordering(unit.sps.as_ref().unwrap()), None);
             } else {
                 empty += usize::from(annexb.is_empty());
                 assert!(!unit.keyframe && unit.sps.is_none(), "frame {index} is an IDR or repeats the SPS: {unit:?}");
