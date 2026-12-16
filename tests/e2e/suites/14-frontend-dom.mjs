@@ -626,6 +626,13 @@ export async function run({ cdp, report: r, fix }) {
       };
       const before = await ask("GPVA");
       if (before == null) return { skip: "셸이 폭을 보고하지 않는다(비-PowerShell 또는 미준비)" };
+      // 앞 검사가 닫은 프롬프트 컬럼의 리사이즈가 늦게 오면 앱이 새 폭을 (250ms 뒤 한 번 더) 보내 아래 축소를 덮는다
+      // (2026-12-16 샤드 회차: xterm 72 → 87, 축소 40 기대 · 실제 87). 폭이 1초 동안 그대로일 때까지 기다린 뒤 줄인다.
+      for (let i = 0, still = 0, cols = inst.term.cols; i < 50 && still < 10; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        still = inst.term.cols === cols ? still + 1 : 0;
+        cols = inst.term.cols;
+      }
       // 저쪽 창이 가져가 작게 줄인 상황을 그대로 흉내낸다 — PTY만 줄고 이쪽 xterm은 그대로다.
       await inv("term_resize", { termId: inst.id, cols: 40, rows: 10 });
       const shrunk = await ask("GPVB");
