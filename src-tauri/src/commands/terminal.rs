@@ -242,7 +242,7 @@ const TAIL_BYTES: usize = 256 * 1024;
 /// 최근 원시 출력 링 + 붙여넣기 모드. 모드는 링에서 다시 읽지 않고 따로 쥔다 — 모드를 켜는 시퀀스는 TUI 가 뜰 때 한 번만
 /// 오므로, 워커가 몇 분만 일해도 링 밖으로 밀려나 "꺼짐"으로 읽혔다(MCP `send_terminal` 의 여러 줄 지시가 전부 거절됨).
 #[derive(Default)]
-struct TermTail(std::collections::VecDeque<u8>, BracketedPasteTrack);
+struct TermTail(std::collections::VecDeque<u8>, BracketedPasteTrack, CodexScreenTrack);
 
 /// `ESC[?2004` + `h`(켬)/`l`(끔). 매개변수를 묶은 꼴(`ESC[?1049;2004h`)은 보지 않는다 — Claude·Codex·셸은 따로 보낸다.
 const BRACKETED_PASTE_PREFIX: &[u8; 7] = b"\x1b[?2004";
@@ -284,9 +284,82 @@ fn last_bracketed_paste_switch(bytes: &[u8]) -> Option<bool> {
         .map(|w| w[7] == b'h')
 }
 
+/// Codex TUI 가 대체 화면을 쥐고 있는가. Codex 는 대체 화면·마우스 모드를 **뜰 때 한 번만** 켜는데, 그 시퀀스가 링 밖으로
+/// 밀려난 뒤 새 창이 붙으면 xterm 이 Codex 화면을 일반 화면에 되그린다 — 절대 좌표로 찍는 글자가 좁은 폭에 걸려 하나마다 줄이
+/// 바뀐 채 스크롤백에 쌓이고, 마우스 모드도 꺼져 휠이 Codex 대신 그 깨진 스크롤백을 올린다(2026-12-16, 0.177.4 로 재현).
+/// **Codex 만** 가린다: 대체 화면 안에서 `app=codex` 를 알린 것. Claude·셸·vim 의 되그리기는 이 길을 타지 않는다.
+struct CodexScreenTrack {
+    alt: bool,
+    codex: bool,
+    /// 직전 출력의 끝 — 시퀀스가 청크 경계에 걸쳐 와도 잡는다. 펌프의 뜨거운 경로라 힙을 쓰지 않는다.
+    carry: [u8; CODEX_CARRY],
+    carry_len: usize,
+}
+
+/// Codex 가 상태가 바뀔 때마다 보내는 OSC `ESC ] 7501 ; state=working:app=codex`.
+const CODEX_STATE_PREFIX: &[u8] = b"\x1b]7501;state=";
+const CODEX_APP_MARK: &[u8] = b":app=codex";
+const ALT_SCREEN_ON: &[u8] = b"\x1b[?1049h";
+const ALT_SCREEN_OFF: &[u8] = b"\x1b[?1049l";
+/// 가장 긴 시퀀스(상태 OSC — state 값은 16바이트까지 본다)보다 길게.
+const CODEX_CARRY: usize = 48;
+/// Codex 가 뜰 때 켜는 것 가운데 xterm 이 아는 것 — 대체 화면 · 마우스(1000·1002·1003·1006) · 포커스 · 붙여넣기.
+const CODEX_SCREEN_MODES: &[u8] =
+    b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004h";
+
+fn announces_codex(seq: &[u8]) -> bool {
+    seq.strip_prefix(CODEX_STATE_PREFIX).is_some_and(|rest| {
+        rest[..rest.len().min(16 + CODEX_APP_MARK.len())]
+            .split(|&b| b == 0x1b || b == 0x07)
+            .next()
+            .is_some_and(|body| body.windows(CODEX_APP_MARK.len()).any(|w| w == CODEX_APP_MARK))
+    })
+}
+
+// 배열의 `Default` 는 32칸까지만 있어 derive 를 못 쓴다.
+impl Default for CodexScreenTrack {
+    fn default() -> Self {
+        Self { alt: false, codex: false, carry: [0; CODEX_CARRY], carry_len: 0 }
+    }
+}
+
+impl CodexScreenTrack {
+    fn feed(&mut self, data: &[u8]) {
+        let head = data.len().min(CODEX_CARRY);
+        let mut joint_buf = [0u8; CODEX_CARRY * 2];
+        joint_buf[..self.carry_len].copy_from_slice(&self.carry[..self.carry_len]);
+        joint_buf[self.carry_len..self.carry_len + head].copy_from_slice(&data[..head]);
+        let joint = &joint_buf[..self.carry_len + head];
+        // joint 는 carry 에서 **시작하는** 시퀀스만 본다. 이미 본 것을 또 봐도 같은 순서라 끝 상태는 같다.
+        self.scan(joint, self.carry_len);
+        self.scan(data, data.len());
+        let keep = if data.len() >= CODEX_CARRY { data } else { joint };
+        let keep = &keep[keep.len().saturating_sub(CODEX_CARRY)..];
+        let mut next = [0u8; CODEX_CARRY];
+        next[..keep.len()].copy_from_slice(keep);
+        self.carry = next;
+        self.carry_len = keep.len();
+    }
+
+    fn scan(&mut self, bytes: &[u8], starts: usize) {
+        for i in (0..starts).filter(|&i| bytes[i] == 0x1b) {
+            let seq = &bytes[i..];
+            if seq.starts_with(ALT_SCREEN_ON) {
+                self.alt = true;
+            } else if seq.starts_with(ALT_SCREEN_OFF) {
+                self.alt = false;
+                self.codex = false;
+            } else if self.alt && announces_codex(seq) {
+                self.codex = true;
+            }
+        }
+    }
+}
+
 impl TermTail {
     fn push(&mut self, data: &[u8]) {
         self.1.feed(data);
+        self.2.feed(data);
         let data = &data[data.len().saturating_sub(TAIL_BYTES)..];
         let over = (self.0.len() + data.len()).saturating_sub(TAIL_BYTES);
         self.0.drain(..over);
@@ -307,8 +380,27 @@ impl TermTail {
         } else {
             0
         };
+        if self.starts_inside_codex(cut) {
+            frame.extend_from_slice(CODEX_SCREEN_MODES);
+        }
         frame.extend(self.0.iter().skip(cut));
         frame
+    }
+
+    /// 되그릴 꼬리의 **첫 바이트**가 Codex 대체 화면 안인가(켜는 시퀀스는 이미 밀려났다).
+    fn starts_inside_codex(&self, cut: usize) -> bool {
+        if !self.2.codex && self.0.len() < TAIL_BYTES {
+            return false; // 밀려난 것이 없다
+        }
+        let kept: Vec<u8> = self.0.iter().skip(cut).copied().collect();
+        let first_switch = kept.windows(ALT_SCREEN_ON.len()).position(|w| w == ALT_SCREEN_ON || w == ALT_SCREEN_OFF);
+        match first_switch {
+            None => self.2.codex,
+            // 꼬리 안에서 켠다 — 되그리면 저절로 들어간다.
+            Some(i) if kept[i..].starts_with(ALT_SCREEN_ON) => false,
+            // 꼬리 안에서 나간다 — 나가기 전까지가 Codex 였는지 본다(끝난 Codex 의 화면도 스크롤백에 쏟아지면 안 된다).
+            Some(i) => (0..i).any(|j| kept[j] == 0x1b && announces_codex(&kept[j..i])),
+        }
     }
 }
 
@@ -735,6 +827,17 @@ pub fn term_attach(
         let _ = on_data.send(Response::new(frame));
     }
     *sink = Some(on_data);
+    drop(sink);
+    // Codex 는 바뀐 칸만 보내므로 꼬리만으로는 그 앞에 그린 칸이 비고, 크기가 **바뀔 때만** 전체를 다시 그린다. 한 줄 줄여
+    // 두면 붙은 창이 곧 보내는 진짜 크기(`scheduleSizeResync` — 값이 같아도 보낸다)가 그 변화가 된다. Codex 에만 한다.
+    if tail.lock().unwrap_or_else(|e| e.into_inner()).2.codex {
+        if let Some(size) = size.filter(|s| s.rows > 2) {
+            let shrunk = PtySize { rows: size.rows - 1, ..size };
+            if let Err(e) = master.lock().unwrap_or_else(|e| e.into_inner()).resize(shrunk) {
+                log::warn!("Codex 다시 그리기용 크기 변경 실패 term={term_id}: {e}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1564,5 +1667,73 @@ mod tail_tests {
         let frame = full.replay_frame(80, 24);
         assert_eq!(frame.len(), 4 + TAIL_BYTES - cut_line.len());
         assert!(frame[4..].iter().all(|&b| b == b'k'));
+    }
+
+    const CODEX_START: &[u8] = b"\x1b[?2004h\x1b[?1049h\x1b[?1000h\x1b]7501;state=idle:app=codex\x1b\\";
+
+    fn replayed(t: &TermTail) -> Vec<u8> {
+        t.replay_frame(80, 24)[4..].to_vec()
+    }
+
+    #[test]
+    fn replay_restores_the_codex_screen_after_its_start_left_the_ring() {
+        let mut t = TermTail::default();
+        t.push(CODEX_START);
+        t.push(b"\x1b[3;1Hhi");
+        // 켜는 시퀀스가 아직 링에 있으면 덧붙이지 않는다.
+        assert!(t.2.codex);
+        assert!(replayed(&t).starts_with(CODEX_START));
+        // 밀려나면 되살린다.
+        t.push(&vec![b'k'; TAIL_BYTES]);
+        let out = replayed(&t);
+        assert!(out.starts_with(CODEX_SCREEN_MODES));
+        assert_eq!(out.len(), CODEX_SCREEN_MODES.len() + TAIL_BYTES);
+
+        // 끝난 Codex — 나가는 시퀀스가 꼬리에 있으면 그 앞부분은 대체 화면에서 그린다.
+        t.push(b"\x1b]7501;state=working:app=codex\x1b\\bye\x1b[?1049l$ ");
+        assert!(!t.2.codex);
+        assert!(replayed(&t).starts_with(CODEX_SCREEN_MODES));
+        // 그것까지 밀려나면 보통 셸이다.
+        t.push(&vec![b's'; TAIL_BYTES]);
+        assert_eq!(replayed(&t), vec![b's'; TAIL_BYTES]);
+    }
+
+    #[test]
+    fn codex_screen_is_seen_across_chunk_boundaries() {
+        for cut in 1..CODEX_START.len() {
+            let mut t = TermTail::default();
+            t.push(&CODEX_START[..cut]);
+            t.push(&CODEX_START[cut..]);
+            assert!(t.2.codex, "cut={cut}");
+        }
+        let mut t = TermTail::default();
+        CODEX_START.iter().for_each(|b| t.push(&[*b]));
+        assert!(t.2.codex);
+        b"\x1b[?1049l".iter().for_each(|b| t.push(&[*b]));
+        assert!(!t.2.codex);
+        // 나간 뒤 carry 에 남은 옛 알림이 되살리지 않는다.
+        t.push(b"$ ");
+        assert!(!t.2.codex);
+    }
+
+    /// Claude·셸·vim 의 되그리기는 Codex 처리 전과 **바이트까지** 같아야 한다.
+    #[test]
+    fn replay_of_everything_but_codex_is_untouched() {
+        let starts: [&[u8]; 4] = [
+            b"$ ls\r\n",                                                        // 셸
+            b"\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b]0;Claude\x07", // 일반 화면 TUI
+            b"\x1b[?1049h\x1b[?1000h\x1b]0;Claude\x07",                          // 대체 화면 TUI
+            b"$ echo ']7501;state=idle:app=codex'\r\n\x1b]7501;state=idle:app=codex\x1b\\", // 대체 화면 밖의 알림
+        ];
+        for start in starts {
+            let mut t = TermTail::default();
+            t.push(start);
+            assert_eq!(replayed(&t), start);
+            t.push(&vec![b'k'; TAIL_BYTES]);
+            assert!(!t.2.codex);
+            assert_eq!(replayed(&t), vec![b'k'; TAIL_BYTES]);
+            t.push(b"\x1b[?1049l$ ");
+            assert!(replayed(&t).starts_with(b"kkkk"));
+        }
     }
 }
