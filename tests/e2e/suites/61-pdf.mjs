@@ -1318,14 +1318,14 @@ async function reloadBlock({ cdp, r, fix, pid, put, F, t0, open, gone, CONTROL }
   await poll(st, (v) => v?.find?.open === false, 12, 150);
 
   // ── C4-b: 숨은 탭에서는 읽지 않고, 보이면 곧바로 따라잡는다 ────────────────────────────────────
-  await cdp.eval(`window.__gpv.terminals.getState().setActiveTab(${J(pid)}, 'gpv61-hidden')`);
+  await cdp.eval(`window.__gpv.terminals.getState().openDbTab(${J(pid)})`); // 진짜 탭이어야 한다 — 없는 탭을 가리키면 뷰어가 보인다
   const hid = await poll(() => evalA(cdp, `return A.scroll(${J(p)}).clientWidth;`), (v) => v === 0, 20, 100);
   const bh = await st();
   put(p, F.pages12("REV-CCC"));
   await sleep(3500);
   const hh = await st();
   const shownAt = Date.now();
-  await cdp.eval(`window.__gpv.terminals.getState().setActiveTab(${J(pid)}, 'viewer')`);
+  await cdp.eval(`window.__gpv.terminals.getState().closeDbTab(${J(pid)})`);
   const c4b = await until(
     () =>
       evalA(
