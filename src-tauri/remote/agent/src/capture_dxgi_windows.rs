@@ -1097,6 +1097,7 @@ impl DxgiBgraSource {
 }
 
 impl CaptureBgraSource for DxgiBgraSource {
+    // 부르지 않는 동안의 변화는 잃지 않는다 — DXGI 가 AcquireNextFrame 사이의 갱신을 쌓아 두고 `take_frame` 이 화면 전체를 복사한다(gsc 가 몫을 기다리는 동안).
     fn next_frame(&mut self, wait_until: Instant) -> Result<Option<&[u8]>, i32> {
         if !self.duplication.wait_for_change(wait_until)? {
             return Ok(None);

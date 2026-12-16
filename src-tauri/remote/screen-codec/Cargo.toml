@@ -1,0 +1,12 @@
+[package]
+name = "gpv-screen-codec"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# 자체 화면 코덱 gsc1(DOCS/remote-screen-codec-design.md) — 원격 호스트의 캡쳐 자식이 인코더를, 뷰어 창의 Worker 가 디코더를 쓴다.
+# 의존성을 넣지 않는다: 남의 코덱 코드가 섞이지 않았다는 것이 이 크레이트의 조건이다(`the_codec_depends_on_nothing` 테스트).
+# 뷰어용 WASM 은 scripts/build-screen-codec-wasm.mjs 가 `cargo rustc --crate-type cdylib --target wasm32-unknown-unknown` 으로 만든다 —
+# 여기에 cdylib 을 적으면 호스트 빌드마다 쓰지 않는 DLL 이 하나씩 생긴다.
+[lib]
+crate-type = ["rlib"]

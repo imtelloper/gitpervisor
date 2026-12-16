@@ -135,13 +135,16 @@ fn elevated_input_relay_pipe_name(session_id: u32) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayCaptureStream {
+    /// gsc 자식만(`capture_args_take_screen_requests`) — 뷰어의 장 요청이 도우미에서 자식으로 간다.
+    Stdin,
     Stdout,
     Stderr,
 }
 
-/// SYSTEM 캡쳐 자식의 stdout · stderr 파이프. 도우미가 만들고 중계가 연다 — 이름은 양쪽이 각자 계산한다(중계는 이름을 받지 않는다).
+/// SYSTEM 캡쳐 자식의 stdin · stdout · stderr 파이프. 도우미가 만들고 중계가 연다 — 이름은 양쪽이 각자 계산한다(중계는 이름을 받지 않는다).
 fn relay_capture_pipe_name(session_id: u32, agent_process_id: u32, run: u32, stream: RelayCaptureStream) -> String {
     let suffix = match stream {
+        RelayCaptureStream::Stdin => "in",
         RelayCaptureStream::Stdout => "out",
         RelayCaptureStream::Stderr => "err",
     };
@@ -605,16 +608,18 @@ impl RelayCaptureLauncher {
             Some(job) => job,
             empty => empty.insert(crate::capture_supervisor::create_kill_on_close_job().map_err(|error| format!("the capture job object could not be created: {error}"))?),
         };
-        let open = |stream| {
+        let open = |stream, access| {
             let name = relay_capture_pipe_name(session_id, agent_process_id, run, stream);
-            open_relay_capture_output_pipe(&name, agent_process_id, session_id).map_err(|error| format!("pipe {name} could not be opened: {error}"))
+            open_relay_capture_pipe(&name, access, agent_process_id, session_id).map_err(|error| format!("pipe {name} could not be opened: {error}"))
         };
-        let (stdout, stderr) = (open(RelayCaptureStream::Stdout)?, open(RelayCaptureStream::Stderr)?);
+        let (stdout, stderr) = (open(RelayCaptureStream::Stdout, GENERIC_WRITE)?, open(RelayCaptureStream::Stderr, GENERIC_WRITE)?);
+        let stdin = if crate::native_capture::capture_args_take_screen_requests(args) { Some(open(RelayCaptureStream::Stdin, GENERIC_READ)?) } else { None };
         let desktop = relay_capture_desktop_path(input_desktop_name_if_known().as_deref());
-        let (process, thread) = create_suspended_relay_capture_child(&self.own_exe, args, &system32, &desktop, &stdout, &stderr)
+        let (process, thread) = create_suspended_relay_capture_child(&self.own_exe, args, &system32, &desktop, stdin.as_ref(), &stdout, &stderr)
             .map_err(|error| format!("{} could not be started on {desktop}: {error}", self.own_exe.display()))?;
-        // 두 파이프의 이 중계 쪽 사본은 이제 자식만 쓴다 — 쥐고 있으면 자식이 끝나도 도우미가 끝(EOF)을 보지 못한다.
-        drop((stdout, stderr));
+        // 파이프의 이 중계 쪽 사본은 이제 자식만 쓴다 — 쥐고 있으면 자식이 끝나도 도우미가 끝(EOF)을 보지 못하고, 도우미가 stdin 을 닫아도
+        // 자식이 끝(EOF)을 보지 못한다.
+        drop((stdin, stdout, stderr));
         let stop_child = |problem: String| {
             // SAFETY: 이 중계가 만든 자식의 핸들. 이미 끝났으면 실패하는데, 어느 쪽이든 내린 것과 같다.
             unsafe { TerminateProcess(process.as_raw_handle(), 1) };
@@ -632,15 +637,15 @@ impl RelayCaptureLauncher {
     }
 }
 
-/// 도우미가 만든 캡쳐 출력 파이프를 클라이언트로 연다. 서버가 그 도우미 프로세스 · 그 세션인지 파이프에 묻는다 — 같은 사용자 권한의 다른
-/// 프로그램이 이름을 먼저 차지했으면 거부한다.
-fn open_relay_capture_output_pipe(name: &str, agent_process_id: u32, session_id: u32) -> io::Result<OwnedHandle> {
+/// 도우미가 만든 캡쳐 파이프를 클라이언트로 연다(`access` = 자식이 쓰는 출력이면 `GENERIC_WRITE`, 읽는 stdin 이면 `GENERIC_READ`). 서버가 그
+/// 도우미 프로세스 · 그 세션인지 파이프에 묻는다 — 같은 사용자 권한의 다른 프로그램이 이름을 먼저 차지했으면 거부한다.
+fn open_relay_capture_pipe(name: &str, access: u32, agent_process_id: u32, session_id: u32) -> io::Result<OwnedHandle> {
     let wide_name = wide_nul(OsStr::new(name));
     // 자식에게 물려줄 핸들이라 상속 가능하게 연다 — 실제로 무엇이 물려지는지는 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 가 정한다.
     let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: 1 };
     // 가장 수준을 '식별'로 낮춘다 — 파이프 서버(일반 사용자 프로세스)가 이 SYSTEM 프로세스를 가장하지 못하게.
     // SAFETY: wide_name · attributes 는 호출 동안 산다.
-    let pipe = unsafe { CreateFileW(wide_name.as_ptr(), GENERIC_WRITE, 0, &attributes, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, std::ptr::null_mut()) };
+    let pipe = unsafe { CreateFileW(wide_name.as_ptr(), access, 0, &attributes, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, std::ptr::null_mut()) };
     if pipe == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
@@ -656,12 +661,13 @@ fn open_relay_capture_output_pipe(name: &str, agent_process_id: u32, session_id:
     Ok(pipe)
 }
 
-/// 이 실행 파일을 `desktop` 에 멈춘 채로 띄운다. 물려주는 핸들은 stdout · stderr 둘뿐이다. 돌려주는 것은 (프로세스, 첫 스레드).
+/// 이 실행 파일을 `desktop` 에 멈춘 채로 띄운다. 물려주는 핸들은 stdout · stderr 와 (gsc 자식이면) stdin 뿐이다. 돌려주는 것은 (프로세스, 첫 스레드).
 fn create_suspended_relay_capture_child(
     own_exe: &Path,
     args: &[String],
     system32: &Path,
     desktop: &str,
+    stdin: Option<&OwnedHandle>,
     stdout: &OwnedHandle,
     stderr: &OwnedHandle,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
@@ -679,7 +685,7 @@ fn create_suspended_relay_capture_child(
     if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut list_bytes) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let inherited = [stdout.as_raw_handle(), stderr.as_raw_handle()];
+    let inherited: Vec<HANDLE> = stdin.into_iter().chain([stdout, stderr]).map(|handle| handle.as_raw_handle()).collect();
     let application = wide_nul(own_exe.as_os_str());
     // 인자는 정규형만 받았다(`relay_capture_args_refusal`) — 공백 · 따옴표가 없어 그대로 이어 붙인다.
     let mut command_line = wide_nul(OsStr::new(&format!("\"{}\" {}", own_exe.display(), args.join(" "))));
@@ -688,7 +694,7 @@ fn create_suspended_relay_capture_child(
     let created = (|| {
         // SAFETY: inherited 는 CreateProcessW 가 끝날 때까지 산다(같은 함수의 지역 변수).
         if unsafe {
-            UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, inherited.as_ptr().cast(), std::mem::size_of_val(&inherited), std::ptr::null_mut(), std::ptr::null())
+            UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, inherited.as_ptr().cast(), std::mem::size_of_val(inherited.as_slice()), std::ptr::null_mut(), std::ptr::null())
         } == 0
         {
             return Err(io::Error::last_os_error());
@@ -698,6 +704,7 @@ fn create_suspended_relay_capture_child(
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = stdin.map_or(std::ptr::null_mut(), |stdin| stdin.as_raw_handle());
         startup.StartupInfo.hStdOutput = stdout.as_raw_handle();
         startup.StartupInfo.hStdError = stderr.as_raw_handle();
         startup.lpAttributeList = list;
@@ -1247,6 +1254,8 @@ pub(crate) struct RelayedCaptureChild {
     pub(crate) stdout: File,
     /// 캡쳐 자식의 사유 줄 — 감독 루프가 도우미 로그로 옮긴다.
     pub(crate) stderr: File,
+    /// gsc 자식의 장 요청(9바이트 메시지) — 감독 루프가 쓴다. H.264 자식은 None.
+    pub(crate) stdin: Option<File>,
 }
 
 /// 판 2 중계에 캡쳐 자식을 청한다: stdout · stderr 파이프를 만들고, 제어 프레임을 보내고, 답을 기한까지 기다린다. Err = 이유(호출자가 그
@@ -1264,6 +1273,7 @@ pub(crate) fn start_capture_child_through_relay(run: u32, args: &[String]) -> Re
         create_elevated_input_relay_pipe(&name, false).map_err(|error| format!("pipe {name} could not be created: {error}"))
     };
     let (stdout, stderr) = (create(RelayCaptureStream::Stdout)?, create(RelayCaptureStream::Stderr)?);
+    let stdin = if crate::native_capture::capture_args_take_screen_requests(args) { Some(create(RelayCaptureStream::Stdin)?) } else { None };
     let (replies, wait_reply) = mpsc::channel();
     *shared.capture_replies.lock().unwrap_or_else(|e| e.into_inner()) = Some(replies);
     let reply = if shared.write_frames(&frame, "a capture start") {
@@ -1277,7 +1287,7 @@ pub(crate) fn start_capture_child_through_relay(run: u32, args: &[String]) -> Re
         discard_relay_capture_outcome(late_run, outcome, "it came after the wait ended");
     }
     let process = RelayedCaptureProcess::adopt(reply?)?;
-    Ok(RelayedCaptureChild { process, stdout: File::from(stdout), stderr: File::from(stderr) })
+    Ok(RelayedCaptureChild { process, stdout: File::from(stdout), stderr: File::from(stderr), stdin: stdin.map(File::from) })
 }
 
 /// `--logon-child`(이 도우미가 SYSTEM 이다, remote-logon-screen §4.2 캡쳐 경로 · 검토 I5): 중계 없이 캡쳐 자식을 `input_desktop` 에 SYSTEM 으로
@@ -1289,13 +1299,19 @@ pub(crate) fn start_capture_child_as_system_on(input_desktop: Option<&str>, args
     }
     let own_exe = std::env::current_exe().map_err(|error| format!("this agent's own path could not be read: {error}"))?;
     let system32 = system32_dir().map_err(|error| format!("the System32 folder could not be read: {error}"))?;
-    let pipe = |what| crate::logon_service_win32::child_pipe(false, what).map_err(|error| error.to_string());
-    let ((stdout, child_stdout), (stderr, child_stderr)) = (pipe("capture child stdout")?, pipe("capture child stderr")?);
+    let pipe = |child_reads, what| crate::logon_service_win32::child_pipe(child_reads, what).map_err(|error| error.to_string());
+    let ((stdout, child_stdout), (stderr, child_stderr)) = (pipe(false, "capture child stdout")?, pipe(false, "capture child stderr")?);
+    let (stdin, child_stdin) = if crate::native_capture::capture_args_take_screen_requests(args) {
+        let (ours, childs) = pipe(true, "capture child stdin")?;
+        (Some(ours), Some(childs))
+    } else {
+        (None, None)
+    };
     let desktop = relay_capture_desktop_path(input_desktop);
-    let (process, thread) = create_suspended_relay_capture_child(&own_exe, args, &system32, &desktop, &child_stdout, &child_stderr)
+    let (process, thread) = create_suspended_relay_capture_child(&own_exe, args, &system32, &desktop, child_stdin.as_ref(), &child_stdout, &child_stderr)
         .map_err(|error| format!("{} could not be started on {desktop}: {error}", own_exe.display()))?;
-    // 자식 쪽 사본은 자식만 쓴다 — 쥐고 있으면 자식이 끝나도 출력 읽기가 끝(EOF)을 보지 못한다.
-    drop((child_stdout, child_stderr));
+    // 자식 쪽 사본은 자식만 쓴다 — 쥐고 있으면 자식이 끝나도 출력 읽기가 끝(EOF)을 보지 못하고, stdin 을 닫아도 자식이 끝을 보지 못한다.
+    drop((child_stdin, child_stdout, child_stderr));
     // SAFETY: CreateProcessW 가 준 첫 스레드 핸들.
     if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
         let error = io::Error::last_os_error();
@@ -1303,7 +1319,7 @@ pub(crate) fn start_capture_child_as_system_on(input_desktop: Option<&str>, args
         unsafe { TerminateProcess(process.as_raw_handle(), 1) };
         return Err(format!("the capture child could not be resumed: {error}"));
     }
-    Ok(RelayedCaptureChild { process: RelayedCaptureProcess::owned(process)?, stdout: File::from(stdout), stderr: File::from(stderr) })
+    Ok(RelayedCaptureChild { process: RelayedCaptureProcess::owned(process)?, stdout: File::from(stdout), stderr: File::from(stderr), stdin: stdin.map(File::from) })
 }
 
 fn wait_for_relay_capture_reply(replies: &mpsc::Receiver<RelayCaptureReply>, run: u32) -> Result<usize, String> {
@@ -1946,6 +1962,7 @@ mod tests {
     fn capture_pipes_are_named_after_the_session_the_agent_and_the_run() {
         assert_eq!(relay_capture_pipe_name(1, 4321, 0, RelayCaptureStream::Stdout), r"\\.\pipe\gitpervisor-remote-capture-1-4321-0-out");
         assert_eq!(relay_capture_pipe_name(2, 4321, 4_000_000_000, RelayCaptureStream::Stderr), r"\\.\pipe\gitpervisor-remote-capture-2-4321-4000000000-err");
+        assert_eq!(relay_capture_pipe_name(2, 4321, 7, RelayCaptureStream::Stdin), r"\\.\pipe\gitpervisor-remote-capture-2-4321-7-in");
     }
 
     #[test]
@@ -1973,6 +1990,11 @@ mod tests {
         let mut no_cursor = canonical_capture_args();
         no_cursor.push("--no-cursor".to_string());
         assert_eq!(relay_capture_args_refusal(&no_cursor), None);
+        // gsc(홀수 크기 그대로)도 받는다 — 그 실행만 stdin 파이프(`-in`)를 단다
+        let screen_codec = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000"]);
+        assert_eq!(relay_capture_args_refusal(&screen_codec), None);
+        assert!(crate::native_capture::capture_args_take_screen_requests(&screen_codec));
+        assert!(!crate::native_capture::capture_args_take_screen_requests(&canonical_capture_args()));
         // 같은 인자라도 자리가 정규형과 다르면 받지 않는다
         let mut no_cursor_first = canonical_capture_args();
         no_cursor_first.insert(1, "--no-cursor".to_string());

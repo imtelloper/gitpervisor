@@ -546,6 +546,7 @@ mod tests {
                 }
                 FlvVideoItem::Frame { .. } => frames += 1,
                 FlvVideoItem::CursorShape(_) => {}
+                FlvVideoItem::ScreenConfig(_) => panic!("an H.264 run carries no screen codec header"),
             }
         }
         assert_eq!((configs, frames), (1, 45));

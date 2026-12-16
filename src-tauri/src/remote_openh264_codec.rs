@@ -36,14 +36,13 @@ static CISCO_OPENH264_FILE_LOCK: Mutex<()> = Mutex::new(());
 /// 마지막 받기의 실패 사유(성공하면 비운다) — 상태 조회가 보여 준다.
 static CISCO_OPENH264_LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
-/// missing · failed 의 `url` — 인터넷이 안 되는 PC 의 사용자가 다른 PC 에서 이 주소를 받아 [파일에서 가져오기]로 넣는다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum RemoteOpenh264Status {
-    Missing { url: String },
+    Missing,
     Downloading,
     Ready { version: String },
-    Failed { reason: String, url: String },
+    Failed { reason: String },
 }
 
 /// 도우미가 로드할 경로 — 받았든 아니든 같은 자리다.
@@ -71,10 +70,9 @@ pub(crate) fn cisco_openh264_status(app: &AppHandle) -> Result<RemoteOpenh264Sta
     if cisco_openh264_library_path(app)?.is_file() {
         return Ok(RemoteOpenh264Status::Ready { version: CISCO_OPENH264_VERSION.to_string() });
     }
-    let url = cisco_openh264_download_url(cisco_openh264_binary_or_unsupported()?);
     Ok(match CISCO_OPENH264_LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        Some(reason) => RemoteOpenh264Status::Failed { reason, url },
-        None => RemoteOpenh264Status::Missing { url },
+        Some(reason) => RemoteOpenh264Status::Failed { reason },
+        None => RemoteOpenh264Status::Missing,
     })
 }
 
@@ -146,53 +144,6 @@ pub(crate) async fn fetch_cisco_openh264(app: &AppHandle) -> Result<(), IpcError
     }
 }
 
-/// [파일에서 가져오기] — 인터넷이 안 되는 PC 에서 사용자가 다른 PC 로 Cisco 서버의 `.bz2`(또는 푼 라이브러리)를 받아 옮겨 왔다.
-/// 받는 것과 같은 잠금 · 같은 검증(상한 · SHA-256)을 거친다 — 해시가 이 PC 용 Cisco 바이너리와 같아야만 놓으므로 우리가 재배포하는
-/// 경로가 아니고, 아무 DLL 이나 도우미 자리에 들어가지도 않는다.
-pub(crate) async fn import_cisco_openh264(app: &AppHandle, source_path: &Path) -> Result<(), IpcError> {
-    let _fetching = CISCO_OPENH264_FETCH_LOCK.lock().await;
-    if !cisco_openh264_wanted(app) {
-        return Err(IpcError::new(ErrorCode::Unsupported, text_remote::remote_openh264_turned_off()));
-    }
-    let binary = cisco_openh264_binary_or_unsupported()?;
-    let path = cisco_openh264_library_path(app)?;
-    if path.is_file() {
-        return Ok(());
-    }
-    log::info!("[remote-openh264] importing the Cisco OpenH264 {CISCO_OPENH264_VERSION} binary from {} to {}", source_path.display(), path.display());
-    let result = {
-        let _file = CISCO_OPENH264_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        install_cisco_openh264_from_file(source_path, binary, &path, CISCO_OPENH264_MAX_COMPRESSED_BYTES as u64, CISCO_OPENH264_MAX_UNPACKED_BYTES)
-    };
-    // 가져오기 실패는 그 버튼의 오류 줄이 보인다 — 받기 실패 사유(상태 줄)는 덮지 않고, 성공하면 비운다
-    if result.is_ok() {
-        *CISCO_OPENH264_LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        log::info!("[remote-openh264] ready: {}", path.display());
-    }
-    result.map_err(|reason| IpcError::new(ErrorCode::Io, reason))
-}
-
-/// 확장자가 아니라 내용으로 가른다 — bzip2 는 `BZh` 로 시작하고, 라이브러리(PE · ELF · Mach-O)는 그렇게 시작하지 않는다.
-/// 읽기는 상한에서 멈춘다(엉뚱한 큰 파일을 통째로 메모리에 올리지 않는다).
-fn install_cisco_openh264_from_file(source_path: &Path, binary: CiscoOpenh264Binary, path: &Path, max_compressed: u64, max_unpacked: u64) -> Result<(), String> {
-    let source = CiscoOpenh264Source::Imported(source_path);
-    let read_failed = |e: std::io::Error| text_remote::remote_openh264_import_read_failed(source_path.display(), e);
-    if !std::fs::metadata(source_path).map_err(read_failed)?.is_file() {
-        return Err(text_remote::remote_openh264_import_not_a_file(source_path.display()));
-    }
-    let mut file = std::fs::File::open(source_path).map_err(read_failed)?;
-    let mut bytes = Vec::new();
-    file.by_ref().take(3).read_to_end(&mut bytes).map_err(read_failed)?;
-    let compressed = bytes.starts_with(b"BZh");
-    let limit = if compressed { max_compressed } else { max_unpacked };
-    file.take((limit + 1).saturating_sub(bytes.len() as u64)).read_to_end(&mut bytes).map_err(read_failed)?;
-    if bytes.len() as u64 > limit {
-        return Err(source.too_large(limit));
-    }
-    let library = if compressed { unpack_cisco_openh264_bz2(&bytes, source, max_unpacked)? } else { bytes };
-    install_cisco_openh264_library(&library, binary, source, path)
-}
-
 async fn download_cisco_openh264(binary: CiscoOpenh264Binary) -> Result<Vec<u8>, String> {
     let url = cisco_openh264_download_url(binary);
     let failed = |e: &dyn std::fmt::Display| text_remote::remote_openh264_download_failed(&url, e);
@@ -217,59 +168,26 @@ async fn download_cisco_openh264(binary: CiscoOpenh264Binary) -> Result<Vec<u8>,
     Ok(compressed)
 }
 
-/// 받은 것과 가져온 것은 검증이 같고 실패 문구만 다르다(가져오기는 경로와 기대하는 파일 이름을 보인다 — 다른 OS · CPU 용을 고른 경우).
-#[derive(Clone, Copy)]
-enum CiscoOpenh264Source<'a> {
-    Downloaded { url: &'a str },
-    Imported(&'a Path),
-}
-
-impl CiscoOpenh264Source<'_> {
-    fn too_large(self, limit_bytes: u64) -> String {
-        match self {
-            Self::Downloaded { url } => text_remote::remote_openh264_too_large(url, limit_bytes),
-            Self::Imported(path) => text_remote::remote_openh264_too_large(path.display(), limit_bytes),
-        }
-    }
-
-    fn unpack_failed(self, e: std::io::Error) -> String {
-        match self {
-            Self::Downloaded { url } => text_remote::remote_openh264_unpack_failed(url, e),
-            Self::Imported(path) => text_remote::remote_openh264_import_unpack_failed(path.display(), e),
-        }
-    }
-
-    fn hash_mismatch(self, binary: CiscoOpenh264Binary, got: &str) -> String {
-        match self {
-            Self::Downloaded { url } => text_remote::remote_openh264_hash_mismatch(url, got, binary.sha256),
-            Self::Imported(path) => {
-                text_remote::remote_openh264_import_hash_mismatch(path.display(), cisco_openh264_download_url(binary), got, binary.sha256)
-            }
-        }
-    }
-}
-
 fn install_cisco_openh264_from_bz2(compressed: &[u8], binary: CiscoOpenh264Binary, url: &str, path: &Path, max_unpacked: u64) -> Result<(), String> {
-    let source = CiscoOpenh264Source::Downloaded { url };
-    let library = unpack_cisco_openh264_bz2(compressed, source, max_unpacked)?;
-    install_cisco_openh264_library(&library, binary, source, path)
+    let library = unpack_cisco_openh264_bz2(compressed, url, max_unpacked)?;
+    install_cisco_openh264_library(&library, binary, url, path)
 }
 
-fn unpack_cisco_openh264_bz2(compressed: &[u8], source: CiscoOpenh264Source, max_unpacked: u64) -> Result<Vec<u8>, String> {
+fn unpack_cisco_openh264_bz2(compressed: &[u8], url: &str, max_unpacked: u64) -> Result<Vec<u8>, String> {
     let mut library = Vec::new();
-    bzip2_rs::DecoderReader::new(compressed).take(max_unpacked + 1).read_to_end(&mut library).map_err(|e| source.unpack_failed(e))?;
+    bzip2_rs::DecoderReader::new(compressed).take(max_unpacked + 1).read_to_end(&mut library).map_err(|e| text_remote::remote_openh264_unpack_failed(url, e))?;
     if library.len() as u64 > max_unpacked {
-        return Err(source.too_large(max_unpacked));
+        return Err(text_remote::remote_openh264_too_large(url, max_unpacked));
     }
     Ok(library)
 }
 
 /// SHA-256 을 맞춘 뒤에만 쓴다 — 같은 폴더의 임시 파일에 쓰고 rename 하므로 검증 안 된 바이트가 최종 경로에 놓이는
 /// 순간이 없다(도우미는 파일이 있으면 후보에 넣는다).
-fn install_cisco_openh264_library(library: &[u8], binary: CiscoOpenh264Binary, source: CiscoOpenh264Source, path: &Path) -> Result<(), String> {
+fn install_cisco_openh264_library(library: &[u8], binary: CiscoOpenh264Binary, url: &str, path: &Path) -> Result<(), String> {
     let got: String = Sha256::digest(library).iter().map(|b| format!("{b:02x}")).collect();
     if got != binary.sha256 {
-        return Err(source.hash_mismatch(binary, &got));
+        return Err(text_remote::remote_openh264_hash_mismatch(url, got, binary.sha256));
     }
     let install_failed = |e: std::io::Error| text_remote::remote_openh264_install_failed(path.display(), e);
     let dir = path.parent().ok_or_else(|| install_failed(std::io::Error::other("no parent folder")))?;
@@ -405,72 +323,6 @@ mod tests {
         assert!(error.contains("18"), "{error}");
         assert!(!dir.exists(), "an oversized library created files");
         install_cisco_openh264_from_bz2(&SAMPLE_BZ2, right, "u", &path, 19).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn importing_accepts_the_bz2_and_the_unpacked_library_by_content() {
-        let dir = scratch_dir("import");
-        std::fs::create_dir_all(&dir).unwrap();
-        let right = CiscoOpenh264Binary { file_name: "openh264.dll", sha256: SAMPLE_SHA256 };
-        // 확장자가 아니라 내용으로 가른다 — 이름을 뒤바꿔 둔다
-        let bz2 = dir.join("looks-unpacked.dll");
-        std::fs::write(&bz2, SAMPLE_BZ2).unwrap();
-        let unpacked = dir.join("looks-compressed.bz2");
-        std::fs::write(&unpacked, b"not really openh264").unwrap();
-        for source in [&bz2, &unpacked] {
-            let path = dir.join("out").join("openh264.dll");
-            install_cisco_openh264_from_file(source, right, &path, 1024, 1024).unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), b"not really openh264", "{}", source.display());
-            assert!(!path.with_extension("part").exists());
-            std::fs::remove_dir_all(dir.join("out")).unwrap();
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn importing_the_wrong_file_writes_nothing_and_names_the_file_this_pc_needs() {
-        let dir = scratch_dir("import-refused");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("out").join("openh264-2.7.0-win64.dll");
-        let source = dir.join("libopenh264-2.7.0-linux64.8.so.bz2");
-        std::fs::write(&source, SAMPLE_BZ2).unwrap();
-        let wrong = CiscoOpenh264Binary { file_name: "openh264-2.7.0-win64.dll", sha256: "00" };
-        let error = install_cisco_openh264_from_file(&source, wrong, &path, 1024, 1024).unwrap_err();
-        assert!(error.contains("openh264-2.7.0-win64.dll.bz2") && error.contains(SAMPLE_SHA256), "{error}");
-        assert!(error.contains(&source.display().to_string()), "{error}");
-
-        let right = CiscoOpenh264Binary { file_name: "openh264-2.7.0-win64.dll", sha256: SAMPLE_SHA256 };
-        // 압축본 57바이트 > 상한 56 · 푼 라이브러리 19바이트 > 상한 18 — 해시가 맞아도 거절한다
-        let error = install_cisco_openh264_from_file(&source, right, &path, 56, 1024).unwrap_err();
-        assert!(error.contains("56"), "{error}");
-        let raw = dir.join("raw.dll");
-        std::fs::write(&raw, b"not really openh264").unwrap();
-        let error = install_cisco_openh264_from_file(&raw, right, &path, 1024, 18).unwrap_err();
-        assert!(error.contains("18"), "{error}");
-        // 압축은 상한 안이지만 풀면 넘는다
-        assert!(install_cisco_openh264_from_file(&source, right, &path, 1024, 18).is_err());
-
-        let missing = dir.join("missing.bz2");
-        let error = install_cisco_openh264_from_file(&missing, right, &path, 1024, 1024).unwrap_err();
-        assert!(error.contains(&missing.display().to_string()), "{error}");
-        let error = install_cisco_openh264_from_file(&dir, right, &path, 1024, 1024).unwrap_err();
-        assert!(error.contains(&dir.display().to_string()), "{error}");
-        assert!(!dir.join("out").exists(), "a refused import created files");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 실제 Cisco 파일로: `cisco_openh264_fetch_for_development` 가 받아 둔 푼 라이브러리를 가져오면 해시가 맞아 놓인다.
-    /// `cargo test --manifest-path src-tauri/Cargo.toml --lib importing_the_real_cisco_library -- --ignored`
-    #[test]
-    #[ignore = "needs src-tauri/target/gpv-openh264/<Cisco file> from cisco_openh264_fetch_for_development"]
-    fn importing_the_real_cisco_library() {
-        let binary = cisco_openh264_binary_for_this_build().expect("Cisco publishes no OpenH264 binary for this target");
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("gpv-openh264").join(binary.file_name);
-        let dir = scratch_dir("import-real");
-        let path = dir.join(binary.file_name);
-        install_cisco_openh264_from_file(&source, binary, &path, CISCO_OPENH264_MAX_COMPRESSED_BYTES as u64, CISCO_OPENH264_MAX_UNPACKED_BYTES).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&source).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

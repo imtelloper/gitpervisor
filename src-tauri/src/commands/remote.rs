@@ -40,7 +40,8 @@ use crate::remote_host_link::{
 };
 use crate::remote_viewer_link::{
     is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, remember_viewer_files_app, restore_viewer_tab_owner, viewer_files_host_name,
-    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
+    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_net_send_video_mode, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerConnectVideo, RemoteViewerTab, RemoteViewerTarget,
+    RemoteViewerWindowEvent,
 };
 use crate::state::AppState;
 use crate::WebviewEnv;
@@ -376,9 +377,20 @@ pub fn remote_viewer_window_attach(webview: tauri::Webview, on_event: Channel<Re
 /// 그 창이 탭의 주인이어야 하고, 역압과 접속 뒤 정리가 그 창 몫의 Channel 큐를 본다.
 /// `handover` = 로그온 화면 세션의 인계 뒤 다시 거는 접속(뷰어 net 이 다이얼을 짧게 끊어 다시 건다) — 없으면 일반 접속이다.
 /// `video_cursor` = 영상에 커서를 그리기를 바라는가(원격 도입 설계서 §10-P — 창의 커서 선택이 "원격 모양"이면 false). 없으면 그린다.
+/// `screen_codec` = 창의 화면 코덱 디코더(WASM)가 떴다 — 뷰어 net 이 호스트에 알린다. `video_mode` = 이 탭의 [동영상 모드](H.264 로 받는다).
+/// 둘 다 없으면 false(지금까지의 H.264 접속)다.
 #[tauri::command(async)]
-pub fn remote_viewer_connect(webview: tauri::Webview, session_id: u64, on_message: Channel<Response>, handover: Option<bool>, video_cursor: Option<bool>) -> Result<(), IpcError> {
-    viewer_net_connect(webview, session_id, on_message, handover == Some(true), video_cursor == Some(false))
+pub fn remote_viewer_connect(
+    webview: tauri::Webview,
+    session_id: u64,
+    on_message: Channel<Response>,
+    handover: Option<bool>,
+    video_cursor: Option<bool>,
+    screen_codec: Option<bool>,
+    video_mode: Option<bool>,
+) -> Result<(), IpcError> {
+    let video = RemoteViewerConnectVideo { hide_video_cursor: video_cursor == Some(false), screen_codec: screen_codec == Some(true), video_mode: video_mode == Some(true) };
+    viewer_net_connect(webview, session_id, on_message, handover == Some(true), video)
 }
 
 /// 상대 PC 로 보낼 내 입력 묶음. 창이 이미 걸렀지만 개수·모양을 다시 거른다 — 그 창의 스크립트는 믿지 않는다.
@@ -498,6 +510,25 @@ pub fn remote_viewer_set_display_mode(webview: tauri::Webview, session_id: u64, 
 #[tauri::command(async)]
 pub fn remote_viewer_video_cursor(webview: tauri::Webview, session_id: u64, on: bool) -> Result<(), IpcError> {
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::VideoCursor { on })
+}
+
+/// 화면 코덱 실행의 다음 장을 청한다 — `drawn` = 그 실행에서 그렸거나 버린 장 수, `up_to` = 모두 합쳐 이만큼까지 받겠다. 둘 다 누계다.
+/// `viewer_ms` = 마지막으로 끝낸 장이 창에 닿아 그려지기까지. 지난 실행 · H.264 실행의 것은 호스트가 버리고, 넘긴 장에 맞춰 자른다.
+#[tauri::command(async)]
+pub fn remote_viewer_screen_request(webview: tauri::Webview, session_id: u64, run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::ScreenRequest { run_id, drawn, up_to, viewer_ms })
+}
+
+/// 화면 코덱 실행의 화면을 처음부터 다시 청한다(디코더가 어긋났다 · [새로 고침]). 호스트는 1초에 한 번만 따른다.
+#[tauri::command(async)]
+pub fn remote_viewer_screen_reset(webview: tauri::Webview, session_id: u64, run_id: u32) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::ScreenReset { run_id })
+}
+
+/// 이 탭의 [동영상 모드] — `on` 이면 호스트가 H.264 로, 아니면 화면 코덱으로 다시 띄운다(화면 코덱을 알린 접속만 바뀐다). 보기 전용 세션도 된다.
+#[tauri::command(async)]
+pub fn remote_viewer_video_mode(webview: tauri::Webview, session_id: u64, on: bool) -> Result<(), IpcError> {
+    viewer_net_send_video_mode(webview.label(), session_id, on)
 }
 
 /// 그 탭의 접속만 끊는다(탭은 남는다 — 끊김 화면 · 다시 접속). 접속이 없어도 성공이다. 돌아온 시점에는 뷰어 net 이 사라져 있다 —
@@ -678,13 +709,6 @@ pub fn remote_openh264_status(app: AppHandle) -> Result<crate::remote_openh264_c
 #[tauri::command(async)]
 pub async fn remote_openh264_fetch(app: AppHandle) -> Result<crate::remote_openh264_codec::RemoteOpenh264Status, IpcError> {
     crate::remote_openh264_codec::fetch_cisco_openh264(&app).await?;
-    crate::remote_openh264_codec::cisco_openh264_status(&app)
-}
-
-/// [파일에서 가져오기] — 인터넷이 안 되는 PC 용. 사용자가 다른 PC 에서 Cisco 서버의 파일을 받아 옮겨 온 것을 검증해 놓는다.
-#[tauri::command(async)]
-pub async fn remote_openh264_import(app: AppHandle, path: PathBuf) -> Result<crate::remote_openh264_codec::RemoteOpenh264Status, IpcError> {
-    crate::remote_openh264_codec::import_cisco_openh264(&app, &path).await?;
     crate::remote_openh264_codec::cisco_openh264_status(&app)
 }
 
@@ -906,11 +930,11 @@ mod tests {
     fn viewer_window_types_keep_the_json_shape_of_the_ipc_ts_types() {
         let bootstrap = RemoteViewerBootstrap { ui_language: "ko".into(), theme: "darcula".into(), max_width: 3840, max_height: 2160 };
         assert_eq!(serde_json::to_string(&bootstrap).unwrap(), r#"{"uiLanguage":"ko","theme":"darcula","maxWidth":3840,"maxHeight":2160}"#);
-        let tab = RemoteViewerTab { session_id: 7, host_name: "office".into(), want: RemotePermission::Control };
-        assert_eq!(serde_json::to_string(&tab).unwrap(), r#"{"sessionId":7,"hostName":"office","want":"control"}"#);
+        let tab = RemoteViewerTab { session_id: 7, host_name: "office".into(), want: RemotePermission::Control, video_mode: true };
+        assert_eq!(serde_json::to_string(&tab).unwrap(), r#"{"sessionId":7,"hostName":"office","want":"control","videoMode":true}"#);
         assert_eq!(
             serde_json::to_string(&RemoteViewerWindowEvent::FocusTab { tab }).unwrap(),
-            r#"{"type":"focusTab","tab":{"sessionId":7,"hostName":"office","want":"control"}}"#
+            r#"{"type":"focusTab","tab":{"sessionId":7,"hostName":"office","want":"control","videoMode":true}}"#
         );
         assert_eq!(
             serde_json::to_string(&RemoteViewerWindowEvent::ClipboardTooLarge { session_id: 7, bytes: 200_000 }).unwrap(),

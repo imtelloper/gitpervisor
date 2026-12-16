@@ -16,9 +16,9 @@ const FAKE_CAPTURE_FPS: u32 = 30;
 #[cfg(feature = "fake-agent")]
 const FAKE_CAPTURE_MAX_KBPS: u32 = 4_000;
 
-/// 그림을 종횡비대로 min(기본 상자, 뷰어 상자) 안으로 줄이고 짝수로 내린다. 상자보다 작으면 짝수로만 내린다.
-/// 넘는 스트림은 뷰어 net 이 끊는다(§6.5) — 기본 상자는 세로로 세운 4K 처럼 뷰어가 기본값을 실은 경우의 상한이다.
-fn fit_inside_viewer_box(width: u64, height: u64, viewer_box: ViewerCaptureBox) -> (u32, u32) {
+/// 그림을 종횡비대로 min(기본 상자, 뷰어 상자) 안으로 줄인다. 넘는 스트림은 뷰어 net 이 끊는다(§6.5) — 기본 상자는 세로로 세운 4K 처럼
+/// 뷰어가 기본값을 실은 경우의 상한이다.
+fn shrink_inside_viewer_box(width: u64, height: u64, viewer_box: ViewerCaptureBox) -> (u64, u64) {
     use gpv_remote_core::wire::{VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
     let max_width = u64::from(viewer_box.max_width.min(VIEWER_MAX_WIDTH_DEFAULT));
     let max_height = u64::from(viewer_box.max_height.min(VIEWER_MAX_HEIGHT_DEFAULT));
@@ -29,9 +29,50 @@ fn fit_inside_viewer_box(width: u64, height: u64, viewer_box: ViewerCaptureBox) 
     if height > max_height {
         (width, height) = (width * max_height / height, max_height);
     }
+    (width, height)
+}
+
+/// `shrink_inside_viewer_box` 뒤 짝수로 내린다(H.264 후보). 상자보다 작으면 짝수로만 내린다.
+fn fit_inside_viewer_box(width: u64, height: u64, viewer_box: ViewerCaptureBox) -> (u32, u32) {
+    let (width, height) = shrink_inside_viewer_box(width, height, viewer_box);
     // 4:2:0 은 홀수 크기를 담지 못한다.
     let even = |side: u64| (side & !1).max(2) as u32;
     (even(width), even(height))
+}
+
+/// gsc 후보의 fps 상한 [가정] — 실제로 나가는 장은 뷰어의 요청이 정한다(`screen_codec_capture`).
+const SCREEN_CODEC_CAPTURE_FPS: u32 = 60;
+/// gsc 는 비트레이트를 쓰지 않는다(눈금은 밀림으로 정한다). `--max-kbps` 가 빠지면 파서가 거절하므로 단 0 의 값을 싣는다.
+const SCREEN_CODEC_CAPTURE_MAX_KBPS: u32 = 8_000;
+
+/// 자체 화면 코덱(gsc1) 후보: 품질 단과 상관없이 화면 크기 그대로(뷰어 상자보다 크면 그 안으로만 — 짝수로 내리지 않는다). 글자가 흐려지지
+/// 않게 크기는 줄이지 않고 화질 눈금으로만 맞춘다(설계서 §5.2 · 계약 §3). H.264 후보 앞에 둔다 — 실패하면 감독 루프가 그 뒤로 내려간다.
+pub(crate) fn screen_codec_capture_child_spec(
+    source: crate::native_capture::NativeCaptureSource,
+    display_width: u32,
+    display_height: u32,
+    viewer_box: ViewerCaptureBox,
+) -> crate::capture_supervisor::CaptureChildSpec {
+    use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder};
+    let (width, height) = shrink_inside_viewer_box(u64::from(display_width), u64::from(display_height), viewer_box);
+    let edge = |side: u64| side.clamp(1, u64::from(gpv_screen_codec::SCREEN_EDGE_MAX)) as u32;
+    let encoder = NativeCaptureEncoder::ScreenCodec;
+    let args = NativeCaptureArgs {
+        source,
+        encoder,
+        width: edge(width),
+        height: edge(height),
+        fps: SCREEN_CODEC_CAPTURE_FPS,
+        max_kbps: SCREEN_CODEC_CAPTURE_MAX_KBPS,
+        source_fd: None,
+        no_cursor: false,
+    };
+    crate::capture_supervisor::CaptureChildSpec {
+        encoder_name: encoder.name(),
+        args: args.to_child_args(),
+        #[cfg(target_os = "linux")]
+        source_fd: None,
+    }
 }
 
 /// 화면을 잡지 않는 시험 무늬 → OpenH264(가짜 모드). 띄우는 것은 다른 후보처럼 도우미 자신이다.
@@ -47,6 +88,12 @@ pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::ca
         #[cfg(target_os = "linux")]
         source_fd: None,
     }
+}
+
+/// 가짜 모드의 gsc 후보 — 시험 무늬를 gsc 로.
+#[cfg(feature = "fake-agent")]
+pub(crate) fn fake_screen_codec_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
+    screen_codec_capture_child_spec(crate::native_capture::NativeCaptureSource::TestPattern, FAKE_CAPTURE_WIDTH, FAKE_CAPTURE_HEIGHT, viewer_box)
 }
 
 /// 품질 사다리의 단 하나가 캡쳐 인자에 싣는 것(§6.7 의 표 — 값은 아직 [가정]이다).
@@ -298,6 +345,23 @@ mod fake_tests {
         assert_eq!(size_in(7680, 4320), "1280x720");
         // 0 을 실은 상자도 나눗셈 없이 가장 작은 짝수 그림이 된다
         assert_eq!(size_in(0, 0), "2x2");
+    }
+
+    #[test]
+    fn the_screen_codec_candidate_keeps_the_screen_size_without_evening_it() {
+        use crate::native_capture::NativeCaptureSource;
+        let line = |width, height, max_width, max_height| {
+            let spec = screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, width, height, ViewerCaptureBox { max_width, max_height });
+            assert_eq!(spec.encoder_name, "gsc");
+            spec.args.join(" ")
+        };
+        assert_eq!(line(1366, 767, 3840, 2160), "--capture --source dxgi:0:1 --encoder gsc --size 1366x767 --fps 60 --max-kbps 8000");
+        // 뷰어 상자 · 기본 상자보다 크면 그 안으로만 — 짝수로 내리지 않는다
+        assert_eq!(line(3840, 2160, 1921, 1081), "--capture --source dxgi:0:1 --encoder gsc --size 1921x1080 --fps 60 --max-kbps 8000");
+        assert_eq!(line(5120, 2880, 7680, 4320), "--capture --source dxgi:0:1 --encoder gsc --size 3840x2160 --fps 60 --max-kbps 8000");
+        // 0 을 실은 상자도 1 화소는 남는다(코덱이 0 을 거절한다)
+        assert_eq!(line(1920, 1080, 0, 0), "--capture --source dxgi:0:1 --encoder gsc --size 1x1 --fps 60 --max-kbps 8000");
+        assert_eq!(fake_screen_codec_capture_child_spec(ViewerCaptureBox { max_width: 3840, max_height: 2160 }).args.join(" "), "--capture --source test-pattern --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000");
     }
 }
 

@@ -15,7 +15,7 @@ use gpv_remote_core::peer_text::sanitize_peer_text;
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
     clipboard_text_is_sendable, retain_injectable_input_events, RemoteConnectionPath, RemoteDeniedReason, RemoteInputEvent, RemotePermission, RemoteSessionEndReason,
-    ViewerToHostMessage, APPROVAL_TIMEOUT_MS, INPUT_EVENTS_PER_SECOND_MAX,
+    ViewerToHostMessage, APPROVAL_TIMEOUT_MS, INPUT_EVENTS_PER_SECOND_MAX, SCREEN_FRAMES_IN_FLIGHT_MAX,
 };
 
 use gpv_remote_core::host_config_file::{HostConfigFile, HostPeerRecord};
@@ -488,6 +488,12 @@ pub enum HostViewerMessageAction {
     SetDisplayMode { display_id: u32, width: u32, height: u32 },
     /// 뷰어가 바꾼 커서 선택(원격 도입 설계서 §10-P) — 제어 세션의 것. `on` = 영상에 커서를 그린다.
     VideoCursor { on: bool },
+    /// 자체 화면 코덱 실행의 다음 장 요청 — 지금 실행의 것인지 · 몇 장까지 넘길지는 세션 루프가 `host_screen_request_to_forward` 로 본다.
+    ScreenRequest { run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32 },
+    /// 자체 화면 코덱 실행의 초기화 장 요청 — 간격은 세션 루프가 `HostScreenResetGate` 로 본다.
+    ScreenReset { run_id: u32 },
+    /// 뷰어의 [동영상 모드] — `on` 이면 H.264 로 보낸다.
+    VideoMode { on: bool },
 }
 
 /// 뷰어의 해상도 바꾸기를 따르는 최소 간격 — 모니터가 깜빡이며 모드를 오가는 것을 뷰어가 폭주시키지 못하게.
@@ -554,6 +560,56 @@ impl HostCaptureRestartGate {
     }
 }
 
+/// 자체 화면 코덱 실행의 `ScreenReset` 을 따르는 최소 간격. 초기화 장은 화면 전체라 뷰어가 연달아 보내면 그만큼이 그대로 대역이 된다.
+pub const HOST_SCREEN_RESET_MIN_INTERVAL_MS: u64 = 1_000;
+
+/// `ScreenReset` 을 `HOST_SCREEN_RESET_MIN_INTERVAL_MS` 에 한 번으로 줄인다. 간격 안에 온 것은 버리지 않고 간격이 찬 뒤 한 번 따른다 —
+/// 버리면 디코더 복구가 [새로 고침]과 겹쳤을 때 뷰어가 초기화 장을 영영 받지 못하고 모든 장을 버리며 멈춘다.
+#[derive(Debug, Default)]
+pub struct HostScreenResetGate {
+    wanted: bool,
+    last_ms: Option<u64>,
+}
+
+impl HostScreenResetGate {
+    pub fn want(&mut self) {
+        self.wanted = true;
+    }
+
+    /// 새 실행 — 첫 장이 이미 초기화 장이다.
+    pub fn cancel(&mut self) {
+        self.wanted = false;
+    }
+
+    fn due_at(&self) -> Option<u64> {
+        self.wanted.then(|| self.last_ms.map_or(0, |last| last + HOST_SCREEN_RESET_MIN_INTERVAL_MS))
+    }
+
+    /// true 면 지금 도우미에 `ScreenReset` 을 보낸다.
+    pub fn take_due(&mut self, now_ms: u64) -> bool {
+        let due = self.due_at().is_some_and(|at| now_ms >= at);
+        if due {
+            self.wanted = false;
+            self.last_ms = Some(now_ms);
+        }
+        due
+    }
+
+    /// 밀린 요청이 있으면 그것을 따를 때까지 남은 시간.
+    pub fn wait_ms(&self, now_ms: u64) -> Option<u64> {
+        self.due_at().map(|at| at.saturating_sub(now_ms))
+    }
+}
+
+/// 뷰어의 `ScreenRequest` 를 도우미에 넘길 값(계약 §1-3). `last` = 이 실행에서 마지막으로 넘긴 `(drawn, up_to)`, `forwarded` = 이 실행에서
+/// 뷰어로 넘긴 장 수. 뷰어는 믿지 않는다: 넘긴 것보다 많이 그렸다고 하지 못하고, 걸린 장은 `SCREEN_FRAMES_IN_FLIGHT_MAX` 를 넘지 못한다.
+/// 두 값은 줄어들지 않는다(늦게 온 옛 요청 · 창이 줄어든 요청은 지난 값을 남긴다). None = 넘길 것이 없다(바뀐 것이 없다).
+pub fn host_screen_request_to_forward(last: (u32, u32), forwarded: u32, drawn: u32, up_to: u32) -> Option<(u32, u32)> {
+    let drawn = drawn.min(forwarded).max(last.0);
+    let up_to = up_to.min(forwarded.saturating_add(SCREEN_FRAMES_IN_FLIGHT_MAX)).max(last.1);
+    ((drawn, up_to) != last).then_some((drawn, up_to))
+}
+
 /// 뷰어가 제어 스트림으로 보낸 메시지 하나를 어떻게 다룰지. 승인 전이든 세션 중이든 이 함수를 지난다.
 pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMessage, input_rate: &mut HostInputRateWindow, now_ms: u64) -> HostViewerMessageAction {
     let in_session = matches!(stage, HostConnectionStage::InSession { .. });
@@ -595,6 +651,10 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
         ViewerToHostMessage::SetDisplayMode { display_id, width, height } if may_control => HostViewerMessageAction::SetDisplayMode { display_id, width, height },
         // 보기 전용 세션(낮춘 세션 포함)은 뷰어 포인터를 쓰지 않으니 영상의 커서가 유일한 커서다 — 숨기지 못한다
         ViewerToHostMessage::VideoCursor { on } if may_control => HostViewerMessageAction::VideoCursor { on },
+        // 자체 화면 코덱 · 동영상 모드는 무엇을 어떻게 볼지다 — 보기 전용 세션도 따른다
+        ViewerToHostMessage::ScreenRequest { run_id, drawn, up_to, viewer_ms } if in_session => HostViewerMessageAction::ScreenRequest { run_id, drawn, up_to, viewer_ms },
+        ViewerToHostMessage::ScreenReset { run_id } if in_session => HostViewerMessageAction::ScreenReset { run_id },
+        ViewerToHostMessage::VideoMode { on } if in_session => HostViewerMessageAction::VideoMode { on },
         // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 보기 전용 세션의 잠그기 · 모르는 type
         _ => HostViewerMessageAction::Ignore,
     }
@@ -1341,6 +1401,55 @@ mod tests {
         assert!(host_session_draws_video_cursor(RemotePermission::Control, false));
         assert!(host_session_draws_video_cursor(RemotePermission::View, true), "a view-only session always draws the cursor");
         assert!(host_session_draws_video_cursor(RemotePermission::View, false));
+    }
+
+    #[test]
+    fn screen_codec_messages_reach_any_session_but_not_one_awaiting_approval() {
+        let mut rate = HostInputRateWindow::default();
+        let messages = [
+            (ViewerToHostMessage::ScreenRequest { run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }, HostViewerMessageAction::ScreenRequest { run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }),
+            (ViewerToHostMessage::ScreenReset { run_id: 2 }, HostViewerMessageAction::ScreenReset { run_id: 2 }),
+            (ViewerToHostMessage::VideoMode { on: true }, HostViewerMessageAction::VideoMode { on: true }),
+        ];
+        for (message, action) in messages {
+            for permission in [RemotePermission::Control, RemotePermission::View] {
+                assert_eq!(route_viewer_message(HostConnectionStage::InSession { permission }, message.clone(), &mut rate, T0), action, "{permission:?}");
+            }
+            assert_eq!(route_viewer_message(HostConnectionStage::AwaitingApproval, message, &mut rate, T0), HostViewerMessageAction::Ignore);
+        }
+    }
+
+    #[test]
+    fn screen_requests_are_clipped_to_what_was_sent_and_never_move_back() {
+        let request = host_screen_request_to_forward;
+        // 넘긴 것은 3장 — 10장을 그렸다고 해도 3, 100장까지 청해도 3 + 8
+        assert_eq!(request((0, 0), 3, 10, 100), Some((3, 3 + SCREEN_FRAMES_IN_FLIGHT_MAX)));
+        // 늦게 온 옛 요청 · 같은 요청은 넘기지 않는다
+        assert_eq!(request((3, 11), 3, 1, 4), None);
+        assert_eq!(request((3, 11), 3, 3, 11), None);
+        // 그린 수만 늘고 창이 줄었다 — 그린 수는 넘기고 청한 끝은 지난 값을 남긴다
+        assert_eq!(request((3, 11), 6, 5, 7), Some((5, 11)));
+        // 넘긴 장이 늘면 그만큼 더 청할 수 있다
+        assert_eq!(request((5, 11), 6, 6, u32::MAX), Some((6, 6 + SCREEN_FRAMES_IN_FLIGHT_MAX)));
+        assert_eq!(request((0, 0), u32::MAX, u32::MAX, u32::MAX), Some((u32::MAX, u32::MAX)));
+    }
+
+    #[test]
+    fn screen_resets_are_followed_once_per_interval_and_a_late_one_is_not_lost() {
+        let mut gate = HostScreenResetGate::default();
+        assert!(!gate.take_due(T0) && gate.wait_ms(T0).is_none(), "청하지 않은 초기화는 없다");
+        (0..10).for_each(|_| gate.want());
+        assert_eq!(gate.wait_ms(T0), Some(0));
+        assert!(gate.take_due(T0));
+        assert!(!gate.take_due(T0), "요청 열 개가 초기화 하나다");
+        gate.want();
+        assert_eq!(gate.wait_ms(T0 + 400), Some(HOST_SCREEN_RESET_MIN_INTERVAL_MS - 400));
+        assert!(!gate.take_due(T0 + HOST_SCREEN_RESET_MIN_INTERVAL_MS - 1));
+        assert!(gate.take_due(T0 + HOST_SCREEN_RESET_MIN_INTERVAL_MS));
+        // 새 실행은 초기화 장으로 시작한다 — 밀린 요청을 거둔다
+        gate.want();
+        gate.cancel();
+        assert!(!gate.take_due(T0 + 10 * HOST_SCREEN_RESET_MIN_INTERVAL_MS) && gate.wait_ms(T0).is_none());
     }
 
     #[test]

@@ -1,0 +1,95 @@
+// 뷰어 창이 싣는 화면 코덱 WASM(scripts/build-screen-codec-wasm.mjs 가 굽는다 — test:unit 의 pretest 가 먼저 부른다)을 node 에 올려
+// C ABI 가 Worker(src/lib/screen-codec.worker.ts)가 기대하는 모양인지와 망에서 온 엉뚱한 바이트를 오류로 돌려주는지만 본다.
+// 장의 바이트 모양은 코덱이 바뀌면 같이 바뀌므로 고정 파일로 묶지 않는다 — 왕복 · 벡터 시험은 크레이트의 cargo test 몫이다.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+const WASM_DIR = new URL("../../src/lib/screen-codec-wasm/", import.meta.url);
+const ABI = [
+  "gsc_bytes_alloc",
+  "gsc_bytes_free",
+  "gsc_decoder_open",
+  "gsc_decoder_close",
+  "gsc_decode",
+  "gsc_width",
+  "gsc_height",
+  "gsc_rects_pointer",
+  "gsc_rects_count",
+  "gsc_rgba_pointer",
+  "gsc_rgba_len",
+  "gsc_error_pointer",
+  "gsc_error_len",
+];
+
+type ScreenCodecWasm = Record<string, (...args: number[]) => number> & { memory: WebAssembly.Memory };
+
+async function loadScreenCodecWasm(file: string): Promise<ScreenCodecWasm> {
+  const bytes = readFileSync(new URL(file, WASM_DIR));
+  assert.ok(WebAssembly.validate(bytes), `${file} does not validate`);
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  return instance.exports as unknown as ScreenCodecWasm;
+}
+
+function withBytes<T>(wasm: ScreenCodecWasm, bytes: Uint8Array, use: (pointer: number, len: number) => T): T {
+  const pointer = wasm.gsc_bytes_alloc(bytes.length);
+  try {
+    new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
+    return use(pointer, bytes.length);
+  } finally {
+    wasm.gsc_bytes_free(pointer, bytes.length);
+  }
+}
+
+const openDecoder = (wasm: ScreenCodecWasm, header: Uint8Array) => withBytes(wasm, header, (p, n) => wasm.gsc_decoder_open(p, n));
+
+function errorText(wasm: ScreenCodecWasm, handle: number): string {
+  return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, wasm.gsc_error_pointer(handle), wasm.gsc_error_len(handle)));
+}
+
+/** `GSC1` + 폭 · 높이(u16 LE) — 스트림 머리의 고정부. 코덱 파라미터는 뒤에 붙는다(지금 판은 없다). */
+function screenHeaderFixedPart(width: number, height: number): Uint8Array {
+  const header = new Uint8Array(8);
+  header.set([0x47, 0x53, 0x43, 0x31]);
+  new DataView(header.buffer).setUint16(4, width, true);
+  new DataView(header.buffer).setUint16(6, height, true);
+  return header;
+}
+
+for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
+  test(`${file}: 외부에서 아무것도 들여오지 않고 Worker 가 부르는 함수를 전부 내놓는다`, () => {
+    const module = new WebAssembly.Module(readFileSync(new URL(file, WASM_DIR)));
+    assert.deepEqual(WebAssembly.Module.imports(module), []);
+    const exported = new Set(WebAssembly.Module.exports(module).map((e) => e.name));
+    for (const name of [...ABI, "memory"]) assert.ok(exported.has(name), `${file} does not export ${name}`);
+  });
+
+  test(`${file}: 깨진 스트림 머리로는 디코더가 열리지 않는다(0)`, async () => {
+    const wasm = await loadScreenCodecWasm(file);
+    assert.equal(openDecoder(wasm, new Uint8Array(0)), 0, "빈 머리");
+    assert.equal(openDecoder(wasm, new TextEncoder().encode("GSC1")), 0, "잘린 머리");
+    assert.equal(openDecoder(wasm, new TextEncoder().encode("XXXX\x10\x00\x10\x00")), 0, "다른 코덱");
+    assert.equal(openDecoder(wasm, screenHeaderFixedPart(0, 16)), 0, "폭 0");
+  });
+
+  test(`${file}: 빈 장은 오류(0)와 사유를 돌려준다`, async (t) => {
+    const wasm = await loadScreenCodecWasm(file);
+    const handle = openDecoder(wasm, screenHeaderFixedPart(16, 16));
+    if (handle === 0) {
+      // 코덱 파라미터가 생기면 고정부만으로는 열리지 않는다 — 그때는 인코더가 만든 머리가 있어야 이 시험을 할 수 있다.
+      t.skip("이 판의 스트림 머리는 고정부만으로 열리지 않는다 — 인코더가 만든 머리가 필요하다");
+      return;
+    }
+    try {
+      assert.equal(wasm.gsc_width(handle), 16);
+      assert.equal(wasm.gsc_height(handle), 16);
+      assert.equal(withBytes(wasm, new Uint8Array(0), (p, n) => wasm.gsc_decode(handle, p, n)), 0, "빈 장");
+      assert.notEqual(errorText(wasm, handle), "");
+      assert.equal(wasm.gsc_rects_count(handle), 0);
+      assert.equal(wasm.gsc_rgba_len(handle), 0);
+    } finally {
+      wasm.gsc_decoder_close(handle);
+    }
+  });
+}

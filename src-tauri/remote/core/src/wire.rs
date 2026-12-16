@@ -37,6 +37,12 @@ pub const HELLO_TIMEOUT_MS: u64 = 5_000;
 pub const PIN_ENTRY_TIMEOUT_MS: u64 = 60_000;
 pub const APPROVAL_TIMEOUT_MS: u64 = 60_000;
 pub const VIDEO_ACK_INTERVAL_MS: u64 = 500;
+/// 자체 화면 코덱 실행이 뷰어의 요청 없이 먼저 내는 장 수 — 나머지는 `ScreenRequest` 가 청한 만큼만 낸다(첫 화면이 왕복 한 번을 기다리지 않게).
+pub const SCREEN_FRAMES_WITHOUT_REQUEST: u32 = 2;
+/// 뷰어가 얼마를 청하든 "보냈는데 아직 안 그려진 장"은 이 수를 넘지 않는다.
+pub const SCREEN_FRAMES_IN_FLIGHT_MAX: u32 = 8;
+/// 영상 머리 `screen.streamHeader` 가 풀린 길이의 상한 — 넘으면 뷰어 net 이 끊는다(호스트 net 은 그런 실행을 보내지 않는다).
+pub const SCREEN_STREAM_HEADER_MAX_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -295,6 +301,13 @@ pub enum ViewerToHostMessage {
         /// 뷰어는 싣지 않는다 — false(그린다). false 면 싣지 않는다.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         hide_video_cursor: bool,
+        /// 뷰어가 풀 수 있는 자체 화면 코덱의 이름들(DOCS/remote-screen-codec-design.md). 호스트는 아는 것이 있으면 H.264 대신 그것으로
+        /// 보낸다. 이 필드 전의 뷰어는 싣지 않는다 — 비면 H.264 다.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        screen_codecs: Vec<String>,
+        /// 뷰어의 [동영상 모드]가 켜져 있다 — 자체 화면 코덱을 풀 수 있어도 H.264 로 보낸다. 세션 도중에는 `VideoMode` 로 바꾼다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        video_mode: bool,
     },
     Pin {
         pin: Redacted<String>,
@@ -345,6 +358,23 @@ pub enum ViewerToHostMessage {
     /// 세션 도중 커서 선택을 바꿨다(§10-P) — `on` = 영상에 커서를 그린다. 제어 세션에서만 받는다(보기 전용은 언제나 그린다). 이 메시지
     /// 전의 호스트는 `Unknown` 으로 버린다 — 지금처럼 그린다.
     VideoCursor {
+        on: bool,
+    },
+    /// 자체 화면 코덱 실행의 다음 장을 청한다 — `drawn` = 이 실행에서 지금까지 끝낸(그렸거나 버린) 장 수, `up_to` = 모두 합쳐 이만큼까지
+    /// 보내도 된다. 둘 다 실행 처음부터 센 누계라 한 건이 겹치거나 늦어도 어긋나지 않는다. H.264 실행 · 지난 실행에는 뜻이 없다.
+    /// `viewer_ms` = 마지막으로 끝낸 장이 뷰어 창에 닿은 뒤 그려지기까지 — 호스트가 밀림에서 빼 망의 몫만 보고 눈금을 정한다.
+    ScreenRequest {
+        run_id: u32,
+        drawn: u32,
+        up_to: u32,
+        viewer_ms: u32,
+    },
+    /// 자체 화면 코덱 실행의 화면을 처음부터 다시 청한다(디코더가 어긋났다 · 사용자의 [새로 고침]).
+    ScreenReset {
+        run_id: u32,
+    },
+    /// [동영상 모드] — `on` 이면 이 세션의 영상을 H.264 로, 아니면 자체 화면 코덱으로 다시 띄운다.
+    VideoMode {
         on: bool,
     },
     #[serde(other)]
@@ -482,8 +512,32 @@ pub struct RemoteVideoStreamHeader {
     /// 싣지 않고(false) 옛 뷰어는 모르는 필드로 버린다. false 면 이 필드 전과 JSON 이 같다.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub boost: bool,
-    /// FLV 첫 영상 태그에서 꺼낸 avcC 그대로(base64).
+    /// FLV 첫 영상 태그에서 꺼낸 avcC 그대로(base64). 자체 화면 코덱 실행이면 비어 있다(`screen` 이 대신한다).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub avcc: String,
+    /// 자체 화면 코덱 실행이면 있다 — `Hello.screen_codecs` 로 알린 뷰어에게만 간다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<RemoteScreenStreamConfig>,
+}
+
+/// 자체 화면 코덱 실행의 디코더를 만드는 것(DOCS/remote-screen-codec-design.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteScreenStreamConfig {
+    /// `gpv_screen_codec::SCREEN_CODEC_NAME`.
+    pub codec: String,
+    /// 코덱의 스트림 머리 그대로(base64).
+    pub stream_header: String,
+}
+
+impl RemoteScreenStreamConfig {
+    pub fn new(codec: &str, stream_header: &[u8]) -> Self {
+        Self { codec: codec.to_string(), stream_header: base64::engine::general_purpose::STANDARD.encode(stream_header) }
+    }
+
+    pub fn stream_header_bytes(&self) -> Result<Vec<u8>, RemoteWireError> {
+        base64::engine::general_purpose::STANDARD.decode(&self.stream_header).map_err(|_| RemoteWireError::InvalidScreenHeaderBase64)
+    }
 }
 
 impl RemoteVideoStreamHeader {
@@ -513,6 +567,7 @@ pub enum RemoteWireError {
     /// serde_json 의 메시지는 싣지 않는다 — 틀린 값(예: 숫자로 온 PIN)이 그 문구에 그대로 들어간다.
     InvalidJson { line: usize, column: usize },
     InvalidAvccBase64,
+    InvalidScreenHeaderBase64,
 }
 
 impl std::fmt::Display for RemoteWireError {
@@ -522,6 +577,7 @@ impl std::fmt::Display for RemoteWireError {
             Self::FrameTooShort { len } => write!(f, "remote wire frame of {len} bytes is too short"),
             Self::InvalidJson { line, column } => write!(f, "remote wire message is not valid JSON for its type (line {line}, column {column})"),
             Self::InvalidAvccBase64 => f.write_str("remote video stream header carries an avcC that is not valid base64"),
+            Self::InvalidScreenHeaderBase64 => f.write_str("remote video stream header carries a screen codec header that is not valid base64"),
         }
     }
 }
@@ -844,7 +900,7 @@ mod tests {
     #[test]
     fn the_video_cursor_choice_rides_the_hello_and_old_hosts_ignore_the_change() {
         // 숨김을 청한 Hello 만 싣는다 — 필드 없는 Hello(이 필드 전의 뷰어)는 그린다
-        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: true };
+        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: true, screen_codecs: Vec::new(), video_mode: false };
         let frame = encode_control_frame(&hello).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"control","maxWidth":1,"maxHeight":1,"wantFiles":true,"hideVideoCursor":true}"#);
         assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
@@ -900,7 +956,7 @@ mod tests {
     fn file_negotiation_fields_default_to_off_for_peers_that_predate_them() {
         // 파일 필드 전의 뷰어 · 호스트가 보낸 모양 그대로 — 둘 다 "파일 없음"으로 읽힌다
         let old_hello: ViewerToHostMessage = decode_control_frame_body(br#"{"type":"Hello","minor":0,"want":"control","maxWidth":3840,"maxHeight":2160}"#).unwrap();
-        assert_eq!(old_hello, ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: false, hide_video_cursor: false });
+        assert_eq!(old_hello, ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: false, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false });
         let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[]}"#).unwrap();
         assert!(matches!(old_ack, HostToViewerMessage::HelloAck { files: false, auto_approved: false, .. }));
         // 바로 접속 세션만 싣는다 — 실은 값은 그대로 돌아온다
@@ -908,7 +964,7 @@ mod tests {
         let frame = encode_control_frame(&auto).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[],"files":true,"autoApproved":true}"#);
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), auto);
-        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: false };
+        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false };
         let frame = encode_control_frame(&hello).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":true}"#);
         assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
@@ -942,6 +998,7 @@ mod tests {
             rung: 0,
             boost: false,
             avcc: RemoteVideoStreamHeader::encode_avcc(&[1, 0x64, 0, 0x0b]),
+            screen: None,
         };
         assert_eq!(header.avcc_bytes().unwrap(), vec![1, 0x64, 0, 0x0b]);
         // boost 는 켜졌을 때만 싣는다 — 꺼진 머리는 이 필드 전과 같은 JSON 이고, 이 필드 전의 호스트가 보낸 머리는 false 로 읽힌다
@@ -1028,5 +1085,48 @@ mod tests {
             assert_eq!(serde_json::from_str::<ViewerBeforeLogonScreen>(value).unwrap(), ViewerBeforeLogonScreen::Unknown, "{value}");
         }
         assert_eq!(serde_json::from_str::<ViewerBeforeLogonScreen>(r#""hostShutdown""#).unwrap(), ViewerBeforeLogonScreen::HostShutdown);
+    }
+
+    #[test]
+    fn screen_codec_fields_ride_only_when_set_and_old_hosts_drop_the_new_messages() {
+        // 알린 Hello 만 싣는다 — 빈 값은 이 필드 전의 Hello 와 바이트가 같다(위의 커서 시험이 그 바이트를 본다)
+        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: false, hide_video_cursor: false, screen_codecs: vec!["gsc1".into()], video_mode: true };
+        let frame = encode_control_frame(&hello).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":false,"screenCodecs":["gsc1"],"videoMode":true}"#);
+        assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
+        let plain = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: false, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false };
+        assert_eq!(&encode_control_frame(&plain).unwrap()[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":false}"#);
+
+        // 이 메시지들 전의 호스트(tag = "type" + Unknown 인 같은 모양)는 모르는 값으로 버린다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type")]
+        enum HostBeforeScreenCodec {
+            Pause,
+            #[serde(other)]
+            Unknown,
+        }
+        let messages = [
+            (ViewerToHostMessage::ScreenRequest { run_id: 3, drawn: 5, up_to: 9, viewer_ms: 14 }, &br#"{"type":"ScreenRequest","runId":3,"drawn":5,"upTo":9,"viewerMs":14}"#[..]),
+            (ViewerToHostMessage::ScreenReset { run_id: 3 }, br#"{"type":"ScreenReset","runId":3}"#),
+            (ViewerToHostMessage::VideoMode { on: true }, br#"{"type":"VideoMode","on":true}"#),
+        ];
+        for (message, expected) in messages {
+            let frame = encode_control_frame(&message).unwrap();
+            assert_eq!(&frame[4..], expected);
+            assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), message);
+            assert_eq!(decode_control_frame_body::<HostBeforeScreenCodec>(&frame[4..]).unwrap(), HostBeforeScreenCodec::Unknown);
+        }
+
+        // 화면 코덱 머리는 avcc 를 싣지 않는다 — H.264 머리(screen 없음)는 이 필드 전과 바이트가 같다
+        let h264 = RemoteVideoStreamHeader { run_id: 1, display_id: 0, width: 2, height: 2, fps: 60, rung: 0, boost: false, avcc: "AQ==".into(), screen: None };
+        assert_eq!(&encode_control_frame(&h264).unwrap()[4..], br#"{"runId":1,"displayId":0,"width":2,"height":2,"fps":60,"rung":0,"avcc":"AQ=="}"#);
+        let screen = RemoteVideoStreamHeader { avcc: String::new(), screen: Some(RemoteScreenStreamConfig::new("gsc1", b"GSC1")), ..h264 };
+        let frame = encode_control_frame(&screen).unwrap();
+        assert_eq!(&frame[4..], br#"{"runId":1,"displayId":0,"width":2,"height":2,"fps":60,"rung":0,"screen":{"codec":"gsc1","streamHeader":"R1NDMQ=="}}"#);
+        let decoded = decode_control_frame_body::<RemoteVideoStreamHeader>(&frame[4..]).unwrap();
+        assert_eq!(decoded.screen.as_ref().unwrap().stream_header_bytes().unwrap(), b"GSC1");
+        assert_eq!(decoded, screen);
+        let broken = RemoteScreenStreamConfig { codec: "gsc1".into(), stream_header: "not base64!".into() };
+        assert_eq!(broken.stream_header_bytes(), Err(RemoteWireError::InvalidScreenHeaderBase64));
     }
 }

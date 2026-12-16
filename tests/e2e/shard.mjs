@@ -101,7 +101,10 @@ const CARGO = ((p) => (existsSync(p) ? p : "cargo"))(
   join(homedir(), ".cargo", "bin", process.platform === "win32" ? "cargo.exe" : "cargo"),
 );
 const VITE_JS = join(REPO, "node_modules", "vite", "bin", "vite.js");
-const VITE_URL = "http://localhost:39090/";
+/** vite 포트 — 기본 39090(tauri.conf.json 의 devUrl). 다른 워크트리의 vite 가 39090 을 쥐고 있으면 그것을 "이미 실행 중"으로 집어
+ *  **남의 프런트엔드로** 회차가 돈다. 그때는 `GPV_E2E_VITE_PORT` 로 비켜 간다 — 이 포트로 vite 를 띄우고 exe 의 devUrl 도 바꿔 굽는다. */
+const VITE_PORT = Number(process.env.GPV_E2E_VITE_PORT || 39090);
+const VITE_URL = `http://localhost:${VITE_PORT}/`;
 /** 샤드별 CDP 포트. 29222(기본 dev 앱)·29223(다른 세션 관례)을 피해서 시작한다. */
 const PORT_BASE = 29230;
 const DEV_CONF = join(REPO, "src-tauri", "tauri.dev.conf.json");
@@ -328,13 +331,20 @@ function sweepStale() {
  *  (2026-09-17). 그래서 드라이버가 `TAURI_CONFIG` 를 주고 직접 빌드한다: tauri-build 가 이 환경변수를
  *  설정에 병합하고 바뀌면 다시 빌드한다(`tauri-build/src/lib.rs`). 최신이면 몇 초다.
  *  앱 쪽에도 같은 가드가 있다(`lib.rs` e2e_env_on_installed_identifier — 뜨자마자 exit 3). */
+/** exe 에 굽는 설정 — 포트를 비켜 간 회차만 devUrl 을 덮는다(늘 덮으면 설정 문자열이 바뀌어 평소 회차도 앱 크레이트를 다시 굽는다). */
+function devTauriConfig() {
+  const text = readFileSync(DEV_CONF, "utf8");
+  if (VITE_PORT === 39090) return text;
+  return JSON.stringify({ ...JSON.parse(text), build: { devUrl: `http://localhost:${VITE_PORT}` } });
+}
+
 function ensureDevBinary() {
   const t0 = Date.now();
   console.log(`디버그 바이너리 빌드(${DEV_IDENTIFIER})…`);
   // 피처는 회차와 무관하게 늘 켠다(dev:app 과 같다) — 회차마다 달라지면 그때마다 앱 크레이트를 다시 굽는다.
   const r = spawnSync(CARGO, ["build", "--features", "remote-dev-tools"], {
     cwd: join(REPO, "src-tauri"),
-    env: { ...process.env, TAURI_CONFIG: readFileSync(DEV_CONF, "utf8") },
+    env: { ...process.env, TAURI_CONFIG: devTauriConfig() },
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -439,6 +449,19 @@ function ensurePdfjsAssets() {
   });
   if (r.status !== 0) {
     console.error(`  pdf.js 자산 복사 실패(exit ${r.status}) — PDF 스위트가 깨집니다: ${(r.stderr || "").trim()}`);
+  }
+}
+
+/** 뷰어 창의 화면 코덱 WASM(`src/lib/screen-codec-wasm/`) — pdf.js 자산과 같은 이유로 predev 훅을 대신 부른다(vite 를 직접 띄우므로).
+ *  스크립트가 크레이트 소스보다 새것이면 건너뛴다. 없으면 74 의 원격 화면이 gsc1 로 그려지지 않는다. prod 모드는 빌드의 prebuild 가 굽는다. */
+function ensureScreenCodecWasm() {
+  const r = spawnSync(process.execPath, [join(REPO, "scripts", "build-screen-codec-wasm.mjs")], {
+    cwd: REPO,
+    env: { ...process.env, PATH: `${join(homedir(), ".cargo", "bin")}${delimiter}${process.env.PATH}` },
+    encoding: "utf8",
+  });
+  if (r.status !== 0) {
+    console.error(`  화면 코덱 WASM 빌드 실패(exit ${r.status}) — 원격 스위트(74)가 깨집니다: ${`${r.stdout || ""}${r.stderr || ""}`.trim().split("\n").slice(-4).join(" / ")}`);
   }
 }
 
@@ -562,6 +585,7 @@ async function main() {
 
   // prod 모드는 번들을 exe 가 품고 있다 — vite 도, public/pdfjs(빌드의 prebuild 가 채웠다)도 필요 없다.
   if (!PROD) ensurePdfjsAssets();
+  if (!PROD) ensureScreenCodecWasm();
 
   // ── vite: 이미 떠 있으면 그걸 쓰고, **우리가 안 띄웠으면 끝나도 안 끈다** ──
   if (PROD) {
@@ -570,8 +594,8 @@ async function main() {
     console.log("vite 이미 실행 중 — 그대로 씁니다(끝나도 안 끕니다)");
   } else {
     console.log("vite 기동 중…");
-    launch(process.execPath, [VITE_JS], {}, "vite");
-    if (!(await waitFor("vite(39090)", () => alive(VITE_URL), 60, 1000))) {
+    launch(process.execPath, [VITE_JS, "--port", String(VITE_PORT)], {}, "vite");
+    if (!(await waitFor(`vite(${VITE_PORT})`, () => alive(VITE_URL), 60, 1000))) {
       cleanup();
       process.exit(2);
     }

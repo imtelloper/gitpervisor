@@ -1,0 +1,1409 @@
+//! 변환층 커널: 정수 DCT 4x4 · 8x8 · 16x16, 부화소 보간, SAD.
+//!
+//! DCT 는 짝/홀 재귀 분해(W. Chen 외, 1977 의 나비 구조)이고 같은 정수 행렬 곱과 비트까지 같다(시험). 전부 i32 wrapping 이라 어떤 입력에도
+//! 패닉하지 않고 x86_64 · aarch64 · wasm32 가 같은 값을 낸다. SIMD 는 자동 벡터화에 맡긴다: x86_64 는 같은 본문을 AVX2 로 한 번 더 컴파일해
+//! 실행 중에 고르고(unsafe 는 그 두 곳뿐), wasm32 는 `-C target-feature=+simd128` 로 같은 본문이 벡터화된다.
+
+/// 정규 직교 DCT 기저 x 4096(세 크기 공통 눈금 — 두 번 곱한 뒤 2^24 로 나눈다).
+pub(crate) const DCT4: [[i32; 4]; 4] = [[2048, 2048, 2048, 2048], [2676, 1108, -1108, -2676], [2048, -2048, -2048, 2048], [1108, -2676, 2676, -1108]];
+
+pub(crate) const DCT8: [[i32; 8]; 8] = [
+    [1448, 1448, 1448, 1448, 1448, 1448, 1448, 1448],
+    [2009, 1703, 1138, 400, -400, -1138, -1703, -2009],
+    [1892, 784, -784, -1892, -1892, -784, 784, 1892],
+    [1703, -400, -2009, -1138, 1138, 2009, 400, -1703],
+    [1448, -1448, -1448, 1448, 1448, -1448, -1448, 1448],
+    [1138, -2009, 400, 1703, -1703, -400, 2009, -1138],
+    [784, -1892, 1892, -784, -784, 1892, -1892, 784],
+    [400, -1138, 1703, -2009, 2009, -1703, 1138, -400],
+];
+
+pub(crate) const DCT16: [[i32; 16]; 16] = [
+    [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024],
+    [1441, 1386, 1277, 1119, 919, 683, 420, 142, -142, -420, -683, -919, -1119, -1277, -1386, -1441],
+    [1420, 1204, 805, 283, -283, -805, -1204, -1420, -1420, -1204, -805, -283, 283, 805, 1204, 1420],
+    [1386, 919, 142, -683, -1277, -1441, -1119, -420, 420, 1119, 1441, 1277, 683, -142, -919, -1386],
+    [1338, 554, -554, -1338, -1338, -554, 554, 1338, 1338, 554, -554, -1338, -1338, -554, 554, 1338],
+    [1277, 142, -1119, -1386, -420, 919, 1441, 683, -683, -1441, -919, 420, 1386, 1119, -142, -1277],
+    [1204, -283, -1420, -805, 805, 1420, 283, -1204, -1204, 283, 1420, 805, -805, -1420, -283, 1204],
+    [1119, -683, -1386, 142, 1441, 420, -1277, -919, 919, 1277, -420, -1441, -142, 1386, 683, -1119],
+    [1024, -1024, -1024, 1024, 1024, -1024, -1024, 1024, 1024, -1024, -1024, 1024, 1024, -1024, -1024, 1024],
+    [919, -1277, -420, 1441, -142, -1386, 683, 1119, -1119, -683, 1386, 142, -1441, 420, 1277, -919],
+    [805, -1420, 283, 1204, -1204, -283, 1420, -805, -805, 1420, -283, -1204, 1204, 283, -1420, 805],
+    [683, -1441, 919, 420, -1386, 1119, 142, -1277, 1277, -142, -1119, 1386, -420, -919, 1441, -683],
+    [554, -1338, 1338, -554, -554, 1338, -1338, 554, 554, -1338, 1338, -554, -554, 1338, -1338, 554],
+    [420, -1119, 1441, -1277, 683, 142, -919, 1386, -1386, 919, -142, -683, 1277, -1441, 1119, -420],
+    [283, -805, 1204, -1420, 1420, -1204, 805, -283, -283, 805, -1204, 1420, -1420, 1204, -805, 283],
+    [142, -420, 683, -919, 1119, -1277, 1386, -1441, 1441, -1386, 1277, -1119, 919, -683, 420, -142],
+];
+
+type Square<const N: usize> = [[i32; N]; N];
+
+/// y[k][lane] = (Σ_i c[k][i]·x[i][lane] + rnd) >> sh. 홀수 행은 x[i] - x[s-1-i] 에, 짝수 행은 합에 재귀.
+#[inline(always)]
+fn forward_pass<const N: usize>(x: &Square<N>, c: &Square<N>, rnd: i32, sh: u32) -> Square<N> {
+    let mut y = [[0i32; N]; N];
+    let mut v = *x;
+    let (mut size, mut level) = (N, 0);
+    while size > 1 {
+        let half = size / 2;
+        let mut odd = [[0i32; N]; N];
+        for i in 0..half {
+            for j in 0..N {
+                odd[i][j] = v[i][j].wrapping_sub(v[size - 1 - i][j]);
+                v[i][j] = v[i][j].wrapping_add(v[size - 1 - i][j]);
+            }
+        }
+        for m in 0..half {
+            let k = (2 * m + 1) << level;
+            let mut acc = [0i32; N];
+            for i in 0..half {
+                let coefficient = c[k][i];
+                for j in 0..N {
+                    acc[j] = acc[j].wrapping_add(coefficient.wrapping_mul(odd[i][j]));
+                }
+            }
+            for j in 0..N {
+                y[k][j] = acc[j].wrapping_add(rnd) >> sh;
+            }
+        }
+        size = half;
+        level += 1;
+    }
+    for j in 0..N {
+        y[0][j] = c[0][0].wrapping_mul(v[0][j]).wrapping_add(rnd) >> sh;
+    }
+    y
+}
+
+/// x[i][lane] = (Σ_k c[k][i]·y[k][lane] + rnd) >> sh — `forward_pass` 의 전치.
+#[inline(always)]
+fn inverse_pass<const N: usize>(y: &Square<N>, c: &Square<N>, rnd: i32, sh: u32, used: usize) -> Square<N> {
+    let mut v = [[0i32; N]; N];
+    for j in 0..N {
+        v[0][j] = c[0][0].wrapping_mul(y[0][j]);
+    }
+    let mut size = 2;
+    let mut level = N.trailing_zeros() - 1;
+    while size <= N {
+        let half = size / 2;
+        let mut odd = [[0i32; N]; N];
+        for i in 0..half {
+            for m in 0..half {
+                let k = (2 * m + 1) << level;
+                if k >= used {
+                    break;
+                }
+                let coefficient = c[k][i];
+                for j in 0..N {
+                    odd[i][j] = odd[i][j].wrapping_add(coefficient.wrapping_mul(y[k][j]));
+                }
+            }
+        }
+        for i in 0..half {
+            for j in 0..N {
+                let even = v[i][j];
+                v[size - 1 - i][j] = even.wrapping_sub(odd[i][j]);
+                v[i][j] = even.wrapping_add(odd[i][j]);
+            }
+        }
+        size *= 2;
+        if level == 0 {
+            break;
+        }
+        level -= 1;
+    }
+    for row in v.iter_mut() {
+        for value in row.iter_mut() {
+            *value = value.wrapping_add(rnd) >> sh;
+        }
+    }
+    v
+}
+
+#[inline(always)]
+fn transpose<const N: usize>(a: &Square<N>) -> Square<N> {
+    let mut b = [[0i32; N]; N];
+    for i in 0..N {
+        for j in 0..N {
+            b[j][i] = a[i][j];
+        }
+    }
+    b
+}
+
+#[inline(always)]
+fn forward_dct_n<const N: usize>(x: &[i32], c: &Square<N>) -> [i32; 256] {
+    let mut block = [[0i32; N]; N];
+    for i in 0..N {
+        block[i].copy_from_slice(&x[i * N..i * N + N]);
+    }
+    let a = forward_pass(&block, c, 256, 9);
+    let y = transpose(&forward_pass(&transpose(&a), c, 1 << 14, 15));
+    let mut out = [0i32; 256];
+    for i in 0..N {
+        out[i * N..i * N + N].copy_from_slice(&y[i]);
+    }
+    out
+}
+
+#[inline(always)]
+fn inverse_dct_n<const N: usize>(y: &[i32], c: &Square<N>, (rows_used, columns_used): (usize, usize)) -> [i32; 256] {
+    let mut out = [0i32; 256];
+    let mut block = [[0i32; N]; N];
+    for i in 0..N {
+        block[i].copy_from_slice(&y[i * N..i * N + N]);
+    }
+    let a = inverse_pass(&block, c, 256, 9, rows_used);
+    let x = transpose(&inverse_pass(&transpose(&a), c, 1 << 14, 15, columns_used));
+    for i in 0..N {
+        out[i * N..i * N + N].copy_from_slice(&x[i]);
+    }
+    out
+}
+
+#[inline(always)]
+pub(crate) fn forward_dct_scalar(x: &[i32], n: usize) -> [i32; 256] {
+    match n {
+        4 => forward_dct_n(x, &DCT4),
+        8 => forward_dct_n(x, &DCT8),
+        _ => forward_dct_n(x, &DCT16),
+    }
+}
+
+#[inline(always)]
+#[cfg(test)]
+pub(crate) fn inverse_dct_scalar(y: &[i32], n: usize) -> [i32; 256] {
+    let used = (n, n);
+    match n {
+        4 => inverse_dct_n(y, &DCT4, used),
+        8 => inverse_dct_n(y, &DCT8, used),
+        _ => inverse_dct_n(y, &DCT16, used),
+    }
+}
+
+/// 0 아닌 계수가 든 (줄 수, 열 수) — 그 밖의 줄 · 열은 역DCT 의 곱이 모두 0 이라 건너뛴다(값은 그대로다).
+#[inline(always)]
+fn used_rows_and_columns(y: &[i32; 256], n: usize) -> (usize, usize) {
+    let mut columns = [0i32; 16];
+    let mut rows = 0;
+    for (r, row) in y[..n * n].chunks_exact(n).enumerate() {
+        let mut any = 0;
+        for (column, &v) in columns.iter_mut().zip(row) {
+            *column |= v;
+            any |= v;
+        }
+        if any != 0 {
+            rows = r + 1;
+        }
+    }
+    (rows, columns[..n].iter().rposition(|&v| v != 0).map_or(0, |c| c + 1))
+}
+
+/// AVX2 나비 DCT: 스칼라 나비와 같은 순서 · 같은 32비트 wrapping 연산을 8칸 묶음으로 한다(그래서 값이 비트까지 같다 — 시험).
+/// 행렬은 행마다 8칸 벡터 L 개(L = N / 8)로 들고, 두 번째 차원은 8x8 전치로 돌린다.
+#[cfg(target_arch = "x86_64")]
+mod dct_avx2 {
+    use super::Square;
+    use std::arch::x86_64::*;
+
+    type Rows<const N: usize, const L: usize> = [[__m256i; L]; N];
+
+    #[inline(always)]
+    unsafe fn round_shift(v: __m256i, rounding: __m256i, shift: __m128i) -> __m256i {
+        _mm256_sra_epi32(_mm256_add_epi32(v, rounding), shift)
+    }
+
+    #[inline(always)]
+    unsafe fn forward_pass<const N: usize, const L: usize>(x: &Rows<N, L>, c: &Square<N>, rounding: i32, shift: i32) -> Rows<N, L> {
+        let zero = _mm256_setzero_si256();
+        let (rounding, shift) = (_mm256_set1_epi32(rounding), _mm_cvtsi32_si128(shift));
+        let mut y = [[zero; L]; N];
+        let mut v = *x;
+        let (mut size, mut level) = (N, 0);
+        while size > 1 {
+            let half = size / 2;
+            let mut odd = [[zero; L]; N];
+            for i in 0..half {
+                for j in 0..L {
+                    odd[i][j] = _mm256_sub_epi32(v[i][j], v[size - 1 - i][j]);
+                    v[i][j] = _mm256_add_epi32(v[i][j], v[size - 1 - i][j]);
+                }
+            }
+            for m in 0..half {
+                let k = (2 * m + 1) << level;
+                let mut acc = [zero; L];
+                for i in 0..half {
+                    let coefficient = _mm256_set1_epi32(c[k][i]);
+                    for j in 0..L {
+                        acc[j] = _mm256_add_epi32(acc[j], _mm256_mullo_epi32(coefficient, odd[i][j]));
+                    }
+                }
+                for j in 0..L {
+                    y[k][j] = round_shift(acc[j], rounding, shift);
+                }
+            }
+            size = half;
+            level += 1;
+        }
+        let dc = _mm256_set1_epi32(c[0][0]);
+        for j in 0..L {
+            y[0][j] = round_shift(_mm256_mullo_epi32(dc, v[0][j]), rounding, shift);
+        }
+        y
+    }
+
+    #[inline(always)]
+    unsafe fn inverse_pass<const N: usize, const L: usize>(y: &Rows<N, L>, c: &Square<N>, rounding: i32, shift: i32, used: usize) -> Rows<N, L> {
+        let zero = _mm256_setzero_si256();
+        let (rounding, shift) = (_mm256_set1_epi32(rounding), _mm_cvtsi32_si128(shift));
+        let mut v = [[zero; L]; N];
+        let dc = _mm256_set1_epi32(c[0][0]);
+        for j in 0..L {
+            v[0][j] = _mm256_mullo_epi32(dc, y[0][j]);
+        }
+        let mut size = 2;
+        let mut level = N.trailing_zeros() - 1;
+        while size <= N {
+            let half = size / 2;
+            let mut odd = [[zero; L]; N];
+            for (i, odd) in odd.iter_mut().enumerate().take(half) {
+                for m in 0..half {
+                    let k = (2 * m + 1) << level;
+                    if k >= used {
+                        break;
+                    }
+                    let coefficient = _mm256_set1_epi32(c[k][i]);
+                    for j in 0..L {
+                        odd[j] = _mm256_add_epi32(odd[j], _mm256_mullo_epi32(coefficient, y[k][j]));
+                    }
+                }
+            }
+            for i in 0..half {
+                for j in 0..L {
+                    let even = v[i][j];
+                    v[size - 1 - i][j] = _mm256_sub_epi32(even, odd[i][j]);
+                    v[i][j] = _mm256_add_epi32(even, odd[i][j]);
+                }
+            }
+            size *= 2;
+            if level == 0 {
+                break;
+            }
+            level -= 1;
+        }
+        for row in v.iter_mut() {
+            for value in row.iter_mut() {
+                *value = round_shift(*value, rounding, shift);
+            }
+        }
+        v
+    }
+
+    #[inline(always)]
+    unsafe fn transpose8(r: [__m256i; 8]) -> [__m256i; 8] {
+        let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
+        let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
+        let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
+        let t3 = _mm256_unpackhi_epi32(r[2], r[3]);
+        let t4 = _mm256_unpacklo_epi32(r[4], r[5]);
+        let t5 = _mm256_unpackhi_epi32(r[4], r[5]);
+        let t6 = _mm256_unpacklo_epi32(r[6], r[7]);
+        let t7 = _mm256_unpackhi_epi32(r[6], r[7]);
+        let u0 = _mm256_unpacklo_epi64(t0, t2);
+        let u1 = _mm256_unpackhi_epi64(t0, t2);
+        let u2 = _mm256_unpacklo_epi64(t1, t3);
+        let u3 = _mm256_unpackhi_epi64(t1, t3);
+        let u4 = _mm256_unpacklo_epi64(t4, t6);
+        let u5 = _mm256_unpackhi_epi64(t4, t6);
+        let u6 = _mm256_unpacklo_epi64(t5, t7);
+        let u7 = _mm256_unpackhi_epi64(t5, t7);
+        [
+            _mm256_permute2x128_si256(u0, u4, 0x20),
+            _mm256_permute2x128_si256(u1, u5, 0x20),
+            _mm256_permute2x128_si256(u2, u6, 0x20),
+            _mm256_permute2x128_si256(u3, u7, 0x20),
+            _mm256_permute2x128_si256(u0, u4, 0x31),
+            _mm256_permute2x128_si256(u1, u5, 0x31),
+            _mm256_permute2x128_si256(u2, u6, 0x31),
+            _mm256_permute2x128_si256(u3, u7, 0x31),
+        ]
+    }
+
+    #[inline(always)]
+    unsafe fn transpose<const N: usize, const L: usize>(a: &Rows<N, L>) -> Rows<N, L> {
+        let mut b = [[_mm256_setzero_si256(); L]; N];
+        for rb in 0..L {
+            for cb in 0..L {
+                let block = transpose8(std::array::from_fn(|i| a[cb * 8 + i][rb]));
+                for (i, row) in block.into_iter().enumerate() {
+                    b[rb * 8 + i][cb] = row;
+                }
+            }
+        }
+        b
+    }
+
+    #[inline(always)]
+    unsafe fn load<const N: usize, const L: usize>(x: &[i32; 256]) -> Rows<N, L> {
+        let mut rows = [[_mm256_setzero_si256(); L]; N];
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                let chunk: &[i32; 8] = x[r * N + j * 8..r * N + j * 8 + 8].try_into().expect("inside the block");
+                *v = _mm256_loadu_si256(chunk.as_ptr() as *const __m256i);
+            }
+        }
+        rows
+    }
+
+    #[inline(always)]
+    unsafe fn store<const N: usize, const L: usize>(rows: &Rows<N, L>) -> [i32; 256] {
+        let mut out = [0i32; 256];
+        for (r, row) in rows.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                let chunk: &mut [i32; 8] = (&mut out[r * N + j * 8..r * N + j * 8 + 8]).try_into().expect("inside the block");
+                _mm256_storeu_si256(chunk.as_mut_ptr() as *mut __m256i, *v);
+            }
+        }
+        out
+    }
+
+    // SAFETY(아래 넷): 부르는 쪽이 AVX2 를 확인했다. 읽고 쓰는 곳은 256칸 고정 배열 안(위 load · store 가 자른다)이다
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn forward8(x: &[i32; 256]) -> [i32; 256] {
+        let a = forward_pass::<8, 1>(&load::<8, 1>(x), &super::DCT8, 256, 9);
+        store::<8, 1>(&transpose(&forward_pass::<8, 1>(&transpose(&a), &super::DCT8, 1 << 14, 15)))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn forward16(x: &[i32; 256]) -> [i32; 256] {
+        let a = forward_pass::<16, 2>(&load::<16, 2>(x), &super::DCT16, 256, 9);
+        store::<16, 2>(&transpose(&forward_pass::<16, 2>(&transpose(&a), &super::DCT16, 1 << 14, 15)))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn inverse8(y: &[i32; 256], (rows, columns): (usize, usize)) -> [i32; 256] {
+        let a = inverse_pass::<8, 1>(&load::<8, 1>(y), &super::DCT8, 256, 9, rows);
+        store::<8, 1>(&transpose(&inverse_pass::<8, 1>(&transpose(&a), &super::DCT8, 1 << 14, 15, columns)))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn inverse16(y: &[i32; 256], (rows, columns): (usize, usize)) -> [i32; 256] {
+        let a = inverse_pass::<16, 2>(&load::<16, 2>(y), &super::DCT16, 256, 9, rows);
+        store::<16, 2>(&transpose(&inverse_pass::<16, 2>(&transpose(&a), &super::DCT16, 1 << 14, 15, columns)))
+    }
+}
+
+/// `x` = n x n 화소(행 우선, n 은 4 · 8 · 16). 반환의 앞 n x n 이 계수다. 4x4 는 8칸 묶음 SIMD 가 맞지 않아 스칼라뿐이다.
+pub(crate) fn forward_dct(x: &[i32; 256], n: usize) -> [i32; 256] {
+    #[cfg(target_arch = "x86_64")]
+    if n != 4 && avx2_available() {
+        return unsafe {
+            if n == 8 {
+                dct_avx2::forward8(x)
+            } else {
+                dct_avx2::forward16(x)
+            }
+        };
+    }
+    forward_dct_scalar(x, n)
+}
+
+/// DC 만 있는 블록의 역DCT 화소값(블록 전체가 이 값) — 일반 경로와 같은 값이다.
+#[inline(always)]
+pub(crate) fn inverse_dct_of_dc(dc: i32, n: usize) -> i32 {
+    let c = match n {
+        4 => DCT4[0][0],
+        8 => DCT8[0][0],
+        _ => DCT16[0][0],
+    };
+    let t = c.wrapping_mul(dc).wrapping_add(256) >> 9;
+    c.wrapping_mul(t).wrapping_add(1 << 14) >> 15
+}
+
+pub(crate) fn inverse_dct(y: &[i32; 256], n: usize) -> [i32; 256] {
+    let used = used_rows_and_columns(y, n);
+    if used.0 <= 1 && used.1 <= 1 {
+        let mut out = [0i32; 256];
+        out[..n * n].fill(inverse_dct_of_dc(y[0], n));
+        return out;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if n != 4 && avx2_available() {
+        return unsafe {
+            if n == 8 {
+                dct_avx2::inverse8(y, used)
+            } else {
+                dct_avx2::inverse16(y, used)
+            }
+        };
+    }
+    match n {
+        4 => inverse_dct_n(y, &DCT4, used),
+        8 => inverse_dct_n(y, &DCT8, used),
+        _ => inverse_dct_n(y, &DCT16, used),
+    }
+}
+
+/// 아래 커널들은 본문(`*_body`, `#[inline(always)]`) 하나를 두 번 컴파일한다: x86_64 에서 AVX2 가 있으면 AVX2 로 컴파일한 사본을, 없으면
+/// 기본 사본을 부른다. 정수 연산뿐이라 두 사본의 값이 같다(시험). aarch64 · wasm32(`+simd128`)는 기본 사본을 컴파일러가 벡터화한다.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn avx2_available() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn deblock_eight(lanes: &mut [[i16; 8]; 4], strength: i32, lo: i32, hi: i32) {
+        super::deblock_eight_body(lanes, strength, lo, hi)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn ycbcr_row_to_rgb(luma: &[i16], cb: &[i16], cr: &[i16], out: &mut [u32]) {
+        super::ycbcr_row_to_rgb_body(luma, cb, cr, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn rgb_row_to_ycbcr(rgb: &[u32; 16], out: [&mut [i16; 16]; 3]) {
+        super::rgb_row_to_ycbcr_body(rgb, out)
+    }
+
+    // SAFETY(모두): 부르는 쪽이 `avx2_available()` 을 확인했다. 본문은 안전한 Rust 다
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn interpolate_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], range: SampleRange, out: &mut MacroblockPlane) {
+        super::interpolate_quarter_pel_body(p, x0, y0, mv, range, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn interpolate_bilinear(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
+        super::interpolate_bilinear_body(p, x0, y0, mv, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn bilinear_sum_of_absolute_differences(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], source: &MacroblockPlane) -> u32 {
+        super::bilinear_sum_of_absolute_differences_body(p, x0, y0, mv, source)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sum_of_absolute_differences(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
+        super::sum_of_absolute_differences_body(a, b)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sum_of_absolute_transformed_differences(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
+        super::sum_of_absolute_transformed_differences_body(a, b)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sum_of_squared_differences(a: &MacroblockPlane, b: &MacroblockPlane) -> i64 {
+        super::sum_of_squared_differences_body(a, b)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn quantize_block<const N: usize>(coefficients: &[i32; N], levels: &mut [i32; N], zigzag_position: &[u8; N], quantizer: &DeadzoneQuantizer) -> QuantizedBlockStats {
+        super::quantize_block_body(coefficients, levels, zigzag_position, quantizer)
+    }
+}
+
+/// 참조 평면: 둘레에 `PLANE_MARGIN` 화소 여백(가장자리 복제)을 둔 i16 평면. 화면 밖을 가리키는 벡터도 여백 안이면 그대로 읽는다.
+#[derive(Clone)]
+pub(crate) struct Plane {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) stride: usize,
+    pub(crate) data: Vec<i16>,
+}
+
+pub(crate) const PLANE_MARGIN: i32 = 40;
+
+impl Plane {
+    pub(crate) fn new(width: i32, height: i32) -> Result<Plane, String> {
+        let stride = (width + 2 * PLANE_MARGIN) as usize;
+        Ok(Plane { width, height, stride, data: crate::try_filled_vec(stride * (height + 2 * PLANE_MARGIN) as usize, 0, "transform plane")? })
+    }
+
+    #[inline]
+    pub(crate) fn index(&self, x: i32, y: i32) -> usize {
+        (y + PLANE_MARGIN) as usize * self.stride + (x + PLANE_MARGIN) as usize
+    }
+
+    /// (x, y) 에서 오른쪽으로 N 화소. 범위는 호출자가 벡터 한계로 묶었다 — 넘으면 패닉이지 잘못된 값이 아니다.
+    #[inline(always)]
+    fn row<const N: usize>(&self, x: i32, y: i32) -> &[i16; N] {
+        let i = self.index(x, y);
+        self.data[i..i + N].try_into().expect("row inside the plane")
+    }
+
+    /// `extend_edges` 를 MB(16x16) 하나의 몫만: 그 MB 가 가장자리에 닿은 쪽의 여백(모서리 포함)을 다시 채운다. 여백은 가장자리 화소만으로
+    /// 정해지므로, 바뀐 MB 마다 이것을 부르면 평면 전체를 다시 채운 것과 같다 — 글자 몇 자 바뀐 장에 평면 여섯 장의 여백을 다 쓰지 않는다.
+    pub(crate) fn extend_edges_of_macroblock(&mut self, mbx: i32, mby: i32) {
+        let (w, h, margin) = (self.width, self.height, PLANE_MARGIN as usize);
+        let (x0, y0, x1, y1) = (mbx * 16, mby * 16, mbx * 16 + 16, mby * 16 + 16);
+        for y in y0..y1 {
+            if x0 == 0 {
+                let (left, a) = (self.data[self.index(0, y)], self.index(-PLANE_MARGIN, y));
+                self.data[a..a + margin].fill(left);
+            }
+            if x1 == w {
+                let (right, b) = (self.data[self.index(w - 1, y)], self.index(w, y));
+                self.data[b..b + margin].fill(right);
+            }
+        }
+        // 위 · 아래 여백은 왼쪽 · 오른쪽 여백까지 포함한 열을 옮긴다(모서리)
+        let column_start = if x0 == 0 { -PLANE_MARGIN } else { x0 };
+        let column_end = if x1 == w { w + PLANE_MARGIN } else { x1 };
+        let columns = (column_end - column_start) as usize;
+        if y0 == 0 {
+            let from = self.index(column_start, 0);
+            for y in -PLANE_MARGIN..0 {
+                let to = self.index(column_start, y);
+                self.data.copy_within(from..from + columns, to);
+            }
+        }
+        if y1 == h {
+            let from = self.index(column_start, h - 1);
+            for y in h..h + PLANE_MARGIN {
+                let to = self.index(column_start, y);
+                self.data.copy_within(from..from + columns, to);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn extend_edges(&mut self) {
+        let (w, h) = (self.width, self.height);
+        for y in 0..h {
+            let left = self.data[self.index(0, y)];
+            let right = self.data[self.index(w - 1, y)];
+            let a = self.index(-PLANE_MARGIN, y);
+            self.data[a..a + PLANE_MARGIN as usize].fill(left);
+            let b = self.index(w, y);
+            self.data[b..b + PLANE_MARGIN as usize].fill(right);
+        }
+        let stride = self.stride;
+        for y in -PLANE_MARGIN..0 {
+            let (from, to) = (self.index(-PLANE_MARGIN, 0), self.index(-PLANE_MARGIN, y));
+            self.data.copy_within(from..from + stride, to);
+        }
+        for y in h..h + PLANE_MARGIN {
+            let (from, to) = (self.index(-PLANE_MARGIN, h - 1), self.index(-PLANE_MARGIN, y));
+            self.data.copy_within(from..from + stride, to);
+        }
+    }
+}
+
+/// MB 한 평면(16x16, 행 우선).
+pub(crate) type MacroblockPlane = [i16; 256];
+
+#[inline(always)]
+pub(crate) fn copy_macroblock_plane(p: &Plane, x: i32, y: i32, out: &mut MacroblockPlane) {
+    for (r, row) in out.chunks_exact_mut(16).enumerate() {
+        row.copy_from_slice(p.row::<16>(x, y + r as i32));
+    }
+}
+
+pub(crate) fn sum_of_absolute_differences(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::sum_of_absolute_differences(a, b) };
+    }
+    sum_of_absolute_differences_body(a, b)
+}
+
+#[inline(always)]
+fn sum_of_absolute_differences_body(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
+    let mut sum = 0u32;
+    for (x, y) in a.iter().zip(b) {
+        sum += (*x as i32 - *y as i32).unsigned_abs();
+    }
+    sum
+}
+
+/// 4x4 아다마르 변환한 차의 절대값 합(SATD) — 변환 부호화 비용의 값싼 대리값이다(H.264 참조 부호기 JM 의 SATD 비용, 2003).
+/// 부호기의 후보 줄 세우기에만 쓴다. 본문은 줄 넷을 한꺼번에 더하게 두어 자동 벡터화되게 했다.
+pub(crate) fn sum_of_absolute_transformed_differences(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::sum_of_absolute_transformed_differences(a, b) };
+    }
+    sum_of_absolute_transformed_differences_body(a, b)
+}
+
+#[inline(always)]
+fn sum_of_absolute_transformed_differences_body(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
+    let mut sum = 0u32;
+    for by in 0..4 {
+        let mut d = [[0i32; 16]; 4];
+        for (r, row) in d.iter_mut().enumerate() {
+            let at = (by * 4 + r) * 16;
+            for x in 0..16 {
+                row[x] = a[at + x] as i32 - b[at + x] as i32;
+            }
+        }
+        // 세로 4점 아다마르(블록 넷을 한 줄 16칸에 나란히)
+        let mut v = [[0i32; 16]; 4];
+        for x in 0..16 {
+            let (s0, s1, d0, d1) = (d[0][x] + d[1][x], d[2][x] + d[3][x], d[0][x] - d[1][x], d[2][x] - d[3][x]);
+            v[0][x] = s0 + s1;
+            v[1][x] = s0 - s1;
+            v[2][x] = d0 + d1;
+            v[3][x] = d0 - d1;
+        }
+        // 가로 4점 아다마르
+        for row in &v {
+            for block in row.chunks_exact(4) {
+                let (s0, s1, d0, d1) = (block[0] + block[1], block[2] + block[3], block[0] - block[1], block[2] - block[3]);
+                sum += (s0 + s1).unsigned_abs() + (s0 - s1).unsigned_abs() + (d0 + d1).unsigned_abs() + (d0 - d1).unsigned_abs();
+            }
+        }
+    }
+    sum
+}
+
+pub(crate) fn sum_of_squared_differences(a: &MacroblockPlane, b: &MacroblockPlane) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::sum_of_squared_differences(a, b) };
+    }
+    sum_of_squared_differences_body(a, b)
+}
+
+#[inline(always)]
+fn sum_of_squared_differences_body(a: &MacroblockPlane, b: &MacroblockPlane) -> i64 {
+    // 한 평면의 합은 256 · 2040² 이라 i32 에 들어간다
+    let mut sum = 0i32;
+    for (x, y) in a.iter().zip(b) {
+        let d = *x as i32 - *y as i32;
+        sum += d * d;
+    }
+    sum as i64
+}
+
+/// 정수 화소 자리(벡터 0)의 SAD — 예측을 만들지 않고 참조 평면에서 바로 잰다.
+#[inline(always)]
+pub(crate) fn sum_of_absolute_differences_at(p: &Plane, x: i32, y: i32, source: &MacroblockPlane) -> u32 {
+    let mut sum = 0u32;
+    for (r, s) in source.chunks_exact(16).enumerate() {
+        for (a, b) in p.row::<16>(x, y + r as i32).iter().zip(s) {
+            sum += (*a as i32 - *b as i32).unsigned_abs();
+        }
+    }
+    sum
+}
+
+/// MPEG-4 Visual(1999) 반화소 8탭 필터(/32).
+const HALF_PEL_TAPS: [i32; 8] = [-1, 3, -6, 20, 20, -6, 3, -1];
+
+/// 1/4 화소 격자의 한 축: 두 표본이 정수 자리(+0 · +1)인지 반화소 자리인지. fraction 0 → (정, 정), 1 → (정, 반), 2 → (반, 반), 3 → (반, 정+1).
+#[derive(Clone, Copy, PartialEq)]
+enum QuarterPelTap {
+    Integer(usize),
+    Half,
+}
+
+fn quarter_pel_taps(fraction: i32) -> [QuarterPelTap; 2] {
+    match fraction {
+        0 => [QuarterPelTap::Integer(0), QuarterPelTap::Integer(0)],
+        1 => [QuarterPelTap::Integer(0), QuarterPelTap::Half],
+        2 => [QuarterPelTap::Half, QuarterPelTap::Half],
+        _ => [QuarterPelTap::Half, QuarterPelTap::Integer(1)],
+    }
+}
+
+/// 평면 값의 범위(x4 정밀도): 밝기 0..=1020, 색 -512..=512. 반화소 필터의 넘침을 이 안으로 자른다.
+#[derive(Clone, Copy)]
+pub(crate) struct SampleRange {
+    pub(crate) low: i32,
+    pub(crate) high: i32,
+}
+
+pub(crate) const LUMA_RANGE: SampleRange = SampleRange { low: 0, high: 1020 };
+pub(crate) const CHROMA_RANGE: SampleRange = SampleRange { low: -512, high: 512 };
+
+/// 8탭 반화소 한 줄: out[c] = clamp((16 + Σ_t 탭[t] · rows[t][c]) >> 5, 범위).
+#[inline(always)]
+fn half_pel_row<const N: usize>(rows: [&[i16]; 8], range: SampleRange, out: &mut [i16; N]) {
+    let mut acc = [16i32; N];
+    for (row, tap) in rows.iter().zip(HALF_PEL_TAPS) {
+        let row = &row[..N];
+        for c in 0..N {
+            acc[c] += tap * row[c] as i32;
+        }
+    }
+    for c in 0..N {
+        out[c] = (acc[c] >> 5).clamp(range.low, range.high) as i16;
+    }
+}
+
+/// 1/4 화소 예측 16x16(MPEG-4 Visual 식): 반화소는 8탭, 1/4 화소는 가까운 두(또는 네) 격자값의 평균. 4:4:4 라 색 평면도 밝기와 같은
+/// 해상도여서 같은 필터를 쓴다(값 범위만 다르다).
+/// 격자는 정수 · 가로 반 · 세로 반 · 대각 반(가로 반 값에 세로 8탭) 넷이고, 이 블록의 위상에 필요한 것만 만든다.
+/// 호출자가 벡터를 여백 안으로 묶었다(8탭이 양옆 3 · 4 화소를 더 읽는다).
+pub(crate) fn interpolate_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], range: SampleRange, out: &mut MacroblockPlane) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::interpolate_quarter_pel(p, x0, y0, mv, range, out) };
+    }
+    interpolate_quarter_pel_body(p, x0, y0, mv, range, out)
+}
+
+pub(crate) fn interpolate_luma_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
+    interpolate_quarter_pel(p, x0, y0, mv, LUMA_RANGE, out)
+}
+
+pub(crate) fn interpolate_chroma_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
+    interpolate_quarter_pel(p, x0, y0, mv, CHROMA_RANGE, out)
+}
+
+#[inline(always)]
+fn interpolate_quarter_pel_body(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], range: SampleRange, out: &mut MacroblockPlane) {
+    let (fx, fy) = (mv[0] & 3, mv[1] & 3);
+    let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+    if fx == 0 && fy == 0 {
+        return copy_macroblock_plane(p, ix, iy, out);
+    }
+    let (columns, rows) = (quarter_pel_taps(fx), quarter_pel_taps(fy));
+    let half_columns = columns.contains(&QuarterPelTap::Half);
+    let half_rows = rows.contains(&QuarterPelTap::Half);
+    let integer_columns = columns.iter().any(|t| *t != QuarterPelTap::Half);
+    // horizontal[r + 3] = 정수 행 r 의 가로 반화소(열 0..16). 대각이 필요하면 행 -3..20, 아니면 0..17
+    let mut horizontal = [[0i16; 16]; 23];
+    if half_columns {
+        let (from, to) = if half_rows { (-3, 20) } else { (0, 17) };
+        for r in from..to {
+            let s: &[i16; 23] = p.row::<23>(ix - 3, iy + r);
+            half_pel_row([&s[0..], &s[1..], &s[2..], &s[3..], &s[4..], &s[5..], &s[6..], &s[7..]], range, &mut horizontal[(r + 3) as usize]);
+        }
+    }
+    let mut vertical = [[0i16; 17]; 16];
+    if half_rows && integer_columns {
+        for (y, row) in vertical.iter_mut().enumerate() {
+            let s = |t: i32| -> &[i16] { p.row::<17>(ix, iy + y as i32 + t - 3) };
+            half_pel_row([s(0), s(1), s(2), s(3), s(4), s(5), s(6), s(7)], range, row);
+        }
+    }
+    let mut diagonal = [[0i16; 16]; 16];
+    if half_rows && half_columns {
+        for (y, row) in diagonal.iter_mut().enumerate() {
+            let h = &horizontal[y..y + 8];
+            half_pel_row([&h[0], &h[1], &h[2], &h[3], &h[4], &h[5], &h[6], &h[7]], range, row);
+        }
+    }
+    let sample_row = |row: QuarterPelTap, column: QuarterPelTap, y: usize| -> &[i16] {
+        match (row, column) {
+            (QuarterPelTap::Integer(dy), QuarterPelTap::Integer(dx)) => p.row::<16>(ix + dx as i32, iy + (y + dy) as i32),
+            (QuarterPelTap::Integer(dy), QuarterPelTap::Half) => &horizontal[y + dy + 3],
+            (QuarterPelTap::Half, QuarterPelTap::Integer(dx)) => &vertical[y][dx..dx + 16],
+            (QuarterPelTap::Half, QuarterPelTap::Half) => &diagonal[y],
+        }
+    };
+    for (y, o) in out.chunks_exact_mut(16).enumerate() {
+        let (a, b) = (&sample_row(rows[0], columns[0], y)[..16], &sample_row(rows[0], columns[1], y)[..16]);
+        let (c, d) = (&sample_row(rows[1], columns[0], y)[..16], &sample_row(rows[1], columns[1], y)[..16]);
+        for x in 0..16 {
+            o[x] = ((a[x] as i32 + b[x] as i32 + c[x] as i32 + d[x] as i32 + 2) >> 2) as i16;
+        }
+    }
+}
+
+/// 쌍선형 1/4 화소 가중치(w00, w01, w10, w11) — 합이 16. 평면 값이 -512..=1020 이라 가중합이 i16 에 들어간다.
+#[inline(always)]
+fn bilinear_weights(mv: [i32; 2]) -> [i16; 4] {
+    let (fx, fy) = ((mv[0] & 3) as i16, (mv[1] & 3) as i16);
+    [(4 - fx) * (4 - fy), fx * (4 - fy), (4 - fx) * fy, fx * fy]
+}
+
+#[inline(always)]
+fn bilinear_row(a: &[i16; 17], b: &[i16; 17], w: [i16; 4]) -> [i16; 16] {
+    let mut v = [0i16; 16];
+    for x in 0..16 {
+        v[x] = (w[0] * a[x] + w[1] * a[x + 1] + w[2] * b[x] + w[3] * b[x + 1] + 8) >> 4;
+    }
+    v
+}
+
+/// 쌍선형 1/4 화소 예측 16x16. 색의 부드러운 예측이다(밝기 탐색은 `bilinear_sum_of_absolute_differences`).
+pub(crate) fn interpolate_bilinear(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::interpolate_bilinear(p, x0, y0, mv, out) };
+    }
+    interpolate_bilinear_body(p, x0, y0, mv, out)
+}
+
+#[inline(always)]
+fn interpolate_bilinear_body(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
+    let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+    if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
+        return copy_macroblock_plane(p, ix, iy, out);
+    }
+    let w = bilinear_weights(mv);
+    for (y, o) in out.chunks_exact_mut(16).enumerate() {
+        let y = iy + y as i32;
+        o.copy_from_slice(&bilinear_row(p.row::<17>(ix, y), p.row::<17>(ix, y + 1), w));
+    }
+}
+
+/// 쌍선형 1/4 화소 예측과 원본의 SAD — 예측을 쓰지 않고 바로 잰다(인코더 움직임 탐색).
+pub(crate) fn bilinear_sum_of_absolute_differences(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], source: &MacroblockPlane) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::bilinear_sum_of_absolute_differences(p, x0, y0, mv, source) };
+    }
+    bilinear_sum_of_absolute_differences_body(p, x0, y0, mv, source)
+}
+
+#[inline(always)]
+fn bilinear_sum_of_absolute_differences_body(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], source: &MacroblockPlane) -> u32 {
+    let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+    if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
+        return sum_of_absolute_differences_at(p, ix, iy, source);
+    }
+    let w = bilinear_weights(mv);
+    let mut sum = 0u32;
+    for (y, s) in source.chunks_exact(16).enumerate() {
+        let y = iy + y as i32;
+        let v = bilinear_row(p.row::<17>(ix, y), p.row::<17>(ix, y + 1), w);
+        for (a, b) in v.iter().zip(s) {
+            sum += (*a as i32 - *b as i32).unsigned_abs();
+        }
+    }
+    sum
+}
+
+/// 데드존 양자화 ⌊(|c| · 16 + 데드존) / 간격⌋ 을 나눗셈 없이: 분자 < 2^20, 간격 < 2^13 이면 ⌊n · ⌈2^33 / s⌉ / 2^33⌋ 이 정확하다(시험).
+#[derive(Clone, Copy)]
+pub(crate) struct DeadzoneQuantizer {
+    pub(crate) step: i32,
+    deadzone: u32,
+    /// ⌈2^33 / 간격⌉ < 2^29 — u32 라 곱이 32x32→64 한 번이다
+    reciprocal: u32,
+}
+
+pub(crate) const LEVEL_MAX: u32 = 16383;
+
+impl DeadzoneQuantizer {
+    /// 화면내는 간격의 1/3, 인터는 1/6 을 올려 준다.
+    pub(crate) fn new(step: i32, intra: bool) -> DeadzoneQuantizer {
+        // 역수가 u32 에 들고(간격 ≥ 3) 위 정확성 조건이 서는(간격 < 2^13) 범위 — 변환층 간격 표는 32 ..= 7680 이다
+        let step = step.clamp(3, (1 << 13) - 1);
+        DeadzoneQuantizer { step, deadzone: (if intra { step / 3 } else { step / 6 }) as u32, reciprocal: (1u64 << 33).div_ceil(step as u64) as u32 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn level(&self, magnitude: u32) -> u32 {
+        let numerator = (magnitude.min(1 << 15) * 16 + self.deadzone).min((1 << 20) - 1);
+        (((numerator as u64 * self.reciprocal as u64) >> 33) as u32).min(LEVEL_MAX)
+    }
+}
+
+/// 수준값 하나를 되돌린 크기(x4 화소 영역 계수).
+#[inline(always)]
+pub(crate) fn dequantize_level(level: i32, step: i32) -> i32 {
+    let a = ((level.unsigned_abs() as i64 * step as i64 + 8) >> 4).min(32767) as i32;
+    if level < 0 {
+        -a
+    } else {
+        a
+    }
+}
+
+/// 블록 하나를 양자화한 결과의 비트 추정 재료.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct QuantizedBlockStats {
+    /// 계수 영역 제곱 오차(직교 변환이라 화소 SSE 와 같은 단위)
+    pub(crate) distortion: i64,
+    pub(crate) nonzero: u32,
+    /// Σ bitlen(|수준값|)
+    pub(crate) length_sum: u32,
+    /// 마지막 0 아닌 계수의 지그재그 위치 + 1(없으면 0)
+    pub(crate) end: u32,
+}
+
+/// 계수(행 우선, N = 64 · 256)를 양자화해 수준값(행 우선)과 추정 재료를 낸다. `zigzag_position[i]` = 행 우선 자리 i 의 지그재그 순번.
+pub(crate) fn quantize_block<const N: usize>(coefficients: &[i32; N], levels: &mut [i32; N], zigzag_position: &[u8; N], quantizer: &DeadzoneQuantizer) -> QuantizedBlockStats {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::quantize_block(coefficients, levels, zigzag_position, quantizer) };
+    }
+    quantize_block_body(coefficients, levels, zigzag_position, quantizer)
+}
+
+/// 두 번 훑는다: 수준값 · 왜곡(갈래 없는 식이라 벡터화된다), 그다음 0 아닌 수 · 비트 길이(f32 지수 — 수준값 < 2^24 라 정확) · 끝 자리.
+#[inline(always)]
+fn quantize_block_body<const N: usize>(coefficients: &[i32; N], levels: &mut [i32; N], zigzag_position: &[u8; N], quantizer: &DeadzoneQuantizer) -> QuantizedBlockStats {
+    let step = quantizer.step as u32;
+    let mut magnitudes = [0u32; N];
+    let mut distortion = 0i64;
+    for i in 0..N {
+        let c = coefficients[i];
+        let magnitude = c.unsigned_abs().min(1 << 15);
+        let l = quantizer.level(magnitude);
+        let restored = ((l * step + 8) >> 4).min(32767);
+        let e = magnitude as i32 - restored as i32;
+        distortion += (e * e) as i64;
+        magnitudes[i] = l;
+        levels[i] = if c < 0 { -(l as i32) } else { l as i32 };
+    }
+    let (mut nonzero, mut length_sum, mut end) = (0u32, 0u32, 0u32);
+    for i in 0..N {
+        let l = magnitudes[i];
+        let coded = l != 0;
+        nonzero += coded as u32;
+        length_sum += if coded { ((l as f32).to_bits() >> 23) - 126 } else { 0 };
+        end = end.max(if coded { zigzag_position[i] as u32 + 1 } else { 0 });
+    }
+    QuantizedBlockStats { distortion, nonzero, length_sum, end }
+}
+
+/// H.263 Annex J(1998) 식 디블로킹의 한 경계 8칸: `lanes[0..4]` = 경계 양쪽 두 화소씩(a b | c d), 칸마다 같은 식을 쓴다(나눗셈은 0 쪽 버림).
+pub(crate) fn deblock_eight(lanes: &mut [[i16; 8]; 4], strength: i32, lo: i32, hi: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::deblock_eight(lanes, strength, lo, hi) };
+    }
+    deblock_eight_body(lanes, strength, lo, hi)
+}
+
+#[inline(always)]
+fn deblock_eight_body(lanes: &mut [[i16; 8]; 4], strength: i32, lo: i32, hi: i32) {
+    let [a, b, c, d] = *lanes;
+    let mut out = [[0i16; 8]; 4];
+    for k in 0..8 {
+        let (a, b, c, d) = (a[k] as i32, b[k] as i32, c[k] as i32, d[k] as i32);
+        let delta = (a - 4 * b + 4 * c - d) / 8;
+        let magnitude = delta.abs();
+        let d1_magnitude = (magnitude - 2 * (magnitude - strength).max(0)).max(0);
+        let d1 = if delta < 0 { -d1_magnitude } else { d1_magnitude };
+        let d2 = ((a - d) / 4).clamp(-(d1_magnitude / 2), d1_magnitude / 2);
+        out[0][k] = (a - d2).clamp(lo, hi) as i16;
+        out[1][k] = (b + d1).clamp(lo, hi) as i16;
+        out[2][k] = (c - d1).clamp(lo, hi) as i16;
+        out[3][k] = (d + d2).clamp(lo, hi) as i16;
+    }
+    *lanes = out;
+}
+
+/// YCbCr(x4 정밀도) 한 줄 → RGB(0x00RRGGBB). `rgb_to_ycbcr` 의 역(BT.709, 정수).
+pub(crate) fn ycbcr_row_to_rgb(luma: &[i16], cb: &[i16], cr: &[i16], out: &mut [u32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::ycbcr_row_to_rgb(luma, cb, cr, out) };
+    }
+    ycbcr_row_to_rgb_body(luma, cb, cr, out)
+}
+
+/// RGB 16화소 → YCbCr(x4 정밀도) 세 평면 — `rgb_to_ycbcr` 를 16칸 묶음으로(같은 정수식이라 값이 같다).
+#[inline(always)]
+pub(crate) fn rgb_row_to_ycbcr(rgb: &[u32; 16], out: [&mut [i16; 16]; 3]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { avx2::rgb_row_to_ycbcr(rgb, out) };
+    }
+    rgb_row_to_ycbcr_body(rgb, out)
+}
+
+#[inline(always)]
+fn rgb_row_to_ycbcr_body(rgb: &[u32; 16], [luma, cb, cr]: [&mut [i16; 16]; 3]) {
+    for k in 0..16 {
+        let v = rgb[k];
+        let (r, g, b) = (((v >> 16) & 255) as i32, ((v >> 8) & 255) as i32, (v & 255) as i32);
+        let y = r * 3483 + g * 11718 + b * 1183;
+        luma[k] = ((y + 2048) >> 12) as i16;
+        cb[k] = (((((b << 14) - y) >> 7) * 35318 + (1 << 20)) >> 21) as i16;
+        cr[k] = (((((r << 14) - y) >> 7) * 41615 + (1 << 20)) >> 21) as i16;
+    }
+}
+
+#[inline(always)]
+fn ycbcr_row_to_rgb_body(luma: &[i16], cb: &[i16], cr: &[i16], out: &mut [u32]) {
+    for (((o, &luma), &cb), &cr) in out.iter_mut().zip(luma).zip(cb).zip(cr) {
+        let (luma, cb, cr) = (luma as i32 * 4096 + 8192, cb as i32, cr as i32);
+        let red = ((luma + cr * 6451) >> 14).clamp(0, 255) as u32;
+        let green = ((luma - cb * 767 - cr * 1917) >> 14).clamp(0, 255) as u32;
+        let blue = ((luma + cb * 7601) >> 14).clamp(0, 255) as u32;
+        *o = (red << 16) | (green << 8) | blue;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plane_margins_of_changed_macroblocks_equal_a_whole_plane_extension() {
+        let (width, height) = (64, 48);
+        let (mut partial, mut whole) = (Plane::new(width, height).unwrap(), Plane::new(width, height).unwrap());
+        let mut seed = 0x2468_ACE1u32;
+        for round in 0..200 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let (mbx, mby) = ((seed % 4) as i32, ((seed >> 8) % 3) as i32);
+            for y in mby * 16..mby * 16 + 16 {
+                for x in mbx * 16..mbx * 16 + 16 {
+                    let value = ((seed >> 16) as i32 + x * 3 + y * 7 + round) as i16;
+                    let i = partial.index(x, y);
+                    partial.data[i] = value;
+                    whole.data[i] = value;
+                }
+            }
+            partial.extend_edges_of_macroblock(mbx, mby);
+            whole.extend_edges();
+            assert!(partial.data == whole.data, "round {round}: macroblock ({mbx},{mby})");
+        }
+    }
+
+    fn matrix_forward<const N: usize>(x: &[i32], c: &Square<N>) -> [i32; 256] {
+        let (mut t, mut y) = ([0i32; 256], [0i32; 256]);
+        for i in 0..N {
+            for col in 0..N {
+                let s: i32 = (0..N).map(|k| c[i][k] * x[k * N + col]).sum();
+                t[i * N + col] = (s + 256) >> 9;
+            }
+        }
+        for r in 0..N {
+            for k in 0..N {
+                let s: i64 = (0..N).map(|j| c[k][j] as i64 * t[r * N + j] as i64).sum();
+                y[r * N + k] = ((s + (1 << 14)) >> 15) as i32;
+            }
+        }
+        y
+    }
+
+    fn matrix_inverse<const N: usize>(y: &[i32], c: &Square<N>) -> [i32; 256] {
+        let (mut t, mut x) = ([0i32; 256], [0i32; 256]);
+        for i in 0..N {
+            for col in 0..N {
+                let s: i32 = (0..N).map(|k| c[k][i] * y[k * N + col]).sum();
+                t[i * N + col] = (s + 256) >> 9;
+            }
+        }
+        for r in 0..N {
+            for i in 0..N {
+                let s: i64 = (0..N).map(|k| c[k][i] as i64 * t[r * N + k] as i64).sum();
+                x[r * N + i] = ((s + (1 << 14)) >> 15) as i32;
+            }
+        }
+        x
+    }
+
+    #[test]
+    fn butterfly_dct_equals_the_matrix_and_simd_equals_scalar() {
+        let mut seed = 7u32;
+        for it in 0..2000 {
+            for n in [4usize, 8, 16] {
+                let (mut x, mut y) = ([0i32; 256], [0i32; 256]);
+                for i in 0..n * n {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    x[i] = (seed >> 16) as i32 % 2041 - 1020;
+                    y[i] = if (seed >> 8) % 4 == 0 || i == 0 { (seed >> 3) as i32 % 4001 - 2000 } else { 0 };
+                }
+                let (f, i) = (forward_dct(&x, n), inverse_dct(&y, n));
+                assert_eq!(f, forward_dct_scalar(&x, n));
+                assert_eq!(i, inverse_dct_scalar(&y, n));
+                let (mf, mi) = match n {
+                    4 => (matrix_forward(&x, &DCT4), matrix_inverse(&y, &DCT4)),
+                    8 => (matrix_forward(&x, &DCT8), matrix_inverse(&y, &DCT8)),
+                    _ => (matrix_forward(&x, &DCT16), matrix_inverse(&y, &DCT16)),
+                };
+                assert_eq!(&f[..n * n], &mf[..n * n], "forward {n} it {it}");
+                assert_eq!(&i[..n * n], &mi[..n * n], "inverse {n} it {it}");
+                let r = inverse_dct(&f, n);
+                for k in 0..n * n {
+                    assert!((r[k] - x[k]).abs() <= 2, "round trip {n} {} {}", r[k], x[k]);
+                }
+            }
+        }
+        // 왼위 r x c 칸에만 계수가 있는 블록: 0 인 줄 · 열을 건너뛰는 역DCT(SIMD · 스칼라)가 전부 계산한 것과 같다
+        for _ in 0..4000 {
+            for n in [4usize, 8, 16] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let (rows, columns) = (1 + (seed >> 8) as usize % n, 1 + (seed >> 16) as usize % n);
+                let mut y = [0i32; 256];
+                for r in 0..rows {
+                    for c in 0..columns {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        y[r * n + c] = if (seed >> 8) % 3 == 0 { (seed >> 3) as i32 % 4001 - 2000 } else { 0 };
+                    }
+                }
+                let full = inverse_dct_scalar(&y, n);
+                let used = used_rows_and_columns(&y, n);
+                let skipping = match n {
+                    4 => inverse_dct_n(&y, &DCT4, used),
+                    8 => inverse_dct_n(&y, &DCT8, used),
+                    _ => inverse_dct_n(&y, &DCT16, used),
+                };
+                assert_eq!(inverse_dct(&y, n), full);
+                assert_eq!(skipping, full);
+            }
+        }
+        // 손상된 입력은 32비트를 넘친다: 넘친 값까지 SIMD 와 스칼라가 같아야 플랫폼마다 화소가 같다
+        for _ in 0..2000 {
+            for n in [4usize, 8, 16] {
+                let mut y = [0i32; 256];
+                for v in y[..n * n].iter_mut() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = seed as i32;
+                }
+                assert_eq!(inverse_dct(&y, n), inverse_dct_scalar(&y, n));
+                assert_eq!(forward_dct(&y, n), forward_dct_scalar(&y, n));
+            }
+        }
+    }
+
+    // 앞 판(시제품)의 일반 크기 보간 — 새 16x16 전용 커널이 화소까지 같은지 본다
+    /// 1/4 화소 예측(MPEG-4 Visual 식): 반화소는 8탭, 1/4 화소는 가까운 두(또는 네) 반화소 격자값의 평균.
+    /// 이 블록의 위상에 필요한 격자(정수 · 가로 반 · 세로 반 · 대각 반)만 계산한다. 호출자가 벡터를 여백 안으로 묶었다.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_quarter_pel(p: &Plane, x0: i32, y0: i32, size: i32, mv: [i32; 2], range: SampleRange, out: &mut [i16], out_stride: usize, ox: i32, oy: i32) {
+        let (fx, fy) = (mv[0] & 3, mv[1] & 3);
+        let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+        if fx == 0 && fy == 0 {
+            return reference_bilinear(p, x0, y0, size, mv, 2, out, out_stride, ox, oy);
+        }
+        let n = size as usize + 1;
+        let need_even_columns = fx != 2;
+        let need_odd_columns = fx != 0;
+        let need_odd_rows = fy != 0;
+        // horizontal: 행 -3..n+4 의 가로 반화소(대각이 필요할 때만 전부, 아니면 0..n)
+        let mut horizontal = [[0i32; 17]; 24];
+        let mut vertical = [[0i32; 17]; 17];
+        let mut diagonal = [[0i32; 17]; 17];
+        if need_odd_columns {
+            let (r0, r1) = if need_odd_rows { (0, n + 7) } else { (3, n + 3) };
+            for r in r0..r1 {
+                let a = p.index(ix, iy + r as i32 - 3);
+                for c in 0..n {
+                    let mut v = 16;
+                    for t in 0..8 {
+                        v += HALF_PEL_TAPS[t] * p.data[a + c + t - 3] as i32;
+                    }
+                    horizontal[r][c] = (v >> 5).clamp(range.low, range.high);
+                }
+            }
+            if need_odd_rows {
+                for y in 0..n {
+                    for c in 0..n {
+                        let mut v = 16;
+                        for t in 0..8 {
+                            v += HALF_PEL_TAPS[t] * horizontal[y + t][c];
+                        }
+                        diagonal[y][c] = (v >> 5).clamp(range.low, range.high);
+                    }
+                }
+            }
+        }
+        if need_even_columns && need_odd_rows {
+            for y in 0..n {
+                for c in 0..n {
+                    let mut v = 16;
+                    for t in 0..8 {
+                        v += HALF_PEL_TAPS[t] * p.data[p.index(ix + c as i32, iy + y as i32 + t as i32 - 3)] as i32;
+                    }
+                    vertical[y][c] = (v >> 5).clamp(range.low, range.high);
+                }
+            }
+        }
+        let grid = |gy: usize, gx: usize| -> i32 {
+            let (y, x) = (gy >> 1, gx >> 1);
+            match (gy & 1, gx & 1) {
+                (0, 0) => p.data[p.index(ix + x as i32, iy + y as i32)] as i32,
+                (0, _) => horizontal[y + 3][x],
+                (_, 0) => vertical[y][x],
+                _ => diagonal[y][x],
+            }
+        };
+        for y in 0..size as usize {
+            for x in 0..size as usize {
+                let (qx, qy) = (4 * x + fx as usize, 4 * y + fy as usize);
+                let (x0, y0) = (qx >> 1, qy >> 1);
+                let (x1, y1) = (x0 + (qx & 1), y0 + (qy & 1));
+                let v = (grid(y0, x0) + grid(y0, x1) + grid(y1, x0) + grid(y1, x1) + 2) >> 2;
+                out[(oy as usize + y) * out_stride + ox as usize + x] = v as i16;
+            }
+        }
+    }
+
+    /// 쌍선형 부화소(`fraction_bits` = 2 면 1/4 화소). 색의 부드러운 예측과 인코더의 빠른 탐색이 쓴다.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_bilinear(p: &Plane, x0: i32, y0: i32, size: i32, mv: [i32; 2], fraction_bits: i32, out: &mut [i16], out_stride: usize, ox: i32, oy: i32) {
+        let s = 1 << fraction_bits;
+        let (fx, fy) = (mv[0] & (s - 1), mv[1] & (s - 1));
+        let (ix, iy) = (x0 + (mv[0] >> fraction_bits), y0 + (mv[1] >> fraction_bits));
+        let (w00, w01, w10, w11) = ((s - fx) * (s - fy), fx * (s - fy), (s - fx) * fy, fx * fy);
+        let shift = 2 * fraction_bits;
+        let rounding = 1 << (shift - 1);
+        for y in 0..size {
+            let a = p.index(ix, iy + y);
+            let b = a + p.stride;
+            let o = (oy + y) as usize * out_stride + ox as usize;
+            if fx == 0 && fy == 0 {
+                out[o..o + size as usize].copy_from_slice(&p.data[a..a + size as usize]);
+                continue;
+            }
+            for x in 0..size as usize {
+                let v = w00 * p.data[a + x] as i32 + w01 * p.data[a + x + 1] as i32 + w10 * p.data[b + x] as i32 + w11 * p.data[b + x + 1] as i32;
+                out[o + x] = ((v + rounding) >> shift) as i16;
+            }
+        }
+    }
+
+
+    fn noise_plane(seed: &mut u32, width: i32, height: i32, chroma: bool) -> Plane {
+        let mut p = Plane::new(width, height).unwrap();
+        for v in p.data.iter_mut() {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = if chroma { ((*seed >> 16) % 1025) as i16 - 512 } else { ((*seed >> 16) % 1021) as i16 };
+        }
+        p
+    }
+
+    #[test]
+    fn transform_kernels_interpolation_matches_the_general_reference_and_simd_matches_scalar() {
+        let mut seed = 11u32;
+        for round in 0..400 {
+            let chroma = round % 3 == 0;
+            let p = noise_plane(&mut seed, 64, 48, chroma);
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let mv = [(seed >> 8) as i32 % 97 - 48, (seed >> 20) as i32 % 97 - 48];
+            let (x0, y0) = (16 + (round % 3) * 8, 16);
+            let mut reference = [0i16; 256];
+            let (mut fast, mut simd) = ([0i16; 256], [0i16; 256]);
+            let range = if chroma { CHROMA_RANGE } else { LUMA_RANGE };
+            reference_quarter_pel(&p, x0, y0, 16, mv, range, &mut reference, 16, 0, 0);
+            interpolate_quarter_pel_body(&p, x0, y0, mv, range, &mut fast);
+            interpolate_quarter_pel(&p, x0, y0, mv, range, &mut simd);
+            assert_eq!(reference, fast, "chroma {chroma} {mv:?}");
+            assert_eq!(fast, simd, "simd chroma {chroma} {mv:?}");
+            reference_bilinear(&p, x0, y0, 16, mv, 2, &mut reference, 16, 0, 0);
+            interpolate_bilinear_body(&p, x0, y0, mv, &mut fast);
+            interpolate_bilinear(&p, x0, y0, mv, &mut simd);
+            assert_eq!(reference, fast, "bilinear {mv:?}");
+            assert_eq!(fast, simd, "bilinear simd {mv:?}");
+            let source: [i16; 256] = std::array::from_fn(|i| p.data[i * 7 % p.data.len()]);
+            let sad: u32 = reference.iter().zip(&source).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs()).sum();
+            assert_eq!(sad, bilinear_sum_of_absolute_differences_body(&p, x0, y0, mv, &source));
+            assert_eq!(sad, bilinear_sum_of_absolute_differences(&p, x0, y0, mv, &source));
+            assert_eq!(sum_of_absolute_differences_body(&reference, &source), sum_of_absolute_differences(&reference, &source));
+            let sse: i64 = reference.iter().zip(&source).map(|(a, b)| (*a as i64 - *b as i64).pow(2)).sum();
+            assert_eq!(sse, sum_of_squared_differences_body(&reference, &source));
+            assert_eq!(sse, sum_of_squared_differences(&reference, &source));
+        }
+    }
+
+    #[test]
+    fn transform_kernels_satd_equals_the_hadamard_matrix_definition() {
+        let h = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
+        let mut seed = 9u32;
+        for _ in 0..200 {
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 12) % 1021) as i16
+            };
+            let (a, b): (MacroblockPlane, MacroblockPlane) = (std::array::from_fn(|_| next()), std::array::from_fn(|_| next()));
+            let mut wanted = 0u32;
+            for block in 0..16 {
+                let (bx, by) = (block % 4 * 4, block / 4 * 4);
+                let d = |y: usize, x: usize| a[(by + y) * 16 + bx + x] as i32 - b[(by + y) * 16 + bx + x] as i32;
+                for u in 0..4 {
+                    for v in 0..4 {
+                        let t: i32 = (0..4).flat_map(|y| (0..4).map(move |x| (y, x))).map(|(y, x)| h[u][y] * h[v][x] * d(y, x)).sum();
+                        wanted += t.unsigned_abs();
+                    }
+                }
+            }
+            assert_eq!(sum_of_absolute_transformed_differences(&a, &b), wanted);
+            assert_eq!(sum_of_absolute_transformed_differences_body(&a, &b), wanted);
+        }
+    }
+
+    #[test]
+    fn transform_kernels_deadzone_quantizer_equals_division() {
+        for step in [3, 7, 31].into_iter().chain(crate::transform_layer::TRANSFORM_STEP) {
+            for intra in [false, true] {
+                let q = DeadzoneQuantizer::new(step, intra);
+                let deadzone = if intra { step / 3 } else { step / 6 } as u64;
+                for magnitude in (0..1u32 << 15).step_by(if cfg!(debug_assertions) { 13 } else { 1 }) {
+                    let wanted = ((magnitude as u64 * 16 + deadzone) / step as u64).min(LEVEL_MAX as u64) as u32;
+                    assert_eq!(q.level(magnitude), wanted, "step {step} magnitude {magnitude}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transform_kernels_quantize_block_simd_matches_scalar() {
+        let position = crate::transform_coefficients::ZIGZAG_POSITION16;
+        let mut seed = 5u32;
+        for round in 0..300 {
+            let c: [i32; 256] = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if (seed >> 9) % 3 == 0 { (seed >> 12) as i32 % 6001 - 3000 } else { 0 }
+            });
+            let q = DeadzoneQuantizer::new(crate::transform_layer::TRANSFORM_STEP[round % 64], round % 2 == 0);
+            let (mut a, mut b) = ([0i32; 256], [0i32; 256]);
+            let x = quantize_block_body(&c, &mut a, &position, &q);
+            let y = quantize_block(&c, &mut b, &position, &q);
+            assert_eq!(a, b);
+            assert_eq!((x.distortion, x.nonzero, x.length_sum, x.end), (y.distortion, y.nonzero, y.length_sum, y.end));
+        }
+    }
+
+    #[test]
+    fn transform_kernels_deblocking_and_colour_rows_simd_match_the_per_pixel_formulas() {
+        let mut seed = 77u32;
+        let mut next = move |range: i32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as i32 % range
+        };
+        for round in 0..20_000 {
+            let (lo, hi) = if round % 2 == 0 { (0, 1020) } else { (-512, 512) };
+            let strength = 1 + next(120);
+            let lanes: [[i16; 8]; 4] = std::array::from_fn(|_| std::array::from_fn(|_| (lo + next(hi - lo + 1)) as i16));
+            let (mut simd, mut scalar) = (lanes, lanes);
+            deblock_eight(&mut simd, strength, lo, hi);
+            deblock_eight_body(&mut scalar, strength, lo, hi);
+            assert_eq!(simd, scalar);
+            for k in 0..8 {
+                let (a, b, c, d) = (lanes[0][k] as i32, lanes[1][k] as i32, lanes[2][k] as i32, lanes[3][k] as i32);
+                let delta = (a - 4 * b + 4 * c - d) / 8;
+                let d1m = (delta.abs() - 2 * (delta.abs() - strength).max(0)).max(0);
+                let d1 = delta.signum() * d1m;
+                let d2 = ((a - d) / 4).clamp(-(d1m / 2), d1m / 2);
+                let wanted = [a - d2, b + d1, c - d1, d + d2].map(|v| v.clamp(lo, hi) as i16);
+                assert_eq!([scalar[0][k], scalar[1][k], scalar[2][k], scalar[3][k]], wanted);
+            }
+        }
+        for _ in 0..200 {
+            let n = 1 + next(40) as usize;
+            let luma: Vec<i16> = (0..n).map(|_| next(1021) as i16).collect();
+            let cb: Vec<i16> = (0..n).map(|_| (next(1025) - 512) as i16).collect();
+            let cr: Vec<i16> = (0..n).map(|_| (next(1025) - 512) as i16).collect();
+            let (mut simd, mut scalar) = (vec![0u32; n], vec![0u32; n]);
+            ycbcr_row_to_rgb(&luma, &cb, &cr, &mut simd);
+            ycbcr_row_to_rgb_body(&luma, &cb, &cr, &mut scalar);
+            assert_eq!(simd, scalar);
+        }
+        for round in 0..2000 {
+            let rgb: [u32; 16] = std::array::from_fn(|k| match (round, k) {
+                (0, _) => 0,
+                (1, _) => 0xFF_FFFF,
+                _ => next(1 << 24) as u32,
+            });
+            let (mut simd, mut scalar) = ([[0i16; 16]; 3], [[0i16; 16]; 3]);
+            let [a, b, c] = &mut simd;
+            rgb_row_to_ycbcr(&rgb, [a, b, c]);
+            let [a, b, c] = &mut scalar;
+            rgb_row_to_ycbcr_body(&rgb, [a, b, c]);
+            assert_eq!(simd, scalar);
+            for k in 0..16 {
+                assert_eq!([scalar[0][k], scalar[1][k], scalar[2][k]], crate::transform_layer::rgb_to_ycbcr(rgb[k]));
+            }
+        }
+    }
+}

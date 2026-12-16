@@ -47,6 +47,8 @@ pub(crate) enum NativeCaptureEncoder {
     MfSoftware,
     /// macOS 의 VideoToolbox H.264 인코더(`h264_videotoolbox_macos`).
     VideoToolbox,
+    /// 자체 화면 코덱 gsc1(`screen_codec_capture`) — 뷰어가 당긴 만큼만 내고, stdin 으로 요청을 받는다.
+    ScreenCodec,
 }
 
 impl NativeCaptureEncoder {
@@ -57,6 +59,7 @@ impl NativeCaptureEncoder {
             Self::MfHardware => "mf-hw",
             Self::MfSoftware => "mf-sw",
             Self::VideoToolbox => "vt",
+            Self::ScreenCodec => "gsc",
         }
     }
 }
@@ -163,12 +166,12 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
                     "mf-hw" => NativeCaptureEncoder::MfHardware,
                     "mf-sw" => NativeCaptureEncoder::MfSoftware,
                     "vt" => NativeCaptureEncoder::VideoToolbox,
+                    "gsc" => NativeCaptureEncoder::ScreenCodec,
                     _ => return Err(invalid()),
                 };
                 encoder.replace(parsed).is_some()
             }
-            // 4:2:0 은 홀수 크기를 담지 못한다.
-            "--size" => size.replace(parse_size(value).filter(|&(w, h)| w > 0 && h > 0 && w % 2 == 0 && h % 2 == 0).ok_or_else(invalid)?).is_some(),
+            "--size" => size.replace(parse_size(value).filter(|&(w, h)| w > 0 && h > 0).ok_or_else(invalid)?).is_some(),
             "--fps" => fps.replace(value.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(invalid)?).is_some(),
             "--max-kbps" => max_kbps.replace(value.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(invalid)?).is_some(),
             // 0~2 는 표준 입출력이다(stdout 이 FLV 스트림이다).
@@ -181,9 +184,14 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
     }
     let missing = |flag: &str| format!("{NATIVE_CAPTURE_ARG} needs {flag}");
     let (width, height) = size.ok_or_else(|| missing("--size"))?;
+    let encoder = encoder.ok_or_else(|| missing("--encoder"))?;
+    // H.264 의 4:2:0 은 홀수 크기를 담지 못한다. gsc 는 화소마다 담으므로 화면 크기 그대로다(뷰어가 1:1 로 그린다).
+    if encoder != NativeCaptureEncoder::ScreenCodec && (width % 2 != 0 || height % 2 != 0) {
+        return Err(format!("--size \"{width}x{height}\" is not valid"));
+    }
     Ok(NativeCaptureArgs {
         source: source.ok_or_else(|| missing("--source"))?,
-        encoder: encoder.ok_or_else(|| missing("--encoder"))?,
+        encoder,
         width,
         height,
         fps: fps.ok_or_else(|| missing("--fps"))?,
@@ -191,6 +199,12 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
         source_fd,
         no_cursor,
     })
+}
+
+/// 이 캡쳐 자식 인자(`NATIVE_CAPTURE_ARG` 부터)가 gsc 실행인가 — 그 자식만 stdin 으로 장 요청을 받는다. 감독 루프 · 권한 입력 중계 · 로그온
+/// 화면 경로가 각자 이것으로 stdin 파이프를 만들지 정한다(중계는 인자만 받으므로 양쪽이 같은 판정을 해야 파이프가 짝지어진다).
+pub(crate) fn capture_args_take_screen_requests(args: &[String]) -> bool {
+    args.split_first().is_some_and(|(mode, rest)| mode == NATIVE_CAPTURE_ARG && parse_native_capture_args(rest).is_ok_and(|parsed| parsed.encoder == NativeCaptureEncoder::ScreenCodec))
 }
 
 /// `args` 는 `NATIVE_CAPTURE_ARG` 뒤의 인자. 돌려주는 값이 종료 코드다(`CAPTURE_EXIT_*`).
@@ -212,21 +226,24 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
                 return CAPTURE_EXIT_ENCODER_OPEN_FAILED;
             }
         },
-        NativeCaptureEncoder::MfHardware | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox => std::path::PathBuf::new(),
+        NativeCaptureEncoder::MfHardware | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec => std::path::PathBuf::new(),
     };
     // 인코더는 원본을 연 뒤에 연다(감독 루프의 `capture_exit_is_not_about_the_screen` 이 그 순서를 안다).
     #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", feature = "fake-agent")), allow(unused_variables))]
-    let encode = |source: &mut dyn CaptureBgraSource| match open_bgra_h264_encoder(&request, &openh264_library) {
-        Ok(mut encoder) => run_bgra_capture(source, &request, encoder.as_mut(), std::io::stdout().lock()),
-        Err(code) => code,
+    let encode = |source: &mut dyn CaptureBgraSource| match request.encoder {
+        NativeCaptureEncoder::ScreenCodec => crate::screen_codec_capture::run_screen_codec_capture(source, &request, std::io::stdin(), std::io::stdout().lock()),
+        _ => match open_bgra_h264_encoder(&request, &openh264_library) {
+            Ok(mut encoder) => run_bgra_capture(source, &request, encoder.as_mut(), std::io::stdout().lock()),
+            Err(code) => code,
+        },
     };
     match (request.source, request.encoder) {
         #[cfg(feature = "fake-agent")]
-        (NativeCaptureSource::TestPattern, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox) => {
+        (NativeCaptureSource::TestPattern, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec) => {
             encode(&mut crate::capture_test_pattern::TestPatternSource::new(request.width, request.height))
         }
         #[cfg(target_os = "linux")]
-        (NativeCaptureSource::X11 { left, top, width, height }, NativeCaptureEncoder::OpenH264) => {
+        (NativeCaptureSource::X11 { left, top, width, height }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::ScreenCodec) => {
             // 도우미와 같은 판정으로 고른다 — 네트워크 너머의 X 서버(TCP)에는 붙지 않는다(desktop_x11.rs).
             let env = |name: &str| std::env::var(name).ok();
             let display = match crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref()) {
@@ -246,12 +263,12 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             }
         }
         #[cfg(target_os = "macos")]
-        (NativeCaptureSource::MacDisplay { display_id }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::VideoToolbox) => match crate::capture_macos::MacCaptureSource::open(display_id, &request) {
+        (NativeCaptureSource::MacDisplay { display_id }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec) => match crate::capture_macos::MacCaptureSource::open(display_id, &request) {
             Ok(mut source) => encode(&mut source),
             Err(code) => code,
         },
         #[cfg(target_os = "linux")]
-        (NativeCaptureSource::PipeWire { node_id }, NativeCaptureEncoder::OpenH264) => {
+        (NativeCaptureSource::PipeWire { node_id }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::ScreenCodec) => {
             use std::os::fd::FromRawFd;
             let Some(fd) = request.source_fd else {
                 agent_log!("capture: a PipeWire source needs --source-fd (the portal's PipeWire connection)");
@@ -270,7 +287,7 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             crate::capture_dxgi_windows::run_dxgi_capture_with_hardware_h264(adapter_index, output_index, &request)
         }
         #[cfg(windows)]
-        (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::MfSoftware) => {
+        (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::ScreenCodec) => {
             match crate::capture_dxgi_windows::DxgiBgraSource::open(adapter_index, output_index, &request) {
                 Ok(mut source) => encode(&mut source),
                 Err(code) => code,
@@ -733,6 +750,8 @@ mod tests {
             NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::OpenH264, width: 1600, height: 900, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false },
             NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, encoder: NativeCaptureEncoder::MfSoftware, width: 2560, height: 1440, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false },
             NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 1 }, encoder: NativeCaptureEncoder::VideoToolbox, width: 2218, height: 1440, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false },
+            // gsc 는 홀수 크기를 그대로 받는다
+            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1366, height: 767, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false },
         ];
         for request in requests {
             let line = request.to_child_args();
@@ -751,6 +770,7 @@ mod tests {
         assert_eq!(requests[4].to_child_args()[2], "pipewire:63");
         assert_eq!(requests[5].to_child_args().join(" "), "--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 4000");
         assert_eq!(requests[6].to_child_args().join(" "), "--capture --source macos:1 --encoder vt --size 2218x1440 --fps 30 --max-kbps 8000");
+        assert_eq!(requests[7].to_child_args().join(" "), "--capture --source dxgi:0:1 --encoder gsc --size 1366x767 --fps 60 --max-kbps 8000");
         // 순서는 상관없다
         assert_eq!(parse_native_capture_args(&args("--fps 30 --max-kbps 4000 --size 1280x720 --encoder openh264 --source test-pattern")), Ok(requests[0]));
         // 물려받은 fd 는 감독 루프가 띄울 때 끝에 붙인다 — 조립한 줄에는 없다
@@ -779,6 +799,7 @@ mod tests {
         }
         for (flag, value) in [
             ("--size", "1281x720"),
+            ("--size", "1280x719"),
             ("--size", "0x720"),
             ("--size", "1280"),
             ("--fps", "0"),
@@ -805,9 +826,11 @@ mod tests {
             assert_eq!(run_native_capture(&line("dxgi:0:0", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
         }
         #[cfg(windows)]
-        for encoder in ["mf-hw", "mf-sw", "openh264"] {
+        for encoder in ["mf-hw", "mf-sw", "openh264", "gsc"] {
             assert_eq!(run_native_capture(&line("dxgi:99:0", encoder)), CAPTURE_EXIT_SOURCE_OPEN_FAILED, "{encoder}");
         }
+        #[cfg(not(windows))]
+        assert_eq!(run_native_capture(&line("dxgi:0:0", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         // Linux 에서는 화면을 잡는다(그 시험은 tests/x11_capture_process.rs) — 여기서 부르면 테스트의 stdout 에 FLV 를 쏟는다.
         #[cfg(not(target_os = "linux"))]
         assert_eq!(run_native_capture(&line("x11:0,0,640x360", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
@@ -901,7 +924,7 @@ mod tests {
         assert!(items[1] == FlvVideoItem::CursorShape(crate::capture_test_pattern::test_pattern_cursor_shape()), "{:?}", items[1]);
         let frames: Vec<_> = items[2..].iter().map(|item| match item {
             FlvVideoItem::Frame { keyframe, ts_ms, data } => (*keyframe, *ts_ms, data),
-            FlvVideoItem::AvcConfig(_) => panic!("a second avcC"),
+            FlvVideoItem::AvcConfig(_) | FlvVideoItem::ScreenConfig(_) => panic!("a second stream head"),
             FlvVideoItem::CursorShape(_) => panic!("a second cursor shape"),
         }).collect();
         assert!(frames.len() >= 9, "{:?}: {} frames", request.encoder, frames.len());
@@ -945,7 +968,7 @@ mod tests {
         let (mut configs, mut frames) = (0, 0);
         while let Some(item) = parser.next_item().unwrap() {
             match item {
-                FlvVideoItem::AvcConfig(_) => configs += 1,
+                FlvVideoItem::AvcConfig(_) | FlvVideoItem::ScreenConfig(_) => configs += 1,
                 FlvVideoItem::Frame { .. } => frames += 1,
                 FlvVideoItem::CursorShape(shape) => panic!("no shape was offered: {shape:?}"),
             }
@@ -979,6 +1002,7 @@ mod tests {
         while let Some(item) = parser.next_item().unwrap() {
             kinds.push(match item {
                 FlvVideoItem::AvcConfig(_) => "avcC".to_string(),
+                FlvVideoItem::ScreenConfig(_) => "screen header".to_string(),
                 FlvVideoItem::Frame { .. } => "frame".to_string(),
                 FlvVideoItem::CursorShape(got) => format!("shape hot {}", got.hot_x),
             });

@@ -56,7 +56,7 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 21] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 24] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
@@ -74,6 +74,10 @@ pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 21] = [
     "remote_viewer_set_display_mode",
     // 영상에 커서를 그릴지 바꾼다(§10-P) — 제어 세션만 지나간다(뷰어 net · 호스트 net 이 거른다)
     "remote_viewer_video_cursor",
+    // 화면 코덱의 장 요청 · 초기화 · [동영상 모드] — 그 탭이 받는 영상에만 작용한다(보기 전용 세션도 지나간다)
+    "remote_viewer_screen_request",
+    "remote_viewer_screen_reset",
+    "remote_viewer_video_mode",
     "remote_viewer_disconnect",
     "remote_viewer_close_tab",
     "remote_viewer_move_tab_to_new_window",
@@ -353,6 +357,9 @@ pub(crate) struct RemoteViewerTab {
     pub session_id: u64,
     pub host_name: String,
     pub want: RemotePermission,
+    /// 이 탭의 [동영상 모드] — 창이 마지막으로 `remote_viewer_video_mode` 에 넘긴 값. 새 창으로 옮긴 탭이 이 값으로 시작한다(안 그러면 새 창이
+    /// 꺼짐으로 시작해 호스트를 gsc 로 되돌렸다).
+    pub video_mode: bool,
 }
 
 /// 뷰어 창이 `remote_viewer_window_attach` 로 받는 알림 — `src/lib/ipc.ts` 의 `RemoteViewerWindowEvent`. 이 창은 이벤트 권한이
@@ -591,7 +598,7 @@ pub(crate) fn place_remote_viewer_tab(target: RemoteViewerTarget, host_name: &st
         let new_window = existing.is_none();
         let window = existing.unwrap_or_else(|| link.next_window_label());
         link.sessions_opened += 1;
-        let tab = RemoteViewerTab { session_id: link.sessions_opened, host_name: host_name.to_string(), want: target.want };
+        let tab = RemoteViewerTab { session_id: link.sessions_opened, host_name: host_name.to_string(), want: target.want, video_mode: false };
         link.tabs.push(ViewerTab { tab: tab.clone(), host_id: target.host_id, owner_window: window.clone(), connect_gate: Arc::default(), connecting: 0, net: None });
         if !new_window {
             link.send_window_event(&window, RemoteViewerWindowEvent::FocusTab { tab: tab.clone() });
@@ -690,7 +697,7 @@ fn start_viewer_net_session(
     target: &RemoteViewerTarget,
     to_window: Channel<Response>,
     handover: bool,
-    hide_video_cursor: bool,
+    requested: RemoteViewerConnectVideo,
 ) -> Result<ViewerNetSession, IpcError> {
     let app = webview.app_handle();
     let host = crate::commands::saved_remote_viewer_host(app, &target.host_id)?;
@@ -702,7 +709,9 @@ fn start_viewer_net_session(
         // macOS 키체인(M1c)이 붙기 전에는 세 OS 모두 뷰어 net 이 키 파일을 읽는다
         viewer_key: None,
         handover,
-        hide_video_cursor,
+        hide_video_cursor: requested.hide_video_cursor,
+        screen_codec: requested.screen_codec,
+        video_mode: requested.video_mode,
     };
     let net_exe = remote_binary_paths(app)?.net;
     let key_file = crate::commands::remote_viewer_key_file(app)?;
@@ -974,7 +983,7 @@ fn forward_viewer_net_output(
     let arrival_clock = Instant::now();
     let mut arrival_lag = ViewerVideoArrivalLag::default();
     // 품질 단 · boost 가 바뀐 실행만 적는다 — 흐림 · 밀림 보고를 로그로 거꾸로 짚을 때 "그때 몇 단이었나"(session-15)
-    let mut logged_quality: Option<(u8, bool)> = None;
+    let mut logged_quality: Option<(u8, bool, bool)> = None;
     let mut to_window = |bytes: Vec<u8>, kind: ViewerWindowMessageKind| {
         // 건수 상한에 걸리면 다음 1초까지 쉰다 — 끊지 않는다(역압이 풀린 직후의 몰림은 정상이다). 쉬는 사이 끝내기가 시작됐으면
         // 보내지 않는다(받았다고 치고 넘어가면 아래 루프가 남은 출력을 비운다)
@@ -1040,11 +1049,11 @@ fn forward_viewer_net_output(
                     match &message {
                         ViewerNetToGuiMessage::VideoHeader(header) => {
                             arrival_lag.on_video_header();
-                            if logged_quality != Some((header.rung, header.boost)) {
-                                logged_quality = Some((header.rung, header.boost));
+                            if logged_quality != Some((header.rung, header.boost, header.screen.is_some())) {
+                                logged_quality = Some((header.rung, header.boost, header.screen.is_some()));
                                 log::info!(
-                                    "[remote-viewer] quality rung {} boost {} ({}x{} @{}fps, run {}, connect #{connect_seq}, session #{session_id})",
-                                    header.rung, header.boost, header.width, header.height, header.fps, header.run_id
+                                    "[remote-viewer] quality rung {} boost {} codec {} ({}x{} @{}fps, run {}, connect #{connect_seq}, session #{session_id})",
+                                    header.rung, header.boost, header.screen.as_ref().map_or("h264", |screen| screen.codec.as_str()), header.width, header.height, header.fps, header.run_id
                                 );
                             }
                         }
@@ -1179,6 +1188,17 @@ fn rebind_viewer_net_session(session: &ViewerNetSession, sink: ViewerWindowSink)
     Some(previous)
 }
 
+/// 접속이 청하는 영상 — 뷰어 net 의 `Start` 에 그대로 실린다.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RemoteViewerConnectVideo {
+    /// 창의 커서 선택이 "원격 모양"이다(§10-P).
+    pub hide_video_cursor: bool,
+    /// 창의 화면 코덱 디코더가 떴다.
+    pub screen_codec: bool,
+    /// 이 탭의 [동영상 모드].
+    pub video_mode: bool,
+}
+
 /// 그 탭의 접속을 시작하고 곧바로 돌아온다 — 이후 진행은 `to_window` 로 간다. 그 탭의 접속이 이미 살아 있으면(새 창으로 옮겼다 ·
 /// 창이 리로드됐다) 새로 걸지 않고 받는 곳만 이 Channel 로 바꾼다 — 승인을 다시 받지 않는다. 끝이 정해진 접속(끊김이 창에 갔다 ·
 /// 끝내는 중)은 뷰어 net 이 아직 떠 있어도 살아 있는 것이 아니다 — 그것을 끝내고 새로 건다. 판정은 창이 보낸 의도가 아니라 접속의
@@ -1186,7 +1206,7 @@ fn rebind_viewer_net_session(session: &ViewerNetSession, sink: ViewerWindowSink)
 ///
 /// 뷰어 창만, 그 탭의 주인 창만 부를 수 있다: 접속이 끝나면 **그 창 몫의 Tauri 큐를 버리는데**(다른 탭이 쓰지 않을 때), 그 창에 다른
 /// Channel(메인 창이라면 터미널 출력)이 있으면 그것들이 멎는다. 뷰어 창의 큰 Channel 메시지는 탭들의 접속 몫뿐이다(창 알림은 작다).
-pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_window: Channel<Response>, handover: bool, hide_video_cursor: bool) -> Result<(), IpcError> {
+pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_window: Channel<Response>, handover: bool, requested: RemoteViewerConnectVideo) -> Result<(), IpcError> {
     let window = webview.label().to_string();
     if !is_remote_viewer_window_label(&window) {
         return Err(IpcError::new(ErrorCode::PermissionDenied, text_remote::remote_viewer_connect_wrong_window()));
@@ -1228,7 +1248,7 @@ pub(crate) fn viewer_net_connect(webview: tauri::Webview, session_id: u64, to_wi
                 return Err(cancelled());
             }
         }
-        start_viewer_net_session(&webview, session_id, connect_seq, &target, to_window, handover, hide_video_cursor)
+        start_viewer_net_session(&webview, session_id, connect_seq, &target, to_window, handover, requested)
     })();
     // 띄우는 사이에 탭이 닫혔다 · 앱이 끝난다 — 볼 창이 없는 접속을 남기지 않는다. 읽기 스레드가 이미 끝을 봤다(뷰어 net 이 곧바로
     // 끝났다 · 창이 첫 메시지조차 받지 않았다)면 사유는 Channel 로 갔다
@@ -1266,6 +1286,16 @@ pub(crate) fn viewer_net_send(window: &str, session_id: u64, message: &GuiToView
     let frame = encode_viewer_net_message(message)?;
     let mut link = viewer_link();
     let session = link.tab_owned_by(session_id, window)?.net.as_ref().ok_or_else(viewer_net_not_connected)?;
+    viewer_net_try_send(session, frame)
+}
+
+/// 탭의 [동영상 모드]를 적고 그 탭의 뷰어 net 에 넘긴다. 보내기가 실패해도(대기열이 참) 탭의 선택은 이 값이다 — 창이 다시 보낸다.
+pub(crate) fn viewer_net_send_video_mode(window: &str, session_id: u64, on: bool) -> Result<(), IpcError> {
+    let frame = encode_viewer_net_message(&GuiToViewerNetMessage::VideoMode { on })?;
+    let mut link = viewer_link();
+    let tab = link.tab_owned_by(session_id, window)?;
+    tab.tab.video_mode = on;
+    let session = tab.net.as_ref().ok_or_else(viewer_net_not_connected)?;
     viewer_net_try_send(session, frame)
 }
 
@@ -1603,7 +1633,7 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_twenty_one_viewer_commands() {
+    fn viewer_window_reaches_only_the_twenty_four_viewer_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
@@ -1622,9 +1652,12 @@ mod tests {
             "remote_viewer_release_all",
             "remote_viewer_resume",
             "remote_viewer_save_snapshot",
+            "remote_viewer_screen_request",
+            "remote_viewer_screen_reset",
             "remote_viewer_select_display",
             "remote_viewer_set_display_mode",
             "remote_viewer_video_cursor",
+            "remote_viewer_video_mode",
             "remote_viewer_video_stats",
             "remote_viewer_window_attach",
         ];
@@ -1882,7 +1915,7 @@ mod tests {
         // `src/lib/remote-video-decoder.ts` 의 parseRemoteViewerLinkMessage 가 푸는 모양이다 — 바꾸면 그쪽도 같이 바꾼다
         let state = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::AwaitingApproval };
         assert_eq!(viewer_window_json_message(&state).unwrap(), [&[1u8][..], &br#"{"type":"State","state":{"phase":"awaitingApproval"}}"#[..]].concat());
-        let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 2, width: 2560, height: 1440, fps: 60, rung: 0, boost: false, avcc: "AQ==".into() });
+        let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 2, width: 2560, height: 1440, fps: 60, rung: 0, boost: false, avcc: "AQ==".into(), screen: None });
         assert_eq!(
             viewer_window_json_message(&header).unwrap()[1..],
             br#"{"type":"VideoHeader","runId":1,"displayId":2,"width":2560,"height":1440,"fps":60,"rung":0,"avcc":"AQ=="}"#[..]
@@ -1971,7 +2004,7 @@ mod tests {
         let json = |message: &ViewerNetToGuiMessage| encode_local_json_frame(message).unwrap();
         let state = |state| ViewerNetToGuiMessage::State { state };
         let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: false, auto_approved: false, can_lock: false });
-        let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, boost: false, avcc: "AQ==".into() });
+        let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, boost: false, avcc: "AQ==".into(), screen: None });
         let denied = state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: gpv_remote_core::wire::RemoteDeniedReason::Rejected } });
         let lost = viewer_window_json_message(&state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::ConnectionLost })).unwrap();
         let keyframe = [1u8, 0x10, 0x27, 0, 0, 0xAA, 0xBB];
@@ -2211,7 +2244,7 @@ mod tests {
 
     fn test_tab(session_id: u64, owner_window: &str) -> ViewerTab {
         ViewerTab {
-            tab: RemoteViewerTab { session_id, host_name: format!("host {session_id}"), want: RemotePermission::Control },
+            tab: RemoteViewerTab { session_id, host_name: format!("host {session_id}"), want: RemotePermission::Control, video_mode: false },
             host_id: format!("host-{session_id}"),
             owner_window: owner_window.to_string(),
             connect_gate: Arc::default(),
@@ -2256,6 +2289,20 @@ mod tests {
         end_viewer_net_session(ending(u64::MAX - 33));
         assert_eq!(discards.load(Ordering::SeqCst), 1);
         remove_test_tabs();
+    }
+
+    /// [동영상 모드]는 탭에 적힌다 — 새 창으로 옮긴 탭(`move_viewer_tab_to_new_window` 가 주는 사본)이 그 값으로 시작한다. 접속이 없거나
+    /// 보내기가 실패해도 적는다(창이 다시 보낸다). 남의 탭이면 적지 않는다.
+    #[test]
+    fn a_tab_remembers_its_video_mode_for_the_window_it_moves_to() {
+        let session_id = u64::MAX - 51;
+        let window = "remote-viewer-test-video-mode";
+        viewer_link().tabs.push(test_tab(session_id, window));
+        assert_eq!(viewer_net_send_video_mode(window, session_id, true).map_err(|e| e.code), Err(viewer_net_not_connected().code));
+        assert_eq!(viewer_net_send_video_mode("remote-viewer-test-other", session_id, false).map_err(|e| e.code), Err(ErrorCode::PermissionDenied));
+        let remembered = viewer_link().tabs.iter().find(|tab| tab.tab.session_id == session_id).map(|tab| tab.tab.clone());
+        viewer_link().tabs.retain(|tab| tab.tab.session_id != session_id);
+        assert_eq!(remembered.map(|tab| tab.video_mode), Some(true));
     }
 
     /// 탭을 새 창으로 옮긴다: 새 창은 그 세션의 마지막 상태부터 받고, 영상은 새 캡쳐 run 을 청하며, 옛 창이 끝내지 않은 몫은 셈에서
@@ -2373,7 +2420,7 @@ mod tests {
     fn json_messages_count_toward_the_unfinished_cap() {
         let mut output = encode_local_version_frame(REMOTE_APP_VERSION).unwrap();
         for run_id in 1..=3 {
-            let header = RemoteVideoStreamHeader { run_id, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, boost: false, avcc: "A".repeat(200_000) };
+            let header = RemoteVideoStreamHeader { run_id, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, boost: false, avcc: "A".repeat(200_000), screen: None };
             output.extend(encode_local_json_frame(&ViewerNetToGuiMessage::VideoHeader(header)).unwrap());
         }
         output.extend(gpv_remote_core::local_frame::encode_local_video_frame(&[1u8, 0x10, 0x27, 0, 0, 0xAA, 0xBB]).unwrap());

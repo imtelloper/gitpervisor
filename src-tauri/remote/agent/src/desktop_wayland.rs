@@ -255,12 +255,19 @@ impl WaylandDesktop {
 
     /// 후보는 그 디스플레이의 PipeWire 스트림 하나다. 없는 번호는 주 모니터로 간다(X11 과 같다). 포인터도 이 스트림을 가리킨다.
     /// 세션이 없거나 닫혔으면 빈 목록.
-    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
+    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         let stream = display_output_for_id(&self.streams, display_id).copied();
         self.input.aim_pointer_at(stream);
         let (Some(stream), Some(session)) = (stream, self.live_session()) else { return Vec::new() };
         let session = Arc::clone(session);
-        vec![crate::capture_args::pipewire_capture_child_spec(stream.node, stream.size.0, stream.size.1, rung, viewer_box, Arc::new(move || session.open_pipewire_remote()))]
+        let source_fd: crate::capture_supervisor::CaptureSourceFdOpener = Arc::new(move || session.open_pipewire_remote());
+        // gsc 도 같은 스트림을 잡는다 — 띄울 때마다 새 PipeWire 연결을 여는 것도 같다
+        let screen_codec = screen_codec.then(|| CaptureChildSpec {
+            source_fd: Some(Arc::clone(&source_fd)),
+            ..crate::capture_args::screen_codec_capture_child_spec(crate::native_capture::NativeCaptureSource::PipeWire { node_id: stream.node }, stream.size.0, stream.size.1, viewer_box)
+        });
+        let openh264 = crate::capture_args::pipewire_capture_child_spec(stream.node, stream.size.0, stream.size.1, rung, viewer_box, source_fd);
+        screen_codec.into_iter().chain([openh264]).collect()
     }
 
     /// ponytail: 세션 도중의 모니터 구성 변경(꽂고 뽑기 · 해상도)은 따라가지 않는다 — 스트림은 동의 창에서 고른 그대로다. 따라가려면
@@ -383,7 +390,7 @@ mod tests {
         // 화면을 잡기 전의 이동은 기준 스트림이 없어 버린다(X11 과 같다)
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 0 }]);
         // 포털 세션이 없으면 띄울 캡쳐도 없다 — 그래도 포인터는 그 스트림을 가리킨다
-        assert!(desktop.capture_child_specs(0, 0, DEFAULT_BOX).is_empty());
+        assert!(desktop.capture_child_specs(0, 0, DEFAULT_BOX, false).is_empty());
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 0 }, RemoteInputEvent::Key { code: "KeyA".into(), down: true, repeat: false }]);
         desktop.release_inputs(&[RemoteInputEvent::Key { code: "KeyA".into(), down: false, repeat: false }]);
         assert_eq!(
@@ -404,15 +411,15 @@ mod tests {
         let mut desktop = WaylandDesktop::recording_inputs(streams.clone(), Arc::clone(&recorded));
         assert_eq!(desktop.displays(), [RemoteDisplay { id: 0, width: 1280, height: 1024, primary: false, modes: Vec::new() }, RemoteDisplay { id: 1, width: 1920, height: 1080, primary: true, modes: Vec::new() }]);
         let corner = [RemoteInputEvent::Move { x: 65535, y: 65535 }];
-        desktop.capture_child_specs(0, 0, DEFAULT_BOX);
+        desktop.capture_child_specs(0, 0, DEFAULT_BOX, false);
         desktop.inject(&corner);
         assert_eq!(take_recorded(), [WaylandInjectedInput::Motion { stream: 71, x: 1279.0, y: 1023.0 }]);
         // 뷰어가 툴바에서 다른 모니터로 바꿨다 — 같은 자리가 그 스트림의 좌표로 간다
-        desktop.capture_child_specs(1, 0, DEFAULT_BOX);
+        desktop.capture_child_specs(1, 0, DEFAULT_BOX, false);
         desktop.inject(&corner);
         assert_eq!(take_recorded(), [WaylandInjectedInput::Motion { stream: 72, x: 1919.0, y: 1079.0 }]);
         // 없는 번호는 주 모니터로 간다
-        desktop.capture_child_specs(9, 0, DEFAULT_BOX);
+        desktop.capture_child_specs(9, 0, DEFAULT_BOX, false);
         desktop.inject(&corner);
         assert_eq!(take_recorded(), [WaylandInjectedInput::Motion { stream: 72, x: 1919.0, y: 1079.0 }]);
         // 캡쳐 인자는 그 디스플레이의 node 를 잡는다
@@ -499,7 +506,7 @@ mod tests {
         let primary = displays.iter().find(|display| display.primary).expect("a primary display").id;
         let stream = session.streams[primary as usize];
         // 포인터가 그 스트림을 가리키게 한다(캡쳐 자식은 띄우지 않고 아래에서 원본을 직접 연다)
-        assert_eq!(desktop.capture_child_specs(primary, 0, viewer_box).len(), 1);
+        assert_eq!(desktop.capture_child_specs(primary, 0, viewer_box, false).len(), 1);
         let (width, height) = crate::capture_args::software_encoder_frame_size(stream.size.0, stream.size.1, 0, viewer_box);
         let request = NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: stream.node }, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false };
         let pipewire = session.open_pipewire_remote().expect("OpenPipeWireRemote");

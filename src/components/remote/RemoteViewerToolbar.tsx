@@ -3,7 +3,7 @@
 // 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
 // 최대화 · 전체 화면뿐이다(capabilities/remote-viewer.json).
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Keyboard, Languages, Lock, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Proportions, TimerReset, Unplug, X, ZoomIn } from "lucide-react";
+import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, Film, FolderOpen, Keyboard, Languages, Lock, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Proportions, RefreshCw, TimerReset, Unplug, X, ZoomIn } from "lucide-react";
 import { type Ref, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
@@ -250,6 +250,8 @@ export function RemoteViewerSessionControls({
   videoStats,
   userPaused,
   onTogglePause,
+  videoMode,
+  onScreenRefresh,
   onSecureAttention,
   onToggleHangul,
   scale,
@@ -268,6 +270,10 @@ export function RemoteViewerSessionControls({
   videoStats: RemoteVideoStats | null;
   userPaused: boolean;
   onTogglePause: () => void;
+  /** [동영상 모드] — 접속해 있고 이 창이 H.264 를 풀 때만 준다. */
+  videoMode?: { on: boolean; onToggle: () => void };
+  /** [새로 고침](초기화 장) — 지금 그리는 것이 자체 화면 코덱(gsc1)일 때만 준다. */
+  onScreenRefresh?: () => void;
   /** 한/영과 같은 조건에 호스트가 Windows 일 때만 준다(SAS 는 Windows 호스트만 낸다) — 없으면 버튼을 그리지 않는다. */
   onSecureAttention?: () => void;
   /** 입력이 나갈 때(제어 · 접속 중 · 일시정지 아님)만 준다 — 없으면 버튼을 그리지 않는다. */
@@ -323,7 +329,7 @@ export function RemoteViewerSessionControls({
                   `${t.pathTitle(view.path.path)}${typeof view.linkHealth?.rttMs === "number" ? ` ${t.appRttTitle(view.linkHealth.rttMs)}` : ""}`,
                 t.statsToggleTitle,
                 statsShown && t.videoStatsTitle,
-                statsShown && t.qualityTitle,
+                statsShown && videoStats?.codec !== "gsc1" && t.qualityTitle,
                 statsShown &&
                   videoStats &&
                   videoStats.inputEchoMs !== null &&
@@ -347,7 +353,8 @@ export function RemoteViewerSessionControls({
                 className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 flex flex-col gap-0.5 whitespace-nowrap rounded-md border border-edge bg-panel px-2 py-1 font-mono text-[11px] tabular-nums text-fg-muted shadow-lg"
               >
                 {videoStats && <span data-gpv="remote-viewer-video-stats">{t.videoStatsLine(videoStats)}</span>}
-                {view.quality && (
+                {/* 화질 단은 H.264 사다리의 것 — gsc1 은 자식이 장마다 눈금을 정해 늘 "단 0" 으로만 보인다 */}
+                {view.quality && videoStats?.codec !== "gsc1" && (
                   <span data-gpv="remote-viewer-quality" data-rung={view.quality.rung} data-boost={view.quality.boost}>
                     {t.qualityLine(view.quality.rung, view.quality.boost, view.encoderFallback)}
                   </span>
@@ -600,6 +607,34 @@ export function RemoteViewerSessionControls({
               className={remoteViewerToolBtnCls}
             >
               <Languages size={12} aria-hidden />
+            </button>
+          )}
+          {onScreenRefresh && (
+            <button
+              data-gpv="remote-viewer-screen-refresh"
+              title={t.screenRefreshTitle}
+              aria-label={t.screenRefresh}
+              // 포커스를 canvas 에 둔다 — 한/영 버튼과 같은 이유
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onScreenRefresh}
+              className={remoteViewerToolBtnCls}
+            >
+              <RefreshCw size={12} aria-hidden />
+            </button>
+          )}
+          {videoMode && (
+            <button
+              data-gpv="remote-viewer-video-mode"
+              aria-pressed={videoMode.on}
+              title={videoMode.on ? t.videoModeOnTitle : t.videoModeOffTitle}
+              aria-label={t.videoMode}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={videoMode.onToggle}
+              className={videoMode.on ? `${remoteViewerToolBtnBaseCls} bg-accent/15 text-accent hover:bg-accent/25` : remoteViewerToolBtnCls}
+            >
+              <Film size={12} aria-hidden />
+              {/* 켜져 있을 때만 이름을 보인다 — "끝나면 잠그기"와 같은 규칙 */}
+              {videoMode.on && <span className={remoteViewerNarrowHiddenCls}>{t.videoMode}</span>}
             </button>
           )}
           <button
