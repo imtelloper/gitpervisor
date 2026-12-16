@@ -230,7 +230,7 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
   );
 
   // 보낸 것을 순서대로 적고, 응답은 검사가 직접 준다.
-  const attach = () => {
+  const attach = (hostOs = "windows") => {
     const listeners = new Map();
     const canvas = {
       addEventListener: (type, run) => listeners.set(type, run),
@@ -244,6 +244,7 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     const call = (command, events) =>
       new Promise((resolve, reject) => calls.push({ command, events, resolve, reject }));
     const detach = input.attachRemoteInputCapture(canvas, {
+      hostOs,
       videoSize: () => ({ width: 100, height: 100 }),
       sendInputBatch: (events) => call("input", events),
       releaseAll: () => call("release_all", []),
@@ -252,14 +253,37 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     });
     // 뷰어 키보드의 Lock 켜짐 — 검사가 바꾼다.
     const locks = { CapsLock: false, NumLock: false };
-    const key = (type, code, repeat = false) =>
-      listeners.get(type)({ type, code, repeat, getModifierState: (name) => locks[name] ?? false, preventDefault() {} });
+    const key = (type, code, repeat = false, name = "") =>
+      listeners.get(type)({ type, code, key: name, repeat, getModifierState: (name) => locks[name] ?? false, preventDefault() {} });
     const move = (x, y) => windowListeners.get("mousemove")({ target: canvas, clientX: x, clientY: y });
     const fire = (type, init) =>
       listeners.get(type)({ ctrlKey: false, shiftKey: false, altKey: false, clientX: 50, clientY: 50, preventDefault() {}, ...init });
     return { calls, failures, userInputs, detach, key, move, fire, locks, blur: () => listeners.get("blur")() };
   };
   const busy = { code: "BUSY", message: "viewer net is not reading", stderr: null };
+
+  {
+    // 한/영 키 — 한국어 Windows 배열은 code AltRight · key HangulMode 로 준다(2026-12-16 VM 실측)
+    const press = async (hostOs, code, name) => {
+      const capture = attach(hostOs);
+      const sent = [];
+      for (const [type, repeat] of [["keydown", false], ["keydown", true], ["keyup", false]]) {
+        const before = capture.calls.length;
+        capture.key(type, code, repeat, name);
+        for (const call of capture.calls.slice(before)) {
+          sent.push(...call.events);
+          call.resolve();
+        }
+        await settle();
+      }
+      capture.detach();
+      return sent.filter((event) => event.t !== "lockState").map((event) => event.t === "key" ? `${event.code}:${event.down}` : event.t).join();
+    };
+    check("macOS 호스트에는 한/영 키가 전환 한 번으로 간다(반복 · 뗌 없음)", (await press("macos", "AltRight", "HangulMode")) === "hangulToggle" && (await press("macos", "Lang1", "HangulMode")) === "hangulToggle");
+    check("macOS 호스트에서도 진짜 오른쪽 Alt 는 키 그대로다", (await press("macos", "AltRight", "Alt")) === "AltRight:true,AltRight:true,AltRight:false");
+    check("Windows 호스트: 한/영 자리의 AltRight 는 그대로, 배열이 모르는 Lang1 만 전환으로", (await press("windows", "AltRight", "HangulMode")) === "AltRight:true,AltRight:true,AltRight:false" && (await press("windows", "Lang1", "")) === "hangulToggle");
+    check("Linux 호스트에는 한/영 키도 키 그대로다", (await press("linux", "AltRight", "HangulMode")) === "AltRight:true,AltRight:true,AltRight:false" && (await press("linux", "Lang1", "HangulMode")) === "Lang1:true,Lang1:true,Lang1:false");
+  }
 
   {
     const capture = attach();

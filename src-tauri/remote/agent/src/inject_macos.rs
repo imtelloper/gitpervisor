@@ -36,6 +36,8 @@ pub(crate) enum MacInjectedInput {
     Scroll { lines_y: i32, lines_x: i32 },
     /// HID 시스템의 Caps Lock 잠금을 이 값으로 둔다 — 키 이벤트(kVK_CapsLock)로는 잠금이 뒤집히지 않는다.
     CapsLock { on: bool },
+    /// [한/영] — 시스템의 입력 소스 단축키를 누르고 뗀다. 어느 키인지는 넣는 순간에 읽는다(`macos_input_source_shortcut`).
+    InputSourceShortcut,
 }
 
 /// 수식키 `code` → 그 키가 켜는 플래그. 왼쪽 · 오른쪽을 따로 세어 한쪽만 떼도 다른 쪽 플래그가 남는다.
@@ -73,6 +75,34 @@ struct LastClick {
     count: i64,
 }
 
+/// 입력 소스를 바꾸는 시스템 단축키 하나.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MacShortcut {
+    keycode: u16,
+    flags: u64,
+}
+
+/// `com.apple.symbolichotkeys` 의 항목 하나 — `parameters` 는 [글자, 키코드, 수식키 플래그]다. 플래그의 비트는 CGEventFlags 와 같다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MacSymbolicHotKey {
+    enabled: bool,
+    parameters: Option<[i64; 3]>,
+}
+
+/// 입력 소스를 바꿀 단축키를 고른다: "이전 입력 소스 선택"(60 — 기본 ⌃Space)이 먼저, 꺼 두었으면 "입력 메뉴에서 다음 소스 선택"(61 —
+/// 기본 ⌃⌥Space). 사용자가 건드린 적 없는 단축키는 설정에 없다 — 기본값으로 켜져 있다. None = 둘 다 꺼 두었다.
+fn mac_input_source_shortcut(previous: Option<MacSymbolicHotKey>, next: Option<MacSymbolicHotKey>) -> Option<MacShortcut> {
+    const SPACE: u16 = 49;
+    let previous_default = MacShortcut { keycode: SPACE, flags: kCGEventFlagMaskControl };
+    let next_default = MacShortcut { keycode: SPACE, flags: kCGEventFlagMaskControl | kCGEventFlagMaskAlternate };
+    [(previous, previous_default), (next, next_default)].into_iter().find_map(|(saved, default)| match saved {
+        None => Some(default),
+        Some(MacSymbolicHotKey { enabled: false, .. }) => None,
+        Some(MacSymbolicHotKey { parameters: None, .. }) => Some(default),
+        Some(MacSymbolicHotKey { parameters: Some([_, keycode, flags]), .. }) => Some(MacShortcut { keycode: u16::try_from(keycode).ok()?, flags: u64::try_from(flags).ok()? }),
+    })
+}
+
 /// 변환이 기억하는 것: 포인터 자리 · 눌린 버튼 · 눌린 수식키 · 클릭 횟수 · 휠 나머지.
 pub(crate) struct MacInputState {
     pointer: Option<MacPointerTarget>,
@@ -102,8 +132,7 @@ impl MacInputState {
             .map_or((kCGEventMouseMoved, 0), |(cg_button, _, _, dragged)| (dragged, cg_button))
     }
 
-    /// 이벤트 하나를 `inputs` 에 잇는다. false = 바꿀 수 없어 버렸다(표에 없는 키 · 화면을 고르기 전의 이동 · 모르는 버튼 · 이 호스트가
-    /// 아직 못 하는 [한/영] · 모르는 종류). `here` = 아직 움직인 적이 없을 때 버튼을 누를 자리(지금 커서 자리).
+    /// 이벤트 하나를 `inputs` 에 잇는다. false = 바꿀 수 없어 버렸다(표에 없는 키 · 화면을 고르기 전의 이동 · 모르는 버튼 · 모르는 종류). `here` = 아직 움직인 적이 없을 때 버튼을 누를 자리(지금 커서 자리).
     /// `host_locks` = 묶음 앞에서 읽은 호스트의 Lock 켜짐(묶음에 `LockState` 가 있을 때만).
     fn push(&mut self, event: &RemoteInputEvent, now: Instant, here: (f64, f64), host_locks: &mut Option<LockKeyStates>, inputs: &mut Vec<MacInjectedInput>) -> bool {
         match event {
@@ -162,8 +191,10 @@ impl MacInputState {
                     host.caps = Some(on);
                 }
             }
-            // 입력 소스 전환(TIS)은 다음 단계다 — 그동안은 물리 키(Caps Lock · ⌃Space)로 바꾼다.
-            RemoteInputEvent::HangulToggle | RemoteInputEvent::Unknown => return false,
+            // TIS(`TISSelectInputSource`)를 쓰지 않는다 — 메인 스레드 전용이고, 배경 프로세스가 한국어 같은 입력기를 고르면 메뉴 막대의
+            // 표시만 바뀌고 앞에 있는 앱의 입력은 그대로인 문제가 알려져 있다. 단축키는 시스템이 앞의 앱까지 함께 바꾼다.
+            RemoteInputEvent::HangulToggle => inputs.push(MacInjectedInput::InputSourceShortcut),
+            RemoteInputEvent::Unknown => return false,
         }
         true
     }
@@ -211,6 +242,58 @@ fn set_macos_caps_lock(on: bool) -> bool {
     }
 }
 
+/// 사전 안의 정수(CFNumber · CFBoolean). 다른 형이거나 없으면 None.
+///
+/// # Safety
+/// `value` 는 NULL 이거나 살아 있는 CF 객체다.
+unsafe fn cf_integer(value: CFTypeRef) -> Option<i64> {
+    if value.is_null() {
+        return None;
+    }
+    let type_id = CFGetTypeID(value);
+    if type_id == CFBooleanGetTypeID() {
+        return Some(i64::from(CFBooleanGetValue(value)));
+    }
+    let mut number = 0i64;
+    (type_id == CFNumberGetTypeID() && CFNumberGetValue(value, kCFNumberSInt64Type, std::ptr::addr_of_mut!(number).cast()) != 0).then_some(number)
+}
+
+/// `dictionary[key]` — `dictionary` 가 사전이 아니거나 키가 없으면 NULL.
+///
+/// # Safety
+/// `dictionary` 는 NULL 이거나 살아 있는 CF 객체다. 돌려주는 값은 그 사전이 쥐고 있다(Get 규칙).
+unsafe fn cf_dictionary_value(dictionary: CFTypeRef, key: &std::ffi::CStr) -> CFTypeRef {
+    if dictionary.is_null() || CFGetTypeID(dictionary) != CFDictionaryGetTypeID() {
+        return std::ptr::null();
+    }
+    OwnedCFString::new(key).map_or(std::ptr::null(), |key| CFDictionaryGetValue(dictionary, key.0))
+}
+
+/// 이 Mac 에서 지금 입력 소스를 바꾸는 단축키. None = 사용자가 둘 다 꺼 두었다. 넣을 때마다 읽는다 — 세션 중에 설정을 바꿀 수 있다.
+fn macos_input_source_shortcut() -> Option<MacShortcut> {
+    let (key, application) = (OwnedCFString::new(c"AppleSymbolicHotKeys")?, OwnedCFString::new(c"com.apple.symbolichotkeys")?);
+    // SAFETY: Copy 규칙으로 받은 설정 하나를 읽는 동안만 쥐고 놓는다. 안의 값은 형을 확인하고 꺼낸다.
+    unsafe {
+        let hot_keys = CFPreferencesCopyAppValue(key.0, application.0);
+        let read = |id: &std::ffi::CStr| {
+            let entry = cf_dictionary_value(hot_keys, id);
+            if entry.is_null() {
+                return None;
+            }
+            let parameters = cf_dictionary_value(cf_dictionary_value(entry, c"value"), c"parameters");
+            let parameters = (!parameters.is_null() && CFGetTypeID(parameters) == CFArrayGetTypeID() && CFArrayGetCount(parameters) == 3)
+                .then(|| [0, 1, 2].map(|index| cf_integer(CFArrayGetValueAtIndex(parameters, index))))
+                .and_then(|[character, keycode, flags]| Some([character?, keycode?, flags?]));
+            Some(MacSymbolicHotKey { enabled: cf_integer(cf_dictionary_value(entry, c"enabled")) != Some(0), parameters })
+        };
+        let shortcut = mac_input_source_shortcut(read(c"60"), read(c"61"));
+        if !hot_keys.is_null() {
+            CFRelease(hot_keys);
+        }
+        shortcut
+    }
+}
+
 /// 지금 커서 자리(전역 포인트). 못 읽으면 원점이다.
 fn current_cursor_location() -> (f64, f64) {
     // SAFETY: 빈 이벤트를 만들어 자리만 읽고 놓는다.
@@ -255,6 +338,18 @@ fn post_macos_inputs(source: CGEventSourceRef, inputs: &[MacInjectedInput]) -> u
                     if !set_macos_caps_lock(on) {
                         not_posted += 1;
                     }
+                    continue;
+                }
+                MacInjectedInput::InputSourceShortcut => {
+                    // 수식키는 따로 누르지 않고 플래그로만 단다 — 시스템 단축키는 이벤트의 플래그로 맞춰 보고, 원격 사용자가 쥔 수식키의
+                    // 상태를 건드리지 않는다.
+                    not_posted += match macos_input_source_shortcut() {
+                        Some(MacShortcut { keycode, flags }) => post_macos_inputs(source, &[true, false].map(|down| MacInjectedInput::Key { keycode, down, repeat: false, flags })),
+                        None => {
+                            agent_log!("the Hangul toggle was dropped: both input source shortcuts are turned off on this Mac (System Settings > Keyboard > Keyboard Shortcuts > Input Sources)");
+                            1
+                        }
+                    };
                     continue;
                 }
             };
@@ -329,7 +424,7 @@ impl MacInputInjector {
         self.dropped += (not_converted + not_posted) as u64;
         let due = self.last_reported.is_none_or(|last| now.saturating_duration_since(last) >= INJECTION_DROP_REPORT_INTERVAL);
         if self.dropped > 0 && due {
-            agent_log!("input was dropped: {} events (unknown key or button, no captured display to aim the pointer at, the Hangul toggle, or an event the OS did not create)", self.dropped);
+            agent_log!("input was dropped: {} events (unknown key or button, no captured display to aim the pointer at, or an event the OS did not create)", self.dropped);
             self.dropped = 0;
             self.last_reported = Some(now);
         }
@@ -371,8 +466,26 @@ mod tests {
             (0x37, false, kCGEventFlagMaskShift),
             (0x06, true, kCGEventFlagMaskShift),
         ]);
-        // Mac 키보드에 없는 키 · 모르는 것 · [한/영]은 버리고 센다
-        assert_eq!(state.convert(&[key("PrintScreen", true), RemoteInputEvent::HangulToggle, RemoteInputEvent::Unknown], now, (0.0, 0.0)).1, 3);
+        // Mac 키보드에 없는 키 · 모르는 것은 버리고 센다
+        assert_eq!(state.convert(&[key("PrintScreen", true), RemoteInputEvent::Unknown], now, (0.0, 0.0)).1, 2);
+        // [한/영]은 시스템의 입력 소스 단축키가 된다
+        assert_eq!(state.convert(&[RemoteInputEvent::HangulToggle], now, (0.0, 0.0)), (vec![MacInjectedInput::InputSourceShortcut], 0));
+    }
+
+    #[test]
+    fn the_hangul_toggle_presses_the_input_source_shortcut_this_mac_uses() {
+        let hot_key = |enabled, parameters| Some(MacSymbolicHotKey { enabled, parameters });
+        let control_space = MacShortcut { keycode: 49, flags: kCGEventFlagMaskControl };
+        let control_option_space = MacShortcut { keycode: 49, flags: kCGEventFlagMaskControl | kCGEventFlagMaskAlternate };
+        // 건드린 적 없는 설정 · 기본값을 적어 둔 설정
+        assert_eq!(mac_input_source_shortcut(None, None), Some(control_space));
+        assert_eq!(mac_input_source_shortcut(hot_key(true, Some([32, 49, 262144])), None), Some(control_space));
+        assert_eq!(mac_input_source_shortcut(hot_key(true, None), None), Some(control_space));
+        // 다른 키로 바꿔 둔 Mac(⌘Space)
+        assert_eq!(mac_input_source_shortcut(hot_key(true, Some([32, 49, 1048576])), None), Some(MacShortcut { keycode: 49, flags: kCGEventFlagMaskCommand }));
+        // "이전"을 꺼 두면 "다음"으로, 둘 다 껐으면 없다 — 꺼진 단축키를 누르면 앞의 앱에 ⌃Space 가 들어간다
+        assert_eq!(mac_input_source_shortcut(hot_key(false, Some([32, 49, 262144])), None), Some(control_option_space));
+        assert_eq!(mac_input_source_shortcut(hot_key(false, None), hot_key(false, None)), None);
     }
 
     #[test]

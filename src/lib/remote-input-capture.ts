@@ -1,7 +1,7 @@
 // 원격 뷰어 창의 입력 수집(DOCS/remote-desktop-design.md §7.2·§7.3) — canvas 위 키·마우스·휠을
 // `RemoteInputEvent` 묶음으로 만든다. 여기서는 **받은 그대로** 싣는다: 수식키 자리 바꿈 · 키 반복 규칙 ·
 // macOS 의 ⌘ keyup 보정은 Rust(`remote/core` 의 key_fixups · keymap)가 한다.
-import type { ErrorCode, RemoteInputEvent } from "./ipc";
+import type { ErrorCode, RemoteInputEvent, RemoteOs } from "./ipc";
 
 /** 정규화 좌표의 끝값 — Rust `pointer.rs` 의 NORMALIZED_MAX. */
 export const REMOTE_POINTER_NORMALIZED_MAX = 65535;
@@ -156,6 +156,18 @@ export function remoteKeyCodeIsSendable(code: string): boolean {
   return code !== "" && code !== "Unidentified";
 }
 
+/**
+ * 이 키가 한/영 키이고, 키 위치 대신 "한/영을 바꿔라"(`hangulToggle`)로 보내야 하는가. Rust 가 아니라 여기서 가르는 까닭: 한국어 배열의
+ * 한/영 키는 `code` 가 오른쪽 Alt(`AltRight`)와 같고 `key`(`HangulMode`)로만 구분되는데(2026-12-16 VM 실측, Edge 158), `key` 는 와이어에 없다.
+ * - macOS 호스트: `AltRight` 는 자리 바꿈으로 오른쪽 ⌘ 가 되고 `Lang1` 은 일본어 가나 키라 둘 다 전환이 안 된다.
+ * - Windows 호스트: `AltRight` 는 한국어 배열이 한/영으로 받으니 그대로 보낸다. `Lang1`(Mac 에 꽂은 한국어 키보드)의 스캔코드는 그 배열이 모른다.
+ * - Linux 호스트: 둘 다 그대로 — 사용자가 오른쪽 Alt 를 전환 키로 정해 둘 수 있다.
+ */
+export function remoteKeyIsHangulToggle(key: string, code: string, hostOs: RemoteOs): boolean {
+  if (hostOs === "linux") return false;
+  return code === "Lang1" || (hostOs === "macos" && key === "HangulMode");
+}
+
 /** 뷰어 키보드의 Lock 켜짐 — `KeyboardEvent.getModifierState`. */
 export interface RemoteLockState {
   caps: boolean;
@@ -199,6 +211,7 @@ export function remoteInputSendFailureNeedsRelease(error: unknown): boolean {
 }
 
 export interface RemoteInputCaptureHooks {
+  hostOs: RemoteOs;
   /** 지금 canvas 에 그려진 원격 화면의 크기 — 아직 없으면 null(포인터 입력을 보내지 않는다). */
   videoSize(): { width: number; height: number } | null;
   sendInputBatch(events: RemoteInputEvent[]): Promise<void>;
@@ -298,7 +311,7 @@ export function attachRemoteInputCapture(
     appendRemoteInputEvent(queue, event);
     // 키 · 버튼은 다음 프레임을 기다리지 않는다 — 이동 · 휠과 달리 브라우저가 프레임에 맞춰 주지 않아 rAF 를 기다리면 0~16.7ms 를 그냥 버린다.
     // 앞 묶음이 날아가 있으면 sendNext 가 물러나고 아래 rAF 경로가 이어 보낸다(그 앞에 쌓인 이동도 같은 묶음으로 순서대로 나간다).
-    if (event.t === "key" || event.t === "button") sendNext();
+    if (event.t === "key" || event.t === "button" || event.t === "hangulToggle") sendNext();
     scheduleSend();
   };
 
@@ -325,6 +338,14 @@ export function attachRemoteInputCapture(
     e.preventDefault();
     if (!remoteKeyCodeIsSendable(e.code)) return;
     const down = e.type === "keydown";
+    if (remoteKeyIsHangulToggle(e.key, e.code, hooks.hostOs)) {
+      // 누를 때 한 번 — 반복과 뗌은 보낼 것이 없다(호스트가 누름 · 뗌을 한 묶음에 넣는다).
+      if (down && !e.repeat) {
+        hooks.onUserInput(performance.now());
+        enqueue({ t: "hangulToggle" });
+      }
+      return;
+    }
     if (remoteKeyCodeIsModifier(e.code)) {
       if (down) heldModifierCodes.add(e.code);
       else heldModifierCodes.delete(e.code);

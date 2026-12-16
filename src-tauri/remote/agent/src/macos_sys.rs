@@ -341,6 +341,16 @@ extern "C" {
     pub(crate) static kCFBooleanFalse: CFTypeRef;
 }
 
+// [한/영] = 시스템의 입력 소스 단축키(inject_macos.rs) — 그 단축키를 읽는다. 돌려주는 값은 Copy 규칙이다(CFRelease).
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    pub(crate) fn CFPreferencesCopyAppValue(key: CFStringRef, application_id: CFStringRef) -> CFTypeRef;
+    pub(crate) fn CFDictionaryGetTypeID() -> usize;
+    pub(crate) fn CFArrayGetTypeID() -> usize;
+    pub(crate) fn CFNumberGetTypeID() -> usize;
+    pub(crate) fn CFNumberGetValue(number: CFNumberRef, the_type: CFNumberType, value_ptr: *mut c_void) -> Boolean;
+}
+
 /// `CFStringCreateWithCString` 으로 만든 문자열 — 놓을 때 `CFRelease`. None = 만들지 못했다.
 pub(crate) struct OwnedCFString(pub(crate) CFStringRef);
 

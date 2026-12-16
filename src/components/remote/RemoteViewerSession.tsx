@@ -107,6 +107,7 @@ export function RemoteViewerSession({
   const paused = remoteViewerTabPaused({ userPaused, windowHidden, selected });
   const controlActive = link.phase === "connected" && link.permission === "control" && !paused;
   const controlConnected = link.phase === "connected" && link.permission === "control";
+  const hostOs = link.phase === "connected" ? link.hostOs : null;
   const clipboardVisible = selected && !windowHidden;
   const filesAvailability = remoteViewerFilesAvailability(link);
   const canLock = controlConnected && link.canLock;
@@ -479,16 +480,17 @@ export function RemoteViewerSession({
   // 탭을 고르면 이 조건이 서면서 그 탭의 canvas 가 포커스를 받는다.
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!controlActive || !canvas) return;
+    if (!controlActive || !hostOs || !canvas) return;
     canvas.focus();
     return attachRemoteInputCapture(canvas, {
+      hostOs,
       videoSize: () => decoderRef.current?.drawnVideoSize() ?? null,
       sendInputBatch: (events) => ipc.remoteViewerInput(sessionId, events),
       releaseAll: () => ipc.remoteViewerReleaseAll(sessionId),
       onSendFailure: warnRemoteViewerHotPathFailure,
       onUserInput: (nowMs) => decoderRef.current?.noteUserInput(nowMs),
     });
-  }, [controlActive, attempt, sessionId]);
+  }, [controlActive, hostOs, attempt, sessionId]);
 
   // 클립보드 공유의 대상 판정은 Rust 가 한다(창 포커스 · 제어 접속은 Rust 가 안다) — 이 탭은 보이는가 · 토글만 알린다. 일시정지는
   // 조건이 아니다(화면을 멈춰도 복사 · 붙여넣기는 된다).

@@ -1445,13 +1445,22 @@ net이 정리 보고를 기다리는 3초보다 짧아야 남은 정리 단계�
   이 개발기 E0 38)를 같이 싣는다. **실기(2026-11-30, 사용자 허락)**: 시험 창이 keydown VK_PROCESSKEY · keyup VK_HANGUL 을 받고(물리 한/영 키와
   같은 모양) IME 변환 모드의 한글 비트가 켜졌다가 두 번째에 꺼졌다. 시험 창의 메시지 루프가 `TranslateMessage` 를 빠뜨렸을 때는 IME 가
   키를 가로채기만 하고 토글하지 않았다 — 시험을 짤 때의 함정이다(실제 앱은 모두 부른다). 옛 호스트는 `Unknown` 으로 읽어 버린다(와이어 minor 는 올리지 않았다 —
-  협상할 것이 없다). macOS(입력 소스 전환) · Linux(ibus/fcitx) 호스트의 처리는 M1c · M1d 몫이다. 물리 한/영 키(`Lang1`)는 그대로 키
-  위치로 간다(원칙 유지).
+  협상할 것이 없다).
   **macOS 뷰어의 Caps Lock = 한/영(2026-12-02 사용자 결정)**: Mac 키보드에는 한/영 키가 없고 Caps Lock 으로 입력 소스를 바꾸는데, 물리 키
   그대로 가서 Ubuntu 호스트의 진짜 Caps Lock 이 켜졌다(실기 — 영문이 대문자). 뷰어 net 의 `ViewerKeyFixups` 가 **뷰어 macOS · 호스트 macOS
   아님**일 때 Caps Lock 을 `HangulToggle` 로 바꾼다(`key_fixups::MacCapsLockHangulToggle` — WebKit 이 한 번에 down · up 을 주든 켤 때 down ·
   끌 때 up 만 주든 한 번 누름 = 전환 한 번). 대가: 그 조합에서는 호스트의 Caps Lock 을 켤 수 없다(Shift 로 대신한다). Shift+Space 는 키 그대로
   가고, ibus-hangul 기본 전환 키라 Ubuntu 호스트에서 그대로 한/영이 된다(실기 2026-12-02).
+  **Mac 과의 한/영(2026-12-16)** — 두 방향에서 안 먹던 자리를 고쳤다.
+  - **뷰어의 물리 한/영 키**: 한국어 Windows 배열은 `code=AltRight` · `key=HangulMode` 로 준다(실측 — gpv-win11 VM 의 Edge 158 에 E0 38 을 넣어
+    누름 · 뗌을 읽었다. 스캔코드 0x72 는 `Lang1` · `HangulMode`). 그대로 보내면 자리 바꿈으로 Mac 의 **오른쪽 ⌘** 가 됐다. `key` 는 와이어에
+    없으므로 canvas 캡쳐(`remoteKeyIsHangulToggle`)가 가른다: 호스트가 macOS 면 둘 다, Windows 면 `Lang1` 만(Mac 에 꽂은 한국어 키보드 —
+    한국어 배열이 0x72 를 모른다) `HangulToggle` 한 번으로 보낸다. 나머지 조합은 키 그대로다.
+  - **macOS 호스트의 `HangulToggle`**: 그동안 버렸다(툴바 [한/영]도 안 먹었다). 이제 시스템의 입력 소스 단축키를 누른다 — `com.apple.symbolichotkeys`
+    의 60("이전 입력 소스 선택", 기본 ⌃Space), 꺼 두었으면 61("다음 소스", 기본 ⌃⌥Space), 둘 다 껐으면 버리고 도우미 로그에 적는다.
+    TIS API(`TISSelectInputSource`)는 메인 스레드 전용이고 배경 프로세스가 입력기를 고르면 앞의 앱에 반영되지 않는 문제가 알려져 있어 쓰지 않았다.
+    **실기 미실측**(이 개발기는 Mac 이 아니다 — 맥 대상 타입 검사와 단축키 고르기의 단위 검사까지). 수신하는 Mac 의 앱이 새 판이어야 먹는다.
+  - **남은 것**: macOS 뷰어에서 ⌃Space · 🌐 는 뷰어 Mac 이 먼저 먹어 원격으로 가지 않는다 — Caps Lock 이나 툴바 [한/영]을 쓴다.
   **툴바 [Ctrl+Alt+Del](2026-12-09)**: 물리 Ctrl+Alt+Del 은 뷰어 PC 가 먹으므로 [한/영] 바로 앞의 버튼으로 보낸다. 입력 이벤트 `SecureAttention`
   (`{"t":"secureAttention"}` — 키 셋이 아니라 "호스트에 SAS 를 내라")이고, 버튼은 [한/영]과 같은 조건에 **호스트가 Windows 일 때만**(`HelloAck.hostOs`)
   보인다. `SendInput` 으로 넣은 Ctrl+Alt+Del 은 SAS 가 되지 않아 Windows 호스트는 권한 입력 중계가 `SendSAS` 를 부른다(부록 D-7 8). 다른 OS 호스트 ·
