@@ -125,6 +125,12 @@ PC 가 나오면 붙인다). 실측: Windows 11 VM 1024×768, OpenH264 로 세�
 SYSTEM 프로세스에서도 Microsoft 소프트웨어 MFT 가 열린다. 로그온 화면 첫 키프레임 684~722ms. SYSTEM 캡쳐 자식에 `--encoder openh264` 를
 주면 스스로 거절한다(24). 증거: `F:\gpv-update-test\results\remote-session\mfsw-20261216\`.
 
+`openh264` 를 앞으로 옮긴 뒤 같은 VM 두 대로 다시 잰 것(시험 판 0.96.1, 2026-12-16): 평소 데스크톱은 `h264_mf` 24 → `openh264`. UAC 4회 · 잠금
+(접속한 채 · 잠긴 채 새 접속) 모두 대역 `h264_mf_sw` 로 보였고 끝나면 약 1초 안에 `openh264` 로 돌아왔다. 같은 움직임 · 1024×768 에서 호스트가
+보낸 fps 는 `openh264` 24.7~25.9 · `h264_mf_sw` 21.8~23.3 이다. N 판 흉내에서 잠그면 대역이 24 로 한 번 끝난 뒤 접히고 세션은 유지된다.
+알려진 한계: 그때 재시도 간격이 8초까지 늘어 잠금을 푼 뒤 화면이 최대 8초 늦게 돌아올 수 있고, 잠긴 동안 뷰어는 마지막 화면에 멈춘 채 안내가
+없다("화면을 기다리는 중…"은 첫 영상 전에만 뜬다). 증거: `F:\gpv-update-test\results\remote-session\standin-20261216\`.
+
 Windows.Graphics.Capture(WGC)를 쓰지 않는 이유: 커서 합성을 OS 가 해 주지만 Windows 10 에서는 캡쳐 중 노란 테두리를 끌 수 없고,
 지금 잰 수치 · 보안 데스크톱 동작이 전부 Desktop Duplication 기준이다.
 
