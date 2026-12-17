@@ -632,6 +632,17 @@ pub fn project_not_found() -> &'static str {
     }
 }
 
+pub fn git_status_untrusted_repo(repo: &str) -> String {
+    match lang() {
+        Lang::Ko => format!(
+            "git이 이 저장소를 신뢰하지 않음(safe.directory) — 메뉴 › 프로젝트 경로 수정에서 같은 폴더를 다시 고르면 등록됩니다. 직접: git config --global --add safe.directory {repo}"
+        ),
+        Lang::En => format!(
+            "Git does not trust this repository (safe.directory) — pick the same folder again in the menu › Change project path to register it. Manually: git config --global --add safe.directory {repo}"
+        ),
+    }
+}
+
 pub fn git_status_failed(stderr: &str) -> String {
     match lang() {
         Lang::Ko => format!("git status 실패: {stderr}"),

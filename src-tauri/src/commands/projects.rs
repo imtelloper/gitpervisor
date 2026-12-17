@@ -104,13 +104,42 @@ async fn normalize_project_dir(path: &str) -> Result<(String, String), IpcError>
             text_files::project_folder_not_found(path),
         ));
     }
-    let target = match runner::run_git(
+    let mut toplevel = runner::run_git(
         Some(&dir),
         &["rev-parse", "--show-toplevel"],
         runner::READ_TIMEOUT_SECS,
     )
-    .await
-    {
+    .await;
+    // 소유자를 기록하지 않는 드라이브(exFAT·FAT32)나 다른 계정 소유 폴더는 git 이 "dubious ownership"으로
+    // 모든 명령을 거부한다 — 사이드바가 "git status 실패"로 굳는다. 사용자가 이 폴더를 직접 골랐으니
+    // 그 선택을 신뢰 표시로 보고 git 이 제안하는 그 경로를 safe.directory 에 한 번 등록한다.
+    if let Ok(out) = &toplevel {
+        if out.code != 0 {
+            if let Some(repo) = dubious_ownership_repo_path(&out.stderr) {
+                match runner::run_git(
+                    None,
+                    &["config", "--global", "--add", "safe.directory", &repo],
+                    runner::READ_TIMEOUT_SECS,
+                )
+                .await
+                {
+                    Ok(added) if added.code == 0 => {
+                        log::info!("safe.directory 등록: {repo}");
+                        toplevel = runner::run_git(
+                            Some(&dir),
+                            &["rev-parse", "--show-toplevel"],
+                            runner::READ_TIMEOUT_SECS,
+                        )
+                        .await;
+                    }
+                    // 등록 실패는 등록 자체를 막지 않는다 — status 가 신뢰 거부 안내를 그대로 보여 준다.
+                    Ok(added) => log::warn!("safe.directory 등록 실패({repo}): {}", added.stderr.trim()),
+                    Err(e) => log::warn!("safe.directory 등록 실패({repo}): {}", e.message),
+                }
+            }
+        }
+    }
+    let target = match toplevel {
         Ok(out) if out.code == 0 => PathBuf::from(out.stdout_str().trim()),
         _ => dir.clone(),
     };
@@ -122,6 +151,14 @@ async fn normalize_project_dir(path: &str) -> Result<(String, String), IpcError>
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| canonical_str.clone());
     Ok((canonical_str, name))
+}
+
+/// git 의 "detected dubious ownership in repository at '<경로>'" 에서 경로를 꺼낸다 — git 이 safe.directory 와
+/// 비교하는 바로 그 문자열이라 직접 만든 경로(역슬래시 등)보다 확실하다. run_git 은 LC_ALL=C 라 문구가 번역되지 않는다.
+pub(crate) fn dubious_ownership_repo_path(stderr: &str) -> Option<String> {
+    let rest = stderr.split("dubious ownership in repository at '").nth(1)?;
+    let path = &rest[..rest.find('\'')?];
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 #[tauri::command]
@@ -398,6 +435,15 @@ pub(crate) fn remove_project_in(app: &AppHandle, state: &AppState, id: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dubious_ownership_repo_path_reads_git_message() {
+        let stderr = "fatal: detected dubious ownership in repository at 'G:/DEVELOPMENT/nqvm-homepage'\n\
+                      'G:/DEVELOPMENT/nqvm-homepage' is on a file system that does not record ownership\n";
+        assert_eq!(dubious_ownership_repo_path(stderr).as_deref(), Some("G:/DEVELOPMENT/nqvm-homepage"));
+        assert_eq!(dubious_ownership_repo_path("fatal: not a git repository"), None);
+        assert_eq!(dubious_ownership_repo_path("dubious ownership in repository at ''"), None);
+    }
 
     #[test]
     fn resolve_nested_rejects_traversal() {

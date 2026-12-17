@@ -158,11 +158,11 @@ async fn status_of(project_id: &str, path: &Path) -> RepoStatus {
         Err(e) => return RepoStatus::with_error(project_id, e.code, e.message),
     };
     if out.code != 0 {
-        return RepoStatus::with_error(
-            project_id,
-            ErrorCode::GitError,
-            text_git_net::git_status_failed(out.stderr.trim()),
-        );
+        let message = match crate::commands::projects::dubious_ownership_repo_path(&out.stderr) {
+            Some(repo) => text_git_net::git_status_untrusted_repo(&repo),
+            None => text_git_net::git_status_failed(out.stderr.trim()),
+        };
+        return RepoStatus::with_error(project_id, ErrorCode::GitError, message);
     }
 
     let mut status = RepoStatus::empty(project_id);
