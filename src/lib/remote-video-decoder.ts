@@ -21,10 +21,10 @@ import { isMac, isWindows } from "./platform.ts";
 import {
   planRemoteScreenFailure,
   REMOTE_SCREEN_CODEC_NAME,
-  RemoteScreenCodecWorker,
+  RemoteScreenCodecWorkers,
   type RemoteScreenCodecWorkerEvent,
+  RemoteScreenFirstScreenGather,
   type RemoteScreenRectUpload,
-  remoteScreenRectUploads,
   RemoteScreenRttFloor,
   RemoteScreenRunLedger,
 } from "./screen-codec-client.ts";
@@ -443,8 +443,8 @@ export interface RemoteVideoCanvasDecoderHooks {
 interface RemoteVideoFramePainter {
   readonly kind: "webgl" | "2d";
   paint(frame: VideoFrame, width: number, height: number): void;
-  /** gsc: 앞 그림 위에 바뀐 사각형만 올린다. `rgba` 는 사각형들의 RGBA 를 이어 붙인 것. 크기가 바뀌면 그림을 새로 잡는다(초기화 장). */
-  paintScreenRects(uploads: readonly RemoteScreenRectUpload[], rgba: ArrayBuffer, width: number, height: number): void;
+  /** gsc: 앞 그림 위에 바뀐 사각형만 올린다(기둥들의 사각형을 한 번에). 크기가 바뀌면 그림을 새로 잡는다(초기화 장). */
+  paintScreenRects(uploads: readonly RemoteScreenRectUpload[], width: number, height: number): void;
   /** null = 창에 맞춤, 수 = 영상 화소 하나를 장치 화소 몇 개로 그릴지(1 = 원본 1:1). 새 장을 기다리지 않고 다시 놓는다. */
   setScale(scale: number | null): void;
   dispose(): void;
@@ -719,7 +719,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
       screenTexture = null;
       draw(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame));
     },
-    paintScreenRects(uploads, rgba, width, height) {
+    paintScreenRects(uploads, width, height) {
       video = { width, height };
       draw(() => {
         if (!screenTexture || screenTexture.width !== width || screenTexture.height !== height) {
@@ -728,7 +728,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
           screenTexture = { width, height };
         }
         for (const rect of uploads) {
-          const pixels = new Uint8Array(rgba, rect.byteOffset, rect.width * rect.height * 4);
+          const pixels = new Uint8Array(rect.rgba, rect.byteOffset, rect.width * rect.height * 4);
           gl.texSubImage2D(gl.TEXTURE_2D, 0, rect.x, rect.y, rect.width, rect.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
         }
       });
@@ -790,14 +790,14 @@ function createRemoteVideo2dPainter(canvas: HTMLCanvasElement): RemoteVideoFrame
       }
       context.drawImage(frame, 0, 0);
     },
-    paintScreenRects(uploads, rgba, width, height) {
+    paintScreenRects(uploads, width, height) {
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
         if (fixedScale !== null) place();
       }
       for (const rect of uploads) {
-        const pixels = new Uint8ClampedArray(rgba, rect.byteOffset, rect.width * rect.height * 4);
+        const pixels = new Uint8ClampedArray(rect.rgba, rect.byteOffset, rect.width * rect.height * 4);
         context.putImageData(new ImageData(pixels, rect.width, rect.height), rect.x, rect.y);
       }
     },
@@ -816,6 +816,19 @@ function createRemoteVideo2dPainter(canvas: HTMLCanvasElement): RemoteVideoFrame
       observer?.disconnect();
     },
   };
+}
+
+/** 첫 화면 모으기가 미룬 그리기 하나 — `submittedAtMs` = 그 장을 Worker 에 넣은 시각(통계의 지연). */
+interface RemoteScreenHeldPaint {
+  event: Extract<RemoteScreenCodecWorkerEvent, { kind: "decoded" }>;
+  submittedAtMs: number | null;
+}
+
+/** gsc 실행 하나. `header` 는 Worker 를 갈아 끼울 때 디코더를 다시 여는 데 쓴다. */
+interface RemoteScreenRun {
+  ledger: RemoteScreenRunLedger;
+  header: Uint8Array;
+  firstScreen: RemoteScreenFirstScreenGather<RemoteScreenHeldPaint>;
 }
 
 /** 접속 한 번에 하나 만든다. `stop()` 뒤에는 훅을 부르지 않는다. */
@@ -842,10 +855,12 @@ export class RemoteVideoCanvasDecoder {
   /** 지금 canvas 에 그려져 있는 원격 화면의 크기(canvas 의 화소 크기와는 다를 수 있다 — WebGL 은 창 크기로 그린다). */
   private videoSize: { width: number; height: number } | null = null;
   private drawnCodec: RemoteVideoCodecName | null = null;
-  /** 지금 gsc 실행 — H.264 실행이거나 머리 전이면 null. `header` 는 Worker 를 갈아 끼울 때 디코더를 다시 여는 데 쓴다. */
-  private screenRun: { ledger: RemoteScreenRunLedger; header: Uint8Array } | null = null;
+  /** 지금 gsc 실행 — H.264 실행이거나 머리 전이면 null. */
+  private screenRun: RemoteScreenRun | null = null;
+  /** 첫 화면 모으기의 기한 타이머 — 실행이 바뀌거나 멈추면 지운다. */
+  private screenFirstScreenTimer: number | null = null;
   /** 실행이 바뀌어도 이어 쓴다(WASM 을 다시 올리지 않게). 동영상 모드로 내려가면 null 인 채로 남는다. */
-  private screenWorker: RemoteScreenCodecWorker | null = null;
+  private screenWorker: RemoteScreenCodecWorkers | null = null;
   /** 이 접속에서 센 gsc 실패와 SIMD 를 버렸는가(planRemoteScreenFailure). */
   private screenFailures = 0;
   private screenScalar = false;
@@ -923,6 +938,7 @@ export class RemoteVideoCanvasDecoder {
     if (this.stopped) return;
     this.closeDecoder();
     this.screenRun = null;
+    this.clearFirstScreenTimer();
     this.runId = header.runId;
     this.runFirstTsMs = null;
     this.newestSubmittedTsMs = null;
@@ -1011,6 +1027,7 @@ export class RemoteVideoCanvasDecoder {
     this.stopped = true;
     window.clearInterval(this.interval);
     this.closeDecoder();
+    this.clearFirstScreenTimer();
     this.screenWorker?.terminate();
     this.screenWorker = null;
     this.painter?.dispose();
@@ -1031,22 +1048,22 @@ export class RemoteVideoCanvasDecoder {
     }
     if (this.screenGaveUp) {
       // 동영상 모드로 내려가는 중에 온 gsc 실행(요청이 닿기 전) — 장은 버리고 센다(submitScreenFrame 에 Worker 가 없다).
-      this.screenRun = { ledger: new RemoteScreenRunLedger(runId), header };
+      this.screenRun = { ledger: new RemoteScreenRunLedger(runId), header, firstScreen: new RemoteScreenFirstScreenGather() };
       return;
     }
-    const run = { ledger: new RemoteScreenRunLedger(runId), header };
+    const run: RemoteScreenRun = { ledger: new RemoteScreenRunLedger(runId), header, firstScreen: new RemoteScreenFirstScreenGather() };
     this.screenRun = run;
     this.lastOutputAtMs = performance.now();
     this.ensureScreenWorker(run);
-    // 첫 두 장은 요청 없이 온다 — 그래도 처음부터 창만큼 걸어 둔다(왕복이 긴 길에서 두 번째 장 뒤가 비지 않게).
+    // 첫 장들(첫 화면의 띠)은 요청 없이 온다 — 그래도 처음부터 창만큼 걸어 둔다(왕복이 긴 길에서 그 뒤가 비지 않게).
     this.sendScreenRequest(run);
   }
 
   /** 지금 Worker 가 없으면 띄우고 이 실행의 디코더를 연다. */
-  private ensureScreenWorker(run: { ledger: RemoteScreenRunLedger; header: Uint8Array }): void {
+  private ensureScreenWorker(run: RemoteScreenRun): void {
     let worker = this.screenWorker;
     if (!worker) {
-      worker = new RemoteScreenCodecWorker(
+      worker = new RemoteScreenCodecWorkers(
         this.screenScalar,
         (event) => this.onScreenWorkerEvent(event),
         (why) => this.onScreenWorkerBroken(why),
@@ -1057,7 +1074,7 @@ export class RemoteVideoCanvasDecoder {
   }
 
   private submitScreenFrame(
-    run: { ledger: RemoteScreenRunLedger; header: Uint8Array },
+    run: RemoteScreenRun,
     keyframe: boolean,
     tsMs: number,
     frame: Uint8Array,
@@ -1135,33 +1152,60 @@ export class RemoteVideoCanvasDecoder {
   }
 
   private onScreenDecoded(
-    run: { ledger: RemoteScreenRunLedger; header: Uint8Array },
+    run: RemoteScreenRun,
     event: Extract<RemoteScreenCodecWorkerEvent, { kind: "decoded" }>,
   ): void {
     const painter = this.painter;
-    const uploads = remoteScreenRectUploads(event.rects, event.rgba.byteLength, event.width, event.height);
-    if (!painter || !uploads) {
+    if (!painter) {
       this.doneBytes += this.pending.settleThrough(event.seq);
       const isNew = run.ledger.failed(event.seq);
       this.screenFramesDone(run, 1);
-      if (isNew) this.screenFailure(run, `decoded rects do not fit ${event.width}x${event.height} or the ${event.rgba.byteLength} B of pixels`);
+      if (isNew) this.screenFailure(run, "canvas context is unavailable");
       return;
     }
-    painter.paintScreenRects(uploads, event.rgba, event.width, event.height);
+    // 실행의 첫 장들(첫 화면의 띠)은 모아서 그린다 — 다음 장 요청은 미루지 않는다(미루면 띠 뒤의 장이 그만큼 늦게 출발한다)
+    const ready = run.firstScreen.decoded({ event, submittedAtMs: this.pending.submittedAtMsOf(event.seq) }, performance.now());
+    for (const held of ready) this.paintScreenFrame(run, painter, held);
+    this.scheduleFirstScreenPaint(run);
+    this.doneBytes += this.pending.settleThrough(event.seq);
+    this.screenFramesDone(run, 1);
+  }
+
+  /** 풀린 장 하나를 그린다. 첫 그림이 나왔다는 신호(크기 · 코덱 이름 · 마지막으로 그린 장 · 통계)는 실제로 그린 때에 맞춘다. */
+  private paintScreenFrame(run: RemoteScreenRun, painter: RemoteVideoFramePainter, { event, submittedAtMs }: RemoteScreenHeldPaint): void {
+    painter.paintScreenRects(event.uploads, event.width, event.height);
     this.videoSize = { width: event.width, height: event.height };
     this.drawnCodec = "gsc1";
     this.runLastDrawnTsMs = event.tsMs;
     this.lastDrawn = { runId: run.ledger.runId, tsMs: event.tsMs };
     this.lastOutputAtMs = performance.now();
-    this.stats.onDraw(this.lastOutputAtMs, event.tsMs, this.pending.submittedAtMsOf(event.seq));
+    this.stats.onDraw(this.lastOutputAtMs, event.tsMs, submittedAtMs);
     this.inputEcho.onDraw(this.lastOutputAtMs);
-    this.doneBytes += this.pending.settleThrough(event.seq);
-    this.screenFramesDone(run, 1);
+  }
+
+  /** 첫 화면 모으기에 미룬 것이 있으면 기한에 그린다. 그 사이 실행이 바뀌었으면 그리지 않는다(새 실행에 옛 그림이 얹히지 않게). */
+  private scheduleFirstScreenPaint(run: RemoteScreenRun): void {
+    const dueAtMs = run.firstScreen.dueAtMs();
+    if (dueAtMs === null || this.screenFirstScreenTimer !== null) return;
+    this.screenFirstScreenTimer = window.setTimeout(() => {
+      this.screenFirstScreenTimer = null;
+      const painter = this.painter;
+      if (this.stopped || this.screenRun !== run || !painter) return;
+      for (const held of run.firstScreen.tick(performance.now())) this.paintScreenFrame(run, painter, held);
+      // 타이머가 기한보다 조금 일찍 깨면 아직 남아 있다 — 다시 건다
+      this.scheduleFirstScreenPaint(run);
+    }, Math.max(0, dueAtMs - performance.now()));
+  }
+
+  private clearFirstScreenTimer(): void {
+    if (this.screenFirstScreenTimer !== null) window.clearTimeout(this.screenFirstScreenTimer);
+    this.screenFirstScreenTimer = null;
   }
 
   /** 새 사고 하나 — 이 접속에서 몇 번째냐에 따라 초기화 장 · 스칼라 판 · 동영상 모드. */
-  private screenFailure(run: { ledger: RemoteScreenRunLedger; header: Uint8Array }, why: string): void {
+  private screenFailure(run: RemoteScreenRun, why: string): void {
     run.ledger.needReset();
+    run.firstScreen.discard();
     this.screenFailures += 1;
     const plan = planRemoteScreenFailure(this.screenFailures);
     console.warn(`[remote-viewer] screen codec failure #${this.screenFailures} in run ${run.ledger.runId} (${plan}): ${why}`);
@@ -1212,6 +1256,7 @@ export class RemoteVideoCanvasDecoder {
     if (this.stopped || !run || this.screenGaveUp) return;
     console.warn(`[remote-viewer] screen picture lost in run ${run.ledger.runId}: ${why}`);
     run.ledger.needReset();
+    run.firstScreen.discard();
     this.sendScreenReset(run);
   }
 

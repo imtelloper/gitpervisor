@@ -10,8 +10,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gpv_remote_core::flv::FlvCursorShape;
-use gpv_remote_core::wire::{SCREEN_FRAMES_IN_FLIGHT_MAX, SCREEN_FRAMES_WITHOUT_REQUEST, VIDEO_FRAME_MAX_BYTES};
-use gpv_screen_codec::{EncodedScreenFrame, ScreenCodecError, ScreenEncoder, SCREEN_QUALITY_COARSEST};
+use gpv_remote_core::wire::{SCREEN_FIRST_SCREEN_STRIPS, SCREEN_FRAMES_IN_FLIGHT_MAX, SCREEN_FRAMES_WITHOUT_REQUEST, VIDEO_FRAME_MAX_BYTES};
+use gpv_screen_codec::{screen_codec_columns, EncodedScreenFrame, ScreenCodecError, ScreenEncoder, SCREEN_QUALITY_COARSEST};
 
 use crate::native_capture::{next_capture_due, CaptureBgraSource, CaptureLoopStats, NativeCaptureArgs, CAPTURE_EXIT_BAD_ARGS, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_OK};
 use crate::screen_rate_control::ScreenRateControl;
@@ -21,6 +21,10 @@ const SCREEN_PULL_KIND_REQUEST: u8 = 1;
 const SCREEN_PULL_KIND_RESET: u8 = 2;
 /// 부호화 스레드 상한 [가정] — 캡쳐 자식이 호스트 사용자의 일을 밀어내지 않게 코어의 절반, 많아야 이만큼.
 const SCREEN_CODEC_THREADS_MAX: usize = 8;
+/// 세로 기둥이 여럿인 큰 화면(1920x1200 넘게)의 상한 — 코어의 2/3, 많아야 이만큼. 기둥들이 동시에 돌아 스레드를 더 쓸 수 있다: 4K 사진 · 영상
+/// 섞인 장면 인코드가 기둥 넷에 스레드 8 · 12 · 16 이면 162 · 119 · 108ms, 기둥 하나 · 스레드 8 은 172ms(24코어, 2026-12-17 실측).
+/// 2/3 를 넘기지 않는다 — 사용자가 그 PC 를 쓰고 있다.
+const SCREEN_CODEC_COLUMN_THREADS_MAX: usize = 16;
 /// 몫이 있을 때 원본이 새 그림을 기다리는 상한. 그 사이에 온 초기화 · stdin 끝은 이만큼 늦게 보인다.
 const SCREEN_GRAB_WAIT: Duration = Duration::from_millis(100);
 /// 몫이 없는 동안 원본을 보는 간격 [가정]. 장은 내지 않고 커서 모양만 낸다 — 화면이 멈춘 채 커서만 바뀌어도 뷰어 포인터가 따라가야 하고,
@@ -45,9 +49,58 @@ pub(crate) fn screen_pull_reset_message() -> [u8; SCREEN_PULL_MESSAGE_BYTES] {
     message
 }
 
-pub(crate) fn screen_codec_threads() -> usize {
+/// 띠 경계의 배수 — 크레이트의 64x64 "통째로 그대로" 격자와 맞아, 다음 띠에서 이미 보낸 위쪽이 한 비트로 끝난다.
+const SCREEN_STRIP_ALIGN: u32 = 64;
+
+/// 실행의 첫 화면을 나눌 띠마다 채울 위쪽 줄 수(늘어 가고, 마지막은 화면 높이). 채운 높이를 고르게 나눠 64 배수로 맞추고, 띠가 64 줄보다
+/// 얇아지면 그만큼 덜 나눈다 — 작은 화면은 띠 하나(나누지 않음)다. 장 하나에 화면 전체를 훑는 몫이 있어 얇은 띠는 인코드 시간만 늘린다.
+pub(crate) fn first_screen_strip_rows(height: u32) -> Vec<u32> {
+    let mut rows = Vec::new();
+    for strip in 1..SCREEN_FIRST_SCREEN_STRIPS {
+        let even = (height * strip / SCREEN_FIRST_SCREEN_STRIPS + SCREEN_STRIP_ALIGN / 2) / SCREEN_STRIP_ALIGN * SCREEN_STRIP_ALIGN;
+        let row = even.max(rows.last().copied().unwrap_or(0) + SCREEN_STRIP_ALIGN);
+        if row + SCREEN_STRIP_ALIGN > height {
+            break;
+        }
+        rows.push(row);
+    }
+    rows.push(height);
+    rows
+}
+
+/// 실행의 첫 화면을 띠로 내는 중. 띠는 모두 첫 띠를 낼 때 잡은 그림 한 장으로 채운다 — 띠마다 그때의 최신 화면으로 다시 채우면 움직이는
+/// 화면에서 위쪽을 띠마다 다시 보내, 빠른 길에서 다 보이는 시각이 띠 하나보다 늦었다(링크 모의, 설계서 §10.3). 그 사이 바뀐 것은 마지막 띠
+/// 뒤의 보통 장이 낸다.
+struct FirstScreenStrips {
+    picture: Vec<u8>,
+    rows: Vec<u32>,
+    /// 다음에 낼 띠
+    next: usize,
+}
+
+/// 이번에 부호화할 위쪽 줄 수. 실행의 첫 화면이면 그림을 들고 띠를 시작해 첫 띠의 줄 수를 준다.
+fn first_strip_or_whole(bgra: &[u8], height: u32, split: bool, strips: &mut Option<FirstScreenStrips>) -> u32 {
+    let rows = first_screen_strip_rows(height);
+    if !split || rows.len() < 2 {
+        return height;
+    }
+    let first = rows[0];
+    *strips = Some(FirstScreenStrips { picture: bgra.to_vec(), rows, next: 1 });
+    first
+}
+
+/// `bgra` 의 위쪽 `rows` 줄(행 간격 = 폭 × 4).
+fn top_rows(bgra: &[u8], width: u32, rows: u32) -> &[u8] {
+    &bgra[..rows as usize * width as usize * 4]
+}
+
+/// `columns` = 부호기가 이 화면에 고른 세로 기둥 수(`gpv_screen_codec::screen_codec_columns`).
+pub(crate) fn screen_codec_threads(columns: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    (cores / 2).clamp(1, SCREEN_CODEC_THREADS_MAX)
+    if columns <= 1 {
+        return (cores / 2).clamp(1, SCREEN_CODEC_THREADS_MAX);
+    }
+    (cores * 2 / 3).clamp(1, SCREEN_CODEC_COLUMN_THREADS_MAX)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +246,7 @@ fn encode_screen_frame_within_limit(
 
 /// BGRA 원본을 gsc 로 부호화해 FLV 로 낸다. `requests` 는 감독 루프가 쓰는 stdin 이다. 돌려주는 값이 종료 코드다.
 pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, request: &NativeCaptureArgs, requests: impl Read + Send + 'static, output: impl Write) -> i32 {
-    let mut encoder = match ScreenEncoder::new(request.width, request.height, screen_codec_threads()) {
+    let mut encoder = match ScreenEncoder::new(request.width, request.height, screen_codec_threads(screen_codec_columns(request.width, request.height))) {
         Ok(encoder) => encoder,
         Err(problem) => {
             agent_log!("capture: {problem}");
@@ -222,6 +275,10 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
     let mut held = Vec::new();
     let mut has_held = false;
     let mut out = Vec::new();
+    let (width, height) = (request.width, request.height);
+    // 실행의 첫 장을 아직 안 냈다 — 그 장만 띠로 나눈다. 뷰어의 [새로 고침] · 디코드 실패로 온 초기화는 나누지 않는다(보던 그림이 검어진다).
+    let mut first_screen = true;
+    let mut strips: Option<FirstScreenStrips> = None;
     loop {
         let (reset, has_quota, drawn, drawn_at, in_viewer, request_window) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,7 +298,14 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
                 let has_quota = state.up_to > state.sent;
                 // 몫이 없으면 요청을 기다리며 가끔 원본을 본다. DXGI 는 AcquireNextFrame 사이의 갱신을 쌓아 두고 다음 호출에서 화면 전체를
                 // 복사한다(`take_frame` 의 CopyResource) — 원본을 안 보는 동안의 변화는 잃지 않고 다음 그림에 합쳐진다.
-                let wake_at = if has_quota { next_capture } else { last_grab.map_or(started, |at| at + SCREEN_STALLED_GRAB_INTERVAL) };
+                // 띠는 장 간격을 기다리지 않고 잇달아 낸다 — 몫은 지킨다(요청 없이 낼 수 있는 장 = 띠 수)
+                let wake_at = if has_quota && strips.is_some() {
+                    started
+                } else if has_quota {
+                    next_capture
+                } else {
+                    last_grab.map_or(started, |at| at + SCREEN_STALLED_GRAB_INTERVAL)
+                };
                 let now = Instant::now();
                 if state.reset || now >= wake_at {
                     break (std::mem::take(&mut state.reset), has_quota, state.drawn, state.drawn_at, state.in_viewer, state.up_to.saturating_sub(state.drawn));
@@ -255,6 +319,17 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
         if let Some(line) = stats.report_if_due(now) {
             agent_log!("capture: {line}, quality {}", rate.quality());
         }
+        if reset {
+            first_screen = false;
+            // 띠를 내던 중의 초기화는 나누기를 그만두고 화면 전체로 낸다. 부호기의 그림은 아래가 빈 채라 그것을 다시 내면 안 된다 —
+            // 새 그림이 없으면 띠의 그림(그보다 새로 잡아 든 것이 있으면 그것)으로 낸다.
+            if let Some(strip) = strips.take() {
+                if !has_held {
+                    held = strip.picture;
+                    has_held = true;
+                }
+            }
+        }
         let may_send = has_quota || reset;
         let quality = if reset { rate.reset_quality() } else { rate.quality() };
         let grab_started = Instant::now();
@@ -266,42 +341,72 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
         // PipeWire 는 더 바뀌지 않으면 기한까지 막혀, 몫이 바닥났을 때 바뀐 마지막 화면이 요청 뒤 100ms 늦게 나갔다
         let wait_until = if has_quota && !reset && !has_held { grab_started + SCREEN_GRAB_WAIT } else { grab_started };
         let ts_ms = started.elapsed().as_millis() as u32;
-        let encoded = match source.next_frame(wait_until) {
-            Err(code) => return code,
-            Ok(Some(bgra)) if may_send => {
-                has_held = false;
-                let capture_took = grab_started.elapsed();
-                let encode_started = Instant::now();
-                let encoded = encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| {
-                    if reset {
-                        encoder.request_reset();
-                    }
-                    encoder.encode_bgra(bgra, out)
-                });
-                Some((encoded, capture_took, encode_started.elapsed()))
+        let split = first_screen && !reset;
+        let mut is_strip = strips.is_some();
+        let encoded = if let Some(strip) = strips.as_mut().filter(|_| has_quota) {
+            // 띠 사이에도 원본을 비운다 — 원본마다 꺼내지 않는 동안의 계약이 달라(PipeWire 파이프가 차는 등) 보통 흐름과 똑같이 꺼내 두고,
+            // 새 그림은 들고만 있다가 마지막 띠 뒤에 낸다.
+            match source.next_frame(grab_started) {
+                Err(code) => return code,
+                Ok(Some(bgra)) => {
+                    held.clear();
+                    held.extend_from_slice(bgra);
+                    has_held = true;
+                }
+                Ok(None) => {}
             }
-            Ok(Some(bgra)) => {
-                held.clear();
-                held.extend_from_slice(bgra);
-                has_held = true;
-                None
-            }
-            Ok(None) if may_send && (has_held || reset) => {
-                let encode_started = Instant::now();
-                let encoded = if std::mem::take(&mut has_held) {
-                    encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| {
+            let rows = strip.rows[strip.next];
+            strip.next += 1;
+            let encode_started = Instant::now();
+            let encoded = encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| encoder.encode_bgra_rows(top_rows(&strip.picture, width, rows), rows, out));
+            Some((encoded, Duration::ZERO, encode_started.elapsed()))
+        } else {
+            match source.next_frame(wait_until) {
+                Err(code) => return code,
+                Ok(Some(bgra)) if may_send => {
+                    has_held = false;
+                    let capture_took = grab_started.elapsed();
+                    let encode_started = Instant::now();
+                    let rows = first_strip_or_whole(bgra, height, split, &mut strips);
+                    let encoded = encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| {
                         if reset {
                             encoder.request_reset();
                         }
-                        encoder.encode_bgra(&held, out)
-                    })
-                } else {
-                    encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| Ok(encoder.encode_last_picture_as_reset(out)))
-                };
-                Some((encoded, Duration::ZERO, encode_started.elapsed()))
+                        encoder.encode_bgra_rows(top_rows(bgra, width, rows), rows, out)
+                    });
+                    Some((encoded, capture_took, encode_started.elapsed()))
+                }
+                Ok(Some(bgra)) => {
+                    held.clear();
+                    held.extend_from_slice(bgra);
+                    has_held = true;
+                    None
+                }
+                Ok(None) if may_send && (has_held || reset) => {
+                    let encode_started = Instant::now();
+                    let encoded = if std::mem::take(&mut has_held) {
+                        let rows = first_strip_or_whole(&held, height, split, &mut strips);
+                        encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| {
+                            if reset {
+                                encoder.request_reset();
+                            }
+                            encoder.encode_bgra_rows(top_rows(&held, width, rows), rows, out)
+                        })
+                    } else {
+                        encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| Ok(encoder.encode_last_picture_as_reset(out)))
+                    };
+                    Some((encoded, Duration::ZERO, encode_started.elapsed()))
+                }
+                Ok(None) => None,
             }
-            Ok(None) => None,
         };
+        if encoded.is_some() {
+            first_screen = false;
+            is_strip |= strips.is_some();
+        }
+        if strips.as_ref().is_some_and(|strip| strip.next == strip.rows.len()) {
+            strips = None;
+        }
         let frame = match encoded {
             Some((Err(code), _, _)) => return code,
             Some((Ok((EncodedScreenFrame::Unchanged, _)), _, _)) | None => {
@@ -322,7 +427,9 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
         }
         if let Some((is_reset, quality)) = frame {
             shared.state.lock().unwrap_or_else(|e| e.into_inner()).sent += 1;
-            rate.on_frame_sent(quality, is_reset, Instant::now());
+            // 띠도 초기화 장처럼 화면 전체를 나르는 장이다 — 눈금 판단에서 뺀다. 첫 띠가 그려졌다는 소식이 뒤 띠를 내기 전에 닿을 수 있어
+            // "초기화 장 뒤에 줄 선 장"이라는 규칙만으로는 다 걸리지 않는다
+            rate.on_frame_sent(quality, is_reset || is_strip, Instant::now());
         }
     }
 }
@@ -465,47 +572,49 @@ mod tests {
                 (code, source)
             })
         };
-        // 요청 없이 두 장 — 그 뒤로는 멈춘다
-        let items = wait_for_frames(&output, 2);
+        // 요청 없이 몇 장 — 그 뒤로는 멈춘다. 이 화면은 띠로 나누기엔 낮아 장마다 새 그림이다
+        let free = SCREEN_FRAMES_WITHOUT_REQUEST as usize;
+        assert_eq!(first_screen_strip_rows(height as u32), [height as u32]);
+        let items = wait_for_frames(&output, free);
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(frames(&super::tests::items(&output)).len(), 2, "frames went out without a request");
+        assert_eq!(frames(&super::tests::items(&output)).len(), free, "frames went out without a request");
         let FlvVideoItem::ScreenConfig(stream_header) = &items[0] else { panic!("the first tag is not the stream header: {items:?}") };
         assert!(matches!(items[1], FlvVideoItem::CursorShape(_)), "the cursor shape goes before the first frame: {items:?}");
         let mut decoder = ScreenDecoder::new(stream_header).unwrap();
         assert_eq!((decoder.size().width, decoder.size().height), (width as u32, height as u32));
 
-        // 요청하면 이어진다 — 그린 두 장 + 창 두 장
-        to_child.send(screen_pull_request_message(2, 4, 0).to_vec()).unwrap();
-        wait_for_frames(&output, 4);
+        // 요청하면 이어진다 — 그린 장 + 창 두 장
+        to_child.send(screen_pull_request_message(free as u32, free as u32 + 2, 0).to_vec()).unwrap();
+        wait_for_frames(&output, free + 2);
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(frames(&super::tests::items(&output)).len(), 4);
-        // 이 자식이 낸 것보다 큰 숫자는 잘린다: 4 + 8 = 12 장까지
+        assert_eq!(frames(&super::tests::items(&output)).len(), free + 2);
+        // 이 자식이 낸 것보다 큰 숫자는 잘린다: 낸 장 + 8 장까지
+        let clamped = free + 2 + SCREEN_FRAMES_IN_FLIGHT_MAX as usize;
         to_child.send(screen_pull_request_message(1_000, 1_000_000, 0).to_vec()).unwrap();
-        wait_for_frames(&output, 12);
+        wait_for_frames(&output, clamped);
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(frames(&super::tests::items(&output)).len(), 12);
+        assert_eq!(frames(&super::tests::items(&output)).len(), clamped);
         // 초기화는 몫과 상관없이 한 장
         to_child.send(screen_pull_reset_message().to_vec()).unwrap();
-        wait_for_frames(&output, 13);
+        wait_for_frames(&output, clamped + 1);
         drop(to_child);
         let (code, source) = looped.join().unwrap();
         assert_eq!(code, CAPTURE_EXIT_OK);
 
         let frames = frames(&super::tests::items(&output));
-        assert_eq!(frames.len(), 13);
-        assert!(frames[0].0 && frames[1..12].iter().all(|frame| !frame.0) && frames[12].0, "only the first and the requested frames are resets");
+        assert_eq!(frames.len(), clamped + 1);
+        assert!(frames[0].0 && frames[1..clamped].iter().all(|frame| !frame.0) && frames[clamped].0, "only the first and the requested frames are resets");
         let mut shown = Vec::new();
         for (keyframe, data) in &frames {
             decoder.decode(data).unwrap_or_else(|problem| panic!("keyframe={keyframe}: {problem}"));
-            let (pixels, stride) = decoder.pixels();
-            let (index, error) = nearest_picture(pixels, stride, width, height);
+            let (index, error) = nearest_picture(&decoder.picture(), width, width, height);
             // 이웃한 그림과는 G 만으로도 37² / 3 = 456 이 벌어진다 — 이보다 훨씬 가까워야 그 그림을 제대로 푼 것이다
             assert!(error < 100.0, "picture {index}: {error}");
             shown.push(index);
         }
         // 장마다 그때의 최신 그림이다 — 앞으로만 간다. 기다리는 동안 본 그림(들고 있던 것)은 다음 장에 합쳐졌다
         assert!(shown.windows(2).all(|pair| pair[0] < pair[1]), "{shown:?}");
-        assert!(source.index >= shown[12], "{shown:?}");
+        assert!(source.index >= shown[clamped], "{shown:?}");
     }
 
     /// DXGI 의 AcquireNextFrame 처럼 새 그림이 없으면 기한까지 막히는 원본. `change` 에 그림 번호를 넣으면 다음 호출이 그것을 낸다.
@@ -543,12 +652,14 @@ mod tests {
             let output = output.clone();
             std::thread::spawn(move || run_screen_codec_capture(&mut source, &request(8, 8), ChannelReader { incoming, pending: Vec::new() }, output))
         };
-        // 무료 두 장 뒤 몫이 없다
-        wait_for_frames(&output, 1);
-        *change.lock().unwrap_or_else(|e| e.into_inner()) = Some(2);
-        wait_for_frames(&output, 2);
+        // 요청 없이 내는 장을 다 쓰면 몫이 없다
+        let free = SCREEN_FRAMES_WITHOUT_REQUEST;
+        for index in 1..=free {
+            *change.lock().unwrap_or_else(|e| e.into_inner()) = Some(index as u8);
+            wait_for_frames(&output, index as usize);
+        }
         // 몫이 없는 동안 바뀐 화면 — 100ms 마다 들여다볼 때 잡혀 들고 있다
-        *change.lock().unwrap_or_else(|e| e.into_inner()) = Some(3);
+        *change.lock().unwrap_or_else(|e| e.into_inner()) = Some(free as u8 + 1);
         let give_up_at = Instant::now() + Duration::from_secs(5);
         while change.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             assert!(Instant::now() < give_up_at, "the stalled loop never looked at the source");
@@ -556,13 +667,139 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(20));
         let requested_at = Instant::now();
-        to_child.send(screen_pull_request_message(2, 3, 0).to_vec()).unwrap();
-        wait_for_frames(&output, 3);
+        to_child.send(screen_pull_request_message(free, free + 1, 0).to_vec()).unwrap();
+        wait_for_frames(&output, free as usize + 1);
         let took = requested_at.elapsed();
         drop(to_child);
         assert_eq!(looped.join().unwrap(), CAPTURE_EXIT_OK);
         // 원본을 더 기다리면(SCREEN_GRAB_WAIT) 100ms 를 넘는다
         assert!(took < Duration::from_millis(60), "the held picture went out {took:?} after the request");
+    }
+
+    /// 띠 시험용 원본: 호출마다 `pictures` 의 다음 것(그림 번호)을 내고, 다 쓰면 화면이 멈춘 것처럼 `None`. `gate` 가 있으면 두 번째 호출이
+    /// 들어섰다고 알리고 신호를 기다린다(띠 사이에서 루프를 세워 둔다).
+    struct ScriptedScreen {
+        width: usize,
+        height: usize,
+        pictures: Vec<u8>,
+        calls: usize,
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        current: Vec<u8>,
+    }
+
+    impl CaptureBgraSource for ScriptedScreen {
+        fn next_frame(&mut self, _wait_until: Instant) -> Result<Option<&[u8]>, i32> {
+            self.calls += 1;
+            if self.calls == 2 {
+                if let Some((parked, gate)) = &self.gate {
+                    parked.send(()).unwrap();
+                    gate.recv().unwrap();
+                }
+            }
+            let Some(index) = self.pictures.get(self.calls - 1) else { return Ok(None) };
+            self.current = pattern_picture(self.width, self.height, *index);
+            Ok(Some(&self.current))
+        }
+
+        fn take_cursor_shape(&mut self) -> Option<FlvCursorShape> {
+            None
+        }
+    }
+
+    fn decode_all(decoder: &mut ScreenDecoder, frames: &[(bool, Vec<u8>)]) {
+        for (keyframe, data) in frames {
+            decoder.decode(data).unwrap_or_else(|problem| panic!("keyframe={keyframe}: {problem}"));
+        }
+    }
+
+    #[test]
+    fn first_screen_strips_are_even_multiples_of_64_and_small_screens_are_not_split() {
+        assert_eq!(first_screen_strip_rows(1080), [256, 512, 832, 1080]);
+        assert_eq!(first_screen_strip_rows(2160), [512, 1088, 1600, 2160]);
+        assert_eq!(first_screen_strip_rows(720), [192, 384, 512, 720]);
+        assert_eq!(first_screen_strip_rows(200), [64, 128, 200]);
+        assert_eq!(first_screen_strip_rows(512), [128, 256, 384, 512]);
+        assert_eq!(first_screen_strip_rows(100), [100]);
+        assert_eq!(first_screen_strip_rows(1), [1]);
+        assert_eq!(first_screen_strip_rows(1080).len(), SCREEN_FIRST_SCREEN_STRIPS as usize);
+        assert!(SCREEN_FRAMES_WITHOUT_REQUEST >= SCREEN_FIRST_SCREEN_STRIPS, "the strips would wait a round trip");
+    }
+
+    #[test]
+    fn the_first_screen_goes_out_in_strips_of_one_picture_even_when_the_screen_stops_and_keeps_the_quota() {
+        let (width, height) = (64usize, 512usize);
+        let (to_child, incoming) = mpsc::channel();
+        let output = SharedOutput::default();
+        // 그림 1 을 잡은 뒤 띠 사이에 그림 2 로 바뀌고, 그 뒤로 화면이 멈춘다
+        let mut source = ScriptedScreen { width, height, pictures: vec![1, 2], calls: 0, gate: None, current: Vec::new() };
+        let looped = {
+            let output = output.clone();
+            std::thread::spawn(move || run_screen_codec_capture(&mut source, &request(width as u32, height as u32), ChannelReader { incoming, pending: Vec::new() }, output))
+        };
+        let strips = first_screen_strip_rows(height as u32).len();
+        assert_eq!(strips, SCREEN_FIRST_SCREEN_STRIPS as usize);
+        let items = wait_for_frames(&output, strips);
+        // 몫(요청 없이 낼 수 있는 장)을 다 썼다 — 들고 있는 그림 2 는 요청이 올 때까지 나가지 않는다
+        std::thread::sleep(Duration::from_millis(300));
+        let first = frames(&super::tests::items(&output));
+        assert_eq!(first.len(), strips, "frames went out past the quota");
+        assert!(first[0].0 && first[1..].iter().all(|frame| !frame.0), "only the first strip is a reset");
+        let FlvVideoItem::ScreenConfig(stream_header) = &items[0] else { panic!("the first tag is not the stream header: {items:?}") };
+        let mut decoder = ScreenDecoder::new(stream_header).unwrap();
+        decoder.decode(&first[0].1).unwrap();
+        // 첫 띠 아래는 아직 검정이다
+        let rows = first_screen_strip_rows(height as u32);
+        assert!(decoder.picture()[rows[0] as usize * width..].iter().all(|&pixel| pixel == 0), "the first strip filled more than its rows");
+        decode_all(&mut decoder, &first[1..]);
+        // 띠는 모두 그림 1 로 채웠다 — 사이에 바뀐 그림 2 가 섞이지 않았다
+        assert_eq!(nearest_picture(&decoder.picture(), width, width, height).0, 1);
+        let (_, error) = nearest_picture(&decoder.picture(), width, width, height);
+        assert!(error < 100.0, "{error}");
+
+        to_child.send(screen_pull_request_message(strips as u32, strips as u32 + 2, 0).to_vec()).unwrap();
+        wait_for_frames(&output, strips + 1);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(to_child);
+        assert_eq!(looped.join().unwrap(), CAPTURE_EXIT_OK);
+        let all = frames(&super::tests::items(&output));
+        // 멈춘 화면에서는 들고 있던 그림 2 한 장만 더 나간다
+        assert_eq!(all.len(), strips + 1);
+        assert!(!all[strips].0);
+        decode_all(&mut decoder, &all[strips..]);
+        assert_eq!(nearest_picture(&decoder.picture(), width, width, height).0, 2);
+    }
+
+    #[test]
+    fn a_reset_in_the_middle_of_the_strips_stops_splitting_and_sends_the_whole_screen() {
+        let (width, height) = (64usize, 512usize);
+        let (to_child, incoming) = mpsc::channel();
+        let (open_gate, gate) = mpsc::channel();
+        let (parked, is_parked) = mpsc::channel();
+        let output = SharedOutput::default();
+        let mut source = ScriptedScreen { width, height, pictures: vec![1], calls: 0, gate: Some((parked, gate)), current: Vec::new() };
+        let looped = {
+            let output = output.clone();
+            std::thread::spawn(move || run_screen_codec_capture(&mut source, &request(width as u32, height as u32), ChannelReader { incoming, pending: Vec::new() }, output))
+        };
+        // 첫 띠가 나가고 루프는 두 번째 띠의 원본 꺼내기에 서 있다. 그 사이 초기화가 닿는다 — 이미 꺼내기 시작한 그 띠는 나간다
+        is_parked.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(frames(&items(&output)).len(), 1);
+        to_child.send(screen_pull_reset_message().to_vec()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        open_gate.send(()).unwrap();
+        wait_for_frames(&output, 3);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(to_child);
+        assert_eq!(looped.join().unwrap(), CAPTURE_EXIT_OK);
+        let items = items(&output);
+        let frames = frames(&items);
+        assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(), [true, false, true], "the strips did not stop at the reset");
+        let FlvVideoItem::ScreenConfig(stream_header) = &items[0] else { panic!("the first tag is not the stream header: {items:?}") };
+        // 초기화 장 혼자 화면 전체다 — 아래가 빈 부호기 그림이 아니라 첫 화면의 그림이다
+        let mut decoder = ScreenDecoder::new(stream_header).unwrap();
+        decoder.decode(&frames[2].1).unwrap();
+        let (index, error) = nearest_picture(&decoder.picture(), width, width, height);
+        assert!(index == 1 && error < 100.0, "picture {index}: {error}");
     }
 
     #[test]
@@ -601,7 +838,11 @@ mod tests {
 
     #[test]
     fn the_codec_uses_half_the_cores_within_its_bounds() {
-        let threads = screen_codec_threads();
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let threads = screen_codec_threads(1);
         assert!((1..=SCREEN_CODEC_THREADS_MAX).contains(&threads), "{threads}");
+        // 기둥이 여럿이면 더 쓰되 코어의 2/3 를 넘지 않는다
+        let columns = screen_codec_threads(gpv_screen_codec::screen_codec_columns(3840, 2160));
+        assert!(columns >= threads && columns <= (cores * 2 / 3).max(1) && columns <= SCREEN_CODEC_COLUMN_THREADS_MAX, "{columns} of {cores} cores");
     }
 }

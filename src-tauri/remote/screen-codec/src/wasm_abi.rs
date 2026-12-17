@@ -25,13 +25,14 @@ pub unsafe extern "C" fn gsc_bytes_free(pointer: *mut u8, len: usize) {
     drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, len)));
 }
 
-/// 0 = 이 스트림 머리로는 디코더를 만들 수 없다.
+/// 세로 기둥 `column` 하나만 맡는 디코더(`ScreenDecoder::for_column`) — 기둥 수는 스트림 머리에 있고, Worker 하나가 기둥 하나를 푼다.
+/// 0 = 이 스트림 머리 · 기둥 번호로는 디코더를 만들 수 없다.
 ///
 /// # Safety
 /// `header` 부터 `len` 바이트를 읽을 수 있어야 한다.
 #[no_mangle]
-pub unsafe extern "C" fn gsc_decoder_open(header: *const u8, len: usize) -> *mut WasmScreenDecoder {
-    match ScreenDecoder::new(std::slice::from_raw_parts(header, len)) {
+pub unsafe extern "C" fn gsc_decoder_open(header: *const u8, len: usize, column: usize) -> *mut WasmScreenDecoder {
+    match ScreenDecoder::for_column(std::slice::from_raw_parts(header, len), column) {
         Ok(decoder) => Box::into_raw(Box::new(WasmScreenDecoder { decoder, rects: Vec::new(), rgba: Vec::new(), last_error: String::new() })),
         Err(_) => std::ptr::null_mut(),
     }
@@ -44,7 +45,8 @@ pub unsafe extern "C" fn gsc_decoder_close(handle: *mut WasmScreenDecoder) {
     drop(Box::from_raw(handle));
 }
 
-/// 1 = 풀었다(사각형 · 화소가 새것이다), 0 = 못 풀었다(`gsc_error_*` 가 이유) — 초기화 장을 청해야 한다.
+/// `frame` 은 장 전체다(맡은 기둥의 구간은 디코더가 찾는다). 1 = 풀었다(사각형 · 화소가 새것이다 — 이 기둥이 그대로면 사각형 0개),
+/// 0 = 못 풀었다(`gsc_error_*` 가 이유) — 초기화 장을 청해야 한다.
 ///
 /// # Safety
 /// `handle` 은 열린 디코더, `frame` 부터 `len` 바이트를 읽을 수 있어야 한다.
@@ -57,15 +59,8 @@ pub unsafe extern "C" fn gsc_decode(handle: *mut WasmScreenDecoder, frame: *cons
         state.last_error = error.to_string();
         return 0;
     }
-    let (pixels, stride) = state.decoder.pixels();
-    for rect in state.decoder.changed_rects() {
-        state.rects.extend([rect.x, rect.y, rect.width, rect.height]);
-        for row in rect.y as usize..(rect.y + rect.height) as usize {
-            let start = row * stride + rect.x as usize;
-            // 0x00RRGGBB → 메모리 순서 R G B A
-            state.rgba.extend(pixels[start..start + rect.width as usize].iter().flat_map(|&pixel| (pixel.swap_bytes() >> 8 | 0xFF00_0000).to_le_bytes()));
-        }
-    }
+    state.rects.extend(state.decoder.changed_rects().iter().flat_map(|rect| [rect.x, rect.y, rect.width, rect.height]));
+    state.decoder.changed_rects_rgba(&mut state.rgba);
     1
 }
 

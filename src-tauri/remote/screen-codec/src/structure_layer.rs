@@ -3,6 +3,9 @@
 //! 이 파일은 비트열 문법 · 복원 · 복호기 · 문법의 비트 값 추정이다. 제안(탐색)은 `structure_search`, 방식 결정은 `difference` 가 한다.
 //!
 //! - 벡터는 LZMA 식 직전 벡터 넷(rep, MTF) 재사용 아니면 명시 오프셋이다. 이웃 블록 벡터를 물려받지 않는다.
+//! - 직전 화면 복사와 문맥 벡터는 앞선 장도 가리킨다(나이 0 = 직전 화면 ~ `HISTORY_AGES` - 1). 나이는 벡터마다 명시한다 — 장기 기억
+//!   움직임 보상 예측(T. Wiegand · X. Zhang · B. Girod, "Long-term memory motion-compensated prediction", IEEE TCSVT 1999)과 같은 뜻이다.
+//!   몇 장 걸러 같은 그림이 되돌아오는 곳(소수 화소씩 흐르는 차트는 세 장마다 정수 화소로 맞는다 · 깜빡임)이 직전 화면에는 없다.
 //! - 같은 화면 복사는 래스터 순서로 이미 디코드된 블록만 가리킨다.
 //! - 타일 기억은 고정 격자 64x64 타일 4,096칸. 칸 번호 = 넣은 횟수 % 칸 수(선입선출)이고 양쪽이 같은 순서로 넣는다.
 //!   넣는 것은 그 타일이 바뀌기 **전** 모습(복원 화면)이다.
@@ -18,12 +21,29 @@ pub(crate) const TILE_MEMORY_SLOTS: usize = (64 << 20) / (TILE_PIXELS * 4);
 /// "통째로 그대로" 한 비트로 묶는 단위(블록 8x8 = 64화소). 타일과 같은 격자라 타일 넣기 문법이 이 비트를 문맥으로 쓴다.
 pub(crate) const SUPERBLOCK_BLOCKS: usize = TILE_EDGE / 8;
 
-/// src: 0 = 직전 화면(블록 자리에서 dx, dy), 1 = 같은 화면(상대), 2 + s = 타일 기억 칸 s(타일 안 좌표 = 블록의 x % 64 + dx, y % 64 + dy).
+/// 직전 화면과 그 앞 장들 — 복사 · 문맥 벡터가 가리킬 수 있는 장 수. 디코더 메모리가 장마다 4B/화소 는다.
+pub(crate) const HISTORY_AGES: usize = 4;
+
+/// src: 0 = `age` 장 앞의 화면(0 = 직전 화면, 블록 자리에서 dx, dy), 1 = 같은 화면(상대), 2 + s = 타일 기억 칸 s(타일 안 좌표 = 블록의 x % 64 + dx, y % 64 + dy).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct CopyVector {
     pub(crate) source: u32,
+    /// src 0 일 때만 쓴다(다른 소스는 0)
+    pub(crate) age: u32,
     pub(crate) dx: i32,
     pub(crate) dy: i32,
+}
+
+/// 무손실 화소층의 문맥 벡터: 그 MB 의 화소는 `age` 장 앞의 화면을 (x + dx, y + dy) 에서 읽는다.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct ContextVector {
+    pub(crate) age: u32,
+    pub(crate) dx: i32,
+    pub(crate) dy: i32,
+}
+
+impl ContextVector {
+    pub(crate) const STILL: ContextVector = ContextVector { age: 0, dx: 0, dy: 0 };
 }
 
 pub(crate) const SOURCE_PREVIOUS: u32 = 0;
@@ -46,9 +66,8 @@ pub(crate) struct StructureFrame {
     pub(crate) ops: Vec<BlockOp>,
     /// 16x16 MB 마다 "변환 MB" — 그 안의 블록은 `Skip`(앞 장 그대로) 아니면 `Code`(변환층이 그린다)뿐이다
     pub(crate) transform_macroblocks: Vec<bool>,
-    /// 16x16 MB 마다 무손실 화소층의 문맥 벡터(dx, dy): 그 MB 의 화소는 직전 화면을 (x + dx, y + dy) 에서 읽는다.
-    /// 무손실 화소 블록이 있는 묶음 MB 만 쓰고, 나머지는 (0, 0)
-    pub(crate) context_vectors: Vec<(i32, i32)>,
+    /// 16x16 MB 마다 무손실 화소층의 문맥 벡터. 무손실 화소 블록이 있는 묶음 MB 만 쓰고, 나머지는 `STILL`
+    pub(crate) context_vectors: Vec<ContextVector>,
 }
 
 #[derive(Clone, Copy)]
@@ -92,20 +111,21 @@ impl StructureGeometry {
             push_tile: crate::try_filled_vec(self.tiles_wide() * self.tiles_high(), false, "structure tile flags")?,
             ops: crate::try_filled_vec(self.blocks_wide * self.blocks_high, BlockOp::Skip, "structure block commands")?,
             transform_macroblocks: crate::try_filled_vec(self.macroblocks_wide() * self.macroblocks_high(), false, "structure macroblock modes")?,
-            context_vectors: crate::try_filled_vec(self.macroblocks_wide() * self.macroblocks_high(), (0, 0), "structure context vectors")?,
+            context_vectors: crate::try_filled_vec(self.macroblocks_wide() * self.macroblocks_high(), ContextVector::STILL, "structure context vectors")?,
         })
     }
 
     /// 문맥 벡터 `v` 로 MB 의 화소(그림 안 몫)와 그 바로 윗줄(무손실 층이 런 문맥으로 읽는다)을 옮긴 곳이 직전 화면 안에 드는가.
-    pub(crate) fn context_vector_fits(&self, mb: usize, v: (i32, i32)) -> bool {
-        if v == (0, 0) {
+    pub(crate) fn context_vector_fits(&self, mb: usize, v: ContextVector) -> bool {
+        if (v.dx, v.dy) == (0, 0) {
             return true;
         }
         let (mx, my) = (mb % self.macroblocks_wide(), mb / self.macroblocks_wide());
         let (x0, y0) = (mx as i64 * 16, my as i64 * 16);
         let (x1, y1) = ((x0 + 16).min(self.width as i64), (y0 + 16).min(self.height as i64));
         let top = if y0 > 0 { y0 - 1 } else { y0 };
-        x0 + v.0 as i64 >= 0 && x1 + v.0 as i64 <= self.width as i64 && top + v.1 as i64 >= 0 && y1 + v.1 as i64 <= self.height as i64
+        let (dx, dy) = (v.dx as i64, v.dy as i64);
+        x0 + dx >= 0 && x1 + dx <= self.width as i64 && top + dy >= 0 && y1 + dy <= self.height as i64
     }
 }
 
@@ -136,12 +156,15 @@ pub(crate) struct StructureModel {
     repeat_color: [AdaptiveBit; 4],
     color_bits: Vec<AdaptiveBit>,
     source_kind: [AdaptiveBit; 2],
+    /// 나이(절단 단항): 복사 벡터 · 문맥 벡터 따로
+    copy_age: [AdaptiveBit; HISTORY_AGES - 1],
+    context_age: [AdaptiveBit; HISTORY_AGES - 1],
     /// 지수 골롬 묶음 아홉: 0 = 타일 칸 차이, 1 · 2 = 직전 화면 dx · dy, 3 · 4 = 같은 화면, 5 · 6 = 타일 기억, 7 · 8 = 문맥 벡터
     gamma: Vec<AdaptiveBit>,
     push_tile: AdaptiveBit,
     context_vector_moved: AdaptiveBit,
     repeat_context_vector: [AdaptiveBit; 4],
-    recent_context_vectors: [(i32, i32); 4],
+    recent_context_vectors: [ContextVector; 4],
     recent_context_vector_count: usize,
     pub(crate) recent_vectors: [CopyVector; 4],
     pub(crate) recent_vector_count: usize,
@@ -164,11 +187,13 @@ impl StructureModel {
             repeat_color: [AdaptiveBit::EVEN; 4],
             color_bits: vec![AdaptiveBit::EVEN; 3 * 256],
             source_kind: [AdaptiveBit::EVEN; 2],
+            copy_age: [AdaptiveBit::EVEN; HISTORY_AGES - 1],
+            context_age: [AdaptiveBit::EVEN; HISTORY_AGES - 1],
             gamma: vec![AdaptiveBit::EVEN; 9 * GAMMA_GROUP],
             push_tile: AdaptiveBit::EVEN,
             context_vector_moved: AdaptiveBit::EVEN,
             repeat_context_vector: [AdaptiveBit::EVEN; 4],
-            recent_context_vectors: [(0, 0); 4],
+            recent_context_vectors: [ContextVector::STILL; 4],
             recent_context_vector_count: 0,
             recent_vectors: [CopyVector::default(); 4],
             recent_vector_count: 0,
@@ -247,6 +272,15 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
         x - 1
     }
 
+    /// 나이: 절단 단항(0 이 가장 흔하다). 디코더가 읽는 값은 늘 `HISTORY_AGES` 보다 작다.
+    fn age(&mut self, models: &mut [AdaptiveBit; HISTORY_AGES - 1], want: u32) -> u32 {
+        let mut age = 0;
+        while (age as usize) < HISTORY_AGES - 1 && self.bit(&mut models[age as usize], want > age) {
+            age += 1;
+        }
+        age
+    }
+
     fn vector(&mut self, model: &mut StructureModel, want: CopyVector) -> CopyVector {
         for i in 0..model.recent_vector_count {
             if self.bit(&mut model.repeat_vector[i], want == model.recent_vectors[i]) {
@@ -270,6 +304,7 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
             model.last_tile_slot = slot as u32;
             SOURCE_TILE_MEMORY + slot as u32
         };
+        let age = if source == SOURCE_PREVIOUS { self.age(&mut model.copy_age, want.age) } else { 0 };
         let group = match source {
             SOURCE_PREVIOUS => 1,
             SOURCE_SAME_FRAME => 3,
@@ -277,15 +312,15 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
         };
         let dx = unzigzag(self.gamma(&mut model.gamma[group * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.dx)));
         let dy = unzigzag(self.gamma(&mut model.gamma[(group + 1) * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.dy)));
-        let v = CopyVector { source, dx, dy };
+        let v = CopyVector { source, age, dx, dy };
         move_to_front(&mut model.recent_vectors, &mut model.recent_vector_count, v);
         v
     }
 
-    /// 문맥 벡터: 0 인가, 아니면 직전 문맥 벡터 넷(MTF, 0 은 넣지 않는다) 가운데 하나인가, 아니면 새 dx · dy.
-    fn context_vector(&mut self, model: &mut StructureModel, want: (i32, i32)) -> (i32, i32) {
-        if !self.bit(&mut model.context_vector_moved, want != (0, 0)) {
-            return (0, 0);
+    /// 문맥 벡터: `STILL` 인가, 아니면 직전 문맥 벡터 넷(MTF, `STILL` 은 넣지 않는다) 가운데 하나인가, 아니면 새 나이 · dx · dy.
+    fn context_vector(&mut self, model: &mut StructureModel, want: ContextVector) -> ContextVector {
+        if !self.bit(&mut model.context_vector_moved, want != ContextVector::STILL) {
+            return ContextVector::STILL;
         }
         for i in 0..model.recent_context_vector_count {
             if self.bit(&mut model.repeat_context_vector[i], want == model.recent_context_vectors[i]) {
@@ -294,12 +329,14 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
                 return v;
             }
         }
-        let dx = unzigzag(self.gamma(&mut model.gamma[7 * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.0)));
-        let dy = unzigzag(self.gamma(&mut model.gamma[8 * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.1)));
-        if (dx, dy) != (0, 0) {
-            move_to_front(&mut model.recent_context_vectors, &mut model.recent_context_vector_count, (dx, dy));
+        let age = self.age(&mut model.context_age, want.age);
+        let dx = unzigzag(self.gamma(&mut model.gamma[7 * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.dx)));
+        let dy = unzigzag(self.gamma(&mut model.gamma[8 * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.dy)));
+        let v = ContextVector { age, dx, dy };
+        if v != ContextVector::STILL {
+            move_to_front(&mut model.recent_context_vectors, &mut model.recent_context_vector_count, v);
         }
-        (dx, dy)
+        v
     }
 
     fn color(&mut self, model: &mut StructureModel, want: u32) -> u32 {
@@ -392,15 +429,15 @@ pub(crate) fn code_structure_frame<C: BinaryCoder>(
                 frame.ops[k] = BlockOp::Skip;
             }
             frame.transform_macroblocks[mb] = false;
-            frame.context_vectors[mb] = (0, 0);
+            frame.context_vectors[mb] = ContextVector::STILL;
             macroblock_classes[mb] = MACROBLOCK_CLASS_OUTSIDE as u8;
             continue;
         }
-        debug_assert!(!(C::ENCODES && frame.context_vectors[mb] != (0, 0) && frame.transform_macroblocks[mb]), "a context vector on a transform macroblock");
+        debug_assert!(!(C::ENCODES && frame.context_vectors[mb] != ContextVector::STILL && frame.transform_macroblocks[mb]), "a context vector on a transform macroblock");
         let context = macroblock_mode_context(&macroblock_classes, macroblocks_wide, mb);
         let transform = syntax.bit(&mut model.macroblock_transform[context], frame.transform_macroblocks[mb]);
         frame.transform_macroblocks[mb] = transform;
-        frame.context_vectors[mb] = if transform { (0, 0) } else { frame.context_vectors[mb] };
+        frame.context_vectors[mb] = if transform { ContextVector::STILL } else { frame.context_vectors[mb] };
         if transform {
             code_keep_bits(&mut syntax, model, geometry, frame, mb);
             for k in geometry.macroblock_blocks(mb) {
@@ -426,8 +463,8 @@ pub(crate) fn code_structure_frame<C: BinaryCoder>(
             }
             frame.context_vectors[mb] = v;
         } else {
-            debug_assert!(!(C::ENCODES && frame.context_vectors[mb] != (0, 0)), "a context vector on a macroblock without exact pixels");
-            frame.context_vectors[mb] = (0, 0);
+            debug_assert!(!(C::ENCODES && frame.context_vectors[mb] != ContextVector::STILL), "a context vector on a macroblock without exact pixels");
+            frame.context_vectors[mb] = ContextVector::STILL;
         }
         macroblock_classes[mb] = if unchanged { MACROBLOCK_CLASS_UNCHANGED } else { MACROBLOCK_CLASS_BUNDLE } as u8;
     }
@@ -512,6 +549,7 @@ impl StructureModel {
         let mut bits: u32 = (0..recent_count).map(|i| bit_cost_in_256ths(self.repeat_vector[i].probability_of_one(), false)).sum();
         bits += bit_cost_in_256ths(self.source_kind[0].probability_of_one(), v.source == SOURCE_PREVIOUS);
         let group = if v.source == SOURCE_PREVIOUS {
+            bits += Self::age_bits(&self.copy_age, v.age);
             1
         } else {
             bits += bit_cost_in_256ths(self.source_kind[1].probability_of_one(), v.source == SOURCE_SAME_FRAME);
@@ -524,6 +562,10 @@ impl StructureModel {
             }
         };
         bits + self.gamma_bits(group, zigzag(v.dx)) + self.gamma_bits(group + 1, zigzag(v.dy))
+    }
+
+    fn age_bits(models: &[AdaptiveBit; HISTORY_AGES - 1], age: u32) -> u32 {
+        (0..(age as usize + 1).min(HISTORY_AGES - 1)).map(|i| bit_cost_in_256ths(models[i].probability_of_one(), age as usize > i)).sum()
     }
 
     fn gamma_bits(&self, group: usize, v: u32) -> u32 {
@@ -541,9 +583,9 @@ impl StructureModel {
     }
 
     /// 문맥 벡터 비트(장 시작 확률 — 장 안의 MTF 변화는 따라가지 않는다).
-    pub(crate) fn context_vector_bits(&self, v: (i32, i32)) -> u32 {
-        let mut bits = bit_cost_in_256ths(self.context_vector_moved.probability_of_one(), v != (0, 0));
-        if v == (0, 0) {
+    pub(crate) fn context_vector_bits(&self, v: ContextVector) -> u32 {
+        let mut bits = bit_cost_in_256ths(self.context_vector_moved.probability_of_one(), v != ContextVector::STILL);
+        if v == ContextVector::STILL {
             return bits;
         }
         for i in 0..self.recent_context_vector_count {
@@ -553,7 +595,7 @@ impl StructureModel {
                 return bits;
             }
         }
-        bits + self.gamma_bits(7, zigzag(v.0)) + self.gamma_bits(8, zigzag(v.1))
+        bits + Self::age_bits(&self.context_age, v.age) + self.gamma_bits(7, zigzag(v.dx)) + self.gamma_bits(8, zigzag(v.dy))
     }
 
     /// 직전 색 넷(MTF).
@@ -654,13 +696,21 @@ impl TileMemory {
     }
 }
 
-/// 뷰어가 가진 그림 쪽 상태: 장 시작 때의 캔버스 사본(직전 화면 복사용)과 타일 기억(복원 화면). 인코더도 똑같이 든다.
+/// 뷰어가 가진 그림 쪽 상태: 장 시작 때의 캔버스 사본(직전 화면 복사용) · 그 앞 장들 · 타일 기억(복원 화면). 인코더도 똑같이 든다.
 pub(crate) struct StructureReconstruction {
     geometry: StructureGeometry,
     /// 장 시작 때의 캔버스. 장 안에서 캔버스가 바뀌는 곳은 "그대로" 가 아닌 블록뿐이라(화소층 · 변환층도 그 블록만 고친다) 그 블록만 따라 고친다
     previous: Vec<u32>,
-    /// 블록마다 지난 장에서 "그대로" 가 아니었나 — 다음 장 시작 때 `previous` 로 옮길 곳
+    /// 나이 1 .. `HISTORY_AGES` - 1 의 화면(`older[0]` = 두 장 전)
+    older: Vec<Vec<u32>>,
+    /// 블록마다 지난 장에서 "그대로" 가 아니었나
     blocks_touched_last_frame: Vec<bool>,
+    /// 블록마다 마지막으로 "그대로" 가 아니었던 장 번호 — 화면 사본을 새 장으로 맞출 때 옮길 블록을 고른다
+    block_touched_at: Vec<u32>,
+    /// 블록 줄마다 그 줄의 가장 늦은 `block_touched_at` — 오래 그대로인 줄은 블록을 훑지 않고 건너뛴다(글자 치기 장의 복호 시간)
+    row_touched_at: Vec<u32>,
+    /// 이번 장 번호. 사본들이 처음엔 모두 0(빈 캔버스)이라 `HISTORY_AGES` 에서 시작한다 — 그 앞 장들도 빈 캔버스로 친다
+    frame_number: u32,
     tile_memory: TileMemory,
     /// 이번 장의 같은 화면 복사(대상 시작, 소스 시작) — 화소층이 채운 뒤 래스터 순서로 적용한다
     same_frame_copies: Vec<(usize, usize)>,
@@ -671,7 +721,11 @@ impl StructureReconstruction {
         Ok(StructureReconstruction {
             geometry: StructureGeometry::new(width, height),
             previous: crate::try_filled_vec(width * height, 0, "structure previous canvas")?,
+            older: (1..HISTORY_AGES).map(|_| crate::try_filled_vec(width * height, 0, "structure older canvas")).collect::<Result<_, _>>()?,
             blocks_touched_last_frame: crate::try_filled_vec((width / 8) * (height / 8), false, "structure block flags")?,
+            block_touched_at: crate::try_filled_vec((width / 8) * (height / 8), 0, "structure block stamps")?,
+            row_touched_at: crate::try_filled_vec(height / 8, 0, "structure row stamps")?,
+            frame_number: HISTORY_AGES as u32,
             tile_memory: TileMemory::new(),
             same_frame_copies: Vec::new(),
         })
@@ -683,8 +737,14 @@ impl StructureReconstruction {
     }
 
     /// 마지막 `apply` 직전의 캔버스(직전 화면). 무손실 화소층이 시간 문맥으로 읽는다 — 장마다 캔버스를 한 번 더 베끼지 않으려고 같이 쓴다.
+    #[cfg(test)]
     pub(crate) fn previous_canvas(&self) -> &[u32] {
         &self.previous
+    }
+
+    /// 나이마다 화면(0 = 직전 화면). `begin_frame` 앞에 부르면 한 장씩 밀린 값이다(인코더의 제안 단계가 그렇게 읽는다).
+    pub(crate) fn references(&self) -> [&[u32]; HISTORY_AGES] {
+        std::array::from_fn(|age| if age == 0 { &self.previous[..] } else { &self.older[age - 1][..] })
     }
 
     /// 명령을 캔버스에 적용한다(복호기 — 차례로). `coded_blocks` = 화소층이 채울 8x8 블록(`Code`).
@@ -694,26 +754,23 @@ impl StructureReconstruction {
         self.apply_by_rows(frame, canvas, coded_blocks, run_jobs)
     }
 
-    /// 장 시작: 직전 화면(`previous_canvas`)을 지금 캔버스로 맞춘다 — 지난 장에 바뀐 블록만 옮긴다. 인코더는 방식 결정 전에 부른다
+    /// 장 시작: 화면 사본들을 한 장씩 밀고, 직전 화면(`previous_canvas`)을 지금 캔버스로 맞춘다. 가장 오래된 사본을 직전 화면으로
+    /// 다시 쓰므로 그 사본 뒤로 바뀐 블록(최근 `HISTORY_AGES` 장에 "그대로" 가 아니었던 블록)만 옮긴다. 인코더는 방식 결정 전에 부른다
     /// (결정이 직전 화면을 문맥으로 읽는다).
     pub(crate) fn begin_frame(&mut self, canvas: &[u32], run_jobs: JobRunner<'_>) {
-        let StructureGeometry { width, blocks_wide, blocks_high, .. } = self.geometry;
-        let row_pixels = width * 8;
-        let touched: &[bool] = &self.blocks_touched_last_frame;
-        let rows: Vec<Mutex<&mut [u32]>> = self.previous.chunks_mut(row_pixels).map(Mutex::new).collect();
-        run_jobs(blocks_high, &|by| {
-            let row_touched = &touched[by * blocks_wide..(by + 1) * blocks_wide];
-            if !row_touched.contains(&true) {
-                return;
+        let last_frame = self.frame_number;
+        self.frame_number = self.frame_number.wrapping_add(1);
+        let blocks_wide = self.geometry.blocks_wide;
+        for ((stamps, touched), row_stamp) in self.block_touched_at.chunks_mut(blocks_wide).zip(self.blocks_touched_last_frame.chunks(blocks_wide)).zip(&mut self.row_touched_at) {
+            if !touched.contains(&true) {
+                continue;
             }
-            let mut previous = rows[by].lock().unwrap_or_else(|e| e.into_inner());
-            for_each_run(row_touched, |bx, run| {
-                for row in 0..8 {
-                    let at = row * width + bx * 8;
-                    previous[at..at + run * 8].copy_from_slice(&canvas[by * row_pixels + at..][..run * 8]);
-                }
-            });
-        });
+            *row_stamp = last_frame;
+            for (stamp, _) in stamps.iter_mut().zip(touched).filter(|(_, &t)| t) {
+                *stamp = last_frame;
+            }
+        }
+        rotate_history(&mut self.previous, &mut self.older, &self.block_touched_at, &self.row_touched_at, last_frame, canvas, &self.geometry, run_jobs);
         debug_assert!(self.previous == canvas, "a layer changed the canvas outside the blocks the structure layer touched");
     }
 
@@ -732,7 +789,8 @@ impl StructureReconstruction {
         store_pushed_tiles(&mut self.tile_memory, &pushes, &self.previous, width, height, run_jobs);
         coded_blocks.clear();
         coded_blocks.resize(frame.ops.len(), false);
-        let sources = RowSources { geometry: self.geometry, previous: &self.previous, tile_memory: &self.tile_memory };
+        let references: [&[u32]; HISTORY_AGES] = std::array::from_fn(|age| if age == 0 { &self.previous[..] } else { &self.older[age - 1][..] });
+        let sources = RowSources { geometry: self.geometry, references, tile_memory: &self.tile_memory };
         let rows: Vec<Mutex<(BlockRowTargets<'_>, Vec<(usize, usize)>, Result<(), String>)>> = canvas
             .chunks_mut(row_pixels)
             .zip(coded_blocks.chunks_mut(blocks_wide))
@@ -781,7 +839,7 @@ struct BlockRowTargets<'a> {
 /// 블록 줄이 읽기만 하는 것.
 struct RowSources<'a> {
     geometry: StructureGeometry,
-    previous: &'a [u32],
+    references: [&'a [u32]; HISTORY_AGES],
     tile_memory: &'a TileMemory,
 }
 
@@ -814,8 +872,9 @@ impl RowSources<'_> {
                         return Err(format!("structure: block {k} vector {v:?} points outside the picture"));
                     }
                     let (sx, sy) = (sx as usize, sy as usize);
+                    let reference = self.references.get(v.age as usize).ok_or_else(|| format!("structure: block {k} copies from age {}", v.age))?;
                     for row in 0..8 {
-                        canvas[row * width + x..][..run * 8].copy_from_slice(&self.previous[(sy + row) * width + sx..][..run * 8]);
+                        canvas[row * width + x..][..run * 8].copy_from_slice(&reference[(sy + row) * width + sx..][..run * 8]);
                     }
                     targets.touched[bx..bx + run].fill(true);
                     bx += run;
@@ -852,6 +911,40 @@ impl RowSources<'_> {
         }
         Ok(())
     }
+}
+
+/// 화면 사본 고리를 한 장 민다: 가장 오래된 사본을 `current` 로 다시 쓰고(나머지는 나이가 하나씩 는다), `current` 를 `source` 로 맞춘다.
+/// 다시 쓰는 사본은 (`last` - `HISTORY_AGES` + 1) 장의 화면이라 그 뒤 장들에 바뀐 블록(`stamps` 가 그 범위)만 옮긴다.
+pub(crate) fn rotate_history(current: &mut Vec<u32>, older: &mut [Vec<u32>], stamps: &[u32], row_stamps: &[u32], last: u32, source: &[u32], geometry: &StructureGeometry, run_jobs: JobRunner<'_>) {
+    let StructureGeometry { width, blocks_wide, blocks_high, .. } = *geometry;
+    let row_pixels = width * 8;
+    if let Some(oldest) = older.last_mut() {
+        std::mem::swap(current, oldest);
+        older.rotate_right(1);
+    }
+    let stale_after = last.wrapping_sub(HISTORY_AGES as u32);
+    let rows: Vec<Mutex<&mut [u32]>> = current.chunks_mut(row_pixels).map(Mutex::new).collect();
+    run_jobs(blocks_high, &|by| {
+        if row_stamps[by].wrapping_sub(stale_after) as i32 <= 0 {
+            return;
+        }
+        // 한 변이 8192 이하라 블록 줄은 1024 칸을 넘지 않는다
+        let mut row_changed = [false; 1024];
+        let row_changed = &mut row_changed[..blocks_wide];
+        for (flag, &stamp) in row_changed.iter_mut().zip(&stamps[by * blocks_wide..(by + 1) * blocks_wide]) {
+            *flag = stamp.wrapping_sub(stale_after) as i32 > 0;
+        }
+        if !row_changed.contains(&true) {
+            return;
+        }
+        let mut current = rows[by].lock().unwrap_or_else(|e| e.into_inner());
+        for_each_run(row_changed, |bx, run| {
+            for row in 0..8 {
+                let at = row * width + bx * 8;
+                current[at..at + run * 8].copy_from_slice(&source[by * row_pixels + at..][..run * 8]);
+            }
+        });
+    });
 }
 
 /// 줄에서 이어진 참(true) 구간마다 (시작, 길이).
@@ -944,22 +1037,22 @@ mod tests {
         let wide = StructureGeometry::new(64, 64);
         let mut frame = wide.empty_frame().unwrap();
         frame.ops[0] = BlockOp::Code;
-        frame.context_vectors[0] = (40, 40);
-        assert!(wide.context_vector_fits(0, (40, 40)));
+        frame.context_vectors[0] = ContextVector { age: 0, dx: 40, dy: 40 };
+        assert!(wide.context_vector_fits(0, ContextVector { age: 0, dx: 40, dy: 40 }));
         let mut encoder = RangeEncoder::new(Vec::new());
         assert!(!code_structure_frame(&mut encoder, &mut StructureModel::new(), &wide, &mut frame));
         let bytes = encoder.finish();
 
         let mut same = wide.empty_frame().unwrap();
         assert!(!code_structure_frame(&mut RangeDecoder::new(&bytes), &mut StructureModel::new(), &wide, &mut same));
-        assert_eq!(same.context_vectors[0], (40, 40));
+        assert_eq!(same.context_vectors[0], ContextVector { age: 0, dx: 40, dy: 40 });
 
         let narrow = StructureGeometry::new(48, 48);
-        assert!(!narrow.context_vector_fits(0, (40, 40)));
+        assert!(!narrow.context_vector_fits(0, ContextVector { age: 0, dx: 40, dy: 40 }));
         let mut refused = narrow.empty_frame().unwrap();
         assert!(code_structure_frame(&mut RangeDecoder::new(&bytes), &mut StructureModel::new(), &narrow, &mut refused));
         // 윗줄도 그림 안이어야 한다 — 맨 윗줄 MB 가 아닌 MB 를 맨 위로 올리는 벡터는 런 문맥이 -1 줄을 읽는다
-        assert!(!narrow.context_vector_fits(narrow.macroblocks_wide(), (0, -16)));
-        assert!(narrow.context_vector_fits(narrow.macroblocks_wide(), (0, -15)));
+        assert!(!narrow.context_vector_fits(narrow.macroblocks_wide(), ContextVector { age: 0, dx: 0, dy: -16 }));
+        assert!(narrow.context_vector_fits(narrow.macroblocks_wide(), ContextVector { age: 0, dx: 0, dy: -15 }));
     }
 }

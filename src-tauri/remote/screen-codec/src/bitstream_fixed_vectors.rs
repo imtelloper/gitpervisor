@@ -46,8 +46,7 @@ fn fixed_vector_run(width: u32, height: u32, qualities: &[u8], threads: usize) -
         if kind != EncodedScreenFrame::Unchanged {
             decoder.decode(&frame).unwrap();
         }
-        let (pixels, stride) = decoder.pixels();
-        let shown = (0..height as usize).flat_map(|y| pixels[y * stride..y * stride + width as usize].iter().flat_map(|p| p.to_le_bytes()));
+        let shown = decoder.picture().into_iter().flat_map(|p| p.to_le_bytes());
         results.push((frame.len(), fnv1a64(frame.iter().copied()), fnv1a64(shown)));
     }
     results
@@ -57,18 +56,18 @@ const FIXED_VECTOR_CASES: [(u32, u32, &[u8]); 3] = [(64, 48, &[0, 0, 0]), (200, 
 
 /// 아래 표는 `cargo test fixed_vector -- --nocapture` 가 찍는 값을 옮긴 것이다(위 머리 주석의 규칙을 먼저 읽을 것).
 const FIXED_VECTOR_EXPECTED: [&[(usize, u64, u64)]; 3] = [
-    &[(727, 0x2c758cb9bc11fad3, 0x3fb08d658e56fbf5), (253, 0x160604622cf80810, 0x02aebe0a68e68923), (131, 0x76ab1fc53c8d2050, 0x2d784b9160ecddff)],
+    &[(727, 0x2c758cb9bc11fad3, 0x3fb08d658e56fbf5), (253, 0x57d91ef24449aa9d, 0x02aebe0a68e68923), (131, 0x76ab1fc53c8d2050, 0x2d784b9160ecddff)],
     &[
         (5988, 0xfee6fac35ec0447d, 0x50bda6f9f056dedb),
-        (780, 0x151ab2fc3049e62b, 0x38e599ebd2ecb5cd),
-        (547, 0x1383e642f33eb88d, 0xfe6b950ec9e97be0),
+        (780, 0x99def51ee8c6a77a, 0x38e599ebd2ecb5cd),
+        (547, 0x1079e299c7828faf, 0xfe6b950ec9e97be0),
         (442, 0x5f8cdb55567e9e22, 0xe339029e4685b18a),
     ],
     &[
         (17240, 0x6656d81b26ef5598, 0x73042989788f578f),
-        (1055, 0xb493e6e907c8d6e3, 0x0bf788bf0ba7cdf6),
+        (1054, 0xbea29160df0c4a18, 0x0bf788bf0ba7cdf6),
         (749, 0xa723ad5f1ad27dd0, 0x3835186d054d1a19),
-        (487, 0xa0e1006dd608ec63, 0xe9b30366e692adf6),
+        (489, 0xe45f637a1087d034, 0xe9b30366e692adf6),
         (1154, 0x6c10b9d85fb14f19, 0x355d49e70aaf702a),
     ],
 ];

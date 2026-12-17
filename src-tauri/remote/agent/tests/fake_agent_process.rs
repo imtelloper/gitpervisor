@@ -59,8 +59,8 @@ fn main() {
     println!("fake_agent_process: 10 scenarios passed");
 }
 
-/// 뷰어가 gsc1 을 풀 수 있으면(`CaptureStart.screen_codec`) 캡쳐 자식은 gsc 로 돌고, 장은 요청한 만큼만 나간다(계약 §1): 요청 없이 둘 →
-/// 멈춤 → `ScreenRequest` 만큼 → `ScreenReset` 에 초기화 장 하나. 요청은 도우미 → 캡쳐 자식의 stdin 으로 가는 실제 파이프를 지난다.
+/// 뷰어가 gsc1 을 풀 수 있으면(`CaptureStart.screen_codec`) 캡쳐 자식은 gsc 로 돌고, 장은 요청한 만큼만 나간다(계약 §1): 요청 없이 첫 화면의
+/// 띠들(`SCREEN_FIRST_SCREEN_STRIPS`) → 멈춤 → `ScreenRequest` 만큼 → `ScreenReset` 에 초기화 장 하나(나누지 않는다). 요청은 도우미 → 캡쳐 자식의 stdin 으로 가는 실제 파이프를 지난다.
 fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
     use gpv_screen_codec::ScreenDecoder;
     let input_log = HarnessInputLog::new("screen-codec");
@@ -101,9 +101,9 @@ fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
         (resets, (size.width, size.height))
     };
     // 품질 단(2)과 상관없이 시험 무늬 크기 그대로다
-    assert_eq!(frames_until_quiet(&agent), (vec![true, false], (1280, 720)), "the frames without a request");
-    agent.send(&NetToAgentMessage::ScreenRequest { drawn: 2, up_to: 5, viewer_ms: 0 });
-    assert_eq!(frames_until_quiet(&agent).0, [false, false, false], "the frames after drawn 2, up to 5");
+    assert_eq!(frames_until_quiet(&agent), (vec![true, false, false, false], (1280, 720)), "the first screen in strips without a request");
+    agent.send(&NetToAgentMessage::ScreenRequest { drawn: 4, up_to: 7, viewer_ms: 0 });
+    assert_eq!(frames_until_quiet(&agent).0, [false, false, false], "the frames after drawn 4, up to 7");
     agent.send(&NetToAgentMessage::ScreenReset);
     assert_eq!(frames_until_quiet(&agent).0, [true], "the frame after a reset");
 

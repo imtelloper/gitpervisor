@@ -133,13 +133,19 @@ fn transpose<const N: usize>(a: &Square<N>) -> Square<N> {
 }
 
 #[inline(always)]
+fn forward_dct_square<const N: usize>(block: &Square<N>, c: &Square<N>) -> Square<N> {
+    let a = forward_pass(block, c, 256, 9);
+    transpose(&forward_pass(&transpose(&a), c, 1 << 14, 15))
+}
+
+#[cfg(test)]
+#[inline(always)]
 fn forward_dct_n<const N: usize>(x: &[i32], c: &Square<N>) -> [i32; 256] {
     let mut block = [[0i32; N]; N];
     for i in 0..N {
         block[i].copy_from_slice(&x[i * N..i * N + N]);
     }
-    let a = forward_pass(&block, c, 256, 9);
-    let y = transpose(&forward_pass(&transpose(&a), c, 1 << 14, 15));
+    let y = forward_dct_square(&block, c);
     let mut out = [0i32; 256];
     for i in 0..N {
         out[i * N..i * N + N].copy_from_slice(&y[i]);
@@ -162,6 +168,7 @@ fn inverse_dct_n<const N: usize>(y: &[i32], c: &Square<N>, (rows_used, columns_u
     out
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn forward_dct_scalar(x: &[i32], n: usize) -> [i32; 256] {
     match n {
@@ -369,15 +376,51 @@ mod dct_avx2 {
     }
 
     // SAFETY(아래 넷): 부르는 쪽이 AVX2 를 확인했다. 읽고 쓰는 곳은 256칸 고정 배열 안(위 load · store 가 자른다)이다
+    #[cfg(test)]
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn forward8(x: &[i32; 256]) -> [i32; 256] {
         let a = forward_pass::<8, 1>(&load::<8, 1>(x), &super::DCT8, 256, 9);
         store::<8, 1>(&transpose(&forward_pass::<8, 1>(&transpose(&a), &super::DCT8, 1 << 14, 15)))
     }
 
+    #[cfg(test)]
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn forward16(x: &[i32; 256]) -> [i32; 256] {
         let a = forward_pass::<16, 2>(&load::<16, 2>(x), &super::DCT16, 256, 9);
+        store::<16, 2>(&transpose(&forward_pass::<16, 2>(&transpose(&a), &super::DCT16, 1 << 14, 15)))
+    }
+
+    /// 원본 − 예측의 블록을 MB 평면에서 바로 행 벡터로 읽는다(잔차를 256칸 배열에 썼다가 다시 읽지 않는다).
+    #[inline(always)]
+    unsafe fn load_residual<const N: usize, const L: usize>(source: &[i16; 256], prediction: Option<&[i16; 256]>, ox: usize, oy: usize) -> Rows<N, L> {
+        let widen = |plane: &[i16; 256], at: usize| _mm256_cvtepi16_epi32(_mm_loadu_si128(plane[at..at + 8].as_ptr() as *const __m128i));
+        let mut rows = [[_mm256_setzero_si256(); L]; N];
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                let at = (oy + r) * 16 + ox + j * 8;
+                *v = match prediction {
+                    Some(p) => _mm256_sub_epi32(widen(source, at), widen(p, at)),
+                    None => widen(source, at),
+                };
+            }
+        }
+        rows
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn forward8_of_residual(source: &[i16; 256], prediction: Option<&[i16; 256]>, ox: usize, oy: usize) -> [i32; 64] {
+        let a = forward_pass::<8, 1>(&load_residual::<8, 1>(source, prediction, ox, oy), &super::DCT8, 256, 9);
+        let y = transpose(&forward_pass::<8, 1>(&transpose(&a), &super::DCT8, 1 << 14, 15));
+        let mut out = [0i32; 64];
+        for (r, row) in y.iter().enumerate() {
+            _mm256_storeu_si256(out[r * 8..r * 8 + 8].as_mut_ptr() as *mut __m256i, row[0]);
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn forward16_of_residual(source: &[i16; 256], prediction: Option<&[i16; 256]>) -> [i32; 256] {
+        let a = forward_pass::<16, 2>(&load_residual::<16, 2>(source, prediction, 0, 0), &super::DCT16, 256, 9);
         store::<16, 2>(&transpose(&forward_pass::<16, 2>(&transpose(&a), &super::DCT16, 1 << 14, 15)))
     }
 
@@ -395,6 +438,8 @@ mod dct_avx2 {
 }
 
 /// `x` = n x n 화소(행 우선, n 은 4 · 8 · 16). 반환의 앞 n x n 이 계수다. 4x4 는 8칸 묶음 SIMD 가 맞지 않아 스칼라뿐이다.
+/// 부호기는 잔차에서 바로 하는 `forward_dct*_of_residual` 을 쓴다 — 이것은 그 기준(시험)이다.
+#[cfg(test)]
 pub(crate) fn forward_dct(x: &[i32; 256], n: usize) -> [i32; 256] {
     #[cfg(target_arch = "x86_64")]
     if n != 4 && avx2_available() {
@@ -407,6 +452,42 @@ pub(crate) fn forward_dct(x: &[i32; 256], n: usize) -> [i32; 256] {
         };
     }
     forward_dct_scalar(x, n)
+}
+
+#[inline(always)]
+fn residual_square<const N: usize>(source: &[i16; 256], prediction: Option<&[i16; 256]>, ox: usize, oy: usize) -> Square<N> {
+    std::array::from_fn(|y| {
+        std::array::from_fn(|x| {
+            let i = (oy + y) * 16 + ox + x;
+            source[i] as i32 - prediction.map_or(0, |p| p[i] as i32)
+        })
+    })
+}
+
+/// 원본 − 예측(None 이면 원본 그대로)의 4x4 블록(MB 평면의 (ox, oy))의 DCT 계수(행 우선). `forward_dct` 와 같은 값이다 — 256칸 배열을
+/// 거치지 않을 뿐이다(인터 밝기 4x4 나눔 시험이 MB 마다 수십 번 부른다).
+pub(crate) fn forward_dct4_of_residual(source: &[i16; 256], prediction: Option<&[i16; 256]>, ox: usize, oy: usize) -> [i32; 16] {
+    let y = forward_dct_square(&residual_square::<4>(source, prediction, ox, oy), &DCT4);
+    std::array::from_fn(|k| y[k / 4][k % 4])
+}
+
+pub(crate) fn forward_dct8_of_residual(source: &[i16; 256], prediction: Option<&[i16; 256]>, ox: usize, oy: usize) -> [i32; 64] {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { dct_avx2::forward8_of_residual(source, prediction, ox, oy) };
+    }
+    let y = forward_dct_square(&residual_square::<8>(source, prediction, ox, oy), &DCT8);
+    std::array::from_fn(|k| y[k / 8][k % 8])
+}
+
+/// MB 평면 하나 통째(16x16).
+pub(crate) fn forward_dct16_of_residual(source: &[i16; 256], prediction: Option<&[i16; 256]>) -> [i32; 256] {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { dct_avx2::forward16_of_residual(source, prediction) };
+    }
+    let y = forward_dct_square(&residual_square::<16>(source, prediction, 0, 0), &DCT16);
+    std::array::from_fn(|k| y[k / 16][k % 16])
 }
 
 /// DC 만 있는 블록의 역DCT 화소값(블록 전체가 이 값) — 일반 경로와 같은 값이다.
@@ -475,22 +556,22 @@ mod avx2 {
     // SAFETY(모두): 부르는 쪽이 `avx2_available()` 을 확인했다. 본문은 안전한 Rust 다
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn interpolate_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], range: SampleRange, out: &mut MacroblockPlane) {
-        super::interpolate_quarter_pel_body(p, x0, y0, mv, range, out)
+        super::interpolation_avx2::quarter_pel(p, x0, y0, mv, range, out)
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn interpolate_bilinear(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
-        super::interpolate_bilinear_body(p, x0, y0, mv, out)
+        super::interpolation_avx2::bilinear(p, x0, y0, mv, out)
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn bilinear_sum_of_absolute_differences(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], source: &MacroblockPlane) -> u32 {
-        super::bilinear_sum_of_absolute_differences_body(p, x0, y0, mv, source)
+        super::interpolation_avx2::bilinear_sad(p, x0, y0, mv, source)
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn sum_of_absolute_differences(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
-        super::sum_of_absolute_differences_body(a, b)
+        super::interpolation_avx2::sad(a, b)
     }
 
     #[target_feature(enable = "avx2")]
@@ -503,9 +584,209 @@ mod avx2 {
         super::sum_of_squared_differences_body(a, b)
     }
 
+    /// `quantize_block_body` 를 8칸씩 손으로 옮긴 것: 자동 벡터화는 u64 곱 · f32 지수 · 최대값을 칸마다 따로 풀어 16칸 블록에도 수백 사이클을 썼다.
+    /// 식은 칸마다 본문과 같다 — 32x32→64 곱은 짝 · 홀 칸을 따로, 왜곡 제곱은 i64 로 더한다.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn quantize_block<const N: usize>(coefficients: &[i32; N], levels: &mut [i32; N], zigzag_position: &[u8; N], quantizer: &DeadzoneQuantizer) -> QuantizedBlockStats {
-        super::quantize_block_body(coefficients, levels, zigzag_position, quantizer)
+        use std::arch::x86_64::*;
+        const { assert!(N % 8 == 0) };
+        let step = _mm256_set1_epi32(quantizer.step);
+        let deadzone = _mm256_set1_epi32(quantizer.deadzone as i32);
+        let reciprocal = _mm256_set1_epi32(quantizer.reciprocal as i32);
+        let (cap, numerator_max, level_max) = (_mm256_set1_epi32(1 << 15), _mm256_set1_epi32((1 << 20) - 1), _mm256_set1_epi32(LEVEL_MAX as i32));
+        let (eight, restored_max, exponent_bias, one) = (_mm256_set1_epi32(8), _mm256_set1_epi32(32767), _mm256_set1_epi32(126), _mm256_set1_epi32(1));
+        let zero = _mm256_setzero_si256();
+        let (mut distortion, mut nonzero, mut length_sum, mut end) = (zero, zero, zero, zero);
+        for i in (0..N).step_by(8) {
+            // SAFETY: i + 8 <= N 인 고정 배열 안을 읽고 쓴다
+            let c = _mm256_loadu_si256(coefficients.as_ptr().add(i) as *const __m256i);
+            let magnitude = _mm256_min_epu32(_mm256_abs_epi32(c), cap);
+            let numerator = _mm256_min_epu32(_mm256_add_epi32(_mm256_slli_epi32(magnitude, 4), deadzone), numerator_max);
+            let even = _mm256_srli_epi64(_mm256_mul_epu32(numerator, reciprocal), 33);
+            let odd = _mm256_slli_epi64(_mm256_srli_epi64(_mm256_mul_epu32(_mm256_srli_epi64(numerator, 32), reciprocal), 33), 32);
+            let level = _mm256_min_epu32(_mm256_or_si256(even, odd), level_max);
+            let restored = _mm256_min_epu32(_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(level, step), eight), 4), restored_max);
+            let e = _mm256_sub_epi32(magnitude, restored);
+            distortion = _mm256_add_epi64(distortion, _mm256_mul_epi32(e, e));
+            distortion = _mm256_add_epi64(distortion, _mm256_mul_epi32(_mm256_srli_epi64(e, 32), _mm256_srli_epi64(e, 32)));
+            _mm256_storeu_si256(levels.as_mut_ptr().add(i) as *mut __m256i, _mm256_sign_epi32(level, c));
+            let coded = _mm256_cmpgt_epi32(level, zero);
+            nonzero = _mm256_sub_epi32(nonzero, coded);
+            let length = _mm256_sub_epi32(_mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(level)), 23), exponent_bias);
+            length_sum = _mm256_add_epi32(length_sum, _mm256_and_si256(length, coded));
+            let position = _mm256_cvtepu8_epi32(_mm_loadl_epi64(zigzag_position.as_ptr().add(i) as *const __m128i));
+            end = _mm256_max_epu32(end, _mm256_and_si256(_mm256_add_epi32(position, one), coded));
+        }
+        let lanes = |v: __m256i| -> [i32; 8] { std::mem::transmute(v) };
+        let wide: [i64; 4] = std::mem::transmute(distortion);
+        QuantizedBlockStats {
+            distortion: wide.iter().sum(),
+            nonzero: lanes(nonzero).iter().sum::<i32>() as u32,
+            length_sum: lanes(length_sum).iter().sum::<i32>() as u32,
+            end: lanes(end).into_iter().max().unwrap_or(0) as u32,
+        }
+    }
+}
+
+/// 보간 · SAD 커널을 AVX2 로 손으로 옮긴 것 — 자동 벡터화는 8탭을 i32 칸으로 풀고 줄마다 조각을 모아 16x16 한 장에 수천 사이클을 썼다.
+/// 8탭은 이웃한 두 탭을 짝지어 `madd`(i16 곱 둘의 합 → i32, 어떤 i16 에도 넘치지 않는다)로, 쌍선형은 본문처럼 i16(감싸는 연산)으로 센다.
+/// 값은 본문과 같다(시험).
+#[cfg(target_arch = "x86_64")]
+mod interpolation_avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn load16(s: &[i16]) -> __m256i {
+        _mm256_loadu_si256(s[..16].as_ptr() as *const __m256i)
+    }
+
+    #[inline(always)]
+    unsafe fn store16(v: __m256i, out: &mut [i16]) {
+        _mm256_storeu_si256(out[..16].as_mut_ptr() as *mut __m256i, v)
+    }
+
+    /// 탭 짝(2k, 2k+1)을 madd 한 칸(아래 16비트 · 위 16비트)에 넣은 상수 넷.
+    #[inline(always)]
+    unsafe fn tap_pairs() -> [__m256i; 4] {
+        std::array::from_fn(|k| _mm256_set1_epi32((HALF_PEL_TAPS[2 * k] & 0xffff) | (HALF_PEL_TAPS[2 * k + 1] << 16)))
+    }
+
+    /// `half_pel_row` 의 16칸: out[c] = clamp((16 + Σ 탭[t] · rows[t][c]) >> 5, 범위). i16 로 묶을 때의 포화는 범위가 i16 안이라 자른 값을 바꾸지 않는다.
+    #[inline(always)]
+    unsafe fn half_pel_16(rows: [__m256i; 8], taps: &[__m256i; 4], low: __m256i, high: __m256i) -> __m256i {
+        let rounding = _mm256_set1_epi32(16);
+        let (mut lo, mut hi) = (rounding, rounding);
+        for k in 0..4 {
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(rows[2 * k], rows[2 * k + 1]), taps[k]));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(rows[2 * k], rows[2 * k + 1]), taps[k]));
+        }
+        let packed = _mm256_packs_epi32(_mm256_srai_epi32(lo, 5), _mm256_srai_epi32(hi, 5));
+        _mm256_min_epi16(_mm256_max_epi16(packed, low), high)
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], range: SampleRange, out: &mut MacroblockPlane) {
+        let (fx, fy) = (mv[0] & 3, mv[1] & 3);
+        let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+        if fx == 0 && fy == 0 {
+            return copy_macroblock_plane(p, ix, iy, out);
+        }
+        let taps = tap_pairs();
+        let (low, high) = (_mm256_set1_epi16(range.low as i16), _mm256_set1_epi16(range.high as i16));
+        let (columns, rows) = (quarter_pel_taps(fx), quarter_pel_taps(fy));
+        let half_columns = columns.contains(&QuarterPelTap::Half);
+        let half_rows = rows.contains(&QuarterPelTap::Half);
+        let integer_columns = columns.iter().any(|t| *t != QuarterPelTap::Half);
+        let mut horizontal = [[0i16; 16]; 23];
+        if half_columns {
+            let (from, to) = if half_rows { (-3, 20) } else { (0, 17) };
+            for r in from..to {
+                let s: &[i16; 23] = p.row::<23>(ix - 3, iy + r);
+                store16(half_pel_16(std::array::from_fn(|t| load16(&s[t..])), &taps, low, high), &mut horizontal[(r + 3) as usize]);
+            }
+        }
+        let mut vertical = [[0i16; 17]; 16];
+        if half_rows && integer_columns {
+            for (y, row) in vertical.iter_mut().enumerate() {
+                let s: [&[i16; 17]; 8] = std::array::from_fn(|t| p.row::<17>(ix, iy + y as i32 + t as i32 - 3));
+                store16(half_pel_16(std::array::from_fn(|t| load16(&s[t][..])), &taps, low, high), &mut row[..]);
+                // 17번째 칸(1/4 화소 3 이 정수 자리 +1 을 읽는다)은 하나뿐이라 그냥 센다
+                let acc = 16 + s.iter().zip(HALF_PEL_TAPS).map(|(r, tap)| tap * r[16] as i32).sum::<i32>();
+                row[16] = (acc >> 5).clamp(range.low, range.high) as i16;
+            }
+        }
+        let mut diagonal = [[0i16; 16]; 16];
+        if half_rows && half_columns {
+            for (y, row) in diagonal.iter_mut().enumerate() {
+                store16(half_pel_16(std::array::from_fn(|t| load16(&horizontal[y + t])), &taps, low, high), row);
+            }
+        }
+        let sample_row = |row: QuarterPelTap, column: QuarterPelTap, y: usize| -> &[i16] {
+            match (row, column) {
+                (QuarterPelTap::Integer(dy), QuarterPelTap::Integer(dx)) => p.row::<16>(ix + dx as i32, iy + (y + dy) as i32),
+                (QuarterPelTap::Integer(dy), QuarterPelTap::Half) => &horizontal[y + dy + 3],
+                (QuarterPelTap::Half, QuarterPelTap::Integer(dx)) => &vertical[y][dx..dx + 16],
+                (QuarterPelTap::Half, QuarterPelTap::Half) => &diagonal[y],
+            }
+        };
+        // 넷의 평균 (a + b + c + d + 2) >> 2 — 합을 madd 로 i32 에서 센다(어떤 i16 에도 넘치지 않고, 결과는 i16 에 든다)
+        let (ones, two) = (_mm256_set1_epi16(1), _mm256_set1_epi32(2));
+        for (y, o) in out.chunks_exact_mut(16).enumerate() {
+            let (a, b) = (load16(sample_row(rows[0], columns[0], y)), load16(sample_row(rows[0], columns[1], y)));
+            let (c, d) = (load16(sample_row(rows[1], columns[0], y)), load16(sample_row(rows[1], columns[1], y)));
+            let lo = _mm256_add_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), ones), _mm256_madd_epi16(_mm256_unpacklo_epi16(c, d), ones));
+            let hi = _mm256_add_epi32(_mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), ones), _mm256_madd_epi16(_mm256_unpackhi_epi16(c, d), ones));
+            let average = _mm256_packs_epi32(_mm256_srai_epi32(_mm256_add_epi32(lo, two), 2), _mm256_srai_epi32(_mm256_add_epi32(hi, two), 2));
+            store16(average, o);
+        }
+    }
+
+    /// `bilinear_row` 의 16칸(i16 감싸는 곱 · 합 — 순서가 달라도 2^16 나머지라 같다).
+    #[inline(always)]
+    unsafe fn bilinear_16(a: &[i16; 17], b: &[i16; 17], w: &[__m256i; 4]) -> __m256i {
+        let top = _mm256_add_epi16(_mm256_mullo_epi16(w[0], load16(&a[..])), _mm256_mullo_epi16(w[1], load16(&a[1..])));
+        let bottom = _mm256_add_epi16(_mm256_mullo_epi16(w[2], load16(&b[..])), _mm256_mullo_epi16(w[3], load16(&b[1..])));
+        _mm256_srai_epi16(_mm256_add_epi16(_mm256_add_epi16(top, bottom), _mm256_set1_epi16(8)), 4)
+    }
+
+    #[inline(always)]
+    unsafe fn bilinear_weight_vectors(mv: [i32; 2]) -> [__m256i; 4] {
+        bilinear_weights(mv).map(|w| _mm256_set1_epi16(w))
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn bilinear(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
+        let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+        if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
+            return copy_macroblock_plane(p, ix, iy, out);
+        }
+        let w = bilinear_weight_vectors(mv);
+        for (y, o) in out.chunks_exact_mut(16).enumerate() {
+            let y = iy + y as i32;
+            store16(bilinear_16(p.row::<17>(ix, y), p.row::<17>(ix, y + 1), &w), o);
+        }
+    }
+
+    /// |a − b| 16칸을 i32 여덟 칸에 더한다. 차는 max − min 을 u16 으로 읽어 어떤 i16 짝에도 맞다.
+    #[inline(always)]
+    unsafe fn add_absolute_differences(sum: __m256i, a: __m256i, b: __m256i) -> __m256i {
+        let d = _mm256_sub_epi16(_mm256_max_epi16(a, b), _mm256_min_epi16(a, b));
+        let zero = _mm256_setzero_si256();
+        _mm256_add_epi32(sum, _mm256_add_epi32(_mm256_unpacklo_epi16(d, zero), _mm256_unpackhi_epi16(d, zero)))
+    }
+
+    #[inline(always)]
+    unsafe fn horizontal_sum(v: __m256i) -> u32 {
+        let lanes: [u32; 8] = std::mem::transmute(v);
+        lanes.iter().sum()
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn bilinear_sad(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], source: &MacroblockPlane) -> u32 {
+        let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+        let mut sum = _mm256_setzero_si256();
+        if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
+            for (r, s) in source.chunks_exact(16).enumerate() {
+                sum = add_absolute_differences(sum, load16(p.row::<16>(ix, iy + r as i32)), load16(s));
+            }
+            return horizontal_sum(sum);
+        }
+        let w = bilinear_weight_vectors(mv);
+        for (r, s) in source.chunks_exact(16).enumerate() {
+            let y = iy + r as i32;
+            sum = add_absolute_differences(sum, bilinear_16(p.row::<17>(ix, y), p.row::<17>(ix, y + 1), &w), load16(s));
+        }
+        horizontal_sum(sum)
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn sad(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
+        let mut sum = _mm256_setzero_si256();
+        for (x, y) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
+            sum = add_absolute_differences(sum, load16(x), load16(y));
+        }
+        horizontal_sum(sum)
     }
 }
 
@@ -1113,6 +1394,36 @@ mod tests {
                 };
                 assert_eq!(&f[..n * n], &mf[..n * n], "forward {n} it {it}");
                 assert_eq!(&i[..n * n], &mi[..n * n], "inverse {n} it {it}");
+                // 잔차에서 바로 하는 DCT 는 잔차를 배열에 쓴 뒤의 DCT 와 같다
+                let source: [i16; 256] = std::array::from_fn(|k| (x[k] + 1020) as i16);
+                let prediction: [i16; 256] = std::array::from_fn(|k| ((k * 37 + it) % 1021) as i16);
+                for (ox, oy) in [(0, 0), (8 - n.min(8), 8 - n.min(8)), (4 * (n == 4) as usize, 0)] {
+                    if ox + n > 16 || oy + n > 16 {
+                        continue;
+                    }
+                    for p in [None, Some(&prediction)] {
+                        let mut residual = [0i32; 256];
+                        for yy in 0..n {
+                            for xx in 0..n {
+                                let i = (oy + yy) * 16 + ox + xx;
+                                residual[yy * n + xx] = source[i] as i32 - p.map_or(0, |p| p[i] as i32);
+                            }
+                        }
+                        let wanted = forward_dct_scalar(&residual, n);
+                        let got: Vec<i32> = match n {
+                            4 => forward_dct4_of_residual(&source, p, ox, oy).to_vec(),
+                            8 => forward_dct8_of_residual(&source, p, ox, oy).to_vec(),
+                            _ => forward_dct16_of_residual(&source, p).to_vec(),
+                        };
+                        assert_eq!(&wanted[..n * n], &got[..], "residual dct {n} at {ox},{oy}");
+                        let scalar: Vec<i32> = match n {
+                            4 => forward_dct_square(&residual_square::<4>(&source, p, ox, oy), &DCT4).concat(),
+                            8 => forward_dct_square(&residual_square::<8>(&source, p, ox, oy), &DCT8).concat(),
+                            _ => forward_dct_square(&residual_square::<16>(&source, p, 0, 0), &DCT16).concat(),
+                        };
+                        assert_eq!(&wanted[..n * n], &scalar[..], "scalar residual dct {n}");
+                    }
+                }
                 let r = inverse_dct(&f, n);
                 for k in 0..n * n {
                     assert!((r[k] - x[k]).abs() <= 2, "round trip {n} {} {}", r[k], x[k]);
@@ -1293,6 +1604,25 @@ mod tests {
             let sse: i64 = reference.iter().zip(&source).map(|(a, b)| (*a as i64 - *b as i64).pow(2)).sum();
             assert_eq!(sse, sum_of_squared_differences_body(&reference, &source));
             assert_eq!(sse, sum_of_squared_differences(&reference, &source));
+            // 손으로 옮긴 SIMD 는 범위 밖 i16(평면에 실제로는 없는 값)에서도 본문과 같다 — 넘침을 검사하는 빌드에서는 본문이 그 값에서 멈추므로
+            // (평면 값은 -512..=1020 이라 제품에서는 넘치지 않는다) 넘침이 말리는 빌드에서만 본다
+            if cfg!(debug_assertions) {
+                continue;
+            }
+            let mut wild = p.clone();
+            for v in wild.data.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (seed >> 16) as i16;
+            }
+            let wild_source: [i16; 256] = std::array::from_fn(|i| wild.data[i * 13 % wild.data.len()]);
+            interpolate_quarter_pel_body(&wild, x0, y0, mv, range, &mut fast);
+            interpolate_quarter_pel(&wild, x0, y0, mv, range, &mut simd);
+            assert_eq!(fast, simd, "wild simd {mv:?}");
+            interpolate_bilinear_body(&wild, x0, y0, mv, &mut fast);
+            interpolate_bilinear(&wild, x0, y0, mv, &mut simd);
+            assert_eq!(fast, simd, "wild bilinear {mv:?}");
+            assert_eq!(bilinear_sum_of_absolute_differences_body(&wild, x0, y0, mv, &wild_source), bilinear_sum_of_absolute_differences(&wild, x0, y0, mv, &wild_source));
+            assert_eq!(sum_of_absolute_differences_body(&fast, &wild_source), sum_of_absolute_differences(&fast, &wild_source));
         }
     }
 
@@ -1345,12 +1675,29 @@ mod tests {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 if (seed >> 9) % 3 == 0 { (seed >> 12) as i32 % 6001 - 3000 } else { 0 }
             });
+            let mut c = c;
+            // 손으로 옮긴 AVX2 가 넘침 · 부호 끝값에서도 본문과 같은지
+            if round % 5 == 0 {
+                c[(round * 7) % 256] = i32::MIN;
+                c[(round * 11 + 1) % 256] = i32::MAX;
+                c[(round * 13 + 2) % 256] = -(1 << 20);
+            }
             let q = DeadzoneQuantizer::new(crate::transform_layer::TRANSFORM_STEP[round % 64], round % 2 == 0);
             let (mut a, mut b) = ([0i32; 256], [0i32; 256]);
             let x = quantize_block_body(&c, &mut a, &position, &q);
             let y = quantize_block(&c, &mut b, &position, &q);
             assert_eq!(a, b);
             assert_eq!((x.distortion, x.nonzero, x.length_sum, x.end), (y.distortion, y.nonzero, y.length_sum, y.end));
+            let c8: [i32; 64] = c[..64].try_into().unwrap();
+            let (mut a8, mut b8) = ([0i32; 64], [0i32; 64]);
+            let x = quantize_block_body(&c8, &mut a8, &crate::transform_coefficients::ZIGZAG_POSITION8, &q);
+            let y = quantize_block(&c8, &mut b8, &crate::transform_coefficients::ZIGZAG_POSITION8, &q);
+            assert_eq!((a8, x.distortion, x.nonzero, x.length_sum, x.end), (b8, y.distortion, y.nonzero, y.length_sum, y.end));
+            let c4: [i32; 16] = c[..16].try_into().unwrap();
+            let (mut a4, mut b4) = ([0i32; 16], [0i32; 16]);
+            let x = quantize_block_body(&c4, &mut a4, &crate::transform_coefficients::ZIGZAG_POSITION4, &q);
+            let y = quantize_block(&c4, &mut b4, &crate::transform_coefficients::ZIGZAG_POSITION4, &q);
+            assert_eq!((a4, x.distortion, x.nonzero, x.length_sum, x.end), (b4, y.distortion, y.nonzero, y.length_sum, y.end));
         }
     }
 

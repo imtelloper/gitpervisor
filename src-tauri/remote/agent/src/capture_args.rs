@@ -12,6 +12,12 @@ pub(crate) const FAKE_CAPTURE_WIDTH: u32 = 1280;
 pub(crate) const FAKE_CAPTURE_HEIGHT: u32 = 720;
 #[cfg(feature = "fake-agent")]
 const FAKE_CAPTURE_FPS: u32 = 30;
+/// 가짜 화면의 크기. `GPV_REMOTE_FAKE_CAPTURE_SIZE=3840x2160` 으로 키우면 e2e 가 큰 화면의 세로 기둥 분할(기둥마다 Worker 하나)을 실제
+/// 웹뷰에서 본다 — 기본 크기는 기둥이 하나라 그 길을 지나지 않는다. 틀린 값은 기본 크기다.
+#[cfg(feature = "fake-agent")]
+fn fake_capture_size() -> (u32, u32) {
+    std::env::var("GPV_REMOTE_FAKE_CAPTURE_SIZE").ok().and_then(|text| crate::native_capture::parse_size(&text)).filter(|&(width, height)| width > 0 && height > 0).unwrap_or((FAKE_CAPTURE_WIDTH, FAKE_CAPTURE_HEIGHT))
+}
 /// 가짜에는 품질 단이 없다 — 1280x720 이 드는 사다리의 가운데 단(4M) 상한이다.
 #[cfg(feature = "fake-agent")]
 const FAKE_CAPTURE_MAX_KBPS: u32 = 4_000;
@@ -79,7 +85,8 @@ pub(crate) fn screen_codec_capture_child_spec(
 #[cfg(feature = "fake-agent")]
 pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
     use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder, NativeCaptureSource};
-    let (width, height) = fit_inside_viewer_box(u64::from(FAKE_CAPTURE_WIDTH), u64::from(FAKE_CAPTURE_HEIGHT), viewer_box);
+    let (width, height) = fake_capture_size();
+    let (width, height) = fit_inside_viewer_box(u64::from(width), u64::from(height), viewer_box);
     let encoder = NativeCaptureEncoder::OpenH264;
     let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FAKE_CAPTURE_FPS, max_kbps: FAKE_CAPTURE_MAX_KBPS, source_fd: None, no_cursor: false };
     crate::capture_supervisor::CaptureChildSpec {
@@ -93,7 +100,8 @@ pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::ca
 /// 가짜 모드의 gsc 후보 — 시험 무늬를 gsc 로.
 #[cfg(feature = "fake-agent")]
 pub(crate) fn fake_screen_codec_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
-    screen_codec_capture_child_spec(crate::native_capture::NativeCaptureSource::TestPattern, FAKE_CAPTURE_WIDTH, FAKE_CAPTURE_HEIGHT, viewer_box)
+    let (width, height) = fake_capture_size();
+    screen_codec_capture_child_spec(crate::native_capture::NativeCaptureSource::TestPattern, width, height, viewer_box)
 }
 
 /// 품질 사다리의 단 하나가 캡쳐 인자에 싣는 것(§6.7 의 표 — 값은 아직 [가정]이다).

@@ -4,6 +4,8 @@
 //!
 //! 복사할 곳 찾기는 rsync(A. Tridgell · P. Mackerras, 1996) 식 비대칭이다: 표에는 격자에 맞춘 8x8 블록(직전 화면 · 타일 기억의 블록)만
 //! 넣고, 직전 벡터(rep)로 못 맞힌 블록은 그 주변 64위치의 창을 굴려 조회한다. 적중은 후보일 뿐이고 화소를 끝까지 비교해 확정한다.
+//! 표에는 앞 장들의 블록도 있다: 블록이 바뀌면 바뀌기 전 내용을 "그 장의 블록" 으로 남겨 두었다가 `HISTORY_AGES` 장이 지나면 뺀다.
+//! 앞 장들의 원본도 직전 원본처럼 든다(복원 화면이 아니라 원본끼리 비교한다 — 타일 기억 복사와 같은 기준).
 //! 표는 화면 전체에 하나이고, 블록마다 독립으로 찾는다. 변화는 원본끼리 비교해 찾는다 — 그래서 이 상태는 직전에 보낸 장의 원본과,
 //! 원본으로 만든 타일 기억을 따로 든다.
 //!
@@ -14,6 +16,7 @@
 //!    결과는 래스터 순서로 차례로 정한 것과 같다(`propose_blocks`). 굴려 찾기 절제(적중률)만 띠마다 따로 센다.
 //! 4. 원본 갱신(바뀐 블록만) · 표 고치기(해시 윗비트로 나눈 조각마다 — 조각끼리 버킷 · 비트맵이 겹치지 않아 차례로 고친 것과 같다).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -41,11 +44,19 @@ const SCAN_PROBE_EVERY: u32 = 16;
 /// `frequent_motion_vectors` 가 세는 서로 다른 벡터의 상한 — 그 뒤에 처음 나온 벡터는 세지 않는다(많이 쓰인 벡터는 대개 일찍 나온다).
 const MOTION_VECTOR_TALLY_LIMIT: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableChange {
+    Add,
+    /// 버킷에 빈 칸이 있을 때만 넣는다 — 앞 장 블록이 직전 화면 · 타일 기억 항목을 밀어내지 않게(밀어내게 두면 유리창 장면이 BD +1%)
+    AddIfRoom,
+    Remove,
+}
+
 #[derive(Clone, Copy)]
 struct TableUpdate {
     hash: u32,
     entry_position: u32,
-    remove: bool,
+    change: TableChange,
 }
 
 /// 표 고치기를 해시 조각별로 모은 것(조각 안에서는 넣은 순서 그대로 적용한다).
@@ -59,7 +70,11 @@ impl TableUpdates {
     }
 
     fn push(&mut self, hash: u32, entry_position: u32, remove: bool) {
-        self.by_partition[(hash >> (32 - TABLE_PARTITION_BITS)) as usize].push(TableUpdate { hash, entry_position, remove });
+        self.push_change(hash, entry_position, if remove { TableChange::Remove } else { TableChange::Add });
+    }
+
+    fn push_change(&mut self, hash: u32, entry_position: u32, change: TableChange) {
+        self.by_partition[(hash >> (32 - TABLE_PARTITION_BITS)) as usize].push(TableUpdate { hash, entry_position, change });
     }
 
     fn clear(&mut self) {
@@ -142,13 +157,13 @@ impl BlockHashTable {
                 let tag = hash >> (32 - TABLE_BUCKET_BITS - tag_bits) & ((1 << tag_bits) - 1);
                 let entry = update.entry_position | tag << position_bits;
                 let ways = &mut entries[bucket..bucket + TABLE_WAYS];
-                if update.remove {
+                if update.change == TableChange::Remove {
                     if let Some(i) = ways.iter().position(|&x| x == entry) {
                         ways.copy_within(i + 1.., i);
                         ways[TABLE_WAYS - 1] = EMPTY_ENTRY;
                         removed_here += 1;
                     }
-                } else {
+                } else if update.change == TableChange::Add || ways[TABLE_WAYS - 1] == EMPTY_ENTRY {
                     ways.copy_within(0..TABLE_WAYS - 1, 1);
                     ways[0] = entry;
                     let i = (hash >> (32 - TABLE_FILTER_BITS)) as usize % (filter_words_per_partition * 64);
@@ -254,13 +269,20 @@ pub(crate) struct BlockProposal {
     pub(crate) fill: Option<u32>,
     /// 화소까지 맞는 복사 벡터(직전 벡터 넷을 먼저, 없으면 주변 창을 굴려 찾은 첫 것)
     pub(crate) copy: Option<CopyVector>,
+    /// 굴려 찾기가 본 직전 화면 복사(고르지 않았어도) — 변환층 움직임 탐색의 출발점 후보
+    pub(crate) witness: Option<CopyVector>,
 }
 
-/// 띠 사이로 넘기는 결정 상태: 직전 벡터 넷(MTF).
+/// 띠 사이로 넘기는 결정 상태: 직전 벡터 넷(MTF)과, 따로 둔 앞 장(나이 1 ..) 벡터 넷.
+/// 앞 장 벡터를 같은 목록에 넣으면 일정하게 움직이는 곳(두 장 전에서도 맞는다)에서 직전 화면 벡터를 밀어내, 변환층이 탐색 출발점으로 쓰는
+/// 직전 화면 움직임(`frequent_motion_vectors`)이 사라진다. 그래서 찾는 차례는 직전 벡터 → 굴려 찾기(직전 · 같은 화면만) → 앞 장 벡터다.
+/// 이 목록들은 찾는 순서일 뿐이다 — 비트는 방식 결정이 비트열의 목록으로 따로 센다.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RecentVectors {
     vectors: [CopyVector; 4],
     count: usize,
+    older: [CopyVector; 4],
+    older_count: usize,
 }
 
 /// 블록 결정이 읽는 것. 결정하는 동안 아무것도 바뀌지 않으므로 띠마다 동시에 읽는다.
@@ -268,6 +290,10 @@ struct BlockDecisionInputs<'a> {
     geometry: StructureGeometry,
     picture: &'a [u32],
     previous: &'a [u32],
+    /// 나이 1 .. 의 원본(`older[0]` = 나이 1)
+    older: &'a [Vec<u32>],
+    /// 이번 장 번호 — 표의 앞 장 블록이 몇 장 전 것인지 센다
+    frame_number: u32,
     tile_memory: &'a TileMemory,
     table: &'a BlockHashTable,
     same_frame_table: &'a SameFrameTable,
@@ -282,14 +308,18 @@ impl BlockDecisionInputs<'_> {
         match v.source {
             SOURCE_PREVIOUS | SOURCE_SAME_FRAME => {
                 let (sx, sy) = (x as i64 + v.dx as i64, y as i64 + v.dy as i64);
-                if sx < 0 || sy < 0 || sx as usize + 8 > width || sy as usize + 8 > height || (v.dx == 0 && v.dy == 0) {
+                if sx < 0 || sy < 0 || sx as usize + 8 > width || sy as usize + 8 > height || (v.dx == 0 && v.dy == 0 && v.age == 0) {
                     return false;
                 }
                 let (sx, sy) = (sx as usize, sy as usize);
                 if v.source == SOURCE_SAME_FRAME && (sy + 7) / 8 * blocks_wide + (sx + 7) / 8 >= k {
                     return false;
                 }
-                let source = if v.source == SOURCE_PREVIOUS { self.previous } else { self.picture };
+                let source = match (v.source, v.age) {
+                    (SOURCE_SAME_FRAME, _) => self.picture,
+                    (_, 0) => self.previous,
+                    (_, age) => &self.older[age as usize - 1][..],
+                };
                 same_block(self.picture, y * width + x, width, source, sy * width + sx, width)
             }
             source => {
@@ -311,8 +341,8 @@ impl BlockDecisionInputs<'_> {
     fn propose_band(&self, first_block: usize, proposals: &mut [BlockProposal], memo: &mut [ScanMemo], start: RecentVectors) -> RecentVectors {
         let StructureGeometry { width, blocks_wide, .. } = self.geometry;
         let picture = self.picture;
-        let RecentVectors { vectors: mut recent, count: mut recent_count } = start;
-        let (mut scans, mut scan_hits, mut needed) = (0u32, 0u32, 0u32);
+        let RecentVectors { vectors: mut recent, count: mut recent_count, mut older, mut older_count } = start;
+        let (mut scans, mut scan_hits, mut needed, mut probes) = (0u32, 0u32, 0u32, 0u32);
         let mut window_hashes = [0u32; 64];
         for (i, proposal) in proposals.iter_mut().enumerate() {
             let k = first_block + i;
@@ -322,37 +352,72 @@ impl BlockDecisionInputs<'_> {
             }
             let (x, y) = (k % blocks_wide * 8, k / blocks_wide * 8);
             let fill = self.flat[k].then(|| picture[y * width + x]);
+            // 이번에 굴려 본 블록만 증인으로 센다 — 기억(memo)은 짐작으로 먼저 정한 띠의 것도 남아 있어 그대로 읽으면 스레드 수에 따라 달라진다
+            let mut looked = false;
             let copy = 'search: {
                 if let Some(at) = recent[..recent_count].iter().position(|&v| self.matches(v, x, y, k)) {
                     let vector = recent[at];
                     move_to_front(&mut recent, &mut recent_count, vector);
                     break 'search Some(vector);
                 }
+                // 굴려 찾기를 앞 장 벡터보다 먼저 한다 — 낡은 앞 장 벡터가 새 직전 화면 움직임을 가리면 변환층 출발점이 틀린다
+                // (슬라이드 넘김이 두 배). 굴려 찾기가 직전 화면 · 같은 화면 복사를 못 찾았을 때만 앞 장 벡터를 쓴다
                 needed += 1;
                 let allowed = scans < SCAN_ALWAYS_PER_BAND || scan_hits * SCAN_HIT_RATE_INVERSE >= scans || needed % SCAN_PROBE_EVERY == 0;
-                if !allowed {
-                    break 'search None;
+                let found = if allowed {
+                    scans += 1;
+                    looked = true;
+                    if memo[i] == ScanMemo::NotScanned {
+                        memo[i] = self.scan(x, y, k, &mut window_hashes).map_or(ScanMemo::Missed, ScanMemo::Found);
+                    }
+                    match memo[i] {
+                        ScanMemo::Found(v) => {
+                            scan_hits += 1;
+                            Some(v)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(v) = found.filter(|v| v.age == 0 && v.source <= SOURCE_SAME_FRAME) {
+                    move_to_front(&mut recent, &mut recent_count, v);
+                    break 'search Some(v);
                 }
-                scans += 1;
-                if memo[i] == ScanMemo::NotScanned {
-                    memo[i] = match self.scan(x, y, k, &mut window_hashes) {
-                        Some(vector) => ScanMemo::Found(vector),
-                        None => ScanMemo::Missed,
-                    };
+                if let Some(at) = older[..older_count].iter().position(|&v| self.matches(v, x, y, k)) {
+                    let vector = older[at];
+                    move_to_front(&mut older, &mut older_count, vector);
+                    break 'search Some(vector);
                 }
-                let ScanMemo::Found(v) = memo[i] else {
+                let Some(v) = found else {
                     break 'search None;
                 };
-                scan_hits += 1;
-                move_to_front(&mut recent, &mut recent_count, v);
+                if v.age > 0 {
+                    move_to_front(&mut older, &mut older_count, v);
+                } else {
+                    move_to_front(&mut recent, &mut recent_count, v);
+                }
                 Some(v)
             };
-            *proposal = BlockProposal { changed: true, fill, copy };
+            // 다른 목록으로 맞은 블록도 띠마다 처음 몇 개는 굴려 본다 — 새 움직임이 직전 · 앞 장 벡터에 가려 변환층 출발점이 틀리지 않게
+            // (슬라이드 넘김 한 장이 4배가 됐다). 고르는 것은 바꾸지 않는다
+            if !looked && probes < SCAN_ALWAYS_PER_BAND && copy.is_some_and(|v| v.source != SOURCE_PREVIOUS || v.age > 0) {
+                probes += 1;
+                looked = true;
+                if memo[i] == ScanMemo::NotScanned {
+                    memo[i] = self.scan(x, y, k, &mut window_hashes).map_or(ScanMemo::Missed, ScanMemo::Found);
+                }
+            }
+            let witness = match memo[i] {
+                ScanMemo::Found(v) if looked && v.source == SOURCE_PREVIOUS && v.age == 0 => Some(v),
+                _ => None,
+            };
+            *proposal = BlockProposal { changed: true, fill, copy, witness };
         }
-        RecentVectors { vectors: recent, count: recent_count }
+        RecentVectors { vectors: recent, count: recent_count, older, older_count }
     }
 
-    /// 블록 주변 64위치의 창을 모두 조회해 화소까지 맞는 복사를 찾는다. 직전 화면 < 같은 화면 < 타일 기억 순(벡터가 싸고 rep 로 이어지기 쉬운
+    /// 블록 주변 64위치의 창을 모두 조회해 화소까지 맞는 복사를 찾는다. 직전 화면 < 같은 화면 < 앞 장들 < 타일 기억 순(벡터가 싸고 rep 로 이어지기 쉬운
     /// 쪽 먼저), 같은 종류 안에서는 창이 블록에 가까운 순이다. 후보 수를 묶지 않는다 — 단색 자리의 똑같은 후보가 상한을 채우면 글자에 맞는
     /// 후보가 밀려난다(흐르는 차트가 20% 커졌다). 직전 벡터와 무관하다 — 그래서 결과를 띠 다시 정하기에 다시 쓴다.
     fn scan(&self, x: usize, y: usize, k: usize, window_hashes: &mut [u32; 64]) -> Option<CopyVector> {
@@ -376,7 +441,8 @@ impl BlockDecisionInputs<'_> {
             lookups[lookup_count] = o;
             lookup_count += 1;
         }
-        let (mut in_same_frame, mut in_tile_memory) = (None, None);
+        let (mut in_same_frame, mut in_history, mut in_tile_memory) = (None, None, None);
+        let blocks = blocks_wide * self.geometry.blocks_high;
         let keep_first_match = |found: &mut Option<CopyVector>, v: CopyVector| {
             if found.is_none() && self.matches(v, x, y, k) {
                 *found = Some(v);
@@ -386,7 +452,7 @@ impl BlockDecisionInputs<'_> {
             let o = o as usize;
             let hash = window_hashes[o];
             let (px, py) = ((x0 + o % 8) as i32, (y0 + o / 8) as i32);
-            let grid_vector = |source: u32, position: usize| CopyVector { source, dx: (position % blocks_wide * 8) as i32 - px, dy: (position / blocks_wide * 8) as i32 - py };
+            let grid_vector = |source: u32, position: usize| CopyVector { source, age: 0, dx: (position % blocks_wide * 8) as i32 - px, dy: (position / blocks_wide * 8) as i32 - py };
             if table.may_contain(hash) {
                 let (bucket, tag) = (table.bucket(hash), table.tag(hash));
                 for &entry in &table.entries[bucket..bucket + TABLE_WAYS] {
@@ -400,14 +466,20 @@ impl BlockDecisionInputs<'_> {
                     if entry & TILE_ENTRY_BIT != 0 {
                         let (slot, i) = (position / 64, position % 64);
                         let (ax, ay) = ((i % 8 * 8) as i32 + x as i32 - px, (i / 8 * 8) as i32 + y as i32 - py);
-                        let v = CopyVector { source: SOURCE_TILE_MEMORY + slot, dx: ax - (x % TILE_EDGE) as i32, dy: ay - (y % TILE_EDGE) as i32 };
+                        let v = CopyVector { source: SOURCE_TILE_MEMORY + slot, age: 0, dx: ax - (x % TILE_EDGE) as i32, dy: ay - (y % TILE_EDGE) as i32 };
                         keep_first_match(&mut in_tile_memory, v);
-                    } else {
+                    } else if (position as usize) < blocks {
                         let v = grid_vector(SOURCE_PREVIOUS, position as usize);
                         if self.matches(v, x, y, k) {
                             return Some(v);
                         }
                         keep_first_match(&mut in_same_frame, CopyVector { source: SOURCE_SAME_FRAME, ..v });
+                    } else {
+                        let (generation, block) = (position as usize / blocks - 1, position as usize % blocks);
+                        let age = history_age(self.frame_number, generation);
+                        if age > 0 {
+                            keep_first_match(&mut in_history, CopyVector { age, ..grid_vector(SOURCE_PREVIOUS, block) });
+                        }
                     }
                 }
             }
@@ -424,7 +496,7 @@ impl BlockDecisionInputs<'_> {
                 }
             }
         }
-        in_same_frame.or(in_tile_memory)
+        in_same_frame.or(in_history).or(in_tile_memory)
     }
 }
 
@@ -436,6 +508,10 @@ pub(crate) struct StructureSearch {
     proposals: Vec<BlockProposal>,
     /// 직전에 보낸 장의 원본(0x00RRGGBB). 바뀐 블록만 고쳐 쓴다
     original: Vec<u32>,
+    /// 그 앞 장들의 원본(나이 1 ..)과 블록마다 마지막으로 바뀐 장 번호
+    older_originals: Vec<Vec<u32>>,
+    block_changed_at: Vec<u32>,
+    row_changed_at: Vec<u32>,
     /// 원본으로 만든 타일 기억 — 화소 비교용(복원 화면 쪽 기억은 `StructureReconstruction` 이 든다)
     tile_memory: TileMemory,
     changed: Vec<bool>,
@@ -454,13 +530,27 @@ pub(crate) struct StructureSearch {
     tile_found_in_memory: Vec<bool>,
     scan_memo: Vec<ScanMemo>,
     scan_order: [u8; 64],
+    /// 이번 장 번호(바뀐 블록이 있던 장만 센다 — 그런 장만 디코더에 간다)
+    frame_number: u32,
+    /// 표에 남긴 앞 장 블록: (그 내용이 마지막으로 있던 장, [(해시, 블록)]) — 오래된 것부터
+    history_entries: VecDeque<(u32, Vec<(u32, u32)>)>,
+}
+
+/// 표의 앞 장 블록 자리: 블록 수 · (1 + 장 번호 % HISTORY_AGES) + 블록. 살아 있는 장 번호는 연이은 `HISTORY_AGES` 개라 나머지로 갈린다.
+fn history_position(blocks: usize, frame: u32, block: usize) -> u32 {
+    (blocks * (1 + frame as usize % HISTORY_AGES) + block) as u32
+}
+
+/// 자리의 장 번호 나머지 → 이번 장에서 본 나이(0 이면 이미 뺐어야 할 항목).
+fn history_age(frame_number: u32, generation: usize) -> u32 {
+    ((frame_number as usize - 1 + HISTORY_AGES - generation % HISTORY_AGES) % HISTORY_AGES) as u32
 }
 
 impl StructureSearch {
     pub(crate) fn new(width: usize, height: usize) -> StructureSearch {
         let geometry = StructureGeometry::new(width, height);
         let blocks = geometry.blocks_wide * geometry.blocks_high;
-        let positions = blocks.max(TILE_MEMORY_SLOTS * 64);
+        let positions = (blocks * (1 + HISTORY_AGES)).max(TILE_MEMORY_SLOTS * 64);
         let position_bits = (usize::BITS - (positions - 1).leading_zeros()).max(19);
         StructureSearch {
             geometry,
@@ -468,6 +558,9 @@ impl StructureSearch {
             frame: geometry.empty_frame().expect("encoder structure frame fits in memory"),
             proposals: vec![BlockProposal::default(); blocks],
             original: vec![0; width * height],
+            older_originals: (1..HISTORY_AGES).map(|_| vec![0; width * height]).collect(),
+            block_changed_at: vec![0; blocks],
+            row_changed_at: vec![0; geometry.blocks_high],
             tile_memory: TileMemory::new(),
             changed: vec![false; blocks],
             changed_blocks: Vec::new(),
@@ -484,6 +577,9 @@ impl StructureSearch {
             tile_found_in_memory: Vec::new(),
             scan_memo: Vec::new(),
             scan_order: nearest_first_scan_order(),
+            // 원본 사본들이 처음엔 모두 0 이라 그 앞 장들도 빈 화면으로 친다(`StructureReconstruction` 과 같다)
+            frame_number: HISTORY_AGES as u32,
+            history_entries: VecDeque::new(),
         }
     }
 
@@ -498,11 +594,13 @@ impl StructureSearch {
         self.frame.push_tile.fill(false);
         self.frame.ops.fill(BlockOp::Skip);
         self.frame.transform_macroblocks.fill(false);
-        self.frame.context_vectors.fill((0, 0));
+        self.frame.context_vectors.fill(ContextVector::STILL);
         if self.changed_blocks.is_empty() {
             self.proposals.fill(BlockProposal::default());
             return false;
         }
+        self.frame_number = self.frame_number.wrapping_add(1);
+        self.expire_history_entries(threads);
         self.push_changing_tiles(threads);
         self.same_frame_table.rebuild(&self.changed_blocks, &self.new_block_hashes);
         self.propose_blocks(picture, threads);
@@ -512,11 +610,19 @@ impl StructureSearch {
         for &k in &self.changed_blocks {
             self.table_updates.push(self.previous_block_hashes[k as usize], k, true);
         }
+        // 바뀌기 전 내용(직전 장 = 이번 장 - 1)은 앞 장 블록으로 남는다
+        let blocks = self.changed.len();
+        let last_frame = self.frame_number.wrapping_sub(1);
+        let mut history = Vec::with_capacity(self.changed_blocks.len());
         for &k in &self.changed_blocks {
             let k = k as usize;
+            let old = self.previous_block_hashes[k];
+            self.table_updates.push_change(old, history_position(blocks, last_frame, k), TableChange::AddIfRoom);
+            history.push((old, k as u32));
             self.table_updates.push(self.new_block_hashes[k], k as u32, false);
             self.previous_block_hashes[k] = self.new_block_hashes[k];
         }
+        self.history_entries.push_back((last_frame, history));
         self.table.apply(&self.table_updates, threads);
         self.table.rebuild_filter_when_stale();
         true
@@ -647,11 +753,33 @@ impl StructureSearch {
         store_pushed_tiles(&mut self.tile_memory, &self.tile_pushes_this_frame, &self.original, width, height, &|jobs, work| threads.run(jobs, work));
     }
 
+    /// 나이가 `HISTORY_AGES` 에 닿은 앞 장 블록을 표에서 뺀다.
+    fn expire_history_entries(&mut self, threads: &EncoderThreads) {
+        let blocks = self.changed.len();
+        self.table_updates.clear();
+        let mut expired = false;
+        while let Some((frame, _)) = self.history_entries.front() {
+            if self.frame_number.wrapping_sub(1).wrapping_sub(*frame) < HISTORY_AGES as u32 {
+                break;
+            }
+            let (frame, entries) = self.history_entries.pop_front().unwrap_or_else(|| unreachable!());
+            for (hash, k) in entries {
+                self.table_updates.push(hash, history_position(blocks, frame, k as usize), true);
+            }
+            expired = true;
+        }
+        if expired {
+            self.table.apply(&self.table_updates, threads);
+        }
+    }
+
     fn propose_blocks(&mut self, picture: &[u32], threads: &EncoderThreads) {
         let inputs = BlockDecisionInputs {
             geometry: self.geometry,
             picture,
             previous: &self.original,
+            older: &self.older_originals,
+            frame_number: self.frame_number,
             tile_memory: &self.tile_memory,
             table: &self.table,
             same_frame_table: &self.same_frame_table,
@@ -671,7 +799,15 @@ impl StructureSearch {
             }
             inputs.propose_band(band * band_blocks, proposals, memo, start)
         };
-        let frame_start = RecentVectors { vectors: self.model.recent_vectors, count: self.model.recent_vector_count };
+        // 비트열의 목록에는 앞 장 벡터도 섞여 있다 — 찾는 목록은 나이로 갈라 시작한다
+        let mut frame_start = RecentVectors { vectors: [CopyVector::default(); 4], count: 0, older: [CopyVector::default(); 4], older_count: 0 };
+        for &v in self.model.recent_vectors[..self.model.recent_vector_count].iter().rev() {
+            if v.age > 0 {
+                move_to_front(&mut frame_start.older, &mut frame_start.older_count, v);
+            } else {
+                move_to_front(&mut frame_start.vectors, &mut frame_start.count, v);
+            }
+        }
         let first_band_end = decide(0, frame_start, true);
         if threads.count() == 1 || bands.len() < 3 {
             (1..bands.len()).fold(first_band_end, |incoming, band| decide(band, incoming, true));
@@ -707,31 +843,21 @@ impl StructureSearch {
         }
     }
 
-    /// 다음 장의 "직전 원본" — 바뀐 블록만 옮긴다(줄에서 이어진 바뀐 블록은 한 번에).
+    /// 다음 장의 "직전 원본" — 원본 사본들을 한 장 밀고, 다시 쓰는 사본에는 그 뒤로 바뀐 블록만 옮긴다.
     fn copy_changed_blocks_to_original(&mut self, picture: &[u32], threads: &EncoderThreads) {
-        let StructureGeometry { width, blocks_wide, .. } = self.geometry;
-        let changed = &self.changed;
-        let rows: Vec<Mutex<&mut [u32]>> = self.original.chunks_mut(width * 8).map(Mutex::new).collect();
-        threads.run(rows.len(), &|by| {
-            let row_changed = &changed[by * blocks_wide..(by + 1) * blocks_wide];
-            if !row_changed.contains(&true) {
-                return;
-            }
-            let mut original = rows[by].lock().unwrap_or_else(|e| e.into_inner());
-            for_each_run(row_changed, |bx, run| {
-                for row in 0..8 {
-                    let at = row * width + bx * 8;
-                    original[at..at + run * 8].copy_from_slice(&picture[(by * 8 + row) * width + bx * 8..][..run * 8]);
-                }
-            });
-        });
+        for &k in &self.changed_blocks {
+            self.block_changed_at[k as usize] = self.frame_number;
+            self.row_changed_at[k as usize / self.geometry.blocks_wide] = self.frame_number;
+        }
+        let run_jobs: JobRunner<'_> = &|jobs, work| threads.run(jobs, work);
+        rotate_history(&mut self.original, &mut self.older_originals, &self.block_changed_at, &self.row_changed_at, self.frame_number, picture, &self.geometry, run_jobs);
     }
 }
 
-/// 복사 벡터들(래스터 순서) 가운데 직전 화면 복사에 가장 많이 쓴 벡터(dx, dy) 최대 넷, 많은 순(같으면 먼저 나온 순).
-/// 변환층이 움직임 탐색의 출발점으로 쓴다.
-pub(crate) fn frequent_motion_vectors(copies: impl Iterator<Item = CopyVector>) -> Vec<(i32, i32)> {
-    tally_copy_vectors(copies, |v| v.source == SOURCE_PREVIOUS).into_iter().take(4).map(|t| (t.0.dx, t.0.dy)).collect()
+/// 복사 벡터들(래스터 순서) 가운데 앞 장 화면 복사에 가장 많이 쓴 벡터 최대 넷, 많은 순(같으면 먼저 나온 순). `ages` 가 고른 나이만 센다.
+/// 변환층이 움직임 탐색의 출발점(나이 0)으로, 문맥 벡터 고르기가 후보로 쓴다.
+pub(crate) fn frequent_motion_vectors(copies: impl Iterator<Item = CopyVector>, ages: impl Fn(u32) -> bool) -> Vec<CopyVector> {
+    tally_copy_vectors(copies, |v| v.source == SOURCE_PREVIOUS && ages(v.age)).into_iter().take(4).map(|t| t.0).collect()
 }
 
 /// 복사 벡터별 쓰인 횟수, 많은 순(같으면 래스터 순서로 먼저 나온 순). 서로 다른 벡터는 `MOTION_VECTOR_TALLY_LIMIT` 개까지만 센다
@@ -885,7 +1011,7 @@ mod tests {
             propose_and_write(&mut search, &scene(width, height, frame), &threads, &mut bytes);
         }
         propose_and_write(&mut search, &scene(width, height, 2), &threads, &mut bytes);
-        let vectors = frequent_motion_vectors(search.proposals().iter().filter_map(|p| p.copy));
+        let vectors: Vec<(i32, i32)> = frequent_motion_vectors(search.proposals().iter().filter_map(|p| p.copy), |age| age == 0).iter().map(|v| (v.dx, v.dy)).collect();
         assert_eq!(vectors.first(), Some(&(0, 3)), "{vectors:?}");
         assert!(vectors.contains(&(-5, 0)), "the dragged window: {vectors:?}");
         assert!(vectors.len() <= 4);

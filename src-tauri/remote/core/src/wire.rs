@@ -37,8 +37,13 @@ pub const HELLO_TIMEOUT_MS: u64 = 5_000;
 pub const PIN_ENTRY_TIMEOUT_MS: u64 = 60_000;
 pub const APPROVAL_TIMEOUT_MS: u64 = 60_000;
 pub const VIDEO_ACK_INTERVAL_MS: u64 = 500;
-/// 자체 화면 코덱 실행이 뷰어의 요청 없이 먼저 내는 장 수 — 나머지는 `ScreenRequest` 가 청한 만큼만 낸다(첫 화면이 왕복 한 번을 기다리지 않게).
-pub const SCREEN_FRAMES_WITHOUT_REQUEST: u32 = 2;
+/// 자체 화면 코덱 실행의 첫 화면을 나누는 가로 띠 수 — 위쪽부터 채운 줄을 늘려 가는 장들로 내면 인코드 · 전송 · 디코드가 겹쳐 위쪽이 먼저 보인다.
+/// 뷰어는 실행의 첫 장들을 이 수만큼 풀렸거나 첫 장이 풀린 뒤 60ms 가 지나면 한 번에 그린다(`screen-codec-client.ts` 의
+/// `REMOTE_SCREEN_FIRST_SCREEN_STRIPS` · `REMOTE_SCREEN_FIRST_SCREEN_GATHER_MS` — 같이 고친다). 링크 모의에서 띠 2 · 3 은 2Mbps 첫 그림이 절반이 안 됐고,
+/// 6 은 빠른 길에서 다 보이는 시각이 늦어졌다(설계서 §10.3).
+pub const SCREEN_FIRST_SCREEN_STRIPS: u32 = 4;
+/// 자체 화면 코덱 실행이 뷰어의 요청 없이 먼저 내는 장 수 — 나머지는 `ScreenRequest` 가 청한 만큼만 낸다. 첫 화면의 띠가 왕복을 기다리지 않게 띠 수만큼이다.
+pub const SCREEN_FRAMES_WITHOUT_REQUEST: u32 = SCREEN_FIRST_SCREEN_STRIPS;
 /// 뷰어가 얼마를 청하든 "보냈는데 아직 안 그려진 장"은 이 수를 넘지 않는다.
 pub const SCREEN_FRAMES_IN_FLIGHT_MAX: u32 = 8;
 /// 영상 머리 `screen.streamHeader` 가 풀린 길이의 상한 — 넘으면 뷰어 net 이 끊는다(호스트 net 은 그런 실행을 보내지 않는다).

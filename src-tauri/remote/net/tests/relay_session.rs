@@ -974,7 +974,8 @@ async fn a_screen_codec_run_is_pulled_by_the_viewer_and_video_mode_falls_back_to
     let screen_capture = NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true };
     let (mut viewer, mut agent, _session) = paired.session_comes_up_starting(viewer, false, false, screen_capture).await;
 
-    // 캡쳐 자식은 요청 없이 두 장까지 낸다 — 머리는 avcc 없이 스트림 머리를 싣고, 크기는 그 머리에서 읽은 것이다
+    // 캡쳐 자식은 요청 없이 몇 장(`SCREEN_FRAMES_WITHOUT_REQUEST`)을 먼저 낸다 — 여기서는 두 장을 넘긴다. 머리는 avcc 없이 스트림 머리를 싣고,
+    // 크기는 그 머리에서 읽은 것이다
     let (output, stream_header, frames) = screen_codec_capture_output(320, 240, 4);
     let frame_tags_start = flv_file_header().len() + flv_screen_config_tag(&stream_header).len();
     let tag_len = |index: usize| flv_screen_frame_tag(false, 0, &vec![0; frames[index].2]).len();

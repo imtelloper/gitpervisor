@@ -5,20 +5,23 @@
 // WASM 은 scripts/build-screen-codec-wasm.mjs 가 크레이트(src-tauri/remote/screen-codec)에서 굽는다. C ABI 는 그 크레이트의 src/wasm_abi.rs.
 //
 // 선형 메모리는 자랄 수 있고, 자라면 앞서 얻은 `memory.buffer` 가 떨어져 나간다(길이 0). 그래서 뷰는 WASM 을 부른 **뒤에** 매번 새로 만든다.
+//
+// 큰 화면은 세로 기둥 여럿으로 부호화된다(크레이트의 screen_columns.rs) — Worker 하나가 기둥 하나를 맡고, 장은 통째로 받아 제 구간만 푼다.
+// 기둥을 모아 한 번에 그리는 것은 부르는 쪽(screen-codec-client.ts 의 RemoteScreenColumnGather)이다.
 
 export type ScreenCodecWorkerRequest =
-  /** 새 실행의 디코더 — 앞 디코더는 닫는다. `scalar` = SIMD 판을 쓰지 않는다(Worker 하나에 한 번만 고른다). */
-  | { kind: "open"; runId: number; streamHeader: ArrayBuffer; scalar: boolean }
+  /** 새 실행의 디코더(기둥 `column` 만) — 앞 디코더는 닫는다. `scalar` = SIMD 판을 쓰지 않는다(Worker 하나에 한 번만 고른다). */
+  | { kind: "open"; runId: number; streamHeader: ArrayBuffer; scalar: boolean; column: number }
   | { kind: "frame"; runId: number; seq: number; tsMs: number; bytes: ArrayBuffer };
 
 export type ScreenCodecWorkerResponse =
-  | { kind: "opened"; runId: number; width: number; height: number; simd: boolean }
-  /** rects = x, y, width, height 반복. rgba = 그 사각형들의 RGBA 를 차례로 이어 붙인 것(행 사이 빈틈 없음). */
-  | { kind: "decoded"; runId: number; seq: number; tsMs: number; rects: Uint32Array; rgba: ArrayBuffer; width: number; height: number; decodeMs: number }
+  | { kind: "opened"; runId: number; column: number; width: number; height: number; simd: boolean }
+  /** rects = x, y, width, height 반복(화면 좌표). rgba = 그 사각형들의 RGBA 를 차례로 이어 붙인 것(행 사이 빈틈 없음). 기둥이 그대로면 둘 다 비었다. */
+  | { kind: "decoded"; runId: number; column: number; seq: number; tsMs: number; rects: Uint32Array; rgba: ArrayBuffer; width: number; height: number; decodeMs: number }
   /** 이 장을 풀지 못했다(디코더가 없거나 어긋났다) — 초기화 장을 청해야 한다. */
-  | { kind: "failed"; runId: number; seq: number; error: string }
+  | { kind: "failed"; runId: number; column: number; seq: number; error: string }
   /** 스트림 머리로 디코더를 만들지 못했다 — 이 실행의 장은 하나도 못 푼다. */
-  | { kind: "openFailed"; runId: number; error: string }
+  | { kind: "openFailed"; runId: number; column: number; error: string }
   /** WASM 을 올리지 못했거나 WASM 이 멈췄다(trap) — 이 Worker 로는 더 못 푼다. */
   | { kind: "broken"; error: string };
 
@@ -26,7 +29,7 @@ interface ScreenCodecExports {
   memory: WebAssembly.Memory;
   gsc_bytes_alloc(len: number): number;
   gsc_bytes_free(pointer: number, len: number): void;
-  gsc_decoder_open(header: number, len: number): number;
+  gsc_decoder_open(header: number, len: number, column: number): number;
   gsc_decoder_close(handle: number): void;
   gsc_decode(handle: number, frame: number, len: number): number;
   gsc_width(handle: number): number;
@@ -45,7 +48,7 @@ const replyToScreenCodecClient = (message: ScreenCodecWorkerResponse, transfer: 
 
 let screenCodec: { exports: ScreenCodecExports; simd: boolean } | null = null;
 let screenCodecLoading: Promise<{ exports: ScreenCodecExports; simd: boolean }> | null = null;
-let screenDecoder: { runId: number; handle: number } | null = null;
+let screenDecoder: { runId: number; column: number; handle: number } | null = null;
 const screenCodecText = new TextDecoder();
 
 async function fetchScreenCodecWasm(url: URL): Promise<ArrayBuffer> {
@@ -93,13 +96,14 @@ function closeScreenDecoder(exports: ScreenCodecExports): void {
 function decodeScreenFrame(exports: ScreenCodecExports, request: Extract<ScreenCodecWorkerRequest, { kind: "frame" }>): void {
   const decoder = screenDecoder;
   if (!decoder || decoder.runId !== request.runId) {
-    replyToScreenCodecClient({ kind: "failed", runId: request.runId, seq: request.seq, error: `no decoder is open for run ${request.runId}` });
+    // 기둥 번호를 모른다(열지 못했다) — 모으는 쪽은 Worker 마다 답 하나를 기다리므로 번호는 무엇이든 된다.
+    replyToScreenCodecClient({ kind: "failed", runId: request.runId, column: decoder?.column ?? 0, seq: request.seq, error: `no decoder is open for run ${request.runId}` });
     return;
   }
   const started = performance.now();
   const ok = withScreenCodecBytes(exports, request.bytes, (pointer, len) => exports.gsc_decode(decoder.handle, pointer, len));
   if (ok !== 1) {
-    replyToScreenCodecClient({ kind: "failed", runId: request.runId, seq: request.seq, error: screenCodecError(exports, decoder.handle) });
+    replyToScreenCodecClient({ kind: "failed", runId: request.runId, column: decoder.column, seq: request.seq, error: screenCodecError(exports, decoder.handle) });
     return;
   }
   // 복사해서 넘긴다 — WASM 메모리의 뷰는 다음 호출에서 바뀌고, 메모리 자체는 넘길(transfer) 수 없다.
@@ -109,6 +113,7 @@ function decodeScreenFrame(exports: ScreenCodecExports, request: Extract<ScreenC
     {
       kind: "decoded",
       runId: request.runId,
+      column: decoder.column,
       seq: request.seq,
       tsMs: request.tsMs,
       rects,
@@ -141,13 +146,14 @@ self.onmessage = (e: MessageEvent<ScreenCodecWorkerRequest>) => {
         return;
       }
       closeScreenDecoder(exports);
-      const handle = withScreenCodecBytes(exports, request.streamHeader, (pointer, len) => exports.gsc_decoder_open(pointer, len));
+      const { runId, column } = request;
+      const handle = withScreenCodecBytes(exports, request.streamHeader, (pointer, len) => exports.gsc_decoder_open(pointer, len, column));
       if (handle === 0) {
-        replyToScreenCodecClient({ kind: "openFailed", runId: request.runId, error: `run ${request.runId}: the stream header does not open a decoder` });
+        replyToScreenCodecClient({ kind: "openFailed", runId, column, error: `run ${runId}: the stream header does not open a decoder for column ${column}` });
         return;
       }
-      screenDecoder = { runId: request.runId, handle };
-      replyToScreenCodecClient({ kind: "opened", runId: request.runId, width: exports.gsc_width(handle), height: exports.gsc_height(handle), simd });
+      screenDecoder = { runId, column, handle };
+      replyToScreenCodecClient({ kind: "opened", runId, column, width: exports.gsc_width(handle), height: exports.gsc_height(handle), simd });
     } catch (err) {
       // 디코더는 어떤 바이트에도 패닉하지 않게 짰다 — 그래도 멈췄으면 할당자 상태를 믿을 수 없으니 Worker 째 버린다.
       replyToScreenCodecClient({ kind: "broken", error: err instanceof Error ? `${err.name}: ${err.message}` : String(err) });

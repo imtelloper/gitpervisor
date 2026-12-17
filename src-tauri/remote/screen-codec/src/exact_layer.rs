@@ -14,6 +14,7 @@
 
 use crate::binary_range_coder::{bit_cost_in_256ths, AdaptiveBit, BinaryCoder, RangeDecoder, RangeEncoder};
 use crate::encoder_threads::EncoderThreads;
+use crate::structure_layer::{ContextVector, HISTORY_AGES};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -75,30 +76,50 @@ fn bit_length(v: u32) -> u32 {
     32 - v.leading_zeros()
 }
 
-/// 무손실 층이 시간 문맥으로 읽는 직전 화면. MB(16x16)마다 문맥 벡터만큼 옮긴 자리를 읽는다 — 움직임 보상 무손실 부호화
+/// 무손실 층이 시간 문맥으로 읽는 앞 장 화면. MB(16x16)마다 문맥 벡터가 고른 장(나이)을 옮긴 자리에서 읽는다 — 움직임 보상 무손실 부호화
 /// (B. Martins · S. Forchhammer, "Lossless compression of video using motion compensation", 1998). 오프셋 = dy · 폭 + dx,
-/// 비어 있으면 모두 0. 옮긴 자리가 그림 안인지는 구조층 복호기가 확인했다(`StructureGeometry::context_vector_fits`).
+/// 비어 있으면 모두 (나이 0, 0). 옮긴 자리가 그림 안인지는 구조층 복호기가 확인했다(`StructureGeometry::context_vector_fits`).
 #[derive(Clone, Copy)]
 pub(crate) struct ExactTemporalContext<'a> {
-    pub(crate) previous: &'a [u32],
-    pub(crate) offsets: &'a [isize],
+    /// 나이마다 화면(0 = 직전 화면)
+    pub(crate) references: [&'a [u32]; HISTORY_AGES],
+    pub(crate) offsets: &'a [ContextOffset],
     pub(crate) macroblocks_wide: usize,
 }
 
-impl ExactTemporalContext<'_> {
-    #[inline(always)]
-    fn offset(&self, x: usize, y: usize) -> isize {
-        if self.offsets.is_empty() {
-            0
-        } else {
-            self.offsets.get((y >> 4) * self.macroblocks_wide + (x >> 4)).copied().unwrap_or(0)
-        }
+/// MB 하나의 문맥: (나이, dy · 폭 + dx).
+pub(crate) type ContextOffset = (u8, isize);
+
+impl<'a> ExactTemporalContext<'a> {
+    /// 문맥 벡터가 없는 장 — 모든 MB 가 직전 화면 그 자리를 읽는다.
+    #[cfg(test)]
+    pub(crate) fn still(previous: &'a [u32]) -> ExactTemporalContext<'a> {
+        ExactTemporalContext { references: [previous; HISTORY_AGES], offsets: &[], macroblocks_wide: 0 }
     }
 
-    /// `offset` 은 화소가 든 MB 의 것. 그림 밖이면 0(복호기가 이미 거절했으니 손상 입력에서만 닿는다).
+    fn fits(&self, pixels: usize) -> bool {
+        self.references.iter().all(|r| r.len() == pixels)
+    }
+
     #[inline(always)]
-    fn at(&self, i: usize, offset: isize) -> u32 {
-        self.previous.get(i.wrapping_add_signed(offset)).copied().unwrap_or(0)
+    fn source(&self, x: usize, y: usize) -> TemporalSource<'a> {
+        let (age, offset) = if self.offsets.is_empty() { (0, 0) } else { self.offsets.get((y >> 4) * self.macroblocks_wide + (x >> 4)).copied().unwrap_or((0, 0)) };
+        TemporalSource { canvas: self.references[(age as usize).min(HISTORY_AGES - 1)], offset }
+    }
+}
+
+/// 한 MB 가 읽는 앞 장 화면과 옮김.
+#[derive(Clone, Copy)]
+struct TemporalSource<'a> {
+    canvas: &'a [u32],
+    offset: isize,
+}
+
+impl TemporalSource<'_> {
+    /// 그림 밖이면 0(복호기가 이미 거절했으니 손상 입력에서만 닿는다).
+    #[inline(always)]
+    fn at(&self, i: usize) -> u32 {
+        self.canvas.get(i.wrapping_add_signed(self.offset)).copied().unwrap_or(0)
     }
 }
 
@@ -554,7 +575,7 @@ impl ExactLayer {
     /// `picture` 와 같은 값이 있어야 한다(구조층 · 변환층의 몫) — 문맥으로 읽기 때문이다.
     pub(crate) fn encode(&mut self, picture: &[u32], previous: ExactTemporalContext<'_>, coded_blocks: &[bool], threads: &EncoderThreads, out: &mut Vec<u8>) {
         let blocks_wide = self.width / 8;
-        assert!(picture.len() == self.width * self.height && previous.previous.len() == picture.len());
+        assert!(picture.len() == self.width * self.height && previous.fits(picture.len()));
         assert!(coded_blocks.len() == blocks_wide * (self.height / 8));
         let coded_count = coded_blocks.iter().filter(|&&coded| coded).count();
         let banded = coded_count >= EXACT_BANDED_MIN_BLOCKS;
@@ -636,7 +657,7 @@ impl ExactLayer {
 
     pub(crate) fn decode(&mut self, bytes: &[u8], canvas: &mut [u32], previous: ExactTemporalContext<'_>, coded_blocks: &[bool]) -> Result<(), &'static str> {
         let blocks_wide = self.width / 8;
-        if canvas.len() != self.width * self.height || previous.previous.len() != canvas.len() {
+        if canvas.len() != self.width * self.height || !previous.fits(canvas.len()) {
             return Err("exact layer: size");
         }
         if coded_blocks.len() != blocks_wide * (self.height / 8) {
@@ -675,19 +696,21 @@ impl ExactLayer {
     pub(crate) fn estimate_blocks_bits(
         &self,
         picture: &[u32],
-        previous: &[u32],
+        references: [&[u32]; HISTORY_AGES],
         mb_x: usize,
         mb_y: usize,
         blocks: [bool; 4],
-        context_vector: (i32, i32),
+        context_vector: ContextVector,
         limit: u32,
     ) -> u32 {
         let (w, content) = (self.width, &self.model.content);
-        if picture.len() != w * self.height || previous.len() != picture.len() {
+        if picture.len() != w * self.height || references.iter().any(|r| r.len() != picture.len()) {
             return 0;
         }
-        let offset = context_vector.1 as isize * w as isize + context_vector.0 as isize;
-        let previous = ExactTemporalContext { previous, offsets: &[], macroblocks_wide: 0 };
+        let source = TemporalSource {
+            canvas: references[(context_vector.age as usize).min(HISTORY_AGES - 1)],
+            offset: context_vector.dy as isize * w as isize + context_vector.dx as isize,
+        };
         // 초기화 장은 학습 전(반반) 확률로 센다. 내용 기억이 빈 장에서는 같은 무늬가 되풀이되는 장면일수록 추정이 실제보다 크게 나오는데,
         // 학습 표로 세면 되풀이가 적은 장면만 실제에 가까워져 실제/추정 비율이 장면마다 0.13 ~ 0.9 로 갈린다. 반반 확률로 세면
         // 어느 장면이나 크게 잡혀 비율 하나(`EXACT_FIRST_FRAME_RATIO`)로 맞는다
@@ -717,11 +740,11 @@ impl ExactLayer {
                         prefetch_long_context(content, &picture, w, y, x + LONG_CONTEXT_PREFETCH_AHEAD, span.end);
                         let i = y * w + x;
                         let (a, b, c, d) = neighbours(&picture, w, y, x, i);
-                        let t0 = previous.at(i, offset);
+                        let t0 = source.at(i);
                         if !after_run && x > 0 && a == b && b == c && c == d {
                             let left = span.end - x;
                             let run = run_length(&picture, i, a, left);
-                            let run_context = run_context(previous, w, y, i, offset, a, b, t0);
+                            let run_context = run_context(source, w, y, i, a, b, t0);
                             let above = above_run_length(&picture, w, y, i, a, left);
                             let flag = adaptive.run_matches_above[run_above_context(run_context, above, left)];
                             bits += bit_cost_in_256ths(flag.probability_of_one(), run == above);
@@ -750,7 +773,7 @@ pub(crate) fn count_initial_events(picture: &[u32], previous: &[u32], coded_bloc
     let mut encoder = crate::initial_probability_table::training::CountingEncoder::new();
     let mut pixels = picture;
     for row in 0..picture.len() / width {
-        let _ = code_row(&mut model, &mut encoder, &mut pixels, ExactTemporalContext { previous, offsets: &[], macroblocks_wide: 0 }, coded_blocks, width, row);
+        let _ = code_row(&mut model, &mut encoder, &mut pixels, ExactTemporalContext::still(previous), coded_blocks, width, row);
     }
     model.adaptive.tables_mut().iter().flat_map(|table| encoder.counts_of(table)).collect()
 }
@@ -805,10 +828,10 @@ fn replay_row(content: &mut ExactContentMemory, picture: &[u32], previous: Exact
     for span in coded_spans(coded_blocks, width / 8, row) {
         let mut x = span.start;
         let mut after_run = false;
-        let (mut offset, mut offset_end) = (0, 0);
+        let (mut source, mut source_end) = (previous.source(x, row), 0);
         while x < span.end {
-            if x >= offset_end {
-                (offset, offset_end) = (previous.offset(x, row), (x | 15) + 1);
+            if x >= source_end {
+                (source, source_end) = (previous.source(x, row), (x | 15) + 1);
             }
             let i = row * width + x;
             let (a, b, c, d) = neighbours(&picture, width, row, x, i);
@@ -818,7 +841,7 @@ fn replay_row(content: &mut ExactContentMemory, picture: &[u32], previous: Exact
                 continue;
             }
             prefetch_long_context(content, &picture, width, row, x + LONG_CONTEXT_PREFETCH_AHEAD, span.end);
-            let (v, t0) = (picture[i], previous.at(i, offset));
+            let (v, t0) = (picture[i], source.at(i));
             let predicted = predicted_candidates(content, &picture, width, row, x, i, (a, b, c, d), t0);
             let escaped = !candidate_matches(&predicted.slots, v, after_run, a);
             learn_content(content, &predicted, v, t0, escaped);
@@ -856,8 +879,8 @@ fn above_run_length<P: ExactPixels>(pixels: &P, w: usize, y: usize, i: usize, a:
 }
 
 #[inline(always)]
-fn run_context(previous: ExactTemporalContext<'_>, w: usize, y: usize, i: usize, offset: isize, a: u32, b: u32, t0: u32) -> usize {
-    (t0 == a) as usize | ((y > 0 && previous.at(i - w, offset) == b) as usize) << 1
+fn run_context(source: TemporalSource<'_>, w: usize, y: usize, i: usize, a: u32, b: u32, t0: u32) -> usize {
+    (t0 == a) as usize | ((y > 0 && source.at(i - w) == b) as usize) << 1
 }
 
 #[inline(always)]
@@ -1169,18 +1192,18 @@ fn code_span<C: BinaryCoder, P: ExactPixels>(
     // 바로 앞 화소에서 후보가 다 틀렸나 — 탈출 문맥. 구간마다 새로 시작한다
     let mut previous_escaped = false;
     // 문맥 벡터는 MB 마다 하나 — MB 경계를 넘을 때만 다시 읽는다
-    let (mut offset, mut offset_end) = (0, 0);
+    let (mut source, mut source_end) = (previous.source(x, y), 0);
     while x < end {
-        if x >= offset_end {
-            (offset, offset_end) = (previous.offset(x, y), (x | 15) + 1);
+        if x >= source_end {
+            (source, source_end) = (previous.source(x, y), (x | 15) + 1);
         }
         let i = y * w + x;
         let (a, b, c, d) = neighbours(pixels, w, y, x, i);
-        let t0 = previous.at(i, offset);
+        let t0 = source.at(i);
         if !after_run && x > 0 && a == b && b == c && c == d {
             let left = end - x;
             let run = if C::ENCODES { run_length(pixels, i, a, left) } else { 0 };
-            let run_context = run_context(previous, w, y, i, offset, a, b, t0);
+            let run_context = run_context(source, w, y, i, a, b, t0);
             let above = above_run_length(pixels, w, y, i, a, left);
             let flag = &mut model.adaptive.run_matches_above[run_above_context(run_context, above, left)];
             let run = if coder.code_adaptive(flag, run == above) { above } else { code_run(&mut model.adaptive, coder, run, left, run_context) };
@@ -1475,7 +1498,7 @@ mod tests {
                 let picture = exact_layer_test_picture(width, height, frame);
                 let coded: Vec<bool> = (0..blocks).map(|k| frame % 2 == 0 || (k / (width / 8)) % 3 != 1).collect();
                 let mut out = Vec::new();
-                layer.encode(&picture, ExactTemporalContext { previous: &previous, offsets: &[], macroblocks_wide: 0 }, &coded, &pool, &mut out);
+                layer.encode(&picture, ExactTemporalContext::still(&previous), &coded, &pool, &mut out);
                 let result = (out, coded, picture.clone(), previous.clone());
                 previous = picture;
                 result
@@ -1504,7 +1527,7 @@ mod tests {
                     canvas[(y + row) * width + x..][..8].fill(0x00AB_CDEF);
                 }
             }
-            decoder.decode(bytes, &mut canvas, ExactTemporalContext { previous: previous, offsets: &[], macroblocks_wide: 0 }, coded).unwrap_or_else(|e| panic!("frame {frame}: {e}"));
+            decoder.decode(bytes, &mut canvas, ExactTemporalContext::still(previous), coded).unwrap_or_else(|e| panic!("frame {frame}: {e}"));
             assert!(&canvas == picture, "frame {frame}");
         }
     }
@@ -1554,7 +1577,7 @@ mod tests {
             }
             let mut decoder = ExactLayer::new(width, height);
             let mut canvas = picture.clone();
-            let _ = decoder.decode(&damaged, &mut canvas, ExactTemporalContext { previous: previous, offsets: &[], macroblocks_wide: 0 }, coded);
+            let _ = decoder.decode(&damaged, &mut canvas, ExactTemporalContext::still(previous), coded);
         }
     }
 }

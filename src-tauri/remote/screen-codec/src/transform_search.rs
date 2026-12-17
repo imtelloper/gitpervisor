@@ -249,23 +249,6 @@ fn apply_weight_to_plane(plane: &mut MacroblockPlane, luma: bool, scale: i32, of
     }
 }
 
-/// 원본 - 예측(또는 0)을 n x n 블록 하나로 잘라 DCT 한다.
-fn residual_coefficients(source: &MacroblockPlane, prediction: Option<&MacroblockPlane>, ox: usize, oy: usize, n: usize) -> [i32; 256] {
-    let mut residual = [0i32; 256];
-    for y in 0..n {
-        let i = (oy + y) * 16 + ox;
-        for x in 0..n {
-            residual[y * n + x] = source[i + x] as i32 - prediction.map_or(0, |p| p[i + x] as i32);
-        }
-    }
-    forward_dct(&residual, n)
-}
-
-/// 8x8 변환의 계수(256칸 배열의 앞 64칸).
-fn first_64(coefficients: &[i32; 256]) -> &[i32; 64] {
-    coefficients[..64].try_into().expect("64 of 256")
-}
-
 /// 변환 · 양자화 전의 인터 후보: 밝기 예측(밝기 보상 전)과 줄 세우기 비용(SATD + √λ · 벡터 비트).
 #[derive(Clone, Copy)]
 struct InterProposal {
@@ -1084,7 +1067,7 @@ impl FrameDecision<'_> {
                 apply_weight_to_plane(prediction, false, c.weight_scale, c.weight_offset);
             }
             trial.error += sum_of_squared_differences(&source.planes[plane], prediction);
-            let coefficients = residual_coefficients(&source.planes[plane], Some(prediction), 0, 0, 16);
+            let coefficients = forward_dct16_of_residual(&source.planes[plane], Some(prediction));
             let levels = &mut trial.levels[k];
             let stats = quantize_block(&coefficients, levels, &ZIGZAG_POSITION16, &self.inter);
             let stats = reduce_quantized_block(&coefficients, levels, stats, &ZIGZAG16, self.step, 2, false, self.lambda);
@@ -1125,9 +1108,9 @@ impl FrameDecision<'_> {
         let (mut bits8, mut distortion8) = (0.5, 0i64);
         for (b, levels) in c.luma8_levels.iter_mut().enumerate() {
             let (ox, oy) = ((b & 1) * 8, (b >> 1) * 8);
-            let coefficients = residual_coefficients(&source.planes[0], Some(&prediction.planes[0]), ox, oy, 8);
-            let stats = quantize_block(first_64(&coefficients), levels, &ZIGZAG_POSITION8, &self.inter);
-            let stats = reduce_quantized_block(first_64(&coefficients), levels, stats, &ZIGZAG8, self.step, 0, false, lambda);
+            let coefficients = forward_dct8_of_residual(&source.planes[0], Some(&prediction.planes[0]), ox, oy);
+            let stats = quantize_block(&coefficients, levels, &ZIGZAG_POSITION8, &self.inter);
+            let stats = reduce_quantized_block(&coefficients, levels, stats, &ZIGZAG8, self.step, 0, false, lambda);
             let (mut bits, mut distortion) = (estimated_block_bits(0, false, &stats), stats.distortion);
             if let Some((split_levels, split_bits, split_distortion)) = self.split_trial(&source.planes[0], &prediction.planes[0], ox, oy, distortion as f32 + lambda * bits) {
                 *levels = split_levels;
@@ -1137,7 +1120,7 @@ impl FrameDecision<'_> {
             bits8 += bits;
             distortion8 += distortion;
         }
-        let coefficients = residual_coefficients(&source.planes[0], Some(&prediction.planes[0]), 0, 0, 16);
+        let coefficients = forward_dct16_of_residual(&source.planes[0], Some(&prediction.planes[0]));
         let stats = quantize_block(&coefficients, &mut c.luma16_levels, &ZIGZAG_POSITION16, &self.inter);
         let stats = reduce_quantized_block(&coefficients, &mut c.luma16_levels, stats, &ZIGZAG16, self.step, 2, false, lambda);
         let bits16 = 1.0 + estimated_block_bits(2, false, &stats);
@@ -1156,8 +1139,7 @@ impl FrameDecision<'_> {
         }
         let (mut levels, mut bits, mut distortion) = ([0i32; 64], 1.0f32, 0i64);
         for (s, part) in levels.chunks_exact_mut(16).enumerate() {
-            let coefficients = residual_coefficients(source, Some(prediction), ox + (s & 1) * 4, oy + (s >> 1) * 4, 4);
-            let coefficients: &[i32; 16] = coefficients[..16].try_into().expect("16 of 256");
+            let coefficients = &forward_dct4_of_residual(source, Some(prediction), ox + (s & 1) * 4, oy + (s >> 1) * 4);
             let part: &mut [i32; 16] = part.try_into().expect("16 levels");
             let stats = quantize_block(coefficients, part, &ZIGZAG_POSITION4, &self.inter);
             let stats = reduce_quantized_block(coefficients, part, stats, &ZIGZAG4, self.step, 0, false, lambda);
@@ -1198,11 +1180,11 @@ impl FrameDecision<'_> {
         for b in 0..4 {
             let (ox, oy) = ((b & 1) * 8, (b >> 1) * 8);
             let dc = self.predicted_dc(0, cx + (b & 1) as i32, cy + (b >> 1) as i32, mbx, mby, &local);
-            let mut coefficients = residual_coefficients(&source.planes[0], None, ox, oy, 8);
+            let mut coefficients = forward_dct8_of_residual(&source.planes[0], None, ox, oy);
             coefficients[0] -= dc;
             let mut raster = [0i32; 64];
-            let stats = quantize_block(first_64(&coefficients), &mut raster, &ZIGZAG_POSITION8, &self.intra);
-            let stats = reduce_quantized_block(first_64(&coefficients), &mut raster, stats, &ZIGZAG8, self.step, 0, true, lambda);
+            let stats = quantize_block(&coefficients, &mut raster, &ZIGZAG_POSITION8, &self.intra);
+            let stats = reduce_quantized_block(&coefficients, &mut raster, stats, &ZIGZAG8, self.step, 0, true, lambda);
             bits8 += estimated_block_bits(0, true, &stats);
             distortion8 += stats.distortion;
             for (k, &at) in ZIGZAG8.iter().enumerate() {
@@ -1213,7 +1195,7 @@ impl FrameDecision<'_> {
         }
         let none = [None; 4];
         let dc16 = self.predicted_dc(0, cx, cy, mbx, mby, &none);
-        let mut coefficients = residual_coefficients(&source.planes[0], None, 0, 0, 16);
+        let mut coefficients = forward_dct16_of_residual(&source.planes[0], None);
         coefficients[0] -= dc16 * 2;
         let stats = quantize_block(&coefficients, &mut trial.luma16_levels, &ZIGZAG_POSITION16, &self.intra);
         let stats = reduce_quantized_block(&coefficients, &mut trial.luma16_levels, stats, &ZIGZAG16, self.step, 2, true, lambda);
@@ -1224,7 +1206,7 @@ impl FrameDecision<'_> {
         }
         let (mut chroma_bits, mut chroma_distortion) = (0.0, 0i64);
         for plane in 1..3 {
-            let mut coefficients = residual_coefficients(&source.planes[plane], None, 0, 0, 16);
+            let mut coefficients = forward_dct16_of_residual(&source.planes[plane], None);
             coefficients[0] -= self.predicted_dc(plane, cx, cy, mbx, mby, &none) * 2;
             let levels = &mut trial.chroma_levels[plane - 1];
             let stats = quantize_block(&coefficients, levels, &ZIGZAG_POSITION16, &self.intra);

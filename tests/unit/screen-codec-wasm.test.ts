@@ -42,18 +42,19 @@ function withBytes<T>(wasm: ScreenCodecWasm, bytes: Uint8Array, use: (pointer: n
   }
 }
 
-const openDecoder = (wasm: ScreenCodecWasm, header: Uint8Array) => withBytes(wasm, header, (p, n) => wasm.gsc_decoder_open(p, n));
+const openDecoder = (wasm: ScreenCodecWasm, header: Uint8Array, column = 0) => withBytes(wasm, header, (p, n) => wasm.gsc_decoder_open(p, n, column));
 
 function errorText(wasm: ScreenCodecWasm, handle: number): string {
   return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, wasm.gsc_error_pointer(handle), wasm.gsc_error_len(handle)));
 }
 
-/** `GSC1` + 폭 · 높이(u16 LE) — 스트림 머리의 고정부. 코덱 파라미터는 뒤에 붙는다(지금 판은 없다). */
-function screenHeaderFixedPart(width: number, height: number): Uint8Array {
-  const header = new Uint8Array(8);
+/** `GSC1` + 폭 · 높이(u16 LE) + 세로 기둥 수 u8 — 지금 판의 스트림 머리 전부(코덱 인자는 기둥 수 하나뿐이다). */
+function screenStreamHeader(width: number, height: number, columns = 1): Uint8Array {
+  const header = new Uint8Array(9);
   header.set([0x47, 0x53, 0x43, 0x31]);
   new DataView(header.buffer).setUint16(4, width, true);
   new DataView(header.buffer).setUint16(6, height, true);
+  header[8] = columns;
   return header;
 }
 
@@ -70,15 +71,29 @@ for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
     assert.equal(openDecoder(wasm, new Uint8Array(0)), 0, "빈 머리");
     assert.equal(openDecoder(wasm, new TextEncoder().encode("GSC1")), 0, "잘린 머리");
     assert.equal(openDecoder(wasm, new TextEncoder().encode("XXXX\x10\x00\x10\x00")), 0, "다른 코덱");
-    assert.equal(openDecoder(wasm, screenHeaderFixedPart(0, 16)), 0, "폭 0");
+    assert.equal(openDecoder(wasm, screenStreamHeader(0, 16)), 0, "폭 0");
+    assert.equal(openDecoder(wasm, screenStreamHeader(16, 16).subarray(0, 8)), 0, "기둥 수가 없다");
+    assert.equal(openDecoder(wasm, screenStreamHeader(16, 16, 5)), 0, "기둥 다섯");
+    assert.equal(openDecoder(wasm, screenStreamHeader(16, 16, 2)), 0, "폭 16 은 기둥 둘로 못 나눈다");
+    assert.equal(openDecoder(wasm, screenStreamHeader(3840, 16, 4), 4), 0, "없는 기둥");
+  });
+
+  test(`${file}: 기둥마다 디코더가 열린다 — 크기는 화면 전체다`, async () => {
+    const wasm = await loadScreenCodecWasm(file);
+    for (let column = 0; column < 4; column++) {
+      const handle = openDecoder(wasm, screenStreamHeader(3840, 16, 4), column);
+      assert.notEqual(handle, 0, `column ${column}`);
+      assert.equal(wasm.gsc_width(handle), 3840);
+      wasm.gsc_decoder_close(handle);
+    }
   });
 
   test(`${file}: 빈 장은 오류(0)와 사유를 돌려준다`, async (t) => {
     const wasm = await loadScreenCodecWasm(file);
-    const handle = openDecoder(wasm, screenHeaderFixedPart(16, 16));
+    const handle = openDecoder(wasm, screenStreamHeader(16, 16));
     if (handle === 0) {
-      // 코덱 파라미터가 생기면 고정부만으로는 열리지 않는다 — 그때는 인코더가 만든 머리가 있어야 이 시험을 할 수 있다.
-      t.skip("이 판의 스트림 머리는 고정부만으로 열리지 않는다 — 인코더가 만든 머리가 필요하다");
+      // 코덱 인자가 늘면 이 머리로는 열리지 않는다 — 그때는 인코더가 만든 머리가 있어야 이 시험을 할 수 있다.
+      t.skip("이 판의 스트림 머리는 기둥 수만으로 열리지 않는다 — 인코더가 만든 머리가 필요하다");
       return;
     }
     try {

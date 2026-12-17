@@ -9,16 +9,18 @@
 //!   후보를 거르지 않고, 방식 사이의 조기 종료는 비용 비교로만 한다(무손실 추정의 누적 비트가 다른 방식의 비용을 넘는 순간 그만 센다,
 //!   묶음 비용이 변환의 가장 싼 비용 — 1비트로 친다 — 보다 작으면 변환을 따져 보지 않는다).
 //!
-//! 무손실 화소 블록이 있는 묶음 MB 는 구조층에 문맥 벡터 하나를 더 쓴다: 무손실 층이 그 MB 에서 직전 화면을 (x + dx, y + dy) 로 읽는다
+//! 무손실 화소 블록이 있는 묶음 MB 는 구조층에 문맥 벡터 하나를 더 쓴다: 무손실 층이 그 MB 에서 `age` 장 앞 화면을 (x + dx, y + dy) 로 읽는다
 //! (움직이는 글자 · 흐르는 차트가 앞 장에 그대로 있는데 화소까지 맞지 않아 복사가 안 되는 곳). 방식을 다 정한 뒤 MB 마다
-//! {0, 같은 MB 줄에서 바로 앞에 고른 것, 이 장의 복사가 많이 쓴 직전 화면 벡터 넷} 가운데 비트가 가장 적은 것을 고른다.
+//! {0, 같은 MB 줄에서 바로 앞에 고른 것, 이 장의 복사가 많이 쓴 앞 장 화면 벡터 넷} 가운데 비트가 가장 적은 것을 고른다.
 //!
 //! 화질 눈금 0 은 무손실이다 — 변환 후보를 만들지 않을 뿐 나머지는 같다. 1 ~ 63 은 변환 양자화 눈금 그대로다.
 //! 변환 눈금 0(간격 0.5)도 원본과 다른 화소를 내므로 "가장 좋은 눈금 = 원본 그대로" 를 지키려면 0 을 무손실에 줘야 한다.
 //!
 //! ## 비트열 명세(gsc1)
-//! 스트림 머리(`lib.rs`): `GSC1` · 표시 폭 u16 LE · 높이 u16 LE(1 ~ 8192) · 코덱 인자(지금은 0바이트 — 남으면 열기 거절).
+//! 스트림 머리(`lib.rs`): `GSC1` · 표시 폭 u16 LE · 높이 u16 LE(1 ~ 8192) · 세로 기둥 수 u8(1 ~ 4) · 코덱 인자(지금은 0바이트 — 남으면 열기 거절).
 //! 안쪽 그림은 두 변을 8의 배수(최소 16)로 채운 크기다. 정수는 모두 LE, varint 는 7비트씩 아래부터(최대 5바이트).
+//! 채운 그림은 세로 기둥으로 나뉘고 기둥마다 아래 장이 따로 돈다 — 기둥 경계와 기둥 장을 잇는 모양은 `screen_columns` 머리 주석. 기둥이
+//! 하나면 장은 아래 그대로다. 이 아래의 "캔버스 · 장" 은 기둥 하나의 것이다.
 //! 장 하나: [종류 u8: 1 = 초기화 장, 2 = 변환층 있음, 그 밖의 비트는 거절][varint 순번 — 초기화 장에서 0, 장마다 1씩(2^32 에서 돈다)]
 //! [q u8 — 변환이 있을 때만, 0 ~ 63][varint 길이 + 구조층(MB 방식 · 8x8 명령 · 문맥 벡터 — `structure_layer` 머리 주석)]
 //! [무손실 화소층(변환이 있으면 varint 길이를 앞에) — 띠 머리 · 띠들(`exact_layer` 머리 주석)]
@@ -31,17 +33,18 @@
 //! 한 장에서 캔버스가 바뀌는 곳은 구조층 명령이 "그대로" 가 아닌 블록뿐이다(무손실 · 변환층도 그 안의 부호화 블록만 쓴다). 그래서 장 조립의
 //! 복사 · 해시는 그 블록만 한다 — 글자 하나 친 장에 1080p 전체를 베끼고 훑던 몇 ms 가 없어진다.
 //!
-//! 디코더가 잡는 메모리(타일 기억이 다 찼을 때 1080p 약 130MB, 8192x8192 약 1.9GB — 어느 쪽도 WASM 의 4GiB 주소 안이다):
-//! 캔버스 4B/화소 · 구조층 직전 화면 4B/화소 · 변환 평면 6장 2B/화소(여백 40 포함) · 변환 격자 3 x 73B/8x8 블록 ·
-//! 블록 명령 16B/블록 · 문맥 벡터와 그 오프셋 16B/MB · 복원 해시 8B/블록 · 무손실 모델 고정 약 8MB(띠 시작값 사본 포함) · 타일 기억 최대 64MiB, 그리고 뷰어(wasm_abi)의
-//! RGBA 사본 4B/화소. 8192x8192 = 256 + 256 + 785 + 219 + 16 + 8 + 8 + 64 + 256 MiB. 큰 버퍼는 `try_filled_vec` 로 잡아 실패하면
+//! 디코더가 잡는 메모리(타일 기억이 다 찼을 때 1080p 약 155MB, 8192x8192 약 2.6GB — 어느 쪽도 WASM 의 4GiB 주소 안이다):
+//! 캔버스 4B/화소 · 구조층 직전 화면과 그 앞 장들 `HISTORY_AGES` x 4B/화소 · 변환 평면 6장 2B/화소(여백 40 포함) · 변환 격자 3 x 73B/8x8 블록 ·
+//! 블록 명령 16B/블록 · 블록이 바뀐 장 4B/블록 · 문맥 벡터와 그 오프셋 24B/MB · 복원 해시 8B/블록 · 무손실 모델 고정 약 8MB(띠 시작값 사본 포함) · 타일 기억 최대 64MiB, 그리고 뷰어(wasm_abi)의
+//! RGBA 사본 4B/화소. 8192x8192 = 256 + 1024 + 785 + 219 + 16 + 4 + 8 + 8 + 64 + 256 MiB. 큰 버퍼는 `try_filled_vec` 로 잡아 실패하면
 //! 열기 · 초기화 장을 거절한다.
 
 use crate::encoder_threads::EncoderThreads;
-use crate::exact_layer::{ExactLayer, ExactTemporalContext};
+use crate::exact_layer::{ContextOffset, ExactLayer, ExactTemporalContext};
 use crate::reconstruction_hash::ReconstructionHash;
 use crate::structure_layer::{
-    block_class, block_op_context, BlockOp, StructureDecoder, StructureFrame, StructureGeometry, StructureModel, StructureReconstruction, BLOCK_OP_CONTEXTS,
+    block_class, block_op_context, BlockOp, ContextVector, StructureDecoder, StructureFrame, StructureGeometry, StructureModel, StructureReconstruction,
+    BLOCK_OP_CONTEXTS, HISTORY_AGES,
 };
 use crate::structure_search::{frequent_motion_vectors, BlockProposal, StructureSearch};
 use crate::transform_layer::{TransformLayer, TRANSFORM_STEP};
@@ -184,7 +187,7 @@ struct BundleCostInputs<'a> {
     structure: &'a StructureModel,
     exact: &'a ExactLayer,
     target: &'a [u32],
-    previous: &'a [u32],
+    references: [&'a [u32]; HISTORY_AGES],
     /// 무손실 추정 1/256 비트에 곱해 실제 비트로 옮기는 비율(앞 장들의 실제/추정)
     exact_ratio: f64,
     /// 이 장에 타일 기억에 넣는 타일 수 — 구조층은 블록 명령보다 먼저 쓰므로 그 뒤의 칸 수로 센다
@@ -200,7 +203,7 @@ fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], out: &m
         let mut mask = [false; 4];
         mask[geometry.position_in_macroblock(k)] = true;
         let (bx, by) = (k % blocks_wide, k / blocks_wide);
-        inputs.exact.estimate_blocks_bits(inputs.target, inputs.previous, bx / 2, by / 2, mask, (0, 0), limit.min(4.0e9) as u32)
+        inputs.exact.estimate_blocks_bits(inputs.target, inputs.references, bx / 2, by / 2, mask, ContextVector::STILL, limit.min(4.0e9) as u32)
     };
     // 먼저 장 시작 모델로 센 복사 · 채우기 비트(가장 비싼 문맥 · 목록에 없는 경우)까지만 무손실을 센다. 장 안에서 확률이 옮겨
     // 다른 후보가 그보다 비싸지면 고르는 차례에서 그 비트까지 다시 센다(멈춘 값은 하한이라 그것만으로 무손실을 고르지 않는다)
@@ -279,25 +282,25 @@ struct ContextVectorInputs<'a> {
     structure: &'a StructureModel,
     exact: &'a ExactLayer,
     target: &'a [u32],
-    previous: &'a [u32],
+    references: [&'a [u32]; HISTORY_AGES],
     exact_ratio: f64,
-    /// 이 장의 묶음이 복사로 가장 많이 쓴 직전 화면 벡터(많은 순)
-    frequent: &'a [(i32, i32)],
+    /// 이 장의 묶음이 복사로 가장 많이 쓴 앞 장 화면 벡터(많은 순)
+    frequent: &'a [ContextVector],
 }
 
 /// 무손실 화소 블록이 있는 묶음 MB 마다 문맥 벡터를 고른다: {0, 같은 MB 줄에서 바로 앞에 고른 것, 이 장의 묶음이 복사로 많이 쓴 직전 화면 벡터 넷}
 /// 가운데 벡터 비트 + 보정한 무손실 추정이 가장 작은 것. 묶음의 D 는 0 이라 J 는 λR 만 견준다. 후보마다 무손실 추정은 앞선
 /// 후보의 최소 비용을 넘는 순간 그만 센다(쌓이기만 하는 비트의 하한). MB 줄마다 나눠 하고 줄 안에서는 왼쪽부터 — 스레드 수와 무관하다.
-fn choose_context_vectors(inputs: &ContextVectorInputs<'_>, out: &mut Vec<(i32, i32)>, threads: &EncoderThreads) {
+fn choose_context_vectors(inputs: &ContextVectorInputs<'_>, out: &mut Vec<ContextVector>, threads: &EncoderThreads) {
     let geometry = inputs.geometry;
     let (mbs_wide, mbs_high) = (geometry.mbs_wide, geometry.mbs_high);
     out.clear();
-    out.resize(mbs_wide * mbs_high, (0, 0));
+    out.resize(mbs_wide * mbs_high, ContextVector::STILL);
     let ratio = inputs.exact_ratio;
-    let rows: Vec<Mutex<&mut [(i32, i32)]>> = out.chunks_mut(mbs_wide).map(Mutex::new).collect();
+    let rows: Vec<Mutex<&mut [ContextVector]>> = out.chunks_mut(mbs_wide).map(Mutex::new).collect();
     threads.run(mbs_high, &|my| {
         let mut row = rows[my].lock().unwrap_or_else(|e| e.into_inner());
-        let mut left = (0, 0);
+        let mut left = ContextVector::STILL;
         for mx in 0..mbs_wide {
             let mb = my * mbs_wide + mx;
             if inputs.frame.transform_macroblocks[mb] {
@@ -310,22 +313,22 @@ fn choose_context_vectors(inputs: &ContextVectorInputs<'_>, out: &mut Vec<(i32, 
             if !blocks.contains(&true) {
                 continue;
             }
-            let mut candidates: Vec<(i32, i32)> = Vec::with_capacity(6);
-            for v in [(0, 0), left].into_iter().chain(inputs.frequent.iter().copied()) {
+            let mut candidates: Vec<ContextVector> = Vec::with_capacity(6);
+            for v in [ContextVector::STILL, left].into_iter().chain(inputs.frequent.iter().copied()) {
                 if !candidates.contains(&v) && geometry.structure.context_vector_fits(mb, v) {
                     candidates.push(v);
                 }
             }
             // 후보가 0 하나뿐이면(글자 치기처럼 복사가 없는 장) 견줄 것이 없다
             if candidates.len() == 1 {
-                left = (0, 0);
+                left = ContextVector::STILL;
                 continue;
             }
-            let mut best = ((0, 0), f64::INFINITY);
+            let mut best = (ContextVector::STILL, f64::INFINITY);
             for v in candidates {
                 let vector_bits = inputs.structure.context_vector_bits(v) as f64;
                 let limit = if best.1.is_finite() { ((best.1 - vector_bits) / ratio).max(0.0) } else { 4.0e9 };
-                let estimate = inputs.exact.estimate_blocks_bits(inputs.target, inputs.previous, mx, my, blocks, v, limit.min(4.0e9) as u32);
+                let estimate = inputs.exact.estimate_blocks_bits(inputs.target, inputs.references, mx, my, blocks, v, limit.min(4.0e9) as u32);
                 let bits = vector_bits + ratio * estimate as f64;
                 if bits < best.1 {
                     best = (v, bits);
@@ -337,11 +340,11 @@ fn choose_context_vectors(inputs: &ContextVectorInputs<'_>, out: &mut Vec<(i32, 
     });
 }
 
-/// MB 마다 문맥 벡터 → 무손실 층이 읽을 오프셋(dy · 폭 + dx). 모두 0 이면 비워 둔다(무손실 층이 MB 마다 찾지 않는다).
-fn context_offsets(geometry: &FrameGeometry, vectors: &[(i32, i32)], out: &mut Vec<isize>) {
+/// MB 마다 문맥 벡터 → 무손실 층이 읽을 (나이, 오프셋 dy · 폭 + dx). 모두 `STILL` 이면 비워 둔다(무손실 층이 MB 마다 찾지 않는다).
+fn context_offsets(geometry: &FrameGeometry, vectors: &[ContextVector], out: &mut Vec<ContextOffset>) {
     out.clear();
-    if vectors.iter().any(|&v| v != (0, 0)) {
-        out.extend(vectors.iter().map(|&(dx, dy)| dy as isize * geometry.width as isize + dx as isize));
+    if vectors.iter().any(|&v| v != ContextVector::STILL) {
+        out.extend(vectors.iter().map(|v| (v.age as u8, v.dy as isize * geometry.width as isize + v.dx as isize)));
     }
 }
 
@@ -453,8 +456,10 @@ pub(crate) struct DifferenceEncoder {
     touched: Vec<bool>,
     transform: Vec<bool>,
     exact_blocks: Vec<bool>,
-    context_vectors: Vec<(i32, i32)>,
-    context_offsets: Vec<isize>,
+    context_vectors: Vec<ContextVector>,
+    context_offsets: Vec<ContextOffset>,
+    /// 앞 두 장의 가장 많이 쓴 직전 화면 벡터(최근 것 먼저)
+    recent_motion: [Option<(i32, i32)>; 2],
     stages: ScreenEncoderStages,
 }
 
@@ -477,6 +482,7 @@ impl DifferenceEncoder {
             exact_blocks: Vec::new(),
             context_vectors: Vec::new(),
             context_offsets: Vec::new(),
+            recent_motion: [None; 2],
             stages: ScreenEncoderStages::default(),
         }
     }
@@ -535,16 +541,36 @@ impl DifferenceEncoder {
             structure: core.structure.model(),
             exact: &core.exact,
             target: &core.target,
-            previous: core.reconstruction.previous_canvas(),
+            references: core.reconstruction.references(),
             exact_ratio,
             tile_pushes: core.structure.frame().push_tile.iter().filter(|&&push| push).count(),
         };
         choose_bundle_blocks(&inputs, changed, &mut self.bundle, threads);
         let bundle = &self.bundle;
-        // 변환층 탐색 출발점: 묶음 결정이 복사로 고른 블록에 가장 많이 쓴 벡터(스크롤 · 창 끌기 · 지도 이동의 전역 움직임)
-        let copies = bundle.iter().filter_map(|choice| if let Some(BlockOp::Copy(v)) = choice.op { Some(v) } else { None });
-        let frequent_vectors = frequent_motion_vectors(copies);
-        core.transform.set_motion_hints(&frequent_vectors);
+        // 변환층 탐색 출발점: 묶음 결정이 복사로 고른 블록에 가장 많이 쓴 직전 화면 벡터(스크롤 · 창 끌기 · 지도 이동의 전역 움직임).
+        // 변환층은 출발점 둘레만 다듬어서, 출발점이 몇 블록의 우연에 달려 있으면 한 장이 몇 배가 된다(슬라이드 넘김) — 그래서 셋을 뒤에 붙인다
+        let copies = || bundle.iter().filter_map(|choice| if let Some(BlockOp::Copy(v)) = choice.op { Some(v) } else { None });
+        let mut motion_hints: Vec<(i32, i32)> = frequent_motion_vectors(copies(), |age| age == 0).iter().map(|v| (v.dx, v.dy)).collect();
+        if let [Some(a), Some(b)] = self.recent_motion {
+            // 등가속 외삽(2a - b): 넘김 · 관성 스크롤은 장마다 속도가 고르게 줄어 직전 벡터에서 벗어난다
+            let extrapolated = (2 * a.0 - b.0, 2 * a.1 - b.1);
+            if a != b && !motion_hints.contains(&extrapolated) {
+                motion_hints.push(extrapolated);
+            }
+        }
+        if let Some(&top) = motion_hints.first() {
+            self.recent_motion = [Some(top), self.recent_motion[0]];
+        }
+        // 굴려 찾기가 본 직전 화면 복사(다른 목록의 벡터에 가려 고르지 않은 것), 그리고 앞 장 복사의 벡터 — 멈췄다 움직이기 시작한 곳은
+        // 두 장 전 벡터가 직전 장 움직임과 같다
+        let witnesses = core.structure.proposals().iter().filter_map(|p| p.witness);
+        for v in frequent_motion_vectors(witnesses, |_| true).into_iter().chain(frequent_motion_vectors(copies(), |age| age > 0)) {
+            if !motion_hints.contains(&(v.dx, v.dy)) {
+                motion_hints.push((v.dx, v.dy));
+            }
+        }
+        core.transform.set_motion_hints(&motion_hints);
+        let frequent_vectors: Vec<ContextVector> = frequent_motion_vectors(copies(), |_| true).iter().map(|v| ContextVector { age: v.age, dx: v.dx, dy: v.dy }).collect();
         let transform = &mut self.transform;
         transform.clear();
         transform.resize(geometry.mbs_wide * geometry.mbs_high, false);
@@ -562,7 +588,7 @@ impl DifferenceEncoder {
             candidates.clear();
             candidates.extend((0..transform.len()).map(|mb| macroblocks.changed[mb] && !macroblocks.bundle_is_surely_cheaper(mb)));
             let converted_exact: u64 = (0..transform.len()).filter(|&mb| macroblocks.changed[mb] && !candidates[mb]).map(|mb| macroblocks.exact_estimate[mb] as u64).sum();
-            let (exact, target, previous) = (&core.exact, &core.target, core.reconstruction.previous_canvas());
+            let (exact, target, references) = (&core.exact, &core.target, core.reconstruction.references());
             // 변환층이 MB 줄마다 스레드를 나눠 결정하며, MB 마다 이 견적과 견준다. 무손실 추정은 비용이 `cost_limit` 을 넘는 순간 멈춘다
             // (그때의 비용은 하한이라 그 값으로도 견줄 수 있다)
             let bundle_quote = |mx: usize, my: usize, cost_limit: f64| -> BundleQuote {
@@ -571,7 +597,7 @@ impl DifferenceEncoder {
                 let pending = macroblocks.exact_pending[mb];
                 let pending_estimate = if pending.contains(&true) && lambda * fixed <= cost_limit {
                     let limit = ((cost_limit / lambda - fixed) / exact_ratio * 256.0).min(4.0e9);
-                    exact.estimate_blocks_bits(target, previous, mx, my, pending, (0, 0), limit as u32)
+                    exact.estimate_blocks_bits(target, references, mx, my, pending, ContextVector::STILL, limit as u32)
                 } else {
                     0
                 };
@@ -605,7 +631,7 @@ impl DifferenceEncoder {
             structure: core.structure.model(),
             exact: &core.exact,
             target: &core.target,
-            previous: core.reconstruction.previous_canvas(),
+            references: core.reconstruction.references(),
             exact_ratio: if reset { EXACT_FIRST_FRAME_RATIO } else { core.exact_calibration.ratio() },
             frequent: &frequent_vectors,
         };
@@ -635,13 +661,13 @@ impl DifferenceEncoder {
         // 띠가 여럿이면 무손실 층이 스레드를 다 쓰므로 차례로 한다
         let exact_alongside_transform = has_exact && has_transform && threads.count() > 1 && ExactLayer::encodes_in_one_band(exact_blocks);
         if has_exact && !exact_alongside_transform {
-            let previous = ExactTemporalContext { previous: core.reconstruction.previous_canvas(), offsets: context_offsets, macroblocks_wide: geometry.mbs_wide };
+            let previous = ExactTemporalContext { references: core.reconstruction.references(), offsets: context_offsets, macroblocks_wide: geometry.mbs_wide };
             core.exact.encode(&core.target, previous, exact_blocks, threads, &mut exact_bytes);
         }
         let t3 = stage_clock();
         let mut transform_bytes = Vec::new();
         if has_transform {
-            let previous = ExactTemporalContext { previous: core.reconstruction.previous_canvas(), offsets: context_offsets, macroblocks_wide: geometry.mbs_wide };
+            let previous = ExactTemporalContext { references: core.reconstruction.references(), offsets: context_offsets, macroblocks_wide: geometry.mbs_wide };
             let (exact, target) = (Mutex::new((&mut core.exact, &mut exact_bytes)), &core.target);
             let in_place = EncoderThreads::new(1);
             let exact_job = || {
@@ -799,7 +825,7 @@ pub(crate) struct DifferenceDecoder {
     touched: Vec<bool>,
     transform: Vec<bool>,
     exact_blocks: Vec<bool>,
-    context_offsets: Vec<isize>,
+    context_offsets: Vec<ContextOffset>,
     changed: Vec<bool>,
 }
 
@@ -875,7 +901,7 @@ impl DifferenceDecoder {
         if self.exact_blocks.contains(&true) {
             context_offsets(geometry, &frame.context_vectors, &mut self.context_offsets);
             let previous = ExactTemporalContext {
-                previous: core.structure.reconstruction.previous_canvas(),
+                references: core.structure.reconstruction.references(),
                 offsets: &self.context_offsets,
                 macroblocks_wide: geometry.mbs_wide,
             };
@@ -1051,9 +1077,35 @@ mod tests {
         out
     }
 
+    /// 두 그림이 번갈아 나오면 세 번째 장부터는 두 장 전 화면(나이 1)에서 복사한다 — 직전 화면에는 없는 내용이다.
+    #[test]
+    fn alternating_pictures_copy_from_the_frame_before_last_and_decode_back() {
+        let (width, height) = (256, 144);
+        let pictures = [drifting_speckled_picture(width, height, 0), drifting_speckled_picture(width, height, 7)];
+        let mut streams = Vec::new();
+        for threads in [1, 8] {
+            let mut encoder = DifferenceEncoder::new(width, height, threads);
+            let mut decoder = DifferenceDecoder::new(width, height, &[]).unwrap();
+            let (mut stream, mut older_copies) = (Vec::new(), 0);
+            for (i, q) in [0u8, 0, 0, 30, 0, 30].into_iter().enumerate() {
+                encoder.set_quality(q);
+                let mut out = Vec::new();
+                encoder.encode(&pictures[i % 2], &mut out);
+                older_copies += encoder.core.structure.frame().ops.iter().filter(|op| matches!(op, BlockOp::Copy(v) if v.age > 0)).count();
+                decoder.decode(&out).unwrap_or_else(|e| panic!("{threads} threads frame {i}: {e}"));
+                assert!(decoder.canvas() == encoder.canvas(), "{threads} threads frame {i}");
+                stream.push(out);
+            }
+            assert!(older_copies > 0, "no block was copied from an earlier frame");
+            streams.push(stream);
+        }
+        assert!(streams[0] == streams[1], "1 and 8 threads");
+    }
+
     #[test]
     fn drifting_text_with_specks_uses_context_vectors_and_decodes_back() {
-        let (width, height) = (256, 144);
+        // 256x144 에서는 새 문맥 벡터 비트(나이 한 비트를 더한 뒤)가 MB 하나의 이득과 1비트 안쪽으로 갈려 0 을 고르기도 한다 — 이득이 분명한 크기로 잰다
+        let (width, height) = (512, 288);
         let mut streams = Vec::new();
         for threads in [1, 8] {
             let mut encoder = DifferenceEncoder::new(width, height, threads);
@@ -1063,12 +1115,14 @@ mod tests {
                 encoder.set_quality(q);
                 let mut out = Vec::new();
                 encoder.encode(&drifting_speckled_picture(width, height, i as u32), &mut out);
-                moved += encoder.core.structure.frame().context_vectors.iter().filter(|&&v| v == (-5, -3) || v == (5, 3)).count();
+                // 나이 a 장 앞 화면이면 흐른 거리도 (a + 1) 배다
+                let drift = |v: &&ContextVector| (v.dx.abs(), v.dy.abs()) == (5 * (v.age as i32 + 1), 3 * (v.age as i32 + 1));
+                moved += encoder.core.structure.frame().context_vectors.iter().filter(drift).count();
                 decoder.decode(&out).unwrap_or_else(|e| panic!("{threads} threads frame {i}: {e}"));
                 assert!(decoder.canvas() == encoder.canvas(), "{threads} threads frame {i}");
                 stream.push(out);
             }
-            assert!(moved > 0, "no macroblock read the previous frame through the drift vector");
+            assert!(moved > 0, "no macroblock read an earlier frame through the drift vector");
             streams.push(stream);
         }
         assert!(streams[0] == streams[1], "1 and 8 threads");

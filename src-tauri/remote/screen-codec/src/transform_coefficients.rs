@@ -190,14 +190,14 @@ pub(crate) struct TransformModel {
     signed_zero: [AdaptiveBit; 4],
     signed_length: [AdaptiveBit; 64],
     /// (종류, 화면내) x 이웃 블록 둘이 부호화됐나
-    empty_block: [AdaptiveBit; 6 * 4],
-    end_of_block: [AdaptiveBit; 6 * 6 * 3 * 3],
-    run_is_zero: [AdaptiveBit; 6 * 6 * 4],
-    run_category: [AdaptiveBit; 3 * 6 * 4],
-    run_mantissa: [AdaptiveBit; 3 * 10],
+    empty_block: [AdaptiveBit; 8 * 4],
+    end_of_block: [AdaptiveBit; 8 * 6 * 3 * 3],
+    run_is_zero: [AdaptiveBit; 8 * 6 * 4],
+    run_category: [AdaptiveBit; 4 * 6 * 4],
+    run_mantissa: [AdaptiveBit; 4 * 10],
     /// |수준값| > 1, > 2 — 문맥 (종류, 대역 묶음, 앞 계수 · 이웃 크기)
-    magnitude_above_one: [AdaptiveBit; 3 * 3 * 4],
-    magnitude_above_two: [AdaptiveBit; 3 * 3 * 4],
+    magnitude_above_one: [AdaptiveBit; 4 * 3 * 4],
+    magnitude_above_two: [AdaptiveBit; 4 * 3 * 4],
     /// (성분 밝기 · 색, 주파수 대역)
     magnitude_tail: [RiceTailState; 2 * 6],
 }
@@ -225,13 +225,13 @@ impl TransformModel {
             four_vectors: [even; 4],
             signed_zero: [even; 4],
             signed_length: [even; 64],
-            empty_block: [even; 6 * 4],
-            end_of_block: [even; 6 * 6 * 3 * 3],
-            run_is_zero: [even; 6 * 6 * 4],
-            run_category: [even; 3 * 6 * 4],
-            run_mantissa: [even; 3 * 10],
-            magnitude_above_one: [even; 3 * 3 * 4],
-            magnitude_above_two: [even; 3 * 3 * 4],
+            empty_block: [even; 8 * 4],
+            end_of_block: [even; 8 * 6 * 3 * 3],
+            run_is_zero: [even; 8 * 6 * 4],
+            run_category: [even; 4 * 6 * 4],
+            run_mantissa: [even; 4 * 10],
+            magnitude_above_one: [even; 4 * 3 * 4],
+            magnitude_above_two: [even; 4 * 3 * 4],
             magnitude_tail: [RiceTailState::START; 2 * 6],
         }
     }
@@ -327,7 +327,7 @@ fn code_magnitude_and_sign<C: BinaryCoder>(coder: &mut C, m: &mut TransformModel
 
 /// 계수 블록 하나(지그재그 순 수준값 `levels`). 반환 = (0 아닌 계수 수, 마지막 0 아닌 계수 자리 + 1).
 /// 부호기는 `levels` 를 읽기만 하고, 복호기는 0 으로 비워 둔 `levels` 에 읽은 계수만 적는다.
-/// kind: 0 밝기 8x8, 2 16x16. component: 0 밝기, 1 색. neighbours: 왼쪽 · 위 블록의 같은 주파수 크기(min 2) 합. coded_neighbours: 왼쪽이 부호화됐나 + 2 · 위가 부호화됐나.
+/// kind: 0 밝기 8x8, 1 밝기 4x4, 2 밝기 16x16, 3 색 16x16. component: 0 밝기, 1 색. neighbours: 왼쪽 · 위 블록의 같은 주파수 크기(min 2) 합. coded_neighbours: 왼쪽이 부호화됐나 + 2 · 위가 부호화됐나.
 /// to_zigzag8: 이 블록의 지그재그 위치 → 8x8 지그재그 위치.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn code_coefficient_block<C: BinaryCoder>(

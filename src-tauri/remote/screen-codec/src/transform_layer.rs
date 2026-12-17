@@ -1123,7 +1123,8 @@ impl TransformBandSyntax<'_> {
             let (parts, part_size, kind, to_zigzag8): (usize, usize, usize, &[u8]) = if split {
                 (4, 16, 1, &ZIGZAG4_TO_ZIGZAG8)
             } else if n == 16 {
-                (1, 256, 2, &ZIGZAG16_TO_ZIGZAG8)
+                // 색 16x16 은 밝기 16x16 과 문맥을 따로 쓴다 — 색 잔차는 낮은 주파수에 몰리고 블록이 더 자주 빈다
+                (1, 256, if plane == 0 { 2 } else { 3 }, &ZIGZAG16_TO_ZIGZAG8)
             } else {
                 (1, 64, 0, &IDENTITY8)
             };
@@ -1292,7 +1293,7 @@ mod tests {
 
     /// MB 문법이 4x4 나눔(블록마다) · 색 필터 고르기 · 수준값을 그대로 되돌려 준다 — 부호기와 복호기가 같은 함수를 돌므로 한쪽만 바뀐 실수를 잡는다.
     #[test]
-    fn macroblock_syntax_round_trips_split_blocks_and_the_chroma_filter_choice() {
+    fn macroblock_syntax_round_trips_split_blocks_weights_and_the_chroma_filter_choice() {
         use crate::binary_range_coder::{RangeDecoder, RangeEncoder};
         let mut seed = 5u32;
         let mut next = |m: u32| {
@@ -1304,6 +1305,9 @@ mod tests {
             let mut d = MacroblockData { mv: [next(9) as i32 - 4, next(9) as i32 - 4], t16: next(3) == 0, ..MacroblockData::default() };
             d.split4 = std::array::from_fn(|_| !d.t16 && next(2) == 1);
             d.sharp_chroma = has_fraction(&[d.mv]) && next(2) == 1;
+            // 밝기 보상 값도 그대로 돌아와야 한다 — 같은 값 · 다른 값 · 보상 없음이 섞이게
+            d.weighted = next(3) > 0;
+            (d.weight_scale, d.weight_offset) = if d.weighted && next(2) == 0 { (70, -12) } else if d.weighted { (40 + next(60) as i32, next(200) as i32 - 100) } else { (64, 0) };
             let (blocks, count) = transform_blocks(0, 0, d.t16);
             for (b, block) in blocks[..count].iter().enumerate() {
                 for v in d.levels[b][..block.5 * block.5].iter_mut() {
@@ -1334,6 +1338,7 @@ mod tests {
         code(&mut TransformLayer::new(64, 32).unwrap(), &mut |s, x, y, d, c| _ = s.code_macroblock(&mut decoder, x, y, d, c), &mut received);
         for (a, b) in sent.iter().zip(&received) {
             assert_eq!((a.mv, a.t16, a.sharp_chroma), (b.mv, b.t16, b.sharp_chroma));
+            assert_eq!((a.weighted, a.weight_scale, a.weight_offset), (b.weighted, b.weight_scale, b.weight_offset));
             let (blocks, count) = transform_blocks(0, 0, a.t16);
             for (k, block) in blocks[..count].iter().enumerate() {
                 if block.0 == 0 && block.5 == 8 {
