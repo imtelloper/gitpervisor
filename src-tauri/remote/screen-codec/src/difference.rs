@@ -44,7 +44,7 @@ use crate::exact_layer::{ContextOffset, ExactLayer, ExactTemporalContext};
 use crate::reconstruction_hash::ReconstructionHash;
 use crate::structure_layer::{
     block_class, block_op_context, BlockOp, ContextVector, StructureDecoder, StructureFrame, StructureGeometry, StructureModel, StructureReconstruction,
-    BLOCK_OP_CONTEXTS, HISTORY_AGES,
+    BLOCK_OP_CONTEXTS, HISTORY_AGES, SOURCE_PREVIOUS,
 };
 use crate::structure_search::{frequent_motion_vectors, BlockProposal, StructureSearch};
 use crate::transform_layer::{TransformLayer, TRANSFORM_STEP};
@@ -570,6 +570,19 @@ impl DifferenceEncoder {
             }
         }
         core.transform.set_motion_hints(&motion_hints);
+        // 변환층의 앞 장 참조는 바뀐 블록의 1/4 이상을 구조층이 앞 장(나이 ≥ 1)에서 움직여 복사했을 때만 켠다: 흐르는 차트는 1/3 화소씩
+        // 흘러 직전 화면에는 맞지 않고 몇 장 전 화면에 정수 화소로 맞는다(dashboard 는 장마다 바뀐 블록의 절반쯤). 지도 끌기는 앞 장 복사가
+        // 바뀐 블록의 1% 도 안 되는데 켜면 MB 마다 후보를 더 재고 참조 번호를 써서 +1.2% · 인코드 +15% 였다. 1/8 로 두었을 때 ui_anim 은
+        // 1/7 쯤인 장 15개에서 켜져 앞 장 참조를 고른 MB 가 모두 넷(그 벡터의 복사와 떨어진 곳)이었는데, 그 몇 MB 가 바꾼 복원이 뒤 장으로
+        // 번져 눈금 44 · 48 이 +1.6 · +1.3% 였다
+        let older_copies = copies().filter(|v| v.source == SOURCE_PREVIOUS && v.age > 0 && (v.dx, v.dy) != (0, 0)).count();
+        let changed_blocks = changed.iter().filter(|&&c| c).count();
+        let older: Vec<(u32, i32, i32)> = if older_copies > 0 && older_copies * 4 >= changed_blocks {
+            frequent_motion_vectors(copies(), |age| age > 0).iter().map(|v| (v.age, v.dx, v.dy)).collect()
+        } else {
+            Vec::new()
+        };
+        core.transform.set_older_motion_hints(&older);
         let frequent_vectors: Vec<ContextVector> = frequent_motion_vectors(copies(), |_| true).iter().map(|v| ContextVector { age: v.age, dx: v.dx, dy: v.dy }).collect();
         let transform = &mut self.transform;
         transform.clear();
@@ -608,7 +621,8 @@ impl DifferenceEncoder {
                     transform_bit_cost: lambda * transform_ratio,
                 }
             };
-            let (decided_transform, decided_exact) = core.transform.decide_frame(target, candidates, reset, quality, threads, &bundle_quote, transform);
+            let history = core.reconstruction.references();
+            let (decided_transform, decided_exact) = core.transform.decide_frame(target, candidates, reset, quality, threads, &bundle_quote, transform, history);
             estimated_transform = decided_transform;
             estimated_exact = Some(decided_exact + converted_exact.div_ceil(256));
         }
@@ -694,7 +708,9 @@ impl DifferenceEncoder {
             }
         }
         if !transform_bytes.is_empty() && estimated_transform > 0 {
-            core.transform_calibration.add(transform_bytes.len() as f64 * 8.0, estimated_transform as f64);
+            // 맨 앞 [앞 장 참조?] 바이트는 MB 추정에 없는 장마다의 고정 몫이다. 보정은 최근 장에 크게 기울어서(0.85) 변환 MB 한둘인 타자 장에서는
+            // 이 한 바이트가 비율을 몇 % 씩 올려 변환을 비싸게 본다 — 넣고 재니 split_editor 가 앞 장 참조 후보를 다 끈 채로도 +1.6% · −0.09dB 였다
+            core.transform_calibration.add((transform_bytes.len() - 1) as f64 * 8.0, estimated_transform as f64);
         }
         let sequence = core.sequence;
         core.sequence = core.sequence.wrapping_add(1);
@@ -910,7 +926,7 @@ impl DifferenceDecoder {
             return Err("exact bytes without exact blocks".into());
         }
         if has_transform {
-            core.transform.decode(transform_bytes, quality, &mut core.canvas, transform, coded)?;
+            core.transform.decode(transform_bytes, quality, &mut core.canvas, transform, coded, core.structure.reconstruction.references())?;
         }
         core.structure.reconstruction.finish(&mut core.canvas);
         let dirty = geometry.reference_dirty(&self.touched, coded, transform);

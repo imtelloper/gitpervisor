@@ -186,6 +186,8 @@ pub(crate) struct TransformModel {
     pub(crate) four_vectors: [AdaptiveBit; 4],
     /// 인터 MB 에 잔차가 있나(H.263 의 COD 다음 CBP 와 같은 정보)
     pub(crate) inter_residual: [AdaptiveBit; 4],
+    /// 참조 번호의 고정 이진 나무(깊이 2) 마디 — 문맥 = 왼쪽 MB 의 참조 번호(아니면 `TRANSFORM_REFERENCES_MAX`)
+    pub(crate) reference_index: [[AdaptiveBit; 3]; crate::transform_layer::TRANSFORM_REFERENCES_MAX + 1],
     /// 부호 있는 정수: 0 = 벡터 x, 1 = 벡터 y, 2 = 밝기 보상 배율, 3 = 밝기 보상 오프셋
     signed_zero: [AdaptiveBit; 4],
     signed_length: [AdaptiveBit; 64],
@@ -222,6 +224,7 @@ impl TransformModel {
             vector_from_list: [even; 4],
             vector_list_index: [[even; 3]; 5],
             inter_residual: [even; 4],
+            reference_index: [[even; 3]; crate::transform_layer::TRANSFORM_REFERENCES_MAX + 1],
             four_vectors: [even; 4],
             signed_zero: [even; 4],
             signed_length: [even; 64],
@@ -237,7 +240,7 @@ impl TransformModel {
     }
 
     /// 적응 비트 표 전부, 초기 표의 차례로(꼬리 길이 상태는 적응 비트가 아니라 빠진다).
-    pub(crate) fn tables_mut(&mut self) -> [&mut [AdaptiveBit]; 19] {
+    pub(crate) fn tables_mut(&mut self) -> [&mut [AdaptiveBit]; 20] {
         [
             &mut self.skip,
             &mut self.intra,
@@ -258,6 +261,7 @@ impl TransformModel {
             &mut self.run_mantissa,
             &mut self.magnitude_above_one,
             &mut self.magnitude_above_two,
+            self.reference_index.as_flattened_mut(),
         ]
     }
 }

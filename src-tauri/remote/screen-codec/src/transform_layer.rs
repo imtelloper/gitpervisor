@@ -15,7 +15,13 @@
 //! 8x8 배치에서는 밝기 8x8 블록마다 계수 앞에 [4x4 넷?] 한 비트(문맥 = 같은 MB 의 앞 블록이 나뉘었나)를 쓰고, 나뉘었으면 4x4 넷의
 //! 계수를 차례로 쓴다(크기 문맥은 8x8 의 같은 주파수 자리, `ZIGZAG4_TO_ZIGZAG8`).
 //!
-//! 변환층 바이트: [목록 수 u8][목록마다 x i16 LE, y i16 LE(1/4 화소)][띠 머리(`put_transform_band_header`)][띠마다 범위 부호].
+//! 앞 장 참조(H.263 부속 U(2000) · Wiegand · Zhang · Girod 1999 의 긴 기간 움직임 보상): 장 머리 [앞 장 참조?] 가 1 인 장은 인터 MB 마다
+//! [화면내?] 다음에 참조 번호 0..=3 을 쓴다(깊이 2 고정 이진 나무, 마디 문맥 = 왼쪽 MB 가 쓴 참조 번호 그대로). 참조 0 은 지금의 참조
+//! 평면, 참조 k(≥ 1)는 구조층이 들고 있는 나이 k 의 복원 화면(RGB)이다 — 변환층이 따로 앞 장 평면을 들거나 밀지 않는다. 참조 k 의 MB 는
+//! 정수 화소 벡터 하나만 쓴다(밝기 보상 · 칸 벡터 넷 플래그가 없고, 1/4 화소 몫이 있으면 손상이다). 예측 = 그 화면의 (x0 + dx, y0 + dy)
+//! 16x16 을 화면 안으로 잘라 읽어 YCbCr 로 바꾼 것. skip 은 늘 참조 0 의 0 벡터다. 두 참조를 섞지 않는다.
+//!
+//! 변환층 바이트: [앞 장 참조? u8 0 · 1][목록 수 u8][목록마다 x i16 LE, y i16 LE(1/4 화소)][띠 머리(`put_transform_band_header`)][띠마다 범위 부호].
 //! 띠는 모두 같은 확률 시작값에서 출발한다: 보통 장은 앞 장이 끝났을 때(화면 순서로 마지막 띠의 끝) 상태, 초기화 장은 코드에 박은
 //! 고정 초기 표(`transform_initial_probabilities.bin` — JPEG(1992) 부록 K 의 표준 표처럼 견본 장면 첫 장의 빈도로 만든 것).
 
@@ -57,6 +63,22 @@ pub(crate) const TRANSFORM_BAND_MIN_ESTIMATED_BYTES: u64 = 16 * 1024;
 const VECTOR_OUTSIDE_LIMIT: i32 = 32;
 /// 벡터 성분의 절대값 상한(1/4 화소) — 문법이 받는 값의 한계다. 화면 안을 가리키는지는 MB 마다 따로 본다.
 const VECTOR_COMPONENT_MAX: i32 = 1 << 14;
+/// 참조 번호의 수(참조 0 + 구조층의 나이 1..=3) — 번호가 깊이 2 의 이진 나무에 꼭 맞는다.
+pub(crate) const TRANSFORM_REFERENCES_MAX: usize = crate::structure_layer::HISTORY_AGES;
+
+/// 참조 k(≥ 1)의 예측: 구조층의 앞 장 화면 `rgb` 에서 (x, y) 를 왼쪽 위로 하는 16x16 을 화면 안으로 잘라 읽는다(가장자리 화소 반복).
+pub(crate) fn load_history_macroblock(rgb: &[u32], w: i32, h: i32, x: i32, y: i32, out: &mut MacroblockPixels) {
+    let [luma, cb, cr] = &mut out.planes;
+    let inside = x >= 0 && x + 16 <= w;
+    for (((row, luma), cb), cr) in (0..16).zip(luma.chunks_exact_mut(16)).zip(cb.chunks_exact_mut(16)).zip(cr.chunks_exact_mut(16)) {
+        let sy = (y + row).clamp(0, h - 1) as usize;
+        let line = &rgb[sy * w as usize..(sy + 1) * w as usize];
+        let pixels: [u32; 16] = if inside { line[x as usize..x as usize + 16].try_into().expect("16 pixels") } else { std::array::from_fn(|k| line[(x + k as i32).clamp(0, w - 1) as usize]) };
+        let planes = [luma, cb, cr].map(|p| <&mut [i16; 16]>::try_from(p).expect("16 samples"));
+        rgb_row_to_ycbcr(&pixels, planes);
+    }
+}
+
 /// 장 벡터 목록의 최대 길이 — 번호가 깊이 2 의 이진 나무에 들어가는 수다.
 pub(crate) const FRAME_VECTORS_MAX: usize = 4;
 
@@ -146,6 +168,8 @@ pub(crate) struct MacroblockData {
     pub(crate) four_vectors: Option<[[i32; 2]; 4]>,
     /// 색 예측을 8탭으로(벡터에 부화소 몫이 있을 때만 문법에 있다)
     pub(crate) sharp_chroma: bool,
+    /// 인터 예측의 참조 번호(0 = 참조 평면, k = 구조층의 나이 k 화면)
+    pub(crate) reference: usize,
     /// 밝기 8x8 배치의 블록마다 4x4 넷으로 나눴나(인터만). 나눈 블록의 수준값은 4x4 넷의 지그재그 16칸씩을 차례로 잇는다
     pub(crate) split4: [bool; 4],
     pub(crate) levels: [[i32; 256]; 6],
@@ -165,6 +189,7 @@ impl Default for MacroblockData {
             mv: [0; 2],
             four_vectors: None,
             sharp_chroma: false,
+            reference: 0,
             split4: [false; 4],
             levels: [[0; 256]; 6],
             level_end: [0; 6],
@@ -228,6 +253,8 @@ pub(crate) struct MacroblockInfo {
     pub(crate) residual: bool,
     /// 칸마다 벡터 넷을 썼다
     pub(crate) four_vectors: bool,
+    /// 인터 MB 의 참조 번호(skip · 화면내는 None)
+    pub(crate) reference: Option<u8>,
 }
 
 pub(crate) struct TransformLayer {
@@ -244,7 +271,10 @@ pub(crate) struct TransformLayer {
     pub(crate) mb_info: Vec<MacroblockInfo>,
     /// 8x8 밝기 격자마다 벡터
     pub(crate) vectors: Vec<[i32; 2]>,
+    /// 참조 0
     pub(crate) reference: [Plane; 3],
+    /// 이번 장의 [앞 장 참조?] — 부호기가 정해 장 머리에 쓰고, 복호기는 읽는다
+    pub(crate) older_references_in_frame: bool,
     pub(crate) current: [Plane; 3],
     /// MB 마다 "참조 평면이 캔버스보다 낡았다"
     pub(crate) stale: Vec<bool>,
@@ -456,6 +486,7 @@ impl TransformLayer {
             mb_info: try_filled_vec(mbs, MacroblockInfo::default(), "transform macroblock info")?,
             vectors: try_filled_vec((pw / 8 * ph / 8) as usize, [0; 2], "transform vectors")?,
             reference: [Plane::new(pw, ph)?, Plane::new(pw, ph)?, Plane::new(pw, ph)?],
+            older_references_in_frame: false,
             current: [Plane::new(pw, ph)?, Plane::new(pw, ph)?, Plane::new(pw, ph)?],
             stale: try_filled_vec(mbs, false, "transform stale flags")?,
             stamp: 0,
@@ -527,6 +558,11 @@ impl TransformLayer {
             }
         }
         self.stale.fill(false);
+    }
+
+    /// 이번 장에 쓸 수 있는 참조 번호의 수.
+    pub(crate) fn references_available(&self) -> usize {
+        if self.older_references_in_frame { TRANSFORM_REFERENCES_MAX } else { 1 }
     }
 
     /// 변환 MB 의 참조 평면(YCbCr)을 캔버스(RGB)로 — MB 줄마다 나눠 한다. MB 안에서 `coded_blocks`(8x8, 행 우선)인 블록만 쓴다:
@@ -608,7 +644,9 @@ impl TransformLayer {
     }
 
     /// 변환 MB(`mask`)를 풀어 캔버스의 부호화 블록(`coded_blocks`)에 쓴다. 바이트 = 띠 머리 + 띠마다의 범위 부호(`take_transform_band_header`).
-    pub(crate) fn decode(&mut self, bytes: &[u8], q: u8, canvas: &mut [u32], mask: &[bool], coded_blocks: &[bool]) -> Result<(), String> {
+    /// `history` = 구조층의 복원 화면(나이 0..), 이 장을 그리기 전 것(`StructureReconstruction::references`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode(&mut self, bytes: &[u8], q: u8, canvas: &mut [u32], mask: &[bool], coded_blocks: &[bool], history: [&[u32]; TRANSFORM_REFERENCES_MAX]) -> Result<(), String> {
         if q > TRANSFORM_Q_MAX {
             return Err(format!("transform: q {q} out of range"));
         }
@@ -616,17 +654,25 @@ impl TransformLayer {
         if mask.len() != (self.mbs_wide * self.mbs_high) as usize || canvas.len() != (self.width * self.height) as usize || coded_blocks.len() != blocks {
             return Err("transform: size".into());
         }
+        self.older_references_in_frame = match bytes.first() {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err("transform: older-references flag".into()),
+        };
+        let bytes = &bytes[1..];
         let (frame_vectors, list_bytes) = take_frame_vector_list(bytes)?;
+        let references = self.references_available();
         self.frame_vectors = frame_vectors;
         let (bands, parts) = take_transform_band_header(&bytes[list_bytes..], self.mbs_high)?;
         self.begin_frame(q);
         let frame_start_model = self.model;
         let (mbs_wide, stamp, step) = (self.mbs_wide, self.stamp, self.step);
+        let (width, height, padded_width, padded_height) = (self.width, self.height, self.padded_width, self.padded_height);
         let (mut prediction, mut out) = (EMPTY_MACROBLOCK, EMPTY_MACROBLOCK);
         let mut d = MacroblockData::default();
         let mut corrupt = false;
         for (band, part) in bands.iter().zip(parts) {
-            let mut syntax = band_syntaxes(&mut self.mb_info, &mut self.vectors, &mut self.grids, mbs_wide, stamp, std::slice::from_ref(band), &frame_start_model, frame_vectors)
+            let mut syntax = band_syntaxes(&mut self.mb_info, &mut self.vectors, &mut self.grids, mbs_wide, stamp, std::slice::from_ref(band), &frame_start_model, frame_vectors, references)
                 .pop()
                 .expect("one band");
             let mut decoder = RangeDecoder::new(part);
@@ -639,7 +685,16 @@ impl TransformLayer {
                     if corrupt {
                         return Err(format!("transform: corrupt macroblock ({mbx},{mby})"));
                     }
-                    if !d.intra && !predict_macroblock(&self.reference, self.padded_width, self.padded_height, mbx, mby, &d, &mut prediction) {
+                    let predicted = d.intra
+                        || if d.reference == 0 {
+                            predict_macroblock(&self.reference, padded_width, padded_height, mbx, mby, &d, &mut prediction)
+                        } else {
+                            vector_in_range(padded_width, padded_height, mbx * 16, mby * 16, 16, d.mv) && {
+                                load_history_macroblock(history[d.reference], width, height, mbx * 16 + (d.mv[0] >> 2), mby * 16 + (d.mv[1] >> 2), &mut prediction);
+                                true
+                            }
+                        };
+                    if !predicted {
                         return Err(format!("transform: vector out of range at macroblock ({mbx},{mby})"));
                     }
                     let frame = DecodedFrameNeighbours { current: &self.current, mask, mbs_wide };
@@ -878,6 +933,8 @@ pub(crate) fn transform_blocks(mbx: i32, mby: i32, t16: bool) -> ([TransformBloc
 pub(crate) struct TransformBandSyntax<'a> {
     pub(crate) model: TransformModel,
     frame_vectors: FrameVectorList,
+    /// 이 장에서 쓸 수 있는 참조 수
+    references: usize,
     first_mb_row: i32,
     mbs_wide: i32,
     stamp: u32,
@@ -912,6 +969,7 @@ pub(crate) fn band_syntaxes<'a>(
     bands: &[Range<i32>],
     model: &TransformModel,
     frame_vectors: FrameVectorList,
+    references: usize,
 ) -> Vec<TransformBandSyntax<'a>> {
     let (row, block_row) = (mbs_wide as usize, mbs_wide as usize * 4);
     let mut infos = split_into_bands(mb_info, row, bands).into_iter();
@@ -926,6 +984,7 @@ pub(crate) fn band_syntaxes<'a>(
             TransformBandSyntax {
                 model: *model,
                 frame_vectors,
+                references,
                 first_mb_row: band.start,
                 mbs_wide,
                 stamp,
@@ -1043,6 +1102,10 @@ impl TransformBandSyntax<'_> {
             .and_then(|e| e.list_index);
         let residual_neighbours = neighbour_pair(|e| e.residual);
         let split_neighbours = neighbour_pair(|e| e.four_vectors);
+        let left_reference = (mbx > 0)
+            .then(|| self.mb_info[((mby - self.first_mb_row) * self.mbs_wide + mbx - 1) as usize])
+            .filter(|e| e.stamp == stamp)
+            .and_then(|e| e.reference);
         let m = &mut self.model;
         d.skip = coder.code_adaptive(&mut m.skip[skips], d.skip);
         d.intra = !d.skip && coder.code_adaptive(&mut m.intra[intras], d.intra);
@@ -1051,6 +1114,7 @@ impl TransformBandSyntax<'_> {
         let mut list_index = None;
         let mut residual = !d.skip;
         if d.skip || d.intra {
+            d.reference = 0;
             d.mv = [0; 2];
             d.four_vectors = None;
             d.sharp_chroma = false;
@@ -1061,7 +1125,20 @@ impl TransformBandSyntax<'_> {
                 self.vectors[i] = [0, 0];
             }
         } else {
-            d.weighted = coder.code_adaptive(&mut self.model.weighted_prediction, d.weighted);
+            // 참조 번호: 고정 길이 이진 나무(장 벡터 목록 번호와 같은 꼴), 마디 문맥 = 왼쪽 MB 의 참조 번호
+            let nodes = &mut self.model.reference_index[left_reference.map_or(TRANSFORM_REFERENCES_MAX, |r| r as usize)];
+            let wanted = d.reference;
+            d.reference = if self.references > 1 {
+                let high = coder.code_adaptive(&mut nodes[0], wanted >> 1 == 1) as usize;
+                high * 2 + coder.code_adaptive(&mut nodes[1 + high], wanted & 1 == 1) as usize
+            } else {
+                0
+            };
+            if d.reference >= self.references {
+                *corrupt = true;
+                d.reference = 0;
+            }
+            d.weighted = d.reference == 0 && coder.code_adaptive(&mut self.model.weighted_prediction, d.weighted);
             if d.weighted {
                 d.weight_scale = 64 + code_signed(coder, &mut self.model, 2, d.weight_scale - 64, corrupt);
                 d.weight_offset = code_signed(coder, &mut self.model, 3, d.weight_offset, corrupt);
@@ -1072,7 +1149,7 @@ impl TransformBandSyntax<'_> {
                 d.weight_scale = 64;
                 d.weight_offset = 0;
             }
-            let split = coder.code_adaptive(&mut self.model.four_vectors[split_neighbours], d.four_vectors.is_some());
+            let split = d.reference == 0 && coder.code_adaptive(&mut self.model.four_vectors[split_neighbours], d.four_vectors.is_some());
             if split {
                 // 칸 차례로 쓰고 곧바로 격자에 적는다 — 뒤 칸의 예측이 앞 칸을 읽는다
                 let mut vectors = d.four_vectors.unwrap_or_default();
@@ -1089,6 +1166,10 @@ impl TransformBandSyntax<'_> {
             } else {
                 d.four_vectors = None;
                 list_index = self.code_vector(coder, self.predicted_vector(gx, gy), listed_neighbours, left_index, &mut d.mv, corrupt);
+                // 앞 장 화면은 정수 화소로만 읽는다
+                if d.reference > 0 && (d.mv[0] & 3 != 0 || d.mv[1] & 3 != 0) {
+                    *corrupt = true;
+                }
                 for i in quadrants {
                     self.vectors[i] = d.mv;
                     self.block_stamp[0][i] = stamp;
@@ -1106,7 +1187,16 @@ impl TransformBandSyntax<'_> {
         let intra = d.intra as usize;
         // 잔차 없는 인터 MB 는 16x16 배치로 둔다 — 빈 블록 셋이라 복원은 예측 그대로다
         d.t16 = !d.skip && (!residual || coder.code_adaptive(&mut self.model.t16[intra], d.t16));
-        self.mb_info[((mby - self.first_mb_row) * self.mbs_wide + mbx) as usize] = MacroblockInfo { stamp, skip: d.skip, intra: d.intra, t16: d.t16, list_index, residual, four_vectors: d.four_vectors.is_some() };
+        self.mb_info[((mby - self.first_mb_row) * self.mbs_wide + mbx) as usize] = MacroblockInfo {
+            stamp,
+            skip: d.skip,
+            intra: d.intra,
+            t16: d.t16,
+            list_index,
+            residual,
+            four_vectors: d.four_vectors.is_some(),
+            reference: (!d.skip && !d.intra).then_some(d.reference as u8),
+        };
         let (blocks, count) = transform_blocks(mbx, mby, d.t16);
         let may_split = residual && !d.intra && !d.t16;
         for (b, &(plane, _, _, bx, by, n)) in blocks[..count].iter().enumerate() {
@@ -1234,6 +1324,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_macroblocks_are_read_inside_the_picture_even_far_outside() {
+        let (w, h) = (20, 18);
+        let rgb: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(2654435761) >> 8)).collect();
+        let (mut inside, mut clamped) = (EMPTY_MACROBLOCK, EMPTY_MACROBLOCK);
+        load_history_macroblock(&rgb, w, h, 2, 1, &mut inside);
+        let mut direct = EMPTY_MACROBLOCK;
+        let window: Vec<u32> = (0..256).map(|k| rgb[((1 + k / 16) * w + 2 + k % 16) as usize]).collect();
+        load_macroblock_pixels(&window, 16, 16, 0, 0, &mut direct);
+        assert!(inside.planes == direct.planes, "a block inside the picture is the plain conversion");
+        // 손상된 벡터가 화면 밖 멀리를 가리켜도 가장자리 화소를 되풀이할 뿐 화면 밖을 읽지 않는다
+        for (x, y) in [(-1000, -1000), (1000, 5), (5, 1000), (w - 3, h - 2)] {
+            load_history_macroblock(&rgb, w, h, x, y, &mut clamped);
+        }
+        load_history_macroblock(&rgb, w, h, -1000, -1000, &mut clamped);
+        let mut corner = EMPTY_MACROBLOCK;
+        load_macroblock_pixels(&vec![rgb[0]; 256], 16, 16, 0, 0, &mut corner);
+        assert!(clamped.planes == corner.planes, "far outside reads the nearest corner");
+    }
+
+    #[test]
     fn the_frame_vector_list_round_trips_and_refuses_damage() {
         let list = FrameVectorList::from_vectors([[-37, -17], [0, 0], [-37, -17], [VECTOR_COMPONENT_MAX, -VECTOR_COMPONENT_MAX], [5, 6], [7, 8]]);
         assert_eq!(list.as_slice(), &[[-37, -17], [0, 0], [VECTOR_COMPONENT_MAX, -VECTOR_COMPONENT_MAX], [5, 6]], "repeats dropped, at most four");
@@ -1293,7 +1403,7 @@ mod tests {
 
     /// MB 문법이 4x4 나눔(블록마다) · 색 필터 고르기 · 수준값을 그대로 되돌려 준다 — 부호기와 복호기가 같은 함수를 돌므로 한쪽만 바뀐 실수를 잡는다.
     #[test]
-    fn macroblock_syntax_round_trips_split_blocks_weights_and_the_chroma_filter_choice() {
+    fn macroblock_syntax_round_trips_split_blocks_weights_references_and_the_chroma_filter_choice() {
         use crate::binary_range_coder::{RangeDecoder, RangeEncoder};
         let mut seed = 5u32;
         let mut next = |m: u32| {
@@ -1308,6 +1418,11 @@ mod tests {
             // 밝기 보상 값도 그대로 돌아와야 한다 — 같은 값 · 다른 값 · 보상 없음이 섞이게
             d.weighted = next(3) > 0;
             (d.weight_scale, d.weight_offset) = if d.weighted && next(2) == 0 { (70, -12) } else if d.weighted { (40 + next(60) as i32, next(200) as i32 - 100) } else { (64, 0) };
+            // 앞 장 참조 MB 는 정수 화소 벡터 하나뿐이다(밝기 보상 · 8탭 색 플래그가 없다)
+            d.reference = next(TRANSFORM_REFERENCES_MAX as u32) as usize;
+            if d.reference > 0 {
+                (d.mv, d.sharp_chroma, d.weighted, d.weight_scale, d.weight_offset) = ([d.mv[0] * 4, d.mv[1] * 4], false, false, 64, 0);
+            }
             let (blocks, count) = transform_blocks(0, 0, d.t16);
             for (b, block) in blocks[..count].iter().enumerate() {
                 for v in d.levels[b][..block.5 * block.5].iter_mut() {
@@ -1323,7 +1438,7 @@ mod tests {
         let code = |layer: &mut TransformLayer, coder: &mut dyn FnMut(&mut TransformBandSyntax, i32, i32, &mut MacroblockData, &mut bool), macroblocks: &mut [MacroblockData]| {
             layer.stamp += 1;
             let (mbs_wide, stamp, model) = (layer.mbs_wide, layer.stamp, layer.model);
-            let mut syntax = band_syntaxes(&mut layer.mb_info, &mut layer.vectors, &mut layer.grids, mbs_wide, stamp, &[0..layer.mbs_high], &model, FrameVectorList::default()).pop().unwrap();
+            let mut syntax = band_syntaxes(&mut layer.mb_info, &mut layer.vectors, &mut layer.grids, mbs_wide, stamp, &[0..layer.mbs_high], &model, FrameVectorList::default(), TRANSFORM_REFERENCES_MAX).pop().unwrap();
             let mut corrupt = false;
             for (i, d) in macroblocks.iter_mut().enumerate() {
                 coder(&mut syntax, i as i32 % 4, i as i32 / 4, d, &mut corrupt);
@@ -1337,7 +1452,7 @@ mod tests {
         let mut received = vec![MacroblockData::default(); sent.len()];
         code(&mut TransformLayer::new(64, 32).unwrap(), &mut |s, x, y, d, c| _ = s.code_macroblock(&mut decoder, x, y, d, c), &mut received);
         for (a, b) in sent.iter().zip(&received) {
-            assert_eq!((a.mv, a.t16, a.sharp_chroma), (b.mv, b.t16, b.sharp_chroma));
+            assert_eq!((a.mv, a.t16, a.sharp_chroma, a.reference), (b.mv, b.t16, b.sharp_chroma, b.reference));
             assert_eq!((a.weighted, a.weight_scale, a.weight_offset), (b.weighted, b.weight_scale, b.weight_offset));
             let (blocks, count) = transform_blocks(0, 0, a.t16);
             for (k, block) in blocks[..count].iter().enumerate() {

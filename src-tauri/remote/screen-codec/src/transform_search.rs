@@ -8,6 +8,8 @@
 //! 띠는 장의 내용(후보 MB)으로만 정하고 두 단계 모두 이웃이 정해진 뒤에만 읽으므로 스레드 수와 무관하게 같은 비트열이 나온다.
 //!
 //! 결정은 실시간용이다: 조기 skip → 후보 벡터 + 다이아몬드 → 반 · 1/4 화소(쌍선형 근사 SAD) → 계수 영역 추정(데드존 양자화 + 표 비트).
+//! 앞 장 참조(구조층의 나이 k 화면)는 찾지 않는다: 구조층 묶음 결정이 이 장에 앞 장 복사로 많이 쓴 (나이, 벡터)(`older_hints`, 많아야
+//! 넷)만 MB 마다 시험한다. 그런 것이 없는 장은 장 머리 [앞 장 참조?] 를 0 으로 쓰고 지금과 같은 길로 간다.
 //! 장 벡터 목록은 파면 전에 정한다 — 후보 MB 일부(넷 중 하나는 1/4 크기 성긴 탐색을 더해)에서 같은 탐색을 해 많이 나온 벡터.
 //! 벡터 · [목록에서?] · 목록 번호 · [잔차 있음?] 의 비트는 장 시작 확률로 센다(`InterMacroblockPricing`).
 //! 후보마다 밝기 비용을 먼저 재고, 색 비용은 0 이상이라 "밝기 비용 ≥ 지금 최선"인 후보는 색을 재지 않고 버린다(비용 하한).
@@ -27,7 +29,7 @@ const TRANSFORM_LAMBDA_SCALE: f32 = 0.136;
 const EARLY_SKIP_SCALE: i64 = 6;
 /// 한 MB 에서 견주는 인터 후보의 최대 수: 찾은 벡터 · 예측 벡터 · 장 벡터 목록에서 가장 싼 것 · 칸마다 벡터 넷, 그리고 벡터 셋
 /// (찾은 · 0 · 예측)에 밝기 보상을 붙인 것.
-const INTER_CANDIDATES_MAX: usize = 7;
+const INTER_CANDIDATES_MAX: usize = 7 + MOTION_HINTS_PER_FRAME;
 /// 그중 변환 · 양자화까지 해서 진짜 J 로 견주는 수(SATD 줄의 앞에서부터).
 const INTER_CANDIDATES_MEASURED: usize = 3;
 /// 진짜 J 로 잴 후보의 근사 비용(SATD + √λ · 벡터 비트) 상한: 줄의 첫 후보의 이 배수까지(JM 2003 의 SATD 비용). 1.2 는 창 끌기가
@@ -63,6 +65,7 @@ struct MacroblockPick {
     mv: [i32; 2],
     four_vectors: Option<[[i32; 2]; 4]>,
     sharp_chroma: bool,
+    reference: usize,
 }
 
 impl MacroblockPick {
@@ -101,6 +104,8 @@ pub(crate) struct TransformSearchState {
     /// 직전 장의 그 벡터 — 이번 장 벡터와 함께 출발점에 넣는다. 이번 장 것만 넣으면 움직임이 멎는 장(대시보드 갱신)에서 직전 장 벡터로
     /// 찾던 MB 가 다른 국소 최적에 빠져 크기가 늘고 PSNR 이 떨어졌다(실측 dashboard q40 +1.7% · −1.3dB)
     previous_frame_hints: Vec<[i32; 2]>,
+    /// 구조층이 이번 장에 앞 장(나이 ≥ 1) 복사로 가장 많이 쓴 (나이, 벡터 1/4 화소)
+    older_hints: Vec<(usize, [i32; 2])>,
 }
 
 const MOTION_HINTS_PER_FRAME: usize = 4;
@@ -116,11 +121,13 @@ struct InterMacroblockPricing {
     index: [f32; FRAME_VECTORS_MAX],
     /// [잔차 있음?] 이 0 · 1 일 때
     residual: [f32; 2],
+    /// 참조 번호마다
+    reference: [f32; TRANSFORM_REFERENCES_MAX],
 }
 
 impl InterMacroblockPricing {
     fn without_list(predicted: [i32; 2]) -> InterMacroblockPricing {
-        InterMacroblockPricing { list: FrameVectorList::default(), predicted, from_list: [0.0; 2], index: [0.0; FRAME_VECTORS_MAX], residual: [1.0, 0.0] }
+        InterMacroblockPricing { list: FrameVectorList::default(), predicted, from_list: [0.0; 2], index: [0.0; FRAME_VECTORS_MAX], residual: [1.0, 0.0], reference: [0.0; TRANSFORM_REFERENCES_MAX] }
     }
 
     fn bits(&self, mv: [i32; 2]) -> f32 {
@@ -253,6 +260,7 @@ fn apply_weight_to_plane(plane: &mut MacroblockPlane, luma: bool, scale: i32, of
 #[derive(Clone, Copy)]
 struct InterProposal {
     mv: [i32; 2],
+    reference: usize,
     weight: Option<(i32, i32)>,
     four_vectors: Option<[[i32; 2]; 4]>,
     vector_cost: f32,
@@ -273,6 +281,7 @@ fn inter_vector_cost(pricing: &InterMacroblockPricing, mv: [i32; 2], weight: Opt
 #[derive(Clone, Copy)]
 struct InterCandidate {
     mv: [i32; 2],
+    reference: usize,
     four_vectors: Option<[[i32; 2]; 4]>,
     sharp_chroma: bool,
     weighted: bool,
@@ -376,6 +385,8 @@ struct FrameDecision<'a> {
     band_top: &'a [i32],
     /// 초기화 장: 참조 평면이 빈 평면이라 움직임 후보를 만들지 않는다(MPEG-1 1993 의 I 장 — 장의 종류로 정한다)
     intra_only: bool,
+    /// 구조층의 복원 화면(나이 0..) — 참조 k 의 예측을 읽는다
+    history: [&'a [u32]; TRANSFORM_REFERENCES_MAX],
     step: i32,
     lambda: f32,
     inter: DeadzoneQuantizer,
@@ -384,6 +395,12 @@ struct FrameDecision<'a> {
 
 impl TransformLayer {
     /// 구조층의 많이 쓴 복사 벡터(정수 화소, 직전 화면에서 블록 자리 + (dx, dy) — 이 층의 벡터와 같은 방향).
+    /// 구조층이 앞 장(나이 1..) 복사에 많이 쓴 (나이, 정수 화소 벡터).
+    pub(crate) fn set_older_motion_hints(&mut self, vectors: &[(u32, i32, i32)]) {
+        let ages = 1..TRANSFORM_REFERENCES_MAX as u32;
+        self.search.older_hints = vectors.iter().filter(|v| ages.contains(&v.0)).take(MOTION_HINTS_PER_FRAME).map(|&(age, dx, dy)| (age as usize, [dx.saturating_mul(4), dy.saturating_mul(4)])).collect();
+    }
+
     pub(crate) fn set_motion_hints(&mut self, vectors: &[(i32, i32)]) {
         let current: Vec<[i32; 2]> = vectors.iter().take(MOTION_HINTS_PER_FRAME).map(|&(dx, dy)| [dx.saturating_mul(4), dy.saturating_mul(4)]).collect();
         let mut hints = current.clone();
@@ -414,7 +431,9 @@ impl TransformLayer {
         threads: &EncoderThreads,
         bundle_quote: &(dyn Fn(usize, usize, f64) -> BundleQuote + Sync),
         transform: &mut [bool],
+        history: [&[u32]; TRANSFORM_REFERENCES_MAX],
     ) -> (u64, u64) {
+        self.older_references_in_frame = !intra_only && !self.search.older_hints.is_empty();
         let mbs = (self.mbs_wide * self.mbs_high) as usize;
         let mut decided = std::mem::take(&mut self.search.decided);
         decided.resize_with(mbs, OnceLock::new);
@@ -438,6 +457,7 @@ impl TransformLayer {
             decided: &decided,
             band_top: &band_top,
             intra_only,
+            history,
             step,
             lambda: transform_lambda(q),
             inter: DeadzoneQuantizer::new(step, false),
@@ -487,9 +507,9 @@ impl TransformLayer {
         self.begin_frame(q);
         let decided = std::mem::take(&mut self.search.decided);
         let bands = std::mem::take(&mut self.search.bands);
-        let (mbs_wide, stamp) = (self.mbs_wide, self.stamp);
+        let (mbs_wide, stamp, references) = (self.mbs_wide, self.stamp, self.references_available());
         let syntaxes: Vec<Mutex<TransformBandSyntax>> =
-            band_syntaxes(&mut self.mb_info, &mut self.vectors, &mut self.grids, mbs_wide, stamp, &bands, &self.model, self.frame_vectors).into_iter().map(Mutex::new).collect();
+            band_syntaxes(&mut self.mb_info, &mut self.vectors, &mut self.grids, mbs_wide, stamp, &bands, &self.model, self.frame_vectors, references).into_iter().map(Mutex::new).collect();
         let parts: Vec<Mutex<Vec<u8>>> = bands.iter().map(|_| Mutex::new(Vec::new())).collect();
         let decided_transform = |mb: usize| decided.get(mb).and_then(|slot| slot.get()).filter(|m| m.transform).expect("decide_frame chose this macroblock for the transform layer");
         threads.run(bands.len(), &|band| {
@@ -513,6 +533,7 @@ impl TransformLayer {
         self.model = syntaxes.pop().expect("at least one band").model;
         drop(syntaxes);
         let parts: Vec<Vec<u8>> = parts.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+        out.push(self.older_references_in_frame as u8);
         put_frame_vector_list(out, &self.frame_vectors);
         put_transform_band_header(out, &bands, &parts);
         for part in &parts {
@@ -556,7 +577,7 @@ fn code_decided_macroblock<C: BinaryCoder>(syntax: &mut TransformBandSyntax, enc
     let p = &m.pick;
     (d.skip, d.intra, d.t16, d.weighted, d.weight_scale, d.weight_offset, d.mv, d.four_vectors) =
         (p.skip, p.intra, p.t16, p.weighted, p.weight_scale, p.weight_offset, p.mv, p.four_vectors);
-    (d.sharp_chroma, d.split4) = (p.sharp_chroma, p.split4);
+    (d.sharp_chroma, d.split4, d.reference) = (p.sharp_chroma, p.split4, p.reference);
     let (blocks, count) = transform_blocks(mbx, mby, p.t16);
     for (b, block) in blocks[..count].iter().enumerate() {
         let n = block.5;
@@ -574,7 +595,8 @@ pub(crate) fn count_initial_transform_events(layer: &mut TransformLayer, mask: &
     let model = crate::transform_coefficients::TransformModel::untrained();
     let (mbs_wide, mbs_high, stamp, frame_vectors) = (layer.mbs_wide, layer.mbs_high, layer.stamp, layer.frame_vectors);
     let decided = std::mem::take(&mut layer.search.decided);
-    let mut syntax = band_syntaxes(&mut layer.mb_info, &mut layer.vectors, &mut layer.grids, mbs_wide, stamp, std::slice::from_ref(&(0..mbs_high)), &model, frame_vectors).pop().expect("one band");
+    let references = layer.references_available();
+    let mut syntax = band_syntaxes(&mut layer.mb_info, &mut layer.vectors, &mut layer.grids, mbs_wide, stamp, std::slice::from_ref(&(0..mbs_high)), &model, frame_vectors, references).pop().expect("one band");
     let mut encoder = crate::initial_probability_table::training::CountingEncoder::new();
     let (mut d, mut corrupt) = (MacroblockData::default(), false);
     for (mb, _) in mask.iter().enumerate().filter(|(_, &m)| m) {
@@ -639,8 +661,16 @@ impl FrameDecision<'_> {
         };
         let residual_flag = &model.inter_residual[has_residual(mbx - 1, mby) as usize + 2 * has_residual(mbx, mby - 1) as usize];
         let residual = [adaptive_bit_cost(residual_flag, false), adaptive_bit_cost(residual_flag, true)];
+        // 참조 번호: 문법(`TransformBandSyntax::code_macroblock`)과 같은 나무 · 문맥(왼쪽 MB 의 참조 번호)
+        let references = self.layer.references_available();
+        let left_reference = self.transform_neighbour(mbx - 1, mby).filter(|d| !d.pick.skip && !d.pick.intra).map_or(TRANSFORM_REFERENCES_MAX, |d| d.pick.reference);
+        let nodes = &model.reference_index[left_reference];
+        let mut reference = [0.0; TRANSFORM_REFERENCES_MAX];
+        for (k, bits) in reference.iter_mut().enumerate().take(references) {
+            *bits = if references > 1 { adaptive_bit_cost(&nodes[0], k >> 1 == 1) + adaptive_bit_cost(&nodes[1 + (k >> 1)], k & 1 == 1) } else { 0.0 };
+        }
         if list.as_slice().is_empty() {
-            return InterMacroblockPricing { residual, ..InterMacroblockPricing::without_list(predicted) };
+            return InterMacroblockPricing { residual, reference, ..InterMacroblockPricing::without_list(predicted) };
         }
         let list_index = |x: i32, y: i32| -> Option<usize> {
             (y >= top)
@@ -661,7 +691,7 @@ impl FrameDecision<'_> {
                 _ => adaptive_bit_cost(&nodes[0], i >> 1 == 1) + adaptive_bit_cost(&nodes[1 + (i >> 1)], i & 1 == 1),
             };
         }
-        InterMacroblockPricing { list, predicted, from_list: [adaptive_bit_cost(flag, false), adaptive_bit_cost(flag, true)], index, residual }
+        InterMacroblockPricing { list, predicted, from_list: [adaptive_bit_cost(flag, false), adaptive_bit_cost(flag, true)], index, residual, reference }
     }
 
     /// 칸마다 벡터 넷: 후보 벡터(찾은 · 예측 · 0 · 목록 · 구조층 힌트 · 직전 장 이 칸 벡터)마다 쌍선형 예측의 칸별 SAD 를 재서
@@ -895,6 +925,7 @@ impl FrameDecision<'_> {
                     mv: c.mv,
                     four_vectors: c.four_vectors,
                     sharp_chroma: c.sharp_chroma,
+                    reference: c.reference,
                     ..MacroblockPick::default()
                 };
                 self.reconstruct_inter(mbx, mby, c, layout, out);
@@ -930,17 +961,18 @@ impl FrameDecision<'_> {
         let mut proposals = [None::<InterProposal>; INTER_CANDIDATES_MAX];
         let mut proposed = 0;
         let mut inter_sad = sad16;
-        let mut propose = |mv: [i32; 2], weight: Option<(i32, i32)>, four_vectors: Option<[[i32; 2]; 4]>, luma: MacroblockPlane| {
-            let vector_cost = match four_vectors {
-                Some(vectors) => 1.0 + four_vector_bits(&pricing, &vectors) + 1.0,
-                None => inter_vector_cost(&pricing, mv, weight),
-            };
+        let mut propose = |mv: [i32; 2], weight: Option<(i32, i32)>, four_vectors: Option<[[i32; 2]; 4]>, luma: MacroblockPlane, reference: usize| {
+            let vector_cost = pricing.reference[reference]
+                + match four_vectors {
+                    Some(vectors) => 1.0 + four_vector_bits(&pricing, &vectors) + 1.0,
+                    None => inter_vector_cost(&pricing, mv, weight),
+                };
             let mut weighted = luma;
             if let Some((scale, offset)) = weight {
                 apply_weight_to_plane(&mut weighted, true, scale, offset);
             }
             let rank = sum_of_absolute_transformed_differences(&source.planes[0], &weighted) as f32 + lambda_sad * vector_cost;
-            proposals[proposed] = Some(InterProposal { mv, weight, four_vectors, vector_cost, luma, rank });
+            proposals[proposed] = Some(InterProposal { mv, reference, weight, four_vectors, vector_cost, luma, rank });
             proposed += 1;
         };
         // 밝기 예측(8탭)은 벡터마다 한 번 — 밝기 보상 후보는 같은 예측에 a · b 만 입힌다
@@ -956,19 +988,19 @@ impl FrameDecision<'_> {
             predicted_vectors += 1;
             p
         };
-        propose(mv, None, None, luma_prediction_for(mv));
+        propose(mv, None, None, luma_prediction_for(mv), 0);
         // 예측 벡터 그대로(벡터 차분 0)도 따로 비교한다 — 잡음 속 ±1/4 화소 흔들림이 벡터 비트를 먹는다
         if predicted != mv && l.vector_in_range(x0, y0, 16, predicted) {
-            propose(predicted, None, None, luma_prediction_for(predicted));
+            propose(predicted, None, None, luma_prediction_for(predicted), 0);
         }
         // 목록 벡터는 번호 비트가 싸다 — 탐색이 1/4 화소 옆을 골랐어도 비용으로 다시 견준다
         if let Some(v) = cheapest_listed.filter(|&v| v != mv && v != predicted) {
-            propose(v, None, None, luma_prediction_for(v));
+            propose(v, None, None, luma_prediction_for(v), 0);
         }
         if let Some(vectors) = self.four_vector_search(source, mbx, mby, mv, sad16, &pricing, lambda_sad) {
             let mut luma = [0i16; 256];
             four_vector_plane(&l.reference[0], x0, y0, &vectors, interpolate_luma_quarter_pel, &mut luma);
-            propose(vectors[0], None, Some(vectors), luma);
+            propose(vectors[0], None, Some(vectors), luma, 0);
         }
         // 밝기 보상은 찾은 벡터 · 0 벡터 · 예측 벡터 셋에 각각 시험한다: 밝기가 바뀌면 보상 없는 SAD 탐색이 엉뚱한 벡터를 고르기 쉽다
         let mut tried: [[i32; 2]; 3] = [[i32::MIN; 2]; 3];
@@ -980,7 +1012,16 @@ impl FrameDecision<'_> {
             let plain = luma_prediction_for(v);
             if let Some((scale, offset, weighted_sad)) = weighted_prediction_fit(&source.planes[0], &plain, lambda_sad, sad16) {
                 inter_sad = inter_sad.min(weighted_sad);
-                propose(v, Some((scale, offset)), None, plain);
+                propose(v, Some((scale, offset)), None, plain, 0);
+            }
+        }
+        if l.older_references_in_frame {
+            for &(age, v) in &l.search.older_hints {
+                if l.vector_in_range(x0, y0, 16, v) {
+                    let mut pixels = EMPTY_MACROBLOCK;
+                    load_history_macroblock(self.history[age], l.width, l.height, x0 + (v[0] >> 2), y0 + (v[1] >> 2), &mut pixels);
+                    propose(v, None, None, pixels.planes[0], age);
+                }
             }
         }
         let proposals = &mut proposals[..proposed];
@@ -991,6 +1032,7 @@ impl FrameDecision<'_> {
         let count = proposals.iter().take(INTER_CANDIDATES_MEASURED).take_while(|p| within_reach(p)).count();
         for (slot, p) in candidates.iter_mut().zip(proposals.iter().flatten().take(count)) {
             let mut c = self.inter_candidate(source, p.mv, p.weight, &pricing, p.luma);
+            c.reference = p.reference;
             c.four_vectors = p.four_vectors;
             c.vector_cost = p.vector_cost;
             *slot = Some(c);
@@ -1058,8 +1100,14 @@ impl FrameDecision<'_> {
         let mut trial = ChromaTrial { prediction: [[0; 256]; 2], levels: [[0; 256]; 2], error: 0, bits: 0.0, distortion: 0 };
         for (k, prediction) in trial.prediction.iter_mut().enumerate() {
             let plane = k + 1;
+            if c.reference > 0 {
+                let mut pixels = EMPTY_MACROBLOCK;
+                load_history_macroblock(self.history[c.reference], self.layer.width, self.layer.height, x0 + (c.mv[0] >> 2), y0 + (c.mv[1] >> 2), &mut pixels);
+                *prediction = pixels.planes[plane];
+            }
             let reference = &self.layer.reference[plane];
             match c.four_vectors {
+                _ if c.reference > 0 => {}
                 None => chroma_interpolation(sharp)(reference, x0, y0, c.mv, prediction),
                 Some(vectors) => four_vector_plane(reference, x0, y0, &vectors, chroma_interpolation(sharp), prediction),
             }
@@ -1089,6 +1137,7 @@ impl FrameDecision<'_> {
         let vector_cost = inter_vector_cost(pricing, mv, weight);
         let mut c = InterCandidate {
             mv,
+            reference: 0,
             four_vectors: None,
             sharp_chroma: false,
             weighted: weight.is_some(),
