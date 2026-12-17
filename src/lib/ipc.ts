@@ -3855,6 +3855,18 @@ export const ipc = {
   remoteViewerResume: (sessionId: number) => callMutating<void>("remote_viewer_resume", { sessionId }),
   remoteViewerSelectDisplay: (sessionId: number, displayId: number) =>
     callMutating<void>("remote_viewer_select_display", { sessionId, displayId }),
+  /** 모니터 고르기 카드의 축소 화면을 청한다 — 답은 그 탭의 링크로 `DisplayThumbnail` 이 모니터마다 온다. 원격 PC 는 3초에 한 번만 따른다. */
+  remoteViewerDisplayThumbnails: (sessionId: number) =>
+    callMutating<void>("remote_viewer_display_thumbnails", { sessionId }),
+  /** 그 탭의 다른 모니터를 새 창(보조 화면)으로 연다 — 이미 그 모니터의 창이 있으면 그 창을 올린다. `displayNumber` 는 제목의 순번(1부터). */
+  remoteViewerOpenDisplayWindow: (sessionId: number, displayId: number, displayNumber: number) =>
+    callMutating<void>("remote_viewer_open_display_window", { sessionId, displayId, displayNumber }),
+  /** 보조 화면 창이 자기 화면에 붙는다 — 부를 때마다 새 Channel 이다(같은 Channel 을 두 번 넘기면 출력이 멎는다). 호스트는 새 캡쳐 실행으로 다시 보낸다. */
+  remoteViewerViewAttach: (onLinkMessage: (message: ArrayBuffer) => void) => {
+    const onMessage = new Channel<ArrayBuffer>();
+    onMessage.onmessage = onLinkMessage;
+    return callMutating<RemoteViewerViewWindow>("remote_viewer_view_attach", { onMessage });
+  },
   /** 그 탭의 원격 PC 를 지금 잠근다(§8-K) — 제어 세션만 지나간다. */
   remoteViewerLockHost: (sessionId: number) => callMutating<void>("remote_viewer_lock_host", { sessionId }),
   /** "끝나면 잠그기" — 켜 두면 세션이 어떻게 끝나든 원격 PC 가 잠긴다. */
@@ -4483,6 +4495,8 @@ export interface RemoteVideoStreamHeader {
   rung: number;
   /** 단 0 의 직결 최고 비트레이트(두 배)가 켜진 실행 — 꺼져 있거나 이 필드 전의 원격 PC 면 없다. */
   boost?: boolean;
+  /** 보조 화면(모니터를 새 창으로)의 번호 1..3 — 주 화면이면 없다. */
+  view?: number;
   avcc: string;
 }
 
@@ -4543,7 +4557,21 @@ export type ViewerNetToGuiMessage =
    * 뷰어 net 이 크기 · 핫스팟 · 길이 · base64 를 검사한 뒤지만 창도 다시 본다(`decodeRemoteCursorImage`).
    * `hidden` = 원격 커서가 숨었다(§10-P) — 이때 `image` 는 없다. 다음 모양이 오면 다시 보인다.
    */
-  | { type: "CursorShape"; id: number; image?: RemoteCursorImage; hidden?: boolean };
+  | { type: "CursorShape"; id: number; image?: RemoteCursorImage; hidden?: boolean }
+  /**
+   * 모니터 고르기 카드의 축소 화면(`remoteViewerDisplayThumbnails` 의 답, 모니터마다 하나). `image` 가 없으면 원격 PC 가 그 모니터를
+   * 잡지 못했다 — 카드는 모양만 그린다. 뷰어 net 이 크기 · 길이 · base64 를 검사한 뒤다.
+   */
+  | { type: "DisplayThumbnail"; displayId: number; image?: RemoteDisplayThumbnail }
+  /** 보조 화면이 끝났다 — 원격 PC 가 거절했다 · 모니터 구성이 바뀌었다 · 주 화면이 그 모니터를 골랐다. 그 보조 창만 받는다. */
+  | { type: "ViewEnded"; view: number };
+
+/** Rust `RemoteDisplayThumbnail` — RGB(알파 없음)를 base64 로, 256×160 상자 안. */
+export interface RemoteDisplayThumbnail {
+  w: number;
+  h: number;
+  rgb: string;
+}
 
 /** Rust `RemoteCursorImage` — RGBA(곱하지 않은 알파)를 base64 로, 128×128 까지. */
 export interface RemoteCursorImage {
@@ -4561,6 +4589,16 @@ export interface RemoteViewerBootstrap {
   /** 호스트에 선언한 최대 해상도 — 이보다 큰 프레임이 디코더에서 나오면 뷰어 창이 스스로 끊는다. */
   maxWidth: number;
   maxHeight: number;
+}
+
+/** 보조 화면 창이 붙을 때 받는 것(Rust `RemoteViewerViewWindow`) — 세션 · 번호 · 모니터는 Rust 가 정했다. */
+export interface RemoteViewerViewWindow {
+  sessionId: number;
+  view: number;
+  displayId: number;
+  /** 주 창의 모니터 카드 순번(1부터) — 제목에 쓴다. */
+  displayNumber: number;
+  hostName: string;
 }
 
 /** 뷰어 창의 탭 하나 = 접속 하나(Rust `RemoteViewerTab`). */

@@ -242,6 +242,12 @@ export function applyRemoteViewerLinkMessage(
     case "CursorShape":
       // 커서 모양은 화면 상태가 아니다 — 컴포넌트가 blob URL 캐시로 받는다(remote-viewer-cursor.ts)
       return view;
+    case "DisplayThumbnail":
+      // 모니터 고르기 카드가 열려 있는 동안만 쓰는 그림이다 — 컴포넌트가 받는다(remote-display-thumbnail.ts)
+      return view;
+    case "ViewEnded":
+      // 보조 화면 창의 몫이다 — Rust 가 그 창으로만 보낸다
+      return view;
     default:
       void (message satisfies never);
       return view;

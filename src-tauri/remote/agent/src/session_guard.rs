@@ -7,6 +7,8 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpv_remote_core::display_restore_file::{with_first_display_mode, DisplayRestoreEntry};
@@ -14,7 +16,7 @@ use gpv_remote_core::local_frame::{AgentToNetMessage, NetToAgentMessage};
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::pressed_keys::PressedKeyLedger;
 use gpv_remote_core::wire::{
-    clipboard_text_is_sendable, retain_injectable_input_events, RemoteDisplayMode, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission,
+    clipboard_text_is_sendable, remote_extra_view_is_valid, retain_injectable_input_events, RemoteDisplayMode, REMOTE_EXTRA_VIEWS_MAX, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission,
     RemoteSessionEndReason,
 };
 
@@ -101,7 +103,23 @@ struct ActiveSession {
     clipboard: Option<HostClipboardSync>,
     /// 이 세션이 해상도를 바꾼 모니터와 그 **처음** 해상도(§8-N) — 끝 정리가 되돌린다. 보기 전용으로 낮춰진 뒤에도 남는다.
     display_originals: Vec<DisplayRestoreEntry>,
+    /// 주 화면이 마지막으로 잡은 디스플레이(net 의 번호) — 입력을 주 화면으로 되돌릴 때 포인터 기준.
+    main_display_id: Option<u32>,
+    /// 돌고 있는 보조 화면(모니터를 새 창으로).
+    views: Vec<SessionViewCapture>,
+    /// 지금 포인터 좌표가 어느 화면 기준인가(`InputView`) — 0 = 주 화면.
+    input_view: u8,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct SessionViewCapture {
+    view: u8,
+    display_id: u32,
+    request_id: u64,
+}
+
+/// 보조 화면 감독을 띄우는 것 — 처음 쓰는 번호에서 한 번. 테스트의 가드에는 없다(보조 화면은 곧바로 `ViewEnded`).
+pub(crate) type ViewCaptureSpawner = Box<dyn Fn(u8) -> std::io::Result<CaptureSupervisor>>;
 
 #[derive(Debug, Clone, Copy)]
 struct SessionCapture {
@@ -125,11 +143,31 @@ pub(crate) struct SessionGuard {
     active: Option<ActiveSession>,
     /// `--logon-child`(remote-logon-screen §4.2 · §4.5) 의 규칙 — Winlogon 한정 · 잠금 규칙 · 클립보드와 해상도 바꾸기 없음.
     logon_child: Option<LogonChildGate>,
+    /// 축소 화면 스레드가 돌고 있다 — 겹친 요청은 버린다(net 의 3초 간격을 넘는 느린 원본에서도 자식이 쌓이지 않는다).
+    thumbnails_running: Arc<AtomicBool>,
+    spawn_view_capture: Option<ViewCaptureSpawner>,
+    /// 보조 화면 번호(1..)마다 감독 하나 — 처음 쓸 때 띄우고 프로세스와 같이 산다(감독 스레드는 끝나지 않는다).
+    view_captures: Vec<Option<CaptureSupervisor>>,
 }
 
 impl SessionGuard {
     pub(crate) fn new(backend: DesktopBackend, capture: CaptureSupervisor, capture_program: Option<PathBuf>, net: NetFrameWriter) -> Self {
-        Self { backend, capture, capture_program, net, active: None, logon_child: None }
+        Self {
+            backend,
+            capture,
+            capture_program,
+            net,
+            active: None,
+            logon_child: None,
+            thumbnails_running: Arc::new(AtomicBool::new(false)),
+            spawn_view_capture: None,
+            view_captures: (0..REMOTE_EXTRA_VIEWS_MAX).map(|_| None).collect(),
+        }
+    }
+
+    pub(crate) fn with_view_captures(mut self, spawn: ViewCaptureSpawner) -> Self {
+        self.spawn_view_capture = Some(spawn);
+        self
     }
 
     pub(crate) fn with_logon_child(mut self, logon_child: Option<LogonChildGate>) -> Self {
@@ -156,6 +194,132 @@ impl SessionGuard {
             NetToAgentMessage::LockDesktop => self.lock_now(),
             NetToAgentMessage::LockOnEnd { on } => self.set_lock_on_end(on),
             NetToAgentMessage::SetDisplayMode { display_id, width, height } => self.set_display_mode(display_id, RemoteDisplayMode { width, height }),
+            NetToAgentMessage::DisplayThumbnails => self.send_display_thumbnails(),
+            NetToAgentMessage::ViewCaptureStart { view, display_id, rung, max_width, max_height } => self.start_view_capture(view, display_id, rung, ViewerCaptureBox { max_width, max_height }),
+            NetToAgentMessage::ViewCaptureStop { view } => self.stop_view_capture(view, false),
+            NetToAgentMessage::InputView { view } => {
+                if let Some(session) = &mut self.active {
+                    session.input_view = view;
+                }
+                self.aim_input();
+            }
+        }
+    }
+
+    /// 보조 화면(모니터를 새 창으로)을 띄운다. 띄우지 못하면 `ViewEnded` — net 이 뷰어 창에 알린다.
+    fn start_view_capture(&mut self, view: u8, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) {
+        let ended = |net: &NetFrameWriter, why: &str| {
+            agent_log!("view {view} on display {display_id} was not started: {why}");
+            net.send_message(&AgentToNetMessage::ViewEnded { view });
+        };
+        if !remote_extra_view_is_valid(view) {
+            return ended(&self.net, "the view number is out of range");
+        }
+        // 로그온 화면: 주인 확인 전의 사용자 데스크톱을 따로 보여 주지 않는다(remote-logon-screen §4.2)
+        if self.logon_child.is_some() || self.active.is_none() {
+            return ended(&self.net, "no session, or the logon screen");
+        }
+        // 커서는 늘 영상에 그린다 — 뷰어 포인터는 주 화면 창의 것이다
+        let candidates: Vec<_> = self.backend.view_capture_child_specs(display_id, rung, viewer_box).into_iter().map(|spec| capture_spec_with_video_cursor(spec, true)).collect();
+        let openh264 = crate::h264_openh264::cisco_openh264_library_for_this_process().map(drop).map_err(|unusable| unusable.to_string());
+        let candidates = match encoder_candidates_for_this_host(candidates, openh264) {
+            Ok((candidates, _)) => candidates,
+            Err(notice) => return ended(&self.net, &format!("{:?}", notice.kind)),
+        };
+        let slot = usize::from(view - 1);
+        if self.view_captures[slot].is_none() {
+            let Some(spawn) = &self.spawn_view_capture else { return ended(&self.net, "this agent does not run extra views") };
+            match spawn(view) {
+                Ok(supervisor) => self.view_captures[slot] = Some(supervisor),
+                Err(error) => return ended(&self.net, &format!("its capture supervisor did not start: {error}")),
+            }
+        }
+        let Some(supervisor) = &mut self.view_captures[slot] else { return };
+        let request_id = supervisor.start(CaptureRequest { program: self.capture_program.clone(), candidates });
+        let Some(session) = &mut self.active else { return };
+        session.views.retain(|running| running.view != view);
+        session.views.push(SessionViewCapture { view, display_id, request_id });
+        agent_log!("view {view} captures display {display_id}");
+        if session.input_view == view {
+            self.aim_input();
+        }
+    }
+
+    /// `notify` = 뷰어 창에 끝을 알린다(도우미가 스스로 거둔 것). 뷰어가 닫은 것(`ViewCaptureStop`)에는 알리지 않는다.
+    fn stop_view_capture(&mut self, view: u8, notify: bool) {
+        let Some(session) = &mut self.active else { return };
+        let Some(at) = session.views.iter().position(|running| running.view == view) else { return };
+        session.views.remove(at);
+        if session.input_view == view {
+            session.input_view = 0;
+        }
+        if let Some(Some(supervisor)) = self.view_captures.get(usize::from(view.saturating_sub(1))) {
+            supervisor.stop_and_wait();
+        }
+        if notify {
+            self.net.send_message(&AgentToNetMessage::ViewEnded { view });
+        }
+        self.aim_input();
+    }
+
+    fn stop_all_view_captures(&mut self, notify: bool) {
+        let views: Vec<u8> = self.active.as_ref().map(|session| session.views.iter().map(|running| running.view).collect()).unwrap_or_default();
+        for view in views {
+            self.stop_view_capture(view, notify);
+        }
+    }
+
+    pub(crate) fn on_view_capture_gave_up(&mut self, view: u8, request_id: u64) {
+        let Some(session) = &self.active else { return };
+        if !session.views.iter().any(|running| running.view == view && running.request_id == request_id) {
+            return;
+        }
+        agent_log!("view {view} gave up its capture: every encoder candidate failed");
+        self.stop_view_capture(view, true);
+    }
+
+    /// 포인터 좌표의 기준을 지금 입력 화면(`input_view`)의 모니터로 맞춘다.
+    fn aim_input(&mut self) {
+        let Some(session) = &self.active else { return };
+        let display_id = match session.views.iter().find(|running| running.view == session.input_view) {
+            Some(running) => Some(running.display_id),
+            None => session.main_display_id,
+        };
+        if let Some(display_id) = display_id {
+            self.backend.aim_pointer_at_display(display_id);
+        }
+    }
+
+    /// 잡지 않는 모니터마다 축소 화면 한 장. 자식을 차례로 띄우므로 주 루프를 붙잡지 않게 스레드에서 돈다 — 그사이 세션이 끝나도 net 이
+    /// 세션 밖의 답을 버린다.
+    fn send_display_thumbnails(&mut self) {
+        // 로그온 화면: 주인 확인 전의 사용자 데스크톱을 미리 보여 주지 않는다(remote-logon-screen §4.2)
+        if self.logon_child.is_some() {
+            agent_log!("DisplayThumbnails on the logon screen was dropped");
+            return;
+        }
+        if self.active.is_none() {
+            agent_log!("DisplayThumbnails without a session was dropped");
+            return;
+        }
+        let Some(program) = self.capture_program.clone() else { return };
+        // 보조 화면이 잡는 모니터는 그 창이 이미 보여 준다 — 같은 출력을 한 번 더 복제하지 않는다
+        let viewed: Vec<u32> = self.active.as_ref().map(|session| session.views.iter().map(|running| running.display_id).collect()).unwrap_or_default();
+        let requests: Vec<_> = self.backend.snapshot_requests().into_iter().filter(|(display_id, _)| !viewed.contains(display_id)).collect();
+        if requests.is_empty() || self.thumbnails_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (net, running) = (self.net.clone(), self.thumbnails_running.clone());
+        let spawned = std::thread::Builder::new().name("display-thumbnails".into()).spawn(move || {
+            for (display_id, request) in requests {
+                let image = crate::capture_snapshot::take_display_thumbnail(&program, &request);
+                net.send_message(&AgentToNetMessage::DisplayThumbnail { display_id, image });
+            }
+            running.store(false, Ordering::SeqCst);
+        });
+        if let Err(error) = spawned {
+            agent_log!("the display thumbnail thread did not start: {error}");
+            self.thumbnails_running.store(false, Ordering::SeqCst);
         }
     }
 
@@ -253,6 +417,9 @@ impl SessionGuard {
             next_desktop_probe: Instant::now() + Duration::from_millis(CONTROL_REACH_PROBE_INTERVAL_MS),
             clipboard,
             display_originals: Vec::new(),
+            main_display_id: None,
+            views: Vec::new(),
+            input_view: 0,
         });
         // 캡쳐가 뜨기 전에 — 화면 보호기 위에서는 첫 실행이 바로 끝난다.
         self.backend.keep_screen_awake();
@@ -286,7 +453,10 @@ impl SessionGuard {
                 let request_id = self.capture.start(request);
                 if let Some(session) = &mut self.active {
                     session.capture = Some(SessionCapture { request_id, rung, boost, cursor, viewer_box, openh264_left_out });
+                    session.main_display_id = Some(display_id);
                 }
+                // 캡쳐 인자를 만들며 포인터 기준이 주 화면으로 갔다 — 보조 화면 창에서 입력 중이었으면 되돌린다
+                self.aim_input();
             }
             Err(notice) => {
                 if let Some(notice) = notice {
@@ -409,6 +579,11 @@ impl SessionGuard {
         if let Some(kind) = change.capture.viewer_notice() {
             self.send_notice(kind);
         }
+        if let Some(session) = &mut self.active {
+            session.main_display_id = change.capture.display_id();
+        }
+        // 보조 화면은 번호가 바뀐 모니터를 쫓지 않고 닫는다 — 창이 "끝났다"를 보이고 사용자가 다시 연다
+        self.stop_all_view_captures(true);
         // 멈춰 있는 캡쳐는 net 이 다음 `CaptureStart` 에 새 번호를 실어 띄운다
         let (Some(display_id), Some(running)) = (change.capture.restart_display_id(), self.active.as_ref().and_then(|session| session.capture)) else { return };
         self.start_capture(display_id, running.rung, running.boost, running.cursor, running.viewer_box);
@@ -456,7 +631,14 @@ impl SessionGuard {
             // 한 단계가 패닉해도 다음 단계로 간다 — 앞 단계의 버그가 잠금을 건너뛰게 두지 않는다.
             let ran = catch_unwind(AssertUnwindSafe(|| match step {
                 SessionTeardownStep::ReleaseHeldInputs => self.backend.release_inputs(&session.pressed.release_all()),
-                SessionTeardownStep::StopCapture => self.capture.stop_and_wait(),
+                SessionTeardownStep::StopCapture => {
+                    self.capture.stop_and_wait();
+                    for running in session.views.drain(..) {
+                        if let Some(Some(supervisor)) = self.view_captures.get(usize::from(running.view.saturating_sub(1))) {
+                            supervisor.stop_and_wait();
+                        }
+                    }
+                }
                 SessionTeardownStep::RestoreDisplayModes => self.backend.restore_display_modes(&session.display_originals),
                 SessionTeardownStep::FinishDesktopSession => self.backend.finish_desktop_session(reason),
                 SessionTeardownStep::LockDesktop => self.backend.lock_desktop(),
@@ -992,6 +1174,29 @@ mod control_reach_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// 띄울 수 없는 보조 화면은 뷰어 창이 기다리지 않게 곧바로 `ViewEnded` 다 — 세션 밖 · 범위 밖 번호 · 잡을 모니터 없음 모두.
+    #[test]
+    fn an_extra_view_that_cannot_start_ends_at_once() {
+        let (mut guard, written) = guard_without_a_desktop_backend();
+        let start = |view| NetToAgentMessage::ViewCaptureStart { view, display_id: 1, rung: 0, max_width: 1920, max_height: 1080 };
+        guard.on_net_message(start(1));
+        guard.on_net_message(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false });
+        guard.on_net_message(start(0));
+        guard.on_net_message(start(4));
+        guard.on_net_message(start(2));
+        // 뷰어가 닫은 것에는 답하지 않는다
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStop { view: 2 });
+        let ended: Vec<u8> = written_net_frames(&written)
+            .into_iter()
+            .filter_map(|frame| match frame {
+                WrittenNetFrame::Message(AgentToNetMessage::ViewEnded { view }) => Some(view),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ended, [1, 0, 4, 2]);
+        assert!(guard.active.as_ref().is_some_and(|session| session.views.is_empty()));
     }
 
     #[test]

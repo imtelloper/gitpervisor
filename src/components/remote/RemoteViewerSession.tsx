@@ -9,6 +9,13 @@ import { createPortal } from "react-dom";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, ipc, type RemoteCursorImage, type RemoteHostNoticeKind, type RemoteViewerBootstrap, type RemoteViewerTab } from "../../lib/ipc";
+import {
+  decodeRemoteDisplayThumbnail,
+  remoteDisplayThumbnailsGiveUp,
+  remoteDisplayThumbnailsOnOpen,
+  shrinkRemoteVideoFrame,
+  type RemoteDisplayThumbnailState,
+} from "../../lib/remote-display-thumbnail";
 import { attachRemoteInputCapture } from "../../lib/remote-input-capture";
 import {
   decodeRemoteCursorImage,
@@ -46,6 +53,8 @@ import { enqueueRemoteViewerCommand, warnRemoteViewerHotPathFailure } from "./re
 import { RemoteViewerSessionControls, type RemoteViewerSnapshotResult, type RemoteViewerTabSummary } from "./RemoteViewerToolbar";
 
 const remoteViewerCardBtnCls = "shrink-0 rounded border border-edge px-3 py-1.5 text-[12px] hover:bg-raised";
+// 원격 PC 는 모니터마다 캡쳐 자식을 차례로 띄운다(한 장에 첫 장 기다림 3초까지) — 모니터 셋이 다 늦어도 들어오는 기한.
+const REMOTE_DISPLAY_THUMBNAILS_WAIT_MS = 12_000;
 
 export function RemoteViewerSession({
   tab,
@@ -101,6 +110,15 @@ export function RemoteViewerSession({
   useEffect(() => {
     cursorShapeRef.current = cursorShape;
   });
+  // 모니터 고르기 카드의 그림(remote-display-thumbnail.ts) — 카드를 열 때 새로 청한다
+  const [displayThumbnails, setDisplayThumbnails] = useState<ReadonlyMap<number, RemoteDisplayThumbnailState>>(() => new Map());
+  const displayThumbnailsGiveUpRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (displayThumbnailsGiveUpRef.current !== null) window.clearTimeout(displayThumbnailsGiveUpRef.current);
+    },
+    [],
+  );
 
   const link = view.link;
   const connected = link.phase === "connected";
@@ -360,6 +378,12 @@ export function RemoteViewerSession({
         showRemoteCursor(message.id, message.image, message.hidden === true);
         return;
       }
+      if (message.type === "DisplayThumbnail") {
+        const image = message.image ? decodeRemoteDisplayThumbnail(message.image) : null;
+        if (message.image && !image) console.warn(`[remote-viewer] session #${sessionId}: dropped a malformed thumbnail of display ${message.displayId}`);
+        setDisplayThumbnails((states) => new Map(states).set(message.displayId, image ? { kind: "image", image } : { kind: "none" }));
+        return;
+      }
       if (message.type === "VideoHeader") decoder.startVideoRun(message);
       if (message.type === "State") {
         // PIN 입력 화면은 이 버전에 없다 — 호스트가 60초를 기다리게 두지 않고 바로 끊는다.
@@ -431,6 +455,21 @@ export function RemoteViewerSession({
     new Promise<Blob>((resolve, reject) =>
       canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("the canvas has no picture"))), "image/png"),
     );
+
+  const openDisplayPicker = () => {
+    if (link.phase !== "connected") return;
+    const showingId = view.displayId ?? link.displays.find((display) => display.primary)?.id ?? link.displays[0]?.id ?? 0;
+    const canvas = canvasRef.current;
+    const showingFrame = canvas ? shrinkRemoteVideoFrame(canvas) : null;
+    setDisplayThumbnails((states) => remoteDisplayThumbnailsOnOpen(states, link.displays.map((display) => display.id), showingId, showingFrame));
+    void enqueueRemoteViewerCommand("display_thumbnails", () => ipc.remoteViewerDisplayThumbnails(sessionId));
+    // 옛 원격 PC 는 답하지 않고, 잡을 수 없는 모니터(Wayland 의 고르지 않은 것)는 답이 오지 않는다 — 기다림을 끝낸다
+    if (displayThumbnailsGiveUpRef.current !== null) window.clearTimeout(displayThumbnailsGiveUpRef.current);
+    displayThumbnailsGiveUpRef.current = window.setTimeout(() => {
+      displayThumbnailsGiveUpRef.current = null;
+      setDisplayThumbnails(remoteDisplayThumbnailsGiveUp);
+    }, REMOTE_DISPLAY_THUMBNAILS_WAIT_MS);
+  };
 
   const saveSnapshot = () => {
     const canvas = canvasRef.current;
@@ -596,6 +635,10 @@ export function RemoteViewerSession({
             }
             onSelectDisplay={(displayId) =>
               void enqueueRemoteViewerCommand("select_display", () => ipc.remoteViewerSelectDisplay(sessionId, displayId))
+            }
+            displayThumbnails={{ states: displayThumbnails, onOpen: openDisplayPicker }}
+            onOpenDisplayWindow={(displayId, displayNumber) =>
+              void enqueueRemoteViewerCommand("open_display_window", () => ipc.remoteViewerOpenDisplayWindow(sessionId, displayId, displayNumber))
             }
             reconnectPending={reconnect !== null}
             // 재접속 대기 중이면 그 타이머를 멈추고, 접속(또는 다시 거는 시도)이 살아 있으면 "stopped" 로 끊는다

@@ -572,7 +572,7 @@ fn read_host_net_stdout(
                 Ok(message) => dispatch_host_net_message(&app, &reply_waiters, message),
                 Err(e) => log::warn!("[remote] host net sent a message this app cannot read: {e}"),
             },
-            Ok((LocalFrameKind::Video, _)) => log::warn!("[remote] host net sent a video frame on the control link — dropped"),
+            Ok((LocalFrameKind::Video | LocalFrameKind::ViewVideo, _)) => log::warn!("[remote] host net sent a video frame on the control link — dropped"),
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {
                     log::warn!("[remote] host net link broke: {e}");

@@ -26,7 +26,6 @@ use gpv_remote_core::host_control_messages::{
 };
 use gpv_remote_core::local_frame::GuiToViewerNetMessage;
 use gpv_remote_core::logon_revoke_request::LogonRevokeRequest;
-use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{retain_injectable_input_events, RemoteInputEvent, RemotePermission, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -41,6 +40,7 @@ use crate::remote_host_link::{
 use crate::remote_viewer_link::{
     is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, remember_viewer_files_app, restore_viewer_tab_owner, viewer_files_host_name,
     viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerTab, RemoteViewerTarget, RemoteViewerWindowEvent,
+    viewer_display_window_failed, viewer_net_release_all, viewer_net_send_input, viewer_open_display_window, viewer_view_window_attached, RemoteViewerViewWindow, ViewerDisplayWindowPlan,
 };
 use crate::state::AppState;
 use crate::WebviewEnv;
@@ -393,7 +393,7 @@ pub fn remote_viewer_input(webview: tauri::Webview, session_id: u64, events: Vec
     if events.is_empty() {
         return Ok(());
     }
-    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::Input { events: Redacted::new(events) })
+    viewer_net_send_input(webview.label(), session_id, events)
 }
 
 /// `src/lib/ipc.ts` 의 `RemoteViewerLastDrawnFrame`.
@@ -452,7 +452,35 @@ pub fn remote_viewer_video_stats(
 
 #[tauri::command(async)]
 pub fn remote_viewer_release_all(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
-    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::ReleaseAll)
+    viewer_net_release_all(webview.label(), session_id)
+}
+
+/// 그 탭의 다른 모니터를 새 창(보조 화면)으로 연다 — 같은 접속 안에서 호스트가 그 모니터를 따로 캡쳐해 보낸다(승인 · 배너는 하나).
+/// 그 모니터의 창이 이미 있으면 그 창을 올린다. `display_number` 는 창 제목에 쓰는 순번(1부터)이다 — 숫자라 창이 꾸밀 것이 없다.
+#[tauri::command(async)]
+pub fn remote_viewer_open_display_window(app: AppHandle, webview: tauri::Webview, session_id: u64, display_id: u32, display_number: u32) -> Result<(), IpcError> {
+    match viewer_open_display_window(webview.label(), session_id, display_id, display_number)? {
+        ViewerDisplayWindowPlan::Existing(label) => {
+            if let Some(window) = app.get_webview_window(&label) {
+                crate::focus_window(&window);
+            }
+            Ok(())
+        }
+        ViewerDisplayWindowPlan::New { label, host_name } => {
+            let mut url = main_window_app_url(&app)?;
+            // 페이지가 탭 창 대신 보조 화면으로 뜨게 한다 — 무엇을 볼지는 붙을 때 Rust 가 라벨로 정한다(이 표시는 꾸며도 얻는 것이 없다)
+            url.set_query(Some("remoteView=1"));
+            let title = text_remote::remote_viewer_display_window_title(&host_name, display_number);
+            build_remote_viewer_window(&app, label.clone(), url, title).inspect_err(|_| viewer_display_window_failed(&label))
+        }
+    }
+}
+
+/// 보조 화면 창의 페이지가 뜰 때 — 자기 세션 · 화면 번호 · 모니터를 받고, 영상은 `on_message` 로 받는다(주 창의 접속 Channel 과 같은 모양).
+/// 보조 창이 아닌 창이 부르면 NotFound 다 — 그 페이지는 일반 뷰어 창으로 뜬다.
+#[tauri::command(async)]
+pub fn remote_viewer_view_attach(webview: tauri::Webview, on_message: Channel<Response>) -> Result<RemoteViewerViewWindow, IpcError> {
+    viewer_view_window_attached(&webview, on_message)
 }
 
 #[tauri::command(async)]
@@ -471,6 +499,12 @@ pub fn remote_viewer_resume(webview: tauri::Webview, session_id: u64) -> Result<
 #[tauri::command(async)]
 pub fn remote_viewer_select_display(webview: tauri::Webview, session_id: u64, display_id: u32) -> Result<(), IpcError> {
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::SelectDisplay { display_id })
+}
+
+/// 모니터 고르기 카드의 축소 화면을 청한다 — 답은 모니터마다 `DisplayThumbnail` 메시지로 그 탭의 채널에 온다.
+#[tauri::command(async)]
+pub fn remote_viewer_display_thumbnails(webview: tauri::Webview, session_id: u64) -> Result<(), IpcError> {
+    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::DisplayThumbnails)
 }
 
 /// 그 탭의 원격 PC 를 지금 잠근다(원격 도입 설계서 §8-K). 제어 세션이 아니면 뷰어 net 이 보내지 않고 호스트 net 도 버린다. 3초 안의

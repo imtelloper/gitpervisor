@@ -13,7 +13,7 @@ use crate::host_config_file::HostPeerRecord;
 use crate::host_control_messages::RemoteAuditEntry;
 use crate::redacted::Redacted;
 use crate::wire::{
-    RemoteConnectionPath, RemoteCursorImage, RemoteDeniedReason, RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
+    RemoteConnectionPath, RemoteCursorImage, RemoteDeniedReason, RemoteDisplay, RemoteDisplayMode, RemoteDisplayThumbnail, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteSessionEndReason,
     RemoteVideoStreamHeader, VIDEO_FRAME_MAX_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
 };
 
@@ -27,6 +27,8 @@ pub enum LocalFrameKind {
     /// 도우미 → net: 캡쳐 자식의 stdout 조각(FLV) 그대로.
     /// 뷰어 net → GUI: `[u8 flags][u32 LE ts_ms][AVCC]`(`wire::encode_video_frame_meta` + 프레임).
     Video = 2,
+    /// 보조 화면(모니터를 새 창으로 — 2026-12-17)의 영상: `[u8 view][Video 와 같은 본문]`. `view` 는 1 이상이다 — 0 은 `Video` 다.
+    ViewVideo = 3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,19 @@ pub fn encode_local_video_frame(bytes: &[u8]) -> Result<Vec<u8>, LocalFrameError
     local_frame(LocalFrameKind::Video, bytes)
 }
 
+pub fn encode_local_view_video_frame(view: u8, bytes: &[u8]) -> Result<Vec<u8>, LocalFrameError> {
+    let mut body = Vec::with_capacity(1 + bytes.len());
+    body.push(view);
+    body.extend_from_slice(bytes);
+    local_frame(LocalFrameKind::ViewVideo, &body)
+}
+
+/// `ViewVideo` 본문 → (보조 화면 번호, 나머지). 번호가 0 이거나 본문이 비었으면 None.
+pub fn split_local_view_video_body(body: &[u8]) -> Option<(u8, &[u8])> {
+    let (&view, rest) = body.split_first()?;
+    (view != 0).then_some((view, rest))
+}
+
 /// 머리 5바이트 → (종류, 이어서 읽을 본문 길이). 길이 필드는 종류 바이트를 포함한다.
 pub fn parse_local_frame_prefix(prefix: [u8; LOCAL_FRAME_PREFIX_BYTES]) -> Result<(LocalFrameKind, usize), LocalFrameError> {
     let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
@@ -86,6 +101,7 @@ pub fn parse_local_frame_prefix(prefix: [u8; LOCAL_FRAME_PREFIX_BYTES]) -> Resul
     let kind = match prefix[4] {
         1 => LocalFrameKind::Json,
         2 => LocalFrameKind::Video,
+        3 => LocalFrameKind::ViewVideo,
         other => return Err(LocalFrameError::UnknownKind(other)),
     };
     Ok((kind, body_len))
@@ -152,7 +168,7 @@ fn capture_cursor_is_default(cursor: &bool) -> bool {
     *cursor
 }
 
-/// 호스트 net → 도우미. **이 열하나뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1). 잠그는 쪽(`LockDesktop` · `LockOnEnd { on: true }`)만
+/// 호스트 net → 도우미. **이 열다섯뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1). 잠그는 쪽(`LockDesktop` · `LockOnEnd { on: true }`)만
 /// 있고, `LockOnEnd { on: false }` 는 뷰어가 켰던 토글을 되돌릴 뿐 무인 세션의 잠금(`unattended`)은 끄지 못한다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
@@ -192,6 +208,14 @@ pub enum NetToAgentMessage {
     /// 그 디스플레이(마지막으로 알린 목록의 번호)를 이 해상도로 바꾼다(원격 도입 설계서 §8-N) — net 이 제어 세션 · 3초 간격을 본 것.
     /// 도우미는 방금 다시 센 그 모니터의 모드 목록에 있을 때만 바꾸고, 바꾼 것은 세션 끝 정리에서 되돌린다.
     SetDisplayMode { display_id: u32, width: u32, height: u32 },
+    /// 지금 잡지 않는 모니터마다 축소 화면 한 장(`DisplayThumbnail`)을 보낸다 — net 이 세션 · 3초 간격을 본 것.
+    DisplayThumbnails,
+    /// 보조 화면(`view` ≥ 1)을 그 모니터로 띄운다 — 주 화면의 캡쳐와 따로 돈다. 영상은 `ViewVideo` 프레임으로, 끝은 `ViewCaptureExited` 로 온다.
+    /// 커서는 언제나 영상에 그린다. 같은 번호로 다시 보내면 돌던 것을 거두고 새로 띄운다.
+    ViewCaptureStart { view: u8, display_id: u32, rung: u8, max_width: u32, max_height: u32 },
+    ViewCaptureStop { view: u8 },
+    /// 이 뒤의 `Inject` 포인터 좌표는 그 보조 화면의 모니터 기준이다(0 = 주 화면). net 이 바뀔 때만 보낸다.
+    InputView { view: u8 },
 }
 
 /// 도우미 → 호스트 net. 영상은 여기에 없다 — `LocalFrameKind::Video` 프레임으로 간다.
@@ -219,6 +243,12 @@ pub enum AgentToNetMessage {
     /// `SetDisplayMode` 로 해상도를 바꿨다. `device` = 다음에 같은 모니터를 찾는 이름(Windows `\\.\DISPLAY1`) — net 이 복구 파일
     /// (`display_restore_file`)에 모니터마다 처음 `from` 만 적는다. 바꾸지 못했으면 이것 대신 `Notice { displayModeFailed }` 가 간다.
     DisplayModeChanged { display_id: u32, device: String, from: RemoteDisplayMode, to: RemoteDisplayMode },
+    /// `DisplayThumbnails` 의 답 — 모니터 하나(마지막으로 알린 목록의 번호). `image` 가 없으면 잡지 못했다.
+    DisplayThumbnail { display_id: u32, image: Option<RemoteDisplayThumbnail> },
+    /// 보조 화면 캡쳐 자식 실행 하나가 끝났다(주 화면의 `CaptureExited` 와 같은 약속 — 그 실행의 `ViewVideo` 가 다 나간 뒤에 한 번).
+    ViewCaptureExited { view: u8, code: Option<i32> },
+    /// 보조 화면을 더 띄우지 않는다(후보가 다 실패 · 모니터 구성이 바뀜 · 그 모니터를 잡을 수 없음) — net 이 뷰어에 `ViewEnded` 로 넘긴다.
+    ViewEnded { view: u8 },
 }
 
 /// GUI → 뷰어 net.
@@ -244,6 +274,11 @@ pub enum GuiToViewerNetMessage {
     },
     Pin { pin: Redacted<String> },
     Input { events: Redacted<Vec<RemoteInputEvent>> },
+    /// 보조 화면 창의 입력 — 좌표는 그 창의 모니터 기준(`ViewerToHostMessage::ViewInput`).
+    ViewInput { view: u8, events: Redacted<Vec<RemoteInputEvent>> },
+    /// 모니터 하나를 새 창으로 본다(`ViewerToHostMessage::OpenView`).
+    OpenView { view: u8, display_id: u32 },
+    CloseView { view: u8 },
     ReleaseAll,
     Pause,
     Resume,
@@ -281,6 +316,8 @@ pub enum GuiToViewerNetMessage {
     SetDisplayMode { display_id: u32, width: u32, height: u32 },
     /// 세션 도중 커서 선택을 바꿨다(`ViewerToHostMessage::VideoCursor`) — `on` = 영상에 커서를 그린다. 제어 세션이 아니면 뷰어 net 이 보내지 않는다.
     VideoCursor { on: bool },
+    /// 모니터 고르기 카드의 축소 화면을 청한다(`ViewerToHostMessage::DisplayThumbnails`). 보기 전용 세션도 보낸다 — 이미 보는 화면이다.
+    DisplayThumbnails,
 }
 
 /// 받기 이어받기의 기대값 — 걷기가 본 원본의 크기 · 수정 시각. 조각의 표식이 이것과 맞아야 잇고, 호스트의 응답 머리가 이것과 다르면
@@ -374,6 +411,14 @@ pub enum ViewerNetToGuiMessage {
     FileZipStarted { transfer_id: u32, total_bytes: u64 },
     /// 전송 하나의 끝 — 시작한 전송에는 이것이 꼭 한 번 온다(세션이 먼저 끊기면 `State { disconnected }` 가 대신한다).
     FileTransferEnded { transfer_id: u32, result: FileTransferResult },
+    /// 모니터 하나의 축소 화면(`HostToViewerMessage::DisplayThumbnail` 그대로). `image` 는 뷰어 net 이 크기 · 길이 · base64 를 검사한 뒤다.
+    DisplayThumbnail {
+        display_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<RemoteDisplayThumbnail>,
+    },
+    /// 보조 화면이 끝났다(`HostToViewerMessage::ViewEnded` 그대로) — 그 창은 영상을 더 받지 않는다.
+    ViewEnded { view: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

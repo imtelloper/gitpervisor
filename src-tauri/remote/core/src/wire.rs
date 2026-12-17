@@ -32,6 +32,17 @@ pub const VIDEO_HEIGHT_HARD_MAX: u32 = 4320;
 pub const INPUT_EVENTS_PER_BATCH_MAX: usize = 256;
 pub const INPUT_EVENTS_PER_SECOND_MAX: u32 = 1000;
 pub const MOUSE_BUTTON_COUNT: u8 = 5;
+/// 한 세션이 주 화면 말고 따로 띄우는 모니터 창(보조 화면 — `OpenView`)의 최대 수. 창마다 호스트가 캡쳐 · 인코딩을 하나 더 돌린다.
+pub const REMOTE_EXTRA_VIEWS_MAX: u8 = 3;
+
+/// 보조 화면 번호로 받을 수 있는가 — 1..=`REMOTE_EXTRA_VIEWS_MAX`.
+pub fn remote_extra_view_is_valid(view: u8) -> bool {
+    (1..=REMOTE_EXTRA_VIEWS_MAX).contains(&view)
+}
+
+fn remote_view_is_main(view: &u8) -> bool {
+    *view == 0
+}
 
 pub const HELLO_TIMEOUT_MS: u64 = 5_000;
 pub const PIN_ENTRY_TIMEOUT_MS: u64 = 60_000;
@@ -302,6 +313,21 @@ pub enum ViewerToHostMessage {
     Input {
         events: Redacted<Vec<RemoteInputEvent>>,
     },
+    /// 보조 화면 창(`view` ≥ 1)의 입력 — 포인터 좌표는 그 창의 모니터 기준이다. 키 · 단추는 `Input` 과 같이 다룬다(같은 초당 상한).
+    ViewInput {
+        view: u8,
+        events: Redacted<Vec<RemoteInputEvent>>,
+    },
+    /// 모니터 하나를 따로 보는 창을 연다(2026-12-17 — 모니터를 새 창으로). `view` = 1..=`REMOTE_EXTRA_VIEWS_MAX`. 같은 번호로 다시 보내면
+    /// 그 창의 모니터를 바꾼다. 영상은 머리의 `view` 가 같은 단방향 스트림으로 온다. 세션(보기 전용 포함)에서만 받는다. 이 메시지 전의
+    /// 호스트는 `Unknown` 으로 버린다 — 뷰어 창은 영상을 기다리다 안내를 띄운다.
+    OpenView {
+        view: u8,
+        display_id: u32,
+    },
+    CloseView {
+        view: u8,
+    },
     ReleaseAll,
     VideoAck {
         run_id: u32,
@@ -347,6 +373,10 @@ pub enum ViewerToHostMessage {
     VideoCursor {
         on: bool,
     },
+    /// 모니터 고르기 카드에 쓸 축소 화면을 청한다 — 세션(보기 전용 포함)에서만 받고, 호스트는 3초에 한 번만 따른다. 지금 영상으로 보내는
+    /// 모니터는 뺀다(뷰어가 영상에서 줄인다). 답은 모니터마다 `DisplayThumbnail` 하나씩. 이 메시지 전의 호스트는 `Unknown` 으로 버린다 —
+    /// 뷰어는 카드에 모니터 모양만 그린다.
+    DisplayThumbnails,
     #[serde(other)]
     Unknown,
 }
@@ -422,6 +452,17 @@ pub enum HostToViewerMessage {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         hidden: bool,
     },
+    /// `DisplayThumbnails` 의 답 — 모니터 하나. `image` 가 없으면 그 모니터는 잡지 못했다(보안 화면 · Wayland 의 고르지 않은 모니터 등).
+    /// 이 메시지 전의 뷰어는 청하지 않으므로 받을 일이 없다.
+    DisplayThumbnail {
+        display_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<RemoteDisplayThumbnail>,
+    },
+    /// 보조 화면이 끝났다 — 캡쳐 실패 · 모니터 구성이 바뀜 · 주 화면이 그 모니터를 골랐다. 뷰어가 닫은 것(`CloseView`)에는 보내지 않는다.
+    ViewEnded {
+        view: u8,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -468,6 +509,48 @@ impl RemoteCursorImage {
     }
 }
 
+/// 모니터 고르기 카드의 축소 화면 상자. RGB 를 base64 로 실어도 제어 메시지 상한(256KB) 안에 든다(256×160×3 = 123KB → 164KB).
+pub const DISPLAY_THUMBNAIL_MAX_WIDTH: u32 = 256;
+pub const DISPLAY_THUMBNAIL_MAX_HEIGHT: u32 = 160;
+
+/// 원본 크기를 비율 그대로 축소 화면 상자 안에 넣은 크기 — 캡쳐 자식의 `--size` 라 짝수다. 원본이 0 이면 None.
+pub fn display_thumbnail_size(source_width: u32, source_height: u32) -> Option<(u32, u32)> {
+    if source_width == 0 || source_height == 0 {
+        return None;
+    }
+    let scale = f64::min(DISPLAY_THUMBNAIL_MAX_WIDTH as f64 / source_width as f64, DISPLAY_THUMBNAIL_MAX_HEIGHT as f64 / source_height as f64).min(1.0);
+    let even = |value: f64| ((value as u32) & !1).max(2);
+    Some((even(source_width as f64 * scale), even(source_height as f64 * scale)))
+}
+
+fn display_thumbnail_fits(w: u32, h: u32, rgb_len: usize) -> bool {
+    (1..=DISPLAY_THUMBNAIL_MAX_WIDTH).contains(&w) && (1..=DISPLAY_THUMBNAIL_MAX_HEIGHT).contains(&h) && rgb_len == (w * h * 3) as usize
+}
+
+/// 모니터 하나의 축소 화면 — RGB(알파 없음)를 base64 로. 화면에서 나온 것이라 로그에 찍지 않는다(`Redacted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDisplayThumbnail {
+    pub w: u32,
+    pub h: u32,
+    pub rgb: Redacted<String>,
+}
+
+impl RemoteDisplayThumbnail {
+    pub fn from_rgb(w: u32, h: u32, rgb: &[u8]) -> Option<Self> {
+        display_thumbnail_fits(w, h, rgb.len()).then(|| Self { w, h, rgb: Redacted::new(base64::engine::general_purpose::STANDARD.encode(rgb)) })
+    }
+
+    /// 크기 · base64 · 길이가 다 맞을 때만 픽셀을 낸다.
+    pub fn rgb_bytes(&self) -> Option<Vec<u8>> {
+        if self.rgb.expose().len() > ((DISPLAY_THUMBNAIL_MAX_WIDTH * DISPLAY_THUMBNAIL_MAX_HEIGHT * 3) as usize).div_ceil(3) * 4 {
+            return None;
+        }
+        let rgb = base64::engine::general_purpose::STANDARD.decode(self.rgb.expose()).ok()?;
+        display_thumbnail_fits(self.w, self.h, rgb.len()).then_some(rgb)
+    }
+}
+
 /// 영상 스트림의 머리 — 인코더 실행 1회 = 스트림 1개 = 머리 1개(§8.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -482,6 +565,9 @@ pub struct RemoteVideoStreamHeader {
     /// 싣지 않고(false) 옛 뷰어는 모르는 필드로 버린다. false 면 이 필드 전과 JSON 이 같다.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub boost: bool,
+    /// 이 실행이 어느 화면의 것인가 — 0 = 주 화면, 1 이상 = 보조 화면(`OpenView`). 0 이면 이 필드 전과 JSON 이 같다.
+    #[serde(default, skip_serializing_if = "remote_view_is_main")]
+    pub view: u8,
     /// FLV 첫 영상 태그에서 꺼낸 avcC 그대로(base64).
     pub avcc: String,
 }
@@ -599,6 +685,33 @@ pub fn encode_video_frame_meta(keyframe: bool, ts_ms: u32) -> [u8; VIDEO_FRAME_M
 /// (키프레임인가, ts_ms). 모르는 flags 비트는 무시한다(마이너 호환).
 pub fn decode_video_frame_meta(meta: [u8; VIDEO_FRAME_META_BYTES]) -> (bool, u32) {
     (meta[0] & 1 == 1, u32::from_le_bytes([meta[1], meta[2], meta[3], meta[4]]))
+}
+
+#[cfg(test)]
+mod display_thumbnail_tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_size_keeps_the_aspect_inside_the_box_and_is_even() {
+        assert_eq!(display_thumbnail_size(5120, 2880), Some((256, 144)));
+        assert_eq!(display_thumbnail_size(3024, 1964), Some((246, 160)));
+        assert_eq!(display_thumbnail_size(1080, 1920), Some((90, 160)));
+        assert_eq!(display_thumbnail_size(100, 60), Some((100, 60)), "a small screen is not blown up");
+        assert_eq!(display_thumbnail_size(0, 1080), None);
+    }
+
+    #[test]
+    fn thumbnail_pixels_round_trip_and_lying_sizes_are_refused() {
+        let good = RemoteDisplayThumbnail::from_rgb(2, 1, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(good.rgb_bytes(), Some(vec![1, 2, 3, 4, 5, 6]));
+        assert!(RemoteDisplayThumbnail::from_rgb(2, 2, &[0; 6]).is_none());
+        assert!(RemoteDisplayThumbnail::from_rgb(DISPLAY_THUMBNAIL_MAX_WIDTH + 1, 1, &vec![0; (DISPLAY_THUMBNAIL_MAX_WIDTH as usize + 1) * 3]).is_none());
+        assert_eq!(RemoteDisplayThumbnail { w: 3, ..good.clone() }.rgb_bytes(), None);
+        assert_eq!(RemoteDisplayThumbnail { rgb: Redacted::new("not base64!".into()), ..good }.rgb_bytes(), None);
+        let largest = RemoteDisplayThumbnail::from_rgb(DISPLAY_THUMBNAIL_MAX_WIDTH, DISPLAY_THUMBNAIL_MAX_HEIGHT, &vec![7; (DISPLAY_THUMBNAIL_MAX_WIDTH * DISPLAY_THUMBNAIL_MAX_HEIGHT * 3) as usize]).unwrap();
+        let message = HostToViewerMessage::DisplayThumbnail { display_id: 1, image: Some(largest) };
+        assert!(encode_control_frame(&message).is_ok(), "the largest thumbnail fits in one control message");
+    }
 }
 
 #[cfg(test)]
@@ -941,6 +1054,7 @@ mod tests {
             fps: 60,
             rung: 0,
             boost: false,
+            view: 0,
             avcc: RemoteVideoStreamHeader::encode_avcc(&[1, 0x64, 0, 0x0b]),
         };
         assert_eq!(header.avcc_bytes().unwrap(), vec![1, 0x64, 0, 0x0b]);

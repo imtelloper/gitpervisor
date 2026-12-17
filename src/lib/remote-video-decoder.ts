@@ -48,7 +48,7 @@ export type RemoteViewerLinkMessage =
 
 // `ViewerNetToGuiMessage` 의 type 전부. "Displays" 가 빠져 있던 동안 세션 도중의 모니터 목록이 조용히 버려졌다(실기 2026-12-09:
 // 동의 창을 거친 Wayland 호스트 접속에서 툴바의 모니터 선택이 안 떴다) — type 을 늘리면 여기도 늘린다.
-const REMOTE_LINK_JSON_TYPES: ReadonlySet<string> = new Set(["State", "Path", "LinkHealth", "VideoHeader", "Notice", "Displays", "PermissionChanged", "CursorShape"]);
+const REMOTE_LINK_JSON_TYPES: ReadonlySet<string> = new Set(["State", "Path", "LinkHealth", "VideoHeader", "Notice", "Displays", "PermissionChanged", "CursorShape", "DisplayThumbnail", "ViewEnded"]);
 const remoteLinkUtf8 = new TextDecoder();
 
 /** Channel 메시지 하나 `[u8 종류][본문]` 을 푼다. 종류 1 = JSON(`ViewerNetToGuiMessage`), 2 = 영상 프레임. */

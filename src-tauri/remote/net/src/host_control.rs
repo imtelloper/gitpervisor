@@ -90,7 +90,7 @@ where
                         }
                     }
                 }
-                Ok(Some((LocalFrameKind::Video, _))) => {
+                Ok(Some((LocalFrameKind::Video | LocalFrameKind::ViewVideo, _))) => {
                     eprintln!("remote-net: GUI sent a video frame on the control link");
                     break;
                 }

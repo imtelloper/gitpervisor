@@ -304,6 +304,27 @@ pub fn remote_saved_host_unusable(detail: &dyn Display) -> String {
 
 // ── 뷰어 창 · 뷰어 net 프로세스(remote_viewer_link.rs — 내가 다른 PC 에 접속) ──
 
+pub fn remote_viewer_display_window_title(host_name: &str, display_number: u32) -> String {
+    match lang() {
+        Lang::Ko => format!("원격 — {host_name} · 모니터 {display_number}"),
+        Lang::En => format!("Remote — {host_name} · display {display_number}"),
+    }
+}
+
+pub fn remote_viewer_display_windows_full(max: u8) -> String {
+    match lang() {
+        Lang::Ko => format!("모니터 창은 {max}개까지 열 수 있습니다 — 열린 창 하나를 닫고 다시 시도하세요"),
+        Lang::En => format!("Up to {max} display windows can be open — close one and try again"),
+    }
+}
+
+pub fn remote_viewer_display_window_gone() -> &'static str {
+    match lang() {
+        Lang::Ko => "이 모니터 창의 연결이 이미 끝났습니다",
+        Lang::En => "The connection behind this display window has already ended",
+    }
+}
+
 pub fn remote_viewer_window_title(host_name: &str) -> String {
     match lang() {
         Lang::Ko => format!("원격 — {host_name}"),

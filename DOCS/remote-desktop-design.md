@@ -1322,7 +1322,17 @@ nvenc `-maxrate`와 x264 `-maxrate`/`-bufsize`에 실린다 — **qsv(ICQ)와 am
 - **모니터는 한 번에 하나.** 도우미가 디스플레이 목록(id·크기·주 모니터)을 주고, 뷰어 툴바가 고르면 그 출력으로 캡쳐 자식을 다시
   띄운다. M1은 주 모니터만이었고, **전환은 2026-12-03 구현** — 호스트 net이 세션 중의 `SelectDisplay`를 받아(보기 전용 포함,
   도우미가 알린 번호만) 새 실행으로 다시 띄운다. 재시작은 다른 뷰어발 재시작과 같은 1초 관문을 지나고, 멈춰 있으면 번호만 바꿔
-  다음 `Resume`이 그 출력을 잡는다(`host_session.rs`의 `select_display`). 입력 좌표 기준은 도우미가 `CaptureStart`마다 옮긴다. `ddagrab`의 출력 번호를 해상도로 맞추면 안 된다는 기존 교훈(`record.rs:327`)이 그대로 적용된다.
+  다음 `Resume`이 그 출력을 잡는다(`host_session.rs`의 `select_display`). 툴바는 모니터를 **축소 화면 카드로 가로로** 펼친다(2026-12-17) —
+  보는 모니터는 뷰어가 영상에서 줄이고, 나머지는 `DisplayThumbnails`로 호스트가 한 장씩 찍어 보낸다(`capture_snapshot.rs` — 캡쳐 자식과 같은
+  원본을 열어 첫 장만 낸다. 같은 출력을 두 번 복제하지 않으려고 잡는 모니터는 찍지 않는다). 입력 좌표 기준은 도우미가 `CaptureStart`마다 옮긴다.
+  카드의 [새 창]은 **같은 세션 안에서** 다른 모니터를 따로 보는 보조 화면을 연다(2026-12-17, 최대 3개 — 번호 1..3, 0 = 주 화면).
+  승인 · 배너 · 끝날 때 잠그기를 하나로 두려고 접속을 따로 걸지 않는다(같은 뷰어 키의 두 번째 접속은 릴레이 수신을 빼앗는다). 호스트는
+  화면마다 캡쳐 실행 · 단방향 스트림을 따로 열고(머리의 `view`), 도우미는 화면마다 감독자를 하나씩 둔다(권한 있는 입력 중계 파이프는 실행
+  번호로 짝지어 주 감독자와 겹치므로 보조 화면은 쓰지 않는다). 보조 화면은 사다리 · Ack 없이 연 순간 주 화면의 단을 쓰고 커서를 영상에 굽는다.
+  뷰어 net은 머리를 읽어 화면별로 나눠 차례로 넘기고(`ViewVideo` 로컬 프레임 `[view][meta][AVCC]`), 앱은 그 접속의 보조 창으로 보낸다.
+  보조 창의 입력은 `ViewInput`으로 가고, 호스트 net은 화면이 바뀔 때만 도우미에 `InputView`를 보내 좌표 기준을 그 모니터로 옮긴다.
+  끝나는 경우: 모니터 구성이 바뀜(도우미가 전부 닫는다) · 주 화면이 그 모니터를 고름 · 로그온 화면(열지 않는다) · Wayland(모니터 하나뿐) →
+  `ViewEnded`. 접속이 끝나면 보조 창은 끊김을 받고 스스로 닫는다. 미실측: 실제 다중 모니터 원격 PC에서의 동작 · macOS/Linux 실기. `ddagrab`의 출력 번호를 해상도로 맞추면 안 된다는 기존 교훈(`record.rs:327`)이 그대로 적용된다.
 - **`output_idx`는 DXGI 쪽 번호이고, 어댑터가 갈리면 인자 모양이 달라진다**`[실측 ①]`. 하이브리드 노트북에서는 DXGI 열거와
   GDI(`EnumDisplayDevices`)가 다르게 보고한다 — 이 PC의 DisplayLink 모니터는 GDI에서는 "DisplayLink USB Device"지만 DXGI에서는
   NVIDIA 어댑터의 출력 4이고, `ddagrab` + nvenc 직결로 잡혔다(첫 프레임 290~390ms). 이 PC는 출력 5개가 전부 DXGI 어댑터 0 밑이라
@@ -1730,6 +1740,12 @@ GNOME Wayland 호스트(2026-12-09)는 XWayland(`DISPLAY`)가 있으면 X11 과 
 | V→H | `VideoAck` | `runId`, `lastTsMs`, `decodeQueue` | 500ms마다. 사다리 판단용 — `lastTsMs`가 주 신호이고 `decodeQueue`는 보조다(하드웨어 디코드에서는 밀려도 0 — §6.5). **M1a 구현은 뷰어 net이 "GUI에 넘긴 마지막 프레임"으로 스스로 만들고 `decodeQueue`는 늘 0이다** — 창이 `frames_done`에 실어 보내는 "마지막으로 그린 프레임"을 뷰어 net으로 넘길 로컬 메시지가 `core`에 없다. GUI가 8MiB까지 받아 두므로 호스트의 사다리는 그 상한이 찰 때까지 창의 디코드 밀림을 보지 못한다(§14-A70) |
 | V→H | `Pause` / `Resume` | — | 뷰어 창 숨김·최소화(§6.5). `Pause` = 캡쳐 정지, `Resume` = 다시 띄움(새 `runId`의 새 스트림 · 새 키프레임). **디코더 오류 복구에도 쓴다** — 뷰어가 `Pause` → `Resume`을 이어 보내면 호스트가 캡쳐를 다시 띄운다(긴 GOP라 키프레임이 저절로 오지 않는다 — §6.5). 전용 메시지는 만들지 않는다 |
 | V→H | `SelectDisplay` | `displayId` | M2 |
+| V→H | `DisplayThumbnails` | — | 모니터 고르기 카드의 축소 화면을 청한다(2026-12-17). 세션 중(보기 전용 포함)에만 받고 3초에 한 번만 따른다. 도우미가 지금 잡지 않는 모니터마다 `--snapshot` 자식을 차례로 띄워 한 장씩 찍는다(로그온 화면은 찍지 않는다). 옛 호스트는 `Unknown`으로 버린다 — 뷰어는 12초 뒤 카드에 모양만 그린다 |
+| V→H | `OpenView` | `view`, `displayId` | 보조 화면(모니터를 새 창으로)을 연다 · 이미 열린 번호면 그 모니터로 새 실행(2026-12-17). 세션 중에만, 범위 밖 번호 · 알린 적 없는 모니터 · 주 화면이나 다른 보조 화면이 보는 모니터 · 로그온 화면은 `ViewEnded`로 거절한다 |
+| V→H | `CloseView` | `view` | 보조 화면을 거둔다(그 창을 닫았다). 없는 번호는 버린다 |
+| V→H | `ViewInput` | `view`, `events` | 보조 화면 기준의 입력 — `Input`과 같은 검사 · 건수 상한을 지난다. 없는 화면의 입력은 버린다 |
+| H→V | `ViewEnded` | `view` | 보조 화면이 끝났다(위 거절 · 모니터 구성 변경 · 주 화면이 그 모니터를 골랐다). 옛 뷰어는 `Unknown`으로 버린다 |
+| H→V | `DisplayThumbnail` | `displayId`, `image?` = `{w, h, rgb}` | 위의 답, 모니터마다 하나. RGB를 base64로, 256×160 상자 안(제어 메시지 상한 안에 든다). `image`가 없으면 그 모니터를 잡지 못했다(Wayland는 포털로 고른 하나뿐이다). 뷰어 net은 연결 뒤에만, 따로 센 건수(10초에 64) 안에서 크기 · 길이를 본 뒤 넘긴다 |
 | H→V | `HostNotice` | `kind`, `detail?` | §7.5. `detail`은 제어·양방향 제어 문자를 지우고 길이를 자른 뒤 텍스트로만 렌더(순수 함수 하나). 종류는 `wire.rs`의 `RemoteHostNoticeKind` 열세 가지(M1a의 열한 가지 + M1b의 `controlRestored` · `displayMoved` — 후자는 §11.3 · §13-Q42). **통지를 거두는 방법은 M1b가 `controlRestored` 한 종류로 정했다**(§7.5 — `elevatedWindow` · `secureDesktop`이 풀렸다는 신호. 뷰어는 그 셋을 하나의 상태로 다루고 `controlRestored` 자체는 띄우지 않는다. 그 밖의 종류는 M1a처럼 종류마다 최근 것 하나를 띄우고 사용자가 닫는다). 모르는 종류는 `Unknown`으로 받는 호환 추가라 `REMOTE_WIRE_MINOR`는 올리지 않았다(아직 출하 전). **호스트 구현이 지켜야 할 상한**: 뷰어 net은 `HelloAck` 전의 `HostNotice`를 버리고, `HostNotice` + `PinRequired`가 **10초에 50건**, 영상 스트림 머리가 **10초에 30건**을 넘으면 `protocolViolation`으로 끊는다(정상 최악은 인코더 후보 전환 · 백오프 재시작 · 재개 · 단 변경을 다 더해 스물 남짓). 알림 폭주가 승인 전에도 뷰어 GUI로 흘러 메인 루프에 쌓이는 것을 막는다(§6.5) |
 | H→V | `Displays` | `displays[]`, `captureDisplayId?` | 세션 도중 모니터 구성이 바뀌었다(§11.3 — 2026-11-30). `HelloAck.displays`를 갈아 끼우고, `captureDisplayId`(잡던 디스플레이의 새 번호 — 옛 호스트는 싣지 않는다)로 툴바의 선택을 바로 맞춘다. 잡던 디스플레이가 사라졌으면 뒤에 `HostNotice { displayMoved }`가 따른다. 옛 뷰어는 모르는 type이라 버린다 — minor 그대로. 뷰어 net은 연결 뒤에만, `HostNotice`와 같은 건수(10초에 50) 안에서 넘긴다 |
 | 양쪽 | `Ping` / `Pong` | `nonce` | RTT 표시용(전송 keepalive는 iroh가 한다) |

@@ -464,8 +464,8 @@ pub enum HostConnectionStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostViewerMessageAction {
     Ignore,
-    /// 검증을 지난 입력. `dropped` 는 걸러 낸 개수 — 내용은 세지 않는다.
-    Inject { events: Vec<RemoteInputEvent>, dropped: usize },
+    /// 검증을 지난 입력. `dropped` 는 걸러 낸 개수 — 내용은 세지 않는다. `view` = 포인터 좌표의 기준 화면(0 = 주 화면, `ViewInput`).
+    Inject { events: Vec<RemoteInputEvent>, dropped: usize, view: u8 },
     InputDiscarded { count: usize },
     ReleaseAll,
     VideoAck { run_id: u32, last_ts_ms: u32, decode_queue: u32 },
@@ -488,6 +488,18 @@ pub enum HostViewerMessageAction {
     SetDisplayMode { display_id: u32, width: u32, height: u32 },
     /// 뷰어가 바꾼 커서 선택(원격 도입 설계서 §10-P) — 제어 세션의 것. `on` = 영상에 커서를 그린다.
     VideoCursor { on: bool },
+    /// 모니터 고르기 카드의 축소 화면 — 세션(보기 전용 포함)의 것. 3초 간격은 세션 루프가 본다(`host_display_thumbnails_request_due`).
+    DisplayThumbnails,
+    /// 모니터를 새 창으로(보조 화면) — 세션(보기 전용 포함)의 것. 번호 범위 · 목록에 있는 모니터인지 · 다른 화면과 겹치는지는 세션 루프가 본다.
+    OpenView { view: u8, display_id: u32 },
+    CloseView { view: u8 },
+}
+
+/// 축소 화면 요청을 따르는 최소 간격 — 모니터마다 캡쳐 자식을 띄우는 일이라 뷰어가 폭주시키지 못하게.
+pub const HOST_DISPLAY_THUMBNAILS_MIN_INTERVAL_MS: u64 = 3_000;
+
+pub fn host_display_thumbnails_request_due(last_request_ms: Option<u64>, now_ms: u64) -> bool {
+    last_request_ms.is_none_or(|last| now_ms.saturating_sub(last) >= HOST_DISPLAY_THUMBNAILS_MIN_INTERVAL_MS)
 }
 
 /// 뷰어의 해상도 바꾸기를 따르는 최소 간격 — 모니터가 깜빡이며 모드를 오가는 것을 뷰어가 폭주시키지 못하게.
@@ -554,24 +566,29 @@ impl HostCaptureRestartGate {
     }
 }
 
+fn route_viewer_input(view: u8, events: Vec<RemoteInputEvent>, may_control: bool, input_rate: &mut HostInputRateWindow, now_ms: u64) -> HostViewerMessageAction {
+    let received = events.len();
+    if !may_control {
+        return HostViewerMessageAction::InputDiscarded { count: received };
+    }
+    let (mut events, _) = retain_injectable_input_events(events);
+    events.truncate(input_rate.admit(now_ms, events.len()));
+    if events.is_empty() {
+        return HostViewerMessageAction::InputDiscarded { count: received };
+    }
+    HostViewerMessageAction::Inject { dropped: received - events.len(), events, view }
+}
+
 /// 뷰어가 제어 스트림으로 보낸 메시지 하나를 어떻게 다룰지. 승인 전이든 세션 중이든 이 함수를 지난다.
 pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMessage, input_rate: &mut HostInputRateWindow, now_ms: u64) -> HostViewerMessageAction {
     let in_session = matches!(stage, HostConnectionStage::InSession { .. });
     let may_control = stage == HostConnectionStage::InSession { permission: RemotePermission::Control };
     match message {
-        ViewerToHostMessage::Input { events } => {
-            let events = events.into_inner();
-            let received = events.len();
-            if !may_control {
-                return HostViewerMessageAction::InputDiscarded { count: received };
-            }
-            let (mut events, _) = retain_injectable_input_events(events);
-            events.truncate(input_rate.admit(now_ms, events.len()));
-            if events.is_empty() {
-                return HostViewerMessageAction::InputDiscarded { count: received };
-            }
-            HostViewerMessageAction::Inject { dropped: received - events.len(), events }
-        }
+        ViewerToHostMessage::Input { events } => route_viewer_input(0, events.into_inner(), may_control, input_rate, now_ms),
+        // 보조 화면 창의 입력도 같은 권한 · 같은 초당 상한이다 — 창을 나눠 상한을 늘리지 못한다
+        ViewerToHostMessage::ViewInput { view, events } => route_viewer_input(view, events.into_inner(), may_control, input_rate, now_ms),
+        ViewerToHostMessage::OpenView { view, display_id } if in_session => HostViewerMessageAction::OpenView { view, display_id },
+        ViewerToHostMessage::CloseView { view } if in_session => HostViewerMessageAction::CloseView { view },
         ViewerToHostMessage::ReleaseAll if may_control => HostViewerMessageAction::ReleaseAll,
         ViewerToHostMessage::VideoAck { run_id, last_ts_ms, decode_queue } if in_session => HostViewerMessageAction::VideoAck { run_id, last_ts_ms, decode_queue },
         ViewerToHostMessage::Pause if in_session => HostViewerMessageAction::Pause,
@@ -595,6 +612,8 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
         ViewerToHostMessage::SetDisplayMode { display_id, width, height } if may_control => HostViewerMessageAction::SetDisplayMode { display_id, width, height },
         // 보기 전용 세션(낮춘 세션 포함)은 뷰어 포인터를 쓰지 않으니 영상의 커서가 유일한 커서다 — 숨기지 못한다
         ViewerToHostMessage::VideoCursor { on } if may_control => HostViewerMessageAction::VideoCursor { on },
+        // 보기 전용 세션도 받는다 — 모니터 고르기와 같다(무엇을 볼지이고, 그 화면들은 이미 볼 수 있다)
+        ViewerToHostMessage::DisplayThumbnails if in_session => HostViewerMessageAction::DisplayThumbnails,
         // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 보기 전용 세션의 잠그기 · 모르는 type
         _ => HostViewerMessageAction::Ignore,
     }
@@ -1272,7 +1291,7 @@ mod tests {
                 RemoteInputEvent::Unknown,
             ]),
         };
-        let HostViewerMessageAction::Inject { events, dropped } = route_viewer_message(control, mixed, &mut rate, T0) else { panic!("제어 세션의 입력은 주입돼야 한다") };
+        let HostViewerMessageAction::Inject { events, dropped, view: 0 } = route_viewer_message(control, mixed, &mut rate, T0) else { panic!("제어 세션의 입력은 주입돼야 한다") };
         assert!(events == vec![RemoteInputEvent::Key { code: "KeyA".into(), down: true, repeat: false }, RemoteInputEvent::Move { x: 65535, y: 0 }]);
         assert_eq!(dropped, 3);
         assert_eq!(route_viewer_message(control, ViewerToHostMessage::ReleaseAll, &mut rate, T0), HostViewerMessageAction::ReleaseAll);
@@ -1291,6 +1310,25 @@ mod tests {
             assert_eq!(route_viewer_message(stage, ViewerToHostMessage::SelectDisplay { display_id: 1 }, &mut rate, T0), HostViewerMessageAction::SelectDisplay { display_id: 1 });
         }
         assert_eq!(route_viewer_message(HostConnectionStage::AwaitingApproval, ViewerToHostMessage::SelectDisplay { display_id: 1 }, &mut rate, T0), HostViewerMessageAction::Ignore);
+
+        // 축소 화면도 같다 — 승인 전에는 화면을 한 장도 내주지 않는다
+        for stage in [view, control] {
+            assert_eq!(route_viewer_message(stage, ViewerToHostMessage::DisplayThumbnails, &mut rate, T0), HostViewerMessageAction::DisplayThumbnails);
+        }
+        assert_eq!(route_viewer_message(HostConnectionStage::AwaitingApproval, ViewerToHostMessage::DisplayThumbnails, &mut rate, T0), HostViewerMessageAction::Ignore);
+        assert!(host_display_thumbnails_request_due(None, T0));
+        assert!(!host_display_thumbnails_request_due(Some(T0), T0 + HOST_DISPLAY_THUMBNAILS_MIN_INTERVAL_MS - 1));
+        assert!(host_display_thumbnails_request_due(Some(T0), T0 + HOST_DISPLAY_THUMBNAILS_MIN_INTERVAL_MS));
+
+        // 보조 화면(모니터를 새 창으로): 열고 닫기는 세션 중이면 보기 전용이어도, 그 창의 입력은 제어 세션만 — 주 화면과 같은 상한을 쓴다
+        for stage in [view, control] {
+            assert_eq!(route_viewer_message(stage, ViewerToHostMessage::OpenView { view: 1, display_id: 2 }, &mut rate, T0), HostViewerMessageAction::OpenView { view: 1, display_id: 2 });
+            assert_eq!(route_viewer_message(stage, ViewerToHostMessage::CloseView { view: 1 }, &mut rate, T0), HostViewerMessageAction::CloseView { view: 1 });
+        }
+        assert_eq!(route_viewer_message(HostConnectionStage::AwaitingApproval, ViewerToHostMessage::OpenView { view: 1, display_id: 2 }, &mut rate, T0), HostViewerMessageAction::Ignore);
+        let view_move = || ViewerToHostMessage::ViewInput { view: 2, events: Redacted::new(vec![RemoteInputEvent::Move { x: 1, y: 1 }]) };
+        assert_eq!(route_viewer_message(view, view_move(), &mut rate, T0 + 5_000), HostViewerMessageAction::InputDiscarded { count: 1 });
+        assert!(matches!(route_viewer_message(control, view_move(), &mut rate, T0 + 5_000), HostViewerMessageAction::Inject { view: 2, dropped: 0, .. }));
     }
 
     #[test]
@@ -1384,7 +1422,7 @@ mod tests {
         assert_eq!(injected, INPUT_EVENTS_PER_SECOND_MAX as usize);
         assert_eq!(route_viewer_message(control, ViewerToHostMessage::ReleaseAll, &mut rate, T0 + 10), HostViewerMessageAction::ReleaseAll);
         // 묶음 하나는 256개까지만
-        assert!(matches!(route_viewer_message(control, key_input(INPUT_EVENTS_PER_BATCH_MAX + 50), &mut rate, T0 + 1_010), HostViewerMessageAction::Inject { events, dropped: 50 } if events.len() == INPUT_EVENTS_PER_BATCH_MAX));
+        assert!(matches!(route_viewer_message(control, key_input(INPUT_EVENTS_PER_BATCH_MAX + 50), &mut rate, T0 + 1_010), HostViewerMessageAction::Inject { events, dropped: 50, .. } if events.len() == INPUT_EVENTS_PER_BATCH_MAX));
         // 1초가 지나면 다시 받는다
         assert!(matches!(route_viewer_message(control, key_input(1), &mut rate, T0 + 2_010), HostViewerMessageAction::Inject { dropped: 0, .. }));
     }

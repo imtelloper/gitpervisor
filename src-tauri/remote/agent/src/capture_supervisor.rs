@@ -165,6 +165,8 @@ enum CaptureSupervisorEvent {
     Stop { stopped: mpsc::Sender<()> },
     FirstFrame { run: u64 },
     OutputEnded { run: u64 },
+    /// 이 감독은 권한 입력 중계로 띄우지 않는다(`spawn_view_thread`) — 첫 이벤트로 한 번.
+    NoRelay,
 }
 
 pub(crate) struct CaptureSupervisor {
@@ -179,6 +181,17 @@ impl CaptureSupervisor {
     pub(crate) fn spawn_thread(net: NetFrameWriter, desktop_is_elsewhere: fn() -> bool, on_gave_up: impl Fn(u64) + Send + 'static) -> io::Result<Self> {
         let first_frame_timeout = Duration::from_millis(ENCODER_FIRST_FRAME_TIMEOUT_MS);
         Self::spawn_thread_with(net, desktop_is_elsewhere, display_wake_before_counting_failure(), first_frame_timeout, on_gave_up)
+    }
+
+    /// 보조 화면(모니터를 새 창으로)의 감독 — `net` 은 그 화면 번호를 단 것(`NetFrameWriter::for_view`). 권한 입력 중계로 띄우지 않는다:
+    /// 중계는 실행 번호로 파이프를 짝짓는데 감독마다 번호가 0 부터라 주 화면의 실행과 겹친다. 보안 화면 동안 보조 화면은 데스크톱이
+    /// 돌아오기를 기다린다.
+    pub(crate) fn spawn_view_thread(net: NetFrameWriter, desktop_is_elsewhere: fn() -> bool, on_gave_up: impl Fn(u64) + Send + 'static) -> io::Result<Self> {
+        let supervisor = Self::spawn_thread(net, desktop_is_elsewhere, on_gave_up)?;
+        if supervisor.events.send(CaptureSupervisorEvent::NoRelay).is_err() {
+            return Err(io::Error::other("the capture supervisor thread ended at once"));
+        }
+        Ok(supervisor)
     }
 
     /// `wake_display` = 첫 프레임 없이 끝난 실행을 인코더 탓으로 세기 전에 한 번(후보마다) 부를 화면 깨우기. 테스트는 실제 입력 대신 셈을 넘긴다.
@@ -277,13 +290,15 @@ struct RelayCaptureChoice {
     failing: bool,
     /// 다음 한 번은 중계를 건너뛰고 이 사용자로 띄운다.
     skip_once: bool,
+    /// 이 감독은 중계를 쓰지 않는다(보조 화면 — `spawn_view_thread`).
+    disabled: bool,
 }
 
 impl RelayCaptureChoice {
     /// None = 이 도우미가 직접 띄운다(중계가 없거나 · 건너뛰거나 · 중계가 띄우지 못했다).
     #[cfg_attr(not(windows), allow(unused_variables))]
     fn start(&mut self, spec: &CaptureChildSpec, run: u64, net: &NetFrameWriter, events: &mpsc::Sender<CaptureSupervisorEvent>) -> Option<RunningCaptureChild> {
-        if std::mem::take(&mut self.skip_once) || !relay_capture_is_available() {
+        if std::mem::take(&mut self.skip_once) || self.disabled || !relay_capture_is_available() {
             return None;
         }
         // 중계가 띄우는 SYSTEM 캡쳐는 Cisco OpenH264 를 로드하지 않는다(h264_openh264.rs — 권한 상승 통로) — 보내 봐야 인코더 실패로
@@ -344,6 +359,7 @@ impl CaptureSupervision {
                     self.wanted = Some(WantedCapture { request_id, request, fallback, desktop_retry_ms: None, display_woken_for_candidate: None, stand_in_unusable: false });
                     self.launch_current_candidate();
                 }
+                Some(CaptureSupervisorEvent::NoRelay) => self.relay_choice.disabled = true,
                 Some(CaptureSupervisorEvent::Stop { stopped }) => {
                     self.stop_running_child();
                     self.wanted = None;
@@ -502,7 +518,8 @@ impl CaptureSupervision {
             },
             Some(program) => {
                 let names: Vec<&str> = wanted.request.candidates.iter().map(|spec| spec.encoder_name).collect();
-                let stand_in_index = security_screen_stand_in(&names, wanted.fallback.candidate(), relay_capture_is_available(), (self.desktop_is_elsewhere)(), wanted.stand_in_unusable);
+                let relay_available = !self.relay_choice.disabled && relay_capture_is_available();
+                let stand_in_index = security_screen_stand_in(&names, wanted.fallback.candidate(), relay_available, (self.desktop_is_elsewhere)(), wanted.stand_in_unusable);
                 // 대역을 중계가 띄우지 못하면 대역을 이 사용자로 띄우지 않는다 — 지금 후보(openh264)로 간다
                 let relayed = match stand_in_index.map(|index| &wanted.request.candidates[index]) {
                     Some(stand_in_spec) => {
@@ -692,7 +709,7 @@ impl Drop for RunningCaptureChild {
     }
 }
 
-fn capture_child_command(program: &Path, args: &[String]) -> Command {
+pub(crate) fn capture_child_command(program: &Path, args: &[String]) -> Command {
     let mut command = Command::new(program);
     // stderr 는 물려준다 — 인코더가 왜 안 열렸는지(드라이버 DLL 없음 등)가 도우미 로그에 남는다. 화면 내용은 stdout 으로만 간다.
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
@@ -1200,7 +1217,7 @@ mod tests {
     fn without_an_elevated_relay_every_capture_child_is_started_by_this_agent() {
         // 테스트 프로세스에는 중계가 없다 — 감독 루프의 다른 시험이 이 사용자로 띄우는 길을 잰다는 전제
         assert!(!relay_capture_is_available());
-        let mut choice = RelayCaptureChoice { failing: false, skip_once: true };
+        let mut choice = RelayCaptureChoice { failing: false, skip_once: true, disabled: false };
         let (net, _) = memory_net_writer();
         let (events, _) = mpsc::channel();
         let only = CaptureChildSpec {
@@ -1353,6 +1370,9 @@ mod tests {
                         runs.push(Vec::new());
                     }
                     runs.last_mut().expect("capture output does not start with an FLV file header").extend_from_slice(body);
+                }
+                LocalFrameKind::ViewVideo => {
+                    panic!("the main capture wrote a view video frame");
                 }
             }
             rest = &rest[LOCAL_FRAME_PREFIX_BYTES + body_len..];
@@ -1704,6 +1724,7 @@ mod tests {
                         frames += usize::from(matches!(item, FlvVideoItem::Frame { .. }));
                     }
                 }
+                (LocalFrameKind::ViewVideo, _) => panic!("the main capture wrote a view video frame"),
                 (LocalFrameKind::Json, body) => {
                     let message: AgentToNetMessage = decode_local_json_body(&body).unwrap();
                     // 보안 화면 · 입력 닿음 알림은 끼어도 된다 — 캡쳐 끝 · 세션 끝은 안 된다

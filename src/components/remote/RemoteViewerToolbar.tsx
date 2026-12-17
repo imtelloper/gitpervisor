@@ -3,13 +3,14 @@
 // 따로 놀았다(2026-12-01 사용자). 높이는 32px 그대로 — 원격 화면 면적이 중요하다. 이 창이 받는 창 권한은 자기 창 끌기 · 최소화 ·
 // 최대화 · 전체 화면뿐이다(capabilities/remote-viewer.json).
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Keyboard, Languages, Lock, Maximize, Minimize, Monitor, MousePointer2, Pause, Play, Proportions, TimerReset, Unplug, X, ZoomIn } from "lucide-react";
+import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, FolderOpen, Keyboard, Languages, Lock, Maximize, Minimize, MousePointer2, Pause, Play, Proportions, TimerReset, Unplug, X, ZoomIn } from "lucide-react";
 import { type Ref, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, type RemoteConnectionPath, type RemoteViewerTab } from "../../lib/ipc";
 import { parseRemoteViewerCursorShape, REMOTE_VIEWER_CURSOR_SHAPES, type RemoteViewerCursorShape } from "../../lib/remote-viewer-cursor";
 import { REMOTE_VIEWER_SCALE_PERCENTS, type RemoteVideoStats, type RemoteViewerScale } from "../../lib/remote-video-decoder";
+import type { RemoteDisplayThumbnailState } from "../../lib/remote-display-thumbnail";
 import {
   remoteViewerDisconnectShown,
   type RemoteViewerDisplayModeChoice,
@@ -18,6 +19,7 @@ import {
   type RemoteViewerSessionView,
 } from "../../lib/remote-viewer-session";
 import { WindowControls } from "../WindowControls";
+import { RemoteViewerDisplayPicker } from "./RemoteViewerDisplayPicker";
 
 const remoteViewerFocusCls = "outline-none focus-visible:ring-1 focus-visible:ring-accent";
 const remoteViewerToolBtnBaseCls = `flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11px] transition-colors ${remoteViewerFocusCls}`;
@@ -260,6 +262,8 @@ export function RemoteViewerSessionControls({
   lock,
   displayMode,
   onSelectDisplay,
+  displayThumbnails,
+  onOpenDisplayWindow,
   reconnectPending,
   onDisconnect,
 }: {
@@ -287,6 +291,10 @@ export function RemoteViewerSessionControls({
   /** 지금 보는 모니터의 해상도 메뉴 — 제어 세션이고 고를 것이 둘 이상일 때만 준다(§8-N). */
   displayMode?: { choice: RemoteViewerDisplayModeChoice; onChange: (displayId: number, width: number, height: number) => void };
   onSelectDisplay: (displayId: number) => void;
+  /** 모니터 고르기 카드의 그림 — 카드를 열 때 `onOpen` 으로 새로 청한다. */
+  displayThumbnails: { states: ReadonlyMap<number, RemoteDisplayThumbnailState>; onOpen: () => void };
+  /** 그 모니터를 새 창(보조 화면)으로 — `displayNumber` 는 카드의 순번(1부터). */
+  onOpenDisplayWindow: (displayId: number, displayNumber: number) => void;
   /** 자동 재접속을 기다리거나 다시 거는 중 — 끊긴 사이에도 [끊기]를 남긴다(그때 누르면 재접속을 멈춘다). */
   reconnectPending: boolean;
   onDisconnect: () => void;
@@ -371,26 +379,14 @@ export function RemoteViewerSessionControls({
           )}
           <span className={`mx-1 ${remoteViewerDividerCls}`} aria-hidden />
           {link.displays.length > 1 && (
-            <label
-              className={remoteViewerSelectBoxCls}
-              title={t.displayLabel}
-            >
-              <Monitor size={12} className="pointer-events-none absolute left-2" aria-hidden />
-              <select
-                data-gpv="remote-viewer-display-select"
-                aria-label={t.displayLabel}
-                value={view.displayId ?? link.displays.find((d) => d.primary)?.id ?? link.displays[0].id}
-                onChange={(e) => onSelectDisplay(Number(e.target.value))}
-                className={remoteViewerSelectCls}
-              >
-                {link.displays.map((display, index) => (
-                  <option key={display.id} value={display.id} className={remoteViewerOptionCls}>
-                    {t.displayOption(index + 1, display)}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />
-            </label>
+            <RemoteViewerDisplayPicker
+              displays={link.displays}
+              currentDisplayId={view.displayId ?? link.displays.find((d) => d.primary)?.id ?? link.displays[0].id}
+              thumbnails={displayThumbnails.states}
+              onOpen={displayThumbnails.onOpen}
+              onSelect={onSelectDisplay}
+              onOpenWindow={onOpenDisplayWindow}
+            />
           )}
           {displayMode && (
             <label

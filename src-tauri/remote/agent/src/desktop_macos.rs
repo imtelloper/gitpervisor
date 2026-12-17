@@ -189,6 +189,24 @@ impl MacDesktop {
         crate::capture_args::macos_capture_child_specs(display.id, display.pixel_width, display.pixel_height, rung, viewer_box)
     }
 
+    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
+        display_output_for_id(&self.offered, display_id)
+            .map(|display| crate::capture_args::macos_capture_child_specs(display.id, display.pixel_width, display.pixel_height, rung, viewer_box))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn aim_pointer_at_display(&mut self, display_id: u32) {
+        if let Some(display) = display_output_for_id(&self.offered, display_id) {
+            self.input.aim_pointer_at(Some(pointer_target_of(display)));
+        }
+    }
+
+    pub(crate) fn snapshot_requests(&self) -> Vec<(u32, crate::native_capture::NativeCaptureArgs)> {
+        crate::capture_snapshot::snapshot_requests(&self.offered, self.captured.as_ref(), |display| {
+            (crate::native_capture::NativeCaptureSource::MacDisplay { display_id: display.id }, display.pixel_width, display.pixel_height)
+        })
+    }
+
     /// 다시 세는 값은 싸고(디스플레이 몇 개의 질의) 캡쳐가 쓰는 바로 그 목록이라 놓치는 변화가 없다.
     pub(crate) fn display_change(&mut self) -> Option<DisplayChange> {
         let displays = enumerate_macos_displays();

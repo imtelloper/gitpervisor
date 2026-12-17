@@ -91,7 +91,7 @@ pub async fn open_local_link<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(reader
     match read_local_frame(reader).await.map_err(LocalLinkOpenError::Io)? {
         None => Err(LocalLinkOpenError::ClosedBeforeVersion),
         Some((LocalFrameKind::Json, body)) => check_local_version(&body, app_version).map_err(LocalLinkOpenError::Version),
-        Some((LocalFrameKind::Video, _)) => Err(LocalLinkOpenError::Version(LocalFrameError::UnknownKind(LocalFrameKind::Video as u8))),
+        Some((kind @ (LocalFrameKind::Video | LocalFrameKind::ViewVideo), _)) => Err(LocalLinkOpenError::Version(LocalFrameError::UnknownKind(kind as u8))),
     }
 }
 

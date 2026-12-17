@@ -237,6 +237,23 @@ impl DesktopBackend {
         }
     }
 
+    /// 모니터 고르기 카드의 축소 화면을 찍을 모니터들(`capture_snapshot::snapshot_requests`). 비어 있으면 찍을 것이 없다 — Wayland 는
+    /// 포털 동의로 고른 모니터 하나만 잡을 수 있고 그것은 지금 영상이다.
+    pub(crate) fn snapshot_requests(&self) -> Vec<(u32, crate::native_capture::NativeCaptureArgs)> {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(desktop) => crate::capture_snapshot::snapshot_requests(&desktop.offered, desktop.captured.as_ref(), |output| {
+                let source = crate::native_capture::NativeCaptureSource::Dxgi { adapter_index: output.adapter_index, output_index: output.output_index };
+                (source, output.desktop_rect.width, output.desktop_rect.height)
+            }),
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.snapshot_requests(),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.snapshot_requests(),
+            _ => Vec::new(),
+        }
+    }
+
     /// 그 디스플레이를 그 품질 단으로, 뷰어 상자 안으로 잡는 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
     /// 이 호출부터 포인터 좌표는 그 디스플레이 안의 자리로 읽힌다 — 뷰어가 보는 화면과 포인터가 가는 화면이 같아야 한다.
     // 디스플레이 번호와 품질 단을 쓰는 백엔드는 Windows 와 X11 이다(가짜는 둘 다 없다).
@@ -262,6 +279,39 @@ impl DesktopBackend {
             // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
             #[cfg(feature = "fake-agent")]
             Self::Fake(_) => vec![crate::capture_args::fake_capture_child_spec(viewer_box)],
+        }
+    }
+
+    /// 보조 화면(모니터를 새 창으로)의 인코더 후보 — `capture_child_specs` 와 달리 주 화면의 캡쳐 대상 · 포인터 기준을 건드리지 않는다.
+    /// 번호는 마지막으로 알린 목록의 것이다. 비어 있으면 그 모니터를 따로 잡을 수 없다(Wayland 는 포털이 고른 하나뿐).
+    #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(unused_variables))]
+    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(desktop) => windows_capture_child_specs(&desktop.offered, display_id, rung, viewer_box),
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 이 뒤의 포인터 좌표를 그 디스플레이(마지막으로 알린 목록의 번호) 안의 자리로 읽는다 — 보조 화면 창과 주 화면 창의 입력이 오갈 때.
+    #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(unused_variables))]
+    pub(crate) fn aim_pointer_at_display(&mut self, display_id: u32) {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(desktop) => {
+                if let Some(target) = crate::inject_windows::windows_pointer_target(&desktop.offered, display_id) {
+                    desktop.input.aim_pointer_at(Some(target));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Self::X11(desktop) => desktop.aim_pointer_at_display(display_id),
+            #[cfg(target_os = "macos")]
+            Self::MacOs(desktop) => desktop.aim_pointer_at_display(display_id),
+            _ => {}
         }
     }
 

@@ -25,10 +25,13 @@ import {
 import { WindowControls } from "../WindowControls";
 import { closeRemoteViewerWindow, enqueueRemoteViewerCommand } from "./remote-viewer-commands";
 import { RemoteViewerSession } from "./RemoteViewerSession";
+import { RemoteViewerViewWindow } from "./RemoteViewerViewWindow";
 import { RemoteViewerTabBar, type RemoteViewerTabSummary } from "./RemoteViewerToolbar";
 
 export type RemoteViewerBoot =
-  | { ok: true; bootstrap: RemoteViewerBootstrap; tabs: RemoteViewerTab[] }
+  | { ok: true; view: false; bootstrap: RemoteViewerBootstrap; tabs: RemoteViewerTab[] }
+  /** 보조 화면 창(모니터를 새 창으로) — 탭 창의 붙기(attach)를 하지 않는다. 무엇을 볼지는 그 창이 붙을 때 Rust 가 정한다. */
+  | { ok: true; view: true; bootstrap: RemoteViewerBootstrap }
   | { ok: false; error: string };
 
 // 창 알림은 React 가 뜨기 전에도 온다(붙자마자 메인 창이 새 탭을 열 수 있다) — 듣는 쪽이 없는 동안은 쌓아 둔다.
@@ -58,8 +61,9 @@ export async function loadRemoteViewerBootstrap(): Promise<RemoteViewerBoot> {
     const bootstrap = await ipc.remoteViewerBootstrap();
     applyLocale(bootstrap.uiLanguage);
     document.documentElement.dataset.theme = bootstrap.theme;
+    if (new URLSearchParams(window.location.search).has("remoteView")) return { ok: true, view: true, bootstrap };
     const tabs = await ipc.remoteViewerWindowAttach(deliverRemoteViewerWindowEvent);
-    return { ok: true, bootstrap, tabs };
+    return { ok: true, view: false, bootstrap, tabs };
   } catch (e) {
     return { ok: false, error: errorMessage(e) };
   }
@@ -69,6 +73,7 @@ const remoteViewerCardBtnCls = "shrink-0 rounded border border-edge px-3 py-1.5 
 
 export function RemoteViewerWindow({ boot }: { boot: RemoteViewerBoot }) {
   const msg = useMessages();
+  if (boot.ok && boot.view) return <RemoteViewerViewWindow bootstrap={boot.bootstrap} />;
   if (boot.ok) return <RemoteViewerTabs bootstrap={boot.bootstrap} initialTabs={boot.tabs} />;
   return (
     <div

@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use gpv_remote_core::display_restore_file::{parse_display_restore_file, AGENT_RESTORE_DISPLAYS_ARG, DISPLAY_RESTORE_FILE_MAX_BYTES};
 use gpv_remote_core::local_frame::{
-    check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, encode_local_video_frame, parse_local_frame_prefix,
+    check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, encode_local_video_frame, encode_local_view_video_frame, parse_local_frame_prefix,
     AgentToNetMessage, LocalFrameError, LocalFrameKind, NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, AGENT_EXIT_ELEVATED_TOKEN, LOCAL_FRAME_PREFIX_BYTES,
 };
 
@@ -41,6 +41,7 @@ mod capture_frame_scale;
 mod capture_macos;
 #[cfg(target_os = "linux")]
 mod capture_pipewire;
+mod capture_snapshot;
 mod capture_supervisor;
 #[cfg(feature = "fake-agent")]
 mod capture_test_pattern;
@@ -172,6 +173,8 @@ fn write_agent_log(message: std::fmt::Arguments) {
 ///
 /// `--capture …`: 캡쳐 자식 모드(`native_capture`) — 자식 모드의 도우미가 자기 자신을 이 모드로 띄운다. 돌려주는 값은 `CAPTURE_EXIT_*`.
 ///
+/// `--snapshot …`: 모니터 고르기 카드의 축소 화면 한 장(`capture_snapshot`) — `--capture` 와 같은 인자를 받는다.
+///
 /// Windows 의 `--input-relay-launcher` · `--input-relay <핸들>` · `--input-relay-sas`(정확히 그 모양만): 권한 입력 중계(`input_relay_windows`). 승격 토큰
 /// 거부의 예외이고, 거꾸로 SYSTEM 이 아니면 바로 끝난다. 다른 OS 에서는 모르는 인자다.
 ///
@@ -179,6 +182,9 @@ fn write_agent_log(message: std::fmt::Arguments) {
 pub fn run_remote_agent(app_version: &str, args: Vec<String>) -> i32 {
     if args.first().map(String::as_str) == Some(native_capture::NATIVE_CAPTURE_ARG) {
         return native_capture::run_native_capture(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some(capture_snapshot::CAPTURE_SNAPSHOT_ARG) {
+        return capture_snapshot::run_capture_snapshot(&args[1..]);
     }
     #[cfg(windows)]
     if let Some(mode) = input_relay_windows::input_relay_mode_of_args(&args) {
@@ -375,11 +381,18 @@ fn parse_agent_args(args: &[String]) -> Result<AgentChildOptions, String> {
 #[derive(Clone)]
 pub(crate) struct NetFrameWriter {
     output: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// 0 = 주 화면. 1 이상이면 보조 화면의 캡쳐 감독이 쓰는 사본이다 — 영상은 `ViewVideo`, 실행 끝은 `ViewCaptureExited` 로 바꿔 쓴다.
+    view: u8,
 }
 
 impl NetFrameWriter {
     pub(crate) fn new(output: Box<dyn Write + Send>) -> Self {
-        Self { output: Arc::new(Mutex::new(output)) }
+        Self { output: Arc::new(Mutex::new(output)), view: 0 }
+    }
+
+    /// 같은 출력에 쓰되 보조 화면 `view` 의 것으로 다는 사본.
+    pub(crate) fn for_view(&self, view: u8) -> Self {
+        Self { output: Arc::clone(&self.output), view }
     }
 
     fn write_frame(&self, frame: Result<Vec<u8>, LocalFrameError>) -> io::Result<()> {
@@ -392,13 +405,25 @@ impl NetFrameWriter {
 
     /// 실패는 로그로만 남긴다 — net 이 사라진 것이면 stdin EOF 가 곧 세션을 끝낸다.
     pub(crate) fn send_message(&self, message: &AgentToNetMessage) {
+        let view_exit;
+        let message = match message {
+            AgentToNetMessage::CaptureExited { code } if self.view != 0 => {
+                view_exit = AgentToNetMessage::ViewCaptureExited { view: self.view, code: *code };
+                &view_exit
+            }
+            message => message,
+        };
         if let Err(error) = self.write_frame(encode_local_json_frame(message)) {
             agent_log!("a message to net was not written: {error}");
         }
     }
 
     pub(crate) fn send_video(&self, flv_chunk: &[u8]) -> io::Result<()> {
-        self.write_frame(encode_local_video_frame(flv_chunk))
+        if self.view == 0 {
+            self.write_frame(encode_local_video_frame(flv_chunk))
+        } else {
+            self.write_frame(encode_local_view_video_frame(self.view, flv_chunk))
+        }
     }
 
     fn send_version(&self, app_version: &str) -> io::Result<()> {
@@ -411,6 +436,7 @@ enum AgentLoopEvent {
     /// net 입력 읽기 스레드의 마지막 이벤트.
     NetLinkClosed(NetLinkClose),
     CaptureGaveUp { request_id: u64 },
+    ViewCaptureGaveUp { view: u8, request_id: u64 },
     // Windows 에는 이 이벤트를 보내는 곳이 없다 — 자식 모드에 잡을 수 있는 종료 신호가 없어서다(`watch_termination_signals`).
     #[cfg_attr(not(unix), allow(dead_code))]
     TerminationSignal,
@@ -456,7 +482,11 @@ fn net_message_yields_to_session_end(message: &NetToAgentMessage) -> bool {
         | NetToAgentMessage::Unlock
         | NetToAgentMessage::ClipboardText { .. }
         // 끝 정리가 어차피 되돌린다
-        | NetToAgentMessage::SetDisplayMode { .. } => true,
+        | NetToAgentMessage::SetDisplayMode { .. }
+        | NetToAgentMessage::DisplayThumbnails
+        | NetToAgentMessage::ViewCaptureStart { .. }
+        | NetToAgentMessage::ViewCaptureStop { .. }
+        | NetToAgentMessage::InputView { .. } => true,
         NetToAgentMessage::SessionStart { .. } | NetToAgentMessage::SessionEnd { .. } | NetToAgentMessage::LockDesktop | NetToAgentMessage::LockOnEnd { .. } => false,
     }
 }
@@ -479,6 +509,7 @@ fn serve_net_link(
         return AGENT_EXIT_LINK_BROKEN;
     }
     let capture_gave_up = events.clone();
+    let events_for_views = events.clone();
     let capture = CaptureSupervisor::spawn_thread(net.clone(), backend.capture_desktop_probe(), move |request_id| {
         // 주 루프가 이미 끝났으면 프로세스가 내려가는 중이다 — 알릴 곳이 없다.
         let _ = capture_gave_up.send(AgentLoopEvent::CaptureGaveUp { request_id });
@@ -502,7 +533,17 @@ fn serve_net_link(
         return AGENT_EXIT_STARTUP_FAILED;
     }
 
-    let mut guard = SessionGuard::new(backend, capture, capture_program, net).with_logon_child(logon_child);
+    let desktop_probe = backend.capture_desktop_probe();
+    let view_net = net.clone();
+    let view_gave_up = events_for_views;
+    let spawn_view_capture = move |view: u8| {
+        let gave_up = view_gave_up.clone();
+        CaptureSupervisor::spawn_view_thread(view_net.for_view(view), desktop_probe, move |request_id| {
+            // 위와 같다 — 주 루프가 이미 끝났으면 알릴 곳이 없다.
+            let _ = gave_up.send(AgentLoopEvent::ViewCaptureGaveUp { view, request_id });
+        })
+    };
+    let mut guard = SessionGuard::new(backend, capture, capture_program, net).with_logon_child(logon_child).with_view_captures(Box::new(spawn_view_capture));
     match catch_unwind(AssertUnwindSafe(|| run_agent_event_loop(&mut guard, &incoming, &backlog))) {
         Ok(exit_code) => exit_code,
         Err(_) => {
@@ -531,6 +572,7 @@ fn run_agent_event_loop(guard: &mut SessionGuard, incoming: &mpsc::Receiver<Agen
                 guard.on_net_message(message);
             }
             Ok(AgentLoopEvent::CaptureGaveUp { request_id }) => guard.on_capture_gave_up(request_id),
+            Ok(AgentLoopEvent::ViewCaptureGaveUp { view, request_id }) => guard.on_view_capture_gave_up(view, request_id),
             Ok(AgentLoopEvent::NetLinkClosed(close)) => {
                 guard.end_session(SessionEndTrigger::NetLinkLost);
                 return match close {
@@ -608,7 +650,7 @@ fn read_net_json_frame(net_input: &mut impl Read) -> Result<Vec<u8>, NetLinkClos
     // 길이는 본문을 읽기 전에 검사된다 — 적힌 길이만큼 버퍼를 잡아 주지 않는다.
     let body_len = match parse_local_frame_prefix(prefix) {
         Ok((LocalFrameKind::Json, body_len)) => body_len,
-        Ok((LocalFrameKind::Video, _)) => {
+        Ok((LocalFrameKind::Video | LocalFrameKind::ViewVideo, _)) => {
             agent_log!("net sent a video frame, which only the agent sends");
             return Err(NetLinkClose::Unreadable);
         }
@@ -715,7 +757,7 @@ pub(crate) mod test_support {
             let (kind, body_len) = parse_local_frame_prefix(rest[..LOCAL_FRAME_PREFIX_BYTES].try_into().unwrap()).unwrap();
             let body = &rest[LOCAL_FRAME_PREFIX_BYTES..LOCAL_FRAME_PREFIX_BYTES + body_len];
             frames.push(match kind {
-                LocalFrameKind::Video => WrittenNetFrame::Video(body_len),
+                LocalFrameKind::Video | LocalFrameKind::ViewVideo => WrittenNetFrame::Video(body_len),
                 LocalFrameKind::Json => match decode_local_json_body::<gpv_remote_core::local_frame::LocalHandshake>(body) {
                     Ok(gpv_remote_core::local_frame::LocalHandshake::Version { app }) => WrittenNetFrame::Version(app),
                     Err(_) => WrittenNetFrame::Message(decode_local_json_body(body).unwrap()),
@@ -766,6 +808,30 @@ mod tests {
     use super::*;
     use gpv_remote_core::redacted::Redacted;
     use gpv_remote_core::wire::{RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+
+    /// 보조 화면 감독의 사본은 영상을 `ViewVideo`(앞에 번호)로, 실행 끝을 `ViewCaptureExited` 로 쓴다 — 주 화면의 것과 섞이면 net 이 다른
+    /// 창의 영상을 주 화면 실행에 이어 붙인다.
+    #[test]
+    fn a_view_writer_tags_its_video_and_its_run_ends() {
+        let (net, written) = memory_net_writer();
+        let view = net.for_view(2);
+        view.send_video(&[7, 8]).unwrap();
+        view.send_message(&AgentToNetMessage::CaptureExited { code: Some(0) });
+        net.send_message(&AgentToNetMessage::CaptureExited { code: None });
+        net.send_video(&[9]).unwrap();
+        let bytes = written.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut rest = bytes.as_slice();
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            let (kind, body_len) = parse_local_frame_prefix(rest[..LOCAL_FRAME_PREFIX_BYTES].try_into().unwrap()).unwrap();
+            frames.push((kind, rest[LOCAL_FRAME_PREFIX_BYTES..LOCAL_FRAME_PREFIX_BYTES + body_len].to_vec()));
+            rest = &rest[LOCAL_FRAME_PREFIX_BYTES + body_len..];
+        }
+        assert_eq!(frames[0], (LocalFrameKind::ViewVideo, vec![2, 7, 8]));
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frames[1].1).unwrap(), AgentToNetMessage::ViewCaptureExited { view: 2, code: Some(0) });
+        assert_eq!(decode_local_json_body::<AgentToNetMessage>(&frames[2].1).unwrap(), AgentToNetMessage::CaptureExited { code: None });
+        assert_eq!(frames[3], (LocalFrameKind::Video, vec![9]));
+    }
 
     fn serve_net_bytes(our_version: &str, net_bytes: Vec<u8>, backend: DesktopBackend) -> (i32, Vec<WrittenNetFrame>) {
         let (net, written) = memory_net_writer();

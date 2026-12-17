@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpv_remote_core::flv::{flv_chunk_starts_new_file, FlvCursorShape, FlvError, FlvVideoItem, FlvVideoParser};
-use gpv_remote_core::local_frame::{AgentToNetMessage, LocalFrameKind, NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, AGENT_EXIT_ELEVATED_TOKEN};
+use gpv_remote_core::local_frame::{split_local_view_video_body, AgentToNetMessage, LocalFrameKind, NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, AGENT_EXIT_ELEVATED_TOKEN};
 use gpv_remote_core::wire::RemoteSessionEndReason;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -124,6 +124,8 @@ pub enum HostAgentEvent {
     Message(AgentToNetMessage),
     /// 캡쳐 자식 stdout 의 조각.
     Video(Vec<u8>),
+    /// 보조 화면(`view` ≥ 1) 캡쳐 자식 stdout 의 조각.
+    ViewVideo { view: u8, chunk: Vec<u8> },
 }
 
 /// 도우미가 보낸 프레임을 채널로 옮긴다. 링크가 끝나거나 깨지면 채널이 닫힌다 — 받는 쪽은 그것을 도우미의 죽음으로 본다.
@@ -139,6 +141,13 @@ pub fn spawn_agent_frame_reader(mut reader: AgentLinkReader) -> mpsc::Receiver<H
             };
             let event = match frame {
                 Ok(Some((LocalFrameKind::Video, chunk))) => HostAgentEvent::Video(chunk),
+                Ok(Some((LocalFrameKind::ViewVideo, body))) => match split_local_view_video_body(&body) {
+                    Some((view, chunk)) => HostAgentEvent::ViewVideo { view, chunk: chunk.to_vec() },
+                    None => {
+                        eprintln!("remote-net: agent sent a view video frame without a view number");
+                        break;
+                    }
+                },
                 Ok(Some((LocalFrameKind::Json, body))) => match decode_local_json_message(&body) {
                     Ok(message) => HostAgentEvent::Message(message),
                     Err(e) => {

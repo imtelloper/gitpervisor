@@ -226,25 +226,10 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             encode(&mut crate::capture_test_pattern::TestPatternSource::new(request.width, request.height))
         }
         #[cfg(target_os = "linux")]
-        (NativeCaptureSource::X11 { left, top, width, height }, NativeCaptureEncoder::OpenH264) => {
-            // 도우미와 같은 판정으로 고른다 — 네트워크 너머의 X 서버(TCP)에는 붙지 않는다(desktop_x11.rs).
-            let env = |name: &str| std::env::var(name).ok();
-            let display = match crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref()) {
-                Ok(display) => display,
-                Err(reason) => {
-                    agent_log!("capture: no X display to capture: {reason}");
-                    return CAPTURE_EXIT_SOURCE_OPEN_FAILED;
-                }
-            };
-            let Some(rect) = crate::capture_x11::X11CaptureRect::from_source(left, top, width, height) else {
-                agent_log!("capture: {width}x{height}+{left}+{top} does not fit X coordinates");
-                return CAPTURE_EXIT_BAD_ARGS;
-            };
-            match crate::capture_x11::X11CaptureSource::open(&display, rect, &request) {
-                Ok(mut source) => encode(&mut source),
-                Err(code) => code,
-            }
-        }
+        (NativeCaptureSource::X11 { left, top, width, height }, NativeCaptureEncoder::OpenH264) => match open_x11_capture_source(left, top, width, height, &request) {
+            Ok(mut source) => encode(&mut source),
+            Err(code) => code,
+        },
         #[cfg(target_os = "macos")]
         (NativeCaptureSource::MacDisplay { display_id }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::VideoToolbox) => match crate::capture_macos::MacCaptureSource::open(display_id, &request) {
             Ok(mut source) => encode(&mut source),
@@ -281,6 +266,22 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             CAPTURE_EXIT_NOT_IN_THIS_BUILD
         }
     }
+}
+
+/// X11 원본을 연다 — 캡쳐 자식과 축소 화면(`capture_snapshot`)이 같이 쓴다. Err = 종료 코드(사유는 로그에 남겼다).
+#[cfg(target_os = "linux")]
+pub(crate) fn open_x11_capture_source(left: u32, top: u32, width: u32, height: u32, request: &NativeCaptureArgs) -> Result<crate::capture_x11::X11CaptureSource, i32> {
+    // 도우미와 같은 판정으로 고른다 — 네트워크 너머의 X 서버(TCP)에는 붙지 않는다(desktop_x11.rs).
+    let env = |name: &str| std::env::var(name).ok();
+    let display = crate::desktop_x11::x11_display_for_session(env("DISPLAY").as_deref(), env("WAYLAND_DISPLAY").as_deref(), env("XDG_SESSION_TYPE").as_deref()).map_err(|reason| {
+        agent_log!("capture: no X display to capture: {reason}");
+        CAPTURE_EXIT_SOURCE_OPEN_FAILED
+    })?;
+    let Some(rect) = crate::capture_x11::X11CaptureRect::from_source(left, top, width, height) else {
+        agent_log!("capture: {width}x{height}+{left}+{top} does not fit X coordinates");
+        return Err(CAPTURE_EXIT_BAD_ARGS);
+    };
+    crate::capture_x11::X11CaptureSource::open(&display, rect, request)
 }
 
 /// BGRA 프레임을 내는 캡쳐 원본 — 시험 무늬 · X11 · Windows 의 CPU 경로가 구현한다.

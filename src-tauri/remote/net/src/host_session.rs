@@ -14,7 +14,7 @@ use gpv_remote_core::local_frame::{AgentToNetMessage, NetToAgentMessage};
 use gpv_remote_core::quality_ladder::{QualityAckSample, QualityLadder, QualityLadderDecision};
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    encode_control_frame, encode_video_frame_len, encode_video_frame_meta, HostToViewerMessage, RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice,
+    encode_control_frame, encode_video_frame_len, encode_video_frame_meta, remote_extra_view_is_valid, HostToViewerMessage, RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice,
     RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, HELLO_TIMEOUT_MS, REMOTE_WIRE_MINOR, VIDEO_HEIGHT_HARD_MAX, VIDEO_WIDTH_HARD_MAX,
 };
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
@@ -22,7 +22,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::host::{
-    host_clipboard_text_for_viewer, host_display_mode_request_due, host_lock_request_due, host_session_allows_files, host_session_draws_video_cursor, HOST_DISPLAY_MODE_MIN_INTERVAL_MS, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
+    host_clipboard_text_for_viewer, host_display_mode_request_due, host_display_thumbnails_request_due, host_lock_request_due, host_session_allows_files, host_session_draws_video_cursor, HOST_DISPLAY_MODE_MIN_INTERVAL_MS, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
     HostViewerMessageAction, ViewerKey,
 };
 use crate::host_agent_link::{
@@ -299,7 +299,7 @@ async fn open_video_run_stream(conn: &Connection, dead_before: &mut watch::Recei
 }
 
 /// 인코더 실행 1회 = 단방향 스트림 1개(§8.1). 큐가 밀려도 세션 루프(입력·종료)는 막히지 않게 따로 돈다.
-async fn write_host_video_runs(conn: Connection, mut queue: mpsc::Receiver<HostVideoOut>, mut dead_before: watch::Receiver<u32>) {
+async fn write_host_video_runs(conn: Connection, mut queue: mpsc::Receiver<HostVideoOut>, mut dead_before: watch::Receiver<u32>, priority: i32) {
     let mut open: Option<(u32, SendStream)> = None;
     while let Some(item) = queue.recv().await {
         match item {
@@ -316,7 +316,7 @@ async fn write_host_video_runs(conn: Connection, mut queue: mpsc::Receiver<HostV
                     // 연결이 끝났으면 열리지 않는다 — 세션 루프가 제어 스트림에서 그것을 본다
                     Err(()) => break,
                 };
-                if let Err(e) = stream.set_priority(-1) {
+                if let Err(e) = stream.set_priority(priority) {
                     eprintln!("remote-net: video stream priority could not be set: {e}");
                 }
                 if write_video_bytes(&mut stream, &header_frame, &mut dead_before, run_id).await {
@@ -389,6 +389,10 @@ struct HostVideoRelay {
     cursor_shapes: HostCursorShapeGate,
     /// 영상에 커서를 그리는가(§10-P) — 실행마다 `CaptureStart.cursor` 에 실린다. 바뀌면 `restart_capture` 로 다시 띄운다.
     video_cursor: bool,
+    /// 0 = 주 화면, 1 이상 = 보조 화면(모니터를 새 창으로 — `HostExtraViews`).
+    view: u8,
+    /// 보조 화면은 자기 사다리가 없다(뷰어 net 이 Ack 를 주 화면에만 보낸다) — 띄울 때 주 화면의 지금 단을 쓴다.
+    view_rung: Option<u8>,
 }
 
 /// 올라가는 재시작은 화면이 이만큼 멈췄을 때 한다 — 다시 띄우는 0.4~0.6초 끊김과 새 키프레임이 보이지 않게.
@@ -408,6 +412,39 @@ fn capture_quality_restart_due(sent: (u8, bool), wanted: (u8, bool), still_ms: u
 }
 
 impl HostVideoRelay {
+    /// 중계 하나와 그 쓰기 태스크(실행마다 단방향 스트림 하나). 보조 화면의 스트림은 주 화면 영상에 밀린다(우선순위가 낮다).
+    fn start(conn: &Connection, view: u8, display_id: u32, known_display_ids: Vec<u32>, capture_box: (u32, u32), conn_log: RemoteConnLog, video_cursor: bool) -> (Self, tokio::task::JoinHandle<()>) {
+        let (queue, queue_rx) = mpsc::channel(VIDEO_SEND_QUEUE_FRAMES);
+        let (dead_before, dead_before_rx) = watch::channel(0);
+        let priority = if view == 0 { -1 } else { -2 };
+        let writer = tokio::spawn(write_host_video_runs(conn.clone(), queue_rx, dead_before_rx, priority));
+        let relay = Self {
+            splitter: CaptureRunSplitter::new(),
+            ladder: QualityLadder::new(),
+            queue,
+            dead_before,
+            display_id,
+            known_display_ids,
+            capture_box,
+            run_id: 0,
+            run_open: false,
+            latest_ts_ms: 0,
+            capturing: false,
+            restart_gate: HostCaptureRestartGate::default(),
+            started: Instant::now(),
+            conn_log,
+            first_keyframe_logged: false,
+            sent_quality: None,
+            last_frame_ms: 0,
+            step_up_wanted_since_ms: None,
+            cursor_shapes: HostCursorShapeGate::default(),
+            video_cursor,
+            view,
+            view_rung: None,
+        };
+        (relay, writer)
+    }
+
     /// 지금 실행을 버린다: 쓰던 스트림은 reset 되고, 파이프에 남은 그 실행의 조각은 프레임이 되지 않는다.
     fn abandon_run(&mut self) {
         self.splitter.discard_until_next_run();
@@ -422,7 +459,8 @@ impl HostVideoRelay {
 
     async fn stop_capture(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
         if self.capturing {
-            send_to_agent(agent, &NetToAgentMessage::CaptureStop).await?;
+            let stop = if self.view == 0 { NetToAgentMessage::CaptureStop } else { NetToAgentMessage::ViewCaptureStop { view: self.view } };
+            send_to_agent(agent, &stop).await?;
             self.capturing = false;
         }
         self.abandon_run();
@@ -464,8 +502,16 @@ impl HostVideoRelay {
     async fn start_capture_if_due(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
         if self.restart_gate.take_due_start(self.session_ms()) {
             let (max_width, max_height) = self.capture_box;
-            let quality = (self.ladder.rung(), self.ladder.peak_boost());
-            send_to_agent(agent, &NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor }).await?;
+            let quality = match self.view_rung {
+                Some(rung) => (rung, false),
+                None => (self.ladder.rung(), self.ladder.peak_boost()),
+            };
+            let start = if self.view == 0 {
+                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor }
+            } else {
+                NetToAgentMessage::ViewCaptureStart { view: self.view, display_id: self.display_id, rung: quality.0, max_width, max_height }
+            };
+            send_to_agent(agent, &start).await?;
             self.sent_quality = Some(quality);
             self.step_up_wanted_since_ms = None;
             self.capturing = true;
@@ -536,6 +582,7 @@ impl HostVideoRelay {
                         fps: shape.picture.fps,
                         rung,
                         boost,
+                        view: self.view,
                         avcc: RemoteVideoStreamHeader::encode_avcc(&avcc),
                     };
                     let Ok(header_frame) = encode_control_frame(&header) else {
@@ -597,6 +644,75 @@ impl HostVideoRelay {
             decode_queue,
             acked_ts_ms: last_ts_ms,
         })
+    }
+}
+
+/// 보조 화면들(모니터를 새 창으로 — 2026-12-17). 주 화면과 같은 연결 · 같은 도우미를 쓰고, 화면마다 캡쳐 · 단방향 스트림을 따로 돈다 —
+/// 승인 · 배너 · 끝나면 잠그기는 세션 하나의 것 그대로다(창마다 접속을 따로 열면 그것이 전부 둘이 된다).
+#[derive(Default)]
+struct HostExtraViews {
+    relays: Vec<HostVideoRelay>,
+    /// 도우미에 마지막으로 알린 입력 화면(`InputView`) — 보조 화면이 끝나면 도우미도 0 으로 돌아간다.
+    input_view: u8,
+}
+
+impl HostExtraViews {
+    fn relay(&mut self, view: u8) -> Option<&mut HostVideoRelay> {
+        self.relays.iter_mut().find(|relay| relay.view == view)
+    }
+
+    fn view_showing(&self, display_id: u32) -> Option<u8> {
+        self.relays.iter().find(|relay| relay.display_id == display_id).map(|relay| relay.view)
+    }
+
+    /// 뷰어의 `OpenView`. Ok(false) = 받을 수 없다(번호 범위 · 알린 적 없는 모니터 · 주 화면이나 다른 창이 보는 모니터) — 부르는 쪽이
+    /// 뷰어에 `ViewEnded` 를 쓴다.
+    async fn open(&mut self, conn: &Connection, agent: &mut AgentLinkWriter, main: &HostVideoRelay, view: u8, display_id: u32, conn_serial: u64) -> std::io::Result<bool> {
+        let taken = display_id == main.display_id || self.view_showing(display_id).is_some_and(|showing| showing != view);
+        if !remote_extra_view_is_valid(view) || !main.known_display_ids.contains(&display_id) || taken {
+            eprintln!("remote-net: viewer asked view {view} for display {display_id}, which is out of range, unknown or already shown");
+            return Ok(false);
+        }
+        let rung = main.ladder.rung();
+        if let Some(relay) = self.relay(view) {
+            relay.view_rung = Some(rung);
+            relay.select_display(agent, display_id).await?;
+            return Ok(true);
+        }
+        // ponytail: 보조 화면 쓰기 태스크는 닫을 때 기다리지 않는다 — 큐가 닫히면 스스로 끝난다. 끝을 재야 하면 핸들을 모아 세션 끝에 await
+        let (mut relay, _writer) = HostVideoRelay::start(conn, view, display_id, main.known_display_ids.clone(), main.capture_box, RemoteConnLog::host(conn_serial), true);
+        relay.view_rung = Some(rung);
+        eprintln!("remote-net: view {view} opens display {display_id} at rung {rung}");
+        relay.restart_capture(agent).await?;
+        self.relays.push(relay);
+        Ok(true)
+    }
+
+    /// 화면을 거둔다. `agent_still_runs` = 도우미가 아직 돌린다(뷰어가 닫았다 · 주 화면이 그 모니터를 골랐다). 없던 번호면 false.
+    async fn close(&mut self, agent: &mut AgentLinkWriter, view: u8, agent_still_runs: bool) -> std::io::Result<bool> {
+        let Some(at) = self.relays.iter().position(|relay| relay.view == view) else { return Ok(false) };
+        let mut relay = self.relays.remove(at);
+        if agent_still_runs {
+            relay.stop_capture(agent).await?;
+        } else {
+            relay.abandon_run();
+        }
+        if self.input_view == view {
+            self.input_view = 0;
+        }
+        Ok(true)
+    }
+
+    /// 입력 앞에 — 좌표 기준이 바뀌었으면 도우미에 먼저 알린다. false = 없는 화면의 입력이다(버린다).
+    async fn aim_input(&mut self, agent: &mut AgentLinkWriter, view: u8) -> std::io::Result<bool> {
+        if view != 0 && self.relay(view).is_none() {
+            return Ok(false);
+        }
+        if view != self.input_view {
+            send_to_agent(agent, &NetToAgentMessage::InputView { view }).await?;
+            self.input_view = view;
+        }
+        Ok(true)
     }
 }
 
@@ -733,7 +849,16 @@ async fn run_host_session(
             }
             // 클립보드는 HelloAck 전에 넘기지 않는다 — 뷰어가 아직 세션을 받지 않았다. 해상도는 아직 청한 적이 없어 바뀌었다는 보고가 올 수 없다
             Ok(Some(
-                HostAgentEvent::Message(AgentToNetMessage::CaptureExited { .. } | AgentToNetMessage::ClipboardText { .. } | AgentToNetMessage::DisplayModeChanged { .. }) | HostAgentEvent::Video(_),
+                HostAgentEvent::Message(
+                    AgentToNetMessage::CaptureExited { .. }
+                    | AgentToNetMessage::ClipboardText { .. }
+                    | AgentToNetMessage::DisplayModeChanged { .. }
+                    | AgentToNetMessage::DisplayThumbnail { .. }
+                    | AgentToNetMessage::ViewCaptureExited { .. }
+                    | AgentToNetMessage::ViewEnded { .. },
+                )
+                | HostAgentEvent::Video(_)
+                | HostAgentEvent::ViewVideo { .. },
             )) => {}
             Err(_) => {
                 eprintln!("remote-net: agent sent no display list within {AGENT_READY_TIMEOUT_MS}ms, continuing without one");
@@ -742,32 +867,11 @@ async fn run_host_session(
         }
     }
 
-    let (video_queue, video_queue_rx) = mpsc::channel(VIDEO_SEND_QUEUE_FRAMES);
-    let (dead_before, dead_before_rx) = watch::channel(0);
-    let video_writer = tokio::spawn(write_host_video_runs(conn.clone(), video_queue_rx, dead_before_rx));
-    let mut video = HostVideoRelay {
-        splitter: CaptureRunSplitter::new(),
-        ladder: QualityLadder::new(),
-        queue: video_queue,
-        dead_before,
-        display_id: primary_display_id(&displays),
-        known_display_ids: displays.iter().map(|display| display.id).collect(),
-        capture_box: viewer.capture_box,
-        run_id: 0,
-        run_open: false,
-        latest_ts_ms: 0,
-        capturing: false,
-        restart_gate: HostCaptureRestartGate::default(),
-        started: Instant::now(),
-        conn_log: viewer.conn_log,
-        first_keyframe_logged: false,
-        sent_quality: None,
-        last_frame_ms: 0,
-        step_up_wanted_since_ms: None,
-        cursor_shapes: HostCursorShapeGate::default(),
-        // 첫 `CaptureStart` 부터 맞게 띄운다 — 나중에 바꾸면 재시작 관문만큼 첫 화면이 늦다
-        video_cursor: host_session_draws_video_cursor(permission, viewer.hide_video_cursor),
-    };
+    // 첫 `CaptureStart` 부터 맞게 띄운다 — 나중에 바꾸면 재시작 관문만큼 첫 화면이 늦다
+    let video_cursor = host_session_draws_video_cursor(permission, viewer.hide_video_cursor);
+    let known_display_ids = displays.iter().map(|display| display.id).collect();
+    let (mut video, video_writer) = HostVideoRelay::start(conn, 0, primary_display_id(&displays), known_display_ids, viewer.capture_box, viewer.conn_log, video_cursor);
+    let mut extra_views = HostExtraViews::default();
 
     let mut last_path = None;
     // 파일 스트림 루프와 그 멈춤 신호 — 파일이 허용된 세션만
@@ -817,6 +921,8 @@ async fn run_host_session(
         let mut last_lock_ms: Option<u64> = None;
         // 뷰어의 해상도 바꾸기를 마지막으로 따른 세션 시각(3초 간격)
         let mut last_display_mode_ms: Option<u64> = None;
+        // 뷰어의 축소 화면 요청을 마지막으로 따른 세션 시각(3초 간격)
+        let mut last_display_thumbnails_ms: Option<u64> = None;
         loop {
             // 초당 상한에 걸려 밀린 커서 모양이 있으면 간격이 차는 때에 깬다
             let cursor_shape_wait = video.cursor_shapes.wait_ms(video.session_ms());
@@ -863,7 +969,12 @@ async fn run_host_session(
                         last_input_ms = video.session_ms();
                     }
                     match action {
-                        HostViewerMessageAction::Inject { events, .. } => (send_to_agent(&mut agent, &NetToAgentMessage::Inject { events: Redacted::new(events) }).await, Ok(())),
+                        HostViewerMessageAction::Inject { events, view, .. } => match extra_views.aim_input(&mut agent, view).await {
+                            Ok(true) => (send_to_agent(&mut agent, &NetToAgentMessage::Inject { events: Redacted::new(events) }).await, Ok(())),
+                            // 닫힌 보조 화면 창에서 늦게 온 입력 — 좌표 기준이 없다
+                            Ok(false) => (Ok(()), Ok(())),
+                            Err(e) => (Err(e), Ok(())),
+                        },
                         HostViewerMessageAction::ReleaseAll => (send_to_agent(&mut agent, &NetToAgentMessage::ReleaseAll).await, Ok(())),
                         HostViewerMessageAction::VideoAck { run_id, last_ts_ms, decode_queue } => match video.on_video_ack(run_id, last_ts_ms, decode_queue) {
                             QualityLadderDecision::Hold => (Ok(()), Ok(())),
@@ -873,7 +984,26 @@ async fn run_host_session(
                         HostViewerMessageAction::Pause => (video.pause_capture(&mut agent).await, Ok(())),
                         // 디코더 오류에서 되살아나는 길이기도 하다: 뷰어가 Pause → Resume 을 보내면 새 실행의 머리와 키프레임이 간다(M0 V4)
                         HostViewerMessageAction::Resume => (video.restart_capture(&mut agent).await, Ok(())),
-                        HostViewerMessageAction::SelectDisplay { display_id } => (video.select_display(&mut agent, display_id).await, Ok(())),
+                        // 보조 화면 창이 보던 모니터를 주 화면이 고르면 그 창을 닫는다 — 같은 출력을 두 번 잡지 않는다
+                        HostViewerMessageAction::SelectDisplay { display_id } => match extra_views.view_showing(display_id) {
+                            Some(view) => match extra_views.close(&mut agent, view, true).await {
+                                Ok(_) => {
+                                    let ended = write_control_message(&mut control_tx, &HostToViewerMessage::ViewEnded { view }).await;
+                                    (video.select_display(&mut agent, display_id).await, ended)
+                                }
+                                Err(e) => (Err(e), Ok(())),
+                            },
+                            None => (video.select_display(&mut agent, display_id).await, Ok(())),
+                        },
+                        HostViewerMessageAction::OpenView { view, display_id } => {
+                            let opened = if logon_screen { Ok(false) } else { extra_views.open(conn, &mut agent, &video, view, display_id, ctx.conn_serial).await };
+                            match opened {
+                                Ok(true) => (Ok(()), Ok(())),
+                                Ok(false) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::ViewEnded { view }).await),
+                                Err(e) => (Err(e), Ok(())),
+                            }
+                        }
+                        HostViewerMessageAction::CloseView { view } => (extra_views.close(&mut agent, view, true).await.map(drop), Ok(())),
                         HostViewerMessageAction::ReplyPong { nonce } => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Pong { nonce }).await),
                         HostViewerMessageAction::ViewerLeft => break 'session RemoteSessionEndReason::ViewerLeft,
                         // 로그온 화면에는 클립보드를 넘기지 않는다(remote-logon-screen §4.6) — 도우미도 그 모드에서 클립보드를 만지지 않는다
@@ -923,6 +1053,16 @@ async fn run_host_session(
                             }
                         }
                         HostViewerMessageAction::VideoCursor { on } => (video.set_video_cursor(&mut agent, on).await, Ok(())),
+                        // 로그온 화면: 주인 확인 전의 사용자 데스크톱을 미리 보여 주지 않는다(도우미도 버린다). 답이 없으면 뷰어는 카드에 모양만 그린다
+                        HostViewerMessageAction::DisplayThumbnails => {
+                            let now = video.session_ms();
+                            if logon_screen || !host_display_thumbnails_request_due(last_display_thumbnails_ms, now) {
+                                (Ok(()), Ok(()))
+                            } else {
+                                last_display_thumbnails_ms = Some(now);
+                                (send_to_agent(&mut agent, &NetToAgentMessage::DisplayThumbnails).await, Ok(()))
+                            }
+                        }
                         HostViewerMessageAction::InputDiscarded { .. } | HostViewerMessageAction::Ignore => (Ok(()), Ok(())),
                     }
                 },
@@ -938,6 +1078,30 @@ async fn run_host_session(
                         let now = video.session_ms();
                         (agent_write, write_due_cursor_shape(&mut video.cursor_shapes, &mut control_tx, now).await)
                     }
+                    Some(HostAgentEvent::ViewVideo { view, chunk }) => match extra_views.relay(view) {
+                        // 커서 모양은 주 화면 창의 것이다 — 보조 화면은 영상에 그린다
+                        Some(relay) => {
+                            if relay.relay_capture_chunk(&chunk, false) {
+                                eprintln!("remote-net: video send queue of view {view} is full, restarting its capture run");
+                                (relay.restart_capture(&mut agent).await, Ok(()))
+                            } else {
+                                (Ok(()), Ok(()))
+                            }
+                        }
+                        None => (Ok(()), Ok(())),
+                    },
+                    Some(HostAgentEvent::Message(AgentToNetMessage::ViewCaptureExited { view, .. })) => {
+                        if let Some(relay) = extra_views.relay(view) {
+                            relay.abandon_run();
+                        }
+                        (Ok(()), Ok(()))
+                    }
+                    // 도우미가 보조 화면을 거뒀다(후보가 다 실패 · 모니터 구성이 바뀜) — 뷰어 창이 끝을 보이게 한다
+                    Some(HostAgentEvent::Message(AgentToNetMessage::ViewEnded { view })) => match extra_views.close(&mut agent, view, false).await {
+                        Ok(true) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::ViewEnded { view }).await),
+                        Ok(false) => (Ok(()), Ok(())),
+                        Err(e) => (Err(e), Ok(())),
+                    },
                     Some(HostAgentEvent::Message(AgentToNetMessage::Notice(notice))) => (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::HostNotice(notice)).await),
                     Some(HostAgentEvent::Message(AgentToNetMessage::ClipboardText { text })) if logon_screen => {
                         eprintln!("remote-net: dropped a {}-byte host clipboard text (logon screen)", text.expose().len());
@@ -984,6 +1148,15 @@ async fn run_host_session(
                         let _core_gone = ctx.events.send(HostEvent::DisplayModeChanged { conn_serial: ctx.conn_serial, change: RemoteHostDisplayModeChange { from: first, to } });
                         (Ok(()), Ok(()))
                     }
+                    // 화면 내용이라 권한이 내려간 뒤에도 보낸다 — 보기 전용 세션도 그 화면을 본다. 크기 · 길이는 뷰어로 나가기 전에 다시 본다
+                    Some(HostAgentEvent::Message(AgentToNetMessage::DisplayThumbnail { display_id, image })) => {
+                        let image = image.filter(|image| image.rgb_bytes().is_some());
+                        if logon_screen || !video.known_display_ids.contains(&display_id) {
+                            (Ok(()), Ok(()))
+                        } else {
+                            (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::DisplayThumbnail { display_id, image }).await)
+                        }
+                    }
                     // 모니터 구성이 바뀌었다(§11.3). 캡쳐를 다시 띄우는 것은 도우미다 — 여기는 번호를 따라가고 뷰어에 목록을 넘긴다
                     Some(HostAgentEvent::Message(AgentToNetMessage::Displays { displays, capture_display_id })) => {
                         video.display_id = capture_display_id.unwrap_or_else(|| primary_display_id(&displays));
@@ -1016,7 +1189,12 @@ async fn run_host_session(
                         viewer.conn_log.stage("stats", &format!("{} rung={} boost={}", conn_stats_detail(conn), video.ladder.rung(), video.ladder.peak_boost()));
                     }
                     // ponytail: 미룬 시작은 이 1초 틱에 나간다(최소 간격 + 최대 1초 늦음). 더 촘촘해야 하면 전용 타이머를 select 에 둔다
-                    let started = video.start_capture_if_due(&mut agent).await;
+                    let mut started = video.start_capture_if_due(&mut agent).await;
+                    for relay in &mut extra_views.relays {
+                        if started.is_ok() {
+                            started = relay.start_capture_if_due(&mut agent).await;
+                        }
+                    }
                     (if started.is_ok() { video.follow_ladder(&mut agent).await } else { started }, Ok(()))
                 }
             };
@@ -1037,6 +1215,10 @@ async fn run_host_session(
     }
     // 뷰어에는 Bye, 도우미에는 SessionEnd — 서로 기다리지 않게 같이 한다
     video.abandon_run();
+    for relay in &mut extra_views.relays {
+        relay.abandon_run();
+    }
+    drop(extra_views);
     let farewell = async {
         let viewer_already_gone = matches!(reason, RemoteSessionEndReason::ViewerLeft | RemoteSessionEndReason::ConnectionLost);
         // 읽지 않는 뷰어 때문에 종료가 늘어지지 않게, 작별 인사는 짧은 기한 안에서만 한다

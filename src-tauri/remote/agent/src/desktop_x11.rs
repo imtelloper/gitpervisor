@@ -124,6 +124,24 @@ impl X11Desktop {
         vec![crate::capture_args::x11_capture_child_spec(monitor.root_rect, rung, viewer_box)]
     }
 
+    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
+        display_output_for_id(&self.offered, display_id).map(|monitor| vec![crate::capture_args::x11_capture_child_spec(monitor.root_rect, rung, viewer_box)]).unwrap_or_default()
+    }
+
+    pub(crate) fn aim_pointer_at_display(&mut self, display_id: u32) {
+        if let Some(monitor) = display_output_for_id(&self.offered, display_id) {
+            self.input.aim_pointer_at(Some(monitor.root_rect));
+        }
+    }
+
+    pub(crate) fn snapshot_requests(&self) -> Vec<(u32, crate::native_capture::NativeCaptureArgs)> {
+        crate::capture_snapshot::snapshot_requests(&self.offered, self.captured.as_ref(), |monitor| {
+            let rect = monitor.root_rect;
+            // 루트 창 좌표는 0 이상이다 — RandR 모니터는 루트 창 안에 있다(`x11_capture_child_spec` 과 같다).
+            (crate::native_capture::NativeCaptureSource::X11 { left: rect.left.max(0) as u32, top: rect.top.max(0) as u32, width: rect.width, height: rect.height }, rect.width, rect.height)
+        })
+    }
+
     /// RandR 를 다시 세는 값은 왕복 한 번이라 1초 틱에 싸고, 캡쳐가 쓰는 바로 그 목록이라 놓치는 변화가 없다(RRScreenChangeNotify
     /// 이벤트를 기다리지 않는 까닭 — Windows 가 WM_DISPLAYCHANGE 대신 DXGI 를 다시 세는 것과 같다).
     pub(crate) fn display_change(&mut self) -> Option<DisplayChange> {
