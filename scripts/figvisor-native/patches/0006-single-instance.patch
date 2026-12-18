@@ -1,0 +1,478 @@
+Figvisor patch 0006 — one process per settings folder: a second start hands its files to the first.
+Base: 8484515 + 0001 + 0002 + 0003 + 0004 + 0005. Touches only apps/figcraft/src/main.rs (shared with 0005,
+other lines) and adds apps/figcraft/src/single_instance.rs.
+Why: each start was a process of its own (about 850 MB), and a start without files restored the last
+session again, so the same file could be open in two processes and the one saved last overwrote the
+other. Gitpervisor starts Figvisor once per opened file.
+- apps/figcraft/src/single_instance.rs (new): the first start in a settings folder holds an exclusive
+  OS lock on <folder>/instance.lock for its lifetime (std File::try_lock; the system releases it when
+  the process ends, however it ends) and serves a 127.0.0.1 port named in <folder>/instance.json
+  {port, token, pid} (temporary file + rename, owner-only on Unix; token from craft-control's
+  new_token, compared with tokens_match, never logged). A start that can't take the lock sends
+  {"token", "files": [absolute paths]} as one line and ends with exit 0 on "ok", before any window.
+  "ok" comes only once a frame of the running process has opened the files (up to 8 s); otherwise the
+  files are taken back and the connection ends without an answer, so a running process that never
+  reaches a frame (starting again on other graphics, crashing before its window, hung) loses nothing.
+  The start retries for 10 s (lock again, then instance.json), so a stale instance.json from a killed
+  process is never trusted: the lock is free and the new start takes it. Failing that, it starts on
+  its own without the last session (as --fresh), so it never reopens the running process's files. A
+  start with an invite link can't hand it over and runs on its own the same way. A message is read
+  whole within 2 s and capped at 64 KiB; a wrong or missing token is dropped without an answer.
+  Received files open through file.open with run_user, as files named on the command line and macOS
+  open-document events do (a file already open goes to its tab); then the main window is
+  un-minimized and focused (ViewportCommand). On Windows the sender first calls
+  AllowSetForegroundWindow(pid) (winsafe, already a dependency with "user").
+- apps/figcraft/src/main.rs: decided right after the arguments, before fonts, preferences or the
+  window. Starts with a control port (--control, FIGCRAFT_CONTROL_PORT) or automation roots, and runs
+  without a settings folder, take no part. App::logic polls the received files. The folder is
+  released (lock dropped, files not yet taken dropped unanswered, listener answers nothing more) at
+  the end of on_exit, after the session is saved, and again before graphics.finish: a start again on
+  other graphics (graphics.rs restart) is spawned (Windows) or exec'd (Unix) from there and takes the
+  folder itself instead of handing its files back to the ending process.
+- Tests (single_instance.rs): message parsing and token refusal, a second lock failing until the first
+  is dropped, a real loopback round trip (wrong token: no "ok"; no frame taking the files: no "ok"
+  and the files taken back; a frame taking them: "ok"), a line read whole within its deadline however
+  slowly it trickles in, relative paths made absolute.
+No new dependency; Cargo.lock is unchanged.
+
+diff --git a/apps/figcraft/src/main.rs b/apps/figcraft/src/main.rs
+index 2cdabdd6a..d92994842 100644
+--- a/apps/figcraft/src/main.rs
++++ b/apps/figcraft/src/main.rs
+@@ -45,6 +45,7 @@ mod profile_root;
+ mod projects_store;
+ mod recovery;
+ mod services;
++mod single_instance;
+ mod sound;
+ mod start_shift;
+ mod startup;
+@@ -178,6 +179,7 @@ impl eframe::App for App {
+             figcraft_ui_egui::windows::guard(fig, ctx, |fig| fig.background_tick(ctx));
+             #[cfg(target_os = "macos")]
+             apple_events::poll(&self.apple_events, fig, ctx);
++            figcraft_ui_egui::windows::guard(fig, ctx, |fig| single_instance::poll(fig, ctx));
+             fig.title()
+         });
+         // Window title follows the document.
+@@ -259,6 +261,10 @@ impl eframe::App for App {
+         // inside AppKit after `on_exit`), so the Nightly session record is finished here. The
+         // call after `run_native` is the no-op fallback for a start that created no window.
+         crate::nightly_session::finish_once(&self.nightly, self.nightly_notice.load(std::sync::atomic::Ordering::Relaxed));
++        // The settings folder goes last (patch 0006), once the session is saved: a start from now on
++        // takes it and restores that session. Files handed over meanwhile get no `ok` (no frame takes
++        // them), so their start tries again and takes the folder.
++        single_instance::release();
+         // Everything is kept: end before the windows' teardown, where AppKit's Touch Bar support
+         // throws on the content view AccessKit restores (craft-libs#3, #781).
+         #[cfg(target_os = "macos")]
+@@ -449,6 +455,17 @@ fn main() -> eframe::Result {
+             }
+         }
+     };
++    // Figvisor (patch 0006): one process per settings folder, decided before anything loads. A start
++    // for automation (a control port, confining roots) takes no part: files handed to it would open
++    // confined.
++    let fresh = match services::config_dir().filter(|_| port.is_none() && roots.is_none()) {
++        Some(dir) => match single_instance::start(&dir, &args.files, args.join.is_none(), wake(&ctx_slot)) {
++            single_instance::Start::Run => fresh,
++            single_instance::Start::Forwarded => return Ok(()),
++            single_instance::Start::Alone => true,
++        },
++        None => fresh,
++    };
+     let fonts_wake = wake(&ctx_slot);
+     std::thread::spawn(move || {
+         figcraft_text::scan_system_fonts();
+@@ -724,6 +741,9 @@ fn main() -> eframe::Result {
+     // window would report an unclean exit (and a Windows restart races the lease instead). A
+     // renderer handoff is a controlled completion (`nightly_session::complete`).
+     nightly_session::finish_once(&nightly_record, nightly_notice.load(std::sync::atomic::Ordering::Relaxed));
++    // Before a start again on other graphics, which would otherwise find the folder taken and hand
++    // its files back to this ending process (patch 0006).
++    single_instance::release();
+     // Start again on other graphics, or say why instead of quitting silently: release builds on
+     // Windows have no console. A handoff start does not reach the window here.
+     graphics.finish(result, frames, port.is_some())
+diff --git a/apps/figcraft/src/single_instance.rs b/apps/figcraft/src/single_instance.rs
+new file mode 100644
+index 000000000..7114abc5b
+--- /dev/null
++++ b/apps/figcraft/src/single_instance.rs
+@@ -0,0 +1,376 @@
++//! Figvisor: one process per settings folder (patch 0006).
++//!
++//! Each start used to be a process of its own (some 850 MB), and a start without files restored the
++//! last session again, so the same file ended up open in two processes and the one saved last won.
++//! The first start in a settings folder holds an exclusive lock on `instance.lock` there for as long
++//! as it runs (the system lets go when the process ends, however it ends) and serves a loopback
++//! port named, with a random token, in `instance.json`. A later start that can't take the lock sends
++//! its files there (`{"token":…,"files":[…]}`) and ends before any window opens; the first opens
++//! them as files named on its command line and comes to the front. `ok` comes only once a frame has
++//! taken them ([`ACK_WAIT`]): a first process that never gets to a frame (it starts again on other
++//! graphics, crashes, or hangs) answers nothing, and the start tries again. A start that can't hand
++//! them over within [`WAIT`] runs on its own without the last session, so it never reopens the files
++//! the running one has open, and the files it was given still open.
++//!
++//! Starts with a control port (`--control`, `FIGCRAFT_CONTROL_PORT`) or confining roots (automation
++//! and tests) take no part. Only files and "come to the front" travel this way: nothing else of the
++//! control channel.
++
++use std::fs::File;
++use std::io::{BufRead as _, BufReader, Read as _, Write as _};
++use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
++use std::path::Path;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::mpsc;
++use std::time::{Duration, Instant};
++
++use figcraft_ui_egui::FigApp;
++use serde_json::{Value, json};
++
++const LOCK: &str = "instance.lock";
++const INFO: &str = "instance.json";
++/// How long a start keeps trying to hand its files over (the first may still be starting up, and
++/// answers only from its first frame on).
++const WAIT: Duration = Duration::from_secs(10);
++/// The largest message read; more is dropped unread.
++const MAX_MESSAGE: usize = 64 * 1024;
++/// How long connecting, sending the message, or reading it whole may take.
++const IO_TIMEOUT: Duration = Duration::from_secs(2);
++/// How long the running process waits for a frame to take handed-over files before answering
++/// nothing (they are taken back, so they never open after the start gave up). Long enough for a
++/// cold first frame (measured 5 to 7 s on Windows); a process that starts again on other graphics or
++/// crashes ends the connection at once, so only a hung one costs the whole wait.
++const ACK_WAIT: Duration = Duration::from_secs(8);
++
++/// How this start goes on.
++pub enum Start {
++    /// This process owns the settings folder, or takes no part: start as usual.
++    Run,
++    /// The running process took the files: end now.
++    Forwarded,
++    /// The running process couldn't be reached: start without the last session.
++    Alone,
++}
++
++/// The lock and the listener's switch while this process owns the folder.
++struct Owner {
++    _lock: File,
++    closed: std::sync::Arc<AtomicBool>,
++}
++
++/// Files handed over and not yet taken by a frame (any, even with no files, also brings the window
++/// forward). A frame signals `taken` once it has opened them.
++struct Handover {
++    id: u64,
++    files: Vec<String>,
++    taken: mpsc::Sender<()>,
++}
++
++static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
++static INBOX: Mutex<Vec<Handover>> = Mutex::new(Vec::new());
++static NEXT_HANDOVER: AtomicU64 = AtomicU64::new(0);
++
++/// Take the settings folder `dir`, or hand `files` to the process that has it. `forward`: whether
++/// this start's arguments can be handed over at all (an invite link or confining roots can't, so
++/// such a start runs on its own when another has the folder). `wake` asks the window for a frame.
++pub fn start(dir: &Path, files: &[String], forward: bool, wake: impl Fn() + Send + 'static) -> Start {
++    let files = absolute(files);
++    let since = Instant::now();
++    loop {
++        match try_lock(dir) {
++            Ok(Some(lock)) => {
++                own(dir, lock, wake);
++                return Start::Run;
++            }
++            Ok(None) if !forward => return Start::Alone,
++            Ok(None) => match read_info(dir).ok_or_else(|| "no instance.json yet".to_owned()).and_then(|(port, token, pid)| send(port, &token, pid, &files)) {
++                Ok(()) => {
++                    log::info!("single instance: handed {} file(s) to the running process", files.len());
++                    return Start::Forwarded;
++                }
++                Err(e) if since.elapsed() >= WAIT => {
++                    log::warn!("single instance: couldn't reach the running process in {}: {e}; starting on its own", dir.display());
++                    return Start::Alone;
++                }
++                Err(_) => std::thread::sleep(Duration::from_millis(100)),
++            },
++            Err(e) => {
++                log::warn!("single instance: can't lock {}: {e}; starting as before", dir.join(LOCK).display());
++                return Start::Run;
++            }
++        }
++    }
++}
++
++/// Let go of the folder: the app is ending (or starting again on other graphics,
++/// [`crate::graphics`]), and a start from now on must not hand its files to it.
++pub fn release() {
++    if let Some(owner) = OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
++        owner.closed.store(true, Ordering::SeqCst);
++    }
++    // Not taken by a frame: no `ok`, so those starts try again and find the folder free.
++    inbox().clear();
++}
++
++fn inbox() -> std::sync::MutexGuard<'static, Vec<Handover>> {
++    INBOX.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++/// Open the files handed over since the last frame, as files named on the command line open, and
++/// bring the main window forward.
++pub fn poll(fig: &mut FigApp, ctx: &egui::Context) {
++    let handovers = std::mem::take(&mut *inbox());
++    if handovers.is_empty() {
++        return;
++    }
++    for handover in handovers {
++        for path in handover.files {
++            if fig.run_user("file.open", json!({"path": path})).is_some() {
++                fig.ui.home = false;
++            }
++        }
++        // The connection may have given up already: nothing to tell then.
++        let _ = handover.taken.send(());
++    }
++    // winit focuses only a window that isn't minimized.
++    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
++    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
++}
++
++/// The lock on `dir`'s `instance.lock`, `None` while another process holds it.
++fn try_lock(dir: &Path) -> std::io::Result<Option<File>> {
++    std::fs::create_dir_all(dir)?;
++    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join(LOCK))?;
++    match file.try_lock() {
++        Ok(()) => Ok(Some(file)),
++        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
++        Err(std::fs::TryLockError::Error(e)) => Err(e),
++    }
++}
++
++/// Keep `lock` and serve the folder's port. Without a port or token the lock is still kept: other
++/// starts then run on their own after [`WAIT`], as when this process can't be reached.
++fn own(dir: &Path, lock: File, wake: impl Fn() + Send + 'static) {
++    let closed = std::sync::Arc::new(AtomicBool::new(false));
++    *OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Owner { _lock: lock, closed: closed.clone() });
++    let served = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|listener| {
++        let token = craft_control::server::new_token().ok_or_else(|| std::io::Error::other("no random token"))?;
++        write_info(dir, listener.local_addr()?.port(), &token)?;
++        std::thread::Builder::new().name("single-instance".into()).spawn(move || serve(&listener, &token, &closed, &wake))
++    });
++    if let Err(e) = served {
++        log::warn!("single instance: other starts can't reach this one: {e}");
++    }
++}
++
++fn serve(listener: &TcpListener, token: &str, closed: &AtomicBool, wake: &dyn Fn()) {
++    for stream in listener.incoming().flatten() {
++        // Closed: the connection ends without `ok`, and the start tries the lock again.
++        if closed.load(Ordering::SeqCst) {
++            continue;
++        }
++        // Read here, one at a time, each within IO_TIMEOUT; the wait for a frame runs apart, so a
++        // slow frame doesn't hold up the next start.
++        let Some(files) = read_line(&stream, Instant::now() + IO_TIMEOUT).and_then(|line| parse(&line, token)) else { continue };
++        let (taken, done) = mpsc::channel();
++        let id = NEXT_HANDOVER.fetch_add(1, Ordering::Relaxed);
++        let answer = std::thread::Builder::new().name("single-instance-answer".into()).spawn(move || {
++            if was_taken(id, &done) {
++                // The start gave up meanwhile: it tries again, or runs on its own.
++                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
++                let _ = (&stream).write_all(b"ok\n");
++            }
++        });
++        // No thread to answer: the connection ends without `ok`, as when no frame comes.
++        if answer.is_ok() {
++            inbox().push(Handover { id, files, taken });
++            wake();
++        }
++    }
++}
++
++/// Whether a frame took handover `id` within [`ACK_WAIT`]; if not, it is taken back.
++fn was_taken(id: u64, done: &mpsc::Receiver<()>) -> bool {
++    if done.recv_timeout(ACK_WAIT).is_ok() {
++        return true;
++    }
++    let mut inbox = inbox();
++    if let Some(at) = inbox.iter().position(|h| h.id == id) {
++        inbox.remove(at);
++        return false;
++    }
++    drop(inbox);
++    // A frame has it now (it signals once its files are open), or it was dropped unopened.
++    done.recv().is_ok()
++}
++
++/// One line (without its newline) read before `deadline`, at most [`MAX_MESSAGE`] long; the
++/// deadline holds for the whole line, not each read, so a slow sender can't hold the port.
++fn read_line(stream: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
++    let mut line = Vec::new();
++    let mut buf = [0u8; 4096];
++    loop {
++        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
++        stream.set_read_timeout(Some(left)).ok()?;
++        let n = (&*stream).read(&mut buf).ok()?;
++        line.extend_from_slice(&buf[..n]);
++        if let Some(end) = line.iter().position(|&b| b == b'\n') {
++            line.truncate(end);
++            return Some(line);
++        }
++        if n == 0 || line.len() > MAX_MESSAGE {
++            return None;
++        }
++    }
++}
++
++/// The files of a message line, when it is `{"token", "files": [string…]}` with `token`.
++pub(crate) fn parse(line: &[u8], token: &str) -> Option<Vec<String>> {
++    let v: Value = serde_json::from_slice(line).ok()?;
++    let given = v.get("token")?.as_str()?;
++    if !craft_control::auth::tokens_match(given, token) {
++        return None;
++    }
++    v.get("files")?.as_array()?.iter().map(|f| f.as_str().map(str::to_owned)).collect()
++}
++
++/// `instance.json`, replaced whole: owner-only on Unix, as the token files are.
++fn write_info(dir: &Path, port: u16, token: &str) -> std::io::Result<()> {
++    let tmp = dir.join("instance.json.tmp");
++    crate::services::open_private(&tmp)?.write_all(json!({"port": port, "token": token, "pid": std::process::id()}).to_string().as_bytes())?;
++    std::fs::rename(&tmp, dir.join(INFO))
++}
++
++fn read_info(dir: &Path) -> Option<(u16, String, u32)> {
++    let v: Value = serde_json::from_slice(&std::fs::read(dir.join(INFO)).ok()?).ok()?;
++    let port = u16::try_from(v.get("port")?.as_u64()?).ok()?;
++    let pid = v.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
++    Some((port, v.get("token")?.as_str()?.to_owned(), pid))
++}
++
++/// Hand `files` to the process serving `port`, answered `ok` once a frame has taken them.
++pub(crate) fn send(port: u16, token: &str, pid: u32, files: &[String]) -> Result<(), String> {
++    let stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), IO_TIMEOUT).map_err(|e| e.to_string())?;
++    stream.set_read_timeout(Some(IO_TIMEOUT + ACK_WAIT)).map_err(|e| e.to_string())?;
++    stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(|e| e.to_string())?;
++    // Windows lets only the process the person just started take the foreground: pass that on, so
++    // the running window can come to the front.
++    #[cfg(windows)]
++    if pid != 0 {
++        let _ = winsafe::AllowSetForegroundWindow(Some(pid));
++    }
++    #[cfg(not(windows))]
++    let _ = pid;
++    (&stream).write_all(format!("{}\n", json!({"token": token, "files": files})).as_bytes()).map_err(|e| e.to_string())?;
++    let mut answer = String::new();
++    BufReader::new((&stream).take(16)).read_line(&mut answer).map_err(|e| e.to_string())?;
++    if answer.trim() == "ok" { Ok(()) } else { Err("the running process didn't take the files".into()) }
++}
++
++/// `files` against this process's current folder: the running one has another.
++fn absolute(files: &[String]) -> Vec<String> {
++    files.iter().map(|f| std::path::absolute(f).map_or_else(|_| f.clone(), |p| p.to_string_lossy().into_owned())).collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::PathBuf;
++
++    use super::*;
++
++    fn temp(name: &str) -> PathBuf {
++        let dir = std::env::temp_dir().join(format!("figvisor-single-instance-{name}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        dir
++    }
++
++    #[test]
++    fn a_message_needs_the_token_and_a_list_of_paths() {
++        let t = "a".repeat(64);
++        assert_eq!(parse(format!(r#"{{"token":"{t}","files":["C:\\a.figcraft","/b"]}}"#).as_bytes(), &t), Some(vec!["C:\\a.figcraft".into(), "/b".into()]));
++        assert_eq!(parse(format!(r#"{{"token":"{t}","files":[]}}"#).as_bytes(), &t), Some(vec![]));
++        assert_eq!(parse(br#"{"token":"wrong","files":["/a"]}"#, &t), None, "a wrong token");
++        assert_eq!(parse(br#"{"files":["/a"]}"#, &t), None, "no token");
++        assert_eq!(parse(format!(r#"{{"token":"{t}","files":[1]}}"#).as_bytes(), &t), None, "a path that isn't text");
++        assert_eq!(parse(format!(r#"{{"token":"{t}"}}"#).as_bytes(), &t), None, "no files");
++        assert_eq!(parse(b"not json", &t), None);
++    }
++
++    #[test]
++    fn the_second_lock_on_a_folder_fails_until_the_first_is_let_go() {
++        let dir = temp("lock");
++        let first = try_lock(&dir).unwrap();
++        assert!(first.is_some());
++        assert!(try_lock(&dir).unwrap().is_none(), "held");
++        drop(first);
++        assert!(try_lock(&dir).unwrap().is_some(), "let go");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    /// The only test that touches the process-wide inbox.
++    #[test]
++    fn files_travel_over_loopback_only_with_the_token_and_ok_waits_for_a_frame() {
++        let dir = temp("loopback");
++        std::fs::create_dir_all(&dir).unwrap();
++        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let token = craft_control::server::new_token().unwrap();
++        write_info(&dir, port, &token).unwrap();
++        let (read_port, read_token, pid) = read_info(&dir).unwrap();
++        assert_eq!((read_port, read_token.as_str(), pid), (port, token.as_str(), std::process::id()));
++        let served = token.clone();
++        std::thread::spawn(move || serve(&listener, &served, &AtomicBool::new(false), &|| ()));
++        let files = vec!["/x/A.figcraft".to_owned()];
++
++        assert!(send(port, &"b".repeat(64), 0, &files).is_err(), "a wrong token gets no ok");
++        assert!(inbox().is_empty(), "nor reaches the inbox");
++
++        // No frame takes them (the process starts again on other graphics, or hangs): no ok, and
++        // they are taken back so they never open after the start gave up.
++        let since = Instant::now();
++        assert!(send(port, &token, 0, &files).is_err(), "no frame, no ok");
++        assert!(since.elapsed() >= ACK_WAIT);
++        assert!(inbox().is_empty(), "taken back");
++
++        // A frame takes them: ok.
++        let frame = std::thread::spawn(|| loop {
++            let handovers = std::mem::take(&mut *inbox());
++            if let Some(h) = handovers.into_iter().next() {
++                h.taken.send(()).unwrap();
++                return h.files;
++            }
++            std::thread::sleep(Duration::from_millis(20));
++        });
++        send(port, &token, 0, &files).unwrap();
++        assert_eq!(frame.join().unwrap(), files);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_line_is_read_whole_within_its_deadline() {
++        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
++        let mut slow = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++        let (stream, _) = listener.accept().unwrap();
++        let writer = std::thread::spawn(move || {
++            for _ in 0..10 {
++                if slow.write_all(b" ").is_err() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(100));
++            }
++        });
++        let since = Instant::now();
++        assert_eq!(read_line(&stream, since + Duration::from_millis(300)), None, "a byte at a time doesn't extend it");
++        assert!(since.elapsed() < Duration::from_millis(800));
++        writer.join().unwrap();
++    }
++
++    #[test]
++    fn relative_paths_are_made_absolute_against_the_current_folder() {
++        let here = std::env::current_dir().unwrap();
++        let elsewhere = here.join("b.figcraft").to_string_lossy().into_owned();
++        let want = vec![here.join("a.figcraft").to_string_lossy().into_owned(), elsewhere.clone()];
++        assert_eq!(absolute(&["a.figcraft".into(), elsewhere]), want);
++    }
++}

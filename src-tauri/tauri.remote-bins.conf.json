@@ -1,5 +1,9 @@
 {
   "bundle": {
-    "externalBin": ["binaries/gitpervisor-remote-net", "binaries/gitpervisor-remote-agent"]
+    "externalBin": [
+      "binaries/gitpervisor-remote-net",
+      "binaries/gitpervisor-remote-agent",
+      "binaries/figvisor"
+    ]
   }
 }

@@ -1,0 +1,120 @@
+Figvisor patch 0002 — the build calls itself Figvisor where it names itself on screen.
+Base: 8484515 + 0001. A modified build that shows the upstream name would pass for the upstream app.
+File format (.figcraft), host messages (figcraft:*), storage keys, element ids and crate names stay.
+- crates/ui-egui/src/theme.rs: two-tone wordmark "Fig" + "visor" (home sidebar, About).
+- crates/ui-egui/locales/en.toml, ko.toml: values (not keys) of "About FigCraft" and the fatal-error line.
+- crates/ui-egui/src/framework.rs: the name the framework dialogs show.
+- apps/figcraft-web/index.html, src/web.rs: page title, loading text, start-failure text.
+
+diff --git a/apps/figcraft-web/index.html b/apps/figcraft-web/index.html
+index 9d5553774..8e71282c7 100644
+--- a/apps/figcraft-web/index.html
++++ b/apps/figcraft-web/index.html
+@@ -3,7 +3,7 @@
+ <head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+-  <title>FigCraft</title>
++  <title>Figvisor</title>
+   <link data-trunk rel="rust" data-bin="figcraft-web" data-cargo-profile="web-release" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-multivalue --enable-simd --low-memory-unused --zero-filled-memory --reorder-functions --const-hoisting" data-weak-refs />
+   <style>
+     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; background: #f5f5f5; }
+@@ -22,6 +22,6 @@
+ </head>
+ <body>
+   <canvas id="figcraft_canvas"></canvas>
+-  <div id="figcraft_loading">Loading FigCraft&hellip;</div>
++  <div id="figcraft_loading">Loading Figvisor&hellip;</div>
+ </body>
+ </html>
+diff --git a/apps/figcraft-web/src/web.rs b/apps/figcraft-web/src/web.rs
+index 754d64270..1cf093c84 100644
+--- a/apps/figcraft-web/src/web.rs
++++ b/apps/figcraft-web/src/web.rs
+@@ -207,7 +207,7 @@ pub fn start() {
+         if let Some(el) = document.get_element_by_id(LOADING_ID) {
+             match result {
+                 Ok(()) => el.remove(),
+-                Err(e) => el.set_inner_html(&format!("<p>FigCraft failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>")),
++                Err(e) => el.set_inner_html(&format!("<p>Figvisor failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>")),
+             }
+         }
+     });
+diff --git a/crates/ui-egui/locales/en.toml b/crates/ui-egui/locales/en.toml
+index e8a1bb4d8..473e57db6 100644
+--- a/crates/ui-egui/locales/en.toml
++++ b/crates/ui-egui/locales/en.toml
+@@ -45,7 +45,7 @@ name = "English"
+ "A video is already being exported" = "A video is already being exported"
+ "About" = "About"
+ "about as long as it is now" = "about as long as it is now"
+-"About FigCraft" = "About FigCraft"
++"About FigCraft" = "About Figvisor"
+ "About this server" = "About this server"
+ "Accent color" = "Accent color"
+ "Accent color (hex)" = "Accent color (hex)"
+@@ -1171,7 +1171,7 @@ name = "English"
+ "Your rating:" = "Your rating:"
+ "FigCraft couldn't open its window: {error}" = "FigCraft couldn't open its window: {error}"
+ "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged."
+-"FigCraft stopped because of an internal error." = "FigCraft stopped because of an internal error."
++"FigCraft stopped because of an internal error." = "Figvisor stopped because of an internal error."
+ "File located: it keeps its folder and favorite" = "File located: it keeps its folder and favorite"
+ "File" = "File"
+ "File ID copied" = "File ID copied"
+diff --git a/crates/ui-egui/locales/ko.toml b/crates/ui-egui/locales/ko.toml
+index f18a64793..d00a2985d 100644
+--- a/crates/ui-egui/locales/ko.toml
++++ b/crates/ui-egui/locales/ko.toml
+@@ -32,7 +32,7 @@ status = "draft — needs native review"
+ "A spring plays until it settles: its mass, stiffness and damping set how long" = "스프링은 멈출 때까지 재생됨. 길이는 질량, 강성, 감쇠로 결정됨"
+ "A table takes at most {rows} rows and {columns} columns: the rest wasn't pasted" = "표는 최대 {rows}행 {columns}열입니다. 나머지는 붙여넣지 않았습니다"
+ "About" = "정보"
+-"About FigCraft" = "FigCraft 정보"
++"About FigCraft" = "Figvisor 정보"
+ "About this server" = "이 서버 정보"
+ "Action" = "액션"
+ "Actions" = "액션"
+@@ -714,7 +714,7 @@ status = "draft — needs native review"
+ "Fetching from the server…" = "서버에서 가져오는 중…"
+ "FigCraft couldn't open its window: {error}" = "FigCraft 창을 열 수 없음: {error}"
+ "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "FigCraft는 아직 이 파일의 모든 기능을 지원하지 않습니다. 참고 사항에는 가져온 사본에서 빠지거나 바뀐 내용이 나와 있으며, 원본 파일은 바뀌지 않습니다."
+-"FigCraft stopped because of an internal error." = "내부 오류로 FigCraft가 중지됨."
++"FigCraft stopped because of an internal error." = "내부 오류로 Figvisor가 중지됨."
+ "File" = "파일"
+ "File ID copied" = "파일 ID 복사됨"
+ "File name" = "파일 이름"
+diff --git a/crates/ui-egui/src/framework.rs b/crates/ui-egui/src/framework.rs
+index 6f71853c4..692270be3 100644
+--- a/crates/ui-egui/src/framework.rs
++++ b/crates/ui-egui/src/framework.rs
+@@ -80,7 +80,7 @@ pub fn headless_context() -> egui::Context {
+ 
+ /// Who FigCraft is to the framework's dialogs (the update dialogs show its name and icon).
+ pub(crate) fn host() -> Arc<Host> {
+-    let builder = Host::builder(AppInfo { id: "figcraft", name: "FigCraft", version: env!("CARGO_PKG_VERSION") });
++    let builder = Host::builder(AppInfo { id: "figcraft", name: "Figvisor", version: env!("CARGO_PKG_VERSION") });
+     #[cfg(not(target_arch = "wasm32"))]
+     let builder = builder.icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.figcraft.png"));
+     Arc::new(builder.build())
+diff --git a/crates/ui-egui/src/theme.rs b/crates/ui-egui/src/theme.rs
+index dbd1ffcd4..29af0c88a 100644
+--- a/crates/ui-egui/src/theme.rs
++++ b/crates/ui-egui/src/theme.rs
+@@ -808,13 +808,14 @@ pub fn brand(size: f32) -> FontId {
+     FontId::new(size, FontFamily::Name("brand".into()))
+ }
+ 
+-/// The two-tone Archivo wordmark used in the home sidebar and About window.
++/// The two-tone Archivo wordmark used in the home sidebar and About window (Figvisor: the modified build names
++/// itself, so it is not mistaken for the upstream app).
+ pub fn paint_wordmark(painter: &egui::Painter, left_center: egui::Pos2, size: f32, t: &Tokens) {
+     let font = brand(size);
+     let fig = painter.layout_no_wrap("Fig".into(), font.clone(), t.text);
+     let fig_width = fig.size().x;
+     painter.galley(egui::pos2(left_center.x, left_center.y - fig.size().y / 2.0), fig, t.text);
+-    painter.text(egui::pos2(left_center.x + fig_width, left_center.y), egui::Align2::LEFT_CENTER, "Craft", font, t.accent_text);
++    painter.text(egui::pos2(left_center.x + fig_width, left_center.y), egui::Align2::LEFT_CENTER, "visor", font, t.accent_text);
+ }
+ 
+ /// Paint the owner's original chameleon icon from the existing app asset.

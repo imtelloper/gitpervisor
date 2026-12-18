@@ -186,6 +186,8 @@ curl -s https://gitpervisor.aickyway.com | grep -oE 'https://github.com/[^"]*\.(
   만들도록 workflow를 고쳐야 한다 — 릴리스 절차만으로는 해결되지 않는다.
 - **`workflow_dispatch`로 돌리지 말 것.** release.yml에 수동 트리거가 있지만 그건 태그가 아닌
   기본 브랜치를 빌드한다. 정식 경로는 태그 push다.
+- **Figvisor 입력(`scripts/figvisor-native/` 의 build.mjs · patches/)이 바뀌었으면 main 을 먼저 밀고 `figvisor.yml` 이 초록인 뒤에
+  태그를 민다.** 태그 실행은 main 캐시만 읽으므로, 없으면 릴리스 잡마다 Figvisor 를 콜드 빌드한다(25~70분, 세 OS 첫 실측도 거기서 하게 된다).
 - **버전을 되돌리는 릴리스는 하지 말 것.** `/releases/latest`는 시맨틱 최신이 아니라
   **가장 최근 게시된** 릴리스를 준다.
 

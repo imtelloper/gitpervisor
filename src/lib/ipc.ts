@@ -3978,6 +3978,12 @@ export const ipc = {
   pmExportCsv: (suggestedName: string, text: string) =>
     callMutating<string | null>("pm_export_csv", { suggestedName, text }, 30 * 60_000),
   pmReorderViews: (projectId: string, viewIds: string[]) => callMutating<PmProject>("pm_reorder_views", { projectId, viewIds }),
+
+  // ---- Figvisor (commands/figvisor.rs) — 설치본에 함께 실린 별도 프로그램. 열기 · 저장은 Figvisor 가 스스로 한다 ----
+  figvisorAvailable: () => call<boolean>("figvisor_available"),
+  figvisorLaunch: () => callMutating<void>("figvisor_launch", {}),
+  figvisorOpenProjectFile: (projectId: string, relPath: string) =>
+    callMutating<void>("figvisor_open_project_file", { projectId, relPath }),
 };
 
 // ---- 로컬 LLM 타입 (llm/acquire.rs · chat.rs, 태스크 59) ----

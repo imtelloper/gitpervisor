@@ -1,0 +1,939 @@
+Figvisor patch 0004 — no patent-encumbered media codecs in the native build.
+Base: 8484515 + 0001 + 0002 + 0003 (applies on its own too). Apply with git apply.
+Why: Gitpervisor does not build and ship H.264, HEVC, AAC and similar codecs from source (patent
+royalties a copyright notice doesn't cover); VP8/VP9 and AV1 are left out as well. Upstream's
+desktop build compiles them (craft-video, craft-audio, craft-heif/heic-rs, AVIF through
+craft-video) with no feature to turn them off. The browser build already runs without any of them
+(video_web.rs, audio_web.rs, HEIF/AVIF refused); this makes every target take that path.
+- crates/format/Cargo.toml, crates/render/Cargo.toml: no craft-video, craft-audio, craft-media,
+  craft-heif; craft-image-codecs without `heif` and `avif-decode`. `mp4-encode` and `test-support`
+  stay as empty features for the crates that name them.
+- crates/format/src/lib.rs: `audio` and `video` are the browser stand-ins on every target; HEIF
+  and AVIF images, MP4/WebM files are refused with a reason when added. Bytes already in a
+  document (video fills, timeline sound files, HEIF/AVIF images) are kept through load and save.
+- crates/format/src/{audio,video}_web.rs: the refusal messages no longer say "desktop app".
+- crates/engine/src/cmd/animation/video.rs: MP4/WebM export (motion.export, figcraft-cli export)
+  answers "isn't supported in this version"; the soundtrack encoder is gone.
+- crates/ui-egui: File > Export animation as MP4 and the Export dialog's WebM/MP4 rows are hidden,
+  as the browser hides them.
+- Tests that need the removed codecs are compiled out with #[cfg(false)]; codec_free_tests.rs
+  checks the refusals and that such bytes survive a save and a load.
+- Cargo.lock: craft-audio, craft-heif, craft-media, craft-video and heic-rs leave the graph.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3da59e4cb..5f259afbd 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1317,17 +1317,6 @@ dependencies = [
+  "winapi-util",
+ ]
+ 
+-[[package]]
+-name = "craft-audio"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "craft-media",
+- "craft-xml",
+- "log",
+- "thiserror 2.0.21",
+-]
+-
+ [[package]]
+ name = "craft-automation"
+ version = "0.1.0"
+@@ -1616,15 +1605,6 @@ dependencies = [
+  "image",
+ ]
+ 
+-[[package]]
+-name = "craft-heif"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "heic-rs",
+- "rayon",
+-]
+-
+ [[package]]
+ name = "craft-host"
+ version = "0.1.0"
+@@ -1675,11 +1655,9 @@ source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460
+ dependencies = [
+  "bytemuck",
+  "craft-dds",
+- "craft-heif",
+  "craft-jpeg",
+  "craft-metadata",
+  "craft-tiff",
+- "craft-video",
+  "crc32fast",
+  "exr",
+  "flate2",
+@@ -1726,14 +1704,6 @@ name = "craft-kiwi"
+ version = "0.1.0"
+ source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+ 
+-[[package]]
+-name = "craft-media"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "thiserror 2.0.21",
+-]
+-
+ [[package]]
+ name = "craft-menu"
+ version = "0.1.0"
+@@ -2168,15 +2138,6 @@ dependencies = [
+  "kurbo",
+ ]
+ 
+-[[package]]
+-name = "craft-video"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "craft-media",
+- "thiserror 2.0.21",
+-]
+-
+ [[package]]
+ name = "craft-wayland"
+ version = "0.1.0"
+@@ -3182,7 +3143,6 @@ dependencies = [
+  "craft-docpath",
+  "craft-font-catalog",
+  "craft-font-store",
+- "craft-heif",
+  "craft-raw",
+  "deunicode",
+  "figcraft-collab",
+@@ -3219,7 +3179,6 @@ dependencies = [
+ name = "figcraft-format"
+ version = "0.21.0"
+ dependencies = [
+- "craft-audio",
+  "craft-color",
+  "craft-color-transform",
+  "craft-crop-geom",
+@@ -3227,14 +3186,11 @@ dependencies = [
+  "craft-fig",
+  "craft-figcraft-format",
+  "craft-figma-rest",
+- "craft-heif",
+  "craft-image-codecs",
+  "craft-jpeg",
+- "craft-media",
+  "craft-penpot",
+  "craft-raw",
+  "craft-sketch",
+- "craft-video",
+  "craft-zip",
+  "figcraft-doc",
+  "figcraft-layout",
+@@ -4188,15 +4144,6 @@ version = "0.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+ 
+-[[package]]
+-name = "heic-rs"
+-version = "0.1.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8883c3bfa6b4ff19a40e52a6dc051c5612cbe21bf408fc6d4875e8dfd777cb66"
+-dependencies = [
+- "rayon",
+-]
+-
+ [[package]]
+ name = "hermit-abi"
+ version = "0.5.3"
+diff --git a/apps/figcraft-cli/src/files.rs b/apps/figcraft-cli/src/files.rs
+index 88431f456..dd60c17a2 100644
+--- a/apps/figcraft-cli/src/files.rs
++++ b/apps/figcraft-cli/src/files.rs
+@@ -697,7 +697,8 @@ mod tests {
+ 
+     /// `export --format webm` writes into a folder that doesn't exist yet, as every other format
+     /// does, and refuses a folder layout, whatever the output is named.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn a_webm_export_makes_its_folder_and_refuses_a_layout() {
+         let dir = std::env::temp_dir().join(format!("figcraft-cli-webm-{}", std::process::id()));
+         std::fs::create_dir_all(&dir).unwrap();
+@@ -842,7 +843,8 @@ mod tests {
+     }
+ 
+     /// `export -o new/folder/clip.mp4` makes the folder, as the other single-file exports do.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn an_mp4_export_makes_its_folder() {
+         let dir = temp_dir("mp4");
+         let (script, file) = (dir.join("s.jsonl"), dir.join("a.figcraft"));
+@@ -872,7 +874,8 @@ mod tests {
+ 
+     /// `export --format mp4` and `--format webm` carry the page's trimmed audio track, heard from
+     /// where it starts on the timeline.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn a_video_export_carries_a_trimmed_audio_track_where_it_starts() {
+         let dir = temp_dir("video-sound");
+         let wav = dir.join("tone.wav");
+@@ -918,7 +921,8 @@ mod tests {
+ 
+     /// `export --node` exports a layer on another page than the first with its own page's timeline;
+     /// with `--page` naming another page, it is refused.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn an_mp4_of_a_layer_plays_its_own_pages_timeline() {
+         let dir = temp_dir("mp4-page");
+         let mut doc = Document::new("pages");
+diff --git a/crates/engine/Cargo.toml b/crates/engine/Cargo.toml
+index d42fcf8ea..ce6d7510f 100644
+--- a/crates/engine/Cargo.toml
++++ b/crates/engine/Cargo.toml
+@@ -56,7 +56,6 @@ sha2 = { workspace = true }
+ # Short test videos (the video trigger and action tests).
+ figcraft-format = { workspace = true, features = ["test-support"] }
+ zip = { workspace = true }
+-craft-heif = { workspace = true, features = ["test-support"] }
+ wat = { workspace = true }
+ # Writes the DNG files the camera raw tests open.
+ craft-raw = { workspace = true }
+diff --git a/crates/engine/src/cmd/animation.rs b/crates/engine/src/cmd/animation.rs
+index b93c0739b..9dcbb385a 100644
+--- a/crates/engine/src/cmd/animation.rs
++++ b/crates/engine/src/cmd/animation.rs
+@@ -1389,7 +1389,8 @@ mod tests {
+ 
+     /// A sound file added to the page's timeline: kept as it is, moved, trimmed, saved and loaded,
+     /// and its file gone with its last track.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn an_audio_track_is_added_moved_trimmed_and_kept_with_the_file() {
+         use base64::Engine as _;
+         let mut s = Session::new();
+@@ -1429,7 +1430,8 @@ mod tests {
+ 
+     /// A duplicated page plays the same sound, from the same file, which stays while either page
+     /// still has a track on it.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn a_duplicated_page_keeps_its_audio_on_the_same_file() {
+         use base64::Engine as _;
+         let mut s = Session::new();
+@@ -1461,7 +1463,8 @@ mod tests {
+ 
+     /// A track longer than the timeline, or moved past its end, lengthens it so all of it plays;
+     /// never past the longest timeline a page can have.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn the_timeline_grows_to_hold_a_long_or_moved_track() {
+         use base64::Engine as _;
+         let mut s = Session::new();
+@@ -1484,7 +1487,8 @@ mod tests {
+     }
+ 
+     /// An `id` that is not a whole track number is refused, not read as track 0.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn an_invalid_track_id_changes_nothing() {
+         use base64::Engine as _;
+         let mut s = Session::new();
+diff --git a/crates/engine/src/cmd/animation/video.rs b/crates/engine/src/cmd/animation/video.rs
+index be4d72e77..c3128add3 100644
+--- a/crates/engine/src/cmd/animation/video.rs
++++ b/crates/engine/src/cmd/animation/video.rs
+@@ -11,8 +11,7 @@ use crate::params::{boolean, num, opt_id, string};
+ use crate::{EngineError, Result, Session, bad};
+ use figcraft_doc::anim::motion::{self, TimelineSettings};
+ use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
+-use figcraft_format::audio::Voice;
+-use figcraft_format::video::{CodecId, MAX_SIDE, Mp4Encoder, Soundtrack, WebmWriter};
++use figcraft_format::video::MAX_SIDE;
+ use figcraft_geom::{Affine, Rect};
+ use serde_json::{Value, json};
+ use std::collections::HashSet;
+@@ -131,70 +130,18 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
+     Ok(r)
+ }
+ 
+-/// `frames` (see [`Frames::new`]) as an H.264 MP4 with the page's sound as AAC. `progress` hears
+-/// (frames drawn, frames in all) after each frame.
+-pub fn mp4(frames: Frames, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+-    let (doc, page) = (frames.doc, frames.page);
+-    let timeline = frames.timeline;
+-    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
+-    let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
+-    for i in 0..frames.count {
+-        video.push(&frames.render(i)?).map_err(EngineError::Other)?;
+-        progress(i + 1, frames.count);
+-    }
+-    let (width, height) = video.size();
+-    let bytes = video.finish(u64::from(timeline.duration_ms)).map_err(EngineError::Other)?;
+-    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
++/// Figvisor (patch 0004): no H.264, VP9, AAC or Opus encoder on any target, so a video export
++/// is refused, as the browser version refuses it, before a frame is drawn.
++fn no_video_encoder(kind: &str) -> EngineError {
++    bad(CMD, format!("{kind} export isn't supported in this version: it has no video encoder"))
+ }
+ 
+-/// `frames` (see [`Frames::new`]) as a VP9 WebM with the page's sound as Opus. `progress` hears
+-/// (frames drawn, frames in all) after each frame.
+-pub fn webm(frames: Frames, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+-    let (doc, page) = (frames.doc, frames.page);
+-    let timeline = frames.timeline;
+-    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
+-    let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
+-    // The last frame ends with the timeline, sound or not: at a rate it isn't whole frames at, cut short.
+-    let mut out =
+-        WebmWriter::for_timeline(frames.width, frames.height, timeline.fps, sound, Some(u64::from(timeline.duration_ms))).map_err(encode_err)?;
+-    for i in 0..frames.count {
+-        out.push(&frames.render(i)?).map_err(encode_err)?;
+-        progress(i + 1, frames.count);
+-    }
+-    // The size encoded: an odd side is a pixel larger than the render.
+-    let (width, height) = out.size();
+-    let bytes = out.finish().map_err(encode_err)?;
+-    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
++pub fn mp4(_frames: Frames, _progress: &dyn Fn(u32, u32)) -> Result<Video> {
++    Err(no_video_encoder("MP4"))
+ }
+ 
+-/// The sound of `page`'s audio tracks over the first `duration_ms` of its timeline, encoded as
+-/// `codec`: `None` when no track plays in that time. Each track's file is decoded as the timeline
+-/// reaches it, so only the samples around where the tracks play are held, however long or many
+-/// they are. A track whose file is missing or can't be read is left out, one that stops early or
+-/// plays only past its file's end is kept, and each is named in the warnings.
+-fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId) -> Result<(Option<Soundtrack>, Vec<String>)> {
+-    let tracks = doc.node(page).map(motion::audio_of).unwrap_or_default();
+-    let mut warnings = Vec::new();
+-    // Each track heard in the video (a track that starts at or after the end of the timeline
+-    // isn't), with its file.
+-    let voices: Vec<Voice> = tracks
+-        .iter()
+-        .filter(|t| t.start_ms < duration_ms)
+-        .filter_map(|track| match doc.images.get(&track.source).and_then(|i| i.bytes()) {
+-            Some(bytes) => Some(Voice { track: track.clone(), bytes }),
+-            None => {
+-                warnings.push(format!("the audio track {} is not in the video: the sound file is missing from this document", track.name));
+-                None
+-            }
+-        })
+-        .collect();
+-    if voices.is_empty() {
+-        return Ok((None, warnings));
+-    }
+-    let (sound, lost) =
+-        Soundtrack::encode(&voices, duration_ms, codec).map_err(|e| EngineError::Other(format!("the timeline's sound can't be encoded: {e}")))?;
+-    warnings.extend(lost.into_iter().filter_map(|(i, why)| voices.get(i).map(|v| format!("the audio track {} {why}", v.track.name))));
+-    Ok((sound, warnings))
++pub fn webm(_frames: Frames, _progress: &dyn Fn(u32, u32)) -> Result<Video> {
++    Err(no_video_encoder("WebM"))
+ }
+ 
+ /// The frames of a video export: `ids` through the page's timeline, one per frame of the video's
+@@ -334,7 +281,8 @@ fn fits(area: Rect, scale: f64, frames: u32) -> Result<(u32, u32)> {
+     Ok((w, h))
+ }
+ 
+-#[cfg(test)]
++// Figvisor (patch 0004): these test the soundtrack encoder, which this build leaves out.
++#[cfg(false)]
+ mod tests {
+     use super::{CodecId, soundtrack};
+     use crate::Session;
+diff --git a/crates/engine/src/cmd/proto_video.rs b/crates/engine/src/cmd/proto_video.rs
+index b1ecfee18..5427ad426 100644
+--- a/crates/engine/src/cmd/proto_video.rs
++++ b/crates/engine/src/cmd/proto_video.rs
+@@ -128,7 +128,8 @@ fn answer(v: &VideoPlayback) -> Value {
+     json!({"autoplay": v.autoplay, "loop": v.looping, "mute": v.muted, "sound": false, "note": NO_SOUND})
+ }
+ 
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod tests {
+     use figcraft_color::{Color, ImageScaleMode, Paint, PaintKind, VideoPlayback};
+     use figcraft_doc::NodeId;
+diff --git a/crates/engine/src/image_place_queue_tests.rs b/crates/engine/src/image_place_queue_tests.rs
+index 1ce97cdad..55137fd66 100644
+--- a/crates/engine/src/image_place_queue_tests.rs
++++ b/crates/engine/src/image_place_queue_tests.rs
+@@ -102,8 +102,8 @@ fn turned_jpeg() -> Vec<u8> {
+ /// needs its own reader.
+ #[test]
+ fn an_image_to_place_has_the_proportions_it_is_placed_at() {
+-    let heif = base64::engine::general_purpose::STANDARD.decode(crate::heic_import_tests::turned_photo()).unwrap();
+-    for (name, bytes) in [("turned.jpg", turned_jpeg()), ("turned.heic", heif)] {
++    // Figvisor (patch 0004): no HEIF reader, so the JPEG alone.
++    for (name, bytes) in [("turned.jpg", turned_jpeg())] {
+         let data = crate::cmd::create::image_to_place(bytes.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+         let mut s = Session::new();
+         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index ea8aaec3c..432ec2cc8 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -266,7 +266,8 @@ mod asset_handoff_tests;
+ mod auto_layout_move_tests;
+ #[cfg(test)]
+ mod autosave_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod avif_import_tests;
+ #[cfg(test)]
+ mod batch_continue_events_tests;
+@@ -530,7 +531,8 @@ mod grid_object_snap_tests;
+ mod group_panic_tests;
+ #[cfg(test)]
+ mod guide_snap_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod heic_import_tests;
+ #[cfg(test)]
+ mod hide_publishing_tests;
+@@ -658,9 +660,11 @@ mod menu_gaps_tests;
+ mod mind_map_handle_tests;
+ #[cfg(test)]
+ mod motion_svg_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod motion_video_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod motion_webm_tests;
+ #[cfg(test)]
+ mod move_shortcut_tests;
+@@ -778,7 +782,8 @@ mod proto_delay_tests;
+ mod proto_html_tests;
+ #[cfg(test)]
+ mod proto_link_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod proto_media_tests;
+ #[cfg(test)]
+ mod proto_multi_tests;
+@@ -972,7 +977,8 @@ mod view_behaviour_tests;
+ mod vote_history_tests;
+ #[cfg(test)]
+ mod vue_codegen_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod webm_import_tests;
+ #[cfg(test)]
+ mod widget_field_settings_tests;
+diff --git a/crates/format/Cargo.toml b/crates/format/Cargo.toml
+index 6759cea69..57ca455dc 100644
+--- a/crates/format/Cargo.toml
++++ b/crates/format/Cargo.toml
+@@ -11,10 +11,10 @@ workspace = true
+ [features]
+ # For other crates' tests: `video::test_clip` writes a small H.264 MP4, `video::test_webm` an AV1 WebM,
+ # `video::test_vp9_webm` a VP9 one, `video::test_vp8_webm` a VP8 one, `audio::test_wav` a WAV tone.
+-test-support = ["craft-video/h264-encode", "craft-video/av1-encode", "craft-video/vp9-encode", "craft-video/vp8-encode", "craft-audio/pcm-encode"]
+-# `video::Mp4Encoder`: H.264 MP4 writing (the Motion timeline's video export). Desktop only: the
+-# browser build has no `video` codecs.
+-mp4-encode = ["craft-video/h264-encode", "craft-audio/aac-encode"]
++# Figvisor: no codecs on any target (patch 0004), so no clips to make and no MP4 encoder; the
++# feature names stay for the crates that name them.
++test-support = []
++mp4-encode = []
+ 
+ [dependencies]
+ figcraft-doc = { workspace = true }
+@@ -42,23 +42,10 @@ craft-raw = { workspace = true }
+ # Camera raw development (src/raw.rs), video fills (src/video.rs) and timeline audio (src/audio.rs);
+ # the browser build leaves them out (#2720).
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+-craft-media = { workspace = true }
+-# `decode-native`: WAV, AIFF, MP3, AAC and ALAC (M4A), Opus and Vorbis (Ogg) in pure Rust;
+-# `opus-encode`: the timeline's audio tracks in its WebM export.
+-craft-audio = { workspace = true, features = ["decode-native", "opus-encode"] }
+-# `vp9-decode`, `vp8-decode`: WebM video fills whose track is VP9 or VP8; `vp9-encode`: the Motion
+-# timeline exported as WebM.
+-craft-video = { workspace = true, features = ["vp9-decode", "vp8-decode", "vp9-encode"] }
++# Figvisor: no video, sound, HEIF or AVIF codecs here either (patch 0004) — the desktop build
++# keeps the browser's `video_web.rs` / `audio_web.rs` and refuses HEIF and AVIF.
+ craft-color = { workspace = true }
+-# `heif`: iPhone and Mac photos (HEIC); `avif-decode`: AVIF images. Desktop only, like the other codecs left out of the browser.
+-craft-image-codecs = { workspace = true, features = ["default", "heif", "avif-decode"] }
++craft-image-codecs = { workspace = true, features = ["default"] }
+ craft-develop = { workspace = true }
+ craft-color-transform = { workspace = true }
+ craft-crop-geom = { workspace = true }
+-craft-heif = { workspace = true }
+-
+-[dev-dependencies]
+-# Tests make their own clips (`video::test_clip`).
+-craft-video = { workspace = true, features = ["h264-decode", "h264-encode", "av1-encode", "vp9-decode", "vp9-encode", "vp8-decode", "vp8-encode"] }
+-# Tests write their own sound files (`audio::test_wav`).
+-craft-audio = { workspace = true, features = ["decode-native", "pcm-encode", "aac-encode", "opus-encode"] }
+diff --git a/crates/format/src/audio_web.rs b/crates/format/src/audio_web.rs
+index 8e67801bd..09e139b6b 100644
+--- a/crates/format/src/audio_web.rs
++++ b/crates/format/src/audio_web.rs
+@@ -9,7 +9,7 @@ pub const EXTENSIONS: &[&str] = &[];
+ pub const MAX_MS: u32 = figcraft_doc::anim::motion::TimelineSettings::MAX_DURATION_MS;
+ 
+ /// Why a sound file isn't added in the browser.
+-pub const UNAVAILABLE: &str = "timeline audio requires the desktop app; the browser version can't read sound files";
++pub const UNAVAILABLE: &str = "timeline audio isn't supported in this version: sound files can't be read";
+ 
+ /// A sound file decoded for playback; never made in the browser.
+ #[derive(Debug)]
+diff --git a/crates/format/src/codec_free_tests.rs b/crates/format/src/codec_free_tests.rs
+new file mode 100644
+index 000000000..aa4261546
+--- /dev/null
++++ b/crates/format/src/codec_free_tests.rs
+@@ -0,0 +1,42 @@
++//! Figvisor (patch 0004): the desktop build has no video, sound, HEIF or AVIF codecs. Such files
++//! are refused with a reason when added, and a document that already holds them keeps their bytes
++//! through a load and a save.
++
++use super::*;
++
++const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2\0\0\0\x08free";
++const WEBM: &[u8] = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01";
++const HEIC: &[u8] = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic\0\0\0\x08free";
++const AVIF: &[u8] = b"\0\0\0\x18ftypavif\0\0\0\0mif1avif\0\0\0\x08free";
++const MP3: &[u8] = b"ID3\x04\0\0\0\0\0\0\xff\xfb\x90\x64\0\0\0\0";
++
++#[test]
++fn codec_files_are_refused_with_a_reason() {
++    for (bytes, why) in [(MP4, "video fills"), (WEBM, "video fills"), (HEIC, "HEIF"), (AVIF, "AVIF")] {
++        let mut d = Document::new("File");
++        let err = add_image(&mut d, bytes.to_vec()).unwrap_err().to_string();
++        assert!(err.contains(why) && err.contains("aren't supported in this version"), "{err}");
++    }
++    assert!(audio::EXTENSIONS.is_empty() && video::EXTENSIONS.is_empty());
++    assert!(audio::length_ms(MP3).is_err());
++    assert!(video::Clip::open(Arc::new(MP4.to_vec())).is_none());
++}
++
++#[test]
++fn codec_bytes_already_in_a_document_survive_a_load_and_a_save() {
++    let mut d = Document::new("File");
++    let hashes: Vec<String> = [MP4, WEBM, HEIC, AVIF, MP3]
++        .iter()
++        .map(|bytes| {
++            let hash = image_hash(bytes);
++            d.images.insert(hash.clone(), ImageData::new(Arc::new(bytes.to_vec()), 640, 480));
++            hash
++        })
++        .collect();
++    let (loaded, _) = load_bytes(&save_bytes(&d, None).unwrap()).unwrap();
++    let (again, _) = load_bytes(&save_bytes(&loaded, None).unwrap()).unwrap();
++    for (hash, bytes) in hashes.iter().zip([MP4, WEBM, HEIC, AVIF, MP3]) {
++        let kept = again.images.get(hash).and_then(ImageData::bytes).expect("kept");
++        assert_eq!(kept.as_slice(), bytes, "{hash}");
++    }
++}
+diff --git a/crates/format/src/fig.rs b/crates/format/src/fig.rs
+index b0695a637..ab8abe970 100644
+--- a/crates/format/src/fig.rs
++++ b/crates/format/src/fig.rs
+@@ -74,7 +74,8 @@ mod text_wrap_tests;
+ mod value_budget_tests;
+ #[cfg(test)]
+ mod vector_scale_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod video_fill_tests;
+ 
+ use std::collections::BTreeMap;
+diff --git a/crates/format/src/fig/export_tests.rs b/crates/format/src/fig/export_tests.rs
+index b30d72b68..501281910 100644
+--- a/crates/format/src/fig/export_tests.rs
++++ b/crates/format/src/fig/export_tests.rs
+@@ -1907,7 +1907,8 @@ fn an_ellipse_starting_many_turns_round_comes_back_the_same() {
+ 
+ /// Video triggers and every video action are written as the media triggers and the media runtime
+ /// action, with their times, and come back the same without a warning.
+-#[test]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ fn video_triggers_and_actions_round_trip() {
+     use figcraft_doc::proto::VideoOp;
+     let mut doc = Document::new("Videos");
+diff --git a/crates/format/src/lib.rs b/crates/format/src/lib.rs
+index eb8963c76..123f26960 100644
+--- a/crates/format/src/lib.rs
++++ b/crates/format/src/lib.rs
+@@ -20,7 +20,8 @@
+ //! [`rest`] imports the public REST API file JSON; [`fig`] imports `.fig` files (best effort).
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
+-#[cfg_attr(target_arch = "wasm32", path = "audio_web.rs")]
++// Figvisor (patch 0004): every target uses the browser's codec-free stand-ins.
++#[path = "audio_web.rs"]
+ pub mod audio;
+ pub mod dtcg;
+ pub mod fig;
+@@ -42,7 +43,7 @@ mod sketch_api;
+ mod streaming_save;
+ pub mod thumbnail;
+ mod version_store;
+-#[cfg_attr(target_arch = "wasm32", path = "video_web.rs")]
++#[path = "video_web.rs"]
+ pub mod video;
+ pub mod xd;
+ 
+@@ -212,13 +213,7 @@ fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+     if let Some(size) = video::size(bytes) {
+         return Ok(size);
+     }
+-    // The browser build has no HEIF or AVIF reader: `add_image` refuses them there first (`desktop_image_format`).
+-    #[cfg(not(target_arch = "wasm32"))]
+-    match craft_image_codecs::detect(bytes) {
+-        Some(craft_image_codecs::Format::Heif) => return craft_heif::probe(bytes).map(|info| (info.width, info.height)).map_err(|e| e.to_string()),
+-        Some(craft_image_codecs::Format::Avif) => return craft_image_codecs::probe_size(bytes).map_err(|e| e.to_string()),
+-        _ => {}
+-    }
++    // No HEIF or AVIF reader on any target (Figvisor patch 0004): `add_image` refuses them first (`desktop_image_format`).
+     match craft_image_codecs::probe_stored_size(bytes, &craft_image_codecs::Limits::default()) {
+         Ok(dims) => Ok(dims),
+         Err(craft_image_codecs::CodecError::Unsupported { .. }) => craft_image_codecs::probe_allocation_size(bytes).map_err(|e| e.to_string()),
+@@ -240,17 +235,13 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
+ pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError> {
+     let bytes = developed_if_raw(bytes)?;
+     if let Some(format) = desktop_image_format(&bytes) {
+-        return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
++        return Err(FormatError::Corrupt(format!("{} images aren't supported in this version; convert to PNG, JPEG or WebP", format.name())));
+     }
+-    #[cfg(target_arch = "wasm32")]
+     if video::looks_like_movie(&bytes) {
+         return Err(FormatError::Corrupt(video::UNAVAILABLE.to_string()));
+     }
+     // A WebM is never an image, and is read once: its size, or why its video can't be decoded,
+     // as a HEIF variant says why.
+-    #[cfg(not(target_arch = "wasm32"))]
+-    let webm = video::webm_size(&bytes);
+-    #[cfg(target_arch = "wasm32")]
+     let webm: Option<Result<(u32, u32), String>> = None;
+     let (w, h) = match webm {
+         Some(size) => size.map_err(FormatError::Corrupt)?,
+@@ -263,7 +254,8 @@ pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError>
+ fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
+     use craft_image_codecs::Format;
+     if !cfg!(target_arch = "wasm32") {
+-        return None;
++        // Figvisor (patch 0004): no HEVC or AV1 decoder in the desktop build either.
++        return craft_image_codecs::detect(bytes).filter(|format| matches!(format, Format::Heif | Format::Avif));
+     }
+     craft_image_codecs::detect(bytes).filter(|format| {
+         matches!(
+@@ -1321,8 +1313,11 @@ mod thumbnail_tests;
+ mod unpacked_total_tests;
+ #[cfg(test)]
+ mod version_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod video_tests;
++#[cfg(test)]
++mod codec_free_tests;
+ #[cfg(all(test, not(target_arch = "wasm32")))]
+ #[path = "video_web.rs"]
+ mod video_web_stub;
+diff --git a/crates/format/src/rest.rs b/crates/format/src/rest.rs
+index 49b7b24fc..79cff28df 100644
+--- a/crates/format/src/rest.rs
++++ b/crates/format/src/rest.rs
+@@ -51,7 +51,8 @@ mod text;
+ #[cfg(test)]
+ mod text_position_tests;
+ mod variables;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod video_tests;
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+diff --git a/crates/format/src/video_web.rs b/crates/format/src/video_web.rs
+index d6f64c263..30eb9b36b 100644
+--- a/crates/format/src/video_web.rs
++++ b/crates/format/src/video_web.rs
+@@ -14,7 +14,7 @@ pub const MAX_SIDE: u32 = 8192;
+ pub const EXTENSIONS: [&str; 0] = [];
+ 
+ /// Why a video doesn't place in the browser.
+-pub const UNAVAILABLE: &str = "video fills require the desktop app; the browser version can't play videos";
++pub const UNAVAILABLE: &str = "video fills aren't supported in this version: it can't play videos";
+ 
+ #[doc(inline)]
+ pub use crate::movie::looks_like_movie;
+@@ -96,7 +96,7 @@ mod tests {
+     fn the_browser_stub_decodes_nothing() {
+         assert!(EXTENSIONS.is_empty());
+         const { assert!(MAX_SIDE > 0) };
+-        assert!(UNAVAILABLE.contains("desktop app"));
++        assert!(UNAVAILABLE.contains("can't play videos"));
+         assert!(looks_like_movie(MP4));
+         // A WebM's EBML header: `add_image` refuses it with `UNAVAILABLE` as it does an MP4.
+         assert!(looks_like_movie(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01"));
+diff --git a/crates/mcp/tests/it/main.rs b/crates/mcp/tests/it/main.rs
+index 7a2b6a9ab..51bcc9b72 100644
+--- a/crates/mcp/tests/it/main.rs
++++ b/crates/mcp/tests/it/main.rs
+@@ -21,7 +21,8 @@ mod export_assets;
+ mod export_hidden_roots;
+ #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+ mod export_profile;
+-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod export_webm;
+ #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+ mod export_xml;
+diff --git a/crates/render/Cargo.toml b/crates/render/Cargo.toml
+index bdd3b8a1d..2b0f3724b 100644
+--- a/crates/render/Cargo.toml
++++ b/crates/render/Cargo.toml
+@@ -25,8 +25,8 @@ crc32fast = { workspace = true }
+ log = { workspace = true }
+ 
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+-# `heif`: iPhone and Mac photos (HEIC); `avif-decode`: AVIF images. Desktop only, like the other codecs left out of the browser.
+-craft-image-codecs = { workspace = true, features = ["default", "heif", "avif-decode"] }
++# Figvisor: no `heif` (HEVC) or `avif-decode` (AV1) — patch 0004.
++craft-image-codecs = { workspace = true, features = ["default"] }
+ rayon = "1"
+ 
+ [dev-dependencies]
+diff --git a/crates/render/src/lib.rs b/crates/render/src/lib.rs
+index 22fe514f6..940f813de 100644
+--- a/crates/render/src/lib.rs
++++ b/crates/render/src/lib.rs
+@@ -877,7 +877,8 @@ mod stroke_reach_tests;
+ mod tests;
+ #[cfg(test)]
+ mod unclipped_spread_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod video_fill_tests;
+ #[cfg(test)]
+ mod width_tests;
+diff --git a/crates/ui-egui/src/control_async.rs b/crates/ui-egui/src/control_async.rs
+index 688c36acf..4ee8f4176 100644
+--- a/crates/ui-egui/src/control_async.rs
++++ b/crates/ui-egui/src/control_async.rs
+@@ -405,6 +405,7 @@ fn dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<C
+ }
+ 
+ #[cfg(test)]
++#[allow(dead_code)] // Figvisor (patch 0004): helpers of the video tests it leaves out.
+ mod video_tests {
+     use std::path::PathBuf;
+ 
+@@ -438,7 +439,8 @@ mod video_tests {
+     /// 30 fps timeline exported at 15 fps typed into the dialog's field plays two seconds at 15
+     /// frames a second in both formats; reopened, the dialog offers 30 again and exports at it, the
+     /// timeline left as it was.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn the_desktop_video_export_takes_the_frame_rate_chosen() {
+         let dir = std::env::temp_dir().join(format!("figcraft-video-rate-{}", std::process::id()));
+         std::fs::create_dir_all(&dir).unwrap();
+@@ -484,7 +486,8 @@ mod video_tests {
+ 
+     /// An agent's `motion.export {format: "mp4" | "webm"}` runs on a worker and answers the command's
+     /// result; a request confined to one folder can't write outside it.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn an_agents_mp4_export_runs_on_a_worker_within_its_roots() {
+         use crate::control::ControlRequest;
+         use figcraft_engine::file_access::Roots;
+@@ -574,7 +577,8 @@ mod video_tests {
+ 
+     /// File ▸ Export animation as MP4… writes the video on a worker: the menu returns before the
+     /// file is there, and the toast says when it is.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn the_menu_exports_the_video_off_the_ui_thread() {
+         let dir = std::env::temp_dir().join(format!("figcraft-video-ui-{}", std::process::id()));
+         std::fs::create_dir_all(&dir).unwrap();
+@@ -601,7 +605,8 @@ mod video_tests {
+ 
+     /// File ▸ Export… › Motion timeline as WebM video writes the video on a worker too, with the
+     /// timeline's sound in it and nothing left out.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn the_export_dialogs_webm_runs_off_the_ui_thread_with_the_timelines_sound() {
+         use base64::Engine as _;
+         let dir = std::env::temp_dir().join(format!("figcraft-webm-ui-{}", std::process::id()));
+@@ -638,7 +643,8 @@ mod video_tests {
+     /// upright though the frame is turned on the canvas, even though its square runs past an
+     /// unclipped edge and the frame itself grows and slides; the whole-page command still shows
+     /// both frames.
+-    #[test]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     fn a_selected_frames_video_shows_that_frame_alone() {
+         use crate::export_preview_tests::{click, labelled};
+         use figcraft_format::video::{Clip, Player};
+diff --git a/crates/ui-egui/src/dialogs/export.rs b/crates/ui-egui/src/dialogs/export.rs
+index 0e38d4ee8..594c913fd 100644
+--- a/crates/ui-egui/src/dialogs/export.rs
++++ b/crates/ui-egui/src/dialogs/export.rs
+@@ -134,7 +134,8 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
+     let animated = !figcraft_doc::anim::motion::animated_nodes(&doc, page).is_empty();
+     // The one selected layer, when it is a top-level frame whose animation plays: a video of it alone.
+     let animated_frame = match sel[..] {
+-        [f] if cfg!(not(target_arch = "wasm32")) && figcraft_engine::cmd::animation::gif_frames(&doc, page).contains(&f) => Some(f),
++        // Figvisor (patch 0004): no video encoder on any target.
++        [f] if cfg!(false) && figcraft_engine::cmd::animation::gif_frames(&doc, page).contains(&f) => Some(f),
+         _ => None,
+     };
+     let ids = if sel.is_empty() { doc.node(page).map(|p| p.children.clone()).unwrap_or_default() } else { sel.clone() };
+@@ -229,7 +230,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
+                 }
+                 // The browser version has no video encoder: no row it would refuse.
+                 let tip = tr("Every frame of the timeline at its frame rate, as a WebM video");
+-                if cfg!(not(target_arch = "wasm32")) && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
++                if cfg!(false) && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
+                     choice = Some(ExportChoice::Motion("webm", None));
+                 }
+                 divider(ui);
+diff --git a/crates/ui-egui/src/export_preview_tests.rs b/crates/ui-egui/src/export_preview_tests.rs
+index ead0587bb..9c4794426 100644
+--- a/crates/ui-egui/src/export_preview_tests.rs
++++ b/crates/ui-egui/src/export_preview_tests.rs
+@@ -244,9 +244,9 @@ fn the_export_dialog_offers_the_timeline_as_json_and_webm() {
+     u.frame(vec![]);
+     crate::menus::invoke(&mut u.app, "file.export");
+     let nodes = labelled(&mut u);
+-    for label in ["Motion timeline as JSON", "Motion timeline as WebM video"] {
+-        assert!(nodes.iter().any(|(l, _)| l == label), "no {label} in {nodes:?}");
+-    }
++    assert!(nodes.iter().any(|(l, _)| l == "Motion timeline as JSON"), "no JSON row in {nodes:?}");
++    // Figvisor (patch 0004): no video encoder, so no WebM row.
++    assert!(!nodes.iter().any(|(l, _)| l == "Motion timeline as WebM video"), "a WebM row in {nodes:?}");
+ }
+ 
+ /// The advanced options: Ignore overlapping layers (the `contentsOnly` setting), and Include
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index b15e649c4..3a2d999e4 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -348,7 +348,8 @@ mod missing_fonts_tests;
+ mod more_shapes_panel_tests;
+ #[cfg(test)]
+ mod motion_animation_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod motion_audio_tests;
+ #[cfg(test)]
+ mod motion_timeline_tests;
+@@ -440,7 +441,8 @@ mod proto_variant_connect_tests;
+ mod range_fill_opacity_tests;
+ #[cfg(test)]
+ mod region_fill_rows_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod region_video_fill_tests;
+ #[cfg(test)]
+ mod resources_tests;
+@@ -548,7 +550,8 @@ mod vector_tail_ui_tests;
+ mod vectorize_menu_tests;
+ #[cfg(test)]
+ mod version_compare_ui_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod video_layer_icon_tests;
+ #[cfg(test)]
+ mod view_only_tests;
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 7bbd7becb..ad57096c6 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -533,7 +533,8 @@ pub fn available(id: &str) -> bool {
+ /// Commands this platform can't run, left out of its menus: the browser can neither start another
+ /// app nor see the file it saves, has no video encoder, and has no Agent tab to draw a vector with.
+ fn platform_hides(id: &str) -> bool {
+-    cfg!(target_arch = "wasm32") && matches!(id, "image.editInPhotoCraft" | "motion.export" | "vector.generate")
++    // Figvisor (patch 0004): no video encoder in the desktop build either.
++    id == "motion.export" || (cfg!(target_arch = "wasm32") && matches!(id, "image.editInPhotoCraft" | "vector.generate"))
+ }
+ 
+ /// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main
+diff --git a/crates/ui-egui/src/motion/sound.rs b/crates/ui-egui/src/motion/sound.rs
+index 32daf81df..96330fe26 100644
+--- a/crates/ui-egui/src/motion/sound.rs
++++ b/crates/ui-egui/src/motion/sound.rs
+@@ -446,7 +446,8 @@ fn decode(doc: &Document, source: &str, room: usize) -> Decoded {
+     }
+ }
+ 
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod tests {
+     use super::{Clip, Mix, STALL_FRAMES, Sound, Voice, locked};
+     use figcraft_doc::anim::motion::{AudioTrack, TimelineSettings};
+diff --git a/crates/ui-egui/src/motion/sound_output.rs b/crates/ui-egui/src/motion/sound_output.rs
+index 15f723a02..868a20782 100644
+--- a/crates/ui-egui/src/motion/sound_output.rs
++++ b/crates/ui-egui/src/motion/sound_output.rs
+@@ -40,7 +40,8 @@ impl Output {
+     }
+ 
+     /// An output with no stream behind it, for tests of what the timeline does with one.
+-    #[cfg(test)]
++    // Figvisor (patch 0004): needs the codecs this build leaves out.
++    #[cfg(false)]
+     pub fn detached() -> Output {
+         Output { _stop: mpsc::channel().0 }
+     }
+diff --git a/crates/ui-egui/src/present.rs b/crates/ui-egui/src/present.rs
+index a9904242f..94fd5a800 100644
+--- a/crates/ui-egui/src/present.rs
++++ b/crates/ui-egui/src/present.rs
+@@ -647,7 +647,8 @@ mod tail_tests;
+ 
+ #[cfg(test)]
+ mod delay_tests;
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ mod media_tests;
+ 
+ #[cfg(test)]
+diff --git a/crates/ui-egui/src/widgets/video_fill.rs b/crates/ui-egui/src/widgets/video_fill.rs
+index ffff2122f..358d92d13 100644
+--- a/crates/ui-egui/src/widgets/video_fill.rs
++++ b/crates/ui-egui/src/widgets/video_fill.rs
+@@ -205,6 +205,7 @@ pub(crate) fn begin(app: &mut FigApp) {
+     }
+ }
+ 
+-#[cfg(test)]
++// Figvisor (patch 0004): needs the codecs this build leaves out.
++#[cfg(false)]
+ #[path = "video_fill_tests.rs"]
+ mod tests;

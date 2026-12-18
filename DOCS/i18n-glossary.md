@@ -27,6 +27,7 @@
 | 로컬 LLM · AI | Local LLM · AI | 모델 이름은 번역하지 않는다 |
 | 메모리 경보 | Memory alert | health 배너 |
 | 코드 지도 | Code map | 저장소를 트리맵 한 장으로 그리고 바뀐 곳을 색으로 겹친 창(DOCS/code-map-design.md) |
+| Figvisor | Figvisor | 설치본에 함께 실린 디자인 편집기(화면 설계 · 프로토타입 · 벡터 편집), 오픈소스 FigCraft(MIT) 기반 · 별도 창. 기능 모음 버튼과 파일 트리의 .figcraft 더블클릭이 띄운다. 이름은 번역하지 않는다. 상용 제품 이름을 쓰지 않는다 |
 
 ## 1-1. 영상·자막 (태스크 72)
 

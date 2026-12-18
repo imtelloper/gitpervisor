@@ -1,0 +1,70 @@
+# Figvisor 실행 파일(scripts/figvisor-native/build.mjs)을 릴리스와 같은 네 러너에서 빌드한다. 릴리스는 만들지 않는다.
+#   (a) main 캐시를 데운다 — 태그 실행이 만든 캐시는 다른 태그가 못 읽지만 main 의 캐시는 모든 ref 가 읽는다. 패치 · build.mjs 를
+#       바꿨으면 main 을 먼저 밀어 이 워크플로가 끝난 뒤 태그를 민다. 아니면 release.yml 이 그 자리에서 콜드 빌드한다(25~70분).
+#   (b) 태그 전에 세 OS 빌드를 확인하는 유일한 자리다 — 개발기는 Windows 뿐이다.
+#   schedule 은 캐시를 살려 두려는 것이다: GitHub 은 7일 동안 읽지 않은 캐시를 지우고, 태그 실행은 저장하지 않으므로 한 번
+#   지워지면 다음 릴리스부터 매번 콜드 빌드가 된다. 적중이면 몇 분이다.
+name: figvisor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1,4"
+  push:
+    branches: [main]
+    paths:
+      - scripts/figvisor-native/build.mjs
+      - scripts/figvisor-native/license-inventory.mjs
+      - scripts/figvisor-native/patches/**
+      - .github/actions/figvisor-bin/**
+      - .github/workflows/figvisor.yml
+
+permissions:
+  contents: read
+
+jobs:
+  figvisor:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, ubuntu-22.04, ubuntu-22.04-arm, windows-latest]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: ./.github/actions/figvisor-bin
+        with:
+          universal: ${{ matrix.platform == 'macos-latest' }}
+
+      - name: Inspect
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src-tauri/binaries
+          case "$RUNNER_OS" in
+            Linux)
+              for f in figvisor-*; do
+                file "$f"; ldd "$f"
+                if ldd "$f" | grep -q "not found"; then echo "::error title=Figvisor::$f needs a library the runner lacks"; exit 1; fi
+              done ;;
+            macOS)
+              ARCHS="$(lipo -archs figvisor-universal-apple-darwin)"; echo "$ARCHS"
+              [[ "$ARCHS" == *x86_64* && "$ARCHS" == *arm64* ]] ;;
+            Windows) ls -la figvisor-* ;;
+          esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: figvisor-${{ matrix.platform }}
+          path: src-tauri/binaries/figvisor-*
+          retention-days: 7

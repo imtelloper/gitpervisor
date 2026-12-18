@@ -10,6 +10,8 @@
 //   - npm: `npm run build`(vite) 가 **번들에 실제로 넣은** 패키지(vite.config.ts 의 gpvBundledPackages 가 적는 목록). package.json
 //     의 dependencies 를 그대로 쓰면 esbuild · lightningcss 같은 빌드 도구까지 섞인다.
 //   - 번들 바이너리: ConPTY(Windows, resources/conpty).
+//   - Figvisor(메인 exe 옆에 싣는 별도 실행 파일 — FigCraft 수정판): scripts/figvisor-native/build.mjs 가 만든
+//     FIGVISOR-NOTICES.txt 를 파일 끝 한 절로 그대로 붙인다. 그 파일은 커밋 대상이라 없으면 멈춘다.
 // 앱이 실행 중에 받아 오는 것(ffmpeg · whisper.cpp · llama.cpp · LSP · node · 원격 받기의 Cisco OpenH264)은 그쪽 배포처에서 직접
 // 받으므로 여기 없다 — 대신 파일 머리에 그 사실을 적는다. OpenH264 는 Cisco 배포 조건의 고지 문장을 그대로 싣는다.
 //
@@ -27,6 +29,7 @@ import { fileURLToPath } from "node:url";
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = join(REPO, "src-tauri", "resources", "THIRD_PARTY_NOTICES.txt");
 const BUNDLED_NPM = join(REPO, "node_modules", ".gpv", "bundled-packages.json");
+const FIGVISOR_NOTICES = join(REPO, "scripts", "figvisor-native", "FIGVISOR-NOTICES.txt");
 const LICENSE_FILE = /^(licen[cs]e|copying|notice|copyright|unlicense|third-?party-?notices)([-._].*)?$/i;
 // tailwindcss 는 import 되는 모듈이 아니지만 빌드한 CSS 에 그 코드(preflight)가 그대로 들어간다.
 const NPM_BUILD_OUTPUT = ["node_modules/tailwindcss"];
@@ -165,6 +168,13 @@ function bundledBinaries() {
   ];
 }
 
+function figvisorNotices() {
+  if (!existsSync(FIGVISOR_NOTICES)) {
+    throw new Error(`${FIGVISOR_NOTICES} 이 없습니다 — 커밋 대상입니다(node scripts/figvisor-native/build.mjs 가 만든다).`);
+  }
+  return normalize(readFileSync(FIGVISOR_NOTICES, "utf8"));
+}
+
 const MIT_BODY = `Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
@@ -213,7 +223,7 @@ function canonicalTexts(all) {
   return out;
 }
 
-function render(all) {
+function render(all, figvisor) {
   const canonical = canonicalTexts(all);
   for (const p of all) {
     p.fallback = !p.texts.length;
@@ -245,6 +255,10 @@ function render(all) {
     "",
     "Source code for components under the MPL-2.0 is available at the URLs listed for them.",
     "",
+    "Figvisor, the design tool shipped as a separate executable next to Gitpervisor, is a modified build of FigCraft;",
+    "its own notices are reproduced unchanged in the last section of this file (FIGVISOR).",
+    "Gitpervisor 옆에 별도 실행 파일로 함께 실리는 디자인 도구 Figvisor 는 FigCraft 수정판이며, 그 고지는 이 파일 마지막 절(FIGVISOR)에 그대로 있습니다.",
+    "",
     "=".repeat(100),
     `COMPONENTS (${all.length})`,
     "=".repeat(100),
@@ -255,6 +269,7 @@ function render(all) {
   for (const { text, users } of groups.values()) {
     lines.push("", "-".repeat(100), `Applies to: ${users.join(", ")}`, "-".repeat(100), "", text);
   }
+  lines.push("", "=".repeat(100), "FIGVISOR (separate executable — scripts/figvisor-native/FIGVISOR-NOTICES.txt, unchanged)", "=".repeat(100), "", figvisor);
   return `${lines.join("\n")}\n`;
 }
 
@@ -265,12 +280,14 @@ function summary(all) {
 }
 
 const all = [...rustPackages(), ...npmPackages(), ...reactIconSets(), ...bundledBinaries()];
+const figvisor = figvisorNotices();
 if (process.argv.includes("--list")) {
   console.log(summary(all));
   const missing = all.filter((p) => !p.texts.length);
   console.log(`\n라이선스 파일 없는 패키지 ${missing.length}개:`, missing.map((p) => `${p.name}@${p.version}(${p.license})`).join(", "));
+  console.log(`\nFigvisor 고지(파일 끝에 그대로): ${FIGVISOR_NOTICES} ${(figvisor.length / 1024).toFixed(0)}KB`);
 } else {
-  const text = render(all);
+  const text = render(all, figvisor);
   const prev = existsSync(OUT) ? readFileSync(OUT, "utf8") : "";
   if (prev !== text) writeFileSync(OUT, text);
   console.log(`[third-party-notices] ${all.length}개 구성 요소 · ${(text.length / 1024).toFixed(0)}KB ${prev === text ? "(그대로)" : "→ " + OUT}`);

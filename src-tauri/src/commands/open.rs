@@ -136,11 +136,24 @@ const LAUNCH_ENV_KEYS: [&str; 10] = [
 ];
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn launch_env() -> Vec<(&'static str, std::ffi::OsString)> {
+fn launch_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     LAUNCH_ENV_KEYS
         .iter()
-        .filter_map(|k| std::env::var_os(k).map(|v| (*k, v)))
+        .filter_map(|k| std::env::var_os(k).map(|v| (std::ffi::OsString::from(k), v)))
         .collect()
+}
+
+/// 위임 유닛에 줄 환경: 세션 변수 뒤에 Command 에 실린 env 를 붙인다(같은 키면 뒤의 --setenv 가 이긴다).
+/// `env_remove` 는 --setenv 로 옮길 수 없어 None — 조용히 무시되느니 직접 spawn 으로 내려보낸다.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn delegated_env(
+    cmd: &Command,
+    mut env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    for (k, v) in cmd.get_envs() {
+        env.push((k.to_os_string(), v?.to_os_string()));
+    }
+    Some(env)
 }
 
 /// systemd-run 위임 argv를 만든다. 순수 함수 — 단위 테스트 대상.
@@ -161,7 +174,7 @@ fn systemd_run_argv(
     program: &Path,
     args: &[std::ffi::OsString],
     cwd: Option<&Path>,
-    env: &[(&'static str, std::ffi::OsString)],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
 
@@ -237,16 +250,15 @@ fn try_delegate_to_systemd(cmd: &Command, what: &str) -> bool {
     if SYSTEMD_RUN_MISSING.load(Ordering::Relaxed) {
         return false;
     }
-    // 위임 경로는 Command에 실린 env를 옮기지 않는다(유닛 환경은 --setenv로만 구성된다).
-    // 지금은 env를 세팅하는 호출부가 없지만, 생기면 조용히 무시되느니 직접 spawn으로 내려보낸다.
-    if cmd.get_envs().next().is_some() {
+    // 유닛 환경은 --setenv 로만 구성된다 — Command 에 실린 env(Figvisor 의 설정 폴더 등)도 거기로 옮긴다.
+    let Some(env) = delegated_env(cmd, launch_env()) else {
         return false;
-    }
+    };
     let Some(program) = resolve_program(cmd.get_program()) else {
         return false;
     };
     let args: Vec<OsString> = cmd.get_args().map(|a| a.to_os_string()).collect();
-    let argv = systemd_run_argv(&program, &args, cmd.get_current_dir(), &launch_env());
+    let argv = systemd_run_argv(&program, &args, cmd.get_current_dir(), &env);
 
     let mut runner = Command::new(&argv[0]);
     runner
@@ -629,9 +641,9 @@ mod launcher_tests {
     #[test]
     fn systemd_argv_encodes_env_as_single_elements() {
         let env = vec![
-            ("DISPLAY", os(":0")),
-            ("XDG_DATA_DIRS", os("/a:/b c")),
-            ("DBUS_SESSION_BUS_ADDRESS", os("unix:path=/run/user/1000/bus")),
+            (os("DISPLAY"), os(":0")),
+            (os("XDG_DATA_DIRS"), os("/a:/b c")),
+            (os("DBUS_SESSION_BUS_ADDRESS"), os("unix:path=/run/user/1000/bus")),
         ];
         let argv = systemd_run_argv(Path::new("/bin/true"), &[], None, &env);
         assert!(argv.iter().any(|a| a == "--setenv=DISPLAY=:0"));
@@ -646,6 +658,21 @@ mod launcher_tests {
             .filter(|a| a.to_string_lossy().starts_with("--setenv="))
             .count()
             == 3);
+    }
+
+    /// Command 에 실린 env 는 세션 변수 뒤에 붙어 --setenv 로 실린다(Figvisor 가 설정 폴더를 이렇게 받는다).
+    /// env_remove 는 옮길 수 없어 위임하지 않는다.
+    #[test]
+    fn delegated_env_carries_command_env_and_refuses_removal() {
+        let mut cmd = Command::new("/opt/figvisor");
+        cmd.env("FIGCRAFT_CONFIG_DIR", "/data/figvisor");
+        let env = delegated_env(&cmd, vec![(os("DISPLAY"), os(":0"))]).unwrap();
+        assert_eq!(env, vec![(os("DISPLAY"), os(":0")), (os("FIGCRAFT_CONFIG_DIR"), os("/data/figvisor"))]);
+        let argv = systemd_run_argv(Path::new("/opt/figvisor"), &[], None, &env);
+        assert!(argv.iter().any(|a| a == "--setenv=FIGCRAFT_CONFIG_DIR=/data/figvisor"));
+
+        cmd.env_remove("HOME");
+        assert!(delegated_env(&cmd, Vec::new()).is_none());
     }
 
     /// PATH 탐색: 이름은 절대경로로 확정되고, 없는 이름은 None(→ 위임 포기, 직접 spawn).

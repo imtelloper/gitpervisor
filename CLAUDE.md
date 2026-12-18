@@ -367,6 +367,17 @@ rm -f installers/Gitpervisor_<이전버전>*
 
 ---
 
+## Figvisor — 함께 싣는 디자인 도구
+
+- 오픈소스 FigCraft 데스크톱 앱의 **수정판**이다. 릴리스 설치 파일에 메인 exe 옆 별도 실행 파일로 실리고(externalBin,
+  `src-tauri/tauri.remote-bins.conf.json`), 앱은 별도 프로세스로 띄운다(`commands/figvisor.rs` — 없으면 버튼이 숨는다).
+- 빌드는 `node scripts/figvisor-native/build.mjs [--work <폴더>]` — 업스트림을 고정 커밋으로 **저장소 밖** 작업 폴더에 받아
+  `patches/` 를 걸고 검사한 뒤 `src-tauri/binaries/` 에 놓는다. CI 는 `.github/actions/figvisor-bin` 이 캐시에서 꺼내거나 빌드한다.
+- 지우지 마라: `patches/.gitattributes` 의 `-text`(0002 에 업스트림 CR 이 있다) · 0004 의 코덱 제거(되살리지 않는다) ·
+  0005 의 업데이터 · 링크 등록 끄기 · build.mjs 의 코덱 · 표장 검사.
+- 업스트림 판 올리기는 `scripts/figvisor-native/PROVENANCE.md`. 패치 · build.mjs 를 바꾸면 **main 을 먼저 밀어**
+  `figvisor.yml` 이 캐시를 데우고 세 OS 빌드를 확인하게 한 뒤 태그를 민다(태그 실행은 main 캐시만 읽는다).
+
 ## 문서 위치
 
 | 무엇 | 어디 |
@@ -379,3 +390,4 @@ rm -f installers/Gitpervisor_<이전버전>*
 | 조기경보(health) 설계 | `DOCS/health-watchdog-design.md` |
 | 알려진 증상별 해결 | `DOCS/TROUBLESHOOTING.md` |
 | 기능별 설계 | `DOCS/*-design.md` |
+| Figvisor 출처 · 패치 · 판 올리기 | `scripts/figvisor-native/PROVENANCE.md` · `LICENSES.md` |

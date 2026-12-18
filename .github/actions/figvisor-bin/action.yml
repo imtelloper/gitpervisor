@@ -1,0 +1,73 @@
+# Figvisor 실행 파일을 Tauri externalBin 자리(src-tauri/binaries/figvisor-<트리플>[.exe])에 놓는다 — 캐시에 있으면 꺼내고,
+# 없으면 scripts/figvisor-native/build.mjs 로 빌드한다(콜드 빌드 25~70분). release.yml 과 figvisor.yml 이 같이 쓴다.
+#
+# 캐시 키는 빌드 입력(build.mjs · license-inventory.mjs · patches/ · 이 파일 — 최저 macOS · apt 목록 · 인자가 여기 있다)의 해시다.
+# 업스트림 커밋은 build.mjs 안에 고정돼 있어 같이 바뀐다. FIGVISOR-NOTICES.txt 도 실행 파일과 함께 캐시한다 — 캐시 적중 릴리스가
+# 커밋된 고지(다시 만드는 것을 잊었을 수 있다)가 아니라 그 실행 파일을 만든 빌드의 고지를 싣게.
+# 태그 실행이 저장한 캐시는 다른 태그가 못 읽으므로 태그에서는 저장하지 않는다 — 10GB 저장소 한도 안에서 main 캐시(figvisor.yml 이
+# 데운다)를 밀어내기만 한다.
+name: Figvisor executable
+description: Restore or build the Figvisor executable into src-tauri/binaries
+inputs:
+  universal:
+    description: "macOS: build aarch64 + x86_64 and lipo them into figvisor-universal-apple-darwin"
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Restore Figvisor cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        # save 의 path 와 글자까지 같아야 한다(캐시 버전이 path 로 갈린다).
+        path: |
+          src-tauri/binaries/figvisor-*
+          scripts/figvisor-native/FIGVISOR-NOTICES.txt
+        key: figvisor-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/figvisor-native/build.mjs', 'scripts/figvisor-native/license-inventory.mjs', 'scripts/figvisor-native/patches/**', '.github/actions/figvisor-bin/action.yml') }}
+
+    # 업스트림 CI 의 목록 + Cargo.lock 의 alsa-sys · yeslogic-fontconfig-sys 가 요구하는 개발 패키지.
+    - name: Install Figvisor build dependencies (Linux)
+      if: steps.restore.outputs.cache-hit != 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+          libxcb1-dev libgl1-mesa-dev libgtk-3-dev libasound2-dev libfontconfig1-dev pkg-config build-essential
+
+    # 작업 폴더(업스트림 사본 + target, 수 GB)는 빌드 뒤 지운다 — 뒤의 Tauri 빌드가 러너 디스크를 수십 GB 쓴다.
+    - name: Build Figvisor
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # 업스트림 릴리스와 같은 최저 macOS.
+        if [ "$RUNNER_OS" = macOS ]; then export MACOSX_DEPLOYMENT_TARGET=11.0; fi
+        WORK="$RUNNER_TEMP/figvisor-build"
+        node scripts/figvisor-native/build.mjs --work "$WORK" ${{ inputs.universal == 'true' && '--universal' || '' }}
+        rm -rf "$WORK"
+        df -h . || true
+
+    - name: Save Figvisor cache
+      if: steps.restore.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          src-tauri/binaries/figvisor-*
+          scripts/figvisor-native/FIGVISOR-NOTICES.txt
+        key: ${{ steps.restore.outputs.cache-primary-key }}
+
+    - name: Check the staged Figvisor executable
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${{ inputs.universal }}" = true ]; then
+          FILES="figvisor-aarch64-apple-darwin figvisor-x86_64-apple-darwin figvisor-universal-apple-darwin"
+        else
+          HOST="$(rustc -vV | sed -n 's/^host: //p')"
+          FILES="figvisor-$HOST$([ "$RUNNER_OS" = Windows ] && echo .exe || true)"
+        fi
+        for f in $FILES; do
+          test -s "src-tauri/binaries/$f" || { echo "::error title=Figvisor::src-tauri/binaries/$f is missing"; exit 1; }
+          ls -la "src-tauri/binaries/$f"
+        done

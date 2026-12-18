@@ -42,6 +42,7 @@ import { sshText } from "./text-ssh";
 import { pmText } from "./text-pm";
 import { officeText } from "./text-office";
 import { codeMapText } from "./text-code-map";
+import { figvisorText } from "./text-figvisor";
 
 export function messagesFor(locale: Locale) {
   return {
@@ -83,6 +84,7 @@ export function messagesFor(locale: Locale) {
     pm: pmText[locale],
     office: officeText[locale],
     codeMap: codeMapText[locale],
+    figvisor: figvisorText[locale],
   };
 }
 

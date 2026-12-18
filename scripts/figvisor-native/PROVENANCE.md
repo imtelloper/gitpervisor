@@ -1,0 +1,172 @@
+# Figvisor 네이티브 판 — 출처 기록
+
+Figvisor 는 오픈소스 FigCraft 의 **데스크톱 앱(`apps/figcraft`)** 을 고쳐 빌드한 것이다. 실행 파일 `figvisor[.exe]` 로
+Gitpervisor 설치 파일에 함께 실린다(Tauri externalBin, `src-tauri/binaries/figvisor-<타깃 트리플>[.exe]`).
+Gitpervisor 는 그것을 `FIGCRAFT_CONFIG_DIR=<Gitpervisor 데이터>/figvisor` 와 함께, 인자 없이 또는 `--fresh -- <파일>` 로 띄운다
+(`src-tauri/src/commands/figvisor.rs`).
+
+이 문서는 무엇을 어디서 가져왔고 무엇을 고쳤는지, 어떤 도구로 빌드했는지를 적는다. 빌드는 `build.mjs` 가 재현하고,
+라이선스 검토는 `LICENSES.md`, 설치본에 싣는 고지 전문은 `FIGVISOR-NOTICES.txt`(build.mjs 가 만든다)에 있다.
+
+- 라이선스 선택: FigCraft 는 `MIT OR Apache-2.0` 이고 우리는 **MIT** 를 고른다. 업스트림 `LICENSE-MIT` · `LICENSE-APACHE` ·
+  `NOTICE` · `ATTRIBUTION.md` 는 원문 그대로 `FIGVISOR-NOTICES.txt` 에 싣는다(Apache §4(d) 의 NOTICE 조건도 함께 지킨다).
+- 웹(WASM) 판으로 시작했다가 버렸다(2026-12-18). 패치 0001~0003 은 그때 만든 것이라 머리 주석이 웹 판 기준이다.
+
+## 업스트림 저장소와 고정 커밋
+
+| 저장소 | 커밋 | 쓰는 방식 |
+|---|---|---|
+| https://github.com/storytold/figcraft | `8484515ecdaaeb1da86e4a452cad52b4d9bd5857` (태그 v0.21.0, 커밋 날짜 2026-12-16) | 소스를 받아 `patches/` 를 차례로 건 뒤 `-p figcraft` 만 빌드한다 |
+| https://github.com/storytold/craft-libs | `6086036ba1adcaca4dc460da2810a870b02a837a` | cargo git 의존성. 고치지 않는다(Cargo.lock 에 고정, 73개 패키지) |
+| https://github.com/storytold/egui | `c4550042e06a4bb43b2c453464b21e247e295dff` | cargo git 의존성(egui 포크, `[patch]`). 고치지 않는다 |
+| https://github.com/storytold/winit | `3fd7ae64762f82a73b78bd24f453f82c4291067d` | cargo git 의존성(winit 포크). 고치지 않는다 |
+| https://github.com/storytold/craft-ai-integrations | `d94a3593adcff504eaaad9e5aee4c84fd2f07a72` | cargo git 의존성(`craft-ai-agents` 하나). 고치지 않는다 |
+| https://github.com/storytold/craft-fonts | — | **쓰지 않는다.** 네이티브 판은 시스템 글꼴을 쓴다(`CRAFT_FONTS_DIR` 을 없는 경로로 덮는다) |
+
+git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"` 줄 그대로다. 패치 0004 가 Cargo.lock 에서 패키지 다섯 개
+(craft-audio · craft-heif · craft-media · craft-video · heic-rs)를 뺐을 뿐 rev 는 바꾸지 않는다.
+
+## 패치가 고친 원본 파일
+
+`patches/*.patch` 여섯 개를 번호순으로 `git apply` 한다(0005 는 아이콘 바이너리가 있어 `git diff --binary` 형식). 각 패치 머리에
+영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0006 을 차례로 걸면 트리가 `2d85e89a9c61d30eb2b3024ea11da531eede0d4a` 가 된다
+(2026-12-18 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0005 까지의 트리는
+`7dee56f591e8f414a8ed6bf2a47c417159095f38`). `patches/.gitattributes` 의 `*.patch -text` 는
+지우지 마라: 0002 의 `framework.rs` 헝크는 업스트림 파일의 CR 을 담고 있어, 루트의 `* text=auto eol=lf` 가 적용되면 CR 이
+빠져 패치가 걸리지 않는다.
+
+### 0001-remove-upstream-brand-marks.patch — ArtCraft 표장 제거
+
+근거: 업스트림 `docs/brand/LICENSE-brand.txt` 의 "Forks and modified versions" 절.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `crates/ui-egui/src/dialogs.rs` | About 에서 스위트 문장 · `getartcraft.com` 링크 · Discord 초대 · "Made by the ArtCraft team" 줄을 빼고, "Based on FigCraft, dual-licensed MIT OR Apache-2.0." 와 `github.com/storytold/figcraft` 링크를 넣었다 |
+| `crates/ui-egui/src/app/commands.rs` | 도움말(`open.help`)이 브랜드 사이트 대신 업스트림 README 를 연다 |
+| `crates/ui-egui/locales/*.toml` 27개(`es-419` 는 해당 키 없음) | 지운 문자열 셋의 번역 줄을 뺐다(번역문에도 ArtCraft 이름이 있다). 새 문자열 둘은 `en` · `ko` 에만 넣었다 |
+
+### 0002-figvisor-display-name.patch — 화면에 보이는 이름을 Figvisor 로
+
+파일 형식(`.figcraft`) · 호스트 메시지(`figcraft:*`) · 저장소 키 · 크레이트 이름은 호환을 위해 그대로 둔다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `crates/ui-egui/src/theme.rs` | 두 색 워드마크 "Fig"+"Craft" → "Fig"+"visor" |
+| `crates/ui-egui/locales/en.toml`, `ko.toml` | 키는 두고 값만: "About FigCraft" → "About Figvisor" / "Figvisor 정보", 내부 오류 중지 문구 |
+| `crates/ui-egui/src/framework.rs` | 프레임워크 대화상자의 앱 이름(`AppInfo.name`). `id: "figcraft"` 는 그대로 |
+| `apps/figcraft-web/index.html`, `apps/figcraft-web/src/web.rs` | 웹 판 전용(네이티브 빌드에는 들어가지 않는다) |
+
+### 0003-neutral-app-icon.patch — 카멜레온 아이콘 대신 중립 도형
+
+| 원본 파일 | 변경 |
+|---|---|
+| `crates/ui-egui/src/theme.rs` | `paint_app_icon` 이 카멜레온 PNG 대신 둥근 사각형 + 프레임 선을 코드로 그린다 |
+| `crates/ui-egui/src/icons/draw.rs` | 왼쪽 레일 메인 메뉴 버튼 `Icon::Logo`(카멜레온 꼬리)를 모서리 점이 있는 프레임으로 |
+
+### 0004-no-patent-encumbered-codecs.patch — 특허가 걸린 코덱 제거
+
+근거: CLAUDE.md 「라이선스」(H.264 · HEVC · AAC 같은 코덱을 소스에서 빌드해 배포하지 않는다). 업스트림 데스크톱 판은 이 코덱들을
+끄는 피처 없이 컴파일한다. 브라우저 판이 이미 코덱 없이 도는 경로(`video_web.rs` · `audio_web.rs`)를 모든 타깃이 타게 했다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `crates/format/Cargo.toml` | craft-video · craft-audio · craft-media · craft-heif 의존성과 코덱 dev-deps 를 뺐다. craft-image-codecs 는 `default` 피처만(`heif` · `avif-decode` 없음). `mp4-encode` · `test-support` 는 부르는 크레이트가 있어 빈 피처로 남겼다 |
+| `crates/render/Cargo.toml` | craft-image-codecs `default` 피처만 |
+| `crates/engine/Cargo.toml` | dev-dep craft-heif 를 뺐다 |
+| `Cargo.lock` | 위 다섯 패키지가 그래프에서 빠졌다(53줄 삭제) |
+| `crates/format/src/lib.rs` | `audio` · `video` 모듈이 모든 타깃에서 `*_web.rs` 를 쓴다. HEIF · AVIF 이미지 · MP4/WebM 파일을 이유와 함께 거절한다. 문서에 이미 든 그런 바이트는 저장 · 열기를 거쳐도 보존된다 |
+| `crates/format/src/{audio,video}_web.rs` | 거절 문구에서 "desktop app" 을 뺐다 |
+| `crates/engine/src/cmd/animation/video.rs` | `motion.export` MP4/WebM 이 "isn't supported in this version: it has no video encoder" 를 돌려준다. 사운드트랙 인코더를 뺐다 |
+| `crates/ui-egui/src/menus.rs` | `platform_hides` 가 `motion.export`(File ▸ Export animation as MP4…)를 모든 타깃에서 숨긴다 |
+| `crates/ui-egui/src/dialogs/export.rs` | Export 대화상자의 WebM · MP4 줄을 숨긴다 |
+| `crates/ui-egui/src/{lib.rs,control_async.rs,present.rs,motion/sound.rs,motion/sound_output.rs,widgets/video_fill.rs}`, `crates/engine/src/{lib.rs,cmd/animation.rs,cmd/proto_video.rs}`, `crates/format/src/{fig.rs,rest.rs}`, `crates/render/src/lib.rs` | 지운 코덱을 쓰는 테스트 모듈을 `#[cfg(false)]` 로 뺐다 |
+| `crates/format/src/codec_free_tests.rs`(새 파일), `crates/engine/src/image_place_queue_tests.rs`, `crates/ui-egui/src/export_preview_tests.rs`, `crates/format/src/fig/export_tests.rs`, `apps/figcraft-cli/src/files.rs`, `crates/mcp/tests/it/main.rs` | 테스트: 거절 · 바이트 보존을 새로 확인하고, 코덱이 필요한 테스트를 뺐다 |
+
+### 0005-native-identity-no-updater.patch — 업데이터 · 링크 등록 · 원본 이름 · 아이콘
+
+근거: Gitpervisor 가 이 수정판을 직접 싣고 갱신한다. 업스트림 업데이터는 시작할 때 GitHub 릴리스를 확인하고 업스트림 설치 파일로
+자신을 갈아 끼운다. figcraft:// 등록은 따로 깔린 FigCraft 의 초대 링크를 가로챈다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `apps/figcraft/src/main.rs` | 늘 `disable_updates()`. `--finish-update` 도우미를 지웠다. 초대 링크 등록(`links::system()` · `invite_links_startup`)을 지웠다 — 인자로 받은 링크로 참여하는 기능은 그대로 |
+| `crates/ui-egui/src/toolbar.rs` | 도움말(?) 메뉴의 "Check for updates…" 를 숨긴다 |
+| `crates/ui-egui/src/menus.rs` | `platform_hides()` 가 "Edit in PhotoCraft" 를 메뉴 막대 · 컨텍스트 메뉴 · 팔레트에서 뺀다(0004 가 고친 같은 줄) |
+| `crates/engine/src/catalog.rs`, `crates/engine/src/cmd/view.rs` | `help.about` 의 영어 라벨 "About Figvisor"(영어 UI 의 도움말 메뉴 · 팔레트 · MCP). 번역은 id 로 찾으므로 영향 없음 |
+| `crates/ui-egui/src/channel.rs` | `name()` 의 stable 값이 "Figvisor" — 창 제목 "<파일> – Figvisor", macOS 앱 메뉴 |
+| `apps/figcraft/build.rs` | VERSIONINFO: ProductName · FileDescription "Figvisor", CompanyName "Gitpervisor", OriginalFilename `figvisor.exe`, LegalCopyright "Based on FigCraft © its contributors (MIT OR Apache-2.0)" |
+| `apps/figcraft/src/startup.rs`, `crates/ui-egui/src/dialogs.rs` | 그래픽 오류 상자 제목, 예시 명령의 `figvisor.exe` |
+| `apps/figcraft/src/services.rs` | `FIGCRAFT_CONFIG_DIR` 이 없을 때의 설정 폴더 이름이 "Figvisor"(원본 FigCraft 설정과 섞이지 않게). 변수 이름은 그대로 |
+| `assets/app-icon/figcraft.ico`, `assets/app-icon/figcraft-256.png`, `assets/app-icon/hicolor/{128x128,256x256}/apps/ai.storyteller.figcraft.png` | 0003 의 프레임 도형을 그 크기로 그린 그림(파일 이름은 그대로 — 바이너리가 이 경로로 싣는다) |
+| `crates/ui-egui/locales/en.toml`, `ko.toml` | 실행 중인 앱 이름을 부르는 값(창 열기 실패 · 가져오기 안내 · AI 키 안내 · 플러그인 샌드박스 · 플러그인 네트워크 권한 · 잘라내기 토스트 · 다른 창 폴더 충돌 · 동영상 소리 · 가져오기 알림 · 개발 비교 · ko `help.about`). FigCraft 서버 · figcraft:// 링크 · 웹 호스트 페이지 · 출처 표기 문구는 그대로 |
+| `crates/ui-egui/src/{i18n/tests.rs,vectorize_menu_tests.rs}`, `apps/figcraft/src/settings_dir_tests.rs` | 위 변경에 맞춘 테스트 |
+
+### 0006-single-instance.patch — 설정 폴더 하나당 프로세스 하나
+
+근거: 업스트림 앱에는 단일 인스턴스 장치가 없다. Gitpervisor 가 파일을 열 때마다 새 프로세스(약 850MB)가 떴고, 인자 없이 다시
+띄우면 지난 세션을 또 복원해 같은 파일이 두 프로세스에 열렸다(나중에 저장한 쪽이 덮는다).
+
+| 원본 파일 | 변경 |
+|---|---|
+| `apps/figcraft/src/single_instance.rs`(새 파일) | 첫 실행이 `<설정 폴더>/instance.lock` 에 OS 배타 잠금(`File::try_lock`)을 수명 내내 쥐고, 127.0.0.1 임시 포트와 토큰(craft-control `new_token`)을 `instance.json` 에 원자적으로 쓴다(Unix 0600). 잠금을 못 얻은 실행은 창을 만들기 전에 파일 절대경로를 한 줄 JSON 으로 넘기고 `ok` 를 받으면 exit 0. `ok` 는 받는 쪽의 프레임이 파일을 실제로 연 뒤에만 온다(최대 8초 — 첫 프레임이 5~7초 걸린 실측) — 못 열면 파일을 도로 빼고 답 없이 끊으므로, 첫 프레임 전에 그래픽 재시작 · 크래시 · 멈춤이 난 프로세스에 넘긴 파일이 사라지지 않는다. 10초 동안 잠금 → 전달을 되풀이하고(낡은 instance.json 은 잠금이 풀려 있어 믿지 않는다), 끝내 실패하면 지난 세션 없이(`--fresh` 처럼) 따로 뜬다. 받는 쪽은 토큰이 맞을 때만 `file.open`(run_user, CLI 파일 인자와 같은 길)으로 열고 주 창을 최소화 해제 · 포커스한다. 메시지 64KiB · 한 줄 전체 2초 제한. Windows 는 보내는 쪽이 `AllowSetForegroundWindow(pid)`(winsafe, 기존 의존성) |
+| `apps/figcraft/src/main.rs` | 인자 해석 직후 · 글꼴 · 설정 로드 전에 결정. `--control` / `FIGCRAFT_CONTROL_PORT` · 자동화 루트(`--automation-*-root`) 실행과 설정 폴더 없는 실행은 건너뛴다(루트 실행이 주인이 되면 넘겨받은 파일이 루트 밖이라 거절된다). 초대 링크가 있는 실행은 넘길 수 없어 따로 뜬다. `on_exit` 끝(세션 저장 뒤)과 `graphics.finish` 직전에 잠금을 내려놓는다 — 그래픽 재시작으로 뜬 자식이 죽어 가는 부모에게 파일을 넘기지 않고 스스로 첫 인스턴스가 된다 |
+
+빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
+가 컴파일 때 읽는다).
+
+## 고치지 않고 통째로 컴파일해 쓰는 범위
+
+`apps/figcraft` 에서 normal 의존성을 따라 닿는 패키지의 다섯 타깃 합집합 **686개**(`node license-inventory.mjs <figcraft> --md`,
+proc-macro 제외). 타깃별: Windows x64 525 · Linux x64 591 · Linux ARM64 589 · macOS ARM64 549 · macOS x64 551.
+
+- **figcraft 워크스페이스 19개:** figcraft, figcraft-agent, figcraft-collab, figcraft-collab-net, figcraft-color, figcraft-doc,
+  figcraft-engine, figcraft-format, figcraft-geom, figcraft-layout, figcraft-mcp, figcraft-pathops, figcraft-pdf, figcraft-plugin,
+  figcraft-render, figcraft-svg, figcraft-text, figcraft-ui-egui, figcraft-vectordrawable. 위 표의 파일만 패치로 바꿨다.
+- **craft-libs @6086036 의 패키지 70개:** craft-appkit, atomic, automation, behavior, cloud-ui, cms, codepage, color,
+  color-transform, control, control-protocol, crop-geom, crw, dds, develop, develop-model, docpath, fig, figcraft-format,
+  figma-rest, flags, font-catalog, font-os-windows, font-store, fonts-build, geom, gif, host, i18n, image-codecs, jpeg, keymap,
+  kiwi, menu, metadata, nightly, pathops, pdf, penpot, platform, quit, raw, settings, sketch, svg, tablet, theme, tiff, tracked,
+  ui, ui-canvas, ui-contract, ui-panels, ui-patterns, ui-shell, ui-widgets, update, vectordrawable, wayland, win32, window, xml,
+  zip(모두 `craft-` 접두사), 그리고 craft-libs 안의 hayro, hayro-interpret, hayro-jbig2, hayro-syntax, krilla, vello_common 0.0.8,
+  vello_cpu 0.0.8.
+- **egui 포크 @c455004 의 10개:** ecolor, eframe, egui, egui_extras, egui_glow, egui-wgpu, egui-winit, emath, epaint,
+  epaint_default_fonts.
+- **winit 포크 @3fd7ae6:** winit. **craft-ai-integrations @d94a359:** craft-ai-agents.
+- **crates.io 585개:** 목록과 라이선스는 `LICENSES.md`.
+- craft-update(업데이터)는 그래프에 남아 컴파일된다(Cargo.lock 을 그대로 두어 `--locked` 를 지키려고). 0005 로 실행되지 않는다.
+
+## 빌드 도구(빌드에만 쓰고 싣지 않는다)
+
+2026-12-18 Windows 11 개발기에서 확인한 판:
+
+| 도구 | 판 |
+|---|---|
+| Rust | 1.95.0 (`rustc 1.95.0 (59807616e 2026-04-14)`, cargo 1.95.0). 업스트림 `rust-version = "1.95"` |
+| MSVC 링커 | 14.44.35230.0 (Visual Studio 2022) · Windows SDK 10.0.26100.0(rc.exe — VERSIONINFO · 아이콘) |
+| Node.js | 24.14.0 (build.mjs · license-inventory.mjs, 내장 모듈만) |
+| git | 2.49.0.windows.1 |
+
+macOS · Linux 준비물(**실측 없음** — 업스트림 CI 와 cargo 그래프에서 옮긴 것):
+
+- 공통: Node.js, git, Rust 1.95 이상(rustup 이 `~/.cargo/bin` 에 깔았으면 build.mjs 가 PATH 앞에 붙인다), C 컴파일러(ring · cc).
+- Linux: 업스트림 `.github/workflows/ci.yml` 의 `libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+  libgtk-3-dev`, 그리고 `build-essential` · `pkg-config`. 그래프에 wayland-sys · x11rb · yeslogic-fontconfig-sys(fontique)가 있다 —
+  fontconfig 개발 패키지가 필요한지는 확인 불가.
+- macOS: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, Xcode Command Line Tools(`lipo`), `--universal`.
+
+빌드 명령과 환경변수(build.mjs 가 정한다):
+
+```
+cargo build --release --locked -p figcraft --target <트리플>
+CRAFT_FONTS_DIR=<작업 폴더>/no-craft-fonts-here   (없는 경로)
+FIGCRAFT_BUILD_CHANNEL=stable
+FIGCRAFT_DEFAULT_SERVER=                         (정의돼 있되 빈 값)
+FIGCRAFT_BUILD_SHA=8484515ecdaaeb1da86e4a452cad52b4d9bd5857
+FIGCRAFT_BUILD_DATE=2026-12-16                   (업스트림 커밋 날짜)
+Windows: FIGCRAFT_REQUIRE_WINRES=1, CARGO_TARGET_<트리플>_RUSTFLAGS=-C target-feature=+crt-static
+지운다: FIGCRAFT_EMBED_CJK, FIGCRAFT_WEB_FONTS, CRAFT_FONTS_REQUIRED, FIGCRAFT_EMBED_SCRIPTS
+```
+
+산출물(2026-12-18, x86_64-pc-windows-msvc, 패치 0001~0006): `figvisor-x86_64-pc-windows-msvc.exe` 136,432,128 바이트,
+sha256 `93b8bed1e3f747c0284b558d860ae747d0b28024496fe2fff6a697a98941b906`. 같은 커밋 · 같은 도구여도 바이트 단위 재현은
+확인하지 않았다.

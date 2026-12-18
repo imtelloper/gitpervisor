@@ -100,6 +100,7 @@ import { selectActiveDiff, selectBlockingOverlay, useUi } from "../../stores/ui"
 import { CollapsedPanelStrip } from "../common/CollapsedPanelStrip";
 import { DragGhost, type DragGhostHandle } from "../common/DragGhost";
 import { sameFavoriteFile } from "../launcher/FavoriteFilesTool";
+import { useFigvisorAvailable } from "../launcher/FigvisorTool";
 import { ProjectLogo } from "../common/ProjectLogo";
 import { ResizeHandle } from "../common/ResizeHandle";
 import { PathPropertiesDialog, type PropsTarget, usePathProperties } from "./PathPropertiesDialog";
@@ -868,11 +869,18 @@ export function FileTreePanel({
     [activate],
   );
 
+  const figvisorAvailable = useFigvisorAvailable();
   // 더블클릭 — 실행 파일이면 즉시 OS로 실행한다.
   // 확인 다이얼로그는 사용자 요청으로 제거했다(2026-08-27) — 매번 묻는 것이 더 큰 마찰이었다.
   // 더블클릭 자체가 의도 표현이고, 실행 여부·결과는 성공/실패 토스트가 알린다.
   const onDouble = useCallback(
     (path: string, name: string) => {
+      if (figvisorAvailable && name.toLowerCase().endsWith(".figcraft")) {
+        void ipc
+          .figvisorOpenProjectFile(projectId, path)
+          .catch((err: unknown) => pushToast("error", currentMessages().figvisor.launchFailed(errorMessage(err))));
+        return;
+      }
       if (isRunnable(name)) {
         void ipc
           .runExecutable(projectId, path)
@@ -892,7 +900,7 @@ export function FileTreePanel({
     },
     // pushToast는 스토어 액션이라 안정.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [projectId],
+    [projectId, figvisorAvailable],
   );
 
   // 폴더는 뷰어에 열 것이 없으니 선택만 세운다. 앵커로도 삼는다 — Shift 범위는 파일 행만 세므로 폴더 앵커는 단일 선택으로 떨어진다.
