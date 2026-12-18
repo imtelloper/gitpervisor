@@ -14,7 +14,7 @@ repository = "https://github.com/imtelloper/gitpervisor"
 # "current package believes it's in a workspace when it's not" 로 멈춘다(cargo 1.95 실측).
 # resolver: edition 2021 패키지의 기본값 그대로다. 워크스페이스가 돼도 피처 해석이 달라지지 않게 적어 둔다.
 [workspace]
-members = ["remote/core", "remote/net", "remote/agent", "remote/bins"]
+members = ["remote/core", "remote/screen-codec", "remote/net", "remote/agent", "remote/bins"]
 exclude = ["vendor"]
 resolver = "2"
 
@@ -282,6 +282,9 @@ opt-level = 3
 # e2e 74 의 캡쳐 자식이 제 속도로 돌게 한다. debug-assertions 는 dev 기본값 그대로 켜져 있다.
 [profile.dev.package.gpv-remote-agent]
 opt-level = 2
+# 자체 화면 코덱(원격 호스트의 인코더) — 최적화 0 이면 한 장에 수백 ms 다. 같은 이유로 dev · e2e 74 에서 제 속도를 낸다.
+[profile.dev.package.gpv-screen-codec]
+opt-level = 3
 
 
 # tao 0.35.3(tauri =2.11.2 가 고정) 의 Windows 키보드 교착(tao#1379)을 고친 사본 — 2026-11-06 설치본이 한/영(오른쪽 Alt) 키를

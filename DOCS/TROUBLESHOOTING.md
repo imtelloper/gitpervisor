@@ -1068,19 +1068,20 @@ uprobe:/lib/x86_64-linux-gnu/libc.so.6:exit, uprobe:/lib/x86_64-linux-gnu/libc.s
 
 ## 22. 원격: 화면이 안 온다 — 인코더(OpenH264 코덱 · Windows N/KN 판)
 
-원격 호스트는 H.264 인코더를 차례로 시도한다: Windows 는 GPU 인코더 → OpenH264 → Windows 내장 소프트웨어 인코더, macOS 는
-VideoToolbox → OpenH264, Linux 는 OpenH264 뿐이다(Windows 의 UAC · 잠금 화면 · 로그온 화면은 OpenH264 를 쓰지 않고 내장 인코더로 보낸다). OpenH264 는 앱에 들어 있지 않고 **Cisco 서버에서 받아 쓴다**(H.264 특허 — 설계
+이 판의 뷰어에는 모든 OS 의 호스트가 먼저 자체 화면 코덱(gsc1)으로 보낸다 — 아래 H.264 인코더는 [동영상 모드] · 옛 판 뷰어 · 호스트가
+gsc1 캡쳐를 못 띄웠을 때만 쓴다. H.264 가 필요하면 호스트는 인코더를 차례로 시도한다: Windows 는 GPU 인코더 → OpenH264 → Windows 내장
+소프트웨어 인코더, macOS 는 VideoToolbox → OpenH264, Linux 는 OpenH264 뿐이다(Windows 의 UAC · 잠금 화면 · 로그온 화면은 OpenH264 를 쓰지 않고 내장 인코더로 보낸다). OpenH264 는 앱에 들어 있지 않고 **Cisco 서버에서 받아 쓴다**(H.264 특허 — 설계
 `DOCS/remote-native-capture-design.md` §3.1 · §5).
 
 - **뷰어에 "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다"**: 호스트 PC 의 설정 › 원격 「OpenH264 코덱 받기」를 본다. 꺼져 있으면 켜고,
-  "받지 못했습니다"면 [다시 시도] — `ciscobinary.openh264.org` 로 나가는 HTTPS 가 막힌 망이면 못 받는다. Linux 호스트는 이것이 있어야만
-  화면을 보낸다.
-- **인터넷이 막힌 호스트에 코덱 넣기**: 호스트 PC 의 설정 › 원격 「OpenH264 코덱 받기」 줄(켜고 저장한 상태)에 이 PC 가 받아야 할 주소가
-  보인다. 다른 PC 에서 그 주소의 `.bz2` 를 받아 옮긴 뒤 **[파일에서 가져오기]** 로 고른다 — `.bz2` 그대로든 푼 라이브러리든 되고, 받기와
-  같은 SHA-256 검사를 거친다(다른 OS · CPU 용 파일을 고르면 필요한 파일 이름을 알려 주고 거절한다). 버튼을 못 쓰면 푼 파일을 앱 로컬 데이터 폴더의
-  `openh264\` 에 같은 이름(`src-tauri/remote/core/src/cisco_openh264.rs` 의 표)으로 직접 둬도 된다(Windows `%LOCALAPPDATA%\com.greathoon.gitpervisor\openh264\`,
+  "받지 못했습니다"면 [다시 시도] — `ciscobinary.openh264.org` 로 나가는 HTTPS 가 막힌 망이면 못 받는다. Linux 호스트는 H.264 로 보낼 때(위의 경우)
+  이것이 있어야만 화면을 보낸다.
+- **인터넷이 막힌 호스트**: 이 판의 뷰어끼리는 화면을 자체 화면 코덱(gsc1)으로 보내므로 OpenH264 가 없어도 보인다. OpenH264 는
+  [동영상 모드] · 옛 판 뷰어에만 쓰인다. 그래도 넣어야 하면 다른 PC 에서 받은 푼 파일을 앱 로컬 데이터 폴더의
+  `openh264\` 에 같은 이름(`src-tauri/remote/core/src/cisco_openh264.rs` 의 표)으로 둔다(Windows `%LOCALAPPDATA%\com.greathoon.gitpervisor\openh264\`,
   Linux `~/.local/share/com.greathoon.gitpervisor/openh264/`). 판이 표와 다르면 해시가 달라 로드되지 않고, 설정의 스위치를 끄면 앱이 그 파일을 지운다.
 - **Windows N · KN 판 호스트에서 잠금 화면 · UAC 창 · 로그온 화면만 안 보인다**(뷰어가 "화면을 기다리는 중…"에 머문다 — 입력은 닿는다):
   그 판에는 Media Foundation 이 없어 Windows 내장 인코더를 못 쓰고, 권한 있는 프로세스는 OpenH264 를 로드하지 않는다. 호스트 PC 에
   **Media Feature Pack** 을 깐다(설정 › 앱 › 선택적 기능 › 기능 추가 › "미디어 기능 팩", 재부팅). 평소 데스크톱은 OpenH264 로 나온다.
+  이 판의 뷰어는 자체 화면 코덱으로 받아 이 문제가 없다 — [동영상 모드]를 켰거나 옛 판 뷰어일 때만 생긴다.
 - 어느 인코더가 골라졌는지는 호스트 PC 로그(`Gitpervisor.log`)의 `capture child spawned encoder=…` 줄로 본다.

@@ -15,15 +15,17 @@ use gpv_remote_core::quality_ladder::{QualityAckSample, QualityLadder, QualityLa
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
     encode_control_frame, encode_video_frame_len, encode_video_frame_meta, remote_extra_view_is_valid, HostToViewerMessage, RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice,
-    RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, HELLO_TIMEOUT_MS, REMOTE_WIRE_MINOR, VIDEO_HEIGHT_HARD_MAX, VIDEO_WIDTH_HARD_MAX,
+    RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteScreenStreamConfig, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, HELLO_TIMEOUT_MS, REMOTE_WIRE_MINOR,
+    SCREEN_STREAM_HEADER_MAX_BYTES, VIDEO_HEIGHT_HARD_MAX, VIDEO_WIDTH_HARD_MAX,
 };
+use gpv_screen_codec::{screen_stream_size, SCREEN_CODEC_NAME};
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::host::{
-    host_clipboard_text_for_viewer, host_display_mode_request_due, host_display_thumbnails_request_due, host_lock_request_due, host_session_allows_files, host_session_draws_video_cursor, HOST_DISPLAY_MODE_MIN_INTERVAL_MS, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
-    HostViewerMessageAction, ViewerKey,
+    host_clipboard_text_for_viewer, host_display_mode_request_due, host_display_thumbnails_request_due, host_lock_request_due, host_screen_request_to_forward, host_session_allows_files, host_session_draws_video_cursor, HOST_DISPLAY_MODE_MIN_INTERVAL_MS, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
+    HostScreenResetGate, HostViewerMessageAction, ViewerKey,
 };
 use crate::host_agent_link::{
     end_agent_session, send_to_agent, session_end_reason_reported_by_agent, spawn_agent_frame_reader, AgentLinkWriter, CaptureRunItem, CaptureRunSplitter, HostAgentEvent,
@@ -83,6 +85,10 @@ struct HostViewerHello {
     want_files: bool,
     /// `Hello.hide_video_cursor`(§10-P) — 제어 권한이 났을 때만 따른다(`host_session_draws_video_cursor`).
     hide_video_cursor: bool,
+    /// `Hello.screen_codecs` 에 이 빌드의 화면 코덱(`SCREEN_CODEC_NAME`)이 있다.
+    screen_codec: bool,
+    /// `Hello.video_mode` — 세션 도중에는 `VideoMode` 가 바꾼다.
+    video_mode: bool,
     conn_log: RemoteConnLog,
 }
 
@@ -171,11 +177,12 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     };
     let hello = tokio::time::timeout(hello_wait, read_control_message::<_, ViewerToHostMessage>(&mut control_rx)).await;
-    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, want, max_width, max_height, want_files, hide_video_cursor }))) = hello else {
+    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, want, max_width, max_height, want_files, hide_video_cursor, screen_codecs, video_mode }))) = hello else {
         close_connection_now(&conn);
         return;
     };
-    conn_log.stage("hello", &format!("want={} files={want_files} hideVideoCursor={hide_video_cursor} minor={minor}", conn_log_value(&want)));
+    let screen_codec = screen_codecs.iter().any(|name| name == SCREEN_CODEC_NAME);
+    conn_log.stage("hello", &format!("want={} files={want_files} hideVideoCursor={hide_video_cursor} screenCodec={screen_codec} videoMode={video_mode} minor={minor}", conn_log_value(&want)));
     // 제어가 영상에 밀리지 않게 한다(§8.1)
     if let Err(e) = control_tx.set_priority(1) {
         eprintln!("remote-net: control stream priority could not be set: {e}");
@@ -187,7 +194,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
-    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, conn_log };
+    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, screen_codec, video_mode, conn_log };
     let (reason, path, locked, denied) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
     // 거절한 접속(이미 세션이 있음 등)은 거절 사유를 적는다 — 끝 사유(hostStopped)를 적으면 뷰어가 받은 `denied busy` 와 어긋나 보였다(0.95.7 VM 실기)
     let ended = denied.map_or_else(|| format!("reason={}", conn_log_value(&reason)), |denied| format!("denied={}", conn_log_value(&denied)));
@@ -393,7 +400,29 @@ struct HostVideoRelay {
     view: u8,
     /// 보조 화면은 자기 사다리가 없다(뷰어 net 이 Ack 를 주 화면에만 보낸다) — 띄울 때 주 화면의 지금 단을 쓴다.
     view_rung: Option<u8>,
+    /// 뷰어가 `Hello.screen_codecs` 로 자체 화면 코덱을 알렸다.
+    viewer_screen_codec: bool,
+    /// 뷰어의 [동영상 모드] — 켜져 있으면 알렸어도 H.264 로 보낸다.
+    video_mode: bool,
+    /// 마지막 `CaptureStart` 가 화면 코덱을 청했다. 그동안은 품질 사다리를 돌리지 않는다 — 사다리는 재시작으로 단을 바꾸는데 재시작은
+    /// 코덱의 상태(뷰어가 가진 화면)를 버린다.
+    /// 도우미가 화면 코덱을 못 띄워 H.264 로 내려가면(그 실행의 머리가 avcC 다) 거짓이 된다 — 그 실행부터 사다리가 돈다.
+    sent_screen_codec: bool,
+    /// 화면 코덱을 청했는데 도우미가 H.264 실행을 냈다(그 PC 에서 gsc 캡쳐가 안 뜬다 · 옛 도우미). 이 세션의 다음 `CaptureStart` 부터는
+    /// 청하지 않는다 — 다시 띄울 때마다 실패할 gsc 를 먼저 시도하지 않게.
+    /// ponytail: 세션이 끝날 때까지 H.264 다. 도우미가 일시적으로 실패한 것이면 다시 접속해야 gsc 로 돌아간다.
+    screen_codec_unavailable: bool,
+    /// 지금 실행이 화면 코덱 실행이다.
+    run_is_screen: bool,
+    /// 이 실행에서 뷰어로 넘긴 장 수 — 뷰어의 요청을 자르는 기준이다(`host_screen_request_to_forward`).
+    screen_frames_forwarded: u32,
+    /// 이 실행에서 도우미에 마지막으로 넘긴 `(drawn, up_to)`.
+    screen_request_forwarded: (u32, u32),
+    screen_reset: HostScreenResetGate,
 }
+
+/// 화면 코덱 실행의 머리에 적는 fps — 캡쳐 자식의 상한(`--fps`)이다. 장은 바뀔 때만 오므로 실제 수는 이보다 적다.
+const HOST_SCREEN_RUN_FPS_MAX: u32 = 60;
 
 /// 올라가는 재시작은 화면이 이만큼 멈췄을 때 한다 — 다시 띄우는 0.4~0.6초 끊김과 새 키프레임이 보이지 않게.
 const CAPTURE_STEP_UP_STILL_MS: u64 = 1_000;
@@ -441,6 +470,16 @@ impl HostVideoRelay {
             video_cursor,
             view,
             view_rung: None,
+            // 보조 화면은 늘 H.264 다 — gsc 의 당김(`ScreenRequest` · 자식 stdin)과 뷰어 디코더가 화면 하나(주 화면)만 안다.
+            // 주 화면은 세션이 Hello 를 보고 켠다
+            viewer_screen_codec: false,
+            video_mode: false,
+            sent_screen_codec: false,
+            screen_codec_unavailable: false,
+            run_is_screen: false,
+            screen_frames_forwarded: 0,
+            screen_request_forwarded: (0, 0),
+            screen_reset: HostScreenResetGate::default(),
         };
         (relay, writer)
     }
@@ -449,6 +488,7 @@ impl HostVideoRelay {
     fn abandon_run(&mut self) {
         self.splitter.discard_until_next_run();
         self.run_open = false;
+        self.screen_reset.cancel();
         // 받는 쪽(쓰기 태스크)이 끝났으면 연결이 끝난 것이다
         let _writer_gone = self.dead_before.send(self.run_id + 1);
     }
@@ -484,6 +524,9 @@ impl HostVideoRelay {
     /// 사다리의 결정 · 경로 변경 · 1초 틱 뒤에 부른다: 도는 실행의 품질이 사다리와 다르면 `capture_quality_restart_due` 가 허락할 때
     /// 다시 띄운다. 캡쳐 중일 때만 — 멈춰 있거나 시작이 미뤄져 있으면 다음 `CaptureStart` 가 새 품질을 싣는다.
     async fn follow_ladder(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
+        if self.sent_screen_codec {
+            return Ok(());
+        }
         let Some(sent) = self.sent_quality.filter(|_| self.capturing) else { return Ok(()) };
         let wanted = (self.ladder.rung(), self.ladder.peak_boost());
         if sent == wanted {
@@ -502,16 +545,21 @@ impl HostVideoRelay {
     async fn start_capture_if_due(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
         if self.restart_gate.take_due_start(self.session_ms()) {
             let (max_width, max_height) = self.capture_box;
+            // 화면 코덱은 주 화면만 청한다 — 보조 화면은 `viewer_screen_codec` 이 늘 거짓이라 H.264 다(`HostVideoRelay::start`)
+            let screen_codec = self.view == 0 && self.viewer_screen_codec && !self.video_mode && !self.screen_codec_unavailable;
+            // 화면 코덱 실행은 사다리 밖이다 — 원본 크기 · boost 없이(계약 §3). 보조 화면은 자기 사다리가 없어 주 화면의 단을 쓴다
             let quality = match self.view_rung {
                 Some(rung) => (rung, false),
+                None if screen_codec => (0, false),
                 None => (self.ladder.rung(), self.ladder.peak_boost()),
             };
             let start = if self.view == 0 {
-                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor }
+                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor, screen_codec }
             } else {
                 NetToAgentMessage::ViewCaptureStart { view: self.view, display_id: self.display_id, rung: quality.0, max_width, max_height }
             };
             send_to_agent(agent, &start).await?;
+            self.sent_screen_codec = screen_codec;
             self.sent_quality = Some(quality);
             self.step_up_wanted_since_ms = None;
             self.capturing = true;
@@ -550,6 +598,84 @@ impl HostVideoRelay {
         Ok(())
     }
 
+    /// [동영상 모드]를 바꾼다. 화면 코덱을 알린 뷰어만 실제로 바뀐다(아니면 늘 H.264 다). 캡쳐 중이면 새 실행으로, 사다리는 처음부터 —
+    /// 화면 코덱 실행 동안 멈춰 있던 사다리의 옛 단으로 H.264 를 띄우지 않는다. `peak_boost_allowed` = 지금 직결이다.
+    async fn set_video_mode(&mut self, agent: &mut AgentLinkWriter, on: bool, peak_boost_allowed: bool) -> std::io::Result<()> {
+        if on == self.video_mode {
+            return Ok(());
+        }
+        self.video_mode = on;
+        eprintln!("remote-net: the viewer turned video mode {}", if on { "on" } else { "off" });
+        if !self.viewer_screen_codec || self.screen_codec_unavailable {
+            return Ok(());
+        }
+        self.ladder = QualityLadder::new();
+        self.ladder.set_peak_boost_allowed(peak_boost_allowed);
+        if self.capturing {
+            self.restart_capture(agent).await?;
+        }
+        Ok(())
+    }
+
+    fn is_current_screen_run(&self, run_id: u32) -> bool {
+        self.run_open && self.run_is_screen && run_id == self.run_id
+    }
+
+    /// 뷰어의 `ScreenRequest` — 지금 화면 코덱 실행의 것만, 넘긴 장에 맞춰 잘라 도우미로 넘긴다(계약 §1-3). 지난 실행 · H.264 실행의 것은 버린다.
+    async fn forward_screen_request(&mut self, agent: &mut AgentLinkWriter, run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32) -> std::io::Result<()> {
+        if !self.is_current_screen_run(run_id) {
+            return Ok(());
+        }
+        let Some((drawn, up_to)) = host_screen_request_to_forward(self.screen_request_forwarded, self.screen_frames_forwarded, drawn, up_to) else { return Ok(()) };
+        self.screen_request_forwarded = (drawn, up_to);
+        send_to_agent(agent, &NetToAgentMessage::ScreenRequest { drawn, up_to, viewer_ms }).await
+    }
+
+    /// 뷰어의 `ScreenReset` — 간격 안이면 미루고, 간격이 찼으면 지금 넘긴다.
+    async fn want_screen_reset(&mut self, agent: &mut AgentLinkWriter, run_id: u32) -> std::io::Result<()> {
+        if self.is_current_screen_run(run_id) {
+            self.screen_reset.want();
+        }
+        self.send_due_screen_reset(agent).await
+    }
+
+    async fn send_due_screen_reset(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
+        if self.screen_reset.take_due(self.session_ms()) {
+            send_to_agent(agent, &NetToAgentMessage::ScreenReset).await?;
+        }
+        Ok(())
+    }
+
+    /// 접속 통계 줄에 붙는 지금 실행의 코덱 — 화면 코덱이면 넘긴 장과 뷰어가 아직 그렸다고 알리지 않은 장.
+    fn stats_codec_detail(&self) -> String {
+        if !self.run_is_screen {
+            return "codec=h264".into();
+        }
+        let behind = self.screen_frames_forwarded.saturating_sub(self.screen_request_forwarded.0);
+        format!("codec={SCREEN_CODEC_NAME} frames={} behind={behind}", self.screen_frames_forwarded)
+    }
+
+    /// 새 실행의 머리 — 실행 번호를 올리고 그 실행의 장부를 비운다. 머리가 제어 프레임에 들지 않으면 실행을 버리고 None.
+    fn begin_run(&mut self, header: RemoteVideoStreamHeader) -> Option<HostVideoOut> {
+        self.run_id = header.run_id;
+        self.latest_ts_ms = 0;
+        self.run_is_screen = header.screen.is_some();
+        self.screen_frames_forwarded = 0;
+        self.screen_request_forwarded = (0, 0);
+        self.screen_reset.cancel();
+        let Ok(header_frame) = encode_control_frame(&header) else {
+            eprintln!("remote-net: video stream header of run {} does not fit a control frame", self.run_id);
+            self.abandon_run();
+            return None;
+        };
+        self.run_open = true;
+        if self.run_id == 1 {
+            let codec = header.screen.as_ref().map_or("h264", |screen| screen.codec.as_str());
+            self.conn_log.stage("first-video-header", &format!("size={}x{} fps={} rung={} boost={} codec={codec}", header.width, header.height, header.fps, header.rung, header.boost));
+        }
+        Some(HostVideoOut::RunStart { run_id: self.run_id, header_frame })
+    }
+
     /// 돌려주는 값이 true 면 송신 대기가 찼다 — 부르는 쪽이 캡쳐를 다시 띄운다. `forward_cursor_shapes` = 제어 세션이다 — 보기 전용
     /// 세션에는 커서 모양을 보내지 않는다(뷰어 포인터를 쓰지 않는다).
     fn relay_capture_chunk(&mut self, chunk: &[u8], forward_cursor_shapes: bool) -> bool {
@@ -570,12 +696,15 @@ impl HostVideoRelay {
                             return false;
                         }
                     };
-                    self.run_id += 1;
-                    self.latest_ts_ms = 0;
+                    if self.sent_screen_codec {
+                        eprintln!("remote-net: asked for the screen codec but the agent started an H.264 run; this session stays on H.264");
+                        self.sent_screen_codec = false;
+                        self.screen_codec_unavailable = true;
+                    }
                     // 이 실행을 띄운 `CaptureStart` 의 품질 — 사다리는 그 뒤에 이미 움직였을 수 있다(올리기는 멈춘 화면까지 미룬다)
                     let (rung, boost) = self.sent_quality.unwrap_or((self.ladder.rung(), false));
                     let header = RemoteVideoStreamHeader {
-                        run_id: self.run_id,
+                        run_id: self.run_id + 1,
                         display_id: self.display_id,
                         width: shape.picture.width,
                         height: shape.picture.height,
@@ -584,23 +713,55 @@ impl HostVideoRelay {
                         boost,
                         view: self.view,
                         avcc: RemoteVideoStreamHeader::encode_avcc(&avcc),
+                        screen: None,
                     };
-                    let Ok(header_frame) = encode_control_frame(&header) else {
-                        eprintln!("remote-net: video stream header of run {} does not fit a control frame", self.run_id);
-                        self.abandon_run();
-                        return false;
+                    let Some(out) = self.begin_run(header) else { return false };
+                    out
+                }
+                // 뷰어가 알리지 않았으면 청하지 않았다 — 옛 뷰어는 avcc 없는 머리에서 끊는다
+                CaptureRunItem::ScreenRunStarted { .. } if !self.sent_screen_codec => {
+                    eprintln!("remote-net: the agent started a screen codec run nobody asked for, dropping it");
+                    self.abandon_run();
+                    return false;
+                }
+                CaptureRunItem::ScreenRunStarted { stream_header } => {
+                    let size = match screen_stream_size(&stream_header) {
+                        Ok(size) if stream_header.len() <= SCREEN_STREAM_HEADER_MAX_BYTES => size,
+                        Ok(_) => {
+                            eprintln!("remote-net: capture run started with a {}-byte screen codec header, over {SCREEN_STREAM_HEADER_MAX_BYTES}", stream_header.len());
+                            self.abandon_run();
+                            return false;
+                        }
+                        Err(e) => {
+                            eprintln!("remote-net: capture run started with a screen codec header that cannot be read: {e}");
+                            self.abandon_run();
+                            return false;
+                        }
                     };
-                    self.run_open = true;
-                    if self.run_id == 1 {
-                        self.conn_log.stage("first-video-header", &format!("size={}x{} fps={} rung={rung} boost={boost}", header.width, header.height, header.fps));
-                    }
-                    HostVideoOut::RunStart { run_id: self.run_id, header_frame }
+                    let header = RemoteVideoStreamHeader {
+                        run_id: self.run_id + 1,
+                        display_id: self.display_id,
+                        width: size.width,
+                        height: size.height,
+                        fps: HOST_SCREEN_RUN_FPS_MAX,
+                        rung: 0,
+                        boost: false,
+                        view: self.view,
+                        avcc: String::new(),
+                        screen: Some(RemoteScreenStreamConfig::new(SCREEN_CODEC_NAME, &stream_header)),
+                    };
+                    let Some(out) = self.begin_run(header) else { return false };
+                    eprintln!("remote-net: run {} started with codec {SCREEN_CODEC_NAME} at {}x{}", self.run_id, size.width, size.height);
+                    out
                 }
                 CaptureRunItem::Frame { keyframe, ts_ms, data } if self.run_open => {
                     // 빈 프레임은 FLV 파서가 내보내지 않고 4MiB 초과는 파서의 태그 상한이 막는다 — 여기 오면 규약 안이다
                     let Ok(len) = encode_video_frame_len(data.len()) else { continue };
                     self.latest_ts_ms = ts_ms;
                     self.last_frame_ms = self.session_ms();
+                    if self.run_is_screen {
+                        self.screen_frames_forwarded = self.screen_frames_forwarded.saturating_add(1);
+                    }
                     let mut frame = Vec::with_capacity(len.len() + 5 + data.len());
                     frame.extend_from_slice(&len);
                     frame.extend_from_slice(&encode_video_frame_meta(keyframe, ts_ms));
@@ -634,7 +795,7 @@ impl HostVideoRelay {
 
     /// 뷰어의 `VideoAck` 하나 = 사다리 표본 하나(§6.7). 지난 실행에 대한 Ack 는 버린다.
     fn on_video_ack(&mut self, run_id: u32, last_ts_ms: u32, decode_queue: u32) -> QualityLadderDecision {
-        if !self.run_open || run_id != self.run_id {
+        if self.sent_screen_codec || !self.run_open || run_id != self.run_id {
             return QualityLadderDecision::Hold;
         }
         self.ladder.on_ack_sample(QualityAckSample {
@@ -871,6 +1032,8 @@ async fn run_host_session(
     let video_cursor = host_session_draws_video_cursor(permission, viewer.hide_video_cursor);
     let known_display_ids = displays.iter().map(|display| display.id).collect();
     let (mut video, video_writer) = HostVideoRelay::start(conn, 0, primary_display_id(&displays), known_display_ids, viewer.capture_box, viewer.conn_log, video_cursor);
+    video.viewer_screen_codec = viewer.screen_codec;
+    video.video_mode = viewer.video_mode;
     let mut extra_views = HostExtraViews::default();
 
     let mut last_path = None;
@@ -926,6 +1089,8 @@ async fn run_host_session(
         loop {
             // 초당 상한에 걸려 밀린 커서 모양이 있으면 간격이 차는 때에 깬다
             let cursor_shape_wait = video.cursor_shapes.wait_ms(video.session_ms());
+            // 간격에 걸려 밀린 화면 초기화가 있으면 간격이 차는 때에 깬다
+            let screen_reset_wait = video.screen_reset.wait_ms(video.session_ms());
             // 도우미 링크에 쓰다 실패 = 도우미가 죽었다, 제어 스트림에 쓰다 실패 = 뷰어가 사라졌다
             let (agent_write, viewer_write): (std::io::Result<()>, std::io::Result<()>) = tokio::select! {
                 command = commands.recv() => match command {
@@ -1063,6 +1228,12 @@ async fn run_host_session(
                                 (send_to_agent(&mut agent, &NetToAgentMessage::DisplayThumbnails).await, Ok(()))
                             }
                         }
+                        HostViewerMessageAction::ScreenRequest { run_id, drawn, up_to, viewer_ms } => (video.forward_screen_request(&mut agent, run_id, drawn, up_to, viewer_ms).await, Ok(())),
+                        HostViewerMessageAction::ScreenReset { run_id } => (video.want_screen_reset(&mut agent, run_id).await, Ok(())),
+                        HostViewerMessageAction::VideoMode { on } => {
+                            let direct = selected_connection_path(conn).is_some_and(|(path, _)| path == RemoteConnectionPath::Direct);
+                            (video.set_video_mode(&mut agent, on, direct).await, Ok(()))
+                        }
                         HostViewerMessageAction::InputDiscarded { .. } | HostViewerMessageAction::Ignore => (Ok(()), Ok(())),
                     }
                 },
@@ -1164,6 +1335,7 @@ async fn run_host_session(
                         (Ok(()), write_control_message(&mut control_tx, &HostToViewerMessage::Displays { displays, capture_display_id }).await)
                     }
                 },
+                _ = tokio::time::sleep(Duration::from_millis(screen_reset_wait.unwrap_or(0))), if screen_reset_wait.is_some() => (video.send_due_screen_reset(&mut agent).await, Ok(())),
                 _ = tokio::time::sleep(Duration::from_millis(cursor_shape_wait.unwrap_or(0))), if cursor_shape_wait.is_some() => {
                     let now = video.session_ms();
                     (Ok(()), write_due_cursor_shape(&mut video.cursor_shapes, &mut control_tx, now).await)
@@ -1186,7 +1358,7 @@ async fn run_host_session(
                     }
                     if video.session_ms().saturating_sub(stats_logged_at_ms) >= CONN_STATS_LOG_INTERVAL_MS {
                         stats_logged_at_ms = video.session_ms();
-                        viewer.conn_log.stage("stats", &format!("{} rung={} boost={}", conn_stats_detail(conn), video.ladder.rung(), video.ladder.peak_boost()));
+                        viewer.conn_log.stage("stats", &format!("{} rung={} boost={} {}", conn_stats_detail(conn), video.ladder.rung(), video.ladder.peak_boost(), video.stats_codec_detail()));
                     }
                     // ponytail: 미룬 시작은 이 1초 틱에 나간다(최소 간격 + 최대 1초 늦음). 더 촘촘해야 하면 전용 타이머를 select 에 둔다
                     let mut started = video.start_capture_if_due(&mut agent).await;

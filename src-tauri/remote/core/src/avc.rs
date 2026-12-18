@@ -723,6 +723,7 @@ mod tests {
             .map(|item| match item {
                 FlvVideoItem::Frame { data, .. } => data,
                 FlvVideoItem::AvcConfig(_) => panic!("avcC 가 둘이다"),
+                FlvVideoItem::ScreenConfig(_) => panic!("고정 파일은 H.264 다"),
                 FlvVideoItem::CursorShape(_) => panic!("고정 파일에 커서 모양이 있다"),
             })
             .collect();
@@ -780,6 +781,7 @@ mod tests {
             boost: false,
             view: 0,
             avcc: RemoteVideoStreamHeader::encode_avcc(&bytes_from_hex(AVCC_VECTORS[2].0)),
+            screen: None,
         };
         assert!(lying_header.fits_viewer_limit(VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT));
         let real = avc_stream_shape(&lying_header.avcc_bytes().unwrap()).unwrap().picture;

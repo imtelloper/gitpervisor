@@ -55,7 +55,65 @@ fn main() {
     a_killed_net_still_gets_keys_released_and_the_desktop_locked();
     the_capture_child_dies_with_a_killed_agent(CaptureChild::TestPattern, "test-pattern", 5);
     clipboard_text_crosses_a_fake_control_session();
-    println!("fake_agent_process: 9 scenarios passed");
+    a_screen_codec_capture_sends_only_what_the_viewer_asked_for();
+    println!("fake_agent_process: 10 scenarios passed");
+}
+
+/// 뷰어가 gsc1 을 풀 수 있으면(`CaptureStart.screen_codec`) 캡쳐 자식은 gsc 로 돌고, 장은 요청한 만큼만 나간다(계약 §1): 요청 없이 첫 화면의
+/// 띠들(`SCREEN_FIRST_SCREEN_STRIPS`) → 멈춤 → `ScreenRequest` 만큼 → `ScreenReset` 에 초기화 장 하나(나누지 않는다). 요청은 도우미 → 캡쳐 자식의 stdin 으로 가는 실제 파이프를 지난다.
+fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
+    use gpv_screen_codec::ScreenDecoder;
+    let input_log = HarnessInputLog::new("screen-codec");
+    let mut fake_agent = Command::new(std::env::current_exe().unwrap());
+    fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(&input_log.0);
+    let mut agent = AgentUnderTest::spawn(&mut fake_agent);
+    agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::View, unattended: false });
+    agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 2, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true });
+    assert_eq!(agent.next_message(), AgentToNetMessage::LockSupport { can_lock: true });
+    assert!(matches!(agent.next_message(), AgentToNetMessage::Displays { .. }));
+    let capture_child = WatchedProcess::open(agent.capture_child_pid());
+
+    let mut parser = FlvVideoParser::new();
+    let mut decoder: Option<ScreenDecoder> = None;
+    // 장이 더 오지 않을 때까지(조용한 0.6초) 읽는다. 돌려주는 것은 (그동안 온 장마다 초기화 장인가, 스트림 크기)
+    let mut frames_until_quiet = |agent: &AgentUnderTest| -> (Vec<bool>, (u32, u32)) {
+        let mut resets = Vec::new();
+        while let Ok(output) = agent.from_agent.recv_timeout(Duration::from_millis(600)) {
+            let AgentOutput::Video(chunk) = output else { panic!("a message came during the capture: {output:?}") };
+            parser.feed(&chunk);
+            while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
+                match item {
+                    FlvVideoItem::ScreenConfig(header) => {
+                        assert!(decoder.is_none(), "a second stream header in one run");
+                        decoder = Some(ScreenDecoder::new(&header).expect("the stream header is not gsc1"));
+                    }
+                    FlvVideoItem::Frame { keyframe, data, .. } => {
+                        let decoder = decoder.as_mut().expect("a frame came before the stream header");
+                        decoder.decode(&data).unwrap_or_else(|problem| panic!("frame {} does not decode: {problem}", resets.len()));
+                        resets.push(keyframe);
+                    }
+                    FlvVideoItem::CursorShape(_) => {}
+                    FlvVideoItem::AvcConfig(_) => panic!("a screen codec run sent an avcC"),
+                }
+            }
+        }
+        let size = decoder.as_ref().expect("no stream header came").size();
+        (resets, (size.width, size.height))
+    };
+    // 품질 단(2)과 상관없이 시험 무늬 크기 그대로다
+    assert_eq!(frames_until_quiet(&agent), (vec![true, false, false, false], (1280, 720)), "the first screen in strips without a request");
+    agent.send(&NetToAgentMessage::ScreenRequest { drawn: 4, up_to: 7, viewer_ms: 0 });
+    assert_eq!(frames_until_quiet(&agent).0, [false, false, false], "the frames after drawn 4, up to 7");
+    agent.send(&NetToAgentMessage::ScreenReset);
+    assert_eq!(frames_until_quiet(&agent).0, [true], "the frame after a reset");
+
+    agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
+    // stdin 을 닫으면 자식이 스스로 끝으로 가므로 거두기 전에 끝났을 수도 있다(0)
+    assert!(matches!(agent.next_message(), AgentToNetMessage::CaptureExited { code: None | Some(0) }));
+    assert_eq!(agent.next_message(), AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ViewerLeft });
+    agent.to_agent = None;
+    assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
+    assert!(capture_child.exits_within(Duration::ZERO), "the capture child outlived an agent that exited normally");
 }
 
 /// 제어 세션의 클립보드 스레드가 실제 프로세스에서 양쪽으로 돈다(§7.7). 가짜 클립보드라 이 PC 의 클립보드는 건드리지 않는다 —
@@ -107,7 +165,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
             assert!(cfg!(windows), "only the Windows backend enumerates displays so far");
             assert_eq!(displays.iter().filter(|display| display.primary).count(), 1, "{displays:?}");
             assert!(displays.iter().enumerate().all(|(index, display)| display.id == index as u32 && display.width >= 2 && display.height >= 2), "{displays:?}");
-            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true });
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false });
             // 캡쳐 자식은 도우미 자신이다(여기서는 조용한 대역) — 따로 넘겨받는 실행 파일이 없다
             let silent_child = WatchedProcess::open(agent.0.capture_child_pid());
             // 첫 프레임 기한(2초) 전에 세션을 끝낸다 — 정리가 돌던 캡쳐 자식을 거둔 뒤에 끝을 알린다
@@ -119,7 +177,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
         None => {
             assert!(displays.is_empty(), "{displays:?}");
             assert_eq!(agent.next_message(), no_display);
-            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true });
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false });
             assert_eq!(agent.next_message(), no_display);
             assert_eq!(agent.next_message(), AgentToNetMessage::CaptureExited { code: None });
             agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
@@ -161,7 +219,7 @@ fn a_backlog_of_capture_restarts_does_not_delay_session_end() {
     let mut restarts_then_end = Vec::new();
     for _ in 0..2_000 {
         restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStop).unwrap());
-        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true }).unwrap());
+        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false }).unwrap());
     }
     restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }).unwrap());
     let asked_at = Instant::now();
@@ -221,6 +279,7 @@ enum CaptureChild {
     Silent,
 }
 
+#[derive(Debug)]
 enum AgentOutput {
     Version(String),
     Message(AgentToNetMessage),
@@ -254,7 +313,7 @@ impl AgentUnderTest {
         }
         let mut agent = Self::spawn(&mut fake_agent);
         agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
-        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false });
         agent
     }
 
@@ -322,6 +381,7 @@ impl AgentUnderTest {
                 while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
                     match item {
                         FlvVideoItem::AvcConfig(config) => avcc = Some(config),
+                        FlvVideoItem::ScreenConfig(_) => panic!("the fake capture sent a screen codec header nobody asked for"),
                         FlvVideoItem::Frame { keyframe, .. } => {
                             assert!(avcc.is_some(), "a frame came before the avcC");
                             assert!(keyframe || !frame_arrivals.is_empty(), "the first frame is not a keyframe");
@@ -356,6 +416,7 @@ fn read_agent_frame(agent_stdout: &mut impl Read) -> Option<AgentOutput> {
     agent_stdout.read_exact(&mut body).ok()?;
     Some(match kind {
         LocalFrameKind::Video => AgentOutput::Video(body),
+        LocalFrameKind::ViewVideo => panic!("the agent sent an extra view's video, but no test here opens one"),
         LocalFrameKind::Json => match decode_local_json_body::<LocalHandshake>(&body) {
             Ok(LocalHandshake::Version { app }) => AgentOutput::Version(app),
             Err(_) => AgentOutput::Message(decode_local_json_body(&body).expect("the agent wrote a message this test does not know")),

@@ -27,6 +27,7 @@ import { fmtInt, plural } from "./format-locale";
 
 function remoteVideoStatsLine(stats: RemoteVideoStats, decodeWord: string, lagWord: string): string {
   const parts = [`${Math.round(stats.fps)}fps`, stats.kbps >= 1000 ? `${(stats.kbps / 1000).toFixed(1)}Mbps` : `${Math.round(stats.kbps)}kbps`];
+  if (stats.codec) parts.unshift(stats.codec);
   if (stats.size) parts.push(`${stats.size.width}×${stats.size.height}`);
   if (stats.decodeMs !== null) parts.push(`${decodeWord} ${Math.round(stats.decodeMs)}ms`);
   if (stats.lagMs !== null) parts.push(`${lagWord} +${Math.round(stats.lagAvgMs ?? 0)}/${Math.round(stats.lagMs)}ms`);
@@ -425,7 +426,7 @@ function koViewerEndReason(reason: RemoteViewerEndReason): string {
     case "connectionLost":
       return "네트워크 연결이 끊겼습니다.";
     case "decoderUnsupported":
-      return `이 PC는 원격 화면(H.264)을 풀 수 없어 뷰어로 쓸 수 없습니다. Linux 에서는 GStreamer H.264 디코더 패키지를 설치하고 Gitpervisor 를 다시 실행해야 합니다(Ubuntu · Debian: sudo apt install gstreamer1.0-libav). (${reason.detail})`;
+      return `이 PC는 원격 화면을 풀 수 없습니다(H.264). 원격 PC의 앱이 옛 버전이면 업데이트하세요 — 새 판끼리는 H.264 없이 자체 화면 코덱으로 보입니다. Linux 에서는 GStreamer H.264 디코더 패키지를 설치하고 Gitpervisor 를 다시 실행해야 합니다(Ubuntu · Debian: sudo apt install gstreamer1.0-libav). (${reason.detail})`;
     case "decoderFailed":
       return "원격 화면을 푸는 중 오류가 되풀이돼 접속을 끊었습니다.";
     case "pinUnsupported":
@@ -456,7 +457,7 @@ function enViewerEndReason(reason: RemoteViewerEndReason): string {
     case "connectionLost":
       return "The network connection was lost.";
     case "decoderUnsupported":
-      return `This PC cannot decode the remote screen (H.264), so it cannot be used as a viewer. On Linux, install a GStreamer H.264 decoder package and restart Gitpervisor (Ubuntu / Debian: sudo apt install gstreamer1.0-libav). (${reason.detail})`;
+      return `This PC cannot decode the remote screen (H.264). If the remote PC runs an older version of the app, update it — current versions on both ends show the screen without H.264, using the built-in screen codec. On Linux, install a GStreamer H.264 decoder package and restart Gitpervisor (Ubuntu / Debian: sudo apt install gstreamer1.0-libav). (${reason.detail})`;
     case "decoderFailed":
       return "Decoding the remote screen kept failing, so the connection was closed.";
     case "pinUnsupported":
@@ -496,9 +497,10 @@ function koHostNotice(notice: RemoteHostNotice): string {
         ? `원격 PC의 인코더가 바뀌었습니다: ${notice.detail}`
         : "원격 PC의 인코더가 바뀌었습니다.";
     case "captureToolMissing":
-      // detail "openh264" = 그 PC 에 쓸 수 있는 H.264 인코더가 없다(Cisco OpenH264 를 아직 안 받았거나 껐다 — session_guard.rs)
+      // detail "openh264" = 그 PC 에 쓸 수 있는 H.264 인코더가 없다(Cisco OpenH264 를 아직 안 받았거나 껐다 — session_guard.rs). 새 앱끼리는
+      // 자체 화면 코덱이라 H.264 가 필요 없다 — 이 알림은 [동영상 모드]를 켰거나 원격 PC 의 앱이 옛 버전일 때만 온다.
       return notice.detail === "openh264"
-        ? "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다 — 원격 PC의 설정 › 원격에서 OpenH264 코덱을 받아야 화면을 보낼 수 있습니다."
+        ? "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다 — [동영상 모드]를 끄면 H.264 없이 화면을 받습니다. 원격 PC의 앱이 옛 버전이면 그 PC의 설정 › 원격에서 OpenH264 코덱을 받거나 앱을 업데이트하세요."
         : "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -547,7 +549,7 @@ function enHostNotice(notice: RemoteHostNotice): string {
         : "The remote PC switched encoders.";
     case "captureToolMissing":
       return notice.detail === "openh264"
-        ? "The remote PC has no H.264 encoder it can use — download the OpenH264 codec in Settings › Remote on that PC to send its screen."
+        ? "The remote PC has no H.264 encoder it can use — turn off [Video mode] to receive the screen without H.264. If the app on the remote PC is an older version, download the OpenH264 codec in Settings › Remote on that PC or update the app."
         : "The app on the remote PC is out of date — update it.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -726,7 +728,7 @@ const ko = {
     idleInvalid: (max: number) => `0~${max} 사이의 정수를 넣으세요`,
     openh264: "OpenH264 코덱 받기",
     openh264Hint:
-      "Cisco 서버에서 직접 받습니다(약 1MB). 하드웨어 인코더가 없는 PC와 Linux에서 이 PC의 화면을 보내는 데 씁니다. 끄면 받지 않고 받아 둔 파일도 지웁니다.",
+      "Cisco 서버에서 직접 받습니다(약 1MB). 하드웨어 인코더가 없는 PC와 Linux에서, 상대가 [동영상 모드]를 켰거나 옛 버전 앱으로 접속할 때만 이 PC의 화면을 보내는 데 씁니다 — 새 앱끼리는 이것 없이 됩니다. 끄면 받지 않고 받아 둔 파일도 지웁니다.",
     openh264StateMissing: "아직 받지 않았습니다",
     openh264StateDownloading: "받는 중…",
     openh264StateReady: (version: string) => `준비됨 (${version})`,
@@ -734,10 +736,6 @@ const ko = {
     openh264SaveFirst: "저장하면 적용됩니다",
     openh264Fetch: "지금 받기",
     openh264Retry: "다시 시도",
-    openh264Import: "파일에서 가져오기",
-    openh264ImportDialogTitle: "Cisco OpenH264 코덱 파일 고르기",
-    openh264OfflineHint:
-      "인터넷이 안 되는 PC면 다른 PC에서 이 주소의 파일을 받아 옮긴 뒤 [파일에서 가져오기]로 고르세요(받은 .bz2 그대로 골라도 됩니다).",
     portMapping: "공유기에 포트 열기 요청(UPnP · NAT-PMP · PCP)",
     portMappingOn: "요청하기",
     portMappingHint:
@@ -890,7 +888,7 @@ const ko = {
     inputEchoTitle: (medianMs: number, maxMs: number, count: number) =>
       `입력한 뒤 화면이 바뀌어 그려지기까지 — 최근 10초의 중앙값 / 최댓값: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (표본 ${fmtInt(count)}개)`,
     videoStatsTitle:
-      "fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
+      "코덱: H.264(동영상 모드 · 옛 버전 원격 PC) 또는 gsc1(글자 · 문서용 화면 코덱) · fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
     qualityLine: (rung: number, boost: boolean, encoderFallback: string | null) =>
       `단 ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
     qualityTitle:
@@ -916,6 +914,12 @@ const ko = {
     secureAttentionTitle: "원격 PC에 Ctrl+Alt+Del을 보냅니다(Windows 원격 PC, 설치본)",
     hangulToggle: "한/영",
     hangulToggleTitle: "원격 PC의 한/영 입력을 바꿉니다 — 내 키보드의 한/영 키가 원격 PC에서 안 먹을 때 씁니다",
+    videoMode: "동영상 모드",
+    videoModeOffTitle:
+      "영상을 볼 때 켜세요 — 동영상 · 게임처럼 화면 전체가 계속 움직일 때 더 부드럽습니다(원격 PC의 그래픽카드 인코더를 씁니다). 글자 · 문서 작업에는 꺼 둔 쪽이 더 선명하고 빠릅니다.",
+    videoModeOnTitle: "동영상 모드를 켰습니다 — 끄면 글자 · 문서 작업에 맞는 선명한 화면으로 돌아갑니다.",
+    screenRefresh: "새로 고침",
+    screenRefreshTitle: "화면 전체를 더 선명하게 다시 받습니다 — 흐릿하게 남은 곳이 있을 때 누르세요",
     scaleLabel: "화면 배율",
     scaleTitle:
       "창에 맞춤: 창 크기에 맞춰 줄이거나 늘립니다 · 100%: 받은 영상의 화소 하나를 이 화면의 화소 하나로 그립니다(원격 PC가 화질 단을 내리면 받은 영상도 작아집니다) · 창보다 크면 스크롤바로 옮겨 봅니다",
@@ -1088,7 +1092,7 @@ export const remoteText = defineText(ko, {
       idleInvalid: (max) => `Enter a whole number from 0 to ${max}`,
       openh264: "Download the OpenH264 codec",
       openh264Hint:
-        "Downloaded directly from Cisco's server (about 1 MB). Used to send this PC's screen on PCs without a hardware encoder and on Linux. Turning it off stops downloading and deletes the downloaded file.",
+        "Downloaded directly from Cisco's server (about 1 MB). On PCs without a hardware encoder and on Linux, used to send this PC's screen only when the other side turns on [Video mode] or connects with an older version of the app — newer apps work without it. Turning it off stops downloading and deletes the downloaded file.",
       openh264StateMissing: "Not downloaded yet",
       openh264StateDownloading: "Downloading…",
       openh264StateReady: (version) => `Ready (${version})`,
@@ -1096,10 +1100,6 @@ export const remoteText = defineText(ko, {
       openh264SaveFirst: "Applies when you save",
       openh264Fetch: "Download now",
       openh264Retry: "Retry",
-      openh264Import: "Import from file",
-      openh264ImportDialogTitle: "Choose the Cisco OpenH264 codec file",
-      openh264OfflineHint:
-        "If this PC has no internet, download the file at this address on another PC, move it here, and choose it with [Import from file] (the downloaded .bz2 works as is).",
       portMapping: "Ask the router to open a port (UPnP · NAT-PMP · PCP)",
       portMappingOn: "Ask",
       portMappingHint:
@@ -1253,7 +1253,7 @@ export const remoteText = defineText(ko, {
       inputEchoTitle: (medianMs, maxMs, count) =>
         `From input to the changed screen being drawn — median / maximum over the last 10 s: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (${fmtInt(count)} ${plural(count, "sample", "samples")})`,
       videoStatsTitle:
-        "fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · video size (shrinks when the remote PC lowers its quality step) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
+        "codec: H.264 (video mode · older remote PC) or gsc1 (screen codec for text and documents) · fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · video size (shrinks when the remote PC lowers its quality step) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
       qualityLine: (rung, boost, encoderFallback) => `step ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
       qualityTitle:
         "step: the quality step the remote PC chose (0 is the highest; the number grows when the network backs up) · +: direct connection, using double the top bitrate · the encoder name shows only when the remote PC fell back to another encoder",
@@ -1278,6 +1278,12 @@ export const remoteText = defineText(ko, {
       secureAttentionTitle: "Send Ctrl+Alt+Del to the remote PC (Windows remote PC, installed version)",
       hangulToggle: "Han/Eng",
       hangulToggleTitle: "Switch Korean/English input on the remote PC — use this when your keyboard's Han/Eng key does not work there",
+      videoMode: "Video mode",
+      videoModeOffTitle:
+        "Turn this on when watching video — smoother when the whole screen keeps moving, as in videos or games (uses the remote PC's graphics card encoder). For text and documents, leaving it off is sharper and faster.",
+      videoModeOnTitle: "Video mode is on — turn it off to go back to the sharp picture made for text and documents.",
+      screenRefresh: "Refresh",
+      screenRefreshTitle: "Receive the whole screen again, sharper — press this when some part looks blurry",
       scaleLabel: "Screen scale",
       scaleTitle:
         "Fit to window: shrink or enlarge to the window size · 100%: draw each pixel of the received video as one pixel of this screen (the received video gets smaller when the remote PC lowers its quality step) · when larger than the window, use the scroll bars",

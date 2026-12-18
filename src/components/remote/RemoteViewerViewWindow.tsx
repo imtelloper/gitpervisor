@@ -48,6 +48,13 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
           else setPhase({ kind: "failed", error: why });
         },
         onStats: () => {},
+        // 보조 화면은 늘 H.264 다 — 호스트가 이 창에 자체 화면 코덱을 청하지 않고, 뷰어 net 은 그런 실행을 규약 위반으로 끊는다.
+        // 그래서 아래 셋은 불리지 않는다(당김 요청 · 초기화는 주 화면 하나의 규약이다).
+        onScreenRequest: () => {},
+        onScreenReset: () => {},
+        onScreenCodecGaveUp: (why) => {
+          if (live) setPhase({ kind: "failed", error: why });
+        },
         onFatal: (reason, detail) => {
           console.warn(`[remote-viewer] extra view: video cannot continue (${reason}): ${detail}`);
           if (live) setPhase({ kind: "failed", error: detail });
@@ -60,7 +67,7 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
       if (!live) return;
       const parsed = parseRemoteViewerLinkMessage(new Uint8Array(raw));
       if (parsed.kind === "video") {
-        decoder.submitVideoFrame(parsed.keyframe, parsed.tsMs, parsed.avcc, raw.byteLength);
+        decoder.submitVideoFrame(parsed.keyframe, parsed.tsMs, parsed.payload, raw.byteLength);
         return;
       }
       decoder.finishLinkMessage(raw.byteLength);

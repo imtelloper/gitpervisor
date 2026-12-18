@@ -180,13 +180,15 @@ impl MacDesktop {
         }
     }
 
-    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
+    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         let displays = enumerate_macos_displays();
         let display_id = current_display_id(&self.offered, &displays, display_id);
         self.captured = display_output_for_id(&displays, display_id).copied();
         self.input.aim_pointer_at(self.captured.as_ref().map(pointer_target_of));
         let Some(display) = self.captured else { return Vec::new() };
-        crate::capture_args::macos_capture_child_specs(display.id, display.pixel_width, display.pixel_height, rung, viewer_box)
+        let source = crate::native_capture::NativeCaptureSource::MacDisplay { display_id: display.id };
+        let screen_codec = screen_codec.then(|| crate::capture_args::screen_codec_capture_child_spec(source, display.pixel_width, display.pixel_height, viewer_box));
+        screen_codec.into_iter().chain(crate::capture_args::macos_capture_child_specs(display.id, display.pixel_width, display.pixel_height, rung, viewer_box)).collect()
     }
 
     pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
@@ -279,7 +281,7 @@ mod tests {
         // 캡쳐 전의 이동은 버려진다
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert!(recorded.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        let specs = desktop.capture_child_specs(primary, 0, DEFAULT_BOX);
+        let specs = desktop.capture_child_specs(primary, 0, DEFAULT_BOX, false);
         assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["h264_videotoolbox", "openh264"]);
         let main = enumerate_macos_displays().into_iter().find(|display| display.primary).unwrap();
         for spec in &specs {

@@ -3818,11 +3818,28 @@ export const ipc = {
   // 메시지 하나 = [u8 종류][본문]. 푸는 곳은 lib/remote-video-decoder.ts 의 parseRemoteViewerLinkMessage.
   // `handover` = 로그온 화면 세션의 인계 뒤 다시 거는 접속 — 뷰어 net 이 다이얼을 짧게 끊어 다시 건다(remote-viewer-handover-reconnect.ts).
   // `videoCursor` = 영상에 커서를 그리기를 바라는가(§10-P, `remoteViewerWantsVideoCursor`) — 제어를 청하는 접속에만 실린다.
-  remoteViewerConnect: (sessionId: number, onLinkMessage: (message: ArrayBuffer) => void, handover: boolean, videoCursor: boolean) => {
+  // `screenCodec` = 이 창이 자체 화면 코덱(gsc1)을 풀 수 있다(Hello 에 싣는다) · `videoMode` = [동영상 모드] — 켜면 호스트가 H.264 로 보낸다.
+  // 이미 접속해 있어 갈아 타는 경우(새 창으로 옮김)에는 넷 다 쓰이지 않는다 — 동영상 모드는 remoteViewerVideoMode 로 다시 맞춘다.
+  remoteViewerConnect: (
+    sessionId: number,
+    onLinkMessage: (message: ArrayBuffer) => void,
+    handover: boolean,
+    videoCursor: boolean,
+    screenCodec: boolean,
+    videoMode: boolean,
+  ) => {
     const onMessage = new Channel<ArrayBuffer>();
     onMessage.onmessage = onLinkMessage;
-    return callMutating<void>("remote_viewer_connect", { sessionId, onMessage, handover, videoCursor });
+    return callMutating<void>("remote_viewer_connect", { sessionId, onMessage, handover, videoCursor, screenCodec, videoMode });
   },
+  // gsc 실행의 당김 — 장 하나를 그렸거나 버릴 때마다 부른다(초당 수십 회). 누계라 다시 불려도 · 순서가 바뀌어도 해가 없어 invoke 그대로.
+  remoteViewerScreenRequest: (sessionId: number, runId: number, drawn: number, upTo: number, viewerMs: number) =>
+    invoke<void>("remote_viewer_screen_request", { sessionId, runId, drawn, upTo, viewerMs }),
+  // gsc 실행의 초기화 장 요청 — 디코드 실패 · 그림을 잃음 · 툴바 [새로 고침].
+  remoteViewerScreenReset: (sessionId: number, runId: number) =>
+    callMutating<void>("remote_viewer_screen_reset", { sessionId, runId }),
+  // [동영상 모드] — 바뀌면 호스트가 캡쳐를 다시 띄운다(새 run). 같은 값이면 아무 일도 없다.
+  remoteViewerVideoMode: (sessionId: number, on: boolean) => callMutating<void>("remote_viewer_video_mode", { sessionId, on }),
   // 초당 수십 회 경로다 — call(같은 인자를 합치고 재시도한다)도 callMutating(호출마다 180초 타이머를 남긴다)도 쓰지 않는다.
   remoteViewerInput: (sessionId: number, events: RemoteInputEvent[]) =>
     invoke<void>("remote_viewer_input", { sessionId, events }),
@@ -3903,8 +3920,6 @@ export const ipc = {
   remoteOpenh264Status: () => call<RemoteOpenh264Status>("remote_openh264_status"),
   // 받기가 끝날 때까지 기다린다(약 1MB · 백엔드 시한 2분).
   remoteOpenh264Fetch: () => callMutating<RemoteOpenh264Status>("remote_openh264_fetch", {}, 180_000),
-  // 인터넷이 안 되는 PC — 사용자가 옮겨 온 Cisco 파일(.bz2 또는 푼 라이브러리)을 검증해 놓는다.
-  remoteOpenh264Import: (path: string) => callMutating<RemoteOpenh264Status>("remote_openh264_import", { path }),
   remoteHostPeers: () => call<RemoteHostPeer[]>("remote_host_peers"),
   remoteHostPeerAdd: (viewerId: string, name: string, allowControl: boolean) =>
     callMutating<RemoteHostPeer>("remote_host_peer_add", { viewerId, name, allowControl }),
@@ -4343,13 +4358,12 @@ export interface RemoteHostConfig {
   portMapping: boolean;
 }
 
-/** `remote_openh264_status` — 받아 둔 Cisco OpenH264(remote_openh264_codec.rs). failed 는 마지막 받기의 사유다.
- *  `url` = 이 PC 가 받아야 할 Cisco 주소 — 인터넷이 안 되는 PC 는 다른 PC 에서 받아 [파일에서 가져오기]로 넣는다. */
+/** `remote_openh264_status` — 받아 둔 Cisco OpenH264(remote_openh264_codec.rs). failed 는 마지막 받기의 사유다. */
 export type RemoteOpenh264Status =
-  | { state: "missing"; url: string }
+  | { state: "missing" }
   | { state: "downloading" }
   | { state: "ready"; version: string }
-  | { state: "failed"; reason: string; url: string };
+  | { state: "failed"; reason: string };
 
 /** `remote_host_config_set` — 준 필드만 바꾼다. 켜기 · 릴레이 변경 · 포트 매핑 켜기 · 유휴 끊김을 늘리거나 끄기는 권한을 올리는 변경(§5.7)이라 `BUSY` 로 거절될 수 있다. */
 export interface RemoteHostConfigPatch {
@@ -4490,7 +4504,13 @@ export type RemoteInputEvent =
   /** 뷰어의 Caps Lock · Num Lock 켜짐 — Lock 키가 아닌 키의 keydown 앞에 넣는다(remote-input-capture.ts). 옛 호스트는 버린다. */
   | { t: "lockState"; caps: boolean | null; num: boolean | null };
 
-/** 캡쳐 run 하나의 머리 — 인코더 실행 1회 = run 1개. `avcc` 는 base64. */
+/** 자체 화면 코덱 실행의 디코더를 만드는 것(Rust `RemoteScreenStreamConfig`). `streamHeader` 는 base64. */
+export interface RemoteScreenStreamConfig {
+  codec: string;
+  streamHeader: string;
+}
+
+/** 캡쳐 run 하나의 머리 — 인코더 실행 1회 = run 1개. H.264 실행이면 `avcc`(base64), 자체 화면 코덱 실행이면 `screen`. */
 export interface RemoteVideoStreamHeader {
   runId: number;
   displayId: number;
@@ -4503,7 +4523,8 @@ export interface RemoteVideoStreamHeader {
   boost?: boolean;
   /** 보조 화면(모니터를 새 창으로)의 번호 1..3 — 주 화면이면 없다. */
   view?: number;
-  avcc: string;
+  avcc?: string;
+  screen?: RemoteScreenStreamConfig;
 }
 
 export type RemoteViewerDisconnectReason =
@@ -4614,6 +4635,8 @@ export interface RemoteViewerTab {
   hostName: string;
   /** 메인 창이 고른 요청 권한. 허락된 권한은 `RemoteViewerLinkState` 의 connected 에 온다. */
   want: RemotePermission;
+  /** 이 탭의 [동영상 모드] — 마지막으로 remoteViewerVideoMode 에 넘긴 값. 탭을 새 창으로 옮겨도 이어지게 Rust 가 들고 있다. */
+  videoMode: boolean;
 }
 
 /** `remote_viewer_window_attach` 의 Channel 로 오는 알림(Rust `RemoteViewerWindowEvent`). */

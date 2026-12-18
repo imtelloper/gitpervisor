@@ -1,0 +1,454 @@
+//! 자체 화면 코덱 gsc1 — 뷰어가 가진 화면과 지금 화면의 차이만 보낸다. 설계 · 비트열 명세 · 지킬 규칙은 DOCS/remote-screen-codec-design.md.
+//!
+//! 이 파일은 바깥이 쓰는 겉면이다: 크기 맞추기(8의 배수로 채움), BGRA 입력, 스트림 머리, 세로 기둥(`screen_columns`), 바뀐 사각형.
+//! 압축은 `difference` 가 기둥마다 한다.
+//! 디코더는 어떤 바이트를 받아도 패닉하지 않고 `Err` 로 답한다 — 인코더와 어긋났으면 부른 쪽이 초기화 장(reset)을 청한다.
+
+mod binary_range_coder;
+mod difference;
+mod encoder_threads;
+mod exact_layer;
+mod initial_probability_table;
+mod reconstruction_hash;
+mod rects;
+mod screen_columns;
+mod structure_hash;
+mod structure_layer;
+mod structure_search;
+mod transform_coefficients;
+mod transform_kernels;
+mod transform_layer;
+mod transform_search;
+#[cfg(target_arch = "wasm32")]
+mod wasm_abi;
+
+pub use rects::ScreenRect;
+
+use encoder_threads::EncoderThreads;
+use std::sync::Mutex;
+
+#[doc(hidden)]
+pub use difference::ScreenEncoderStages;
+
+/// 마지막으로 부호화한 장의 단계별 시간 · 층별 바이트 — 측정 도구와 앱 로그용. 기둥이 여럿이면 시간은 기둥 가운데 가장 긴 것(동시에 돈다),
+/// 바이트는 합이다.
+#[doc(hidden)]
+pub fn screen_encoder_last_stages(encoder: &ScreenEncoder) -> ScreenEncoderStages {
+    let mut total = ScreenEncoderStages::default();
+    for stages in encoder.columns.iter().map(|column| column.codec.last_stages()) {
+        total.milliseconds.iter_mut().zip(stages.milliseconds).for_each(|(sum, ms)| *sum = sum.max(ms));
+        total.section_bytes.iter_mut().zip(stages.section_bytes).for_each(|(sum, bytes)| *sum += bytes);
+    }
+    total
+}
+
+/// `Hello.screenCodecs` · 영상 스트림 머리에 실리는 이름. 비트열이 바뀌면 이름을 올린다(gsc2 …) — 옛 이름의 뜻은 바꾸지 않는다.
+pub const SCREEN_CODEC_NAME: &str = "gsc1";
+/// 한 변의 상한(화소).
+pub const SCREEN_EDGE_MAX: u32 = 8192;
+/// 화질 눈금 — 작을수록 좋다. 글자 · 단색은 어느 눈금에서도 대개 무손실이고, 사진 · 영상 조각만 거칠어진다.
+pub const SCREEN_QUALITY_FINEST: u8 = 0;
+pub const SCREEN_QUALITY_COARSEST: u8 = 63;
+
+/// 안쪽 그림은 이 배수로 채운다(오른쪽 · 아래 가장자리 화소를 되풀이).
+const SCREEN_BLOCK: usize = 8;
+const STREAM_HEADER_MAGIC: &[u8; 4] = b"GSC1";
+const STREAM_HEADER_FIXED_BYTES: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenCodecError {
+    /// 크기가 1 ~ `SCREEN_EDGE_MAX` 밖이거나 입력 버퍼가 크기와 맞지 않는다.
+    BadSize(String),
+    /// 스트림 머리를 읽을 수 없다(다른 코덱 · 잘림 · 모르는 값).
+    BadStreamHeader(String),
+    /// 장을 풀 수 없다. 이 뒤로는 초기화 장이 올 때까지 `NeedsReset` 이다.
+    BadFrame(String),
+    /// 앞 장에서 어긋났다(또는 아직 첫 초기화 장을 못 받았다) — 초기화 장을 청해야 한다.
+    NeedsReset,
+}
+
+impl std::fmt::Display for ScreenCodecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadSize(why) => write!(f, "screen codec: bad size: {why}"),
+            Self::BadStreamHeader(why) => write!(f, "screen codec: bad stream header: {why}"),
+            Self::BadFrame(why) => write!(f, "screen codec: bad frame: {why}"),
+            Self::NeedsReset => f.write_str("screen codec: waiting for a reset frame"),
+        }
+    }
+}
+
+impl std::error::Error for ScreenCodecError {}
+
+/// 스트림 머리에서 누구나 읽어야 하는 것(표시 크기). 나머지 바이트는 코덱의 것이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenStreamSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 스트림 머리의 표시 크기 — 뷰어 net 이 선언한 상한과 견준다(디코더를 만들지 않는다).
+pub fn screen_stream_size(stream_header: &[u8]) -> Result<ScreenStreamSize, ScreenCodecError> {
+    let fixed = stream_header.get(..STREAM_HEADER_FIXED_BYTES).ok_or_else(|| ScreenCodecError::BadStreamHeader(format!("{} bytes is too short", stream_header.len())))?;
+    if &fixed[..4] != STREAM_HEADER_MAGIC {
+        return Err(ScreenCodecError::BadStreamHeader("not a gsc1 stream".into()));
+    }
+    let (width, height) = (u32::from(u16::from_le_bytes([fixed[4], fixed[5]])), u32::from(u16::from_le_bytes([fixed[6], fixed[7]])));
+    check_screen_edges(width, height).map_err(|_| ScreenCodecError::BadStreamHeader(format!("{width}x{height} is out of range")))?;
+    Ok(ScreenStreamSize { width, height })
+}
+
+fn check_screen_edges(width: u32, height: u32) -> Result<(), ScreenCodecError> {
+    if (1..=SCREEN_EDGE_MAX).contains(&width) && (1..=SCREEN_EDGE_MAX).contains(&height) {
+        return Ok(());
+    }
+    Err(ScreenCodecError::BadSize(format!("{width}x{height}")))
+}
+
+/// 화면 크기만큼의 버퍼를 잡되 못 잡으면 `Err` 로 돌려준다. 디코더는 남이 보낸 크기로 버퍼를 잡는다 — WASM(주소 4GiB)에서 할당 실패는
+/// 패닉도 아닌 즉시 중단이라, 열기 · 초기화 장을 거절로 끝내려면 이 길로만 잡아야 한다.
+pub(crate) fn try_filled_vec<T: Clone>(len: usize, value: T, what: &str) -> Result<Vec<T>, String> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(len).map_err(|_| format!("cannot allocate {what} ({len} x {} bytes)", std::mem::size_of::<T>()))?;
+    buffer.resize(len, value);
+    Ok(buffer)
+}
+
+/// 안쪽 그림은 한 변이 16 이상이다 — 구조층의 창 탐색이 블록 주변 15x15 를 읽는다.
+fn padded(edge: u32) -> usize {
+    (edge as usize).next_multiple_of(SCREEN_BLOCK).max(2 * SCREEN_BLOCK)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodedScreenFrame {
+    /// 뷰어가 가진 화면과 같다 — 보낼 바이트가 없다.
+    Unchanged,
+    /// 앞 장 위에 얹는 차이.
+    Difference,
+    /// 혼자 풀리는 장(초기화).
+    Reset,
+}
+
+/// 부호기가 이 크기에 고르는 기둥 수(`screen_columns`) — 캡쳐 자식이 스레드 수를 정할 때 본다.
+pub fn screen_codec_columns(width: u32, height: u32) -> usize {
+    screen_columns::screen_column_count(padded(width), padded(height))
+}
+
+/// 기둥 하나의 부호기 — 채운 화면의 [left, left + width) 세로 띠를 혼자 부호화한다.
+struct EncoderColumn {
+    left: usize,
+    width: usize,
+    /// 기둥 폭 x 채운 높이의 0x00RRGGBB.
+    picture: Vec<u32>,
+    codec: difference::DifferenceEncoder,
+    frame: Vec<u8>,
+}
+
+impl EncoderColumn {
+    /// 1080p 한 장이 읽기 8MB · 쓰기 8MB 라 한 스레드로는 1ms 남짓이다 — 기둥의 인코더 스레드들로 줄 묶음씩 나눈다.
+    /// `rows` 아래 줄은 그림에 있던 그대로 둔다. 아래 채움 줄은 마지막 줄까지 받았을 때만 다시 채운다.
+    fn store_bgra(&mut self, bgra: &[u8], size: ScreenStreamSize, rows: usize) {
+        let (width, height) = (size.width as usize, size.height as usize);
+        let (left, stride) = (self.left, self.width);
+        let visible = (left + stride).min(width) - left;
+        let padded_height = self.picture.len() / stride;
+        let row_groups: Vec<Mutex<&mut [u32]>> = self.picture[..rows * stride].chunks_mut(BGRA_ROWS_PER_JOB * stride).map(Mutex::new).collect();
+        self.codec.threads().run(row_groups.len(), &|group| {
+            let mut rows = row_groups[group].lock().unwrap_or_else(|e| e.into_inner());
+            let first_row = group * BGRA_ROWS_PER_JOB;
+            for (offset, target) in rows.chunks_exact_mut(stride).enumerate() {
+                let start = ((first_row + offset) * width + left) * 4;
+                store_bgra_row(target, &bgra[start..start + visible * 4], visible);
+            }
+        });
+        if rows < height {
+            return;
+        }
+        for row in height..padded_height {
+            self.picture.copy_within((height - 1) * stride..height * stride, row * stride);
+        }
+    }
+}
+
+pub struct ScreenEncoder {
+    size: ScreenStreamSize,
+    columns: Vec<EncoderColumn>,
+    /// 기둥들을 동시에 돌리는 풀(기둥 수만큼). 기둥마다 제 풀이 따로 있어 그 안에서 기둥의 `run` 을 불러도 된다.
+    column_threads: EncoderThreads,
+    has_picture: bool,
+}
+
+impl ScreenEncoder {
+    /// `threads` = 한 장을 나눠 부호화할 스레드 수의 상한(1 이상).
+    pub fn new(width: u32, height: u32, threads: usize) -> Result<Self, ScreenCodecError> {
+        Self::new_with_columns(width, height, threads, screen_codec_columns(width, height))
+    }
+
+    /// 기둥 수를 정해 연다 — 측정 도구 · 시험용. 앱은 `new` 가 크기로 고른 수를 쓴다.
+    #[doc(hidden)]
+    pub fn new_with_columns(width: u32, height: u32, threads: usize, columns: usize) -> Result<Self, ScreenCodecError> {
+        check_screen_edges(width, height)?;
+        let (padded_width, padded_height) = (padded(width), padded(height));
+        let edges = screen_columns::screen_column_edges(padded_width, columns).ok_or_else(|| ScreenCodecError::BadSize(format!("{width}x{height} in {columns} columns")))?;
+        let (threads, column_count) = (threads.max(1), columns);
+        let columns: Vec<EncoderColumn> = edges
+            .windows(2)
+            .enumerate()
+            .map(|(index, pair)| {
+                let column_width = pair[1] - pair[0];
+                EncoderColumn {
+                    left: pair[0],
+                    width: column_width,
+                    picture: vec![0; column_width * padded_height],
+                    codec: difference::DifferenceEncoder::new(column_width, padded_height, screen_columns::screen_column_threads(threads, column_count, index)),
+                    frame: Vec::new(),
+                }
+            })
+            .collect();
+        // 기둥이 스레드보다 많으면 기둥들도 그 수만큼만 동시에 돈다 — 코어를 넘겨 띄우면 기다림이 코어를 다툰다(`screen_column_threads`)
+        Ok(Self { size: ScreenStreamSize { width, height }, column_threads: EncoderThreads::new(column_count.min(threads)), columns, has_picture: false })
+    }
+
+    /// 디코더를 만드는 데 필요한 것 전부. 이 인코더가 사는 동안 바뀌지 않는다.
+    pub fn stream_header(&self) -> Vec<u8> {
+        let mut header = STREAM_HEADER_MAGIC.to_vec();
+        header.extend((self.size.width as u16).to_le_bytes());
+        header.extend((self.size.height as u16).to_le_bytes());
+        header.push(self.columns.len() as u8);
+        header.extend(self.columns[0].codec.parameters());
+        header
+    }
+
+    /// 다음에 부호화하는 장부터 이 눈금을 쓴다(`SCREEN_QUALITY_FINEST` ~ `SCREEN_QUALITY_COARSEST`, 넘으면 자른다).
+    pub fn set_quality(&mut self, quality: u8) {
+        self.columns.iter_mut().for_each(|column| column.codec.set_quality(quality.min(SCREEN_QUALITY_COARSEST)));
+    }
+
+    /// 다음 장은 초기화 장이다 — 뷰어가 어긋났거나 새로 왔다. 초기화는 모든 기둥이 함께다.
+    pub fn request_reset(&mut self) {
+        self.columns.iter_mut().for_each(|column| column.codec.request_reset());
+    }
+
+    /// `bgra` = 표시 크기의 BGRA 한 장(행 간격 = 폭 × 4). `out` 은 비우고 쓴다.
+    pub fn encode_bgra(&mut self, bgra: &[u8], out: &mut Vec<u8>) -> Result<EncodedScreenFrame, ScreenCodecError> {
+        self.encode_bgra_rows(bgra, self.size.height, out)
+    }
+
+    /// 위쪽 `rows` 줄만 받아 부호화한다(`bgra` = 그 줄들, 행 간격 = 폭 × 4). 아래 줄은 그림 버퍼에 있던 그대로 — 처음엔 0(검정)이다.
+    /// 실행의 첫 화면을 가로 띠로 나눠 내면(첫 장은 위쪽만 채운 초기화 장, 다음은 채운 줄을 늘린 차이 장) 인코드 · 전송 · 디코드가 겹쳐
+    /// 위쪽이 먼저 보인다. 비트열은 보통 장 그대로다.
+    pub fn encode_bgra_rows(&mut self, bgra: &[u8], rows: u32, out: &mut Vec<u8>) -> Result<EncodedScreenFrame, ScreenCodecError> {
+        let (width, height) = (self.size.width as usize, self.size.height as usize);
+        if !(1..=self.size.height).contains(&rows) || bgra.len() != width * rows as usize * 4 {
+            return Err(ScreenCodecError::BadSize(format!("{} bytes of BGRA for {rows} of {width}x{height}", bgra.len())));
+        }
+        self.has_picture = true;
+        Ok(self.encode_columns(Some((bgra, rows as usize)), out))
+    }
+
+    /// 마지막으로 받은 그림을 초기화 장으로 다시 낸다(화면이 멈춰 새 그림이 없을 때의 초기화). 받은 그림이 없으면 `Unchanged`.
+    pub fn encode_last_picture_as_reset(&mut self, out: &mut Vec<u8>) -> EncodedScreenFrame {
+        out.clear();
+        if !self.has_picture {
+            return EncodedScreenFrame::Unchanged;
+        }
+        self.request_reset();
+        self.encode_columns(None, out)
+    }
+
+    /// 기둥들을 동시에 부호화해 한 장으로 잇는다. `bgra` 가 없으면 기둥마다 들고 있는 그림을 다시 쓴다.
+    fn encode_columns(&mut self, bgra: Option<(&[u8], usize)>, out: &mut Vec<u8>) -> EncodedScreenFrame {
+        let size = self.size;
+        let cells: Vec<Mutex<(&mut EncoderColumn, EncodedScreenFrame)>> = self.columns.iter_mut().map(|column| Mutex::new((column, EncodedScreenFrame::Unchanged))).collect();
+        self.column_threads.run(cells.len(), &|index| {
+            let mut cell = cells[index].lock().unwrap_or_else(|e| e.into_inner());
+            let (column, kind) = &mut *cell;
+            if let Some((bgra, rows)) = bgra {
+                column.store_bgra(bgra, size, rows);
+            }
+            *kind = column.codec.encode(&column.picture, &mut column.frame);
+        });
+        let kinds: Vec<EncodedScreenFrame> = cells.into_iter().map(|cell| cell.into_inner().unwrap_or_else(|e| e.into_inner()).1).collect();
+        out.clear();
+        if kinds.iter().all(|&kind| kind == EncodedScreenFrame::Unchanged) {
+            return EncodedScreenFrame::Unchanged;
+        }
+        // 바뀌지 않은 기둥의 `frame` 은 부호기가 비워 두었다 — 길이 0 으로 나간다
+        let parts: Vec<&[u8]> = self.columns.iter().map(|column| column.frame.as_slice()).collect();
+        screen_columns::join_column_frames(&parts, out);
+        if kinds.contains(&EncodedScreenFrame::Reset) {
+            EncodedScreenFrame::Reset
+        } else {
+            EncodedScreenFrame::Difference
+        }
+    }
+
+    /// 부호기의 복원 화면(표시 크기 0x00RRGGBB) — 복호기의 `picture` 와 견준다.
+    #[cfg(test)]
+    pub(crate) fn reconstructed_picture(&self) -> Vec<u32> {
+        let (width, height) = (self.size.width as usize, self.size.height as usize);
+        let mut out = vec![0; width * height];
+        for column in &self.columns {
+            copy_column_rows(&mut out, width, height, column.left, column.width, column.codec.canvas());
+        }
+        out
+    }
+}
+
+/// BGRA 를 옮길 때 일 하나가 맡는 줄 수(1080p 에서 68개 — 스레드 여덟이 고르게 나눈다).
+const BGRA_ROWS_PER_JOB: usize = 16;
+
+/// BGRA 한 줄 → 0x00RRGGBB, 오른쪽 채움은 마지막 화소를 되풀이. 바이트 넷을 그대로 읽고 알파만 지워 컴파일러가 벡터로 묶는다.
+fn store_bgra_row(target: &mut [u32], source: &[u8], width: usize) {
+    for (pixel, bgra) in target[..width].iter_mut().zip(source.chunks_exact(4)) {
+        *pixel = u32::from_le_bytes([bgra[0], bgra[1], bgra[2], bgra[3]]) & 0x00FF_FFFF;
+    }
+    let edge = target[width - 1];
+    target[width..].fill(edge);
+}
+
+/// 기둥 캔버스(폭 `column_width`)의 표시 영역을 화면 크기 그림 `out` 의 제자리에 옮긴다. 캔버스가 없으면(할당 실패) 그대로 둔다.
+fn copy_column_rows(out: &mut [u32], width: usize, height: usize, left: usize, column_width: usize, canvas: &[u32]) {
+    let visible = (left + column_width).min(width) - left;
+    if canvas.len() < height * column_width {
+        return;
+    }
+    for (target, source) in out.chunks_exact_mut(width).zip(canvas.chunks_exact(column_width)) {
+        target[left..left + visible].copy_from_slice(&source[..visible]);
+    }
+}
+
+/// 기둥 하나의 복호기.
+struct DecoderColumn {
+    /// 장 안에서 몇 번째 기둥인가
+    index: usize,
+    left: usize,
+    width: usize,
+    codec: difference::DifferenceDecoder,
+}
+
+pub struct ScreenDecoder {
+    size: ScreenStreamSize,
+    column_count: usize,
+    /// 맡은 기둥들 — 전부이거나(`new`) 하나다(`for_column`).
+    columns: Vec<DecoderColumn>,
+    rects: Vec<ScreenRect>,
+    /// `rects` 마다 그 사각형을 낸 기둥(`columns` 안 번호)
+    rect_columns: Vec<usize>,
+    column_rects: Vec<ScreenRect>,
+    needs_reset: bool,
+}
+
+impl ScreenDecoder {
+    /// 모든 기둥을 차례로 푸는 복호기(시험 · 측정 · 네이티브용).
+    pub fn new(stream_header: &[u8]) -> Result<Self, ScreenCodecError> {
+        Self::open(stream_header, None)
+    }
+
+    /// 기둥 `column` 하나만 맡는 복호기 — 뷰어는 기둥마다 Worker 하나로 이것을 연다. 장은 통째로 받고 제 구간만 푼다(부른 쪽이 장의
+    /// 모양을 몰라도 되게). 사각형은 화면 좌표다.
+    pub fn for_column(stream_header: &[u8], column: usize) -> Result<Self, ScreenCodecError> {
+        Self::open(stream_header, Some(column))
+    }
+
+    fn open(stream_header: &[u8], only: Option<usize>) -> Result<Self, ScreenCodecError> {
+        let size = screen_stream_size(stream_header)?;
+        let (&column_count, codec_parameters) =
+            stream_header[STREAM_HEADER_FIXED_BYTES..].split_first().ok_or_else(|| ScreenCodecError::BadStreamHeader("missing the column count".into()))?;
+        let column_count = usize::from(column_count);
+        let (padded_width, padded_height) = (padded(size.width), padded(size.height));
+        let edges = screen_columns::screen_column_edges(padded_width, column_count)
+            .ok_or_else(|| ScreenCodecError::BadStreamHeader(format!("{}x{} cannot be cut into {column_count} columns", size.width, size.height)))?;
+        if let Some(column) = only.filter(|&column| column >= column_count) {
+            return Err(ScreenCodecError::BadStreamHeader(format!("column {column} of {column_count}")));
+        }
+        let mut columns = Vec::new();
+        for (index, pair) in edges.windows(2).enumerate().filter(|(index, _)| only.is_none_or(|column| column == *index)) {
+            let width = pair[1] - pair[0];
+            columns.push(DecoderColumn { index, left: pair[0], width, codec: difference::DifferenceDecoder::new(width, padded_height, codec_parameters)? });
+        }
+        Ok(Self { size, column_count, columns, rects: Vec::new(), rect_columns: Vec::new(), column_rects: Vec::new(), needs_reset: true })
+    }
+
+    pub fn size(&self) -> ScreenStreamSize {
+        self.size
+    }
+
+    /// 성공하면 `changed_rects()` 가 바뀐 자리(맡은 기둥 안)다. 실패하면 화면은 쓸 수 없고 초기화 장을 청해야 한다 — 기둥 하나라도
+    /// 못 풀면 장 전체가 실패다.
+    pub fn decode(&mut self, frame: &[u8]) -> Result<(), ScreenCodecError> {
+        self.rects.clear();
+        self.rect_columns.clear();
+        let (parts, reset) = match screen_columns::split_column_frame(frame, self.column_count) {
+            Ok(split) => split,
+            Err(_) if self.needs_reset => return Err(ScreenCodecError::NeedsReset),
+            Err(why) => {
+                self.needs_reset = true;
+                return Err(ScreenCodecError::BadFrame(why));
+            }
+        };
+        if self.needs_reset && !reset {
+            return Err(ScreenCodecError::NeedsReset);
+        }
+        let Self { size, columns, rects, rect_columns, column_rects, .. } = self;
+        for (position, column) in columns.iter_mut().enumerate() {
+            let part = parts[column.index];
+            if part.is_empty() {
+                continue;
+            }
+            match column.codec.decode(part) {
+                Ok(changed) => {
+                    let visible = ScreenStreamSize { width: ((column.left + column.width).min(size.width as usize) - column.left) as u32, height: size.height };
+                    rects::merge_changed_blocks(changed, SCREEN_BLOCK, column.width / SCREEN_BLOCK, visible, column_rects);
+                    rects.extend(column_rects.iter().map(|rect| ScreenRect { x: rect.x + column.left as u32, ..*rect }));
+                    rect_columns.resize(rects.len(), position);
+                }
+                Err(why) => {
+                    rects.clear();
+                    rect_columns.clear();
+                    self.needs_reset = true;
+                    return Err(ScreenCodecError::BadFrame(why));
+                }
+            }
+        }
+        self.needs_reset = false;
+        Ok(())
+    }
+
+    /// 마지막 `decode` 가 바꾼 자리 — 표시 크기 안으로 자른, 서로 겹치지 않는 사각형(화면 좌표).
+    pub fn changed_rects(&self) -> &[ScreenRect] {
+        &self.rects
+    }
+
+    /// `changed_rects()` 의 화소를 차례로 이어 붙인 RGBA(행 사이 빈틈 없음) — 뷰어가 텍스처에 올리는 모양 그대로다. `out` 은 비우고 쓴다.
+    pub fn changed_rects_rgba(&self, out: &mut Vec<u8>) {
+        out.clear();
+        for (rect, &position) in self.rects.iter().zip(&self.rect_columns) {
+            let column = &self.columns[position];
+            let canvas = column.codec.canvas();
+            let x = rect.x as usize - column.left;
+            for row in rect.y as usize..(rect.y + rect.height) as usize {
+                let start = row * column.width + x;
+                // 0x00RRGGBB → 메모리 순서 R G B A
+                out.extend(canvas[start..start + rect.width as usize].iter().flat_map(|&pixel| (pixel.swap_bytes() >> 8 | 0xFF00_0000).to_le_bytes()));
+            }
+        }
+    }
+
+    /// 지금 화면 전체(표시 크기, 0x00RRGGBB, 행 간격 = 폭)를 베낀다 — 시험 · 도구용. 맡지 않은 기둥 자리는 0 이다.
+    pub fn picture(&self) -> Vec<u32> {
+        let (width, height) = (self.size.width as usize, self.size.height as usize);
+        let mut out = vec![0; width * height];
+        for column in &self.columns {
+            copy_column_rows(&mut out, width, height, column.left, column.width, column.codec.canvas());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod bitstream_fixed_vectors;
+#[cfg(test)]
+mod decoder_fuzzing;
+#[cfg(test)]
+mod tests;

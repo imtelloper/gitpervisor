@@ -36,6 +36,7 @@ import {
   type RemoteViewerScale,
 } from "../../lib/remote-video-decoder";
 import { planRemoteViewerHandoverReconnect, type RemoteViewerHandoverReconnectPlan } from "../../lib/remote-viewer-handover-reconnect";
+import { remoteScreenCodecAvailable } from "../../lib/screen-codec-client";
 import { planRemoteViewerReconnect, type RemoteViewerReconnectPlan } from "../../lib/remote-viewer-reconnect";
 import {
   applyRemoteViewerLinkMessage,
@@ -49,6 +50,7 @@ import {
   type RemoteViewerSessionView,
 } from "../../lib/remote-viewer-session";
 import { remoteViewerTabPaused } from "../../lib/remote-viewer-tabs";
+import { RemoteViewerVideoModeSync } from "../../lib/remote-viewer-video-mode";
 import { enqueueRemoteViewerCommand, warnRemoteViewerHotPathFailure } from "./remote-viewer-commands";
 import { RemoteViewerSessionControls, type RemoteViewerSnapshotResult, type RemoteViewerTabSummary } from "./RemoteViewerToolbar";
 
@@ -98,6 +100,19 @@ export function RemoteViewerSession({
   const [windowHidden, setWindowHidden] = useState(() => document.visibilityState === "hidden");
   // 화면 배율 — 이 탭이 사는 동안만(저장하지 않는다). 다시 접속해도 그대로다.
   const [scale, setScale] = useState<RemoteViewerScale>("fit");
+  // [동영상 모드] — 켜면 호스트가 H.264 로 보낸다. 이 탭이 사는 동안만(저장하지 않는다) · 다시 접속해도 · 새 창으로 옮겨도 그대로다(Rust 가
+  // 탭과 함께 들고 있다가 새 창에 준다). 접속 effect 는 ref 로 읽는다.
+  const [videoMode, setVideoMode] = useState(tab.videoMode);
+  const videoModeRef = useRef(videoMode);
+  useEffect(() => {
+    videoModeRef.current = videoMode;
+  });
+  // 이 창이 H.264 를 푸는가(접속 전에 잰다) — 못 풀면 동영상 모드를 내놓지 않는다. 모르면(재기 전) null.
+  const [h264Supported, setH264Supported] = useState<boolean | null>(null);
+  const h264SupportedRef = useRef(h264Supported);
+  useEffect(() => {
+    h264SupportedRef.current = h264Supported;
+  });
   const [snapshotResult, setSnapshotResult] = useState<RemoteViewerSnapshotResult | null>(null);
   // 내 커서 모양 — 이 창의 웹 저장소에서 읽는다(창을 닫으면 사라진다, remote-viewer-cursor.ts). 제어 세션에서만 canvas 에 건다.
   const [cursorShape, setCursorShape] = useState<RemoteViewerCursorShape>(loadRemoteViewerCursorShape);
@@ -138,6 +153,17 @@ export function RemoteViewerSession({
   useEffect(() => {
     linkPhaseRef.current = link.phase;
   });
+
+  // 동영상 모드는 접속해 있고 H.264 를 푸는지 안 뒤에만 보낸다 — 못 풀면 늘 꺼짐이다
+  const videoModeSyncRef = useRef<RemoteViewerVideoModeSync | null>(null);
+  useEffect(() => {
+    const sync = new RemoteViewerVideoModeSync(
+      (on) => enqueueRemoteViewerCommand("video_mode", () => ipc.remoteViewerVideoMode(sessionId, on)),
+      () => (linkPhaseRef.current === "connected" && h264SupportedRef.current !== null ? h264SupportedRef.current && videoModeRef.current : null),
+    );
+    videoModeSyncRef.current = sync;
+    return () => sync.dispose();
+  }, [sessionId]);
 
   useEffect(() => {
     const onVisibility = () => setWindowHidden(document.visibilityState === "hidden");
@@ -256,6 +282,8 @@ export function RemoteViewerSession({
     // 이 시도가 아직 살아 있는 접속인가. 끊겼거나 다음 시도로 넘어가면 false — 그 뒤에 온 Channel 메시지는 버린다.
     let live = true;
     let recoveryAtMs: number[] = [];
+    // 이 시도에서 잰 "H.264 를 푸는가" — 화면 코덱이 포기했을 때 내려갈 곳이 있는지 본다(접속 전 probe 가 채운다).
+    let h264 = false;
     setView(REMOTE_VIEWER_SESSION_START);
     setVideoStats(null);
     setUserPaused(false);
@@ -347,6 +375,24 @@ export function RemoteViewerSession({
               .catch((e: unknown) => warnRemoteViewerHotPathFailure("video_stats", e));
           }
         },
+        onScreenRequest: (runId, drawn, upTo, viewerMs) => {
+          ipc
+            .remoteViewerScreenRequest(sessionId, runId, drawn, upTo, viewerMs)
+            .catch((e: unknown) => warnRemoteViewerHotPathFailure("screen_request", e));
+        },
+        onScreenReset: (runId) => {
+          void enqueueRemoteViewerCommand("screen_reset", () => ipc.remoteViewerScreenReset(sessionId, runId));
+        },
+        onScreenCodecGaveUp: (why) => {
+          console.warn(`[remote-viewer] session #${sessionId}: the screen codec gave up, falling back to video mode: ${why}`);
+          if (!h264) {
+            endSession({ kind: "decoderFailed" }, true);
+            return;
+          }
+          setVideoMode(true);
+          videoModeRef.current = true;
+          videoModeSyncRef.current?.sync();
+        },
         onFatal: (reason, detail) => {
           console.warn(`[remote-viewer] session #${sessionId}: video cannot continue (${reason}): ${detail}`);
           endSession(
@@ -364,7 +410,7 @@ export function RemoteViewerSession({
       const parsed = parseRemoteViewerLinkMessage(new Uint8Array(raw));
       if (parsed.kind === "video") {
         // 새 창으로 옮겨 온 직후에는 옛 run 의 프레임이 머리보다 먼저 올 수 있다 — 디코더가 버리고 바이트만 돌려준다
-        decoder.submitVideoFrame(parsed.keyframe, parsed.tsMs, parsed.avcc, raw.byteLength);
+        decoder.submitVideoFrame(parsed.keyframe, parsed.tsMs, parsed.payload, raw.byteLength);
         return;
       }
       // 영상 프레임만 디코드를 기다린다 — 나머지는 지금 받은 것으로 끝났다고 센다(종류 바이트까지, Rust 가 센 것과 같은 단위).
@@ -399,18 +445,23 @@ export function RemoteViewerSession({
       setView((v) => applyRemoteViewerLinkMessage(v, message));
     };
 
+    // H.264 디코더가 없는 PC(Windows N 등)도 화면 코덱을 풀 수 있으면 접속한다 — 그때는 동영상 모드만 못 쓴다.
     void probeRemoteVideoDecoder().then((unsupported) => {
       if (!live) return;
-      if (unsupported !== null) {
-        endSession({ kind: "decoderUnsupported", detail: unsupported }, false);
+      const screenCodec = remoteScreenCodecAvailable();
+      h264 = unsupported === null;
+      setH264Supported(h264);
+      if (!h264 && !screenCodec) {
+        endSession({ kind: "decoderUnsupported", detail: unsupported ?? "" }, false);
         return;
       }
       // 인계 묶음의 시도만 짧은 다이얼로 건다 — 첫 접속 · [다시 접속] · 바로 접속 재접속은 느린 중계를 위해 기한 20초를 그대로 쓴다
       const handover = reconnectSeriesRef.current?.handover === true;
       const videoCursor = remoteViewerWantsVideoCursor(cursorShapeRef.current);
-      enqueueRemoteViewerCommand("connect", () => ipc.remoteViewerConnect(sessionId, onLinkMessage, handover, videoCursor)).catch((e: unknown) =>
-        endSession({ kind: "commandFailed", message: errorMessage(e) }, false),
-      );
+      const videoMode = h264 && videoModeRef.current;
+      enqueueRemoteViewerCommand("connect", () =>
+        ipc.remoteViewerConnect(sessionId, onLinkMessage, handover, videoCursor, screenCodec, videoMode),
+      ).catch((e: unknown) => endSession({ kind: "commandFailed", message: errorMessage(e) }, false));
     });
 
     // 정리에서 끊지 않는다 — 이 컴포넌트가 내려가는 것은 탭 닫기(닫기 커맨드가 끊는다) · 새 창으로 옮기기(접속이 살아 옮겨 가야 한다) ·
@@ -441,6 +492,28 @@ export function RemoteViewerSession({
   useEffect(() => {
     decoderRef.current?.setViewScale(scale);
   }, [scale, attempt, sessionId]);
+
+  // gsc 의 요청 창은 왕복 시간으로 정한다 — 앱 수준 왕복(Ping)이 있으면 그것, 없으면 경로의 RTT.
+  const rttMs = view.linkHealth?.rttMs ?? view.path?.rttMs ?? null;
+  useEffect(() => {
+    decoderRef.current?.setRttMs(rttMs);
+  }, [rttMs, attempt, sessionId]);
+
+  // 접속이 서면 동영상 모드를 한 번 더 맞춘다 — 새 창으로 옮겨 온 탭은 Hello 를 다시 보내지 않는다(살아 있는 세션에 갈아 탄다). 토글은
+  // 옮기기 전 값(tab.videoMode)이라 같은 값이 가고, 호스트는 아무것도 하지 않는다.
+  useEffect(() => {
+    if (!connected || h264Supported === null) return;
+    videoModeSyncRef.current?.sync();
+  }, [connected, attempt, sessionId, h264Supported]);
+
+  const toggleVideoMode = () => {
+    const on = !videoMode;
+    setVideoMode(on);
+    videoModeRef.current = on;
+    // 실패로 내려왔던 탭도 사용자가 끄면 화면 코덱을 처음부터 다시 쓴다.
+    if (!on) decoderRef.current?.retryScreenCodec();
+    videoModeSyncRef.current?.sync();
+  };
 
   useEffect(() => {
     if (snapshotResult === null) return;
@@ -556,6 +629,8 @@ export function RemoteViewerSession({
             videoStats={connected ? videoStats : null}
             userPaused={userPaused}
             onTogglePause={() => setUserPaused((p) => !p)}
+            videoMode={connected && h264Supported === true ? { on: videoMode, onToggle: toggleVideoMode } : undefined}
+            onScreenRefresh={connected && videoStats?.codec === "gsc1" ? () => decoderRef.current?.requestScreenRefresh() : undefined}
             onSecureAttention={
               controlActive && link.hostOs === "windows"
                 ? () =>
@@ -706,6 +781,8 @@ export function RemoteViewerSession({
           <canvas
             ref={canvasRef}
             data-gpv="remote-viewer-canvas"
+            // 마지막으로 그린 장의 코덱(1초 묶음 측정) — e2e 가 훅 없이 "gsc1 로 그려졌다"를 읽는다.
+            data-codec={videoStats?.codec ?? ""}
             tabIndex={0}
             className={`h-full w-full object-contain outline-none ${connected ? "" : "invisible"}`}
           />

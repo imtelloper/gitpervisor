@@ -278,6 +278,9 @@ export async function run({ cdp: main, report: r, fix, port }) {
   // canvas 크기는 영상 크기(1280×720)가 아닐 수 있다 — WebGL 화가(맥 · Windows)는 canvas 를 창의 장치 화소에 맞춘다. 비율만 본다.
   const showsTestPattern = (s) => !!s && s.w > 0 && s.h > 0 && Math.abs(s.w / s.h - 1280 / 720) < 0.02 && s.colors >= 12 && s.saturated >= 200;
   const waitForPicture = () => poll(() => viewer.eval(SAMPLE_CANVAS).catch(() => null), showsTestPattern, 80, 250);
+  /** 마지막으로 그린 장의 코덱("gsc1" · "H.264") — 아직 못 그렸으면 "". */
+  const canvasCodec = () => dom(viewer, '[data-gpv="remote-viewer-canvas"]').then((d) => d?.data.codec ?? null);
+  const ariaPressed = (sel) => viewer.eval(`document.querySelector(${J(sel)})?.getAttribute("aria-pressed") ?? null`).catch(() => null);
   const pictureDetail = (s) => (s ? `${s.w}×${s.h} · 색 ${s.colors}가지 · 채도 높은 점 ${s.saturated}/5184` : "canvas 를 읽지 못함");
   /** 그 뒤로도 **계속** 그려지는가 — 간격을 두고 세 번 읽어 전부 달라야 한다(시험 무늬는 매 프레임 움직인다). */
   const pictureKeepsMoving = async () => {
@@ -729,6 +732,14 @@ export async function run({ cdp: main, report: r, fix, port }) {
     );
     const moving1 = await pictureKeepsMoving();
     r.check(`${prod ? "(prod) " : ""}그 뒤로도 프레임이 계속 그려진다(1.2초 간격 세 번이 전부 다르다 — 첫 장에서 멎으면 같다)`, moving1.ok, J(moving1.hashes));
+    // 새 앱끼리는 자체 화면 코덱(gsc1)이 기본이다 — 장은 같은 출처 Worker 의 WASM 이 푼다. prod 는 릴리스 CSP 아래에서 그것이 되는지다
+    // (메인 스레드 WASM 은 아래 대조처럼 거절된다). data-codec 은 마지막으로 **그린** 장의 코덱이다(1초 묶음 측정).
+    const codec1 = await poll(canvasCodec, (c) => c === "gsc1", 40, 250);
+    r.check(
+      `${prod ? "(prod · CSP 아래) " : ""}위 화면은 자체 화면 코덱(gsc1)으로 그려졌다 — Worker 의 WASM 이 장을 풀었다(canvas data-codec)`,
+      codec1 === "gsc1",
+      `data-codec=${J(codec1)}`,
+    );
     await shot(viewer, prod ? "04-viewer-test-pattern-prod.png" : "04-viewer-test-pattern.png");
     if (prod) {
       // 빈 모듈(매직+버전 8바이트) 컴파일 — CSP 가 막으면 CompileError. 72 와 같은 대조다.
@@ -980,6 +991,38 @@ export async function run({ cdp: main, report: r, fix, port }) {
       statsBefore === false && statsOpened === true && statsClosed === false,
       `처음=${statsBefore} · 누른 뒤=${statsOpened} · 다시 누른 뒤=${statsClosed}`,
     );
+
+    // [새로 고침]은 gsc1 일 때만 있다 — 누르면 초기화 장을 받고 영상은 그대로 이어진다.
+    const refreshShown = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !!v, 20, 250);
+    const refreshClicked = await click(viewer, '[data-gpv="remote-viewer-screen-refresh"]');
+    const afterRefresh = await pictureKeepsMoving();
+    r.check(
+      "gsc1 세션: 툴바 [새로 고침]이 있고, 누른 뒤에도 영상이 gsc1 로 이어진다",
+      !!refreshShown && refreshClicked && afterRefresh.ok && (await canvasCodec()) === "gsc1",
+      `버튼=${!!refreshShown} · 눌림=${refreshClicked} · ${J(afterRefresh.hashes)} · data-codec=${J(await canvasCodec())}`,
+    );
+    // [동영상 모드] — 켜면 같은 세션이 H.264 로 바뀌고(호스트가 캡쳐를 다시 띄운다), 끄면 gsc1 로 돌아온다. 접속은 끊기지 않는다.
+    const videoModeSel = '[data-gpv="remote-viewer-video-mode"]';
+    const videoModeOff = await ariaPressed(videoModeSel);
+    const videoModeClicked = await click(viewer, videoModeSel);
+    const codecH264 = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
+    const movingH264 = await pictureKeepsMoving();
+    const refreshInVideoMode = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !v, 20, 250);
+    r.check(
+      "[동영상 모드] 켜기 → 같은 세션이 H.264 로 그려지고 영상이 이어진다 · 버튼이 눌린 상태 · [새로 고침]은 사라진다",
+      videoModeOff === "false" && videoModeClicked && codecH264 === "H.264" && movingH264.ok && (await ariaPressed(videoModeSel)) === "true" && !refreshInVideoMode,
+      `처음 aria-pressed=${videoModeOff} · 눌림=${videoModeClicked} · data-codec=${J(codecH264)} · ${J(movingH264.hashes)} · [새로 고침]=${!!refreshInVideoMode}`,
+    );
+    await click(viewer, videoModeSel);
+    const codecBack = await poll(canvasCodec, (c) => c === "gsc1", 80, 250);
+    const movingBack = await pictureKeepsMoving();
+    r.check(
+      "[동영상 모드] 끄기 → 다시 gsc1 로 그려지고 영상이 이어진다 · 접속은 그대로다",
+      codecBack === "gsc1" && movingBack.ok && (await ariaPressed(videoModeSel)) === "false" && (await viewerState()) === "connected",
+      `data-codec=${J(codecBack)} · ${J(movingBack.hashes)} · ${await viewerState()}`,
+    );
+    // 모드를 바꿀 때마다 캡쳐 자식이 새로 뜬다 — 세션 뒤 정리 판정은 지금 자식으로 한다(앞 자식은 이미 끝났다).
+    sessionPids.capture = capturePids().at(-1);
 
     // 툴바 [한/영] — 키 위치가 아니라 hangulToggle 하나로 간다. 누를 때 포커스를 가져가면 canvas blur 가 키를 떼고 타자가 끊긴다.
     const hangulMouseDownKeepsFocus = await viewer.eval(`(() => { const b = document.querySelector('[data-gpv="remote-viewer-hangul"]'); if (!b) return null;

@@ -232,6 +232,8 @@ pub fn session_end_reason_reported_by_agent(reported: RemoteSessionEndReason) ->
 pub enum CaptureRunItem {
     /// 새 인코더 실행의 avcC — 새 영상 스트림의 머리가 된다.
     RunStarted { avcc: Vec<u8> },
+    /// 자체 화면 코덱 실행이 시작됐다 — 코덱의 스트림 머리.
+    ScreenRunStarted { stream_header: Vec<u8> },
     Frame { keyframe: bool, ts_ms: u32, data: Vec<u8> },
     /// 캡쳐 자식이 끼운 커서 모양(input-1 1단계) — 영상 스트림으로는 가지 않는다(세션이 제어 스트림으로 보낸다).
     CursorShape(FlvCursorShape),
@@ -275,6 +277,10 @@ impl CaptureRunSplitter {
                 Ok(Some(FlvVideoItem::AvcConfig(avcc))) => {
                     run.config_seen = true;
                     items.push(CaptureRunItem::RunStarted { avcc });
+                }
+                Ok(Some(FlvVideoItem::ScreenConfig(stream_header))) => {
+                    run.config_seen = true;
+                    items.push(CaptureRunItem::ScreenRunStarted { stream_header });
                 }
                 // avcC 보다 먼저 온 프레임은 디코더가 풀 수 없다
                 Ok(Some(FlvVideoItem::Frame { keyframe, ts_ms, data })) if run.config_seen => items.push(CaptureRunItem::Frame { keyframe, ts_ms, data }),

@@ -191,8 +191,15 @@ pub enum NetToAgentMessage {
         /// 때만 false 다. true 면 이 필드 전과 JSON 이 같다(없으면 그린다).
         #[serde(default = "capture_cursor_default", skip_serializing_if = "capture_cursor_is_default")]
         cursor: bool,
+        /// 뷰어가 자체 화면 코덱을 풀 수 있고 [동영상 모드]가 아니다 — 첫 후보가 그 코덱이고, 못 띄우면 H.264 후보로 내려간다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        screen_codec: bool,
     },
     CaptureStop,
+    /// 뷰어의 `ScreenRequest`(`wire`) — net 이 지금 실행의 것인지와 `SCREEN_FRAMES_IN_FLIGHT_MAX` 를 본 것. 캡쳐 자식의 stdin 으로 간다.
+    ScreenRequest { drawn: u32, up_to: u32, viewer_ms: u32 },
+    /// 다음 장을 초기화 장으로 — 화면이 멈춰 있어도 낸다.
+    ScreenReset,
     /// net 이 §7.6 검증을 끝낸 것. 도우미는 `wire::retain_injectable_input_events` 로 한 번 더 본다.
     Inject { events: Redacted<Vec<RemoteInputEvent>> },
     ReleaseAll,
@@ -271,6 +278,12 @@ pub enum GuiToViewerNetMessage {
         /// 창의 커서 선택이 "원격 모양"이다(§10-P) — 뷰어 net 이 제어를 청하는 접속에만 `Hello.hide_video_cursor` 로 싣는다.
         #[serde(default)]
         hide_video_cursor: bool,
+        /// 창의 디코더(WASM)가 떴다 — 뷰어 net 이 `Hello.screen_codecs` 에 이 빌드의 코덱 이름을 싣는다.
+        #[serde(default)]
+        screen_codec: bool,
+        /// 이 탭의 [동영상 모드](`Hello.video_mode`).
+        #[serde(default)]
+        video_mode: bool,
     },
     Pin { pin: Redacted<String> },
     Input { events: Redacted<Vec<RemoteInputEvent>> },
@@ -286,6 +299,10 @@ pub enum GuiToViewerNetMessage {
     /// 창이 마지막으로 **그린** 프레임과 그때의 디코드 대기 수(B-4 video-2) — 뷰어 net 의 `VideoAck` 재료. GUI 가 그린 것이 나아갈 때만,
     /// 250ms 에 한 번 보낸다.
     VideoDrawn { run_id: u32, ts_ms: u32, decode_queue: u32 },
+    /// 같은 이름의 와이어 메시지(`wire::ViewerToHostMessage`) 그대로.
+    ScreenRequest { run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32 },
+    ScreenReset { run_id: u32 },
+    VideoMode { on: bool },
     Stop,
     /// 뷰어 창이 포커스를 가진 동안의 로컬 클립보드 텍스트(§7.7) — 보내는 탭 · 때는 GUI 가 정한다.
     ClipboardText { text: Redacted<String> },
@@ -583,29 +600,43 @@ mod tests {
         assert_eq!(&frame[5..], br#"{"type":"SessionStart","label":"desk","permission":"control","unattended":false}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(start));
 
-        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440, boost: false, cursor: true };
+        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440, boost: false, cursor: true, screen_codec: false };
         let frame = encode_local_json_frame(&capture).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":1,"rung":2,"maxWidth":2560,"maxHeight":1440}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(capture));
         // 상자를 싣기 전의 net 이 보낸 모양은 기본 상자로 읽는다(boost 도 없으면 false, cursor 가 없으면 그린다)
         assert_eq!(
             decode_local_json_body::<NetToAgentMessage>(br#"{"type":"CaptureStart","displayId":0,"rung":1}"#),
-            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160, boost: false, cursor: true })
+            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false })
         );
-        let boosted = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: true, cursor: true };
+        let boosted = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: true, cursor: true, screen_codec: false };
         let frame = encode_local_json_frame(&boosted).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"boost":true}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(boosted));
         // 영상에 커서를 그리지 않는 실행(§10-P)만 싣는다
-        let no_cursor = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: false };
+        let no_cursor = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: false, screen_codec: false };
         let frame = encode_local_json_frame(&no_cursor).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"cursor":false}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(no_cursor));
+        // 화면 코덱은 켜진 실행만 싣는다 — 도우미 쪽 요청 · 초기화는 실행 번호 없이 간다(net 이 지금 실행의 것만 넘긴다)
+        let screen_messages = [
+            (
+                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true },
+                &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true}"#[..],
+            ),
+            (NetToAgentMessage::ScreenRequest { drawn: 4, up_to: 7, viewer_ms: 12 }, br#"{"type":"ScreenRequest","drawn":4,"upTo":7,"viewerMs":12}"#),
+            (NetToAgentMessage::ScreenReset, br#"{"type":"ScreenReset"}"#),
+        ];
+        for (message, expected) in screen_messages {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(&frame[5..], expected);
+            assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(message));
+        }
 
         let inject: NetToAgentMessage = decode_local_json_body(br#"{"type":"Inject","events":[{"t":"key","code":"KeyP","down":true}]}"#).unwrap();
         assert!(!format!("{inject:?}").contains("KeyP"));
         let gui_start =
-            GuiToViewerNetMessage::Start { host: "gpv-rh1:AA".into(), want: RemotePermission::View, max_width: 3840, max_height: 2160, viewer_key: Some(Redacted::new("secret-key".into())), handover: false, hide_video_cursor: false };
+            GuiToViewerNetMessage::Start { host: "gpv-rh1:AA".into(), want: RemotePermission::View, max_width: 3840, max_height: 2160, viewer_key: Some(Redacted::new("secret-key".into())), handover: false, hide_video_cursor: false, screen_codec: false, video_mode: false };
         assert!(!format!("{gui_start:?}").contains("secret-key"));
         // 이 필드 전의 앱이 보낸 Start 는 일반 접속이고 영상의 커서를 그대로 둔다
         let old_start: GuiToViewerNetMessage = decode_local_json_body(br#"{"type":"Start","host":"gpv-rh1:AA","want":"view","maxWidth":1,"maxHeight":1}"#).unwrap();
@@ -617,6 +648,20 @@ mod tests {
         let frame = encode_local_json_frame(&toggled).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"VideoCursor","on":true}"#);
         assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(toggled));
+        // `src-tauri/src/remote_viewer_link.rs` 가 화면 코덱 · 동영상 모드를 이 모양으로 보낸다
+        let screen_start: GuiToViewerNetMessage =
+            decode_local_json_body(br#"{"type":"Start","host":"gpv-rh1:AA","want":"view","maxWidth":1,"maxHeight":1,"screenCodec":true,"videoMode":true}"#).unwrap();
+        assert!(matches!(screen_start, GuiToViewerNetMessage::Start { screen_codec: true, video_mode: true, .. }));
+        assert!(matches!(old_start, GuiToViewerNetMessage::Start { screen_codec: false, video_mode: false, .. }));
+        for (message, expected) in [
+            (GuiToViewerNetMessage::ScreenRequest { run_id: 2, drawn: 1, up_to: 3, viewer_ms: 8 }, &br#"{"type":"ScreenRequest","runId":2,"drawn":1,"upTo":3,"viewerMs":8}"#[..]),
+            (GuiToViewerNetMessage::ScreenReset { run_id: 2 }, br#"{"type":"ScreenReset","runId":2}"#),
+            (GuiToViewerNetMessage::VideoMode { on: false }, br#"{"type":"VideoMode","on":false}"#),
+        ] {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(&frame[5..], expected);
+            assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(message));
+        }
 
         let state = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::NoUi } } };
         let json = String::from_utf8(encode_local_json_frame(&state).unwrap()[5..].to_vec()).unwrap();

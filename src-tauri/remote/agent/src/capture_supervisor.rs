@@ -7,10 +7,10 @@
 //! net 과의 약속: 캡쳐 자식 실행 1회의 Video 프레임이 전부 나간 **뒤에** `CaptureExited` 가 정확히 한 번 간다
 //! (스스로 끝났든 여기서 죽였든). 실행마다 FLV 가 머리부터 다시 시작하므로 net 은 그것을 스트림의 끝으로 본다.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -169,9 +169,13 @@ enum CaptureSupervisorEvent {
     NoRelay,
 }
 
+/// 지금 도는 gsc 캡쳐 자식의 stdin(계약 §1 의 9바이트 메시지). H.264 자식 · 자식이 없을 때는 None.
+type ScreenRequestPipe = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
 pub(crate) struct CaptureSupervisor {
     events: mpsc::Sender<CaptureSupervisorEvent>,
     next_request_id: u64,
+    screen_requests: ScreenRequestPipe,
 }
 
 impl CaptureSupervisor {
@@ -207,8 +211,10 @@ impl CaptureSupervisor {
         #[cfg(windows)]
         bind_child_processes_to_agent_lifetime();
         let (events, incoming) = mpsc::channel();
+        let screen_requests = ScreenRequestPipe::default();
         let supervision = CaptureSupervision {
             events: events.clone(),
+            screen_requests: Arc::clone(&screen_requests),
             net,
             desktop_is_elsewhere,
             wake_display,
@@ -220,7 +226,7 @@ impl CaptureSupervisor {
             relay_choice: RelayCaptureChoice::default(),
         };
         std::thread::Builder::new().name("gpv-capture-supervisor".into()).spawn(move || supervision.run(&incoming))?;
-        Ok(Self { events, next_request_id: 0 })
+        Ok(Self { events, next_request_id: 0, screen_requests })
     }
 
     /// 돌던 캡쳐가 있으면 거두고 첫 후보부터 다시 띄운다. 돌려주는 번호는 `on_gave_up` 이 가리킬 요청이다.
@@ -231,6 +237,26 @@ impl CaptureSupervisor {
             agent_log!("capture was not started: the capture supervisor thread is gone");
         }
         request_id
+    }
+
+    /// 뷰어의 누계 요청(`NetToAgentMessage::ScreenRequest`)을 지금 gsc 자식에 넘긴다. 감독 스레드를 거치지 않는다 — 그 스레드는 자식을
+    /// 거두는 동안(최대 수 초) 막히고, 그 사이의 요청이 줄 서면 장이 그만큼 늦는다.
+    pub(crate) fn request_screen_frames(&self, drawn: u32, up_to: u32, viewer_ms: u32) {
+        self.write_screen_request(&crate::screen_codec_capture::screen_pull_request_message(drawn, up_to, viewer_ms));
+    }
+
+    pub(crate) fn reset_screen(&self) {
+        self.write_screen_request(&crate::screen_codec_capture::screen_pull_reset_message());
+    }
+
+    fn write_screen_request(&self, message: &[u8]) {
+        let mut pipe = self.screen_requests.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writer) = pipe.as_mut() else { return };
+        // 쓰기 실패 = 자식이 끝나는 중이다 — 감독 스레드가 출력 끝으로 그것을 보고 거둔다. 다음 메시지부터는 쓰지 않는다.
+        if let Err(error) = writer.write_all(message).and_then(|()| writer.flush()) {
+            agent_log!("a screen request was not written to the capture child: {error}");
+            *pipe = None;
+        }
     }
 
     /// 캡쳐 자식이 죽고(kill + wait) 그 출력이 net 으로 다 나갈 때까지 기다린다. 돌던 것이 없으면 곧바로 돌아온다.
@@ -270,6 +296,8 @@ enum CapturePhase {
 struct CaptureSupervision {
     /// 캡쳐 출력 읽기 스레드에 넘길 사본.
     events: mpsc::Sender<CaptureSupervisorEvent>,
+    /// 자식을 띄울 때 채우고 거두기 전에 비운다 — 비우면(stdin 이 닫히면) gsc 자식은 스스로 정상 끝으로 간다.
+    screen_requests: ScreenRequestPipe,
     net: NetFrameWriter,
     desktop_is_elsewhere: fn() -> bool,
     wake_display: Option<fn()>,
@@ -314,9 +342,10 @@ impl RelayCaptureChoice {
                 Ok(relayed) => {
                     self.failing = false;
                     agent_log!("capture child spawned pid={} encoder={} (SYSTEM on the input desktop, through the elevated input relay)", relayed.process.id(), spec.encoder_name);
-                    let crate::input_relay_windows::RelayedCaptureChild { process, stdout, stderr } = relayed;
+                    let crate::input_relay_windows::RelayedCaptureChild { process, stdout, stderr, stdin } = relayed;
                     log_system_capture_child_stderr(stderr);
-                    match RunningCaptureChild::watch(CaptureChildProcess::Relayed(process), Some(stdout), run, net.clone(), events.clone()) {
+                    let screen_requests = stdin.map(|stdin| Box::new(stdin) as Box<dyn Write + Send>);
+                    match RunningCaptureChild::watch(CaptureChildProcess::Relayed(process), Some(stdout), screen_requests, run, net.clone(), events.clone()) {
                         Ok(running) => return Some(running),
                         Err(error) => agent_log!("the SYSTEM capture child's output is not read ({error}); starting the capture child as this user this time"),
                     }
@@ -397,6 +426,7 @@ impl CaptureSupervision {
     /// 돌던 자식을 거두고 `CaptureExited` 를 보낸다. 재시도 대기 중이었으면 그 대기도 버린다.
     fn stop_running_child(&mut self) {
         if let CapturePhase::Running { child, .. } = std::mem::replace(&mut self.phase, CapturePhase::Idle) {
+            self.drop_screen_requests();
             let code = child.reap(Duration::ZERO);
             self.net.send_message(&AgentToNetMessage::CaptureExited { code });
         }
@@ -404,6 +434,7 @@ impl CaptureSupervision {
 
     fn finish_failed_run(&mut self, exit_grace: Duration, failure: fn(&mut EncoderFallback) -> EncoderFallbackStep) {
         let CapturePhase::Running { child, first_frame_deadline, stand_in } = std::mem::replace(&mut self.phase, CapturePhase::Idle) else { return };
+        self.drop_screen_requests();
         // `--logon-child` 에는 "이 사용자로 띄우기"가 없다(그 사용자가 SYSTEM 이다) — 인코더 탓 규칙을 그대로 탄다
         let ended_without_a_frame = first_frame_deadline.is_some();
         let relayed_without_a_frame = child.is_relayed() && ended_without_a_frame && !logon_child_captures_directly();
@@ -480,6 +511,10 @@ impl CaptureSupervision {
         self.launch_current_candidate();
     }
 
+    fn drop_screen_requests(&self) {
+        *self.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn give_up(&mut self, why: &str) {
         if let Some(wanted) = self.wanted.take() {
             agent_log!("capture gave up: {why}");
@@ -500,11 +535,12 @@ impl CaptureSupervision {
             // 띄우는 길로 가지 않는다 — 그것은 사용자 데스크톱(winsta0\default)을 잡는다. 잠시 뒤 다시 본다
             #[cfg(windows)]
             Some(_) if logon_child_captures_directly() => match crate::logon_child_windows::start_logon_capture_child(&spec.args) {
-                Ok(crate::input_relay_windows::RelayedCaptureChild { process, stdout, stderr }) => {
+                Ok(crate::input_relay_windows::RelayedCaptureChild { process, stdout, stderr, stdin }) => {
                     self.relay_choice.failing = false;
                     agent_log!("capture child spawned pid={} encoder={} (SYSTEM on the input desktop, logon child)", process.id(), spec.encoder_name);
                     log_system_capture_child_stderr(stderr);
-                    RunningCaptureChild::watch(CaptureChildProcess::Relayed(process), Some(stdout), run, self.net.clone(), self.events.clone())
+                    let screen_requests = stdin.map(|stdin| Box::new(stdin) as Box<dyn Write + Send>);
+                    RunningCaptureChild::watch(CaptureChildProcess::Relayed(process), Some(stdout), screen_requests, run, self.net.clone(), self.events.clone())
                         .map_err(|error| format!("the SYSTEM capture child's output is not read: {error}"))
                 }
                 Err(problem) => {
@@ -538,7 +574,8 @@ impl CaptureSupervision {
             None => Err("this agent's own path could not be read at startup, so it cannot start its capture child".to_string()),
         };
         match spawned {
-            Ok(child) => {
+            Ok(mut child) => {
+                *self.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = child.screen_requests.take();
                 let first_frame_deadline = Some(Instant::now() + self.first_frame_timeout);
                 self.phase = CapturePhase::Running { child, first_frame_deadline, stand_in };
             }
@@ -598,6 +635,8 @@ struct RunningCaptureChild {
     run: u64,
     child: CaptureChildProcess,
     output_pump: Option<JoinHandle<()>>,
+    /// gsc 자식의 stdin — 감독 루프가 띄운 직후 꺼내 `CaptureSupervisor` 와 나눠 쥔다.
+    screen_requests: Option<Box<dyn Write + Send>>,
 }
 
 impl RunningCaptureChild {
@@ -622,12 +661,20 @@ impl RunningCaptureChild {
         #[cfg(test)]
         LAST_SPAWNED_CAPTURE_CHILD_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
         let stdout = child.stdout.take();
-        Self::watch(CaptureChildProcess::Local(child), stdout, run, net, events)
+        let screen_requests = child.stdin.take().map(|stdin| Box::new(stdin) as Box<dyn Write + Send>);
+        Self::watch(CaptureChildProcess::Local(child), stdout, screen_requests, run, net, events)
     }
 
     /// 자식의 출력을 net 으로 옮기기 시작한다. 실패해도 drop 이 자식을 거둔다.
-    fn watch(child: CaptureChildProcess, stdout: Option<impl Read + Send + 'static>, run: u64, net: NetFrameWriter, events: mpsc::Sender<CaptureSupervisorEvent>) -> io::Result<Self> {
-        let mut running = Self { run, child, output_pump: None };
+    fn watch(
+        child: CaptureChildProcess,
+        stdout: Option<impl Read + Send + 'static>,
+        screen_requests: Option<Box<dyn Write + Send>>,
+        run: u64,
+        net: NetFrameWriter,
+        events: mpsc::Sender<CaptureSupervisorEvent>,
+    ) -> io::Result<Self> {
+        let mut running = Self { run, child, output_pump: None, screen_requests };
         let stdout = stdout.ok_or_else(|| io::Error::other("the capture child has no stdout pipe"))?;
         let pump = std::thread::Builder::new().name("gpv-capture-output".into()).spawn(move || pump_capture_output(stdout, run, &net, &events))?;
         running.output_pump = Some(pump);
@@ -712,7 +759,9 @@ impl Drop for RunningCaptureChild {
 pub(crate) fn capture_child_command(program: &Path, args: &[String]) -> Command {
     let mut command = Command::new(program);
     // stderr 는 물려준다 — 인코더가 왜 안 열렸는지(드라이버 DLL 없음 등)가 도우미 로그에 남는다. 화면 내용은 stdout 으로만 간다.
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    // stdin 은 gsc 자식만 받는다(뷰어의 장 요청) — H.264 자식에는 예전대로 아무것도 물려주지 않는다.
+    let stdin = if crate::native_capture::capture_args_take_screen_requests(args) { Stdio::piped() } else { Stdio::null() };
+    command.args(args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::inherit());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -978,6 +1027,65 @@ mod tests {
             &AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("second".to_string()) })
         );
         assert!(messages[2..].iter().all(|message| matches!(message, AgentToNetMessage::CaptureExited { code: Some(_) })), "{messages:?}");
+    }
+
+    #[test]
+    fn a_screen_codec_child_that_fails_falls_back_to_the_h264_candidates() {
+        let (net, written) = memory_net_writer();
+        let mut supervisor = supervisor_for_stand_ins(net, || false, None, |_| panic!("the H.264 candidate is still there"));
+        let program = Some(std::env::current_exe().unwrap());
+        let candidates = vec![stand_in_exiting_with("gsc", CAPTURE_EXIT_ENCODER_OPEN_FAILED), stand_in_exiting_with("openh264", 7)];
+        supervisor.start(CaptureRequest { program, candidates });
+        wait_for_messages(&written, "the fallback to openh264", |messages| messages.len() >= 2);
+        supervisor.stop_and_wait();
+        let written = written_net_frames(&written);
+        let messages = exited_frames(&written);
+        assert_eq!(messages[..2], [&exited_with(CAPTURE_EXIT_ENCODER_OPEN_FAILED), &fell_back_to("openh264")], "{messages:?}");
+    }
+
+    #[test]
+    fn screen_requests_reach_the_gsc_childs_stdin_as_nine_byte_messages_until_a_write_fails() {
+        #[derive(Clone)]
+        struct Recorded(Arc<Mutex<Vec<u8>>>);
+        impl Write for Recorded {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Ended;
+        impl Write for Ended {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (net, _) = memory_net_writer();
+        let supervisor = supervisor_for_stand_ins(net, || false, None, |_| {});
+        // gsc 자식이 없으면(H.264 · 자식 없음) 버린다
+        supervisor.request_screen_frames(1, 3, 0);
+        let recorded = Recorded(Arc::default());
+        *supervisor.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(recorded.clone()));
+        supervisor.request_screen_frames(2, 0x0102_0304, 9);
+        supervisor.reset_screen();
+        assert_eq!(*recorded.0.lock().unwrap_or_else(|e| e.into_inner()), [1, 2, 0, 0, 0, 4, 3, 2, 1, 9, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // 끝나는 자식에 쓰지 못하면 더 쓰지 않는다
+        *supervisor.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(Ended));
+        supervisor.reset_screen();
+        assert!(supervisor.screen_requests.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        // H.264 자식은 stdin 을 받지 않는다 — gsc 인자만 파이프를 연다
+        assert!(crate::native_capture::capture_args_take_screen_requests(&args_of("--capture --source dxgi:0:0 --encoder gsc --size 1366x767 --fps 60 --max-kbps 8000")));
+        assert!(!crate::native_capture::capture_args_take_screen_requests(&args_of("--capture --source dxgi:0:0 --encoder mf-sw --size 1366x766 --fps 30 --max-kbps 8000")));
+        assert!(!crate::native_capture::capture_args_take_screen_requests(&args_of("--encoder gsc")));
+    }
+
+    fn args_of(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_string).collect()
     }
 
     fn fell_back_to(encoder_name: &str) -> AgentToNetMessage {
@@ -1453,7 +1561,7 @@ mod tests {
                 FlvVideoItem::Frame { keyframe, ts_ms, data } => (keyframe, ts_ms, data),
                 // 실제 화면은 커서 모양을 프레임 사이에 끼운다(input-1 1단계)
                 FlvVideoItem::CursorShape(_) => continue,
-                FlvVideoItem::AvcConfig(_) => panic!("{adopted_encoder}: a second avcC in one run"),
+                FlvVideoItem::AvcConfig(_) | FlvVideoItem::ScreenConfig(_) => panic!("{adopted_encoder}: a second stream head in one run"),
             };
             assert!(keyframe || frames > 0, "{adopted_encoder}: the run does not start with a keyframe");
             // 뷰어의 디코더는 프레임마다 다른 타임스탬프를 요구한다
@@ -1625,9 +1733,9 @@ mod tests {
         let viewer_box = crate::desktop_backend::ViewerCaptureBox { max_width: VIEWER_MAX_WIDTH_DEFAULT, max_height: VIEWER_MAX_HEIGHT_DEFAULT };
         for rung in 0..=2u8 {
             // 소프트웨어 후보 둘(Windows 의 MFT · OpenH264)도 하나씩 — 목록 그대로면 앞 후보가 채택돼 뒤 후보를 재지 않는다
-            let mf_software_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box).into_iter().filter(|spec| spec.encoder_name == "h264_mf_sw").collect();
-            let openh264_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box).into_iter().filter(|spec| spec.encoder_name == "openh264").collect();
-            for candidates in [backend.capture_child_specs(primary.id, rung, viewer_box), mf_software_only, openh264_only] {
+            let mf_software_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box, false).into_iter().filter(|spec| spec.encoder_name == "h264_mf_sw").collect();
+            let openh264_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box, false).into_iter().filter(|spec| spec.encoder_name == "openh264").collect();
+            for candidates in [backend.capture_child_specs(primary.id, rung, viewer_box, false), mf_software_only, openh264_only] {
                 let candidate_names: Vec<&str> = candidates.iter().map(|spec| spec.encoder_name).collect();
                 let run = capture_the_real_screen(&agent, candidates, CAPTURE_FOR);
                 let streamed_for = CAPTURE_FOR.saturating_sub(run.first_frame_after);
@@ -1712,7 +1820,7 @@ mod tests {
         let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary display among {displays:?}"));
         let _flashing = FlashingTestWindow::show_at(40, 40);
         let started = Instant::now();
-        send(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true }).unwrap());
+        send(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false }).unwrap());
         let mut parser = FlvVideoParser::new();
         let mut frames = 0;
         while frames < 30 {

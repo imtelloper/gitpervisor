@@ -256,9 +256,10 @@ impl DesktopBackend {
 
     /// 그 디스플레이를 그 품질 단으로, 뷰어 상자 안으로 잡는 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
     /// 이 호출부터 포인터 좌표는 그 디스플레이 안의 자리로 읽힌다 — 뷰어가 보는 화면과 포인터가 가는 화면이 같아야 한다.
+    /// `screen_codec` = 뷰어가 gsc1 을 풀 수 있다(`CaptureStart.screen_codec`) — gsc 후보를 맨 앞에 둔다.
     // 디스플레이 번호와 품질 단을 쓰는 백엔드는 Windows 와 X11 이다(가짜는 둘 다 없다).
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
-    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
+    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         match self {
             Self::Unavailable => Vec::new(),
             #[cfg(windows)]
@@ -268,27 +269,31 @@ impl DesktopBackend {
                 let display_id = current_display_id(&desktop.offered, &outputs, display_id);
                 desktop.input.aim_pointer_at(crate::inject_windows::windows_pointer_target(&outputs, display_id));
                 desktop.captured = display_output_for_id(&outputs, display_id).copied();
-                windows_capture_child_specs(&outputs, display_id, rung, viewer_box)
+                windows_capture_child_specs(&outputs, display_id, rung, viewer_box, screen_codec)
             }
             #[cfg(target_os = "linux")]
-            Self::X11(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
+            Self::X11(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
             #[cfg(target_os = "linux")]
-            Self::Wayland(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
+            Self::Wayland(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
             #[cfg(target_os = "macos")]
-            Self::MacOs(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box),
+            Self::MacOs(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
             // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
             #[cfg(feature = "fake-agent")]
-            Self::Fake(_) => vec![crate::capture_args::fake_capture_child_spec(viewer_box)],
+            Self::Fake(_) => {
+                let screen_codec = screen_codec.then(|| crate::capture_args::fake_screen_codec_capture_child_spec(viewer_box));
+                screen_codec.into_iter().chain([crate::capture_args::fake_capture_child_spec(viewer_box)]).collect()
+            }
         }
     }
 
     /// 보조 화면(모니터를 새 창으로)의 인코더 후보 — `capture_child_specs` 와 달리 주 화면의 캡쳐 대상 · 포인터 기준을 건드리지 않는다.
     /// 번호는 마지막으로 알린 목록의 것이다. 비어 있으면 그 모니터를 따로 잡을 수 없다(Wayland 는 포털이 고른 하나뿐).
+    /// gsc 후보는 넣지 않는다 — gsc 의 당김(자식 stdin 의 요청)과 뷰어 디코더는 주 화면 하나만 안다. 보조 화면은 늘 H.264 다.
     #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(unused_variables))]
     pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
         match self {
             #[cfg(windows)]
-            Self::Windows(desktop) => windows_capture_child_specs(&desktop.offered, display_id, rung, viewer_box),
+            Self::Windows(desktop) => windows_capture_child_specs(&desktop.offered, display_id, rung, viewer_box, false),
             #[cfg(target_os = "linux")]
             Self::X11(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box),
             #[cfg(target_os = "macos")]
@@ -738,11 +743,14 @@ impl WindowsDesktop {
 
 /// 고른 출력의 후보를 시도 순서대로. 출력이 하나도 없으면 빈 목록이다 — 세션 가드가 `noDisplay` 를 알린다.
 #[cfg(windows)]
-fn windows_capture_child_specs(outputs: &[crate::displays_windows::DxgiDisplayOutput], display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
-    use crate::capture_args::{windows_capture_child_specs_for_source, WindowsCaptureSource};
+fn windows_capture_child_specs(outputs: &[crate::displays_windows::DxgiDisplayOutput], display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
+    use crate::capture_args::{screen_codec_capture_child_spec, windows_capture_child_specs_for_source, WindowsCaptureSource};
+    use crate::native_capture::NativeCaptureSource;
     let Some(output) = crate::display_layout::display_output_for_id(outputs, display_id) else { return Vec::new() };
     let source = WindowsCaptureSource { adapter_index: output.adapter_index, output_index: output.output_index, width: output.desktop_rect.width, height: output.desktop_rect.height };
-    windows_capture_child_specs_for_source(&source, rung, viewer_box)
+    let dxgi = NativeCaptureSource::Dxgi { adapter_index: source.adapter_index, output_index: source.output_index };
+    let screen_codec = screen_codec.then(|| screen_codec_capture_child_spec(dxgi, source.width, source.height, viewer_box));
+    screen_codec.into_iter().chain(windows_capture_child_specs_for_source(&source, rung, viewer_box)).collect()
 }
 
 /// 가짜 모드(e2e 용): 입력을 주입하지 않고 파일에 JSON Lines 로 적는다. 받은 입력 이벤트는 와이어 모양 그대로 한 줄씩,
@@ -844,7 +852,7 @@ mod windows_tests {
         // 내장 패널은 Intel 이, 외장 모니터 둘은 NVIDIA 가 구동하는 노트북
         let outputs = [output(0, 0, -1920), output(1, 0, 0), output(1, 1, 1920)];
         let names_and_source = |display_id| -> Vec<(&'static str, String)> {
-            windows_capture_child_specs(&outputs, display_id, 0, DEFAULT_BOX)
+            windows_capture_child_specs(&outputs, display_id, 0, DEFAULT_BOX, false)
                 .into_iter()
                 .map(|spec| (spec.encoder_name, spec.args.windows(2).find(|pair| pair[0] == "--source").map(|pair| pair[1].clone()).unwrap_or_default()))
                 .collect()
@@ -854,7 +862,13 @@ mod windows_tests {
         assert_eq!(names_and_source(2), [("h264_mf", "dxgi:1:1".to_string()), ("openh264", "dxgi:1:1".to_string()), ("h264_mf_sw", "dxgi:1:1".to_string())]);
         // 사라진 번호는 주 모니터(원점의 출력)로 돌아간다
         assert_eq!(names_and_source(9), names_and_source(1));
-        assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX).is_empty());
+        assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX, false).is_empty());
+        assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX, true).is_empty());
+        // 뷰어가 gsc1 을 풀 수 있으면 gsc 가 맨 앞이고, 그 뒤는 H.264 후보 그대로다(gsc 가 실패하면 내려간다)
+        let with_screen_codec: Vec<_> = windows_capture_child_specs(&outputs, 2, 1, DEFAULT_BOX, true).into_iter().map(|spec| (spec.encoder_name, spec.args.join(" "))).collect();
+        let without: Vec<_> = windows_capture_child_specs(&outputs, 2, 1, DEFAULT_BOX, false).into_iter().map(|spec| (spec.encoder_name, spec.args.join(" "))).collect();
+        assert_eq!(with_screen_codec[0], ("gsc", "--capture --source dxgi:1:1 --encoder gsc --size 1920x1080 --fps 60 --max-kbps 8000".to_string()));
+        assert_eq!(with_screen_codec[1..], without);
     }
 
     /// 해상도 바꾸기(§8-N)는 새 길을 내지 않는다 — 1초 감시(`display_change`)가 같은 모니터의 크기 변화를 보고 캡쳐를 새 크기로 다시 띄운다.
@@ -867,7 +881,7 @@ mod windows_tests {
         assert_eq!(change.capture, DisplayChangeCapture::Restart { display_id: 0 });
         assert_eq!((change.displays[0].width, change.displays[0].height), (1600, 900));
         let sizes = |outputs: &[DxgiDisplayOutput]| -> Vec<String> {
-            windows_capture_child_specs(outputs, 0, 0, DEFAULT_BOX).into_iter().map(|spec| spec.args.windows(2).find(|pair| pair[0] == "--size").map(|pair| pair[1].clone()).unwrap_or_default()).collect()
+            windows_capture_child_specs(outputs, 0, 0, DEFAULT_BOX, false).into_iter().map(|spec| spec.args.windows(2).find(|pair| pair[0] == "--size").map(|pair| pair[1].clone()).unwrap_or_default()).collect()
         };
         assert_eq!(sizes(&before), ["1024x768", "1024x768", "1024x768"]);
         assert_eq!(sizes(&after), ["1600x900", "1600x900", "1600x900"]);

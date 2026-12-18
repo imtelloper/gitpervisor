@@ -68,3 +68,6 @@ vite.config.d.ts
 # Atlas(코드 구조 지도) — 모델(.atlas/model.json)만 남기고 빌드 산출물(페이지 · diff · 소스 사본)은 뺀다
 /.atlas/*
 !/.atlas/model.json
+
+# 뷰어 창의 자체 화면 코덱 WASM — predev/prebuild 가 크레이트에서 굽는다(scripts/build-screen-codec-wasm.mjs)
+/src/lib/screen-codec-wasm/

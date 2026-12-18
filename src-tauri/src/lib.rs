@@ -2042,7 +2042,6 @@ pub fn run() {
             commands::remote_host_config_set,
             commands::remote_openh264_status,
             commands::remote_openh264_fetch,
-            commands::remote_openh264_import,
             commands::remote_host_address,
             commands::remote_host_peers,
             commands::remote_host_peer_add,
@@ -2076,6 +2075,9 @@ pub fn run() {
             commands::remote_viewer_lock_on_end,
             commands::remote_viewer_set_display_mode,
             commands::remote_viewer_video_cursor,
+            commands::remote_viewer_screen_request,
+            commands::remote_viewer_screen_reset,
+            commands::remote_viewer_video_mode,
             commands::remote_viewer_disconnect,
             commands::remote_viewer_close_tab,
             commands::remote_viewer_move_tab_to_new_window,
@@ -2770,8 +2772,11 @@ mod tests {
             ("commands/remote.rs", "remote_host_config_set"),
             ("commands/remote.rs", "remote_openh264_status"),
             ("commands/remote.rs", "remote_openh264_fetch"), // 네트워크(Cisco 서버) · 디스크 쓰기
-            ("commands/remote.rs", "remote_openh264_import"), // 사용자가 고른 파일 읽기(최대 16MB) · 디스크 쓰기
             ("commands/remote.rs", "remote_host_address"),
+            // 화면 코덱 실행 동안 장마다 불린다 — 뷰어 net 의 대기열이 차 있으면 기다리지 않고 실패하지만, 메인 스레드에 두지 않는다.
+            ("commands/remote.rs", "remote_viewer_screen_request"),
+            ("commands/remote.rs", "remote_viewer_screen_reset"),
+            ("commands/remote.rs", "remote_viewer_video_mode"),
             ("commands/remote.rs", "remote_host_peers"),
             ("commands/remote.rs", "remote_host_peer_add"),
             ("commands/remote.rs", "remote_host_peer_update"),

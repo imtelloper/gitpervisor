@@ -14,6 +14,8 @@ const FLV_TAG_SCRIPT: u8 = 18;
 /// 영상 태그 본문의 고정부: 프레임 종류·코덱(1) + AVC 패킷 종류(1) + 합성 시각 오프셋(3).
 const FLV_AVC_VIDEO_HEAD_BYTES: usize = 5;
 const FLV_CODEC_AVC: u8 = 7;
+/// 자체 화면 코덱(gsc1) — FLV 에 없는 번호다. 이 FLV 는 캡쳐 자식 → 도우미 → 호스트 net 사이의 틀일 뿐 파일로 남지 않는다.
+const FLV_CODEC_SCREEN: u8 = 15;
 const FLV_FRAME_TYPE_KEY: u8 = 1;
 const FLV_AVC_PACKET_CONFIG: u8 = 0;
 const FLV_AVC_PACKET_NALU: u8 = 1;
@@ -29,6 +31,9 @@ pub const FLV_TAG_DATA_MAX_BYTES: usize = VIDEO_FRAME_MAX_BYTES + FLV_AVC_VIDEO_
 pub enum FlvVideoItem {
     /// 첫 영상 태그의 avcC — WebCodecs `description` 과 `VideoStreamHeader.avcc` 가 된다.
     AvcConfig(Vec<u8>),
+    /// 자체 화면 코덱 실행의 첫 영상 태그 — 코덱의 스트림 머리(`gpv_screen_codec::ScreenEncoder::stream_header`). 그 뒤의 `Frame` 은
+    /// 그 코덱의 장이고 `keyframe` = 초기화 장이다.
+    ScreenConfig(Vec<u8>),
     /// `data` 는 AVCC(길이 접두 NAL) 그대로다.
     Frame { keyframe: bool, ts_ms: u32, data: Vec<u8> },
     /// `gpvC` script 태그 — 크기 · 핫스팟 · 길이가 맞는 것만 나온다(`cursor_shape_fits`).
@@ -39,6 +44,7 @@ impl std::fmt::Debug for FlvVideoItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AvcConfig(avcc) => write!(f, "AvcConfig({} bytes)", avcc.len()),
+            Self::ScreenConfig(header) => write!(f, "ScreenConfig({} bytes)", header.len()),
             Self::Frame { keyframe, ts_ms, data } => write!(f, "Frame(keyframe={keyframe}, ts_ms={ts_ms}, {} bytes)", data.len()),
             Self::CursorShape(shape) => write!(f, "CursorShape({shape:?})"),
         }
@@ -97,7 +103,7 @@ impl std::fmt::Display for FlvError {
             Self::UnknownTagType(tag) => write!(f, "FLV tag type {tag} is not audio, video or script data"),
             Self::TagTooLarge { len } => write!(f, "FLV tag of {len} bytes exceeds the {FLV_TAG_DATA_MAX_BYTES} byte limit"),
             Self::VideoTagTooShort { len } => write!(f, "FLV video tag of {len} bytes is shorter than its fixed head"),
-            Self::UnsupportedVideoCodec(codec) => write!(f, "FLV video codec id {codec} is not H.264"),
+            Self::UnsupportedVideoCodec(codec) => write!(f, "FLV video codec id {codec} is neither H.264 nor the screen codec"),
         }
     }
 }
@@ -192,7 +198,12 @@ pub fn flv_file_header() -> Vec<u8> {
 /// 영상 태그 하나(머리 + 본문 + PreviousTagSize). 본문이 `FLV_TAG_DATA_MAX_BYTES` 를 넘으면 파서가 거절하므로
 /// 그 상한은 부르는 쪽이 지킨다.
 fn flv_avc_video_tag(frame_type: u8, avc_packet_type: u8, ts_ms: u32, body: &[u8]) -> Vec<u8> {
-    let mut data = vec![frame_type << 4 | FLV_CODEC_AVC, avc_packet_type, 0, 0, 0];
+    flv_video_tag(FLV_CODEC_AVC, frame_type, avc_packet_type, ts_ms, body)
+}
+
+/// 화면 코덱 태그도 AVC 태그와 고정부가 같다(종류 · 합성 시각 5바이트) — 파서가 길 하나로 읽는다.
+fn flv_video_tag(codec: u8, frame_type: u8, packet_type: u8, ts_ms: u32, body: &[u8]) -> Vec<u8> {
+    let mut data = vec![frame_type << 4 | codec, packet_type, 0, 0, 0];
     data.extend_from_slice(body);
     flv_tag(FLV_TAG_VIDEO, ts_ms, &data)
 }
@@ -242,16 +253,27 @@ pub fn flv_avc_frame_tag(keyframe: bool, ts_ms: u32, avcc_frame: &[u8]) -> Vec<u
     flv_avc_video_tag(if keyframe { FLV_FRAME_TYPE_KEY } else { 2 }, FLV_AVC_PACKET_NALU, ts_ms, avcc_frame)
 }
 
+/// 자체 화면 코덱 실행의 첫 영상 태그. ts 는 0.
+pub fn flv_screen_config_tag(stream_header: &[u8]) -> Vec<u8> {
+    flv_video_tag(FLV_CODEC_SCREEN, FLV_FRAME_TYPE_KEY, FLV_AVC_PACKET_CONFIG, 0, stream_header)
+}
+
+/// 자체 화면 코덱의 장 하나. `reset` = 초기화 장(혼자 풀린다).
+pub fn flv_screen_frame_tag(reset: bool, ts_ms: u32, frame: &[u8]) -> Vec<u8> {
+    flv_video_tag(FLV_CODEC_SCREEN, if reset { FLV_FRAME_TYPE_KEY } else { 2 }, FLV_AVC_PACKET_NALU, ts_ms, frame)
+}
+
 fn flv_video_item(data: &[u8], ts_ms: u32) -> Result<Option<FlvVideoItem>, FlvError> {
     if data.len() < FLV_AVC_VIDEO_HEAD_BYTES {
         return Err(FlvError::VideoTagTooShort { len: data.len() });
     }
     let codec = data[0] & 0x0f;
-    if codec != FLV_CODEC_AVC {
+    if codec != FLV_CODEC_AVC && codec != FLV_CODEC_SCREEN {
         return Err(FlvError::UnsupportedVideoCodec(codec));
     }
     let body = &data[FLV_AVC_VIDEO_HEAD_BYTES..];
     Ok(match data[1] {
+        FLV_AVC_PACKET_CONFIG if codec == FLV_CODEC_SCREEN => Some(FlvVideoItem::ScreenConfig(body.to_vec())),
         FLV_AVC_PACKET_CONFIG => Some(FlvVideoItem::AvcConfig(body.to_vec())),
         // 빈 프레임은 넘기지 않는다 — 와이어가 길이 0 프레임을 거절한다
         FLV_AVC_PACKET_NALU if !body.is_empty() => {
@@ -394,6 +416,30 @@ pub(crate) mod tests {
         for chunk_len in [7, 1, bytes.len()] {
             assert!(parse_flv_in_chunks(&bytes, chunk_len) == expected, "조각 {chunk_len}바이트");
         }
+    }
+
+    #[test]
+    fn a_screen_codec_run_parses_back_with_its_own_head_and_reset_marks() {
+        let mut bytes = flv_file_header();
+        bytes.extend(flv_screen_config_tag(b"GSC1\x10\x00\x08\x00"));
+        bytes.extend(flv_screen_frame_tag(true, 0, &[1, 2, 3]));
+        bytes.extend(flv_cursor_shape_tag(&sample_cursor_shape(), 0).unwrap());
+        bytes.extend(flv_screen_frame_tag(false, 17, &[4]));
+        // 빈 장은 AVC 처럼 내보내지 않는다 — 와이어가 길이 0 프레임을 거절한다
+        bytes.extend(flv_screen_frame_tag(false, 33, &[]));
+        let expected = vec![
+            FlvVideoItem::ScreenConfig(b"GSC1\x10\x00\x08\x00".to_vec()),
+            FlvVideoItem::Frame { keyframe: true, ts_ms: 0, data: vec![1, 2, 3] },
+            FlvVideoItem::CursorShape(sample_cursor_shape()),
+            FlvVideoItem::Frame { keyframe: false, ts_ms: 17, data: vec![4] },
+        ];
+        for chunk_len in [3, bytes.len()] {
+            assert!(parse_flv_in_chunks(&bytes, chunk_len) == expected, "조각 {chunk_len}바이트");
+        }
+        // H.264 머리와 번호가 다르다 — 화면 코덱 머리가 avcC 로 읽히면 호스트 net 이 그것을 SPS 로 풀려 든다
+        let mut h264 = flv_file_header();
+        h264.extend(flv_avc_config_tag(b"GSC1\x10\x00\x08\x00"));
+        assert!(matches!(parse_flv_in_chunks(&h264, h264.len())[..], [FlvVideoItem::AvcConfig(_)]));
     }
 
     fn sample_cursor_shape() -> FlvCursorShape {

@@ -8,12 +8,26 @@
 //  · VideoFrame 은 그린 즉시 close() 한다. 하드웨어 디코드는 안 닫은 프레임 18장에서 오류 없이 멈춘다.
 //  · decodeQueueSize 는 하드웨어 디코드에서 밀려도 0 이다 — 밀림은 "마지막으로 그린 프레임"으로 알린다.
 //  · 설정이 끝난 디코더도 프레임 안에 낀 SPS 로 해상도가 바뀐다 — 나온 프레임의 크기를 매번 다시 잰다.
+//
+// 머리에 `screen` 이 있는 실행은 자체 화면 코덱(gsc1)이다 — Worker 의 WASM 이 바뀐 사각형만 풀고 이 파일의 화가가 그 자리만 올린다
+// (screen-codec-client.ts). 장은 당겨 온다: 그렸거나 버린 장마다 곧바로 다음 장을 청한다(onScreenRequest).
 import type {
+  RemoteScreenStreamConfig,
   RemoteVideoStreamHeader,
   RemoteViewerLastDrawnFrame,
   ViewerNetToGuiMessage,
 } from "./ipc";
 import { isMac, isWindows } from "./platform.ts";
+import {
+  planRemoteScreenFailure,
+  REMOTE_SCREEN_CODEC_NAME,
+  RemoteScreenCodecWorkers,
+  type RemoteScreenCodecWorkerEvent,
+  RemoteScreenFirstScreenGather,
+  type RemoteScreenRectUpload,
+  RemoteScreenRttFloor,
+  RemoteScreenRunLedger,
+} from "./screen-codec-client.ts";
 
 /** Channel 메시지 첫 바이트 — Rust `LocalFrameKind`. */
 export const REMOTE_LINK_MESSAGE_JSON = 1;
@@ -40,10 +54,19 @@ export const REMOTE_VIDEO_RECOVERY_WINDOW_MS = 30_000;
 export const REMOTE_VIDEO_RECOVERY_MAX = 5;
 /** 접속 전에 "이 WebView 가 H.264 를 푸는가"만 묻는 데 쓴다(High 4.0). 실제 설정은 스트림의 avcC 로 한다. */
 const REMOTE_VIDEO_PROBE_CODEC = "avc1.640028";
+/**
+ * gsc 는 화면이 안 바뀌면 장이 안 오는 것이 정상이다 — 멎음은 "Worker 에 넣은 장이 이만큼 안 나온다"로만 본다. 그러면 Worker 를 새로
+ * 띄우고 초기화 장을 청한다(실패로 세지 않는다). [가정 — 실측 없음]
+ */
+export const REMOTE_SCREEN_WORKER_STALL_MS = 5_000;
+
+/** 통계 줄에 보이는 지금 그리는 코덱. */
+export type RemoteVideoCodecName = "H.264" | "gsc1";
 
 export type RemoteViewerLinkMessage =
   | { kind: "json"; message: ViewerNetToGuiMessage }
-  | { kind: "video"; keyframe: boolean; tsMs: number; avcc: Uint8Array }
+  /** `payload` = H.264 실행이면 AVCC 접근 단위, gsc 실행이면 그 코덱의 장. 어느 쪽인지는 그 실행의 머리가 정한다. */
+  | { kind: "video"; keyframe: boolean; tsMs: number; payload: Uint8Array }
   | { kind: "invalid"; why: string };
 
 // `ViewerNetToGuiMessage` 의 type 전부. "Displays" 가 빠져 있던 동안 세션 도중의 모니터 목록이 조용히 버려졌다(실기 2026-12-09:
@@ -65,7 +88,7 @@ export function parseRemoteViewerLinkMessage(bytes: Uint8Array): RemoteViewerLin
       // 모르는 flags 비트는 무시한다(Rust decode_video_frame_meta 와 같다).
       keyframe: (meta.getUint8(0) & 1) === 1,
       tsMs: meta.getUint32(1, true),
-      avcc: bytes.subarray(1 + REMOTE_VIDEO_FRAME_META_BYTES),
+      payload: bytes.subarray(1 + REMOTE_VIDEO_FRAME_META_BYTES),
     };
   }
   if (kind !== REMOTE_LINK_MESSAGE_JSON) return { kind: "invalid", why: `unknown message kind ${kind}` };
@@ -92,6 +115,7 @@ export function remoteAvcCodecString(avcc: Uint8Array): string | null {
   return `avc1.${hex(avcc[1])}${hex(avcc[2])}${hex(avcc[3])}`;
 }
 
+/** 머리의 base64(avcC · 화면 코덱 스트림 머리) → 바이트. */
 export function decodeRemoteAvccBase64(text: string): Uint8Array | null {
   try {
     return Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
@@ -197,6 +221,11 @@ export class RemoteVideoPendingBytes {
     return this.entries[0]?.submittedAtMs ?? null;
   }
 
+  /** 아직 끝나지 않은 장 수 — gsc 는 Worker 를 버릴 때 이만큼을 버린 장으로 센다. */
+  get size(): number {
+    return this.entries.length;
+  }
+
   submittedAtMsOf(timestampUs: number): number | null {
     return this.entries.find((entry) => entry.timestampUs === timestampUs)?.submittedAtMs ?? null;
   }
@@ -221,6 +250,8 @@ export interface RemoteVideoStats {
   lagAvgMs: number | null;
   /** 그리는 경로 — 맥 · Windows 는 WebGL 이어야 한다(2D 로 내려가 있으면 맥은 4K 에서 느리고, 둘 다 배율이 1:1 이 아니면 글자가 뭉개진다). */
   painter: "webgl" | "2d" | null;
+  /** 마지막으로 그린 장의 코덱 — 아직 못 그렸으면 null. */
+  codec: RemoteVideoCodecName | null;
   /** 입력 → 화면 지연(RemoteInputEchoWindow)의 최근 10초 중앙값(ms) — 표본이 없으면 null. */
   inputEchoMs: number | null;
   inputEchoMaxMs: number | null;
@@ -318,6 +349,7 @@ export class RemoteVideoStatsWindow {
     size: { width: number; height: number } | null,
     painter: "webgl" | "2d" | null,
     inputEcho: { medianMs: number; maxMs: number; count: number } | null,
+    codec: RemoteVideoCodecName | null,
   ): RemoteVideoStats {
     const seconds = Math.max(nowMs - this.windowStartMs, 1) / 1000;
     const stats: RemoteVideoStats = {
@@ -328,6 +360,7 @@ export class RemoteVideoStatsWindow {
       lagMs: this.lagMaxMs,
       lagAvgMs: this.drawn > 0 ? this.lagTotalMs / this.drawn : null,
       painter,
+      codec,
       inputEchoMs: inputEcho?.medianMs ?? null,
       inputEchoMaxMs: inputEcho?.maxMs ?? null,
       inputEchoCount: inputEcho?.count ?? 0,
@@ -398,12 +431,20 @@ export interface RemoteVideoCanvasDecoderHooks {
   onFatal(reason: "decoderUnsupported" | "protocolViolation", detail: string): void;
   /** 1초마다 툴바 측정 한 줄. */
   onStats(stats: RemoteVideoStats): void;
+  /** gsc 실행: 장 하나를 그렸거나 버렸다 — 곧바로 보낸다(250ms 묶음에 태우면 그만큼 다음 장이 늦는다). 누계라 겹쳐도 안전하다. */
+  onScreenRequest(runId: number, drawn: number, upTo: number, viewerMs: number): void;
+  /** gsc 실행: 그림을 잃었다(디코드 실패 · Worker 교체 · WebGL 컨텍스트) — 초기화 장을 청한다. */
+  onScreenReset(runId: number): void;
+  /** gsc 를 이 세션에서 더 못 쓴다(실패 3번째) — 동영상 모드(H.264)로 내려가야 한다. */
+  onScreenCodecGaveUp(why: string): void;
 }
 
 /** 디코드된 프레임 한 장을 canvas 에 그리는 쪽 — canvas 의 크기도 이쪽이 정한다(영상 크기는 디코더가 따로 쥔다). */
 interface RemoteVideoFramePainter {
   readonly kind: "webgl" | "2d";
   paint(frame: VideoFrame, width: number, height: number): void;
+  /** gsc: 앞 그림 위에 바뀐 사각형만 올린다(기둥들의 사각형을 한 번에). 크기가 바뀌면 그림을 새로 잡는다(초기화 장). */
+  paintScreenRects(uploads: readonly RemoteScreenRectUpload[], width: number, height: number): void;
   /** null = 창에 맞춤, 수 = 영상 화소 하나를 장치 화소 몇 개로 그릴지(1 = 원본 1:1). 새 장을 기다리지 않고 다시 놓는다. */
   setScale(scale: number | null): void;
   dispose(): void;
@@ -506,7 +547,7 @@ export function remoteVideoGlLayout(
  * 늘려 글자가 뭉개진다(2026-12-08). 장치 화소에 맞춘 canvas 에 Lanczos 로 직접 재표본한다. 컨텍스트를 못 만들면 null — 2D 로 그린다.
  * preserveDrawingBuffer: 화면이 멈춰 새 장이 없는 동안에도 마지막 그림이 남아야 하고, e2e 가 이 canvas 를 다른 canvas 로 복사해 읽는다.
  */
-function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFramePainter | null {
+function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost: () => void): RemoteVideoFramePainter | null {
   const gl = canvas.getContext("webgl2", {
     alpha: false,
     antialias: false,
@@ -583,6 +624,8 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
   let middleSize = { width: 0, height: 0 };
   /** 지금 텍스처에 올라가 있는 그림의 크기 — 없으면 null. 상자 크기가 바뀌면 이 텍스처로 다시 그린다. */
   let video: { width: number; height: number } | null = null;
+  /** 텍스처가 gsc 의 그림(사각형을 쌓아 가는 것)이면 그 크기 — H.264 장이 덮으면 null(다음 gsc 장이 텍스처를 새로 잡는다). */
+  let screenTexture: { width: number; height: number } | null = null;
   let fixedScale: number | null = null;
   const parentBox = parent.getBoundingClientRect();
   let box = { width: parentBox.width, height: parentBox.height };
@@ -600,12 +643,12 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
     return res.middleIsFloat || fits(false);
   };
 
-  /** `frame` 이 있으면 텍스처에 올리고, 지금 상자에 맞춰 그린다. 상자가 없으면(숨은 탭) 올리기만 한다. */
-  const draw = (frame: VideoFrame | null) => {
+  /** `upload` 가 있으면 텍스처에 올리고, 지금 상자에 맞춰 그린다. 상자가 없으면(숨은 탭) 올리기만 한다. */
+  const draw = (upload: (() => void) | null) => {
     const res = resources;
     if (!res || !video) return;
     gl.bindTexture(gl.TEXTURE_2D, res.frameTexture);
-    if (frame) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+    upload?.();
     const dpr = window.devicePixelRatio || 1;
     const layout = remoteVideoGlLayout(box.width, box.height, dpr, video.width, video.height, fixedScale);
     if (!layout) return;
@@ -654,6 +697,9 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
   const onContextRestored = () => {
     resources = setUp();
     middleSize = { width: 0, height: 0 };
+    // gsc 의 그림은 텍스처에만 있었다 — 새 텍스처는 비어 있으니 초기화 장을 받아야 다시 보인다(H.264 는 다음 장이 통째로 온다).
+    screenTexture = null;
+    onPictureLost();
   };
   canvas.addEventListener("webglcontextlost", onContextLost);
   canvas.addEventListener("webglcontextrestored", onContextRestored);
@@ -670,7 +716,22 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement): RemoteVideoFr
     kind: "webgl",
     paint(frame, width, height) {
       video = { width, height };
-      draw(frame);
+      screenTexture = null;
+      draw(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame));
+    },
+    paintScreenRects(uploads, width, height) {
+      video = { width, height };
+      draw(() => {
+        if (!screenTexture || screenTexture.width !== width || screenTexture.height !== height) {
+          // null 로 잡으면 0(검정)으로 채워진다 — 디코더의 빈 그림과 같다.
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          screenTexture = { width, height };
+        }
+        for (const rect of uploads) {
+          const pixels = new Uint8Array(rect.rgba, rect.byteOffset, rect.width * rect.height * 4);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, rect.x, rect.y, rect.width, rect.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        }
+      });
     },
     setScale(scale) {
       fixedScale = scale;
@@ -729,6 +790,17 @@ function createRemoteVideo2dPainter(canvas: HTMLCanvasElement): RemoteVideoFrame
       }
       context.drawImage(frame, 0, 0);
     },
+    paintScreenRects(uploads, width, height) {
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+        if (fixedScale !== null) place();
+      }
+      for (const rect of uploads) {
+        const pixels = new Uint8ClampedArray(rect.rgba, rect.byteOffset, rect.width * rect.height * 4);
+        context.putImageData(new ImageData(pixels, rect.width, rect.height), rect.x, rect.y);
+      }
+    },
     setScale(scale) {
       fixedScale = scale;
       observer?.disconnect();
@@ -744,6 +816,19 @@ function createRemoteVideo2dPainter(canvas: HTMLCanvasElement): RemoteVideoFrame
       observer?.disconnect();
     },
   };
+}
+
+/** 첫 화면 모으기가 미룬 그리기 하나 — `submittedAtMs` = 그 장을 Worker 에 넣은 시각(통계의 지연). */
+interface RemoteScreenHeldPaint {
+  event: Extract<RemoteScreenCodecWorkerEvent, { kind: "decoded" }>;
+  submittedAtMs: number | null;
+}
+
+/** gsc 실행 하나. `header` 는 Worker 를 갈아 끼울 때 디코더를 다시 여는 데 쓴다. */
+interface RemoteScreenRun {
+  ledger: RemoteScreenRunLedger;
+  header: Uint8Array;
+  firstScreen: RemoteScreenFirstScreenGather<RemoteScreenHeldPaint>;
 }
 
 /** 접속 한 번에 하나 만든다. `stop()` 뒤에는 훅을 부르지 않는다. */
@@ -769,6 +854,18 @@ export class RemoteVideoCanvasDecoder {
   private lastOutputAtMs = 0;
   /** 지금 canvas 에 그려져 있는 원격 화면의 크기(canvas 의 화소 크기와는 다를 수 있다 — WebGL 은 창 크기로 그린다). */
   private videoSize: { width: number; height: number } | null = null;
+  private drawnCodec: RemoteVideoCodecName | null = null;
+  /** 지금 gsc 실행 — H.264 실행이거나 머리 전이면 null. */
+  private screenRun: RemoteScreenRun | null = null;
+  /** 첫 화면 모으기의 기한 타이머 — 실행이 바뀌거나 멈추면 지운다. */
+  private screenFirstScreenTimer: number | null = null;
+  /** 실행이 바뀌어도 이어 쓴다(WASM 을 다시 올리지 않게). 동영상 모드로 내려가면 null 인 채로 남는다. */
+  private screenWorker: RemoteScreenCodecWorkers | null = null;
+  /** 이 접속에서 센 gsc 실패와 SIMD 를 버렸는가(planRemoteScreenFailure). */
+  private screenFailures = 0;
+  private screenScalar = false;
+  private screenGaveUp = false;
+  private readonly rttFloor = new RemoteScreenRttFloor();
   private stopped = false;
   private readonly stats = new RemoteVideoStatsWindow(performance.now());
   private readonly inputEcho = new RemoteInputEchoWindow();
@@ -786,7 +883,9 @@ export class RemoteVideoCanvasDecoder {
     canvas.width = 0;
     canvas.height = 0;
     // 같은 canvas 를 접속마다 다시 쓴다 — 한 번 고른 컨텍스트 종류는 그 canvas 에서 바뀌지 않으므로 고르는 규칙이 늘 같아야 한다.
-    this.painter = (isMac || isWindows ? createRemoteVideoWebGlPainter(canvas) : null) ?? createRemoteVideo2dPainter(canvas);
+    this.painter =
+      (isMac || isWindows ? createRemoteVideoWebGlPainter(canvas, () => this.onScreenPictureLost("the WebGL context was restored")) : null) ??
+      createRemoteVideo2dPainter(canvas);
     this.interval = window.setInterval(() => this.onInterval(), REMOTE_FRAMES_DONE_INTERVAL_MS);
   }
 
@@ -801,23 +900,56 @@ export class RemoteVideoCanvasDecoder {
     this.painter?.setScale(scale === "fit" ? null : scale / 100);
   }
 
+  /** 링크의 왕복 시간 — gsc 의 요청 창을 정한다(screenRequestWindow). 모르면 null. */
+  setRttMs(rttMs: number | null): void {
+    this.rttFloor.note(rttMs, performance.now());
+  }
+
+  /** [새로 고침] — gsc 실행이면 초기화 장을 청하고 true. H.264 실행 · 머리 전이면 false. */
+  requestScreenRefresh(): boolean {
+    const run = this.screenRun;
+    if (this.stopped || !run) return false;
+    this.sendScreenReset(run);
+    return true;
+  }
+
+  /** 사용자가 동영상 모드를 다시 껐다 — 실패로 포기했던 gsc 를 처음부터 다시 쓴다(실패 횟수 · 판 선택을 비운다). */
+  retryScreenCodec(): void {
+    this.screenGaveUp = false;
+    this.screenFailures = 0;
+    this.screenScalar = false;
+    // 포기한 뒤에도 gsc 실행이 그대로 온다(동영상 모드 요청이 호스트에 닿기 전에 껐다) — 호스트는 이미 gsc 라 새 실행을 열지 않으므로
+    // 이 실행을 Worker 부터 다시 띄워 초기화 장으로 잇는다. 안 그러면 장을 버리기만 해 화면이 멎는다.
+    const run = this.screenRun;
+    if (this.stopped || !run || this.screenWorker) return;
+    this.ensureScreenWorker(run);
+    run.ledger.needReset();
+    this.sendScreenReset(run);
+  }
+
   /** 사용자가 키를 누르거나 · 버튼을 누르거나 · 휠을 굴렸다(입력 수집이 DOM 이벤트를 받은 시각). */
   noteUserInput(nowMs: number): void {
     if (this.stopped) return;
     this.inputEcho.onInput(nowMs);
   }
 
-  /** 새 캡쳐 run 의 머리 — 앞 run 의 디코더를 버리고 이 avcC 로 새로 만든다. */
+  /** 새 캡쳐 run 의 머리 — 앞 run 의 디코더를 버리고 이 머리(avcC 또는 화면 코덱 스트림 머리)로 새로 만든다. */
   startVideoRun(header: RemoteVideoStreamHeader): void {
     if (this.stopped) return;
     this.closeDecoder();
+    this.screenRun = null;
+    this.clearFirstScreenTimer();
     this.runId = header.runId;
     this.runFirstTsMs = null;
     this.newestSubmittedTsMs = null;
     this.runLastDrawnTsMs = null;
     this.slowSinceMs = null;
     this.stats.onRunStart();
-    const avcc = decodeRemoteAvccBase64(header.avcc);
+    if (header.screen) {
+      this.startScreenRun(header.runId, header.screen);
+      return;
+    }
+    const avcc = decodeRemoteAvccBase64(header.avcc ?? "");
     const codec = avcc ? remoteAvcCodecString(avcc) : null;
     if (!avcc || !codec) {
       this.hooks.onFatal("protocolViolation", `run ${header.runId}: the avcC is not a version 1 AVC configuration`);
@@ -825,6 +957,12 @@ export class RemoteVideoCanvasDecoder {
     }
     if (!this.painter) {
       this.hooks.onFatal("decoderUnsupported", "canvas context is unavailable");
+      return;
+    }
+    // WebCodecs 가 없는 WebView 도 gsc 로는 접속한다 — 옛 호스트 · gsc 를 못 띄운 호스트가 H.264 를 보내면 여기서 끝을 알린다(안 그러면
+    // ReferenceError 가 메시지 처리 밖으로 빠져 '접속됨'인 채 화면이 빈다).
+    if (typeof VideoDecoder !== "function") {
+      this.hooks.onFatal("decoderUnsupported", "WebCodecs VideoDecoder is not available");
       return;
     }
     const decoder: VideoDecoder = new VideoDecoder({
@@ -846,9 +984,14 @@ export class RemoteVideoCanvasDecoder {
   }
 
   /** 영상 프레임 하나. `messageBytes` = 그 Channel 메시지 전체의 바이트 수(Rust 가 센 것과 같은 단위). */
-  submitVideoFrame(keyframe: boolean, tsMs: number, avcc: Uint8Array, messageBytes: number): void {
+  submitVideoFrame(keyframe: boolean, tsMs: number, payload: Uint8Array, messageBytes: number): void {
     if (this.stopped) return;
     this.stats.onSubmit(messageBytes);
+    if (this.screenRun) {
+      this.submitScreenFrame(this.screenRun, keyframe, tsMs, payload, messageBytes);
+      return;
+    }
+    const avcc = payload;
     const decoder = this.decoder;
     // 디코더가 없거나(머리 전 · 오류 뒤 새 run 을 기다리는 중) 키프레임 전의 델타는 풀 수 없다 — 버리되 바이트는 돌려준다.
     if (!decoder || (this.awaitingKeyframe && !keyframe)) {
@@ -884,7 +1027,246 @@ export class RemoteVideoCanvasDecoder {
     this.stopped = true;
     window.clearInterval(this.interval);
     this.closeDecoder();
+    this.clearFirstScreenTimer();
+    this.screenWorker?.terminate();
+    this.screenWorker = null;
     this.painter?.dispose();
+  }
+
+  // ── gsc 실행 ──────────────────────────────────────────────────────────────
+
+  private startScreenRun(runId: number, screen: RemoteScreenStreamConfig): void {
+    // 뷰어 net 이 이미 이름 · 크기를 봤다 — 여기서는 모르는 이름을 받아 엉뚱한 디코더에 넣지 않을 만큼만 본다.
+    const header = decodeRemoteAvccBase64(screen.streamHeader);
+    if (screen.codec !== REMOTE_SCREEN_CODEC_NAME || !header) {
+      this.hooks.onFatal("protocolViolation", `run ${runId}: screen codec ${JSON.stringify(screen.codec)} with a ${header ? "" : "non-base64 "}stream header`);
+      return;
+    }
+    if (!this.painter) {
+      this.hooks.onFatal("decoderUnsupported", "canvas context is unavailable");
+      return;
+    }
+    if (this.screenGaveUp) {
+      // 동영상 모드로 내려가는 중에 온 gsc 실행(요청이 닿기 전) — 장은 버리고 센다(submitScreenFrame 에 Worker 가 없다).
+      this.screenRun = { ledger: new RemoteScreenRunLedger(runId), header, firstScreen: new RemoteScreenFirstScreenGather() };
+      return;
+    }
+    const run: RemoteScreenRun = { ledger: new RemoteScreenRunLedger(runId), header, firstScreen: new RemoteScreenFirstScreenGather() };
+    this.screenRun = run;
+    this.lastOutputAtMs = performance.now();
+    this.ensureScreenWorker(run);
+    // 첫 장들(첫 화면의 띠)은 요청 없이 온다 — 그래도 처음부터 창만큼 걸어 둔다(왕복이 긴 길에서 그 뒤가 비지 않게).
+    this.sendScreenRequest(run);
+  }
+
+  /** 지금 Worker 가 없으면 띄우고 이 실행의 디코더를 연다. */
+  private ensureScreenWorker(run: RemoteScreenRun): void {
+    let worker = this.screenWorker;
+    if (!worker) {
+      worker = new RemoteScreenCodecWorkers(
+        this.screenScalar,
+        (event) => this.onScreenWorkerEvent(event),
+        (why) => this.onScreenWorkerBroken(why),
+      );
+      this.screenWorker = worker;
+    }
+    worker.open(run.ledger.runId, run.header);
+  }
+
+  private submitScreenFrame(
+    run: RemoteScreenRun,
+    keyframe: boolean,
+    tsMs: number,
+    frame: Uint8Array,
+    messageBytes: number,
+  ): void {
+    const worker = this.screenWorker;
+    run.ledger.received(performance.now());
+    const seq = worker ? run.ledger.submit(keyframe) : null;
+    if (!worker || seq === null) {
+      this.doneBytes += messageBytes;
+      this.screenFramesDone(run, 1);
+      return;
+    }
+    worker.decode(run.ledger.runId, seq, tsMs, frame);
+    this.runFirstTsMs ??= tsMs;
+    this.newestSubmittedTsMs = tsMs;
+    this.pending.add(seq, messageBytes, performance.now());
+  }
+
+  /** 장 `count` 개를 그렸거나 버렸다 — 다음 장을 곧바로 청한다. */
+  private screenFramesDone(run: { ledger: RemoteScreenRunLedger }, count: number): void {
+    if (count <= 0) return;
+    for (let i = 0; i < count; i++) run.ledger.frameDone(performance.now());
+    this.sendScreenRequest(run);
+  }
+
+  private sendScreenRequest(run: { ledger: RemoteScreenRunLedger }): void {
+    const request = run.ledger.request(this.rttFloor.current(performance.now()));
+    run.ledger.noteRequestSent(performance.now());
+    this.hooks.onScreenRequest(request.runId, request.drawn, request.upTo, request.viewerMs);
+  }
+
+  private sendScreenReset(run: { ledger: RemoteScreenRunLedger }): void {
+    run.ledger.noteResetSent(performance.now());
+    this.hooks.onScreenReset(run.ledger.runId);
+  }
+
+  /** 없어졌을지 모르는 요청 · 초기화를 다시 보낸다(RemoteScreenRunLedger.repeatDue). */
+  private repeatScreenMessages(nowMs: number): void {
+    const run = this.screenRun;
+    if (!run) return;
+    const due = run.ledger.repeatDue(nowMs);
+    if (due.request) this.sendScreenRequest(run);
+    if (due.reset && !this.screenGaveUp) this.sendScreenReset(run);
+  }
+
+  private onScreenWorkerEvent(event: RemoteScreenCodecWorkerEvent): void {
+    const run = this.screenRun;
+    // 앞 실행의 늦은 답 — 그 장들의 바이트는 실행이 바뀔 때 이미 끝난 것으로 셌다.
+    if (this.stopped || !run || event.runId !== run.ledger.runId) return;
+    switch (event.kind) {
+      case "opened":
+        if (event.width > this.maxWidth || event.height > this.maxHeight) {
+          this.hooks.onFatal("protocolViolation", `screen stream is ${event.width}x${event.height}, over the declared ${this.maxWidth}x${this.maxHeight}`);
+        }
+        return;
+      case "openFailed":
+        this.screenFailure(run, event.error);
+        return;
+      case "failed": {
+        this.doneBytes += this.pending.settleThrough(event.seq);
+        const isNew = run.ledger.failed(event.seq);
+        this.screenFramesDone(run, 1);
+        if (isNew) this.screenFailure(run, event.error);
+        return;
+      }
+      case "decoded":
+        this.onScreenDecoded(run, event);
+        return;
+      default: {
+        const unreachable: never = event;
+        return unreachable;
+      }
+    }
+  }
+
+  private onScreenDecoded(
+    run: RemoteScreenRun,
+    event: Extract<RemoteScreenCodecWorkerEvent, { kind: "decoded" }>,
+  ): void {
+    const painter = this.painter;
+    if (!painter) {
+      this.doneBytes += this.pending.settleThrough(event.seq);
+      const isNew = run.ledger.failed(event.seq);
+      this.screenFramesDone(run, 1);
+      if (isNew) this.screenFailure(run, "canvas context is unavailable");
+      return;
+    }
+    // 실행의 첫 장들(첫 화면의 띠)은 모아서 그린다 — 다음 장 요청은 미루지 않는다(미루면 띠 뒤의 장이 그만큼 늦게 출발한다)
+    const ready = run.firstScreen.decoded({ event, submittedAtMs: this.pending.submittedAtMsOf(event.seq) }, performance.now());
+    for (const held of ready) this.paintScreenFrame(run, painter, held);
+    this.scheduleFirstScreenPaint(run);
+    this.doneBytes += this.pending.settleThrough(event.seq);
+    this.screenFramesDone(run, 1);
+  }
+
+  /** 풀린 장 하나를 그린다. 첫 그림이 나왔다는 신호(크기 · 코덱 이름 · 마지막으로 그린 장 · 통계)는 실제로 그린 때에 맞춘다. */
+  private paintScreenFrame(run: RemoteScreenRun, painter: RemoteVideoFramePainter, { event, submittedAtMs }: RemoteScreenHeldPaint): void {
+    painter.paintScreenRects(event.uploads, event.width, event.height);
+    this.videoSize = { width: event.width, height: event.height };
+    this.drawnCodec = "gsc1";
+    this.runLastDrawnTsMs = event.tsMs;
+    this.lastDrawn = { runId: run.ledger.runId, tsMs: event.tsMs };
+    this.lastOutputAtMs = performance.now();
+    this.stats.onDraw(this.lastOutputAtMs, event.tsMs, submittedAtMs);
+    this.inputEcho.onDraw(this.lastOutputAtMs);
+  }
+
+  /** 첫 화면 모으기에 미룬 것이 있으면 기한에 그린다. 그 사이 실행이 바뀌었으면 그리지 않는다(새 실행에 옛 그림이 얹히지 않게). */
+  private scheduleFirstScreenPaint(run: RemoteScreenRun): void {
+    const dueAtMs = run.firstScreen.dueAtMs();
+    if (dueAtMs === null || this.screenFirstScreenTimer !== null) return;
+    this.screenFirstScreenTimer = window.setTimeout(() => {
+      this.screenFirstScreenTimer = null;
+      const painter = this.painter;
+      if (this.stopped || this.screenRun !== run || !painter) return;
+      for (const held of run.firstScreen.tick(performance.now())) this.paintScreenFrame(run, painter, held);
+      // 타이머가 기한보다 조금 일찍 깨면 아직 남아 있다 — 다시 건다
+      this.scheduleFirstScreenPaint(run);
+    }, Math.max(0, dueAtMs - performance.now()));
+  }
+
+  private clearFirstScreenTimer(): void {
+    if (this.screenFirstScreenTimer !== null) window.clearTimeout(this.screenFirstScreenTimer);
+    this.screenFirstScreenTimer = null;
+  }
+
+  /** 새 사고 하나 — 이 접속에서 몇 번째냐에 따라 초기화 장 · 스칼라 판 · 동영상 모드. */
+  private screenFailure(run: RemoteScreenRun, why: string): void {
+    run.ledger.needReset();
+    run.firstScreen.discard();
+    this.screenFailures += 1;
+    const plan = planRemoteScreenFailure(this.screenFailures);
+    console.warn(`[remote-viewer] screen codec failure #${this.screenFailures} in run ${run.ledger.runId} (${plan}): ${why}`);
+    switch (plan) {
+      case "reset":
+        break;
+      case "scalarWorker":
+        // WebKit 의 SIMD 오컴파일 같은 판 탓일 수 있다 — 같은 장을 스칼라 판으로 다시 받아 본다.
+        this.screenScalar = true;
+        this.dropScreenWorker(run);
+        break;
+      case "videoMode":
+        this.screenGaveUp = true;
+        this.dropScreenWorker(run);
+        this.hooks.onScreenCodecGaveUp(why);
+        return;
+      default: {
+        const unreachable: never = plan;
+        return unreachable;
+      }
+    }
+    if (!this.screenWorker) this.ensureScreenWorker(run);
+    this.sendScreenReset(run);
+  }
+
+  /** Worker 를 버린다 — 넣어 둔 장은 영영 안 나오니 버린 장으로 센다(바이트도, 요청 누계도). */
+  private dropScreenWorker(run: { ledger: RemoteScreenRunLedger } | null): void {
+    this.screenWorker?.terminate();
+    this.screenWorker = null;
+    const lost = this.pending.size;
+    this.doneBytes += this.pending.settleAll();
+    if (run) this.screenFramesDone(run, lost);
+  }
+
+  private onScreenWorkerBroken(why: string): void {
+    if (this.stopped) return;
+    this.screenWorker = null;
+    const run = this.screenRun;
+    console.warn(`[remote-viewer] screen codec worker broke: ${why}`);
+    if (!run) return;
+    this.dropScreenWorker(run);
+    this.screenFailure(run, why);
+  }
+
+  /** 그림을 잃었다(컨텍스트 · 멎은 Worker) — 실패로 세지 않고 초기화 장만 청한다. */
+  private onScreenPictureLost(why: string): void {
+    const run = this.screenRun;
+    if (this.stopped || !run || this.screenGaveUp) return;
+    console.warn(`[remote-viewer] screen picture lost in run ${run.ledger.runId}: ${why}`);
+    run.ledger.needReset();
+    run.firstScreen.discard();
+    this.sendScreenReset(run);
+  }
+
+  private restartStalledScreenWorker(nowMs: number): void {
+    const run = this.screenRun;
+    const oldest = this.pending.oldestSubmittedAtMs();
+    if (!run || !this.screenWorker || oldest === null || nowMs - oldest <= REMOTE_SCREEN_WORKER_STALL_MS) return;
+    this.dropScreenWorker(run);
+    this.ensureScreenWorker(run);
+    this.onScreenPictureLost(`no frame came out of the worker for ${REMOTE_SCREEN_WORKER_STALL_MS} ms; restarted it`);
   }
 
   private onDecoderOutput(decoder: VideoDecoder, frame: VideoFrame): void {
@@ -905,6 +1287,7 @@ export class RemoteVideoCanvasDecoder {
       // coded 크기가 아니라 display 크기로 잡는다(소프트웨어 디코드의 codedHeight 는 1440p 에서 1442 다).
       painter.paint(frame, width, height);
       this.videoSize = { width, height };
+      this.drawnCodec = "H.264";
       const tsMs = Math.round(frame.timestamp / 1000);
       this.runLastDrawnTsMs = tsMs;
       if (this.runId !== null) this.lastDrawn = { runId: this.runId, tsMs };
@@ -947,12 +1330,17 @@ export class RemoteVideoCanvasDecoder {
     const nowMs = performance.now();
     if (nowMs >= this.statsDueAtMs) {
       this.statsDueAtMs = nowMs + REMOTE_VIDEO_STATS_INTERVAL_MS;
-      this.hooks.onStats(this.stats.take(nowMs, this.drawnVideoSize(), this.painter?.kind ?? null, this.inputEcho.take(nowMs)));
+      this.hooks.onStats(this.stats.take(nowMs, this.drawnVideoSize(), this.painter?.kind ?? null, this.inputEcho.take(nowMs), this.drawnCodec));
     }
     if (this.doneBytes > 0) {
       const bytes = this.doneBytes;
       this.doneBytes = 0;
       this.hooks.onFramesDone(bytes, this.lastDrawn, this.decoder?.decodeQueueSize ?? 0);
+    }
+    if (this.screenRun) {
+      this.restartStalledScreenWorker(nowMs);
+      this.repeatScreenMessages(nowMs);
+      return;
     }
     if (
       this.decoder &&
