@@ -1,8 +1,11 @@
 //! 변환층 계수 · 부호 있는 정수 문법. 부호기와 복호기가 같은 함수를 돈다.
 //!
-//! 계수 블록의 자리 정보는 JPEG(ITU-T T.81, 1992) 허프만 모델의 (0 의 개수 RRRR)/EOB 기호를 이진 나무로 바꾼 것이다:
-//! [블록 전체가 0?] 다음 계수마다 [EOB?] [앞 0 개수: 0 인가 → 등급 단항 + 가수] [크기 > 1?] [크기 > 2?] [꼬리 Golomb-Rice + 부호].
-//! 크기 꼬리의 길이 규칙은 JPEG-LS(ITU-T T.87, 1998)다. 마지막 계수가 블록 끝이면 EOB 를 보내지 않는다(JPEG 과 같다).
+//! 계수 블록의 자리 정보는 JPEG(ITU-T T.81, 1992) 부록 F.1.4 산술 부호화 모드의 AC 문법이다:
+//! [블록 전체가 0?] 다음 0 아닌 계수 뒤마다 [EOB?], 그 뒤 자리마다 [0 이 아닌가?] 를 0 아닌 자리가 나올 때까지(최대
+//! `POSITION_FLAGS_MAX` 자리 — 그래도 0 이면 남은 0 개수를 T.81 허프만 모델의 RRRR 처럼 [0 인가?] + 등급 단항 + 가수로), 그 계수의
+//! [크기 > 1?] [크기 > 2?] [꼬리 Golomb-Rice + 부호]. 문맥은 T.81 처럼 자리(8x8 지그재그 순번, `POSITION_CONTEXT_START`)에, 이웃 블록의 같은
+//! 주파수 크기와 블록 안 바로 앞 계수의 크기를 더한다. 블록 끝 자리는 [EOB?] 가 아니라고 한 뒤라 0 이 아님이 정해져 있어 쓰지 않고,
+//! 마지막 계수가 블록 끝이면 EOB 를 보내지 않는다(JPEG 과 같다). 크기 꼬리의 길이 규칙은 JPEG-LS(ITU-T T.87, 1998)다.
 
 use crate::binary_range_coder::{AdaptiveBit, BinaryCoder};
 use crate::transform_kernels::LEVEL_MAX;
@@ -31,7 +34,8 @@ pub(crate) const FREQUENCY_BAND: [u8; 64] = {
 };
 
 /// 인코더 결정용 블록 비트 추정 [빈 블록, 상수, × 0 아닌 수, × Σ bitlen(|l|), × 끝 앞 0 의 수] — (계수 종류, 화면내) 별.
-/// 이 문법의 실제 적응 비용을 화면 녹화 240만 블록에 최소제곱으로 맞춘 값(시제품 측정).
+/// 0 개수를 등급으로 한 번에 싣던 앞 문법의 실제 적응 비용을 화면 녹화 240만 블록에 최소제곱으로 맞춘 값이다. 자리 플래그 문법으로
+/// 바꾼 뒤 다시 맞추지 않았다 — 결정의 비용 비교에만 쓰이고 싣는 값은 바꾸지 않는다.
 pub(crate) const ESTIMATED_BLOCK_BITS: [[f32; 5]; 6] = [
     [1.22, 2.21, 1.42, 2.26, 0.35],
     [3.33, 3.81, 1.17, 1.83, 0.71],
@@ -40,6 +44,14 @@ pub(crate) const ESTIMATED_BLOCK_BITS: [[f32; 5]; 6] = [
     [0.38, 3.3, 2.3, 1.9, 0.19],
     [1.87, 3.35, 2.16, 1.58, 0.24],
 ];
+
+/// 자리 문맥 칸의 종류(0 밝기 8x8 · 1 밝기 4x4 · 2 밝기 16x16 · 3 색 16x16)마다 시작 — 칸 = 8x8 지그재그 자리(4x4 는 제 자리 16, 16x16 은
+/// 같은 주파수의 8x8 자리). 화면내 여부는 가르지 않는다. 블록 자체의 자리(16x16 은 256칸) x 화면내로 가른 표는 85KB 라 모델을 값으로
+/// 옮기지 못하고 L1 캐시를 넘어 복호가 느려졌다 — 그보다 조금 덜 줄지만 표를 15KB 로 둔다.
+const POSITION_CONTEXT_START: [usize; 4] = [0, 64, 64 + 16, 64 + 16 + 64];
+const POSITION_CONTEXTS: usize = 64 + 16 + 64 + 64;
+/// 0 이 이어질 때 자리마다 [0 이 아닌가?] 를 쓰는 자리 수. 긴 0 줄까지 자리마다 쓰면 블록당 적응 비트가 3할 늘어 복호 일이 커진다.
+const POSITION_FLAGS_MAX: usize = 8;
 
 /// n x n 지그재그 순서: 순번 → 행 우선 자리(JPEG 1992 의 지그재그).
 const fn zigzag_order<const N: usize>(n: i32) -> [usize; N] {
@@ -191,9 +203,15 @@ pub(crate) struct TransformModel {
     /// 부호 있는 정수: 0 = 벡터 x, 1 = 벡터 y, 2 = 밝기 보상 배율, 3 = 밝기 보상 오프셋
     signed_zero: [AdaptiveBit; 4],
     signed_length: [AdaptiveBit; 64],
+    /// 밝기 보상 값의 부호: 0 = 배율, 1 + (배율 − 64 가 0 · 양 · 음) = 오프셋
+    weight_sign: [AdaptiveBit; 4],
     /// (종류, 화면내) x 이웃 블록 둘이 부호화됐나
     empty_block: [AdaptiveBit; 8 * 4],
-    end_of_block: [AdaptiveBit; 8 * 6 * 3 * 3],
+    /// 자리 칸 x 이웃 같은 주파수 크기(min 2) x 바로 앞 계수 크기(1 · 2 이상)
+    end_of_block: [AdaptiveBit; POSITION_CONTEXTS * 3 * 2],
+    /// 자리 칸 x 이웃 같은 주파수 크기(min 3) x 바로 앞 계수 크기(0 · 1 · 2 이상)
+    coefficient_is_nonzero: [AdaptiveBit; POSITION_CONTEXTS * 4 * 3],
+    /// 자리 플래그 뒤 남은 0 개수: [0 인가?] (종류, 화면내, 대역, 이웃 크기), 등급 (종류, 대역), 가수 (종류, 등급)
     run_is_zero: [AdaptiveBit; 8 * 6 * 4],
     run_category: [AdaptiveBit; 4 * 6 * 4],
     run_mantissa: [AdaptiveBit; 4 * 10],
@@ -228,8 +246,10 @@ impl TransformModel {
             four_vectors: [even; 4],
             signed_zero: [even; 4],
             signed_length: [even; 64],
+            weight_sign: [even; 4],
             empty_block: [even; 8 * 4],
-            end_of_block: [even; 8 * 6 * 3 * 3],
+            end_of_block: [even; POSITION_CONTEXTS * 3 * 2],
+            coefficient_is_nonzero: [even; POSITION_CONTEXTS * 4 * 3],
             run_is_zero: [even; 8 * 6 * 4],
             run_category: [even; 4 * 6 * 4],
             run_mantissa: [even; 4 * 10],
@@ -240,7 +260,7 @@ impl TransformModel {
     }
 
     /// 적응 비트 표 전부, 초기 표의 차례로(꼬리 길이 상태는 적응 비트가 아니라 빠진다).
-    pub(crate) fn tables_mut(&mut self) -> [&mut [AdaptiveBit]; 20] {
+    pub(crate) fn tables_mut(&mut self) -> [&mut [AdaptiveBit]; 22] {
         [
             &mut self.skip,
             &mut self.intra,
@@ -254,8 +274,10 @@ impl TransformModel {
             &mut self.inter_residual,
             &mut self.signed_zero,
             &mut self.signed_length,
+            &mut self.weight_sign,
             &mut self.empty_block,
             &mut self.end_of_block,
+            &mut self.coefficient_is_nonzero,
             &mut self.run_is_zero,
             &mut self.run_category,
             &mut self.run_mantissa,
@@ -347,48 +369,53 @@ pub(crate) fn code_coefficient_block<C: BinaryCoder>(
     corrupt: &mut bool,
 ) -> (u32, usize) {
     let n = levels.len();
-    // 부호기: 다음 0 아닌 자리를 찾는다(복호기에는 0 이라 쓰지 않는다)
-    let next_nonzero = |levels: &[i32], from: usize| -> usize {
-        if C::ENCODES {
-            levels[from..].iter().position(|&v| v != 0).map_or(n, |k| from + k)
-        } else {
-            n
-        }
-    };
+    // 부호기: 마지막 0 아닌 자리 + 1(복호기에는 0 이라 쓰지 않는다)
+    let end = if C::ENCODES { levels.iter().rposition(|&v| v != 0).map_or(0, |k| k + 1) } else { 0 };
     let context_kind = kind * 2 + intra;
-    let first_nonzero = next_nonzero(levels, 0);
     // 블록 전체가 0 인가(JPEG 의 블록 첫 EOB, H.261 의 CBP 비트와 같은 정보)
-    if coder.code_adaptive(&mut m.empty_block[context_kind * 4 + coded_neighbours], first_nonzero == n) {
+    if coder.code_adaptive(&mut m.empty_block[context_kind * 4 + coded_neighbours], end == 0) {
         return (0, 0);
     }
+    let cells = POSITION_CONTEXT_START[kind];
+    let cell_of: &[u8] = if kind == 1 { &IDENTITY8 } else { to_zigzag8 };
     let mut count = 0u32;
     let mut position = 0usize;
-    let mut next = first_nonzero;
     let mut previous_magnitude = 0usize;
     while position < n {
-        let k8 = to_zigzag8[position] as usize;
-        let band = FREQUENCY_BAND[k8] as usize;
-        let neighbour_magnitude = (neighbours[k8] as usize).min(3);
         if count > 0 {
-            let context = ((context_kind * 6 + band) * 3 + previous_magnitude) * 3 + neighbour_magnitude.min(2);
-            if coder.code_adaptive(&mut m.end_of_block[context], next == n) {
+            let neighbour = (neighbours[to_zigzag8[position] as usize] as usize).min(2);
+            if coder.code_adaptive(&mut m.end_of_block[((cells + cell_of[position] as usize) * 3 + neighbour) * 2 + previous_magnitude - 1], position >= end) {
                 break;
             }
         }
-        let run = (next.min(n - 1) - position) as u32;
-        let has_run = coder.code_adaptive(&mut m.run_is_zero[(context_kind * 6 + band) * 4 + neighbour_magnitude], run > 0);
-        let run = if has_run {
-            let base = (kind * 6 + band) * 4;
-            code_category(coder, &mut m.run_category[base..base + 4], &mut m.run_mantissa[kind * 10..kind * 10 + 10], run, 8, corrupt) as usize
-        } else {
-            0
-        };
-        position += run;
-        if position >= n {
-            *corrupt = true;
-            return (count, n);
+        // 0 인 자리를 하나씩 건넌다. 블록 끝 자리는 0 이 아님이 정해져 있다
+        let mut previous = previous_magnitude;
+        let mut flags = 0;
+        let mut found = false;
+        while position + 1 < n && flags < POSITION_FLAGS_MAX {
+            let neighbour = (neighbours[to_zigzag8[position] as usize] as usize).min(3);
+            if coder.code_adaptive(&mut m.coefficient_is_nonzero[((cells + cell_of[position] as usize) * 4 + neighbour) * 3 + previous], levels[position] != 0) {
+                found = true;
+                break;
+            }
+            position += 1;
+            previous = 0;
+            flags += 1;
         }
-        // 크기 문맥 = (종류, 대역 묶음, 블록 안 앞 계수 크기 + 이웃 블록 같은 주파수 크기 묶음), 꼬리 문맥 = (성분, 대역)
+        if !found && position + 1 < n {
+            let rest = if C::ENCODES { levels[position..].iter().position(|&v| v != 0).unwrap_or(0) as u32 } else { 0 };
+            let k8 = to_zigzag8[position] as usize;
+            let band = FREQUENCY_BAND[k8] as usize;
+            if coder.code_adaptive(&mut m.run_is_zero[(context_kind * 6 + band) * 4 + (neighbours[k8] as usize).min(3)], rest > 0) {
+                let base = (kind * 6 + band) * 4;
+                position += code_category(coder, &mut m.run_category[base..base + 4], &mut m.run_mantissa[kind * 10..kind * 10 + 10], rest, 8, corrupt) as usize;
+                if position >= n {
+                    *corrupt = true;
+                    return (count, n);
+                }
+            }
+        }
+        // 크기 문맥 = (종류, 대역 묶음, 블록 안 앞 0 아닌 계수 크기 + 이웃 블록 같은 주파수 크기 묶음), 꼬리 문맥 = (성분, 대역)
         let k8 = to_zigzag8[position] as usize;
         let magnitude_context = (previous_magnitude.min(3) + neighbours[k8] as usize).min(3);
         let band_group = (FREQUENCY_BAND[k8] as usize).min(5) / 2;
@@ -402,17 +429,38 @@ pub(crate) fn code_coefficient_block<C: BinaryCoder>(
         count += 1;
         previous_magnitude = (value.unsigned_abs() as usize).min(2);
         position += 1;
-        next = next_nonzero(levels, position);
     }
     (count, position)
 }
 
-/// 부호 있는 정수(0 여부 · 부호 · 지수 골롬). 벡터 차분(문맥 0, 1)과 밝기 보상 배율 · 오프셋(2, 3).
+/// 부호 있는 정수(0 여부 · 부호 · 지수 골롬) — 벡터 차분(문맥 0, 1). 부호는 반반이다.
 pub(crate) fn code_signed<C: BinaryCoder>(coder: &mut C, m: &mut TransformModel, context: usize, d: i32, corrupt: &mut bool) -> i32 {
+    code_signed_with_sign(coder, m, context, d, None, corrupt)
+}
+
+/// 밝기 보상 배율 − 64(문맥 2)와 오프셋(3, `WEIGHT_OFFSET_UNIT` 로 나눈 값): `code_signed` 와 같은 꼴에 부호만 적응 비트다.
+/// 오프셋 부호의 문맥 = 같은 MB 의 배율 − 64 의 부호 — 배율이 줄면 평균을 메우려 오프셋이 양으로 가는 짝이 장면마다 강하다
+/// (Rissanen · Langdon 1981 의 문맥 모델링, 같은 블록 안의 앞 값만 쓴다).
+pub(crate) fn code_weight_values<C: BinaryCoder>(coder: &mut C, m: &mut TransformModel, scale: &mut i32, offset: &mut i32, corrupt: &mut bool) {
+    // 부호기는 단위의 배수만 넘긴다 — 아니면 여기서 잘려 부호기가 만든 복원과 복호기의 복원이 어긋난다
+    debug_assert!(!C::ENCODES || *offset % WEIGHT_OFFSET_UNIT == 0);
+    let s = code_signed_with_sign(coder, m, 2, *scale - 64, Some(0), corrupt);
+    *scale = 64 + s;
+    let offset_sign = 1 + (s > 0) as usize + 2 * (s < 0) as usize;
+    *offset = WEIGHT_OFFSET_UNIT * code_signed_with_sign(coder, m, 3, *offset / WEIGHT_OFFSET_UNIT, Some(offset_sign), corrupt);
+}
+
+/// 밝기 보상 오프셋을 싣는 단위(x4 정밀도 화소). 1/4 단위는 비트만 먹었다 — 잔차의 DC 가 나머지를 메운다.
+pub(crate) const WEIGHT_OFFSET_UNIT: i32 = 4;
+
+fn code_signed_with_sign<C: BinaryCoder>(coder: &mut C, m: &mut TransformModel, context: usize, d: i32, sign: Option<usize>, corrupt: &mut bool) -> i32 {
     if !coder.code_adaptive(&mut m.signed_zero[context], d != 0) {
         return 0;
     }
-    let negative = coder.code_even(d < 0);
+    let negative = match sign {
+        Some(k) => coder.code_adaptive(&mut m.weight_sign[k], d < 0),
+        None => coder.code_even(d < 0),
+    };
     let v = d.unsigned_abs().max(1);
     let bits = 31 - v.leading_zeros();
     let mut n = 0u32;
@@ -442,6 +490,11 @@ mod tests {
     use super::*;
     use crate::binary_range_coder::{RangeDecoder, RangeEncoder};
 
+    /// 계수 종류(0 밝기 8x8 · 1 밝기 4x4 · 2 밝기 16x16 · 3 색 16x16)마다 블록 크기와 8x8 지그재그 자리 표 — 변환층이 넘기는 짝 그대로다.
+    fn block_shape(kind: usize) -> (usize, &'static [u8]) {
+        [(64, &IDENTITY8[..]), (16, &ZIGZAG4_TO_ZIGZAG8[..]), (256, &ZIGZAG16_TO_ZIGZAG8[..]), (256, &ZIGZAG16_TO_ZIGZAG8[..])][kind]
+    }
+
     fn random_blocks(seed: &mut u32, count: usize) -> Vec<(usize, Vec<i32>)> {
         let mut next = move |range: u32| {
             *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -449,7 +502,7 @@ mod tests {
         };
         (0..count)
             .map(|b| {
-                let n = if b % 3 == 0 { 256 } else { 64 };
+                let n = block_shape(b % 4).0;
                 let levels = (0..n)
                     .map(|_| {
                         let magnitude = match next(40) {
@@ -467,19 +520,56 @@ mod tests {
             .collect()
     }
 
+    /// 모델은 띠마다 · 장마다 값으로 복사되고 복호 내내 만져진다 — 커지면 그만큼 복호가 느려진다.
+    #[test]
+    fn transform_model_stays_small_enough_to_copy() {
+        let size = std::mem::size_of::<TransformModel>();
+        assert!(size <= 20 * 1024, "{size}");
+    }
+
+    /// 표가 모자라면 남은 비트는 반반으로, 넘치면 남는 바이트는 말없이 버려진다 — 둘 다 압축만 조용히 나빠진다.
+    #[test]
+    fn initial_probability_table_covers_exactly_the_adaptive_bits() {
+        let bits: usize = TransformModel::untrained().tables_mut().iter().map(|table| table.len()).sum();
+        assert_eq!(crate::initial_probability_table::training::table_bit_count(TRANSFORM_INITIAL_PROBABILITIES), bits);
+    }
+
+    /// 배율 0..=128 과 오프셋 ±1020(단위의 배수)의 쌍 전부 — 배율 부호, 배율 − 64 가 0 · 양 · 음일 때의 오프셋 부호, 끝값을 다 지난다.
+    #[test]
+    fn every_weight_scale_and_offset_pair_round_trips() {
+        let pairs: Vec<(i32, i32)> = (0..=128).flat_map(|scale| (-1020..=1020).step_by(WEIGHT_OFFSET_UNIT as usize).map(move |offset| (scale, offset))).collect();
+        let mut encoder = RangeEncoder::new(Vec::new());
+        let mut model = TransformModel::new();
+        let mut corrupt = false;
+        for &(scale, offset) in &pairs {
+            let (mut s, mut o) = (scale, offset);
+            code_weight_values(&mut encoder, &mut model, &mut s, &mut o, &mut corrupt);
+            assert_eq!((s, o), (scale, offset));
+        }
+        assert!(!corrupt);
+        let bytes = encoder.finish();
+        let mut decoder = RangeDecoder::new(&bytes);
+        let mut model = TransformModel::new();
+        for &(scale, offset) in &pairs {
+            let (mut s, mut o) = (0, 0);
+            code_weight_values(&mut decoder, &mut model, &mut s, &mut o, &mut corrupt);
+            assert_eq!((s, o), (scale, offset));
+        }
+        assert!(!corrupt && decoder.has_no_trailing_bytes());
+    }
+
     #[test]
     fn coefficient_blocks_with_long_rice_tails_and_the_largest_level_round_trip() {
         let mut seed = 12345;
         let blocks = random_blocks(&mut seed, 600);
         let neighbours = [1u8; 64];
-        let to_zigzag8 = |n: usize| -> &'static [u8] { if n == 256 { &ZIGZAG16_TO_ZIGZAG8 } else { &IDENTITY8 } };
         let mut encoder = RangeEncoder::new(Vec::new());
         let mut model = TransformModel::new();
         let mut corrupt = false;
         let mut written = Vec::new();
-        for (b, (n, levels)) in blocks.iter().enumerate() {
+        for (b, (_, levels)) in blocks.iter().enumerate() {
             let mut levels = levels.clone();
-            written.push(code_coefficient_block(&mut encoder, &mut model, if *n == 256 { 2 } else { 0 }, b % 2, b % 2, &mut levels, &neighbours, b % 3, to_zigzag8(*n), &mut corrupt));
+            written.push(code_coefficient_block(&mut encoder, &mut model, b % 4, b % 2, b % 2, &mut levels, &neighbours, b % 3, block_shape(b % 4).1, &mut corrupt));
         }
         assert!(!corrupt);
         let bytes = encoder.finish();
@@ -487,7 +577,7 @@ mod tests {
         let mut model = TransformModel::new();
         for (b, (n, levels)) in blocks.iter().enumerate() {
             let mut read = vec![0i32; *n];
-            let result = code_coefficient_block(&mut decoder, &mut model, if *n == 256 { 2 } else { 0 }, b % 2, b % 2, &mut read, &neighbours, b % 3, to_zigzag8(*n), &mut corrupt);
+            let result = code_coefficient_block(&mut decoder, &mut model, b % 4, b % 2, b % 2, &mut read, &neighbours, b % 3, block_shape(b % 4).1, &mut corrupt);
             assert_eq!(&read, levels, "block {b}");
             assert_eq!(result, written[b]);
         }
@@ -499,9 +589,9 @@ mod tests {
             let mut model = TransformModel::new();
             let mut corrupt = false;
             for b in 0..40 {
-                let n = if b % 3 == 0 { 256 } else { 64 };
+                let (n, to_zigzag8) = block_shape(b % 4);
                 let mut read = vec![0i32; n];
-                code_coefficient_block(&mut decoder, &mut model, if n == 256 { 2 } else { 0 }, 0, 0, &mut read, &neighbours, 0, to_zigzag8(n), &mut corrupt);
+                code_coefficient_block(&mut decoder, &mut model, b % 4, 0, 0, &mut read, &neighbours, 0, to_zigzag8, &mut corrupt);
                 assert!(read.iter().all(|v| v.unsigned_abs() <= LEVEL_MAX));
                 if corrupt {
                     break;

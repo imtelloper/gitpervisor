@@ -60,15 +60,15 @@ const FIXED_VECTOR_EXPECTED: [&[(usize, u64, u64)]; 3] = [
     &[
         (5988, 0xfee6fac35ec0447d, 0x50bda6f9f056dedb),
         (781, 0xd67e029a405fc66c, 0x38e599ebd2ecb5cd),
-        (548, 0x510b5139357cadfd, 0xfe6b950ec9e97be0),
+        (548, 0xde23f55a3499a95b, 0xfe6b950ec9e97be0),
         (442, 0x5f8cdb55567e9e22, 0xe339029e4685b18a),
     ],
     &[
         (17240, 0x6656d81b26ef5598, 0x73042989788f578f),
-        (1055, 0xa37522052245efe8, 0x0bf788bf0ba7cdf6),
+        (1053, 0x68e9439823fc76ac, 0x0bf788bf0ba7cdf6),
         (749, 0xa723ad5f1ad27dd0, 0x3835186d054d1a19),
-        (490, 0x1de3c9f1cc8415a2, 0xe9b30366e692adf6),
-        (1154, 0x6c10b9d85fb14f19, 0x355d49e70aaf702a),
+        (483, 0xb83292c352a9e06f, 0x13a5a12b13e68cd9),
+        (1155, 0xab20c28c7dcc0340, 0x355d49e70aaf702a),
     ],
 ];
 

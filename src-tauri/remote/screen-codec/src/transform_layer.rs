@@ -3,7 +3,7 @@
 //! 도구는 전부 2006년 이전 공개(MPEG-4 Visual · H.263 급): 8x8 · 16x16 정수 DCT(인터 밝기 8x8 은 4x4 넷으로 나눌 수 있다 — 가변 블록
 //! 크기 DCT, Chen 1989 · Vaisey · Gersho 1992), 균일 데드존 양자화, MPEG-4 식 DC 예측, 16x16 1/4 화소 움직임 보상(밝기는 MPEG-4 8탭,
 //! 색은 MB 마다 8탭 또는 쌍선형을 명시 — 적응 보간 필터, Wedi 2002), H.263 중앙값 벡터 예측, H.263 Annex J 디블로킹, 블록 밝기 보상 a·ref + b
-//! (Kamikura 1998 · Gilge 1988), 양자화 간격은 MPEG-2 비선형 눈금(ISO/IEC 13818-2:1994 표 7-6) 식.
+//! (Kamikura 1998 · Gilge 1988 — 배율 a 는 1/64 단위, 오프셋 b 는 `WEIGHT_OFFSET_UNIT` 단위, 부호는 적응 비트), 양자화 간격은 MPEG-2 비선형 눈금(ISO/IEC 13818-2:1994 표 7-6) 식.
 //! 색은 BT.709 YCbCr(x4 정밀도, 정수) 4:4:4 이고 색 평면은 늘 16x16 변환이다. 참조는 YCbCr 평면으로 들고 있고 바뀐 MB 만 다시 읽는다.
 //!
 //! 장 벡터 목록: 변환층 앞에 이 장에서 많이 쓰는 벡터를 최대 넷 명시로 싣고, 인터 MB 는 벡터를 [목록에서?] 다음 목록 번호(고정 길이
@@ -1140,8 +1140,7 @@ impl TransformBandSyntax<'_> {
             }
             d.weighted = d.reference == 0 && coder.code_adaptive(&mut self.model.weighted_prediction, d.weighted);
             if d.weighted {
-                d.weight_scale = 64 + code_signed(coder, &mut self.model, 2, d.weight_scale - 64, corrupt);
-                d.weight_offset = code_signed(coder, &mut self.model, 3, d.weight_offset, corrupt);
+                code_weight_values(coder, &mut self.model, &mut d.weight_scale, &mut d.weight_offset, corrupt);
                 if !(0..=128).contains(&d.weight_scale) || d.weight_offset.abs() > 1020 {
                     *corrupt = true;
                 }
@@ -1400,7 +1399,7 @@ mod tests {
             d.sharp_chroma = has_fraction(&[d.mv]) && next(2) == 1;
             // 밝기 보상 값도 그대로 돌아와야 한다 — 같은 값 · 다른 값 · 보상 없음이 섞이게
             d.weighted = next(3) > 0;
-            (d.weight_scale, d.weight_offset) = if d.weighted && next(2) == 0 { (70, -12) } else if d.weighted { (40 + next(60) as i32, next(200) as i32 - 100) } else { (64, 0) };
+            (d.weight_scale, d.weight_offset) = if d.weighted && next(2) == 0 { (70, -12) } else if d.weighted { (40 + next(60) as i32, (next(50) as i32 - 25) * WEIGHT_OFFSET_UNIT) } else { (64, 0) };
             // 앞 장 참조 MB 는 정수 화소 벡터 하나뿐이다(밝기 보상 · 8탭 색 플래그가 없다)
             d.reference = next(TRANSFORM_REFERENCES_MAX as u32) as usize;
             if d.reference > 0 {

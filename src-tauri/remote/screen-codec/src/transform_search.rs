@@ -17,7 +17,7 @@
 
 use crate::binary_range_coder::{bit_cost_in_256ths, AdaptiveBit, BinaryCoder, RangeEncoder};
 use crate::encoder_threads::EncoderThreads;
-use crate::transform_coefficients::{ESTIMATED_BLOCK_BITS, ZIGZAG16, ZIGZAG4, ZIGZAG8, ZIGZAG_POSITION16, ZIGZAG_POSITION4, ZIGZAG_POSITION8};
+use crate::transform_coefficients::{WEIGHT_OFFSET_UNIT, ESTIMATED_BLOCK_BITS, ZIGZAG16, ZIGZAG4, ZIGZAG8, ZIGZAG_POSITION16, ZIGZAG_POSITION4, ZIGZAG_POSITION8};
 use crate::transform_kernels::*;
 use crate::transform_layer::*;
 use std::ops::Range;
@@ -169,6 +169,11 @@ fn vector_bits(d: i32) -> f32 {
     }
 }
 
+/// 밝기 보상의 머리 비트 추정: 플래그 + 배율 + 오프셋(실린 단위로).
+fn weight_value_bits(scale: i32, offset: i32) -> f32 {
+    2.0 + vector_bits(scale - 64) + vector_bits(offset / WEIGHT_OFFSET_UNIT)
+}
+
 fn transform_lambda(q: u8) -> f32 {
     let step = transform_step(q as i32) as f32 / 16.0;
     TRANSFORM_LAMBDA_SCALE * step * step
@@ -272,7 +277,7 @@ struct InterProposal {
 fn inter_vector_cost(pricing: &InterMacroblockPricing, mv: [i32; 2], weight: Option<(i32, i32)>) -> f32 {
     let mut cost = pricing.bits(mv) + 1.0;
     if let Some((scale, offset)) = weight {
-        cost += 2.0 + vector_bits(scale - 64) + vector_bits(offset);
+        cost += weight_value_bits(scale, offset);
     }
     cost
 }
@@ -840,6 +845,65 @@ impl FrameDecision<'_> {
         sum_of_absolute_differences(source, previous) as i64 * 64 <= 256 * (self.step as i64 / 16) * EARLY_SKIP_SCALE
     }
 
+    /// 평균 오차 문턱을 넘은 MB 를 두 가지로 한 번 더 거른다(둘 다 비용 비교 없이 결정을 건너뛰는 탐색 가지치기다).
+    /// ① 어느 화소의 오차도 양자화 간격(/16)을 넘지 않는다 — 평평한 바탕 위의 선 · 글자 가장자리가 움직인 MB 는 오차가 몇 화소에 몰려
+    ///    평균은 작은데, 그대로 두면 옛 자리에 잔상이 남아 뒤 장이 더 비싸게 고친다(반투명 창 · 화면 전환 애니메이션).
+    /// ② 장 벡터 목록의 첫 벡터(이 장의 지배 움직임)가 0 이 아니면 그 벡터로 옮긴 예측의 밝기 SAD 가 그대로보다 작을 때 건너뛰지 않는다 —
+    ///    지도를 끄는 장의 매끈한 영역은 그대로여도 평균 오차가 작지만 목록 벡터 하나(잔차 없음)가 거의 정확하다.
+    fn early_skip_survives(&self, x0: i32, y0: i32, source: &MacroblockPixels, skip_prediction: &MacroblockPixels) -> bool {
+        let l = self.layer;
+        let max_error = self.step / 16;
+        let within = source.planes.iter().zip(&skip_prediction.planes).all(|(a, b)| a.iter().zip(b).all(|(&x, &y)| (x as i32 - y as i32).abs() <= max_error));
+        if !within || self.intra_only {
+            return within;
+        }
+        match self.frame_vectors.as_slice().first() {
+            Some(&v) if v != [0, 0] && l.vector_in_range(x0, y0, 16, v) => {
+                let mut moved = [0i16; 256];
+                interpolate_bilinear(&l.reference[0], x0, y0, v, &mut moved);
+                sum_of_absolute_differences(&source.planes[0], &moved) >= sum_of_absolute_differences(&source.planes[0], &skip_prediction.planes[0])
+            }
+            _ => true,
+        }
+    }
+
+    /// 조기 skip 에서 풀려난 MB 에, 조기 skip 이 0 벡터에 하는 일을 장 벡터 목록의 첫 벡터에 한다: 그 벡터로 옮긴 실제 예측이 세 평면 모두
+    /// 조기 skip 과 같은 문턱(평균 오차 · 화소 최대 오차) 안이면 탐색 없이 "인터 · 목록 첫 벡터 · 잔차 없음"으로 정한다. 지도를 끄는 장에서
+    /// 풀려난 MB 의 대부분이 끝까지 재도 이 결정으로 갔다 — 전역 움직임을 따르는 MB 를 따로 재지 않는 것은 MPEG-4 Visual(1999)의 전역 움직임
+    /// 보상과 같은 생각이고, 비트열은 그대로다. 색은 쌍선형부터 시험한다: 8탭부터 시험하면 장마다 다시 보간한 색이 날카로워지며 어긋나
+    /// map_pan 이득의 2/3 를 잃었다. 풀려나지 않은 MB(0 벡터로 문턱을 못 넘은 MB)까지 이렇게 정하면 잔차로 고쳤어야 할 MB 가 잔차 없이 나가
+    /// 지도 장면 이득의 대부분을 잃었다.
+    fn early_list_vector(&self, mbx: i32, mby: i32, source: &MacroblockPixels, out: &mut DecidedMacroblock) -> Option<(f32, i64)> {
+        let l = self.layer;
+        let (x0, y0) = (mbx * 16, mby * 16);
+        let v = *self.frame_vectors.as_slice().first()?;
+        if self.intra_only || v == [0, 0] || !l.vector_in_range(x0, y0, 16, v) {
+            return None;
+        }
+        let max_error = self.step / 16;
+        let close = |a: &MacroblockPlane, b: &MacroblockPlane| self.is_nearly_unchanged(a, b) && a.iter().zip(b).all(|(&x, &y)| (x as i32 - y as i32).abs() <= max_error);
+        let mut prediction = EMPTY_MACROBLOCK;
+        interpolate_luma_quarter_pel(&l.reference[0], x0, y0, v, &mut prediction.planes[0]);
+        if !close(&source.planes[0], &prediction.planes[0]) {
+            return None;
+        }
+        let fraction = has_fraction(&[v]);
+        let sharp = [false, true].into_iter().take(1 + fraction as usize).find(|&sharp| {
+            for plane in 1..3 {
+                chroma_interpolation(sharp)(&l.reference[plane], x0, y0, v, &mut prediction.planes[plane]);
+            }
+            (1..3).all(|p| close(&source.planes[p], &prediction.planes[p]))
+        })?;
+        // 비트 추정은 끝까지 잰 결정의 잔차 없는 인터(`consider_chroma` 의 배치 0)와 같은 셈이다 — 무손실 묶음과 같은 저울로 견주게
+        let pricing = self.inter_macroblock_pricing(mbx, mby, self.predicted_vector(mbx, mby));
+        let filter_bits = if fraction { adaptive_bit_cost(&l.model.sharp_chroma_prediction, sharp) } else { 0.0 };
+        let bits = pricing.reference[0] + inter_vector_cost(&pricing, v, None) + filter_bits + pricing.residual[0];
+        out.pick = MacroblockPick { t16: true, weight_scale: 64, mv: v, sharp_chroma: sharp, ..MacroblockPick::default() };
+        out.levels = [[0; 256]; 6];
+        out.pixels = prediction;
+        Some((bits, squared_error(source, &prediction)))
+    }
+
     /// 이웃(왼쪽, 줄 첫 MB 는 위)이 변환이면 변환부터 재고 그 비용을 묶음 추정의 상한으로, 아니면 묶음부터 세고 그 비용을 변환 탐색의
     /// 상한으로 넘긴다. 어느 차례든 상한은 비용 하한 비교라 결정은 같다 — 무손실 추정과 변환 탐색 중 질 쪽을 일찍 멈추려는 것이다.
     fn decide_macroblock(&self, mbx: i32, mby: i32, bundle_quote: &(dyn Fn(usize, usize, f64) -> BundleQuote + Sync)) {
@@ -898,17 +962,23 @@ impl FrameDecision<'_> {
         }
         let skip_error = squared_error(source, &skip_prediction);
         // 조기 skip 은 세 평면을 다 본다 — 밝기만 보면 밝기가 같고 색만 바뀐 화면이 영영 안 나간다
-        let is_early_skip = source.planes.iter().zip(&skip_prediction.planes).all(|(a, b)| self.is_nearly_unchanged(a, b));
+        let nearly_unchanged = source.planes.iter().zip(&skip_prediction.planes).all(|(a, b)| self.is_nearly_unchanged(a, b));
+        let freed = nearly_unchanged && !self.early_skip_survives(x0, y0, source, &skip_prediction);
         out.pick = MacroblockPick { skip: true, ..MacroblockPick::default() };
         out.pixels = skip_prediction;
-        if is_early_skip {
+        if nearly_unchanged && !freed {
             return (1.0, skip_error);
+        }
+        if freed {
+            if let Some(decided) = self.early_list_vector(mbx, mby, source, out) {
+                return decided;
+            }
         }
         let mut best = BestSoFar { choice: BestChoice::Skip, cost: f32::MAX, distortion: 0 };
         best.consider(BestChoice::Skip, lambda, 1.0, skip_error);
 
         let mut candidates = [None::<InterCandidate>; INTER_CANDIDATES_MEASURED];
-        let inter_sad = if self.intra_only { u32::MAX } else { self.choose_inter(mbx, mby, source, ceiling, &mut best, &mut candidates) };
+        let inter_sad = if self.intra_only { u32::MAX } else { self.choose_inter(mbx, mby, source, ceiling, freed, &mut best, &mut candidates) };
         let intra = self.intra_trial(mbx, mby, source, inter_sad, ceiling, &mut best);
         let bits = (best.cost - best.distortion as f32) / lambda;
         match best.choice {
@@ -939,12 +1009,15 @@ impl FrameDecision<'_> {
     }
 
     /// 인터 후보를 재서 `best` 에 견주고 `candidates` 에 남긴다. 반환 = 인터의 가장 작은 밝기 SAD(화면내를 잴지 정하는 하한).
+    /// `freed` = 조기 skip 에서 풀려난(거의 그대로인) MB: 탐색 · 칸 벡터 넷 · 밝기 보상 · 앞 장 참조 없이 0 · 예측 · 목록 첫 벡터만 진짜 J 로
+    /// 견준다. 풀려난 MB 가 탐색과 후보 측정을 다 돌면 인코드 시간이 기준보다 늘었다(map_pan x1.05, ui_anim x1.18).
     fn choose_inter(
         &self,
         mbx: i32,
         mby: i32,
         source: &MacroblockPixels,
         ceiling: f32,
+        freed: bool,
         best: &mut BestSoFar,
         candidates: &mut [Option<InterCandidate>; INTER_CANDIDATES_MEASURED],
     ) -> u32 {
@@ -955,7 +1028,14 @@ impl FrameDecision<'_> {
         let predicted = self.predicted_vector(mbx, mby);
         let pricing = self.inter_macroblock_pricing(mbx, mby, predicted);
         let (starts, start_count) = self.search_starts(mbx, mby, predicted);
-        let (mv, sad16, cheapest_listed) = self.search_vector(&source.planes[0], x0, y0, &starts[..start_count], &pricing, lambda_sad);
+        let (mv, sad16, cheapest_listed) = if freed {
+            let mut still = [0i16; 256];
+            copy_macroblock_plane(&l.reference[0], x0, y0, &mut still);
+            let listed = self.frame_vectors.as_slice().first().copied().filter(|&v| v != [0, 0] && l.vector_in_range(x0, y0, 16, v));
+            ([0, 0], sum_of_absolute_differences(&source.planes[0], &still), listed)
+        } else {
+            self.search_vector(&source.planes[0], x0, y0, &starts[..start_count], &pricing, lambda_sad)
+        };
         // 후보(벡터 · 밝기 보상 · 칸 벡터 넷)마다 밝기 예측을 만들고 SATD + √λ · 벡터 비트로 줄을 세워, 앞의 `INTER_CANDIDATES_MEASURED` 개만
         // 변환 · 양자화까지 한 진짜 J 로 견준다 — 후보 셋 넷의 변환이 MB 결정 시간의 대부분이었다
         let mut proposals = [None::<InterProposal>; INTER_CANDIDATES_MAX];
@@ -997,7 +1077,7 @@ impl FrameDecision<'_> {
         if let Some(v) = cheapest_listed.filter(|&v| v != mv && v != predicted) {
             propose(v, None, None, luma_prediction_for(v), 0);
         }
-        if let Some(vectors) = self.four_vector_search(source, mbx, mby, mv, sad16, &pricing, lambda_sad) {
+        if let Some(vectors) = (!freed).then(|| self.four_vector_search(source, mbx, mby, mv, sad16, &pricing, lambda_sad)).flatten() {
             let mut luma = [0i16; 256];
             four_vector_plane(&l.reference[0], x0, y0, &vectors, interpolate_luma_quarter_pel, &mut luma);
             propose(vectors[0], None, Some(vectors), luma, 0);
@@ -1005,7 +1085,7 @@ impl FrameDecision<'_> {
         // 밝기 보상은 찾은 벡터 · 0 벡터 · 예측 벡터 셋에 각각 시험한다: 밝기가 바뀌면 보상 없는 SAD 탐색이 엉뚱한 벡터를 고르기 쉽다
         let mut tried: [[i32; 2]; 3] = [[i32::MIN; 2]; 3];
         for (k, v) in [mv, [0, 0], predicted].into_iter().enumerate() {
-            if tried.contains(&v) || !l.vector_in_range(x0, y0, 16, v) {
+            if freed || tried.contains(&v) || !l.vector_in_range(x0, y0, 16, v) {
                 continue;
             }
             tried[k] = v;
@@ -1015,7 +1095,7 @@ impl FrameDecision<'_> {
                 propose(v, Some((scale, offset)), None, plain, 0);
             }
         }
-        if l.older_references_in_frame {
+        if l.older_references_in_frame && !freed {
             for &(age, v) in &l.search.older_hints {
                 if l.vector_in_range(x0, y0, 16, v) {
                     let mut pixels = EMPTY_MACROBLOCK;
@@ -1437,14 +1517,17 @@ fn weighted_prediction_fit(source: &MacroblockPlane, prediction: &MacroblockPlan
     }
     let denominator = 256 * sxx - sx * sx;
     let scale = if denominator > 256 * 256 * 16 { ((256 * sxy - sx * sy) * 64 + denominator / 2).div_euclid(denominator).clamp(0, 128) as i32 } else { 64 };
-    let offset = ((sy * 64 - scale as i64 * sx) / (256 * 64)).clamp(-1020, 1020) as i32;
+    // 오프셋은 싣는 단위의 배수로만 고른다(가까운 배수로 반올림)
+    let unit = WEIGHT_OFFSET_UNIT as i64;
+    let offset = ((sy * 64 - scale as i64 * sx) / (256 * 64)).clamp(-1020, 1020);
+    let offset = ((offset + unit / 2).div_euclid(unit) * unit).clamp(-1020 / unit * unit, 1020 / unit * unit) as i32;
     if scale == 64 && offset == 0 {
         return None;
     }
     let mut weighted = *prediction;
     apply_weight_to_plane(&mut weighted, true, scale, offset);
     let weighted_sad = sum_of_absolute_differences(source, &weighted);
-    if (weighted_sad as f32) + lambda_sad * (2.0 + vector_bits(scale - 64) + vector_bits(offset)) < plain_sad as f32 {
+    if (weighted_sad as f32) + lambda_sad * weight_value_bits(scale, offset) < plain_sad as f32 {
         Some((scale, offset, weighted_sad))
     } else {
         None

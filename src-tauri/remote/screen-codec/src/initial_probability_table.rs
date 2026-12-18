@@ -97,6 +97,21 @@ pub(crate) mod training {
         out
     }
 
+    /// 표 바이트가 적은 적응 비트 수 — 층의 비트 수와 맞는지 견주는 데 쓴다.
+    pub(crate) fn table_bit_count(bytes: &[u8]) -> usize {
+        let (mut position, mut bits) = (0, 0);
+        while position < bytes.len() {
+            if bytes[position] == 0 {
+                bits += bytes[position + 1] as usize + 1;
+                position += 2;
+            } else {
+                bits += 1;
+                position += 1;
+            }
+        }
+        bits
+    }
+
     #[test]
     fn initial_table_bytes_load_back_into_the_same_probabilities() {
         let counts: Vec<[u64; 2]> = (0..1000u64).map(|i| if i % 7 < 3 { [0, 0] } else { [i % 13, i % 5] }).collect();

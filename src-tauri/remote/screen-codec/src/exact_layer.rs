@@ -1454,6 +1454,13 @@ fn walk_seen_colors<C: BinaryCoder>(
 mod tests {
     use super::*;
 
+    /// 표가 모자라면 남은 비트는 반반으로, 넘치면 남는 바이트는 말없이 버려진다 — 둘 다 압축만 조용히 나빠진다.
+    #[test]
+    fn initial_probability_table_covers_exactly_the_adaptive_bits() {
+        let bits: usize = ExactAdaptiveState::untrained().tables_mut().iter().map(|table| table.len()).sum();
+        assert_eq!(crate::initial_probability_table::training::table_bit_count(EXACT_INITIAL_PROBABILITIES), bits);
+    }
+
     #[test]
     fn the_log_odds_tables_follow_their_formulas() {
         for (i, &p) in PROBABILITY_FROM_LOG_ODDS.iter().enumerate() {
