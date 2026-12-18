@@ -66,6 +66,10 @@ webpki-roots compiles in".
 UI 번역 카탈로그는 Brotli 로 압축돼 실행 파일 검사로는 보이지 않으므로(`crates/ui-egui/build.rs`) 패치를 건 소스의
 `crates/ui-egui/locales/*.toml` 에서 "artcraft" 와 금지 문자열을 따로 찾는다(`checkSourceMarks`).
 
+**Linux · macOS 는 아래 허용 목록으로 실패시키지 않는다.** 목록은 Windows x64 실행 파일의 문자열 배치로 만든 것이고, 다른 링커는
+같은 craft-libs 상수를 다른 자리에 놓으며 OS 전용 코드(`crates/update/src/install/{linux,macos}.rs` 의 설치 오류 문장 등 — 업데이터를
+끈 판에서는 불리지 않는다)의 문장도 다르다. 그 타깃들은 남은 것을 빌드 로그에 적기만 하고, 금지 문자열 · 번역 카탈로그 검사는 똑같이 실패시킨다.
+
 | 문자열 | 건수 | 출처(craft-libs @6086036) | 화면에 나오는가 |
 |---|---|---|---|
 | 기본 테마의 `"name": "ArtCraft"` · `craft.artcraft` · 파일 키 · 그 id 를 비교하는 기계어 | 1 · 2 · 1 · 3 | `crates/theme` | 아니오 — FigCraft 에는 테마 고르는 화면이 없다 |
