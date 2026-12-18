@@ -404,6 +404,7 @@ impl ViewerNetUnderTest {
                 let (keyframe, _ts_ms) = decode_video_frame_meta([body[0], body[1], body[2], body[3], body[4]]);
                 ViewerOutput::Video { keyframe, avcc_frame_len: body.len() - VIDEO_FRAME_META_BYTES }
             }
+            (LocalFrameKind::ViewVideo, _) => panic!("the viewer net sent an extra view's video, but no test here opens one"),
         }
     }
 

@@ -497,10 +497,10 @@ function koHostNotice(notice: RemoteHostNotice): string {
         ? `원격 PC의 인코더가 바뀌었습니다: ${notice.detail}`
         : "원격 PC의 인코더가 바뀌었습니다.";
     case "captureToolMissing":
-      // detail "openh264" = 그 PC 에 쓸 수 있는 H.264 인코더가 없다(Cisco OpenH264 를 아직 안 받았거나 껐다 — session_guard.rs). 새 앱끼리는
-      // 자체 화면 코덱이라 H.264 가 필요 없다 — 이 알림은 [동영상 모드]를 켰거나 원격 PC 의 앱이 옛 버전일 때만 온다.
+      // detail "openh264" = 그 PC 에 쓸 수 있는 H.264 인코더가 없다(Cisco OpenH264 를 아직 안 받았거나 껐다 — session_guard.rs). 새 앱끼리의
+      // 주 화면은 자체 화면 코덱이라 H.264 가 필요 없다 — 이 알림은 [동영상 모드] · 모니터 새 창(늘 H.264) · 옛 버전 앱일 때 온다.
       return notice.detail === "openh264"
-        ? "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다 — [동영상 모드]를 끄면 H.264 없이 화면을 받습니다. 원격 PC의 앱이 옛 버전이면 그 PC의 설정 › 원격에서 OpenH264 코덱을 받거나 앱을 업데이트하세요."
+        ? "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다 — [동영상 모드]와 모니터 새 창은 H.264로 보냅니다([동영상 모드]를 끄면 주 화면은 H.264 없이 받습니다). 그 PC의 설정 › 원격에서 OpenH264 코덱을 받거나, 그 PC의 앱이 옛 버전이면 업데이트하세요."
         : "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -549,7 +549,7 @@ function enHostNotice(notice: RemoteHostNotice): string {
         : "The remote PC switched encoders.";
     case "captureToolMissing":
       return notice.detail === "openh264"
-        ? "The remote PC has no H.264 encoder it can use — turn off [Video mode] to receive the screen without H.264. If the app on the remote PC is an older version, download the OpenH264 codec in Settings › Remote on that PC or update the app."
+        ? "The remote PC has no H.264 encoder it can use — [Video mode] and monitors opened in a new window are sent as H.264 (turn off [Video mode] to receive the main view without H.264). Download the OpenH264 codec in Settings › Remote on that PC, or update the app there if it is an older version."
         : "The app on the remote PC is out of date — update it.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -728,7 +728,7 @@ const ko = {
     idleInvalid: (max: number) => `0~${max} 사이의 정수를 넣으세요`,
     openh264: "OpenH264 코덱 받기",
     openh264Hint:
-      "Cisco 서버에서 직접 받습니다(약 1MB). 하드웨어 인코더가 없는 PC와 Linux에서, 상대가 [동영상 모드]를 켰거나 옛 버전 앱으로 접속할 때만 이 PC의 화면을 보내는 데 씁니다 — 새 앱끼리는 이것 없이 됩니다. 끄면 받지 않고 받아 둔 파일도 지웁니다.",
+      "Cisco 서버에서 직접 받습니다(약 1MB). 하드웨어 인코더가 없는 PC와 Linux에서, 상대가 [동영상 모드]를 켰거나, 모니터를 새 창으로 보거나, 옛 버전 앱으로 접속할 때 이 PC의 화면을 보내는 데 씁니다 — 새 앱끼리의 주 화면은 이것 없이 됩니다. 끄면 받지 않고 받아 둔 파일도 지웁니다.",
     openh264StateMissing: "아직 받지 않았습니다",
     openh264StateDownloading: "받는 중…",
     openh264StateReady: (version: string) => `준비됨 (${version})`,
@@ -903,7 +903,7 @@ const ko = {
     displayCardNewWindowTitle: "이 모니터를 새 창에서 같이 봅니다",
     viewWindowTitle: (hostName: string, displayNumber: number) => `${hostName} · 모니터 ${displayNumber}`,
     viewWindowWaiting: "원격 PC 의 화면을 기다리는 중…",
-    viewWindowEnded: "이 모니터 창은 끝났습니다 — 원격 PC 가 이 모니터를 더 보내지 않습니다(주 화면이 이 모니터를 골랐거나 모니터 구성이 바뀌었습니다).",
+    viewWindowEnded: "이 모니터 창은 끝났습니다 — 원격 PC 가 이 모니터를 더 보내지 않습니다(주 화면이 이 모니터를 골랐거나, 모니터 구성이 바뀌었거나, 원격 PC가 이 모니터를 보낼 수 없습니다 — 주 창의 알림을 보세요).",
     viewWindowReopen: "다시 보기",
     viewWindowAttachFailed: (error: string) => `이 모니터 창을 열지 못했습니다: ${error}`,
     pause: "일시정지",
@@ -1092,7 +1092,7 @@ export const remoteText = defineText(ko, {
       idleInvalid: (max) => `Enter a whole number from 0 to ${max}`,
       openh264: "Download the OpenH264 codec",
       openh264Hint:
-        "Downloaded directly from Cisco's server (about 1 MB). On PCs without a hardware encoder and on Linux, used to send this PC's screen only when the other side turns on [Video mode] or connects with an older version of the app — newer apps work without it. Turning it off stops downloading and deletes the downloaded file.",
+        "Downloaded directly from Cisco's server (about 1 MB). On PCs without a hardware encoder and on Linux, used to send this PC's screen when the other side turns on [Video mode], opens a monitor in a new window, or connects with an older version of the app — the main view between newer apps works without it. Turning it off stops downloading and deletes the downloaded file.",
       openh264StateMissing: "Not downloaded yet",
       openh264StateDownloading: "Downloading…",
       openh264StateReady: (version) => `Ready (${version})`,
@@ -1267,7 +1267,7 @@ export const remoteText = defineText(ko, {
       displayCardNewWindowTitle: "Also view this monitor in a new window",
       viewWindowTitle: (hostName, displayNumber) => `${hostName} · display ${displayNumber}`,
       viewWindowWaiting: "Waiting for the remote PC's screen…",
-      viewWindowEnded: "This display window has ended — the remote PC no longer sends this monitor (the main view chose it, or the monitors changed).",
+      viewWindowEnded: "This display window has ended — the remote PC no longer sends this monitor (the main view chose it, the monitors changed, or the remote PC cannot send it — see the notice in the main window).",
       viewWindowReopen: "View again",
       viewWindowAttachFailed: (error) => `Could not open this display window: ${error}`,
       pause: "Pause",

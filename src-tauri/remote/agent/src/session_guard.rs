@@ -229,9 +229,14 @@ impl SessionGuard {
         // 커서는 늘 영상에 그린다 — 뷰어 포인터는 주 화면 창의 것이다
         let candidates: Vec<_> = self.backend.view_capture_child_specs(display_id, rung, viewer_box).into_iter().map(|spec| capture_spec_with_video_cursor(spec, true)).collect();
         let openh264 = crate::h264_openh264::cisco_openh264_library_for_this_process().map(drop).map_err(|unusable| unusable.to_string());
-        let candidates = match encoder_candidates_for_this_host(candidates, openh264) {
-            Ok((candidates, _)) => candidates,
-            Err(notice) => return ended(&self.net, &format!("{:?}", notice.kind)),
+        let candidates = match view_encoder_candidates(candidates, openh264) {
+            Ok(candidates) => candidates,
+            Err(notice) => {
+                if let Some(notice) = notice {
+                    self.net.send_message(&AgentToNetMessage::Notice(notice));
+                }
+                return ended(&self.net, "no encoder candidate is left");
+            }
         };
         let slot = usize::from(view - 1);
         if self.view_captures[slot].is_none() {
@@ -689,6 +694,16 @@ fn encoder_candidates_for_this_host(candidates: Vec<crate::capture_supervisor::C
     Ok((candidates, left_out && !has_screen_codec))
 }
 
+/// 보조 화면의 후보(늘 H.264 — gsc 후보가 없다). Err(Some) = 주 창에도 알릴 사유다: 주 화면은 gsc 로 잘 나와도 보조 화면은 OpenH264 가 없으면
+/// 못 뜨는데, `ViewEnded` 만으로는 보조 창이 엉뚱한 사유(모니터 구성 변경)를 보인다. 후보가 처음부터 없는 것(NoDisplay)은 그 모니터만의 일이라
+/// 세션 전체의 알림으로 올리지 않는다.
+fn view_encoder_candidates(candidates: Vec<crate::capture_supervisor::CaptureChildSpec>, openh264: Result<(), String>) -> Result<Vec<crate::capture_supervisor::CaptureChildSpec>, Option<RemoteHostNotice>> {
+    match encoder_candidates_for_this_host(candidates, openh264) {
+        Ok((candidates, _)) => Ok(candidates),
+        Err(notice) if notice.kind == RemoteHostNoticeKind::NoDisplay => Err(None),
+        Err(notice) => Err(Some(notice)),
+    }
+}
 
 #[cfg(all(test, feature = "fake-agent"))]
 mod tests {
@@ -1440,5 +1455,17 @@ mod encoder_candidate_tests {
         for openh264 in [Ok(()), missing()] {
             assert_eq!(names(encoder_candidates_for_this_host(Vec::new(), openh264)), Err(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None }));
         }
+    }
+
+    /// 보조 화면이 OpenH264 가 없어 못 뜨면 주 창에도 코덱 안내가 간다 — 주 화면이 gsc 로 나오는 세션에서는 그 밖에 알 길이 없다.
+    #[test]
+    fn an_extra_view_without_an_h264_encoder_tells_the_main_window_why() {
+        let missing = || Err("the library is not there".to_string());
+        let names = |result: Result<Vec<CaptureChildSpec>, Option<RemoteHostNotice>>| result.map(|specs| specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>());
+        assert_eq!(names(view_encoder_candidates(vec![spec("openh264")], missing())), Err(Some(openh264_missing_notice())));
+        assert_eq!(names(view_encoder_candidates(vec![spec("openh264")], Ok(()))), Ok(vec!["openh264"]));
+        assert_eq!(names(view_encoder_candidates(vec![spec("h264_mf"), spec("openh264")], missing())), Ok(vec!["h264_mf"]));
+        // 잡을 모니터가 없는 것은 그 창만의 일이다
+        assert_eq!(names(view_encoder_candidates(Vec::new(), missing())), Err(None));
     }
 }

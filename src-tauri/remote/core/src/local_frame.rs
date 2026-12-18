@@ -168,7 +168,7 @@ fn capture_cursor_is_default(cursor: &bool) -> bool {
     *cursor
 }
 
-/// 호스트 net → 도우미. **이 열다섯뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1). 잠그는 쪽(`LockDesktop` · `LockOnEnd { on: true }`)만
+/// 호스트 net → 도우미. **이 열일곱뿐이다** — 잠금을 건너뛰게 하는 명령은 없다(§11.1). 잠그는 쪽(`LockDesktop` · `LockOnEnd { on: true }`)만
 /// 있고, `LockOnEnd { on: false }` 는 뷰어가 켰던 토글을 되돌릴 뿐 무인 세션의 잠금(`unattended`)은 끄지 못한다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
