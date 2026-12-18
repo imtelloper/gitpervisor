@@ -64,6 +64,21 @@ pub unsafe extern "C" fn gsc_decode(handle: *mut WasmScreenDecoder, frame: *cons
     1
 }
 
+/// wasm simd128 손 커널이 스칼라 본문과 같은 값을 내는지 결정적 입력으로 견준다 — 네이티브 `cargo test` 는 wasm 에서만 컴파일되는 커널을
+/// 보지 못한다(tests/unit/screen-codec-wasm.test.ts 가 두 판에서 부른다). 0 = 모두 같다, 아니면 처음 어긋난 커널 번호.
+#[no_mangle]
+pub extern "C" fn gsc_kernel_self_check() -> u32 {
+    #[cfg(target_feature = "simd128")]
+    let mismatch = match crate::transform_kernels::kernel_self_check() {
+        0 if !crate::reconstruction_hash::block_lanes_self_check() => 6,
+        mismatch => mismatch,
+    };
+    // 스칼라 판에는 손 커널이 없다 — 견줄 것이 없다
+    #[cfg(not(target_feature = "simd128"))]
+    let mismatch = 0;
+    mismatch
+}
+
 macro_rules! decoder_getter {
     ($name:ident, $state:ident => $value:expr, $type:ty) => {
         /// # Safety

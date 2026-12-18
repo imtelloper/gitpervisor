@@ -18,6 +18,21 @@ const FOLD_MULTIPLIER: u64 = 0x94D0_49BB_1331_11EB;
 
 /// 블록 하나(8행 x 8화소)의 섞은 값. `index` = 블록 번호(같은 내용이 다른 자리로 옮겨진 오류를 잡는다).
 fn block_value(rows: &[[u32; 8]; 8], index: usize) -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let lanes = block_lanes_simd128(rows);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let lanes = block_lanes(rows);
+    let mut value = (index as u64).wrapping_mul(POSITION_MULTIPLIER);
+    for lane in lanes {
+        value = (value ^ u64::from(lane)).wrapping_mul(BLOCK_MULTIPLIER);
+        value ^= value >> 31;
+    }
+    value
+}
+
+/// 열 갈래 여덟.
+#[inline(always)]
+fn block_lanes(rows: &[[u32; 8]; 8]) -> [u32; 8] {
     let mut lanes = [LANE_SEED; 8];
     for row in rows {
         for (lane, &pixel) in lanes.iter_mut().zip(row) {
@@ -25,12 +40,58 @@ fn block_value(rows: &[[u32; 8]; 8], index: usize) -> u64 {
             *lane = mixed ^ (mixed >> 15);
         }
     }
-    let mut value = (index as u64).wrapping_mul(POSITION_MULTIPLIER);
-    for lane in lanes {
-        value = (value ^ u64::from(lane)).wrapping_mul(BLOCK_MULTIPLIER);
-        value ^= value >> 31;
+    lanes
+}
+
+/// 뷰어(wasm simd128)의 `block_lanes`: 갈래 넷씩 한 벡터로 — 자동 벡터화는 이 곱을 칸마다 따로 했다(글자 화면 디코드의 1/13).
+/// 값은 본문과 같다(`block_lanes_self_check`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn block_lanes_simd128(rows: &[[u32; 8]; 8]) -> [u32; 8] {
+    use core::arch::wasm32::*;
+    let multiplier = u32x4_splat(LANE_MULTIPLIER);
+    let mut lanes = [u32x4_splat(LANE_SEED); 2];
+    for row in rows {
+        for (half, lane) in lanes.iter_mut().enumerate() {
+            let pixels = &row[half * 4..half * 4 + 4];
+            // SAFETY: 위에서 자른 u32 네 칸(16바이트)을 읽는다 — v128_load 는 정렬을 요구하지 않는다
+            let pixels = unsafe { v128_load(pixels.as_ptr() as *const v128) };
+            let mixed = i32x4_mul(v128_xor(*lane, pixels), multiplier);
+            *lane = v128_xor(mixed, u32x4_shr(mixed, 15));
+        }
     }
-    value
+    let [a, b] = lanes;
+    [
+        u32x4_extract_lane::<0>(a),
+        u32x4_extract_lane::<1>(a),
+        u32x4_extract_lane::<2>(a),
+        u32x4_extract_lane::<3>(a),
+        u32x4_extract_lane::<0>(b),
+        u32x4_extract_lane::<1>(b),
+        u32x4_extract_lane::<2>(b),
+        u32x4_extract_lane::<3>(b),
+    ]
+}
+
+/// `gsc_kernel_self_check`(wasm_abi)의 몫: 손 커널이 본문과 같은가.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) fn block_lanes_self_check() -> bool {
+    let mut seed = 0x6A09_E667u32;
+    (0..512).all(|round| {
+        let rows: [[u32; 8]; 8] = std::array::from_fn(|_| {
+            std::array::from_fn(|k| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                match (round + k) % 4 {
+                    0 => 0,
+                    1 => u32::MAX,
+                    _ => seed,
+                }
+            })
+        });
+        block_lanes_simd128(&rows) == block_lanes(&rows)
+    })
 }
 
 fn block_rows(canvas: &[u32], width: usize, blocks_wide: usize, block: usize) -> [[u32; 8]; 8] {

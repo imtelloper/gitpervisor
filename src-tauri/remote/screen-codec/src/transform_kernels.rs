@@ -2,7 +2,9 @@
 //!
 //! DCT 는 짝/홀 재귀 분해(W. Chen 외, 1977 의 나비 구조)이고 같은 정수 행렬 곱과 비트까지 같다(시험). 전부 i32 wrapping 이라 어떤 입력에도
 //! 패닉하지 않고 x86_64 · aarch64 · wasm32 가 같은 값을 낸다. SIMD 는 자동 벡터화에 맡긴다: x86_64 는 같은 본문을 AVX2 로 한 번 더 컴파일해
-//! 실행 중에 고르고(unsafe 는 그 두 곳뿐), wasm32 는 `-C target-feature=+simd128` 로 같은 본문이 벡터화된다.
+//! 실행 중에 고르고, wasm32 는 `-C target-feature=+simd128` 로 같은 본문이 벡터화된다. 자동 벡터화가 못 따라간 것만 손으로 옮겼다
+//! (x86_64 `dct_avx2` · `interpolation_avx2`, wasm32 `interpolation_simd128` · `deblock_simd128` · `ycbcr_simd128`). unsafe 는 그 고르는
+//! 자리와 손 커널의 읽기 · 쓰기뿐이다. wasm32 손 커널은 네이티브 시험이 보지 못해 `kernel_self_check` 가 본문과 견준다.
 
 /// 정규 직교 DCT 기저 x 4096(세 크기 공통 눈금 — 두 번 곱한 뒤 2^24 로 나눈다).
 pub(crate) const DCT4: [[i32; 4]; 4] = [[2048, 2048, 2048, 2048], [2676, 1108, -1108, -2676], [2048, -2048, -2048, 2048], [1108, -2676, 2676, -1108]];
@@ -790,6 +792,124 @@ mod interpolation_avx2 {
     }
 }
 
+/// 뷰어(wasm simd128)의 1/4 화소 보간: `interpolation_avx2` 와 같은 식을 8칸 벡터 둘로 한 줄(16칸)씩 센다 — 자동 벡터화는 8탭을 i32 칸으로
+/// 풀어 섞인 화면 디코드의 1/6 을 이 함수가 썼다. 값은 본문과 같다(`kernel_self_check`). 쌍선형 · 역DCT 는 손으로 옮겨도 자동 벡터화보다
+/// 빨라지지 않아(2026-12-18 실측) 옮기지 않았다.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod interpolation_simd128 {
+    use super::*;
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    fn load8(s: &[i16]) -> v128 {
+        let s = &s[..8];
+        // SAFETY: 위에서 자른 i16 여덟 칸(16바이트)을 읽는다 — v128_load 는 정렬을 요구하지 않는다
+        unsafe { v128_load(s.as_ptr() as *const v128) }
+    }
+
+    #[inline(always)]
+    fn store8(v: v128, out: &mut [i16]) {
+        let out = &mut out[..8];
+        // SAFETY: 위에서 자른 i16 여덟 칸에 쓴다
+        unsafe { v128_store(out.as_mut_ptr() as *mut v128, v) }
+    }
+
+    #[inline(always)]
+    fn interleave_low(a: v128, b: v128) -> v128 {
+        i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(a, b)
+    }
+
+    #[inline(always)]
+    fn interleave_high(a: v128, b: v128) -> v128 {
+        i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(a, b)
+    }
+
+    /// 탭 짝(2k, 2k+1)을 dot 한 칸(아래 16비트 · 위 16비트)에 넣은 상수 넷.
+    #[inline(always)]
+    fn tap_pairs() -> [v128; 4] {
+        std::array::from_fn(|k| i32x4_splat((HALF_PEL_TAPS[2 * k] & 0xffff) | (HALF_PEL_TAPS[2 * k + 1] << 16)))
+    }
+
+    /// `half_pel_row` 의 8칸. i16 로 묶을 때의 포화는 범위가 i16 안이라 자른 값을 바꾸지 않는다.
+    #[inline(always)]
+    fn half_pel_8(rows: [v128; 8], taps: &[v128; 4], low: v128, high: v128) -> v128 {
+        let rounding = i32x4_splat(16);
+        let (mut lo, mut hi) = (rounding, rounding);
+        for k in 0..4 {
+            lo = i32x4_add(lo, i32x4_dot_i16x8(interleave_low(rows[2 * k], rows[2 * k + 1]), taps[k]));
+            hi = i32x4_add(hi, i32x4_dot_i16x8(interleave_high(rows[2 * k], rows[2 * k + 1]), taps[k]));
+        }
+        let packed = i16x8_narrow_i32x4(i32x4_shr(lo, 5), i32x4_shr(hi, 5));
+        i16x8_min(i16x8_max(packed, low), high)
+    }
+
+    /// 16칸 한 줄: `rows[t]` = t 번째 탭이 읽는 칸들의 시작(16칸 이상).
+    #[inline(always)]
+    fn half_pel_16(rows: [&[i16]; 8], taps: &[v128; 4], low: v128, high: v128, out: &mut [i16]) {
+        for half in [0, 8] {
+            store8(half_pel_8(std::array::from_fn(|t| load8(&rows[t][half..])), taps, low, high), &mut out[half..]);
+        }
+    }
+
+    pub(super) fn quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], range: SampleRange, out: &mut MacroblockPlane) {
+        let (fx, fy) = (mv[0] & 3, mv[1] & 3);
+        let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+        if fx == 0 && fy == 0 {
+            return copy_macroblock_plane(p, ix, iy, out);
+        }
+        let taps = tap_pairs();
+        let (low, high) = (i16x8_splat(range.low as i16), i16x8_splat(range.high as i16));
+        let (columns, rows) = (quarter_pel_taps(fx), quarter_pel_taps(fy));
+        let half_columns = columns.contains(&QuarterPelTap::Half);
+        let half_rows = rows.contains(&QuarterPelTap::Half);
+        let integer_columns = columns.iter().any(|t| *t != QuarterPelTap::Half);
+        let mut horizontal = [[0i16; 16]; 23];
+        if half_columns {
+            let (from, to) = if half_rows { (-3, 20) } else { (0, 17) };
+            for r in from..to {
+                let s: &[i16; 23] = p.row::<23>(ix - 3, iy + r);
+                half_pel_16(std::array::from_fn(|t| &s[t..]), &taps, low, high, &mut horizontal[(r + 3) as usize]);
+            }
+        }
+        let mut vertical = [[0i16; 17]; 16];
+        if half_rows && integer_columns {
+            for (y, row) in vertical.iter_mut().enumerate() {
+                let s: [&[i16; 17]; 8] = std::array::from_fn(|t| p.row::<17>(ix, iy + y as i32 + t as i32 - 3));
+                half_pel_16(std::array::from_fn(|t| &s[t][..]), &taps, low, high, &mut row[..]);
+                // 17번째 칸(1/4 화소 3 이 정수 자리 +1 을 읽는다)은 하나뿐이라 그냥 센다
+                let acc = 16 + s.iter().zip(HALF_PEL_TAPS).map(|(r, tap)| tap * r[16] as i32).sum::<i32>();
+                row[16] = (acc >> 5).clamp(range.low, range.high) as i16;
+            }
+        }
+        let mut diagonal = [[0i16; 16]; 16];
+        if half_rows && half_columns {
+            for (y, row) in diagonal.iter_mut().enumerate() {
+                half_pel_16(std::array::from_fn(|t| &horizontal[y + t][..]), &taps, low, high, row);
+            }
+        }
+        let sample_row = |row: QuarterPelTap, column: QuarterPelTap, y: usize| -> &[i16] {
+            match (row, column) {
+                (QuarterPelTap::Integer(dy), QuarterPelTap::Integer(dx)) => p.row::<16>(ix + dx as i32, iy + (y + dy) as i32),
+                (QuarterPelTap::Integer(dy), QuarterPelTap::Half) => &horizontal[y + dy + 3],
+                (QuarterPelTap::Half, QuarterPelTap::Integer(dx)) => &vertical[y][dx..dx + 16],
+                (QuarterPelTap::Half, QuarterPelTap::Half) => &diagonal[y],
+            }
+        };
+        // 넷의 평균 (a + b + c + d + 2) >> 2 — 합을 dot 으로 i32 에서 센다(어떤 i16 에도 넘치지 않고, 결과는 i16 에 든다)
+        let (ones, two) = (i16x8_splat(1), i32x4_splat(2));
+        for (y, o) in out.chunks_exact_mut(16).enumerate() {
+            let (a, b) = (sample_row(rows[0], columns[0], y), sample_row(rows[0], columns[1], y));
+            let (c, d) = (sample_row(rows[1], columns[0], y), sample_row(rows[1], columns[1], y));
+            for half in [0, 8] {
+                let (a, b, c, d) = (load8(&a[half..]), load8(&b[half..]), load8(&c[half..]), load8(&d[half..]));
+                let lo = i32x4_add(i32x4_dot_i16x8(interleave_low(a, b), ones), i32x4_dot_i16x8(interleave_low(c, d), ones));
+                let hi = i32x4_add(i32x4_dot_i16x8(interleave_high(a, b), ones), i32x4_dot_i16x8(interleave_high(c, d), ones));
+                store8(i16x8_narrow_i32x4(i32x4_shr(i32x4_add(lo, two), 2), i32x4_shr(i32x4_add(hi, two), 2)), &mut o[half..]);
+            }
+        }
+    }
+}
+
 /// 참조 평면: 둘레에 `PLANE_MARGIN` 화소 여백(가장자리 복제)을 둔 i16 평면. 화면 밖을 가리키는 벡터도 여백 안이면 그대로 읽는다.
 #[derive(Clone)]
 pub(crate) struct Plane {
@@ -1029,7 +1149,10 @@ pub(crate) fn interpolate_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2],
     if avx2_available() {
         return unsafe { avx2::interpolate_quarter_pel(p, x0, y0, mv, range, out) };
     }
-    interpolate_quarter_pel_body(p, x0, y0, mv, range, out)
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    interpolation_simd128::quarter_pel(p, x0, y0, mv, range, out);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    interpolate_quarter_pel_body(p, x0, y0, mv, range, out);
 }
 
 pub(crate) fn interpolate_luma_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
@@ -1250,6 +1373,129 @@ pub(crate) fn deblock_eight(lanes: &mut [[i16; 8]; 4], strength: i32, lo: i32, h
     deblock_eight_body(lanes, strength, lo, hi)
 }
 
+/// 세로 경계 하나: 경계를 사이에 둔 네 화소(`rows[y * stride + k]`, k = 0..4)를 8줄에서 모아 거르고 되돌린다.
+pub(crate) fn deblock_vertical_edge(rows: &mut [i16], stride: usize, strength: i32, lo: i32, hi: i32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    deblock_simd128::vertical_edge(rows, stride, strength, lo, hi);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    deblock_vertical_edge_body(rows, stride, strength, lo, hi);
+}
+
+#[inline(always)]
+fn deblock_vertical_edge_body(rows: &mut [i16], stride: usize, strength: i32, lo: i32, hi: i32) {
+    let mut lanes = [[0i16; 8]; 4];
+    for y in 0..8 {
+        for (k, lane) in lanes.iter_mut().enumerate() {
+            lane[y] = rows[y * stride + k];
+        }
+    }
+    deblock_eight(&mut lanes, strength, lo, hi);
+    for y in 0..8 {
+        for (k, lane) in lanes.iter().enumerate() {
+            rows[y * stride + k] = lane[y];
+        }
+    }
+}
+
+/// 가로 경계 하나: 경계 위아래 네 줄(`rows[k * stride..][..8]`)이 각각 이어진 8화소다.
+pub(crate) fn deblock_horizontal_edge(rows: &mut [i16], stride: usize, strength: i32, lo: i32, hi: i32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    deblock_simd128::horizontal_edge(rows, stride, strength, lo, hi);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    deblock_horizontal_edge_body(rows, stride, strength, lo, hi);
+}
+
+#[inline(always)]
+fn deblock_horizontal_edge_body(rows: &mut [i16], stride: usize, strength: i32, lo: i32, hi: i32) {
+    let mut lanes: [[i16; 8]; 4] = std::array::from_fn(|k| rows[k * stride..k * stride + 8].try_into().expect("8 pixels"));
+    deblock_eight(&mut lanes, strength, lo, hi);
+    for (k, lane) in lanes.iter().enumerate() {
+        rows[k * stride..k * stride + 8].copy_from_slice(lane);
+    }
+}
+
+/// 뷰어(wasm simd128)의 경계 거르기: `deblock_eight_body` 의 식을 i32 네 칸 둘로 세고, 평면에서 바로 읽고 쓴다(세로 경계는 8줄 x 4화소를
+/// 벡터 안에서 전치한다 — 칸마다 모으고 되돌리는 것이 거르기만큼 들었다). 0 쪽 버림 나눗셈은 음수에 (2^k − 1) 을 더한 뒤 시프트한다
+/// (그냥 시프트하면 음수에서 내림이 되어 값이 다르다). 값은 본문과 같다(`kernel_self_check`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod deblock_simd128 {
+    use core::arch::wasm32::*;
+
+    /// t / 2^k (0 쪽 버림).
+    #[inline(always)]
+    fn divide_toward_zero(t: v128, k: u32) -> v128 {
+        i32x4_shr(i32x4_add(t, v128_and(i32x4_shr(t, 31), i32x4_splat((1 << k) - 1))), k)
+    }
+
+    /// 네 칸: [a, b, c, d] → 거른 [a, b, c, d](lo..=hi).
+    #[inline(always)]
+    fn four(a: v128, b: v128, c: v128, d: v128, strength: v128, lo: v128, hi: v128) -> [v128; 4] {
+        let zero = i32x4_splat(0);
+        let delta = divide_toward_zero(i32x4_sub(i32x4_add(i32x4_sub(a, i32x4_shl(b, 2)), i32x4_shl(c, 2)), d), 3);
+        let magnitude = i32x4_abs(delta);
+        let d1_magnitude = i32x4_max(i32x4_sub(magnitude, i32x4_shl(i32x4_max(i32x4_sub(magnitude, strength), zero), 1)), zero);
+        let sign = i32x4_shr(delta, 31);
+        let d1 = i32x4_sub(v128_xor(d1_magnitude, sign), sign);
+        let half = i32x4_shr(d1_magnitude, 1);
+        let d2 = i32x4_min(i32x4_max(divide_toward_zero(i32x4_sub(a, d), 2), i32x4_neg(half)), half);
+        let clamp = |v: v128| i32x4_min(i32x4_max(v, lo), hi);
+        [clamp(i32x4_sub(a, d2)), clamp(i32x4_add(b, d1)), clamp(i32x4_sub(c, d1)), clamp(i32x4_add(d, d2))]
+    }
+
+    /// i16 여덟 칸 넷(a b c d) → 거른 넷. 자른 값은 lo..=hi(i16 안)라 다시 묶을 때 포화가 일어나지 않는다.
+    #[inline(always)]
+    fn eight(lanes: [v128; 4], strength: i32, lo: i32, hi: i32) -> [v128; 4] {
+        let (strength, lo, hi) = (i32x4_splat(strength), i32x4_splat(lo), i32x4_splat(hi));
+        let low = four(i32x4_extend_low_i16x8(lanes[0]), i32x4_extend_low_i16x8(lanes[1]), i32x4_extend_low_i16x8(lanes[2]), i32x4_extend_low_i16x8(lanes[3]), strength, lo, hi);
+        let high = four(i32x4_extend_high_i16x8(lanes[0]), i32x4_extend_high_i16x8(lanes[1]), i32x4_extend_high_i16x8(lanes[2]), i32x4_extend_high_i16x8(lanes[3]), strength, lo, hi);
+        std::array::from_fn(|k| i16x8_narrow_i32x4(low[k], high[k]))
+    }
+
+    pub(super) fn horizontal_edge(rows: &mut [i16], stride: usize, strength: i32, lo: i32, hi: i32) {
+        let rows = &mut rows[..3 * stride + 8];
+        let lanes = std::array::from_fn(|k| {
+            let row = &rows[k * stride..k * stride + 8];
+            // SAFETY: 위에서 자른 i16 여덟 칸(16바이트)을 읽는다 — v128_load 는 정렬을 요구하지 않는다
+            unsafe { v128_load(row.as_ptr() as *const v128) }
+        });
+        for (k, lane) in eight(lanes, strength, lo, hi).into_iter().enumerate() {
+            let row = &mut rows[k * stride..k * stride + 8];
+            // SAFETY: 위에서 자른 i16 여덟 칸에 쓴다
+            unsafe { v128_store(row.as_mut_ptr() as *mut v128, lane) };
+        }
+    }
+
+    pub(super) fn vertical_edge(rows: &mut [i16], stride: usize, strength: i32, lo: i32, hi: i32) {
+        let rows = &mut rows[..7 * stride + 4];
+        // 줄 y 의 네 화소(8바이트)를 줄 둘씩 한 벡터에: [a b c d | a b c d]
+        let pairs: [v128; 4] = std::array::from_fn(|pair| {
+            let [first, second] = [2 * pair, 2 * pair + 1].map(|y| {
+                let row = &rows[y * stride..y * stride + 4];
+                // SAFETY: 위에서 자른 i16 네 칸(8바이트)을 읽는다
+                unsafe { v128_load64_zero(row.as_ptr() as *const u64) }
+            });
+            i64x2_shuffle::<0, 2>(first, second)
+        });
+        // 8줄 x 4화소 → 4칸 x 8줄: q = 줄 (0,2) · (1,3) 끼리 엮고, t = [줄 0..4 의 a | b], [c | d] …
+        let q = [0, 1].map(|half| [i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(pairs[2 * half], pairs[2 * half + 1]), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(pairs[2 * half], pairs[2 * half + 1])]);
+        let t = q.map(|[even, odd]| [i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(even, odd), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(even, odd)]);
+        let lanes = [i64x2_shuffle::<0, 2>(t[0][0], t[1][0]), i64x2_shuffle::<1, 3>(t[0][0], t[1][0]), i64x2_shuffle::<0, 2>(t[0][1], t[1][1]), i64x2_shuffle::<1, 3>(t[0][1], t[1][1])];
+        let [a, b, c, d] = eight(lanes, strength, lo, hi);
+        // 되돌리기: 줄 0..4 의 [a | b] · [c | d], 줄 4..8 의 것 → 줄 둘씩 [a b c d | a b c d]
+        for (half, (ab, cd)) in [(i64x2_shuffle::<0, 2>(a, b), i64x2_shuffle::<0, 2>(c, d)), (i64x2_shuffle::<1, 3>(a, b), i64x2_shuffle::<1, 3>(c, d))].into_iter().enumerate() {
+            let pairs = [i16x8_shuffle::<0, 4, 8, 12, 1, 5, 9, 13>(ab, cd), i16x8_shuffle::<2, 6, 10, 14, 3, 7, 11, 15>(ab, cd)];
+            for (p, pair) in pairs.into_iter().enumerate() {
+                let y = half * 4 + 2 * p;
+                let first = &mut rows[y * stride..y * stride + 4];
+                // SAFETY(아래 둘): 위에서 자른 i16 네 칸(8바이트)에 쓴다
+                unsafe { v128_store64_lane::<0>(pair, first.as_mut_ptr() as *mut u64) };
+                let second = &mut rows[(y + 1) * stride..(y + 1) * stride + 4];
+                unsafe { v128_store64_lane::<1>(pair, second.as_mut_ptr() as *mut u64) };
+            }
+        }
+    }
+}
+
 #[inline(always)]
 fn deblock_eight_body(lanes: &mut [[i16; 8]; 4], strength: i32, lo: i32, hi: i32) {
     let [a, b, c, d] = *lanes;
@@ -1275,6 +1521,11 @@ pub(crate) fn ycbcr_row_to_rgb(luma: &[i16], cb: &[i16], cr: &[i16], out: &mut [
     if avx2_available() {
         return unsafe { avx2::ycbcr_row_to_rgb(luma, cb, cr, out) };
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (luma, cb, cr, out) = {
+        let done = ycbcr_simd128::row_to_rgb(luma, cb, cr, out);
+        (&luma[done..], &cb[done..], &cr[done..], &mut out[done..])
+    };
     ycbcr_row_to_rgb_body(luma, cb, cr, out)
 }
 
@@ -1285,7 +1536,10 @@ pub(crate) fn rgb_row_to_ycbcr(rgb: &[u32; 16], out: [&mut [i16; 16]; 3]) {
     if avx2_available() {
         return unsafe { avx2::rgb_row_to_ycbcr(rgb, out) };
     }
-    rgb_row_to_ycbcr_body(rgb, out)
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    ycbcr_simd128::row_from_rgb(rgb, out);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    rgb_row_to_ycbcr_body(rgb, out);
 }
 
 #[inline(always)]
@@ -1309,6 +1563,198 @@ fn ycbcr_row_to_rgb_body(luma: &[i16], cb: &[i16], cr: &[i16], out: &mut [u32]) 
         let blue = ((luma + cb * 7601) >> 14).clamp(0, 255) as u32;
         *o = (red << 16) | (green << 8) | blue;
     }
+}
+
+/// 뷰어(wasm simd128)의 색 변환. `ycbcr_row_to_rgb`: 8화소씩 같은 식을 i32 칸으로 세고, 0..=255 자르기는 i32 → i16 → u8 포화 묶기가
+/// 한다(어느 i16 입력에서도 식이 i32 를 넘치지 않는다). 바이트 섞기로 0x00RRGGBB 를 만든다. `rgb_row_to_ycbcr`: 4화소씩 같은 식.
+/// 값은 본문과 같다(`kernel_self_check`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod ycbcr_simd128 {
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    fn load8(s: &[i16]) -> v128 {
+        let s = &s[..8];
+        // SAFETY: 위에서 자른 i16 여덟 칸(16바이트)을 읽는다 — v128_load 는 정렬을 요구하지 않는다
+        unsafe { v128_load(s.as_ptr() as *const v128) }
+    }
+
+    #[inline(always)]
+    fn store4(v: v128, out: &mut [u32]) {
+        let out = &mut out[..4];
+        // SAFETY: 위에서 자른 u32 네 칸에 쓴다
+        unsafe { v128_store(out.as_mut_ptr() as *mut v128, v) }
+    }
+
+    #[inline(always)]
+    fn store8(v: v128, out: &mut [i16]) {
+        let out = &mut out[..8];
+        // SAFETY: 위에서 자른 i16 여덟 칸에 쓴다
+        unsafe { v128_store(out.as_mut_ptr() as *mut v128, v) }
+    }
+
+    /// `rgb_row_to_ycbcr_body` 의 4화소 → (밝기, Cb, Cr) i32 넷씩. 어느 RGB 에서도 식이 i32 를 넘치지 않는다.
+    #[inline(always)]
+    fn from_rgb4(rgb: &[u32]) -> [v128; 3] {
+        let rgb = &rgb[..4];
+        // SAFETY: 위에서 자른 u32 네 칸(16바이트)을 읽는다
+        let v = unsafe { v128_load(rgb.as_ptr() as *const v128) };
+        let byte = i32x4_splat(255);
+        let (r, g, b) = (v128_and(u32x4_shr(v, 16), byte), v128_and(u32x4_shr(v, 8), byte), v128_and(v, byte));
+        let y = i32x4_add(i32x4_add(i32x4_mul(r, i32x4_splat(3483)), i32x4_mul(g, i32x4_splat(11718))), i32x4_mul(b, i32x4_splat(1183)));
+        let rounding = i32x4_splat(1 << 20);
+        let colour = |c: v128, k: i32| i32x4_shr(i32x4_add(i32x4_mul(i32x4_shr(i32x4_sub(i32x4_shl(c, 14), y), 7), i32x4_splat(k)), rounding), 21);
+        [i32x4_shr(i32x4_add(y, i32x4_splat(2048)), 12), colour(b, 35318), colour(r, 41615)]
+    }
+
+    /// 결과는 밝기 0..=1020 · 색 -512..=512 라 i16 로 묶을 때 포화가 일어나지 않는다.
+    #[inline(always)]
+    pub(super) fn row_from_rgb(rgb: &[u32; 16], mut out: [&mut [i16; 16]; 3]) {
+        for x in [0, 8] {
+            let (low, high) = (from_rgb4(&rgb[x..]), from_rgb4(&rgb[x + 4..]));
+            for (plane, (low, high)) in out.iter_mut().zip(low.into_iter().zip(high)) {
+                store8(i16x8_narrow_i32x4(low, high), &mut plane[x..]);
+            }
+        }
+    }
+
+    /// 한 채널 8칸(i32 넷 둘) → u8 여덟(앞 8바이트).
+    #[inline(always)]
+    fn saturate_to_u8(lo: v128, hi: v128) -> v128 {
+        let words = i16x8_narrow_i32x4(i32x4_shr(lo, 14), i32x4_shr(hi, 14));
+        u8x16_narrow_i16x8(words, words)
+    }
+
+    /// 앞에서부터 8의 배수만큼 바꾸고 그 수를 돌려준다(나머지는 본문이 한다).
+    #[inline(always)]
+    pub(super) fn row_to_rgb(luma: &[i16], cb: &[i16], cr: &[i16], out: &mut [u32]) -> usize {
+        let n = out.len().min(luma.len()).min(cb.len()).min(cr.len()) / 8 * 8;
+        let rounding = i32x4_splat(8192);
+        let (k_red, k_green_cb, k_green_cr, k_blue) = (i32x4_splat(6451), i32x4_splat(767), i32x4_splat(1917), i32x4_splat(7601));
+        for x in (0..n).step_by(8) {
+            let (y, b, r) = (load8(&luma[x..]), load8(&cb[x..]), load8(&cr[x..]));
+            let channels = |y: v128, b: v128, r: v128| {
+                let y = i32x4_add(i32x4_shl(y, 12), rounding);
+                let red = i32x4_add(y, i32x4_mul(r, k_red));
+                let green = i32x4_sub(i32x4_sub(y, i32x4_mul(b, k_green_cb)), i32x4_mul(r, k_green_cr));
+                let blue = i32x4_add(y, i32x4_mul(b, k_blue));
+                (red, green, blue)
+            };
+            let (red_lo, green_lo, blue_lo) = channels(i32x4_extend_low_i16x8(y), i32x4_extend_low_i16x8(b), i32x4_extend_low_i16x8(r));
+            let (red_hi, green_hi, blue_hi) = channels(i32x4_extend_high_i16x8(y), i32x4_extend_high_i16x8(b), i32x4_extend_high_i16x8(r));
+            let (red, green, blue) = (saturate_to_u8(red_lo, red_hi), saturate_to_u8(green_lo, green_hi), saturate_to_u8(blue_lo, blue_hi));
+            // 16비트 칸마다 B | G << 8, 그 옆 칸에 R | 0 << 8 → 32비트 칸 = 0x00RRGGBB
+            let blue_green = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(blue, green);
+            let red = u16x8_extend_low_u8x16(red);
+            store4(i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(blue_green, red), &mut out[x..]);
+            store4(i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(blue_green, red), &mut out[x + 4..]);
+        }
+        n
+    }
+}
+
+/// `gsc_kernel_self_check`(wasm_abi)의 몫: 디코더가 부르는 커널(디스패치)을 스칼라 본문과 결정적 의사 난수 입력으로 견준다.
+/// 0 = 모두 같다, 아니면 처음 어긋난 커널 번호 — 1 보간(1/4 화소), 2 YCbCr → RGB, 3 · 4 디블로킹(세로 · 가로 경계), 5 RGB → YCbCr.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) fn kernel_self_check() -> u32 {
+    let mut seed = 0x2545_F491u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    // 평면 값: 범위 끝값을 자주 섞는다
+    let sample = |r: u32, range: SampleRange| -> i16 {
+        match r % 8 {
+            0 => range.low as i16,
+            1 => range.high as i16,
+            _ => (range.low + (r >> 8) as i32 % (range.high - range.low + 1)) as i16,
+        }
+    };
+    for range in [LUMA_RANGE, CHROMA_RANGE] {
+        let mut p = Plane::new(64, 48).expect("small plane");
+        for v in p.data.iter_mut() {
+            *v = sample(next(), range);
+        }
+        for round in 0..24 {
+            for phase in 0..16 {
+                let r = next();
+                // 정수 부분 -20..=20 은 8탭이 여백(40) 안을 읽는 범위다
+                let whole = [(r % 41) as i32 - 20, ((r >> 8) % 41) as i32 - 20];
+                let mv = [whole[0] * 4 + (phase & 3), whole[1] * 4 + (phase >> 2)];
+                let (x0, y0) = ((round % 4) * 16, (round / 4 % 3) * 16);
+                let (mut fast, mut body) = ([0i16; 256], [0i16; 256]);
+                interpolate_quarter_pel(&p, x0, y0, mv, range, &mut fast);
+                interpolate_quarter_pel_body(&p, x0, y0, mv, range, &mut body);
+                if fast != body {
+                    return 1;
+                }
+            }
+        }
+    }
+    // YCbCr → RGB: 화면 범위(끝값 포함)와 i16 끝값, 8의 배수가 아닌 길이
+    let any = |r: u32| -> i16 {
+        match r % 4 {
+            0 => i16::MIN,
+            1 => i16::MAX,
+            _ => (r >> 16) as i16,
+        }
+    };
+    for round in 0..64u32 {
+        let n = 1 + round as usize % 41;
+        let mut row = |range: SampleRange| -> Vec<i16> { (0..n).map(|_| next()).map(|r| if round % 4 == 3 { any(r) } else { sample(r, range) }).collect() };
+        let (luma, cb, cr) = (row(LUMA_RANGE), row(CHROMA_RANGE), row(CHROMA_RANGE));
+        let (mut fast, mut body) = (vec![0u32; n], vec![0u32; n]);
+        ycbcr_row_to_rgb(&luma, &cb, &cr, &mut fast);
+        ycbcr_row_to_rgb_body(&luma, &cb, &cr, &mut body);
+        if fast != body {
+            return 2;
+        }
+    }
+    // RGB → YCbCr: 검정 · 흰색 · 위 바이트에 쓰레기가 든 화소
+    for round in 0..256u32 {
+        let rgb: [u32; 16] = std::array::from_fn(|k| match (round + k as u32) % 5 {
+            0 => 0,
+            1 => 0x00FF_FFFF,
+            2 => next() | 0xFF00_0000,
+            _ => next() & 0x00FF_FFFF,
+        });
+        let (mut fast, mut body) = ([[0i16; 16]; 3], [[0i16; 16]; 3]);
+        let [a, b, c] = &mut fast;
+        rgb_row_to_ycbcr(&rgb, [a, b, c]);
+        let [a, b, c] = &mut body;
+        rgb_row_to_ycbcr_body(&rgb, [a, b, c]);
+        if fast != body {
+            return 5;
+        }
+    }
+    // 디블로킹: 화면 범위(끝값 포함 — 음수 쪽은 색 평면), 강도 1 · 경계 근처 · 큰 값
+    for round in 0..4096u32 {
+        let range = if round % 2 == 0 { LUMA_RANGE } else { CHROMA_RANGE };
+        let strength = match round / 2 % 4 {
+            0 => 1,
+            1 => 2 + (next() % 8) as i32,
+            2 => 1 + (next() % 1024) as i32,
+            _ => 1 + (next() % 200) as i32,
+        };
+        // 평면 조각(줄 간격 11): 세로 경계는 8줄의 첫 네 칸, 가로 경계는 첫 네 줄의 여덟 칸
+        let stride = 11;
+        let mut fast = [0i16; 8 * 11];
+        fast.iter_mut().for_each(|v| *v = sample(next(), range));
+        let mut body = fast;
+        deblock_vertical_edge(&mut fast, stride, strength, range.low, range.high);
+        deblock_vertical_edge_body(&mut body, stride, strength, range.low, range.high);
+        if fast != body {
+            return 3;
+        }
+        deblock_horizontal_edge(&mut fast, stride, strength, range.low, range.high);
+        deblock_horizontal_edge_body(&mut body, stride, strength, range.low, range.high);
+        if fast != body {
+            return 4;
+        }
+    }
+    0
 }
 
 #[cfg(test)]

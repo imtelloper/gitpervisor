@@ -21,6 +21,7 @@ const ABI = [
   "gsc_rgba_len",
   "gsc_error_pointer",
   "gsc_error_len",
+  "gsc_kernel_self_check",
 ];
 
 type ScreenCodecWasm = Record<string, (...args: number[]) => number> & { memory: WebAssembly.Memory };
@@ -64,6 +65,12 @@ for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
     assert.deepEqual(WebAssembly.Module.imports(module), []);
     const exported = new Set(WebAssembly.Module.exports(module).map((e) => e.name));
     for (const name of [...ABI, "memory"]) assert.ok(exported.has(name), `${file} does not export ${name}`);
+  });
+
+  // 손으로 옮긴 wasm simd128 커널은 네이티브 cargo test 가 보지 못한다 — 스칼라 본문과 같은 값인지 WASM 안에서 견준다(스칼라 판은 늘 0).
+  test(`${file}: 손 SIMD 커널이 스칼라 본문과 같은 값을 낸다(자가 검사 0)`, async () => {
+    const wasm = await loadScreenCodecWasm(file);
+    assert.equal(wasm.gsc_kernel_self_check(), 0, "어긋난 커널 번호(transform_kernels::kernel_self_check · wasm_abi 참고)");
   });
 
   test(`${file}: 깨진 스트림 머리로는 디코더가 열리지 않는다(0)`, async () => {

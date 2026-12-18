@@ -1286,19 +1286,7 @@ impl DeblockingFrame<'_> {
             for (cx, cy) in (mby * 2..mby * 2 + 2).flat_map(|cy| ((mbx * 2).max(1)..mbx * 2 + 2).map(move |cx| (cx, cy))) {
                 if self.filters(plane, (cx - 1, cy), (cx, cy)) {
                     let i = p.index(cx * 8 - 2, cy * 8);
-                    let rows = &mut p.data[i..i + 7 * stride + 4];
-                    let mut lanes = [[0i16; 8]; 4];
-                    for y in 0..8 {
-                        for (k, lane) in lanes.iter_mut().enumerate() {
-                            lane[y] = rows[y * stride + k];
-                        }
-                    }
-                    deblock_eight(&mut lanes, strength, lo, hi);
-                    for y in 0..8 {
-                        for (k, lane) in lanes.iter().enumerate() {
-                            rows[y * stride + k] = lane[y];
-                        }
-                    }
+                    deblock_vertical_edge(&mut p.data[i..i + 7 * stride + 4], stride, strength, lo, hi);
                 }
             }
         }
@@ -1307,12 +1295,7 @@ impl DeblockingFrame<'_> {
             for (cx, cy) in ((mby * 2).max(1)..mby * 2 + 2).flat_map(|cy| (mbx * 2..mbx * 2 + 2).map(move |cx| (cx, cy))) {
                 if self.filters(plane, (cx, cy - 1), (cx, cy)) {
                     let i = p.index(cx * 8, cy * 8 - 2);
-                    let rows = &mut p.data[i..i + 3 * stride + 8];
-                    let mut lanes: [[i16; 8]; 4] = std::array::from_fn(|k| rows[k * stride..k * stride + 8].try_into().expect("8 pixels"));
-                    deblock_eight(&mut lanes, strength, lo, hi);
-                    for (k, lane) in lanes.iter().enumerate() {
-                        rows[k * stride..k * stride + 8].copy_from_slice(lane);
-                    }
+                    deblock_horizontal_edge(&mut p.data[i..i + 3 * stride + 8], stride, strength, lo, hi);
                 }
             }
         }
