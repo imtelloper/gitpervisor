@@ -240,7 +240,7 @@ fn run_speed_probe(settings: &ProbeSettings) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "속도 탐침 — 몇 분 걸린다. CI(screen-codec-arch.yml) · 손으로 --ignored 로 돌린다"]
+#[ignore = "speed probe, takes minutes — run by CI (screen-codec-arch.yml) or by hand with --ignored"]
 fn screen_codec_speed_probe() {
     // 시험이 한 줄로 돌면(`--test-threads=1` 등) libtest 가 "test … " 를 줄바꿈 없이 먼저 찍는다 — 빈 줄로 끊어야 첫 JSON 줄이 `{` 로
     // 시작한다(CI 가 `grep '^{'` 로 거른다)
