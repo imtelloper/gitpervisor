@@ -144,6 +144,26 @@ mod tests {
         assert_eq!(cmd.get_envs().count(), 1);
     }
 
+    /// 앱은 Figvisor 를 끄지 않는다(저장 안 한 디자인) — 설치 · 제거가 실행 중인 figvisor.exe 를 만나면 비켜 두고 진행해야 한다.
+    /// 한쪽 훅에서 빠지면 업데이트가 파일 교체 오류 창에 걸리고, taskkill 로 바꾸면 사용자의 작업이 날아간다.
+    #[test]
+    fn figvisor_installer_hooks_move_running_exe_aside_without_killing() {
+        let hooks = include_str!("../../windows/installer-hooks.nsh");
+        let body = |name: &str| {
+            let start = hooks.find(&format!("!macro {name}")).unwrap_or_else(|| panic!("{name} 가 없다"));
+            let rest = &hooks[start..];
+            &rest[..rest.find("!macroend").unwrap()]
+        };
+        for hook in ["NSIS_HOOK_PREINSTALL", "NSIS_HOOK_PREUNINSTALL"] {
+            assert!(body(hook).contains("!insertmacro GPV_MOVE_RUNNING_FIGVISOR_ASIDE"), "{hook} 에 Figvisor 비켜 두기가 없다");
+        }
+        assert!(body("GPV_MOVE_RUNNING_FIGVISOR_ASIDE").contains(r#"Rename "$INSTDIR\figvisor.exe""#));
+        let lower = hooks.to_ascii_lowercase();
+        for line in lower.lines().filter(|l| l.contains("taskkill") || l.contains("killprocess")) {
+            assert!(!line.contains("figvisor"), "훅이 Figvisor 를 죽인다: {line}");
+        }
+    }
+
     #[test]
     fn doc_extension_is_case_insensitive_and_exact() {
         assert!(is_figvisor_doc(Path::new("a/b.figcraft")));
