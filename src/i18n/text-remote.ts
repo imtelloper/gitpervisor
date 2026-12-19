@@ -498,9 +498,9 @@ function koHostNotice(notice: RemoteHostNotice): string {
         : "원격 PC의 인코더가 바뀌었습니다.";
     case "captureToolMissing":
       // detail "openh264" = 그 PC 에 쓸 수 있는 H.264 인코더가 없다(Cisco OpenH264 를 아직 안 받았거나 껐다 — session_guard.rs). 새 앱끼리의
-      // 주 화면은 자체 화면 코덱이라 H.264 가 필요 없다 — 이 알림은 [동영상 모드] · 모니터 새 창(늘 H.264) · 옛 버전 앱일 때 온다.
+      // 화면(주 화면 · 모니터 새 창)은 자체 화면 코덱이라 H.264 가 필요 없다 — 이 알림은 [동영상 모드] · 옛 버전 앱일 때 온다.
       return notice.detail === "openh264"
-        ? "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다 — [동영상 모드]와 모니터 새 창은 H.264로 보냅니다([동영상 모드]를 끄면 주 화면은 H.264 없이 받습니다). 그 PC의 설정 › 원격에서 OpenH264 코덱을 받거나, 그 PC의 앱이 옛 버전이면 업데이트하세요."
+        ? "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다 — [동영상 모드]는 H.264로 보냅니다([동영상 모드]를 끄면 H.264 없이 받습니다). 그 PC의 설정 › 원격에서 OpenH264 코덱을 받거나, 그 PC의 앱이 옛 버전이면 업데이트하세요."
         : "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -549,7 +549,7 @@ function enHostNotice(notice: RemoteHostNotice): string {
         : "The remote PC switched encoders.";
     case "captureToolMissing":
       return notice.detail === "openh264"
-        ? "The remote PC has no H.264 encoder it can use — [Video mode] and monitors opened in a new window are sent as H.264 (turn off [Video mode] to receive the main view without H.264). Download the OpenH264 codec in Settings › Remote on that PC, or update the app there if it is an older version."
+        ? "The remote PC has no H.264 encoder it can use — [Video mode] is sent as H.264 (turn off [Video mode] to receive without H.264). Download the OpenH264 codec in Settings › Remote on that PC, or update the app there if it is an older version."
         : "The app on the remote PC is out of date — update it.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -908,6 +908,8 @@ const ko = {
     viewWindowEnded: "이 모니터 창은 끝났습니다 — 원격 PC 가 이 모니터를 더 보내지 않습니다(주 화면이 이 모니터를 골랐거나, 모니터 구성이 바뀌었거나, 원격 PC가 이 모니터를 보낼 수 없습니다 — 주 창의 알림을 보세요).",
     viewWindowReopen: "다시 보기",
     viewWindowAttachFailed: (error: string) => `이 모니터 창을 열지 못했습니다: ${error}`,
+    viewWindowNeedsH264:
+      "원격 PC 가 이 모니터를 H.264 로 보내는데, 이 PC 에는 H.264 디코더가 없습니다. 원격 PC 의 Gitpervisor 가 옛 버전이면 업데이트하세요.",
     pause: "일시정지",
     pauseTitle: "화면 받기를 멈춥니다 — 원격 PC의 화면 캡쳐도 멈추고 입력도 전달되지 않습니다",
     resume: "다시 보기",
@@ -1274,6 +1276,7 @@ export const remoteText = defineText(ko, {
       viewWindowEnded: "This display window has ended — the remote PC no longer sends this monitor (the main view chose it, the monitors changed, or the remote PC cannot send it — see the notice in the main window).",
       viewWindowReopen: "View again",
       viewWindowAttachFailed: (error) => `Could not open this display window: ${error}`,
+      viewWindowNeedsH264: "The remote PC sends this monitor as H.264, which this PC cannot decode. If the remote PC runs an older Gitpervisor, update it.",
       pause: "Pause",
       pauseTitle: "Stop receiving the screen — screen capture on the remote PC stops and input is not delivered",
       resume: "Resume",

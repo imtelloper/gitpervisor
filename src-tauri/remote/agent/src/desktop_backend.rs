@@ -277,27 +277,27 @@ impl DesktopBackend {
             Self::Wayland(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
-            // 가짜는 디스플레이가 하나이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
+            // 가짜는 모니터마다 같은 시험 무늬이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
             #[cfg(feature = "fake-agent")]
-            Self::Fake(_) => {
-                let screen_codec = screen_codec.then(|| crate::capture_args::fake_screen_codec_capture_child_spec(viewer_box));
-                screen_codec.into_iter().chain([crate::capture_args::fake_capture_child_spec(viewer_box)]).collect()
-            }
+            Self::Fake(_) => crate::capture_args::fake_capture_child_specs(viewer_box, screen_codec),
         }
     }
 
     /// 보조 화면(모니터를 새 창으로)의 인코더 후보 — `capture_child_specs` 와 달리 주 화면의 캡쳐 대상 · 포인터 기준을 건드리지 않는다.
     /// 번호는 마지막으로 알린 목록의 것이다. 비어 있으면 그 모니터를 따로 잡을 수 없다(Wayland 는 포털이 고른 하나뿐).
-    /// gsc 후보는 넣지 않는다 — gsc 의 당김(자식 stdin 의 요청)과 뷰어 디코더는 주 화면 하나만 안다. 보조 화면은 늘 H.264 다.
+    /// `screen_codec` = 뷰어가 보조 화면도 gsc1 로 받는다(`ViewCaptureStart.screen_codec`) — 주 화면과 같이 gsc 후보를 맨 앞에 둔다. 당김은
+    /// 화면 번호를 단 `ScreenRequest` 가 그 화면 감독의 자식 stdin 으로 간다(`SessionGuard::screen_capture_for_view`).
     #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(unused_variables))]
-    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
+    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         match self {
             #[cfg(windows)]
-            Self::Windows(desktop) => windows_capture_child_specs(&desktop.offered, display_id, rung, viewer_box, false),
+            Self::Windows(desktop) => windows_capture_child_specs(&desktop.offered, display_id, rung, viewer_box, screen_codec),
             #[cfg(target_os = "linux")]
-            Self::X11(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box),
+            Self::X11(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box, screen_codec),
             #[cfg(target_os = "macos")]
-            Self::MacOs(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box),
+            Self::MacOs(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box, screen_codec),
+            #[cfg(feature = "fake-agent")]
+            Self::Fake(fake) if display_id < fake.display_count => crate::capture_args::fake_capture_child_specs(viewer_box, screen_codec),
             _ => Vec::new(),
         }
     }
@@ -762,7 +762,7 @@ pub(crate) struct FakeDesktop {
     lock_requested: bool,
     /// `control_reach` 의 답. 가짜에는 승격 창도 보안 화면도 없어 늘 "닿는다"다 — 주 루프의 알림 배선을 재는 테스트만 바꾼다.
     pub(crate) control_reach: DesktopControlReach,
-    /// `display_change` 의 답(한 번 꺼내면 비워진다). 가짜의 디스플레이는 하나라 바뀔 일이 없다 — 세션 가드의 배선을 재는 테스트만 넣는다.
+    /// `display_change` 의 답(한 번 꺼내면 비워진다). 가짜의 모니터 구성은 바뀔 일이 없다 — 세션 가드의 배선을 재는 테스트만 넣는다.
     pub(crate) display_change: Option<DisplayChange>,
     /// 제어 세션이 시작된 뒤 호스트에서 이것을 복사한 것처럼 보인다(호스트 → 뷰어 클립보드 시험). 프로세스 시험 · e2e 는
     /// `crate::FAKE_AGENT_HOST_CLIPBOARD_ENV` 로 준다.
@@ -775,6 +775,8 @@ pub(crate) struct FakeDesktop {
     pub(crate) host_consent_timed_out: bool,
     /// 가짜 모니터의 지금 해상도(`FAKE_DISPLAY_MODES` 중 하나). 캡쳐(시험 무늬)는 이 값과 상관없이 같은 크기다.
     display_mode: RemoteDisplayMode,
+    /// 모니터 수(`capture_args::fake_display_count`) — 번호 0(주) · 1. 해상도를 바꾸는 것은 0 번뿐이다.
+    pub(crate) display_count: u32,
 }
 
 #[cfg(feature = "fake-agent")]
@@ -793,11 +795,17 @@ impl FakeDesktop {
             host_stopped_sharing: false,
             host_consent_timed_out: false,
             display_mode: FAKE_DISPLAY_MODES[0],
+            display_count: crate::capture_args::fake_display_count(),
         })
     }
 
     fn displays(&self) -> Vec<RemoteDisplay> {
-        vec![RemoteDisplay { id: 0, width: self.display_mode.width, height: self.display_mode.height, primary: true, modes: FAKE_DISPLAY_MODES.to_vec() }]
+        (0..self.display_count)
+            .map(|id| {
+                let mode = if id == 0 { self.display_mode } else { FAKE_DISPLAY_MODES[0] };
+                RemoteDisplay { id, width: mode.width, height: mode.height, primary: id == 0, modes: FAKE_DISPLAY_MODES.to_vec() }
+            })
+            .collect()
     }
 
     /// 가짜는 화면을 바꾸지 않고 기록만 한다 — 바뀐 구성은 실제처럼 `display_change` 로 나간다(캡쳐를 다시 띄운다).
@@ -830,6 +838,36 @@ impl FakeDesktop {
         if let Err(error) = self.input_log.write_all(line.as_bytes()) {
             agent_log!("fake input log {} was not written: {error}", self.input_log_path.display());
         }
+    }
+}
+
+#[cfg(all(test, feature = "fake-agent"))]
+mod fake_tests {
+    use super::*;
+    use crate::test_support::TempFakeInputLog;
+
+    const DEFAULT_BOX: ViewerCaptureBox = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
+
+    /// 가짜 모니터 둘(`GPV_REMOTE_FAKE_DISPLAY_COUNT=2`)이면 둘째 모니터를 보조 화면으로 열 수 있고, 뷰어가 보조 화면도 gsc1 로 받으면 gsc 가
+    /// 앞이다(주 화면과 같은 순서). 없는 번호는 후보가 없다.
+    #[test]
+    fn extra_view_candidates_lead_with_the_screen_codec_only_when_asked() {
+        let input_log = TempFakeInputLog::new("fake-two-displays");
+        let mut backend = DesktopBackend::Fake(FakeDesktop::open(&input_log.0).unwrap());
+        let names = |specs: Vec<CaptureChildSpec>| specs.into_iter().map(|spec| spec.encoder_name).collect::<Vec<_>>();
+        // 기본은 모니터 하나 — 기존 시험 · e2e 가 그것을 전제한다
+        assert_eq!(backend.displays().iter().map(|display| display.id).collect::<Vec<_>>(), [0]);
+        assert!(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, true).is_empty());
+
+        let DesktopBackend::Fake(fake) = &mut backend else { unreachable!() };
+        fake.display_count = 2;
+        let displays = backend.displays();
+        assert_eq!(displays.iter().map(|display| (display.id, display.primary)).collect::<Vec<_>>(), [(0, true), (1, false)]);
+        assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, true)), ["gsc", "openh264"]);
+        assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, false)), ["openh264"]);
+        assert!(backend.view_capture_child_specs(2, 0, DEFAULT_BOX, true).is_empty());
+        // 주 화면과 같은 후보다
+        assert_eq!(names(backend.capture_child_specs(0, 0, DEFAULT_BOX, true)), ["gsc", "openh264"]);
     }
 }
 

@@ -14,7 +14,7 @@ use gpv_remote_core::host_control_messages::{
 use gpv_remote_core::peer_text::sanitize_peer_text;
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    clipboard_text_is_sendable, retain_injectable_input_events, RemoteConnectionPath, RemoteDeniedReason, RemoteInputEvent, RemotePermission, RemoteSessionEndReason,
+    clipboard_text_is_sendable, remote_extra_view_is_valid, retain_injectable_input_events, RemoteConnectionPath, RemoteDeniedReason, RemoteInputEvent, RemotePermission, RemoteSessionEndReason,
     ViewerToHostMessage, APPROVAL_TIMEOUT_MS, INPUT_EVENTS_PER_SECOND_MAX, SCREEN_FRAMES_IN_FLIGHT_MAX,
 };
 
@@ -494,9 +494,10 @@ pub enum HostViewerMessageAction {
     OpenView { view: u8, display_id: u32 },
     CloseView { view: u8 },
     /// 자체 화면 코덱 실행의 다음 장 요청 — 지금 실행의 것인지 · 몇 장까지 넘길지는 세션 루프가 `host_screen_request_to_forward` 로 본다.
-    ScreenRequest { run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32 },
-    /// 자체 화면 코덱 실행의 초기화 장 요청 — 간격은 세션 루프가 `HostScreenResetGate` 로 본다.
-    ScreenReset { run_id: u32 },
+    /// `view` = 0(주 화면 · `ScreenRequest`) 또는 1..=`REMOTE_EXTRA_VIEWS_MAX`(`ViewScreenRequest`).
+    ScreenRequest { view: u8, run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32 },
+    /// 자체 화면 코덱 실행의 초기화 장 요청 — 간격은 세션 루프가 그 화면 중계의 `HostScreenResetGate` 로 본다.
+    ScreenReset { view: u8, run_id: u32 },
     /// 뷰어의 [동영상 모드] — `on` 이면 H.264 로 보낸다.
     VideoMode { on: bool },
 }
@@ -671,8 +672,12 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
         // 보기 전용 세션도 받는다 — 모니터 고르기와 같다(무엇을 볼지이고, 그 화면들은 이미 볼 수 있다)
         ViewerToHostMessage::DisplayThumbnails if in_session => HostViewerMessageAction::DisplayThumbnails,
         // 자체 화면 코덱 · 동영상 모드는 무엇을 어떻게 볼지다 — 보기 전용 세션도 따른다
-        ViewerToHostMessage::ScreenRequest { run_id, drawn, up_to, viewer_ms } if in_session => HostViewerMessageAction::ScreenRequest { run_id, drawn, up_to, viewer_ms },
-        ViewerToHostMessage::ScreenReset { run_id } if in_session => HostViewerMessageAction::ScreenReset { run_id },
+        ViewerToHostMessage::ScreenRequest { run_id, drawn, up_to, viewer_ms } if in_session => HostViewerMessageAction::ScreenRequest { view: 0, run_id, drawn, up_to, viewer_ms },
+        ViewerToHostMessage::ScreenReset { run_id } if in_session => HostViewerMessageAction::ScreenReset { view: 0, run_id },
+        ViewerToHostMessage::ViewScreenRequest { view, run_id, drawn, up_to, viewer_ms } if in_session && remote_extra_view_is_valid(view) => {
+            HostViewerMessageAction::ScreenRequest { view, run_id, drawn, up_to, viewer_ms }
+        }
+        ViewerToHostMessage::ViewScreenReset { view, run_id } if in_session && remote_extra_view_is_valid(view) => HostViewerMessageAction::ScreenReset { view, run_id },
         ViewerToHostMessage::VideoMode { on } if in_session => HostViewerMessageAction::VideoMode { on },
         // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 보기 전용 세션의 잠그기 · 모르는 type
         _ => HostViewerMessageAction::Ignore,
@@ -709,7 +714,7 @@ mod tests {
     use super::*;
     use gpv_remote_core::host_control_messages::RemoteHostConfigPatch;
     use gpv_remote_core::redacted::Redacted;
-    use gpv_remote_core::wire::INPUT_EVENTS_PER_BATCH_MAX;
+    use gpv_remote_core::wire::{INPUT_EVENTS_PER_BATCH_MAX, REMOTE_EXTRA_VIEWS_MAX};
 
     const DESK: ViewerKey = [1u8; ENDPOINT_ID_BYTES];
     const LAPTOP: ViewerKey = [2u8; ENDPOINT_ID_BYTES];
@@ -1445,8 +1450,10 @@ mod tests {
     fn screen_codec_messages_reach_any_session_but_not_one_awaiting_approval() {
         let mut rate = HostInputRateWindow::default();
         let messages = [
-            (ViewerToHostMessage::ScreenRequest { run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }, HostViewerMessageAction::ScreenRequest { run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }),
-            (ViewerToHostMessage::ScreenReset { run_id: 2 }, HostViewerMessageAction::ScreenReset { run_id: 2 }),
+            (ViewerToHostMessage::ScreenRequest { run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }, HostViewerMessageAction::ScreenRequest { view: 0, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }),
+            (ViewerToHostMessage::ScreenReset { run_id: 2 }, HostViewerMessageAction::ScreenReset { view: 0, run_id: 2 }),
+            (ViewerToHostMessage::ViewScreenRequest { view: 1, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }, HostViewerMessageAction::ScreenRequest { view: 1, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }),
+            (ViewerToHostMessage::ViewScreenReset { view: 3, run_id: 2 }, HostViewerMessageAction::ScreenReset { view: 3, run_id: 2 }),
             (ViewerToHostMessage::VideoMode { on: true }, HostViewerMessageAction::VideoMode { on: true }),
         ];
         for (message, action) in messages {
@@ -1455,6 +1462,20 @@ mod tests {
             }
             assert_eq!(route_viewer_message(HostConnectionStage::AwaitingApproval, message, &mut rate, T0), HostViewerMessageAction::Ignore);
         }
+    }
+
+    #[test]
+    fn extra_view_screen_pulls_route_only_in_session_and_within_range() {
+        let mut rate = HostInputRateWindow::default();
+        let session = HostConnectionStage::InSession { permission: RemotePermission::View };
+        // 0 은 주 화면의 메시지(`ScreenRequest`)로만 온다 — 보조 화면판으로 주 화면을 당기지 못한다
+        for view in [0, REMOTE_EXTRA_VIEWS_MAX + 1, u8::MAX] {
+            let request = ViewerToHostMessage::ViewScreenRequest { view, run_id: 1, drawn: 1, up_to: 2, viewer_ms: 0 };
+            assert_eq!(route_viewer_message(session, request, &mut rate, T0), HostViewerMessageAction::Ignore, "{view}");
+            assert_eq!(route_viewer_message(session, ViewerToHostMessage::ViewScreenReset { view, run_id: 1 }, &mut rate, T0), HostViewerMessageAction::Ignore, "{view}");
+        }
+        let request = ViewerToHostMessage::ViewScreenRequest { view: REMOTE_EXTRA_VIEWS_MAX, run_id: 1, drawn: 1, up_to: 2, viewer_ms: 0 };
+        assert_eq!(route_viewer_message(session, request, &mut rate, T0), HostViewerMessageAction::ScreenRequest { view: REMOTE_EXTRA_VIEWS_MAX, run_id: 1, drawn: 1, up_to: 2, viewer_ms: 0 });
     }
 
     #[test]

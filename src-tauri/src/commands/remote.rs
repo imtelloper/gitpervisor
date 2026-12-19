@@ -39,7 +39,7 @@ use crate::remote_host_link::{
 };
 use crate::remote_viewer_link::{
     is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, remember_viewer_files_app, restore_viewer_tab_owner, viewer_files_host_name,
-    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_net_send_video_mode, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerConnectVideo, RemoteViewerTab, RemoteViewerTarget,
+    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_net_send_for_window_view, viewer_net_send_video_mode, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerConnectVideo, RemoteViewerTab, RemoteViewerTarget,
     RemoteViewerWindowEvent, viewer_display_window_failed, viewer_net_release_all, viewer_net_send_input, viewer_open_display_window, viewer_view_window_attached, RemoteViewerViewWindow, ViewerDisplayWindowPlan,
 };
 use crate::state::AppState;
@@ -545,17 +545,17 @@ pub fn remote_viewer_video_cursor(webview: tauri::Webview, session_id: u64, on: 
     viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::VideoCursor { on })
 }
 
-/// 화면 코덱 실행의 다음 장을 청한다 — `drawn` = 그 실행에서 그렸거나 버린 장 수, `up_to` = 모두 합쳐 이만큼까지 받겠다. 둘 다 누계다.
+/// 부른 창(주인 창 · 보조 화면 창)의 화면 코덱 실행의 다음 장을 청한다 — `drawn` = 그 실행에서 그렸거나 버린 장 수, `up_to` = 모두 합쳐 이만큼까지 받겠다. 둘 다 누계다.
 /// `viewer_ms` = 마지막으로 끝낸 장이 창에 닿아 그려지기까지. 지난 실행 · H.264 실행의 것은 호스트가 버리고, 넘긴 장에 맞춰 자른다.
 #[tauri::command(async)]
 pub fn remote_viewer_screen_request(webview: tauri::Webview, session_id: u64, run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32) -> Result<(), IpcError> {
-    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::ScreenRequest { run_id, drawn, up_to, viewer_ms })
+    viewer_net_send_for_window_view(webview.label(), session_id, |view| GuiToViewerNetMessage::ScreenRequest { view, run_id, drawn, up_to, viewer_ms })
 }
 
 /// 화면 코덱 실행의 화면을 처음부터 다시 청한다(디코더가 어긋났다 · [새로 고침]). 호스트는 1초에 한 번만 따른다.
 #[tauri::command(async)]
 pub fn remote_viewer_screen_reset(webview: tauri::Webview, session_id: u64, run_id: u32) -> Result<(), IpcError> {
-    viewer_net_send(webview.label(), session_id, &GuiToViewerNetMessage::ScreenReset { run_id })
+    viewer_net_send_for_window_view(webview.label(), session_id, |view| GuiToViewerNetMessage::ScreenReset { view, run_id })
 }
 
 /// 이 탭의 [동영상 모드] — `on` 이면 호스트가 H.264 로, 아니면 화면 코덱으로 다시 띄운다(화면 코덱을 알린 접속만 바뀐다). 보기 전용 세션도 된다.

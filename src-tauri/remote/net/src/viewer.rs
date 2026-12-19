@@ -430,6 +430,20 @@ async fn read_video_run_header(stream: &mut (impl AsyncRead + Unpin)) -> Result<
 }
 
 
+/// GUI 의 화면 당김을 와이어 메시지로 — 주 화면은 옛 메시지 그대로, 보조 화면은 화면 번호를 단 새 메시지다(옛 호스트가 주 화면 요청으로
+/// 잘못 읽지 않고 버리게). None = 범위 밖 번호 — 앱이 창 라벨로 정한 번호라 앱 결함이다.
+fn viewer_screen_pull_to_host(pull: &GuiToViewerNetMessage) -> Option<ViewerToHostMessage> {
+    match *pull {
+        GuiToViewerNetMessage::ScreenRequest { view: 0, run_id, drawn, up_to, viewer_ms } => Some(ViewerToHostMessage::ScreenRequest { run_id, drawn, up_to, viewer_ms }),
+        GuiToViewerNetMessage::ScreenRequest { view, run_id, drawn, up_to, viewer_ms } if remote_extra_view_is_valid(view) => {
+            Some(ViewerToHostMessage::ViewScreenRequest { view, run_id, drawn, up_to, viewer_ms })
+        }
+        GuiToViewerNetMessage::ScreenReset { view: 0, run_id } => Some(ViewerToHostMessage::ScreenReset { run_id }),
+        GuiToViewerNetMessage::ScreenReset { view, run_id } if remote_extra_view_is_valid(view) => Some(ViewerToHostMessage::ViewScreenReset { view, run_id }),
+        _ => None,
+    }
+}
+
 /// 머리가 말하는 실행이 이 뷰어가 받을 수 있는 것인지 — 받을 수 있으면 GUI 에 넘길 크기와, H.264 면 프레임 검사에 쓸 NAL 길이 바이트 수.
 /// 크기는 호스트가 적은 숫자가 아니라 avcC 의 SPS · 화면 코덱의 스트림 머리에서 읽는다. `screen_codec_announced` = `Hello.screen_codecs` 로
 /// 알렸다 — 알리지 않은 화면 코덱 실행은 규약 위반이다.
@@ -476,8 +490,6 @@ async fn forward_one_video_run(
 ) -> ViewerVideoRunEnd {
     let violation = video_violation;
     let view = header.view;
-    // 보조 화면은 늘 H.264 다 — 그 창의 디코더 · 당김 규약이 화면 코덱을 모른다(호스트도 청하지 않는다)
-    let screen_codec_announced = screen_codec_announced && view == 0;
     let ((width, height), nal_length_bytes) = match viewer_video_run_shape(&header, max_width, max_height, screen_codec_announced) {
         Ok(shape) => shape,
         Err(e) => return violation(&e),
@@ -796,7 +808,7 @@ async fn viewer_session_on_connection(
     // 보기 전용은 뷰어 포인터를 쓰지 않는다. 호스트도 제어 권한이 난 세션에서만 따른다)
     let hide_video_cursor = start.hide_video_cursor && start.want == RemotePermission::Control;
     let screen_codecs = if start.screen_codec { vec![gpv_screen_codec::SCREEN_CODEC_NAME.to_string()] } else { Vec::new() };
-    let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true, hide_video_cursor, screen_codecs, video_mode: start.video_mode };
+    let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true, hide_video_cursor, screen_codecs, video_mode: start.video_mode, screen_codec_views: start.screen_codec };
     if write_control_message(&mut control_tx, &hello).await.is_err() {
         return lost_reason(false);
     }
@@ -950,8 +962,13 @@ async fn viewer_session_on_connection(
                     // 커서 선택 바꾸기(§10-P)도 제어 세션만 — 보기 전용 세션은 언제나 영상에 그린다(호스트도 버린다)
                     Some(GuiToViewerNetMessage::VideoCursor { on }) if granted == Some(RemotePermission::Control) => write_control_message(&mut control_tx, &ViewerToHostMessage::VideoCursor { on }).await,
                     // 자체 화면 코덱 — 화면을 받는 일이라 보기 전용 세션도 보낸다
-                    Some(GuiToViewerNetMessage::ScreenRequest { run_id, drawn, up_to, viewer_ms }) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::ScreenRequest { run_id, drawn, up_to, viewer_ms }).await,
-                    Some(GuiToViewerNetMessage::ScreenReset { run_id }) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::ScreenReset { run_id }).await,
+                    Some(pull @ (GuiToViewerNetMessage::ScreenRequest { .. } | GuiToViewerNetMessage::ScreenReset { .. })) if key_fixups.is_some() => match viewer_screen_pull_to_host(&pull) {
+                        Some(message) => write_control_message(&mut control_tx, &message).await,
+                        None => {
+                            eprintln!("remote-net: a screen pull for a view out of range was dropped: {pull:?}");
+                            Ok(())
+                        }
+                    },
                     Some(GuiToViewerNetMessage::VideoMode { on }) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::VideoMode { on }).await,
                     // 파일 요청 — 이 세션에서 파일이 안 되면 `filesNotAllowed` 로 답한다. 답 · 진행 · 끝은 파일 쪽이 GUI 로 직접 보낸다
                     Some(GuiToViewerNetMessage::FileRpc { id, request }) => {
@@ -1499,8 +1516,8 @@ mod tests {
         assert!(violates(header.clone(), false, (3840, 2160)).await);
         // 선언한 상자보다 큰 화면
         assert!(violates(header.clone(), true, (1280, 720)).await);
-        // 보조 화면(모니터를 새 창으로)의 화면 코덱 실행 — 호스트는 보조 화면에 화면 코덱을 청하지 않고 그 창은 H.264 만 푼다
-        assert!(violates(RemoteVideoStreamHeader { view: 1, ..header.clone() }, true, (3840, 2160)).await);
+        // 보조 화면(모니터를 새 창으로)의 화면 코덱 실행도 알리지 않은 뷰어에게는 위반이다
+        assert!(violates(RemoteVideoStreamHeader { view: 1, ..header.clone() }, false, (3840, 2160)).await);
         // 모르는 코덱 이름 · avcC 를 같이 실은 머리 · 길이를 넘는 머리 · 읽을 수 없는 머리
         let with_screen = |config: RemoteScreenStreamConfig| RemoteVideoStreamHeader { screen: Some(config), ..header.clone() };
         assert!(violates(with_screen(RemoteScreenStreamConfig::new("gsc2", &stream_header)), true, (3840, 2160)).await);
@@ -1512,10 +1529,29 @@ mod tests {
         assert!(violates(with_screen(RemoteScreenStreamConfig { codec: SCREEN_CODEC_NAME.into(), stream_header: "%%".into() }), true, (3840, 2160)).await);
         assert!(sent_to_gui(&mut frames).is_empty(), "끊긴 실행은 머리도 GUI 로 가지 않는다");
 
+        // 알린 뷰어는 보조 화면의 화면 코덱 실행도 받는다 — 화면 코덱을 알릴 때 `Hello.screen_codec_views` 도 같이 알리고, 그 창의 디코더가 푼다
+        let view_run = screen_stream_bytes(RemoteVideoStreamHeader { run_id: 7, view: 1, ..header.clone() }, &[&[1, 2]]);
+        assert!(matches!(forward_test_run(&mut view_run.as_slice(), &sink, 3840, 2160, true, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
+        assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(sent)), SentToGui::ViewVideo(1, _)] if (sent.view, sent.width, sent.screen.is_some()) == (1, 1920, true)));
+
         // 알린 뷰어라도 H.264 실행은 지금처럼 검사한다 — 옛 호스트는 늘 H.264 를 보낸다
         let h264 = video_stream_bytes(&AVCC_1080P, &[&[0, 0, 0, 2, 0x65, 0x88]]);
         assert!(matches!(forward_test_run(&mut h264.as_slice(), &sink, 3840, 2160, true, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
         assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(sent)), SentToGui::Video(11)] if sent.screen.is_none() && sent.width == 1920));
+    }
+
+    #[test]
+    fn screen_pulls_of_an_extra_view_go_out_as_the_view_messages() {
+        let request = |view| GuiToViewerNetMessage::ScreenRequest { view, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 8 };
+        let reset = |view| GuiToViewerNetMessage::ScreenReset { view, run_id: 2 };
+        // 주 화면은 v0.29.0 호스트도 아는 옛 메시지 그대로
+        assert_eq!(viewer_screen_pull_to_host(&request(0)), Some(ViewerToHostMessage::ScreenRequest { run_id: 2, drawn: 1, up_to: 3, viewer_ms: 8 }));
+        assert_eq!(viewer_screen_pull_to_host(&reset(0)), Some(ViewerToHostMessage::ScreenReset { run_id: 2 }));
+        assert_eq!(viewer_screen_pull_to_host(&request(1)), Some(ViewerToHostMessage::ViewScreenRequest { view: 1, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 8 }));
+        assert_eq!(viewer_screen_pull_to_host(&reset(REMOTE_EXTRA_VIEWS_MAX)), Some(ViewerToHostMessage::ViewScreenReset { view: REMOTE_EXTRA_VIEWS_MAX, run_id: 2 }));
+        assert_eq!(viewer_screen_pull_to_host(&request(REMOTE_EXTRA_VIEWS_MAX + 1)), None);
+        assert_eq!(viewer_screen_pull_to_host(&reset(REMOTE_EXTRA_VIEWS_MAX + 1)), None);
+        assert_eq!(viewer_screen_pull_to_host(&GuiToViewerNetMessage::Pause), None);
     }
 
     #[test]

@@ -18,6 +18,12 @@ const FAKE_CAPTURE_FPS: u32 = 30;
 fn fake_capture_size() -> (u32, u32) {
     std::env::var("GPV_REMOTE_FAKE_CAPTURE_SIZE").ok().and_then(|text| crate::native_capture::parse_size(&text)).filter(|&(width, height)| width > 0 && height > 0).unwrap_or((FAKE_CAPTURE_WIDTH, FAKE_CAPTURE_HEIGHT))
 }
+/// 가짜 모니터 수 — `GPV_REMOTE_FAKE_DISPLAY_COUNT=2` 면 둘째 모니터(같은 시험 무늬)가 생겨 e2e 가 보조 화면(모니터를 새 창으로)을 연다.
+/// 1 · 2 밖의 값은 1 이다(기존 시험은 모니터 하나를 전제한다).
+#[cfg(feature = "fake-agent")]
+pub(crate) fn fake_display_count() -> u32 {
+    std::env::var("GPV_REMOTE_FAKE_DISPLAY_COUNT").ok().and_then(|text| text.trim().parse().ok()).filter(|count| (1..=2).contains(count)).unwrap_or(1)
+}
 /// 가짜에는 품질 단이 없다 — 1280x720 이 드는 사다리의 가운데 단(4M) 상한이다.
 #[cfg(feature = "fake-agent")]
 const FAKE_CAPTURE_MAX_KBPS: u32 = 4_000;
@@ -102,6 +108,13 @@ pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::ca
 pub(crate) fn fake_screen_codec_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
     let (width, height) = fake_capture_size();
     screen_codec_capture_child_spec(crate::native_capture::NativeCaptureSource::TestPattern, width, height, viewer_box)
+}
+
+/// 가짜 모드의 후보 — 뷰어가 gsc1 을 풀 수 있으면 gsc 가 앞, 그 뒤 OpenH264(주 화면 · 보조 화면이 같다).
+#[cfg(feature = "fake-agent")]
+pub(crate) fn fake_capture_child_specs(viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<crate::capture_supervisor::CaptureChildSpec> {
+    let screen_codec = screen_codec.then(|| fake_screen_codec_capture_child_spec(viewer_box));
+    screen_codec.into_iter().chain([fake_capture_child_spec(viewer_box)]).collect()
 }
 
 /// 품질 사다리의 단 하나가 캡쳐 인자에 싣는 것(§6.7 의 표 — 값은 아직 [가정]이다).
@@ -256,6 +269,13 @@ pub(crate) fn x11_capture_child_spec(monitor: gpv_remote_core::pointer::DesktopP
     let encoder = NativeCaptureEncoder::OpenH264;
     let args = NativeCaptureArgs { source, encoder, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false };
     crate::capture_supervisor::CaptureChildSpec { encoder_name: encoder.name(), args: args.to_child_args(), source_fd: None }
+}
+
+/// X11 모니터 하나의 gsc 후보 — 주 화면과 보조 화면이 같이 쓴다.
+#[cfg(target_os = "linux")]
+pub(crate) fn x11_screen_codec_capture_child_spec(monitor: gpv_remote_core::pointer::DesktopPixelRect, viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
+    let source = crate::native_capture::NativeCaptureSource::X11 { left: monitor.left.max(0) as u32, top: monitor.top.max(0) as u32, width: monitor.width, height: monitor.height };
+    screen_codec_capture_child_spec(source, monitor.width, monitor.height, viewer_box)
 }
 
 /// Wayland 포털의 PipeWire 스트림을 도우미 자신의 `--capture` 로 잡아 OpenH264 로 낸다(capture_pipewire.rs). 크기 · fps · 비트레이트는

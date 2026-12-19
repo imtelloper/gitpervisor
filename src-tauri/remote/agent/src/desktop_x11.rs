@@ -122,16 +122,14 @@ impl X11Desktop {
         self.input.aim_pointer_at(self.captured.map(|monitor| monitor.root_rect));
         let Some(monitor) = self.captured else { return Vec::new() };
         let openh264 = crate::capture_args::x11_capture_child_spec(monitor.root_rect, rung, viewer_box);
-        let screen_codec = screen_codec.then(|| {
-            let rect = monitor.root_rect;
-            let source = crate::native_capture::NativeCaptureSource::X11 { left: rect.left.max(0) as u32, top: rect.top.max(0) as u32, width: rect.width, height: rect.height };
-            crate::capture_args::screen_codec_capture_child_spec(source, rect.width, rect.height, viewer_box)
-        });
+        let screen_codec = screen_codec.then(|| crate::capture_args::x11_screen_codec_capture_child_spec(monitor.root_rect, viewer_box));
         screen_codec.into_iter().chain([openh264]).collect()
     }
 
-    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
-        display_output_for_id(&self.offered, display_id).map(|monitor| vec![crate::capture_args::x11_capture_child_spec(monitor.root_rect, rung, viewer_box)]).unwrap_or_default()
+    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
+        let Some(monitor) = display_output_for_id(&self.offered, display_id) else { return Vec::new() };
+        let screen_codec = screen_codec.then(|| crate::capture_args::x11_screen_codec_capture_child_spec(monitor.root_rect, viewer_box));
+        screen_codec.into_iter().chain([crate::capture_args::x11_capture_child_spec(monitor.root_rect, rung, viewer_box)]).collect()
     }
 
     pub(crate) fn aim_pointer_at_display(&mut self, display_id: u32) {

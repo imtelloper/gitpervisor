@@ -580,7 +580,7 @@ impl ViewerLink {
         self.tabs.iter().filter_map(|tab| tab.net.as_ref()).any(|net| net.window().view_for_label(label).is_some())
     }
 
-    /// 부른 창이 그 탭의 주인(0)이거나 그 탭 접속의 보조 화면 창(번호)인가. 보조 창은 입력 · 다 본 바이트만 이것으로 말한다.
+    /// 부른 창이 그 탭의 주인(0)이거나 그 탭 접속의 보조 화면 창(번호)인가. 보조 창은 입력 · 다 본 바이트 · 화면 당김만 이것으로 말한다.
     fn tab_owned_or_viewed_by(&mut self, session_id: u64, window: &str) -> Result<(&mut ViewerTab, u8), IpcError> {
         let view = self
             .tabs
@@ -1385,6 +1385,14 @@ pub(crate) fn viewer_net_send(window: &str, session_id: u64, message: &GuiToView
     viewer_net_try_send(session, frame)
 }
 
+/// 주인 창 · 보조 화면 창이 자기 화면의 메시지를 넘긴다 — 화면 번호는 부른 창의 라벨로 정한다(창이 남의 화면 번호를 고르지 못한다).
+pub(crate) fn viewer_net_send_for_window_view(window: &str, session_id: u64, message: impl FnOnce(u8) -> GuiToViewerNetMessage) -> Result<(), IpcError> {
+    let mut link = viewer_link();
+    let (tab, view) = link.tab_owned_or_viewed_by(session_id, window)?;
+    let session = tab.net.as_ref().ok_or_else(viewer_net_not_connected)?;
+    viewer_net_try_send(session, encode_viewer_net_message(&message(view))?)
+}
+
 /// 탭의 [동영상 모드]를 적고 그 탭의 뷰어 net 에 넘긴다. 보내기가 실패해도(대기열이 참) 탭의 선택은 이 값이다 — 창이 다시 보낸다.
 pub(crate) fn viewer_net_send_video_mode(window: &str, session_id: u64, on: bool) -> Result<(), IpcError> {
     let frame = encode_viewer_net_message(&GuiToViewerNetMessage::VideoMode { on })?;
@@ -1759,6 +1767,10 @@ pub(crate) fn viewer_view_window_attached(webview: &tauri::Webview, to_window: C
             link.sink = Some(sink);
         }
     }
+    // 다시 뜬 페이지: 옛 페이지가 끝냈다고 돌려주지 않은 몫(버린 Channel 데이터 · 디코더에 걸린 장)은 돌아오지 않는다. 남겨 두면 다시 뜰 때마다
+    // 세션 하나의 상한에 쌓여 끝내 주 창까지 멎는다(창 닫기 · 탭 옮기기와 같은 너그러움). 옛 sink 가 있었는지로 가르지 않는다 — 보내기 한 번
+    // 실패하면 send_view 가 sink 를 비우므로, 그 뒤 다시 뜬 페이지가 첫 붙기처럼 보인다. 첫 붙기에서 한 번 풀어 주는 것은 탭 옮기기만큼만 너그럽다
+    net.video.forget_unfinished();
     viewer_net_try_send(net, encode_viewer_net_message(&GuiToViewerNetMessage::OpenView { view, display_id })?)?;
     Ok(RemoteViewerViewWindow { session_id: tab.tab.session_id, view, display_id, display_number, host_name: tab.tab.host_name.clone() })
 }
@@ -1940,6 +1952,17 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
         let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         source.split("\n#[cfg(test)]\nmod tests").next().unwrap_or_default().to_string()
+    }
+
+    /// 보조 창이 붙을 때마다(옛 sink 가 남았든 send_view 실패로 비었든) 돌아오지 않을 몫을 셈에서 뺀다 — 조건 안으로 들어가면 실패 뒤
+    /// 다시 뜬 페이지의 몫이 세션 상한에 남아 쌓인다. Webview 없이는 부를 수 없어 소스로 잰다.
+    #[test]
+    fn viewer_view_window_attach_always_forgets_unfinished_video() {
+        let source = production_source("src/remote_viewer_link.rs");
+        let start = source.find("pub(crate) fn viewer_view_window_attached(").expect("viewer_view_window_attached 가 없다");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("함수 끝")];
+        assert!(body.contains("\n    net.video.forget_unfinished();\n"), "forget_unfinished 가 붙기 본문의 맨 바깥 단계에 없다");
     }
 
     #[test]
@@ -2565,6 +2588,29 @@ mod tests {
         end_viewer_net_session(ending(u64::MAX - 33));
         assert_eq!(discards.load(Ordering::SeqCst), 1);
         remove_test_tabs();
+    }
+
+    /// 화면 당김(`ScreenRequest` · `ScreenReset`)의 화면 번호는 부른 창의 라벨로 정해진다 — 주인 창은 0, 보조 창은 그 번호, 남의 창은 거절.
+    #[test]
+    fn a_view_window_screen_pull_carries_the_windows_view() {
+        let session_id = u64::MAX - 81;
+        let (owner, view_label) = ("remote-viewer-test-pull", "remote-viewer-test-pull-view");
+        let (session, from_gui) = test_session(session_id, recording_sink(owner, true, Arc::default(), Arc::default()));
+        session.window().views.push(ViewerViewWindowLink { view: 2, label: view_label.into(), display_id: 1, display_number: 2, sink: None });
+        let mut tab = test_tab(session_id, owner);
+        tab.net = Some(session);
+        viewer_link().tabs.push(tab);
+        let reset = |view| GuiToViewerNetMessage::ScreenReset { view, run_id: 4 };
+        let request = |view| GuiToViewerNetMessage::ScreenRequest { view, run_id: 4, drawn: 1, up_to: 3, viewer_ms: 9 };
+        assert_eq!(viewer_net_send_for_window_view(owner, session_id, reset).map_err(|e| e.code), Ok(()));
+        assert_eq!(viewer_net_send_for_window_view(view_label, session_id, reset).map_err(|e| e.code), Ok(()));
+        assert_eq!(viewer_net_send_for_window_view(view_label, session_id, request).map_err(|e| e.code), Ok(()));
+        assert_eq!(viewer_net_send_for_window_view("remote-viewer-test-stranger", session_id, reset).map_err(|e| e.code), Err(ErrorCode::PermissionDenied));
+        let session = viewer_link().tabs.iter_mut().find(|tab| tab.tab.session_id == session_id).and_then(|tab| tab.net.take()).expect("the test session is still linked");
+        viewer_link().tabs.retain(|tab| tab.tab.session_id != session_id);
+        let sent: Vec<GuiToViewerNetMessage> = from_gui.try_iter().map(|frame| decode_local_json_body(&frame[gpv_remote_core::local_frame::LOCAL_FRAME_PREFIX_BYTES..]).unwrap()).collect();
+        assert_eq!(sent, [reset(0), reset(2), request(2)]);
+        end_viewer_net_session(session);
     }
 
     /// [동영상 모드]는 탭에 적힌다 — 새 창으로 옮긴 탭(`move_viewer_tab_to_new_window` 가 주는 사본)이 그 값으로 시작한다. 접속이 없거나

@@ -102,9 +102,9 @@ fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
     };
     // 품질 단(2)과 상관없이 시험 무늬 크기 그대로다
     assert_eq!(frames_until_quiet(&agent), (vec![true, false, false, false], (1280, 720)), "the first screen in strips without a request");
-    agent.send(&NetToAgentMessage::ScreenRequest { drawn: 4, up_to: 7, viewer_ms: 0 });
+    agent.send(&NetToAgentMessage::ScreenRequest { view: 0, drawn: 4, up_to: 7, viewer_ms: 0 });
     assert_eq!(frames_until_quiet(&agent).0, [false, false, false], "the frames after drawn 4, up to 7");
-    agent.send(&NetToAgentMessage::ScreenReset);
+    agent.send(&NetToAgentMessage::ScreenReset { view: 0 });
     assert_eq!(frames_until_quiet(&agent).0, [true], "the frame after a reset");
 
     agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });

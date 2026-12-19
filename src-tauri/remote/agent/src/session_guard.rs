@@ -184,8 +184,16 @@ impl SessionGuard {
                 self.start_capture(display_id, rung, boost, cursor, ViewerCaptureBox { max_width, max_height }, screen_codec)
             }
             // 지금 자식이 gsc 가 아니면(H.264 로 내려갔으면) 쓸 곳이 없어 버려진다 — net 은 실행 머리로 그것을 안다.
-            NetToAgentMessage::ScreenRequest { drawn, up_to, viewer_ms } => self.capture.request_screen_frames(drawn, up_to, viewer_ms),
-            NetToAgentMessage::ScreenReset => self.capture.reset_screen(),
+            NetToAgentMessage::ScreenRequest { view, drawn, up_to, viewer_ms } => {
+                if let Some(capture) = self.screen_capture_for_view(view) {
+                    capture.request_screen_frames(drawn, up_to, viewer_ms);
+                }
+            }
+            NetToAgentMessage::ScreenReset { view } => {
+                if let Some(capture) = self.screen_capture_for_view(view) {
+                    capture.reset_screen();
+                }
+            }
             NetToAgentMessage::CaptureStop => {
                 self.capture.stop_and_wait();
                 if let Some(session) = &mut self.active {
@@ -202,7 +210,9 @@ impl SessionGuard {
             NetToAgentMessage::LockOnEnd { on } => self.set_lock_on_end(on),
             NetToAgentMessage::SetDisplayMode { display_id, width, height } => self.set_display_mode(display_id, RemoteDisplayMode { width, height }),
             NetToAgentMessage::DisplayThumbnails => self.send_display_thumbnails(),
-            NetToAgentMessage::ViewCaptureStart { view, display_id, rung, max_width, max_height } => self.start_view_capture(view, display_id, rung, ViewerCaptureBox { max_width, max_height }),
+            NetToAgentMessage::ViewCaptureStart { view, display_id, rung, max_width, max_height, screen_codec } => {
+                self.start_view_capture(view, display_id, rung, ViewerCaptureBox { max_width, max_height }, screen_codec)
+            }
             NetToAgentMessage::ViewCaptureStop { view } => self.stop_view_capture(view, false),
             NetToAgentMessage::InputView { view } => {
                 if let Some(session) = &mut self.active {
@@ -213,8 +223,22 @@ impl SessionGuard {
         }
     }
 
+    /// 화면 당김(`ScreenRequest` · `ScreenReset`)이 갈 감독 — 0 = 주 화면, 1.. = 이 세션에서 지금 도는 보조 화면. 닫힌 번호 · 범위 밖은 None:
+    /// 보조 화면 감독은 창을 닫아도 프로세스와 같이 살아 있어, 감독이 있다는 것만으로는 그 화면이 돈다는 뜻이 아니다.
+    fn screen_capture_for_view(&self, view: u8) -> Option<&CaptureSupervisor> {
+        if view == 0 {
+            return Some(&self.capture);
+        }
+        let running = self.active.as_ref()?.views.iter().any(|running| running.view == view);
+        if !running {
+            return None;
+        }
+        self.view_captures.get(usize::from(view - 1))?.as_ref()
+    }
+
     /// 보조 화면(모니터를 새 창으로)을 띄운다. 띄우지 못하면 `ViewEnded` — net 이 뷰어 창에 알린다.
-    fn start_view_capture(&mut self, view: u8, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) {
+    /// `screen_codec` = 뷰어가 보조 화면도 gsc1 로 받는다 — gsc 후보가 앞이다(주 화면과 같다).
+    fn start_view_capture(&mut self, view: u8, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) {
         let ended = |net: &NetFrameWriter, why: &str| {
             agent_log!("view {view} on display {display_id} was not started: {why}");
             net.send_message(&AgentToNetMessage::ViewEnded { view });
@@ -227,7 +251,7 @@ impl SessionGuard {
             return ended(&self.net, "no session, or the logon screen");
         }
         // 커서는 늘 영상에 그린다 — 뷰어 포인터는 주 화면 창의 것이다
-        let candidates: Vec<_> = self.backend.view_capture_child_specs(display_id, rung, viewer_box).into_iter().map(|spec| capture_spec_with_video_cursor(spec, true)).collect();
+        let candidates: Vec<_> = self.backend.view_capture_child_specs(display_id, rung, viewer_box, screen_codec).into_iter().map(|spec| capture_spec_with_video_cursor(spec, true)).collect();
         let openh264 = crate::h264_openh264::cisco_openh264_library_for_this_process().map(drop).map_err(|unusable| unusable.to_string());
         let candidates = match view_encoder_candidates(candidates, openh264) {
             Ok(candidates) => candidates,
@@ -694,9 +718,9 @@ fn encoder_candidates_for_this_host(candidates: Vec<crate::capture_supervisor::C
     Ok((candidates, left_out && !has_screen_codec))
 }
 
-/// 보조 화면의 후보(늘 H.264 — gsc 후보가 없다). Err(Some) = 주 창에도 알릴 사유다: 주 화면은 gsc 로 잘 나와도 보조 화면은 OpenH264 가 없으면
-/// 못 뜨는데, `ViewEnded` 만으로는 보조 창이 엉뚱한 사유(모니터 구성 변경)를 보인다. 후보가 처음부터 없는 것(NoDisplay)은 그 모니터만의 일이라
-/// 세션 전체의 알림으로 올리지 않는다.
+/// 보조 화면의 후보 — gsc 후보가 있으면 OpenH264 가 없어도 뜬다(주 화면과 같은 규칙). Err(Some) = 주 창에도 알릴 사유다: 보조 화면을 H.264 로만
+/// 받는 뷰어(v0.29.0)에서는 주 화면이 gsc 로 잘 나와도 보조 화면은 OpenH264 가 없으면 못 뜨는데, `ViewEnded` 만으로는 보조 창이 엉뚱한
+/// 사유(모니터 구성 변경)를 보인다. 후보가 처음부터 없는 것(NoDisplay)은 그 모니터만의 일이라 세션 전체의 알림으로 올리지 않는다.
 fn view_encoder_candidates(candidates: Vec<crate::capture_supervisor::CaptureChildSpec>, openh264: Result<(), String>) -> Result<Vec<crate::capture_supervisor::CaptureChildSpec>, Option<RemoteHostNotice>> {
     match encoder_candidates_for_this_host(candidates, openh264) {
         Ok((candidates, _)) => Ok(candidates),
@@ -1176,6 +1200,38 @@ mod tests {
         // 바꾼 것이 없으니 되돌릴 것도 없다
         assert_eq!(markers(&input_log), ["sessionStart", "releaseAll", "sessionEnd", "sessionStart", "releaseAll", "sessionEnd"]);
     }
+
+    /// 화면 당김은 그 화면 번호의 감독에게만 간다 — 실행 번호가 감독마다 0 부터라 보조 화면의 요청이 주 화면 자식에 닿으면 두 화면의 누계가
+    /// 섞인다. 열지 않은 번호 · 범위 밖 · 닫은 번호의 당김은 버린다(감독은 닫은 뒤에도 살아 있다).
+    #[test]
+    fn screen_pulls_reach_the_supervisor_of_their_view() {
+        use crate::screen_codec_capture::{screen_pull_request_message, screen_pull_reset_message};
+        let input_log = TempFakeInputLog::new("screen-pulls-by-view");
+        let (guard, _) = fake_guard(&input_log, None);
+        let (view_net, _) = memory_net_writer();
+        let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
+        fake_backend(&mut guard).display_count = 2;
+        let request = |view, drawn| NetToAgentMessage::ScreenRequest { view, drawn, up_to: drawn + 3, viewer_ms: 0 };
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: true });
+        assert!(guard.active.as_ref().is_some_and(|session| session.views.iter().any(|running| running.view == 1)), "view 1 did not start");
+        let main = guard.capture.record_screen_requests_for_test();
+        let view_1 = guard.view_captures[0].as_ref().unwrap().record_screen_requests_for_test();
+
+        guard.on_net_message(request(1, 2));
+        guard.on_net_message(NetToAgentMessage::ScreenReset { view: 0 });
+        guard.on_net_message(request(2, 7));
+        guard.on_net_message(NetToAgentMessage::ScreenReset { view: 4 });
+        guard.on_net_message(request(0, 5));
+        guard.on_net_message(NetToAgentMessage::ScreenReset { view: 1 });
+        // 자식이 없는 감독(프로그램 없음)이라 닫아도 끼운 버퍼는 남는다 — 버려지는 것은 라우팅 탓이다
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStop { view: 1 });
+        guard.on_net_message(request(1, 9));
+
+        let recorded = |buffer: &Mutex<Vec<u8>>| buffer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(recorded(&view_1), [screen_pull_request_message(2, 5, 0), screen_pull_reset_message()].concat());
+        assert_eq!(recorded(&main), [screen_pull_reset_message(), screen_pull_request_message(5, 8, 0)].concat());
+    }
 }
 
 
@@ -1205,7 +1261,7 @@ mod control_reach_tests {
     #[test]
     fn an_extra_view_that_cannot_start_ends_at_once() {
         let (mut guard, written) = guard_without_a_desktop_backend();
-        let start = |view| NetToAgentMessage::ViewCaptureStart { view, display_id: 1, rung: 0, max_width: 1920, max_height: 1080 };
+        let start = |view| NetToAgentMessage::ViewCaptureStart { view, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: false };
         guard.on_net_message(start(1));
         guard.on_net_message(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false });
         guard.on_net_message(start(0));
@@ -1465,6 +1521,8 @@ mod encoder_candidate_tests {
         assert_eq!(names(view_encoder_candidates(vec![spec("openh264")], missing())), Err(Some(openh264_missing_notice())));
         assert_eq!(names(view_encoder_candidates(vec![spec("openh264")], Ok(()))), Ok(vec!["openh264"]));
         assert_eq!(names(view_encoder_candidates(vec![spec("h264_mf"), spec("openh264")], missing())), Ok(vec!["h264_mf"]));
+        // 보조 화면도 gsc 로 받는 뷰어면 OpenH264 가 없어도 gsc 로 뜬다
+        assert_eq!(names(view_encoder_candidates(vec![spec("gsc"), spec("openh264")], missing())), Ok(vec!["gsc"]));
         // 잡을 모니터가 없는 것은 그 창만의 일이다
         assert_eq!(names(view_encoder_candidates(Vec::new(), missing())), Err(None));
     }

@@ -196,10 +196,20 @@ pub enum NetToAgentMessage {
         screen_codec: bool,
     },
     CaptureStop,
-    /// 뷰어의 `ScreenRequest`(`wire`) — net 이 지금 실행의 것인지와 `SCREEN_FRAMES_IN_FLIGHT_MAX` 를 본 것. 캡쳐 자식의 stdin 으로 간다.
-    ScreenRequest { drawn: u32, up_to: u32, viewer_ms: u32 },
-    /// 다음 장을 초기화 장으로 — 화면이 멈춰 있어도 낸다.
-    ScreenReset,
+    /// 뷰어의 `ScreenRequest` · `ViewScreenRequest`(`wire`) — net 이 지금 실행의 것인지와 `SCREEN_FRAMES_IN_FLIGHT_MAX` 를 본 것.
+    /// `view` 화면 캡쳐 자식의 stdin 으로 간다(0 = 주 화면, 0 이면 싣지 않는다).
+    ScreenRequest {
+        #[serde(default, skip_serializing_if = "crate::wire::remote_view_is_main")]
+        view: u8,
+        drawn: u32,
+        up_to: u32,
+        viewer_ms: u32,
+    },
+    /// `view` 화면의 다음 장을 초기화 장으로 — 화면이 멈춰 있어도 낸다.
+    ScreenReset {
+        #[serde(default, skip_serializing_if = "crate::wire::remote_view_is_main")]
+        view: u8,
+    },
     /// net 이 §7.6 검증을 끝낸 것. 도우미는 `wire::retain_injectable_input_events` 로 한 번 더 본다.
     Inject { events: Redacted<Vec<RemoteInputEvent>> },
     ReleaseAll,
@@ -219,7 +229,16 @@ pub enum NetToAgentMessage {
     DisplayThumbnails,
     /// 보조 화면(`view` ≥ 1)을 그 모니터로 띄운다 — 주 화면의 캡쳐와 따로 돈다. 영상은 `ViewVideo` 프레임으로, 끝은 `ViewCaptureExited` 로 온다.
     /// 커서는 언제나 영상에 그린다. 같은 번호로 다시 보내면 돌던 것을 거두고 새로 띄운다.
-    ViewCaptureStart { view: u8, display_id: u32, rung: u8, max_width: u32, max_height: u32 },
+    ViewCaptureStart {
+        view: u8,
+        display_id: u32,
+        rung: u8,
+        max_width: u32,
+        max_height: u32,
+        /// `CaptureStart.screen_codec` 과 같다 — 뷰어가 보조 화면에도 화면 코덱을 알렸을 때(`Hello.screen_codec_views`)만 true.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        screen_codec: bool,
+    },
     ViewCaptureStop { view: u8 },
     /// 이 뒤의 `Inject` 포인터 좌표는 그 보조 화면의 모니터 기준이다(0 = 주 화면). net 이 바뀔 때만 보낸다.
     InputView { view: u8 },
@@ -299,9 +318,21 @@ pub enum GuiToViewerNetMessage {
     /// 창이 마지막으로 **그린** 프레임과 그때의 디코드 대기 수(B-4 video-2) — 뷰어 net 의 `VideoAck` 재료. GUI 가 그린 것이 나아갈 때만,
     /// 250ms 에 한 번 보낸다.
     VideoDrawn { run_id: u32, ts_ms: u32, decode_queue: u32 },
-    /// 같은 이름의 와이어 메시지(`wire::ViewerToHostMessage`) 그대로.
-    ScreenRequest { run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32 },
-    ScreenReset { run_id: u32 },
+    /// 같은 이름의 와이어 메시지(`wire::ViewerToHostMessage`) — `view` ≥ 1 이면 뷰어 net 이 `ViewScreenRequest` · `ViewScreenReset` 으로
+    /// 보낸다. `view` 는 앱이 창 라벨로 정한다(창이 고르지 못한다). 0 이면 싣지 않는다.
+    ScreenRequest {
+        #[serde(default, skip_serializing_if = "crate::wire::remote_view_is_main")]
+        view: u8,
+        run_id: u32,
+        drawn: u32,
+        up_to: u32,
+        viewer_ms: u32,
+    },
+    ScreenReset {
+        #[serde(default, skip_serializing_if = "crate::wire::remote_view_is_main")]
+        view: u8,
+        run_id: u32,
+    },
     VideoMode { on: bool },
     Stop,
     /// 뷰어 창이 포커스를 가진 동안의 로컬 클립보드 텍스트(§7.7) — 보내는 탭 · 때는 GUI 가 정한다.
@@ -624,8 +655,8 @@ mod tests {
                 NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true}"#[..],
             ),
-            (NetToAgentMessage::ScreenRequest { drawn: 4, up_to: 7, viewer_ms: 12 }, br#"{"type":"ScreenRequest","drawn":4,"upTo":7,"viewerMs":12}"#),
-            (NetToAgentMessage::ScreenReset, br#"{"type":"ScreenReset"}"#),
+            (NetToAgentMessage::ScreenRequest { view: 0, drawn: 4, up_to: 7, viewer_ms: 12 }, br#"{"type":"ScreenRequest","drawn":4,"upTo":7,"viewerMs":12}"#),
+            (NetToAgentMessage::ScreenReset { view: 0 }, br#"{"type":"ScreenReset"}"#),
         ];
         for (message, expected) in screen_messages {
             let frame = encode_local_json_frame(&message).unwrap();
@@ -654,8 +685,8 @@ mod tests {
         assert!(matches!(screen_start, GuiToViewerNetMessage::Start { screen_codec: true, video_mode: true, .. }));
         assert!(matches!(old_start, GuiToViewerNetMessage::Start { screen_codec: false, video_mode: false, .. }));
         for (message, expected) in [
-            (GuiToViewerNetMessage::ScreenRequest { run_id: 2, drawn: 1, up_to: 3, viewer_ms: 8 }, &br#"{"type":"ScreenRequest","runId":2,"drawn":1,"upTo":3,"viewerMs":8}"#[..]),
-            (GuiToViewerNetMessage::ScreenReset { run_id: 2 }, br#"{"type":"ScreenReset","runId":2}"#),
+            (GuiToViewerNetMessage::ScreenRequest { view: 0, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 8 }, &br#"{"type":"ScreenRequest","runId":2,"drawn":1,"upTo":3,"viewerMs":8}"#[..]),
+            (GuiToViewerNetMessage::ScreenReset { view: 0, run_id: 2 }, br#"{"type":"ScreenReset","runId":2}"#),
             (GuiToViewerNetMessage::VideoMode { on: false }, br#"{"type":"VideoMode","on":false}"#),
         ] {
             let frame = encode_local_json_frame(&message).unwrap();
@@ -920,5 +951,35 @@ mod tests {
         let names = logon_agent_pipe_names(r"\\.\pipe\gitpervisor-remote-logon-agent-40-2");
         assert_eq!(names.to_agent, r"\\.\pipe\gitpervisor-remote-logon-agent-40-2-to-agent");
         assert_eq!(names.from_agent, r"\\.\pipe\gitpervisor-remote-logon-agent-40-2-from-agent");
+    }
+
+    #[test]
+    fn local_screen_pulls_carry_their_view_only_when_it_is_not_the_main_one() {
+        let agent_messages = [
+            (NetToAgentMessage::ScreenRequest { view: 1, drawn: 4, up_to: 7, viewer_ms: 12 }, &br#"{"type":"ScreenRequest","view":1,"drawn":4,"upTo":7,"viewerMs":12}"#[..]),
+            (NetToAgentMessage::ScreenReset { view: 2 }, br#"{"type":"ScreenReset","view":2}"#),
+            (
+                NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: true },
+                br#"{"type":"ViewCaptureStart","view":1,"displayId":1,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true}"#,
+            ),
+            (
+                NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: false },
+                br#"{"type":"ViewCaptureStart","view":1,"displayId":1,"rung":0,"maxWidth":1920,"maxHeight":1080}"#,
+            ),
+        ];
+        for (message, expected) in agent_messages {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(&frame[5..], expected);
+            assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(message));
+        }
+        let gui_messages = [
+            (GuiToViewerNetMessage::ScreenRequest { view: 3, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 8 }, &br#"{"type":"ScreenRequest","view":3,"runId":2,"drawn":1,"upTo":3,"viewerMs":8}"#[..]),
+            (GuiToViewerNetMessage::ScreenReset { view: 1, run_id: 2 }, br#"{"type":"ScreenReset","view":1,"runId":2}"#),
+        ];
+        for (message, expected) in gui_messages {
+            let frame = encode_local_json_frame(&message).unwrap();
+            assert_eq!(&frame[5..], expected);
+            assert_eq!(decode_local_json_body::<GuiToViewerNetMessage>(&frame[5..]), Ok(message));
+        }
     }
 }

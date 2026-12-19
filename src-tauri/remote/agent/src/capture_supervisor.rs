@@ -169,7 +169,7 @@ enum CaptureSupervisorEvent {
     NoRelay,
 }
 
-/// 지금 도는 gsc 캡쳐 자식의 stdin(계약 §1 의 9바이트 메시지). H.264 자식 · 자식이 없을 때는 None.
+/// 지금 도는 gsc 캡쳐 자식의 stdin(계약 §1 의 13바이트 메시지). H.264 자식 · 자식이 없을 때는 None.
 type ScreenRequestPipe = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
 
 pub(crate) struct CaptureSupervisor {
@@ -247,6 +247,24 @@ impl CaptureSupervisor {
 
     pub(crate) fn reset_screen(&self) {
         self.write_screen_request(&crate::screen_codec_capture::screen_pull_reset_message());
+    }
+
+    /// 시험: 자식 stdin 자리에 메모리 버퍼를 끼운다 — 돌려준 버퍼에 이 감독으로 온 당김 메시지가 쌓인다.
+    #[cfg(test)]
+    pub(crate) fn record_screen_requests_for_test(&self) -> Arc<Mutex<Vec<u8>>> {
+        struct Recorded(Arc<Mutex<Vec<u8>>>);
+        impl Write for Recorded {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let recorded = Arc::<Mutex<Vec<u8>>>::default();
+        *self.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(Recorded(Arc::clone(&recorded))));
+        recorded
     }
 
     fn write_screen_request(&self, message: &[u8]) {
@@ -1044,18 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_requests_reach_the_gsc_childs_stdin_as_nine_byte_messages_until_a_write_fails() {
-        #[derive(Clone)]
-        struct Recorded(Arc<Mutex<Vec<u8>>>);
-        impl Write for Recorded {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
+    fn screen_requests_reach_the_gsc_childs_stdin_as_thirteen_byte_messages_until_a_write_fails() {
         struct Ended;
         impl Write for Ended {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -1069,11 +1076,10 @@ mod tests {
         let supervisor = supervisor_for_stand_ins(net, || false, None, |_| {});
         // gsc 자식이 없으면(H.264 · 자식 없음) 버린다
         supervisor.request_screen_frames(1, 3, 0);
-        let recorded = Recorded(Arc::default());
-        *supervisor.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(recorded.clone()));
+        let recorded = supervisor.record_screen_requests_for_test();
         supervisor.request_screen_frames(2, 0x0102_0304, 9);
         supervisor.reset_screen();
-        assert_eq!(*recorded.0.lock().unwrap_or_else(|e| e.into_inner()), [1, 2, 0, 0, 0, 4, 3, 2, 1, 9, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(*recorded.lock().unwrap_or_else(|e| e.into_inner()), [1, 2, 0, 0, 0, 4, 3, 2, 1, 9, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         // 끝나는 자식에 쓰지 못하면 더 쓰지 않는다
         *supervisor.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(Ended));
         supervisor.reset_screen();

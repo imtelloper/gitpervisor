@@ -15,6 +15,13 @@ fn pointer_target_of(display: &MacDisplay) -> MacPointerTarget {
     MacPointerTarget { origin: (display.bounds.origin.x, display.bounds.origin.y), size: (display.bounds.size.width, display.bounds.size.height) }
 }
 
+/// 한 디스플레이의 후보 — 뷰어가 gsc1 을 풀 수 있으면 gsc 가 앞. 주 화면과 보조 화면이 같이 쓴다.
+fn macos_display_capture_child_specs(display: &MacDisplay, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
+    let source = crate::native_capture::NativeCaptureSource::MacDisplay { display_id: display.id };
+    let screen_codec = screen_codec.then(|| crate::capture_args::screen_codec_capture_child_spec(source, display.pixel_width, display.pixel_height, viewer_box));
+    screen_codec.into_iter().chain(crate::capture_args::macos_capture_child_specs(display.id, display.pixel_width, display.pixel_height, rung, viewer_box)).collect()
+}
+
 /// 디스플레이마다 해상도 메뉴를 붙인다(원격 도입 설계서 §10-Q). 읽지 못한 디스플레이는 메뉴 없이 간다.
 fn with_macos_display_modes(mut displays: Vec<RemoteDisplay>, outputs: &[MacDisplay]) -> Vec<RemoteDisplay> {
     for (display, output) in displays.iter_mut().zip(outputs) {
@@ -186,15 +193,11 @@ impl MacDesktop {
         self.captured = display_output_for_id(&displays, display_id).copied();
         self.input.aim_pointer_at(self.captured.as_ref().map(pointer_target_of));
         let Some(display) = self.captured else { return Vec::new() };
-        let source = crate::native_capture::NativeCaptureSource::MacDisplay { display_id: display.id };
-        let screen_codec = screen_codec.then(|| crate::capture_args::screen_codec_capture_child_spec(source, display.pixel_width, display.pixel_height, viewer_box));
-        screen_codec.into_iter().chain(crate::capture_args::macos_capture_child_specs(display.id, display.pixel_width, display.pixel_height, rung, viewer_box)).collect()
+        macos_display_capture_child_specs(&display, rung, viewer_box, screen_codec)
     }
 
-    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox) -> Vec<CaptureChildSpec> {
-        display_output_for_id(&self.offered, display_id)
-            .map(|display| crate::capture_args::macos_capture_child_specs(display.id, display.pixel_width, display.pixel_height, rung, viewer_box))
-            .unwrap_or_default()
+    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
+        display_output_for_id(&self.offered, display_id).map(|display| macos_display_capture_child_specs(display, rung, viewer_box, screen_codec)).unwrap_or_default()
     }
 
     pub(crate) fn aim_pointer_at_display(&mut self, display_id: u32) {

@@ -1040,9 +1040,9 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     const command = read("src-tauri/src/commands/remote.rs");
     check(
       "인계 묶음의 시도만 handover 로 접속한다",
-      /const handover = reconnectSeriesRef\.current\?\.handover === true;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover, videoCursor\)/.test(viewerSession),
+      /const handover = reconnectSeriesRef\.current\?\.handover === true;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover, videoCursor, screenCodec, videoMode\)/.test(viewerSession),
     );
-    check("ipc 래퍼가 handover 를 remote_viewer_connect 에 싣는다", /callMutating<void>\("remote_viewer_connect", \{ sessionId, onMessage, handover, videoCursor \}\)/.test(ipcSource));
+    check("ipc 래퍼가 handover 를 remote_viewer_connect 에 싣는다", /callMutating<void>\("remote_viewer_connect", \{ sessionId, onMessage, handover, videoCursor, screenCodec, videoMode \}\)/.test(ipcSource));
     check("Rust 커맨드가 handover 를 받는다(없으면 일반 접속)", /pub fn remote_viewer_connect\([^)]*handover: Option<bool>[^)]*\)/.test(command) && /handover == Some\(true\)/.test(command));
     // 커서 2단계(§10-P): 접속마다(자동 재접속 · 인계 재접속 포함) 지금 커서 선택이 실린다. 없으면 그린다(옛 창 · 빠진 인자)
     check(
@@ -1051,7 +1051,7 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     );
     check(
       "Rust 커맨드는 video_cursor 가 false 일 때만 숨긴다",
-      /pub fn remote_viewer_connect\([^)]*video_cursor: Option<bool>\)/.test(command) && /video_cursor == Some\(false\)/.test(command),
+      /pub fn remote_viewer_connect\([^)]*video_cursor: Option<bool>,[^)]*\)/.test(command) && /video_cursor == Some\(false\)/.test(command),
     );
   }
 
@@ -1224,6 +1224,21 @@ console.log("설정 — 로그아웃 상태에서도 접속");
       notice({}, drift({ missingPeers: ["gpv-rv1:AA"] })) === "copyStale" &&
       logon.remoteLogonServiceNoticeAction("copyStale") === "refresh",
   );
+}
+
+// ── 보조 화면 창의 회복(review-views 결함 2) — 컴포넌트라 소스로 잰다 ─────
+console.log("보조 화면 창 — 회복 예산 · gsc 포기");
+{
+  const viewWindow = readFileSync(join(ROOT, "src/components/remote/RemoteViewerViewWindow.tsx"), "utf8");
+  const ledgerAt = viewWindow.indexOf("const recoveryAtMsRef = useRef<number[]>([]);");
+  check("회복 예산 장부는 effect 밖 useRef 다(다시 붙어도 비워지지 않는다)", ledgerAt >= 0 && ledgerAt < viewWindow.indexOf("useEffect("));
+  const gaveUpStart = viewWindow.indexOf("onScreenCodecGaveUp:");
+  const gaveUp = gaveUpStart >= 0 ? viewWindow.slice(gaveUpStart, viewWindow.indexOf("onFatal:", gaveUpStart)) : "";
+  check(
+    "gsc 3번째 실패는 다시 붙지 않고 같은 디코더로 회복한다",
+    /if \(recoveryAllowed\(\)\) \{\s*decoder\.retryScreenCodec\(\);/.test(gaveUp) && !gaveUp.includes("setAttempt"),
+  );
+  check("예산이 다하면 디코더를 멈춘 뒤 실패를 보인다(호스트에 장을 더 청하지 않는다)", /decoder\.stop\(\);\s*if \(live\) setPhase\(\{ kind: "failed"/.test(gaveUp));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

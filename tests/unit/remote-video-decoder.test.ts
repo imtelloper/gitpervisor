@@ -69,7 +69,7 @@ g.Worker = class {
   terminate(): void {}
 };
 
-const { RemoteVideoCanvasDecoder } = await import("../../src/lib/remote-video-decoder.ts");
+const { planRemoteVideoRecovery, RemoteVideoCanvasDecoder, REMOTE_VIDEO_RECOVERY_MAX, REMOTE_VIDEO_RECOVERY_WINDOW_MS } = await import("../../src/lib/remote-video-decoder.ts");
 const { REMOTE_SCREEN_FIRST_SCREEN_GATHER_MS, REMOTE_SCREEN_FIRST_SCREEN_STRIPS } = await import("../../src/lib/screen-codec-client.ts");
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -233,4 +233,59 @@ test("모으던 그림은 실행이 바뀌거나 그림을 잃으면 그리지 �
   await tick();
   assert.equal(painted, before + 2, "초기화 장은 곧바로");
   decoder.stop();
+});
+
+test("보조 화면 창의 회복 예산은 30초에 5번 — 장부를 다음 호출에 넘기면 6번째를 막고, 30초가 지나면 다시 허락한다", () => {
+  let ledger: number[] = [];
+  const allowed = (nowMs: number) => {
+    const plan = planRemoteVideoRecovery(ledger, nowMs);
+    ledger = plan.recentAtMs;
+    return plan.allowed;
+  };
+  for (let i = 0; i < REMOTE_VIDEO_RECOVERY_MAX; i++) assert.equal(allowed(1_000 + i), true, `${i + 1}번째`);
+  assert.equal(allowed(2_000), false, "예산을 넘었다");
+  assert.equal(allowed(1_000 + REMOTE_VIDEO_RECOVERY_WINDOW_MS), true, "가장 오래된 회복이 창을 벗어났다");
+});
+
+test("창 둘: 한 창이 gsc 를 3번 놓쳐 그 콜백 안에서 retryScreenCodec 을 불러도 그 창만 다시 풀고, 다른 창의 실패 셈 · 그림은 그대로다", async () => {
+  const logA: string[] = [];
+  const logB: string[] = [];
+  const decoderB = new RemoteVideoCanvasDecoder(canvas as unknown as HTMLCanvasElement, { maxWidth: 3840, maxHeight: 2160 }, hooks(logB));
+  const hooksA = {
+    ...hooks(logA),
+    // 보조 창의 처리 — 다시 붙지 않고 같은 디코더를 처음부터 다시 띄운다
+    onScreenCodecGaveUp: () => {
+      logA.push("gaveUp");
+      decoderA.retryScreenCodec();
+    },
+  };
+  const decoderA = new RemoteVideoCanvasDecoder(canvas as unknown as HTMLCanvasElement, { maxWidth: 3840, maxHeight: 2160 }, hooksA);
+  screenRun(decoderA, 3);
+  screenRun(decoderB, 3);
+  failFrames = true;
+  for (let i = 0; i < 3; i++) {
+    decoderA.submitVideoFrame(true, i, new Uint8Array([1]), 10);
+    await tick();
+    await tick();
+  }
+  assert.ok(logA.includes("gaveUp"), logA.join("\n"));
+  assert.equal(logA.at(-1), "reset", "포기 직후 같은 실행의 초기화 장을 청한다");
+  assert.ok(!logB.includes("reset") && !logB.includes("gaveUp"), logB.join("\n"));
+
+  failFrames = false;
+  const before = painted;
+  decoderA.submitVideoFrame(true, 10, new Uint8Array([1]), 10);
+  decoderB.submitVideoFrame(true, 0, new Uint8Array([1]), 10);
+  await sleep(REMOTE_SCREEN_FIRST_SCREEN_GATHER_MS + 20);
+  assert.equal(painted, before + 2, "두 창 모두 그린다");
+  // A 의 실패 셈은 비워졌다 — 한 번 더 놓쳐도 포기가 아니라 초기화 장이다
+  logA.length = 0;
+  failFrames = true;
+  decoderA.submitVideoFrame(false, 11, new Uint8Array([1]), 10);
+  await tick();
+  await tick();
+  assert.deepEqual(logA.filter((l) => l !== "request"), ["reset"]);
+  failFrames = false;
+  decoderA.stop();
+  decoderB.stop();
 });

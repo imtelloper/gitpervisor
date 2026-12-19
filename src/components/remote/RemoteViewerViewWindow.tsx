@@ -7,17 +7,25 @@ import type { Messages } from "../../i18n/messages";
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, ipc, type RemoteOs, type RemotePermission, type RemoteViewerBootstrap } from "../../lib/ipc";
 import { attachRemoteInputCapture } from "../../lib/remote-input-capture";
-import { parseRemoteViewerLinkMessage, planRemoteVideoRecovery, RemoteVideoCanvasDecoder } from "../../lib/remote-video-decoder";
+import {
+  parseRemoteViewerLinkMessage,
+  planRemoteVideoRecovery,
+  probeRemoteVideoDecoder,
+  RemoteVideoCanvasDecoder,
+  type RemoteVideoCodecName,
+} from "../../lib/remote-video-decoder";
 import { WindowControls } from "../WindowControls";
 import { closeRemoteViewerWindow, warnRemoteViewerHotPathFailure } from "./remote-viewer-commands";
 
 // "silent" = 기다린 지 오래인데 영상 머리도 ViewEnded 도 없다. v0.28.0 이하 호스트는 OpenView 를 모르는 메시지로 조용히 버리고,
 // HelloAck 에 보조 화면 능력 표시가 없어 미리 알 수 없다. 표시만 바꾸고 수신은 그대로라 늦게라도 영상이 오면 "showing" 이 된다.
+// "needsH264" = 옛 호스트(또는 gsc 를 못 띄운 호스트)가 이 모니터를 H.264 로 보내는데 이 PC 에 H.264 디코더가 없다.
 type RemoteViewWindowPhase =
   | { kind: "waiting" }
   | { kind: "silent" }
   | { kind: "showing" }
   | { kind: "ended" }
+  | { kind: "needsH264" }
   | { kind: "failed"; error: string };
 
 // 주 창의 축소 화면 대기(REMOTE_DISPLAY_THUMBNAILS_WAIT_MS 12초)보다 조금 길게 — 새 캡쳐 실행은 축소 화면보다 첫 키프레임이 늦다
@@ -31,6 +39,8 @@ function remoteViewWindowNotice(phase: Exclude<RemoteViewWindowPhase, { kind: "s
       return t.viewWindowSilent;
     case "ended":
       return t.viewWindowEnded;
+    case "needsH264":
+      return t.viewWindowNeedsH264;
     case "failed":
       return t.viewWindowAttachFailed(phase.error);
     default: {
@@ -48,8 +58,13 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
   const [phase, setPhase] = useState<RemoteViewWindowPhase>({ kind: "waiting" });
   const [title, setTitle] = useState<string | null>(null);
   const [control, setControl] = useState<{ sessionId: number; hostOs: RemoteOs } | null>(null);
+  const [codec, setCodec] = useState<RemoteVideoCodecName | null>(null);
+  // 회복 예산(30초에 5번)은 다시 붙기를 건너 살아야 한다 — effect 안에 두면 붙을 때마다 비워져 실패하는 창이 끝없이 다시 붙는다.
+  const recoveryAtMsRef = useRef<number[]>([]);
+  // 결과가 아니라 Promise 를 둔다 — 옛 호스트의 H.264 머리가 탐침보다 먼저 와도 onFatal 이 답을 기다려 단계를 정한다.
+  const h264ProbeRef = useRef<Promise<string | null> | null>(null);
 
-  // 붙기 한 번 = 새 Channel 하나 · 호스트의 새 캡쳐 실행 하나(키프레임부터). 디코더 복구 · [다시 보기]도 다시 붙는다.
+  // 붙기 한 번 = 새 Channel 하나 · 호스트의 새 캡쳐 실행 하나(키프레임부터). H.264 디코더 복구 · [다시 보기]도 다시 붙는다.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -57,8 +72,17 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
     let sessionId: number | null = null;
     let permission: RemotePermission | null = null;
     let hostOs: RemoteOs | null = null;
-    let recoveryAtMs: number[] = [];
+    let runIsH264 = false;
+    const h264Probe = (h264ProbeRef.current ??= probeRemoteVideoDecoder());
+    const recoveryAllowed = () => {
+      const plan = planRemoteVideoRecovery(recoveryAtMsRef.current, performance.now());
+      recoveryAtMsRef.current = plan.recentAtMs;
+      return plan.allowed;
+    };
     setPhase({ kind: "waiting" });
+    setCodec(null);
+    // ponytail: 창마다 기둥 수(1 · 2 · 4)만큼 Worker 를 띄운다 — 4K 창 넷이면 16개. 잰 값이 문제를 보이면 Worker 하나가 기둥 여럿을 차례로 푼다.
+    // 보조 창은 setRttMs 를 부르지 않는다(경로 · 링크 상태는 주 창에만 온다) — 요청 창이 늘 2 라 왕복 100ms 길에서 초당 약 20장이 천장이다.
     const decoder = new RemoteVideoCanvasDecoder(
       canvas,
       { maxWidth: bootstrap.maxWidth, maxHeight: bootstrap.maxHeight },
@@ -70,22 +94,43 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
         },
         onNeedsNewRun: (why) => {
           console.warn(`[remote-viewer] extra view: decoder needs a new capture run: ${why}`);
-          const plan = planRemoteVideoRecovery(recoveryAtMs, performance.now());
-          recoveryAtMs = plan.recentAtMs;
-          if (plan.allowed) setAttempt((n) => n + 1);
+          if (recoveryAllowed()) setAttempt((n) => n + 1);
           else setPhase({ kind: "failed", error: why });
         },
-        onStats: () => {},
-        // 보조 화면은 늘 H.264 다 — 호스트가 이 창에 자체 화면 코덱을 청하지 않고, 뷰어 net 은 그런 실행을 규약 위반으로 끊는다.
-        // 그래서 아래 셋은 불리지 않는다(당김 요청 · 초기화는 주 화면 하나의 규약이다).
-        onScreenRequest: () => {},
-        onScreenReset: () => {},
+        onStats: (stats) => {
+          if (live) setCodec(stats.codec);
+        },
+        // 화면 번호는 Rust 가 이 창의 라벨로 정한다 — 이 창은 자기 번호를 모른다
+        onScreenRequest: (runId, drawn, upTo, viewerMs) => {
+          if (sessionId === null) return;
+          ipc.remoteViewerScreenRequest(sessionId, runId, drawn, upTo, viewerMs).catch((e: unknown) => warnRemoteViewerHotPathFailure("screen_request", e));
+        },
+        onScreenReset: (runId) => {
+          if (sessionId === null) return;
+          ipc.remoteViewerScreenReset(sessionId, runId).catch((e: unknown) => warnRemoteViewerHotPathFailure("screen_reset", e));
+        },
+        // 3번째 실패. 주 창처럼 세션을 [동영상 모드]로 내리면 주 화면까지 H.264 가 된다 — 이 창의 디코더만 처음(SIMD 판)부터 다시 띄워
+        // 같은 실행을 초기화 장으로 잇는다. 다시 붙지 않으므로 호스트 재시작 · 역압 셈을 지나지 않는다.
         onScreenCodecGaveUp: (why) => {
+          console.warn(`[remote-viewer] extra view: the screen codec failed again: ${why}`);
+          if (recoveryAllowed()) {
+            decoder.retryScreenCodec();
+            return;
+          }
+          // 포기한 디코더는 오는 장을 버리며 곧바로 다음 장을 청한다 — 멈추지 않으면 [다시 보기]까지 호스트가 이 화면을 계속 인코딩해 보낸다.
+          // 요청이 끊기면 호스트는 이미 보낸 장(요청 창 이하) 뒤로 쉰다. 그 몫은 [다시 보기]의 붙기 · 창 닫기가 셈에서 뺀다
+          decoder.stop();
           if (live) setPhase({ kind: "failed", error: why });
         },
         onFatal: (reason, detail) => {
           console.warn(`[remote-viewer] extra view: video cannot continue (${reason}): ${detail}`);
-          if (live) setPhase({ kind: "failed", error: detail });
+          if (reason !== "decoderUnsupported" || !runIsH264) {
+            if (live) setPhase({ kind: "failed", error: detail });
+            return;
+          }
+          void h264Probe.then((unsupported) => {
+            if (live) setPhase(unsupported === null ? { kind: "failed", error: detail } : { kind: "needsH264" });
+          });
         },
       },
     );
@@ -106,8 +151,10 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
       const message = parsed.message;
       switch (message.type) {
         case "VideoHeader":
-          decoder.startVideoRun(message);
+          runIsH264 = message.screen === undefined;
+          // 먼저 세운다 — startVideoRun 이 곧바로 onFatal 을 부르면 그 단계가 이것을 덮어야 한다
           setPhase({ kind: "showing" });
+          decoder.startVideoRun(message);
           return;
         case "ViewEnded":
           setPhase({ kind: "ended" });
@@ -182,12 +229,28 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
         <span data-tauri-drag-region className="min-w-0 flex-1 truncate text-[12px] text-fg-dim">
           {title ?? ""}
         </span>
+        {showing && codec === "gsc1" && (
+          <button
+            data-gpv="remote-viewer-view-refresh"
+            title={t.screenRefreshTitle}
+            onClick={() => decoderRef.current?.requestScreenRefresh()}
+            className="mr-2 rounded px-2 py-0.5 text-[11px] text-fg-dim hover:bg-raised hover:text-fg"
+          >
+            {t.screenRefresh}
+          </button>
+        )}
+        {showing && codec !== null && (
+          <span data-gpv="remote-viewer-view-codec" data-tauri-drag-region className="mr-2 text-[11px] text-fg-dim">
+            {codec}
+          </span>
+        )}
         <WindowControls onClose={closeRemoteViewerWindow} />
       </header>
       <div className="relative min-h-0 flex-1 bg-black">
         <canvas
           ref={canvasRef}
           data-gpv="remote-viewer-view-canvas"
+          data-codec={codec ?? ""}
           tabIndex={0}
           className={`h-full w-full object-contain outline-none ${showing || phase.kind === "ended" ? "" : "invisible"}`}
         />

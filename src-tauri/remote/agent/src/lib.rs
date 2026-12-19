@@ -480,7 +480,7 @@ fn net_message_yields_to_session_end(message: &NetToAgentMessage) -> bool {
         NetToAgentMessage::CaptureStart { .. }
         | NetToAgentMessage::CaptureStop
         | NetToAgentMessage::ScreenRequest { .. }
-        | NetToAgentMessage::ScreenReset
+        | NetToAgentMessage::ScreenReset { .. }
         | NetToAgentMessage::Inject { .. }
         | NetToAgentMessage::ReleaseAll
         | NetToAgentMessage::Unlock
