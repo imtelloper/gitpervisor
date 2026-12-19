@@ -13,7 +13,8 @@ Tauri 2 공식 **`tauri-plugin-updater`**가 서명 검증 → 다운로드 → 
 [앱]  시작 시(옵트인) 또는 [지금 확인] → updater.check()
         → latest.json fetch (Rust 네이티브 HTTP — 웹뷰 CSP 무관)
         → 버전 비교 → 새 버전이면 설정에 표시 + 토스트
-        → [지금 업데이트] → 내려받기(진행률) → minisign 서명 검증
+        → [지금 업데이트] → (저장한 원격 PC 중 마지막 접속 때 판이 이 PC 보다 낮았거나 모르는 것이 있으면 먼저 확인 창 —
+          원격으로만 닿는 PC 를 먼저 올리게. remote-desktop-design.md §8.4) → 내려받기(진행률) → minisign 서명 검증
         → Windows: 설치 프로그램을 직접 실행(perMachine = UAC 승격) → **떠진 뒤에** 자식 정리 → 종료 → 설치 프로그램이 앱을 다시 켠다
           (UAC 거절 · 시간 초과면 아무것도 끄지 않는다 — `update_apply.rs`, DOCS/windows-silent-update-design.md)
           단, 설치 때 예약 작업 "Gitpervisor Update" 가 등록된 PC 는 **권한 창 없이** 간다: 설치 파일 · 요청을 앱 로컬 데이터에

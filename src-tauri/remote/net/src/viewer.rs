@@ -17,7 +17,7 @@ use gpv_remote_core::local_frame::{encode_local_video_frame, encode_local_view_v
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    clipboard_text_is_sendable, decode_video_frame_meta, remote_extra_view_is_valid, REMOTE_EXTRA_VIEWS_MAX, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteCursorImage, RemoteDisplay, RemoteDisplayThumbnail, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, retain_sane_display_modes,
+    clipboard_text_is_sendable, decode_video_frame_meta, remote_extra_view_is_valid, remote_peer_app_version, REMOTE_EXTRA_VIEWS_MAX, RemoteHostNoticeKind, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteCursorImage, RemoteDisplay, RemoteDisplayThumbnail, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, retain_sane_display_modes,
     RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, REMOTE_ALPN, REMOTE_WIRE_MINOR, SCREEN_STREAM_HEADER_MAX_BYTES, VIDEO_ACK_INTERVAL_MS, VIDEO_FRAME_META_BYTES,
     WIRE_LEN_PREFIX_BYTES,
 };
@@ -143,9 +143,25 @@ fn relay_refuses_this_viewer(endpoint: &Endpoint) -> bool {
     endpoint.home_relay_status().get().iter().any(|status| status.auth_denied_reason().is_some())
 }
 
-/// 상대가 준 문구는 제어·양방향 제어 문자를 지우고 잘라서 넘긴다(§8.3).
+/// 상대가 준 문구는 제어·양방향 제어 문자를 지우고 잘라서 넘긴다(§8.3). 판 알림의 `detail` 은 판 글자만 남긴다 — 창이 "v{판}" 으로 그린다.
 fn sanitized_host_notice(notice: RemoteHostNotice) -> RemoteHostNotice {
-    RemoteHostNotice { kind: notice.kind, detail: notice.detail.map(|detail| sanitize_peer_text(&detail, PEER_TEXT_MAX_CHARS)) }
+    let detail = match notice.kind {
+        RemoteHostNoticeKind::HostOutdated | RemoteHostNoticeKind::ViewerOutdated => remote_peer_app_version(notice.detail.as_deref()),
+        _ => notice.detail.map(|detail| sanitize_peer_text(&detail, PEER_TEXT_MAX_CHARS)),
+    };
+    RemoteHostNotice { kind: notice.kind, detail }
+}
+
+/// 호스트 판(`HelloAck.minor`)이 이 뷰어와 다르면 창에 띄울 알림 — 와이어로 오지 않고 뷰어 net 이 붙인다. 판이 낮아도 끊지 않는다:
+/// 끊으면 먼저 올린 뷰어가 원격으로만 닿는 옛 호스트에 들어가 그 PC 를 올릴 길이 사라진다(remote-desktop-design §8.4). minor 는 상대가
+/// 알아야 하는 것이 바뀔 때만 오르므로 패치마다 뜨지 않는다. `host_app` = 걸러 낸 호스트 앱 판(옛 호스트는 없다).
+fn remote_peer_version_notice(host_minor: u16, host_app: Option<&str>) -> Option<RemoteHostNotice> {
+    let kind = match host_minor.cmp(&REMOTE_WIRE_MINOR) {
+        std::cmp::Ordering::Less => RemoteHostNoticeKind::HostOutdated,
+        std::cmp::Ordering::Greater => RemoteHostNoticeKind::ViewerOutdated,
+        std::cmp::Ordering::Equal => return None,
+    };
+    Some(RemoteHostNotice { kind, detail: host_app.map(str::to_string) })
 }
 
 /// 연결 오류를 로그에 적을 문구. QUIC 의 닫기 프레임에는 상대가 고른 사유 문구가 실리고 오류의 Display 가 그것을 그대로 잇는다 —
@@ -182,7 +198,7 @@ impl HostTimedGuiMessageWindow {
 enum ViewerHostMessageAction {
     AskPin { attempts_left: u8 },
     End(RemoteViewerDisconnectReason),
-    Connect { minor: u16, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice>, files: bool, auto_approved: bool, can_lock: bool },
+    Connect { minor: u16, app: Option<String>, permission: RemotePermission, host_os: RemoteOs, displays: Vec<RemoteDisplay>, notices: Vec<RemoteHostNotice>, files: bool, auto_approved: bool, can_lock: bool },
     ShowNotice(RemoteHostNotice),
     ShowDisplays { displays: Vec<RemoteDisplay>, capture_display_id: Option<u32> },
     ReplyPong { nonce: u32 },
@@ -251,17 +267,22 @@ fn route_host_message(granted: Option<RemotePermission>, message: HostToViewerMe
         HostToViewerMessage::Denied { reason } => Action::End(RemoteViewerDisconnectReason::Denied { reason }),
         HostToViewerMessage::Bye { reason } => Action::End(RemoteViewerDisconnectReason::Bye { reason }),
         // 보기 전용 세션에 files 를 실어 온 호스트는 규약을 어긴 것이다 — 그 값을 믿지 않는다(GUI 의 파일 버튼이 켜지지 않게)
-        HostToViewerMessage::HelloAck { minor, permission, host_os, displays, notices, files, auto_approved, can_lock } if !connected => Action::Connect {
-            minor,
-            permission,
-            host_os,
-            displays: sane_displays(displays),
-            notices: notices.into_iter().map(sanitized_host_notice).collect(),
-            files: files && permission == RemotePermission::Control,
-            auto_approved,
-            // 잠그기도 제어 세션만(§8-K) — 보기 전용 세션에 [잠그기]를 그리지 않는다
-            can_lock: can_lock && permission == RemotePermission::Control,
-        },
+        HostToViewerMessage::HelloAck { minor, app, permission, host_os, displays, notices, files, auto_approved, can_lock } if !connected => {
+            let app = remote_peer_app_version(app.as_deref());
+            let version_notice = remote_peer_version_notice(minor, app.as_deref());
+            Action::Connect {
+                minor,
+                app,
+                permission,
+                host_os,
+                displays: sane_displays(displays),
+                notices: version_notice.into_iter().chain(notices.into_iter().map(sanitized_host_notice)).collect(),
+                files: files && permission == RemotePermission::Control,
+                auto_approved,
+                // 잠그기도 제어 세션만(§8-K) — 보기 전용 세션에 [잠그기]를 그리지 않는다
+                can_lock: can_lock && permission == RemotePermission::Control,
+            }
+        }
         // 연결 전의 알림은 버린다 — 아직 승인하지도 받지도 않은 세션의 상태를 화면에 올릴 이유가 없다
         HostToViewerMessage::HostNotice(notice) if connected => within_limit(Action::ShowNotice(sanitized_host_notice(notice))),
         // 모니터 구성 변경(§11.3)도 호스트가 고른 때에 오는 것이라 알림과 같은 건수에 친다
@@ -661,6 +682,8 @@ fn spawn_host_message_reader(mut control_rx: RecvStream) -> mpsc::Receiver<HostT
 
 struct ViewerStart {
     host: String,
+    /// 이 앱의 판 — `Hello.app` 으로 알린다.
+    app_version: String,
     want: RemotePermission,
     max_width: u32,
     max_height: u32,
@@ -675,6 +698,14 @@ struct ViewerStart {
 /// 2초 넘게 걸리는 느린 중계에서 끝까지 끊기만 하면 한 번도 붙지 못하므로, 마지막 다이얼은 남은 10초를 다 쓴다.
 fn viewer_handover_dial_attempt_ms(redials: u32) -> Option<u64> {
     (redials < VIEWER_HANDOVER_REDIALS_MAX).then_some(VIEWER_HANDOVER_DIAL_ATTEMPT_MS)
+}
+
+fn viewer_hello(start: &ViewerStart) -> ViewerToHostMessage {
+    // 파일 기능은 늘 청한다 — 되는지는 호스트가 권한으로 정한다(HelloAck.files). 영상 커서 숨김은 제어를 청할 때만 싣는다(§10-P —
+    // 보기 전용은 뷰어 포인터를 쓰지 않는다. 호스트도 제어 권한이 난 세션에서만 따른다)
+    let hide_video_cursor = start.hide_video_cursor && start.want == RemotePermission::Control;
+    let screen_codecs = if start.screen_codec { vec![gpv_screen_codec::SCREEN_CODEC_NAME.to_string()] } else { Vec::new() };
+    ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, app: Some(start.app_version.clone()), want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true, hide_video_cursor, screen_codecs, video_mode: start.video_mode, screen_codec_views: start.screen_codec }
 }
 
 /// 시작조차 못 한 경우(주소 문자열 · 키 · 소켓). GUI 가 이미 검증한 값들이라 여기 오면 설치·환경 문제다 — 종료 코드로 알린다.
@@ -804,11 +835,7 @@ async fn viewer_session_on_connection(
     if let Err(e) = control_tx.set_priority(1) {
         eprintln!("remote-net: control stream priority could not be set: {e}");
     }
-    // 파일 기능은 늘 청한다 — 되는지는 호스트가 권한으로 정한다(HelloAck.files). 영상 커서 숨김은 제어를 청할 때만 싣는다(§10-P —
-    // 보기 전용은 뷰어 포인터를 쓰지 않는다. 호스트도 제어 권한이 난 세션에서만 따른다)
-    let hide_video_cursor = start.hide_video_cursor && start.want == RemotePermission::Control;
-    let screen_codecs = if start.screen_codec { vec![gpv_screen_codec::SCREEN_CODEC_NAME.to_string()] } else { Vec::new() };
-    let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true, hide_video_cursor, screen_codecs, video_mode: start.video_mode, screen_codec_views: start.screen_codec };
+    let hello = viewer_hello(&start);
     if write_control_message(&mut control_tx, &hello).await.is_err() {
         return lost_reason(false);
     }
@@ -872,12 +899,12 @@ async fn viewer_session_on_connection(
                         }
                         break reason;
                     }
-                    ViewerHostMessageAction::Connect { minor, permission, host_os, displays, notices, files: files_allowed, auto_approved, can_lock } => {
+                    ViewerHostMessageAction::Connect { minor, app, permission, host_os, displays, notices, files: files_allowed, auto_approved, can_lock } => {
                         key_fixups = Some(ViewerKeyFixups::new(RemoteOs::current(), host_os));
                         granted = Some(permission);
                         files.set_allowed(files_allowed);
-                        conn_log.stage("hello-ack", &format!("permission={} files={files_allowed} auto={auto_approved} lock={can_lock} minor={minor}", conn_log_value(&permission)));
-                        let connected = sink.state(RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files: files_allowed, auto_approved, can_lock }).await;
+                        conn_log.stage("hello-ack", &format!("permission={} files={files_allowed} auto={auto_approved} lock={can_lock} minor={minor} app={}", conn_log_value(&permission), app.as_deref().unwrap_or("-")));
+                        let connected = sink.state(RemoteViewerLinkState::Connected { minor, app, permission, host_os, displays, notices, files: files_allowed, auto_approved, can_lock }).await;
                         let (conn, sink, progress, video_end_tx) = (conn.clone(), sink.clone(), progress.clone(), video_end_tx.clone());
                         let (max_width, max_height, screen_codec) = (start.max_width, start.max_height, start.screen_codec);
                         video_task = Some(tokio::spawn(async move {
@@ -1114,7 +1141,7 @@ where
         let start = loop {
             match gui_messages.recv().await {
                 Some(GuiToViewerNetMessage::Start { host, want, max_width, max_height, viewer_key, handover, hide_video_cursor, screen_codec, video_mode }) => {
-                    break ViewerStart { host, want, max_width, max_height, viewer_key, handover, hide_video_cursor, screen_codec, video_mode };
+                    break ViewerStart { host, app_version: options.app_version.clone(), want, max_width, max_height, viewer_key, handover, hide_video_cursor, screen_codec, video_mode };
                 }
                 None | Some(GuiToViewerNetMessage::Stop) => break 'session REMOTE_NET_EXIT_OK,
                 // Start 전에는 할 일이 없다
@@ -1247,6 +1274,7 @@ mod tests {
         assert_eq!(route_host_message(Some(RemotePermission::Control), HostToViewerMessage::Ping { nonce: 7 }, &mut to_gui, 0), Action::ReplyPong { nonce: 7 });
         let hello_ack = || HostToViewerMessage::HelloAck {
             minor: 0,
+            app: None,
             permission: RemotePermission::View,
             host_os: RemoteOs::Linux,
             displays: Vec::new(),
@@ -1257,10 +1285,12 @@ mod tests {
         };
         let connect = Action::Connect {
             minor: 0,
+            app: None,
             permission: RemotePermission::View,
             host_os: RemoteOs::Linux,
             displays: Vec::new(),
-            notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }],
+            // minor 0 = v0.29.0 이하 호스트 — 판 알림이 앞에 붙는다
+            notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::HostOutdated, detail: None }, RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("libx264".into()) }],
             // 보기 전용 세션에 실려 온 files 는 믿지 않는다
             files: false,
             // 자동 재접속의 근거일 뿐 권한이 아니다 — 그대로 넘긴다
@@ -1269,7 +1299,7 @@ mod tests {
             can_lock: false,
         };
         assert_eq!(route_host_message(None, hello_ack(), &mut to_gui, 0), connect);
-        let control_ack = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: Vec::new(), notices: Vec::new(), files: false, auto_approved: false, can_lock: true };
+        let control_ack = HostToViewerMessage::HelloAck { minor: 0, app: None, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: Vec::new(), notices: Vec::new(), files: false, auto_approved: false, can_lock: true };
         assert!(matches!(route_host_message(None, control_ack, &mut to_gui, 0), Action::Connect { can_lock: true, .. }));
         // 세션 도중의 디스플레이 목록은 연결 뒤에만, 알림과 같은 건수 안에서 넘긴다
         let displays = || HostToViewerMessage::Displays { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }], capture_display_id: Some(0) };
@@ -1293,6 +1323,86 @@ mod tests {
         }
         // Pong 은 링크 상태의 재료다 — 건수에 치지 않는다(창이 0 이어도 끊지 않는다)
         assert_eq!(route_host_message(Some(RemotePermission::Control), HostToViewerMessage::Pong { nonce: 1 }, &mut to_gui, 0), Action::HeardPong { nonce: 1 });
+    }
+
+    /// Hello 는 이 뷰어의 minor 와 앱 판을 싣는다 — 호스트 연결 로그의 상대 판이 이것이다.
+    #[test]
+    fn the_viewer_hello_carries_its_own_minor_and_app_version() {
+        let start = ViewerStart {
+            host: String::new(),
+            app_version: "0.30.0".into(),
+            want: RemotePermission::View,
+            max_width: 1920,
+            max_height: 1080,
+            viewer_key: None,
+            handover: false,
+            hide_video_cursor: true,
+            screen_codec: true,
+            video_mode: false,
+        };
+        match viewer_hello(&start) {
+            ViewerToHostMessage::Hello { minor, app, hide_video_cursor, screen_codecs, .. } => {
+                assert_eq!((minor, app.as_deref(), hide_video_cursor, screen_codecs), (REMOTE_WIRE_MINOR, Some("0.30.0"), false, vec![SCREEN_CODEC_NAME.to_string()]));
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    /// 화면 형식 이름과 와이어 minor 는 같이 오른다 — 이름만 올리면 옛 호스트를 다른 판으로 알아보지 못한다.
+    #[test]
+    fn the_screen_codec_name_and_the_wire_minor_move_together() {
+        assert_eq!(
+            (REMOTE_WIRE_MINOR, SCREEN_CODEC_NAME),
+            (1, "gsc1"),
+            "형식 이름을 올렸으면 minor 를 올리고 옛 이름의 디코더를 얼려 실어라(remote-desktop-design §8.4, remote-screen-codec-design §4.6)"
+        );
+    }
+
+    /// 판이 다른 호스트에는 알림만 붙이고 끊지 않는다 — 뷰어 쪽 판 하한은 없다(remote-desktop-design §8.4).
+    #[test]
+    fn a_host_on_another_wire_minor_gets_a_version_notice_and_never_an_end() {
+        use gpv_remote_core::wire::RemoteDeniedReason;
+        use ViewerHostMessageAction as Action;
+        let ack = |minor: u16, app: Option<&str>| HostToViewerMessage::HelloAck {
+            minor,
+            app: app.map(str::to_string),
+            permission: RemotePermission::Control,
+            host_os: RemoteOs::Windows,
+            displays: Vec::new(),
+            notices: vec![RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None }],
+            files: false,
+            auto_approved: false,
+            can_lock: false,
+        };
+        let connect = |minor: u16, app: Option<&str>| {
+            let mut to_gui = HostTimedGuiMessageWindow::new(0);
+            match route_host_message(None, ack(minor, app), &mut to_gui, 0) {
+                Action::Connect { app, notices, .. } => (app, notices),
+                other => panic!("minor {minor} must connect, got {other:?}"),
+            }
+        };
+        let locked = RemoteHostNotice { kind: RemoteHostNoticeKind::Locked, detail: None };
+        // v0.29.0 이하 호스트(minor 0 · app 없음) — 끊지 않고 "옛 판" 알림을 앞에 붙인다
+        assert_eq!(connect(0, None), (None, vec![RemoteHostNotice { kind: RemoteHostNoticeKind::HostOutdated, detail: None }, locked.clone()]));
+        // 같은 minor 는 알림이 없다 — 앱 판이 달라도(패치) 띄우지 않는다
+        assert_eq!(connect(REMOTE_WIRE_MINOR, Some("9.9.9")), (Some("9.9.9".into()), vec![locked.clone()]));
+        // 호스트가 더 새 판이다 — 호스트는 자기 minor 를 싣는다
+        assert_eq!(
+            connect(REMOTE_WIRE_MINOR + 1, Some("0.31.0")),
+            (Some("0.31.0".into()), vec![RemoteHostNotice { kind: RemoteHostNoticeKind::ViewerOutdated, detail: Some("0.31.0".into()) }, locked.clone()])
+        );
+        // 판 글자가 아닌 app 은 버린다 — 알림 · 상태 어디에도 싣지 않는다
+        assert_eq!(connect(REMOTE_WIRE_MINOR + 1, Some("0.31.0 <b>")), (None, vec![RemoteHostNotice { kind: RemoteHostNoticeKind::ViewerOutdated, detail: None }, locked.clone()]));
+        // 호스트가 판 알림을 스스로 실어 보내도 detail 은 판 글자만 남는다
+        let mut to_gui = HostTimedGuiMessageWindow::new(1);
+        let forged = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::HostOutdated, detail: Some("0.29.0\r\nfake".into()) });
+        assert_eq!(route_host_message(Some(RemotePermission::Control), forged, &mut to_gui, 0), Action::ShowNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::HostOutdated, detail: None }));
+        // 옛 판임을 알리는 거절은 그대로 끝이다 — 이 PC 를 올리라는 문구는 창이 고른다
+        let mut to_gui = HostTimedGuiMessageWindow::new(0);
+        assert_eq!(
+            route_host_message(None, HostToViewerMessage::Denied { reason: RemoteDeniedReason::PeerOutdated }, &mut to_gui, 0),
+            Action::End(RemoteViewerDisconnectReason::Denied { reason: RemoteDeniedReason::PeerOutdated })
+        );
     }
 
     #[test]

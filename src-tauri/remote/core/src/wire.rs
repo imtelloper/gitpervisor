@@ -12,8 +12,21 @@ use crate::redacted::Redacted;
 
 /// 메이저 버전 = ALPN. 호환을 깨는 변경에서만 올리고, 올릴 때는 옛 메이저도 같이 받는다(§8.4).
 pub const REMOTE_ALPN: &[u8] = b"gpv-rd/1";
-/// `Hello.minor`/`HelloAck.minor` — 양쪽은 작은 쪽에 맞춘다. 하한 거부는 하지 않는다(§8.4).
-pub const REMOTE_WIRE_MINOR: u16 = 0;
+/// `Hello.minor`/`HelloAck.minor` — 각자 자기 판을 싣고, 기능을 켤지 정하는 쪽이 둘 중 작은 값을 고른다(§8.4). 상대가 알아야 하는 것이
+/// 바뀔 때만 올린다. 뷰어는 판으로 호스트를 거절하지 않는다 — 먼저 올린 뷰어가 원격으로만 닿는 옛 호스트에 들어가 그 PC 를 올릴 길이
+/// 끊기기 때문이다(옛 호스트에는 알림만 띄운다). 호스트는 보낼 수 있는 화면 형식이 하나도 없을 때만 `PeerOutdated` 로 거절한다.
+/// v0.29.0 이하의 호스트는 `HelloAck.minor` 에 둘 중 작은 값(늘 0)을 실었다.
+pub const REMOTE_WIRE_MINOR: u16 = 1;
+/// `Hello.app` · `HelloAck.app`(상대 앱 판) 으로 받는 글자 수의 상한 — `remote_peer_app_version`.
+pub const REMOTE_PEER_APP_MAX_CHARS: usize = 32;
+
+/// 상대가 알린 앱 판 → 문구 · 로그 · 저장에 쓸 값. 판 글자(`[0-9A-Za-z.+-]`)만, `REMOTE_PEER_APP_MAX_CHARS` 자 이하여야 하고 아니면
+/// 버린다 — 상대가 준 글자라 잘라 쓰지 않고 통째로 버린다.
+pub fn remote_peer_app_version(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let is_version_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-');
+    (!raw.is_empty() && raw.len() <= REMOTE_PEER_APP_MAX_CHARS && raw.chars().all(is_version_char)).then(|| raw.to_string())
+}
 
 /// 제어 메시지 하나의 JSON 상한. 클립보드 텍스트 128KiB(§7.7)를 담는 크기다 — 넘으면 연결을 끊는다.
 pub const CONTROL_MESSAGE_MAX_BYTES: usize = 256 * 1024;
@@ -103,6 +116,9 @@ pub enum RemoteDeniedReason {
     Rejected,
     Timeout,
     NoUi,
+    /// 호스트가 이 뷰어에게 보낼 수 있는 화면 형식이 하나도 없다 — 뷰어 PC 를 올려야 한다(remote-desktop-design §8.4). 아직 보내는
+    /// 호스트는 없다 — 그 호스트가 나올 때 뷰어가 이미 알고 있게 먼저 넣었다. 옛 뷰어는 `Unknown` 으로 읽는다.
+    PeerOutdated,
     #[serde(other)]
     Unknown,
 }
@@ -168,6 +184,11 @@ pub enum RemoteHostNoticeKind {
     LogonScreen,
     /// 로그온이 끝나 사용자 데스크톱으로 넘어가는 중이다 — 주인 확인 전이라 영상이 멈추고 입력이 버려진다(remote-logon-screen §4.2).
     HandingOver,
+    /// 호스트의 `HelloAck.minor` 가 이 뷰어보다 낮다 — 그 PC 를 먼저 올리라는 알림. `detail` = 호스트 앱 판(`HelloAck.app`, 옛 호스트는 없다).
+    /// 호스트가 보내는 것이 아니라 뷰어 net 이 `HelloAck` 를 보고 붙인다(`remote_peer_version_notice`).
+    HostOutdated,
+    /// 호스트의 `HelloAck.minor` 가 이 뷰어보다 높다 — 이 PC 를 올리라는 알림. `detail` 은 `HostOutdated` 와 같다. 뷰어 net 만 붙인다.
+    ViewerOutdated,
     #[serde(other)]
     Unknown,
 }
@@ -306,6 +327,9 @@ pub enum ViewerToHostMessage {
     /// 첫 메시지. 기기 이름은 싣지 않는다 — 호스트가 붙인 라벨만 쓴다(§5.1).
     Hello {
         minor: u16,
+        /// 뷰어의 앱 판(로그 · 문구용 — 받는 쪽은 `remote_peer_app_version` 으로 거른다). 이 필드 전의 뷰어(v0.29.0 이하)는 싣지 않는다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
         want: RemotePermission,
         max_width: u32,
         max_height: u32,
@@ -450,7 +474,11 @@ pub enum HostToViewerMessage {
     },
     /// 릴레이 URL·호스트 이름은 싣지 않는다(§4.5, §5.1).
     HelloAck {
+        /// 호스트 자신의 `REMOTE_WIRE_MINOR`(v0.29.0 이하는 뷰어 값과의 작은 쪽 — 늘 0).
         minor: u16,
+        /// 호스트의 앱 판(`Hello.app` 과 같다). 승인 뒤에만 가므로 등록된 기기에만 알린다. 이 필드 전의 호스트는 싣지 않는다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
         permission: RemotePermission,
         host_os: RemoteOs,
         displays: Vec<RemoteDisplay>,
@@ -837,7 +865,8 @@ mod tests {
         let denied: HostToViewerMessage = decode_control_frame_body(br#"{"type":"Denied","reason":"quota","extra":true}"#).unwrap();
         assert_eq!(denied, HostToViewerMessage::Denied { reason: RemoteDeniedReason::Unknown });
         let ack = HostToViewerMessage::HelloAck {
-            minor: REMOTE_WIRE_MINOR,
+            minor: 0,
+            app: None,
             permission: RemotePermission::Control,
             host_os: RemoteOs::Macos,
             displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true, modes: Vec::new() }],
@@ -998,7 +1027,7 @@ mod tests {
             assert_eq!(decode_control_frame_body::<HostBeforeLock>(&frame[4..]).unwrap(), HostBeforeLock::Unknown);
         }
         // canLock 은 잠글 수 있을 때만 싣는다 — 이 필드 전의 호스트가 보낸 HelloAck 는 false(버튼 없음)로 읽힌다
-        let ack = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: false, auto_approved: false, can_lock: true };
+        let ack = HostToViewerMessage::HelloAck { minor: 0, app: None, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: false, auto_approved: false, can_lock: true };
         let frame = encode_control_frame(&ack).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[],"files":false,"canLock":true}"#);
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), ack);
@@ -1038,7 +1067,7 @@ mod tests {
     #[test]
     fn the_video_cursor_choice_rides_the_hello_and_old_hosts_ignore_the_change() {
         // 숨김을 청한 Hello 만 싣는다 — 필드 없는 Hello(이 필드 전의 뷰어)는 그린다
-        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: true, screen_codecs: Vec::new(), video_mode: false, screen_codec_views: false };
+        let hello = ViewerToHostMessage::Hello { minor: 0, app: None, want: RemotePermission::Control, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: true, screen_codecs: Vec::new(), video_mode: false, screen_codec_views: false };
         let frame = encode_control_frame(&hello).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"control","maxWidth":1,"maxHeight":1,"wantFiles":true,"hideVideoCursor":true}"#);
         assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
@@ -1094,15 +1123,15 @@ mod tests {
     fn file_negotiation_fields_default_to_off_for_peers_that_predate_them() {
         // 파일 필드 전의 뷰어 · 호스트가 보낸 모양 그대로 — 둘 다 "파일 없음"으로 읽힌다
         let old_hello: ViewerToHostMessage = decode_control_frame_body(br#"{"type":"Hello","minor":0,"want":"control","maxWidth":3840,"maxHeight":2160}"#).unwrap();
-        assert_eq!(old_hello, ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: false, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false, screen_codec_views: false });
+        assert_eq!(old_hello, ViewerToHostMessage::Hello { minor: 0, app: None, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: false, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false, screen_codec_views: false });
         let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[]}"#).unwrap();
         assert!(matches!(old_ack, HostToViewerMessage::HelloAck { files: false, auto_approved: false, .. }));
         // 바로 접속 세션만 싣는다 — 실은 값은 그대로 돌아온다
-        let auto = HostToViewerMessage::HelloAck { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: true, can_lock: false };
+        let auto = HostToViewerMessage::HelloAck { minor: 0, app: None, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: true, can_lock: false };
         let frame = encode_control_frame(&auto).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"HelloAck","minor":0,"permission":"control","hostOs":"windows","displays":[],"notices":[],"files":true,"autoApproved":true}"#);
         assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), auto);
-        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false, screen_codec_views: false };
+        let hello = ViewerToHostMessage::Hello { minor: 0, app: None, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: true, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false, screen_codec_views: false };
         let frame = encode_control_frame(&hello).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":true}"#);
         assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
@@ -1229,11 +1258,11 @@ mod tests {
     #[test]
     fn screen_codec_fields_ride_only_when_set_and_old_hosts_drop_the_new_messages() {
         // 알린 Hello 만 싣는다 — 빈 값은 이 필드 전의 Hello 와 바이트가 같다(위의 커서 시험이 그 바이트를 본다)
-        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: false, hide_video_cursor: false, screen_codecs: vec!["gsc1".into()], video_mode: true, screen_codec_views: false };
+        let hello = ViewerToHostMessage::Hello { minor: 0, app: None, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: false, hide_video_cursor: false, screen_codecs: vec!["gsc1".into()], video_mode: true, screen_codec_views: false };
         let frame = encode_control_frame(&hello).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":false,"screenCodecs":["gsc1"],"videoMode":true}"#);
         assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
-        let plain = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: false, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false, screen_codec_views: false };
+        let plain = ViewerToHostMessage::Hello { minor: 0, app: None, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: false, hide_video_cursor: false, screen_codecs: Vec::new(), video_mode: false, screen_codec_views: false };
         assert_eq!(&encode_control_frame(&plain).unwrap()[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":false}"#);
 
         // 이 메시지들 전의 호스트(tag = "type" + Unknown 인 같은 모양)는 모르는 값으로 버린다
@@ -1271,7 +1300,7 @@ mod tests {
 
     #[test]
     fn extra_view_screen_codec_messages_ride_only_when_set_and_old_hosts_drop_them() {
-        let hello = ViewerToHostMessage::Hello { minor: 0, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: false, hide_video_cursor: false, screen_codecs: vec!["gsc1".into()], video_mode: false, screen_codec_views: true };
+        let hello = ViewerToHostMessage::Hello { minor: 0, app: None, want: RemotePermission::View, max_width: 1, max_height: 1, want_files: false, hide_video_cursor: false, screen_codecs: vec!["gsc1".into()], video_mode: false, screen_codec_views: true };
         let frame = encode_control_frame(&hello).unwrap();
         assert_eq!(&frame[4..], br#"{"type":"Hello","minor":0,"want":"view","maxWidth":1,"maxHeight":1,"wantFiles":false,"screenCodecs":["gsc1"],"screenCodecViews":true}"#);
         assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), hello);
@@ -1317,5 +1346,125 @@ mod tests {
             assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(&frame[4..]).unwrap(), message);
             assert_eq!(decode_control_frame_body::<HostBeforeScreenCodecViews>(&frame[4..]).unwrap(), HostBeforeScreenCodecViews::Unknown);
         }
+    }
+
+    /// 옛 판(v0.28.0 · v0.29.0)과 서로 읽는가 — 아래 옛 모양은 `git show v0.29.0:src-tauri/remote/core/src/wire.rs` ·
+    /// `git show v0.28.0:src-tauri/remote/core/src/wire.rs` 의 필드 목록을 그대로 옮겼다.
+    #[test]
+    fn old_viewers_and_hosts_still_read_each_other() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all_fields = "camelCase")]
+        enum HelloV029 {
+            Hello {
+                minor: u16,
+                want: RemotePermission,
+                max_width: u32,
+                max_height: u32,
+                #[serde(default)]
+                want_files: bool,
+                #[serde(default)]
+                hide_video_cursor: bool,
+                #[serde(default)]
+                screen_codecs: Vec<String>,
+                #[serde(default)]
+                video_mode: bool,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all_fields = "camelCase")]
+        enum HelloV028 {
+            Hello {
+                minor: u16,
+                want: RemotePermission,
+                max_width: u32,
+                max_height: u32,
+                #[serde(default)]
+                want_files: bool,
+                #[serde(default)]
+                hide_video_cursor: bool,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum DeniedReasonV029 {
+            Busy,
+            Rejected,
+            Timeout,
+            NoUi,
+            #[serde(other)]
+            Unknown,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all_fields = "camelCase")]
+        enum HostToViewerV029 {
+            Denied {
+                reason: DeniedReasonV029,
+            },
+            HelloAck {
+                minor: u16,
+                permission: RemotePermission,
+                host_os: RemoteOs,
+                displays: Vec<RemoteDisplay>,
+                notices: Vec<RemoteHostNotice>,
+                #[serde(default)]
+                files: bool,
+                #[serde(default)]
+                auto_approved: bool,
+                #[serde(default)]
+                can_lock: bool,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+
+        // 새 뷰어의 Hello(app · minor 1) → 옛 호스트는 모르는 필드를 버리고 Hello 로 받는다
+        let hello = ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, app: Some("0.30.0".into()), want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: true, hide_video_cursor: false, screen_codecs: vec!["gsc1".into()], video_mode: false, screen_codec_views: true };
+        let frame = encode_control_frame(&hello).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"Hello","minor":1,"app":"0.30.0","want":"control","maxWidth":3840,"maxHeight":2160,"wantFiles":true,"screenCodecs":["gsc1"],"screenCodecViews":true}"#);
+        assert_eq!(
+            decode_control_frame_body::<HelloV029>(&frame[4..]).unwrap(),
+            HelloV029::Hello { minor: 1, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: true, hide_video_cursor: false, screen_codecs: vec!["gsc1".into()], video_mode: false }
+        );
+        assert_eq!(decode_control_frame_body::<HelloV028>(&frame[4..]).unwrap(), HelloV028::Hello { minor: 1, want: RemotePermission::Control, max_width: 3840, max_height: 2160, want_files: true, hide_video_cursor: false });
+
+        // v0.29.0 뷰어가 실제로 보내는 Hello → 새 호스트는 app 없음으로 받는다. 같은 값을 새 타입으로 쓰면 같은 바이트다(relay_session 의 옛 뷰어 시험이 기댄다)
+        let v029 = br#"{"type":"Hello","minor":0,"want":"view","maxWidth":3840,"maxHeight":2160,"wantFiles":true,"screenCodecs":["gsc1"]}"#;
+        let read = ViewerToHostMessage::Hello { minor: 0, app: None, want: RemotePermission::View, max_width: 3840, max_height: 2160, want_files: true, hide_video_cursor: false, screen_codecs: vec!["gsc1".into()], video_mode: false, screen_codec_views: false };
+        assert_eq!(decode_control_frame_body::<ViewerToHostMessage>(v029).unwrap(), read);
+        assert_eq!(&encode_control_frame(&read).unwrap()[4..], &v029[..]);
+
+        // 새 호스트의 HelloAck(자기 minor · app) → 옛 뷰어는 app 을 버린다. 옛 호스트의 HelloAck → 새 뷰어는 app 없음
+        let ack = HostToViewerMessage::HelloAck { minor: REMOTE_WIRE_MINOR, app: Some("0.30.0".into()), permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: Vec::new(), notices: Vec::new(), files: false, auto_approved: false, can_lock: false };
+        let frame = encode_control_frame(&ack).unwrap();
+        assert_eq!(&frame[4..], br#"{"type":"HelloAck","minor":1,"app":"0.30.0","permission":"view","hostOs":"linux","displays":[],"notices":[],"files":false}"#);
+        assert_eq!(
+            decode_control_frame_body::<HostToViewerV029>(&frame[4..]).unwrap(),
+            HostToViewerV029::HelloAck { minor: 1, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: Vec::new(), notices: Vec::new(), files: false, auto_approved: false, can_lock: false }
+        );
+        let old_ack: HostToViewerMessage = decode_control_frame_body(br#"{"type":"HelloAck","minor":0,"permission":"view","hostOs":"linux","displays":[],"notices":[]}"#).unwrap();
+        assert!(matches!(old_ack, HostToViewerMessage::HelloAck { minor: 0, app: None, .. }));
+
+        // 새 거절 사유 → 옛 뷰어는 Unknown("이 버전이 모르는 사유")으로 읽는다
+        let denied = encode_control_frame(&HostToViewerMessage::Denied { reason: RemoteDeniedReason::PeerOutdated }).unwrap();
+        assert_eq!(&denied[4..], br#"{"type":"Denied","reason":"peerOutdated"}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerV029>(&denied[4..]).unwrap(), HostToViewerV029::Denied { reason: DeniedReasonV029::Unknown });
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&denied[4..]).unwrap(), HostToViewerMessage::Denied { reason: RemoteDeniedReason::PeerOutdated });
+    }
+
+    /// 상대가 알린 앱 판은 판 글자만 · 32자까지 받는다 — 문구 · 로그 · remote-hosts.json 에 들어간다.
+    #[test]
+    fn peer_app_versions_keep_only_version_characters() {
+        assert_eq!(remote_peer_app_version(Some("0.30.0")), Some("0.30.0".into()));
+        assert_eq!(remote_peer_app_version(Some("0.30.0-beta.1+x")), Some("0.30.0-beta.1+x".into()));
+        assert_eq!(remote_peer_app_version(Some(&"1".repeat(REMOTE_PEER_APP_MAX_CHARS))), Some("1".repeat(REMOTE_PEER_APP_MAX_CHARS)));
+        for bad in ["", "0.30.0 beta", "0.30.0\n", "0.30\u{202E}", "<0.30.0>", "0.30.0/../x"] {
+            assert_eq!(remote_peer_app_version(Some(bad)), None, "{bad:?}");
+        }
+        assert_eq!(remote_peer_app_version(Some(&"1".repeat(REMOTE_PEER_APP_MAX_CHARS + 1))), None);
+        assert_eq!(remote_peer_app_version(None), None);
     }
 }

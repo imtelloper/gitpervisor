@@ -5,9 +5,10 @@ import { getVersion } from "@tauri-apps/api/app";
 import { ArrowUpCircle, CheckCircle2, Download, FileText, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import { fmtDateTime } from "../../../i18n/format-locale";
 import { useMessages } from "../../../i18n/ui-language";
 import { relativeTime } from "../../../lib/format";
-import { errorMessage, ipc, type RemoteHostStatus } from "../../../lib/ipc";
+import { errorMessage, ipc, type RemoteHostStatus, type RemoteViewerHostBehind } from "../../../lib/ipc";
 import { isWindows } from "../../../lib/platform";
 import { REMOTE_QUERY_KEYS } from "../../../stores/remote";
 import { useUi } from "../../../stores/ui";
@@ -57,7 +58,42 @@ export function UpdateSection({ hl }: { hl: Set<string> }) {
       onConfirm: proceed,
     });
   };
-  const startInstall = () => void s.downloadAndInstall(confirmUacIfRemote);
+  // 이 PC 를 먼저 올리면 원격으로만 닿는 옛 판 원격 PC 에 다시 못 들어갈 수 있다 — 저장된 원격 PC 중 마지막 접속 때 판이 이 PC 보다 낮았거나
+  // 판을 모르는 것이 있으면 먼저 묻는다(DOCS/remote-desktop-design.md §8.4). 조회가 실패하면 묻지 않고 진행한다 — 판을 모른다는 이유로 업데이트를
+  // 막지 않는다(위 K9 와 같은 원칙).
+  const confirmRemoteHostsBehind = async (proceed: () => void) => {
+    let behind: RemoteViewerHostBehind[];
+    try {
+      behind = await ipc.remoteViewerHostsBehind();
+    } catch (e) {
+      console.warn("remote_viewer_hosts_behind failed — updating without the remote PC check:", e);
+      proceed();
+      return;
+    }
+    if (behind.length === 0) {
+      proceed();
+      return;
+    }
+    const t = msg.settings.update;
+    const shown = 5;
+    const lines = behind.slice(0, shown).map((host) =>
+      t.hostsBehindItem(
+        host.name,
+        // 앱 판을 알리지 않는 원격 PC 는 v0.29.0 이하다(minor 0). 접속 기록이 없거나 그 전 기록이면 판을 모른다
+        host.peerApp ? `v${host.peerApp}` : host.peerMinor === 0 ? t.hostsBehindVersionOld : t.hostsBehindVersionUnknown,
+        host.lastConnectedAtMs === null ? null : fmtDateTime(new Date(host.lastConnectedAtMs)),
+      ),
+    );
+    if (behind.length > shown) lines.push(t.hostsBehindMore(behind.length - shown));
+    useUi.getState().askConfirm({
+      title: t.hostsBehindTitle,
+      message: t.hostsBehindMessage,
+      detail: lines.join("\n"),
+      confirmLabel: t.hostsBehindLabel,
+      onConfirm: proceed,
+    });
+  };
+  const startInstall = () => void confirmRemoteHostsBehind(() => void s.downloadAndInstall(confirmUacIfRemote));
 
   return (
     <div className="space-y-3">

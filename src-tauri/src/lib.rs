@@ -2036,6 +2036,7 @@ pub fn run() {
             // 원격 데스크톱(DOCS/remote-desktop-design.md §9.2) — 뷰어 쪽 저장소와 호스트 쪽, 그 아래에 뷰어 창.
             commands::remote_viewer_identity,
             commands::remote_viewer_hosts,
+            commands::remote_viewer_hosts_behind,
             commands::remote_viewer_add_host,
             commands::remote_viewer_edit_host,
             commands::remote_viewer_forget_host,
@@ -2767,6 +2768,7 @@ mod tests {
             // 원격 데스크톱 — 호스트 net 스폰·파이프 왕복(응답을 최대 20초 기다린다)·바이너리 해시·디스크 쓰기.
             ("commands/remote.rs", "remote_viewer_identity"),
             ("commands/remote.rs", "remote_viewer_hosts"),
+            ("commands/remote.rs", "remote_viewer_hosts_behind"),
             ("commands/remote.rs", "remote_viewer_add_host"),
             ("commands/remote.rs", "remote_viewer_edit_host"),
             ("commands/remote.rs", "remote_viewer_forget_host"),

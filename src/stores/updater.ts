@@ -148,8 +148,9 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
   },
 
   downloadAndInstall: async (confirmElevated = (proceed) => proceed()) => {
-    const { update } = get();
-    if (!update) return;
+    const { update, status } = get();
+    // 버튼은 누른 뒤 원격 PC 판 조회(IPC)를 기다렸다 여기 온다 — 그 사이 여러 번 누르면 같은 조회 결과로 여러 번 불린다.
+    if (!update || status !== "available") return;
     set({ status: "downloading", progress: 0, error: null });
     // Windows 는 플러그인의 install() 을 쓰지 않는다. 그 install 은 설치 프로그램을 띄우고 UAC 승인 여부와 무관하게
     // `std::process::exit(0)` 한다(tauri-plugin-updater 2.10.1 updater.rs). 예전에는 그 앞에서 prepare_relaunch 로 원격

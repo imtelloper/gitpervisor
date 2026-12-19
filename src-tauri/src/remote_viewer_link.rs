@@ -841,7 +841,7 @@ fn start_viewer_net_session(
             &reader_video,
             &reader_files,
             (session_id, connect_seq),
-            || crate::commands::mark_remote_viewer_host_connected(&reader_app, &host_id),
+            |host_minor, host_app| crate::commands::mark_remote_viewer_host_connected(&reader_app, &host_id, host_minor, host_app),
             version_tx,
         )
     });
@@ -936,8 +936,8 @@ fn viewer_net_message_for_window(message: ViewerNetToGuiMessage) -> ViewerNetToG
     let cleaned = |notice: RemoteHostNotice| RemoteHostNotice { kind: notice.kind, detail: notice.detail.map(|detail| sanitize_peer_text(&detail, PEER_TEXT_MAX_CHARS)) };
     match message {
         ViewerNetToGuiMessage::Notice(notice) => ViewerNetToGuiMessage::Notice(cleaned(notice)),
-        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices, files, auto_approved, can_lock } } => ViewerNetToGuiMessage::State {
-            state: RemoteViewerLinkState::Connected { minor, permission, host_os, displays, notices: notices.into_iter().map(cleaned).collect(), files, auto_approved, can_lock },
+        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, app, permission, host_os, displays, notices, files, auto_approved, can_lock } } => ViewerNetToGuiMessage::State {
+            state: RemoteViewerLinkState::Connected { minor, app, permission, host_os, displays, notices: notices.into_iter().map(cleaned).collect(), files, auto_approved, can_lock },
         },
         other => other,
     }
@@ -1050,7 +1050,8 @@ fn forward_viewer_net_output(
     video: &ViewerVideoBackpressure,
     files_allowed: &AtomicBool,
     (session_id, connect_seq): (u64, u64),
-    on_connected: impl Fn(),
+    // 접속이 섰다 — 호스트의 (`HelloAck.minor`, 걸러 낸 앱 판)
+    on_connected: impl Fn(u16, Option<&str>),
     version_tx: mpsc::Sender<Result<(), LocalFrameError>>,
 ) {
     let version_matches = match read_local_frame(&mut stdout) {
@@ -1148,11 +1149,11 @@ fn forward_viewer_net_output(
                                 );
                             }
                         }
-                        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { permission, files, .. } } => {
+                        ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor, app, permission, files, .. } } => {
                             log::info!("[remote-viewer] connected (connect #{connect_seq}, session #{session_id}, permission {permission:?}, files {files})");
                             // 뷰어 net 이 이미 보기 전용에는 끈 값이다 — 여기서도 제어일 때만 믿는다
                             files_allowed.store(*files && *permission == RemotePermission::Control, Ordering::SeqCst);
-                            on_connected();
+                            on_connected(*minor, app.as_deref());
                             // 클립보드 동기화의 권한 판정은 창이 아니라 이 메시지로 한다 — 창은 제어 권한을 꾸며 말할 수 있다
                             if *permission == RemotePermission::Control {
                                 crate::remote_viewer_clipboard::note_viewer_control_connected(session_id, connect_seq);
@@ -1922,6 +1923,7 @@ mod tests {
             for command in [
                 "remote_viewer_identity",
                 "remote_viewer_hosts",
+                "remote_viewer_hosts_behind",
                 "remote_viewer_add_host",
                 "remote_viewer_edit_host",
                 "remote_viewer_forget_host",
@@ -2197,6 +2199,7 @@ mod tests {
         let connected = ViewerNetToGuiMessage::State {
             state: RemoteViewerLinkState::Connected {
                 minor: 0,
+                app: None,
                 permission: RemotePermission::Control,
                 host_os: RemoteOs::Windows,
                 displays: vec![RemoteDisplay { id: 1, width: 2560, height: 1440, primary: true, modes: Vec::new() }],
@@ -2218,7 +2221,7 @@ mod tests {
 
     /// 읽기 스레드의 몸통을 프로세스 없이 돌린다 — 입력은 뷰어 net 이 쓰는 그대로(core 의 인코더), 출력은 창이 받는 Channel 메시지.
     /// 세션 · 접속 번호는 실제 접속이 쓰지 않는 값이라 전역 링크에는 치울 것이 없다.
-    fn forward_to_recording_window(net_output: Vec<u8>, window_takes_messages: bool) -> (Vec<Vec<u8>>, u32, Option<Result<(), LocalFrameError>>, ViewerVideoProgress) {
+    fn forward_to_recording_window(net_output: Vec<u8>, window_takes_messages: bool) -> (Vec<Vec<u8>>, Vec<(u16, Option<String>)>, Option<Result<(), LocalFrameError>>, ViewerVideoProgress) {
         let forwarded = forward_to_window(net_output, NO_QUEUE, |_, _| window_takes_messages);
         (forwarded.received, forwarded.connections, forwarded.version, forwarded.progress)
     }
@@ -2227,7 +2230,8 @@ mod tests {
         received: Vec<Vec<u8>>,
         /// `received` 와 같은 순서 — 창이 그 메시지를 받은 때.
         arrived: Vec<Instant>,
-        connections: u32,
+        /// connected 마다 저장 함수로 넘어간 (호스트 minor, 호스트 앱 판).
+        connections: Vec<(u16, Option<String>)>,
         version: Option<Result<(), LocalFrameError>>,
         progress: ViewerVideoProgress,
     }
@@ -2238,7 +2242,7 @@ mod tests {
         let video = ViewerVideoBackpressure::default();
         let (version_tx, version_rx) = mpsc::channel();
         let (mut received, mut arrived) = (Vec::new(), Vec::new());
-        let connected = std::cell::Cell::new(0u32);
+        let connected = std::cell::RefCell::new(Vec::new());
         forward_viewer_net_output(
             std::io::Cursor::new(net_output),
             |bytes, _kind| {
@@ -2251,18 +2255,18 @@ mod tests {
             &video,
             &AtomicBool::new(false),
             (u64::MAX - 8, u64::MAX - 7),
-            || connected.set(connected.get() + 1),
+            |minor, app| connected.borrow_mut().push((minor, app.map(str::to_string))),
             version_tx,
         );
         let progress = *video.progress();
-        ForwardedToWindow { received, arrived, connections: connected.get(), version: version_rx.try_recv().ok(), progress }
+        ForwardedToWindow { received, arrived, connections: connected.into_inner(), version: version_rx.try_recv().ok(), progress }
     }
 
     #[test]
     fn viewer_net_output_reaches_the_window_in_order_and_an_unexplained_end_becomes_connection_lost() {
         let json = |message: &ViewerNetToGuiMessage| encode_local_json_frame(message).unwrap();
         let state = |state| ViewerNetToGuiMessage::State { state };
-        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: false, auto_approved: false, can_lock: false });
+        let connected = state(RemoteViewerLinkState::Connected { minor: 7, app: Some("0.30.0".into()), permission: RemotePermission::View, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: false, auto_approved: false, can_lock: false });
         let header = ViewerNetToGuiMessage::VideoHeader(RemoteVideoStreamHeader { run_id: 1, display_id: 0, width: 1920, height: 1080, fps: 60, rung: 0, boost: false, view: 0, avcc: "AQ==".into(), screen: None });
         let denied = state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::Denied { reason: gpv_remote_core::wire::RemoteDeniedReason::Rejected } });
         let lost = viewer_window_json_message(&state(RemoteViewerLinkState::Disconnected { reason: RemoteViewerDisconnectReason::ConnectionLost })).unwrap();
@@ -2287,7 +2291,8 @@ mod tests {
         let (received, connections, version, progress) = forward_to_recording_window(session_output(Some(&denied)), true);
         assert_eq!(version, Some(Ok(())));
         assert_eq!(received, [forwarded(&state(RemoteViewerLinkState::Connecting)), forwarded(&connected), forwarded(&header), video_message.clone(), forwarded(&denied)]);
-        assert_eq!(connections, 1, "connected 마다 한 번 — 저장된 PC 의 마지막 접속 시각을 남긴다");
+        // connected 마다 한 번, 받은 판 그대로 — 저장된 PC 의 마지막 접속 시각 · 판(업데이트 전 경고의 재료)을 남긴다
+        assert_eq!(connections, [(7, Some("0.30.0".to_string()))]);
         assert_eq!(progress.sent_bytes, received.iter().map(|message| message.len() as u64).sum::<u64>(), "frames_done 의 단위는 창으로 간 Channel 메시지의 전체 길이다");
 
         // 사유 없이 끝났다(뷰어 net 이 죽었다 · 시작하지 못했다) — 창이 "연결 중"에 남지 않게 connectionLost 를 만든다
@@ -2295,13 +2300,13 @@ mod tests {
         assert_eq!(received.len(), 5);
         assert_eq!(received[3..], [video_message.clone(), lost.clone()]);
         let (received, connections, _, _) = forward_to_recording_window(encode_local_version_frame(REMOTE_APP_VERSION).unwrap(), true);
-        assert_eq!((received, connections), (vec![lost], 0));
+        assert_eq!((received, connections), (vec![lost], vec![]));
 
         // 버전이 다르면 아무것도 전하지 않는다 — 그 실패는 connect 커맨드의 오류로 간다
         let mut other_version = encode_local_version_frame("0.0.0-other").unwrap();
         other_version.extend(json(&connected));
         let (received, connections, version, _) = forward_to_recording_window(other_version, true);
-        assert!(received.is_empty() && connections == 0);
+        assert!(received.is_empty() && connections.is_empty());
         assert!(matches!(version, Some(Err(LocalFrameError::VersionMismatch { .. }))), "{version:?}");
         // 첫 프레임 전에 끝났다 — 보내는 쪽을 버리는 것이 신호다
         let (received, _, version, _) = forward_to_recording_window(Vec::new(), true);
@@ -2514,7 +2519,7 @@ mod tests {
             &ViewerVideoBackpressure::default(),
             &AtomicBool::new(false),
             (u64::MAX - 6, u64::MAX - 5),
-            || {},
+            |_, _| {},
             version_tx,
         );
         assert_eq!(kinds[0], (ViewerWindowMessageKind::View(2), viewer_window_json_message(&header).unwrap()));
@@ -2637,7 +2642,7 @@ mod tests {
         let (old_sent, new_sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (session, from_gui) = test_session(u64::MAX - 41, recording_sink("remote-viewer-test-old", true, old_sent.clone(), Arc::default()));
         let state = |phase: RemoteViewerLinkState| viewer_window_json_message(&ViewerNetToGuiMessage::State { state: phase }).unwrap();
-        let connected = state(RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: false, can_lock: false });
+        let connected = state(RemoteViewerLinkState::Connected { minor: 0, app: None, permission: RemotePermission::Control, host_os: RemoteOs::Windows, displays: vec![], notices: vec![], files: true, auto_approved: false, can_lock: false });
         let displays = |n: u32| {
             let displays = (0..n).map(|id| RemoteDisplay { id, width: 1920, height: 1080, primary: id == 0, modes: Vec::new() }).collect();
             viewer_window_json_message(&ViewerNetToGuiMessage::Displays { displays, capture_display_id: None }).unwrap()

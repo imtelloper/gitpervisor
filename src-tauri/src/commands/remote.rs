@@ -26,7 +26,9 @@ use gpv_remote_core::host_control_messages::{
 };
 use gpv_remote_core::local_frame::GuiToViewerNetMessage;
 use gpv_remote_core::logon_revoke_request::LogonRevokeRequest;
-use gpv_remote_core::wire::{retain_injectable_input_events, RemoteInputEvent, RemotePermission, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
+use gpv_remote_core::wire::{
+    remote_peer_app_version, retain_injectable_input_events, RemoteInputEvent, RemotePermission, REMOTE_WIRE_MINOR, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
+};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Listener, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -68,6 +70,42 @@ pub struct RemoteViewerHost {
     pub relay_urls: Vec<String>,
     pub added_at_ms: u64,
     pub last_connected_at_ms: Option<u64>,
+    /// 마지막 접속 때 호스트가 알린 `HelloAck.minor` — 업데이트 전 경고(`select_remote_viewer_hosts_behind`)의 근거. 이 필드 전의 파일 · 접속한 적
+    /// 없는 호스트는 None(판 모름).
+    #[serde(default)]
+    pub peer_minor: Option<u16>,
+    /// 마지막 접속 때 호스트가 알린 앱 판(`remote_peer_app_version` 으로 거른 것) — 문구에만 쓴다. 옛 호스트는 싣지 않는다.
+    #[serde(default)]
+    pub peer_app: Option<String>,
+}
+
+/// 이 PC 를 먼저 올리면 닿지 못할 수 있는 저장된 호스트 — `src/lib/ipc.ts` 의 `RemoteViewerHostBehind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteViewerHostBehind {
+    pub host_id: String,
+    pub name: String,
+    pub peer_app: Option<String>,
+    pub peer_minor: Option<u16>,
+    pub last_connected_at_ms: Option<u64>,
+}
+
+/// 마지막 접속 때 판이 이 PC 보다 낮았거나(minor) 판을 모르는(판을 싣기 전 판과의 접속 · 접속한 적 없음) 저장된 호스트 — 최근에 접속한 것부터, 접속한 적
+/// 없는 것은 끝에. 시간 창은 두지 않는다 — 몇 달에 한 번 붙는 PC 가 바로 원격으로만 닿는 PC 다(remote-desktop-design §8.4).
+fn select_remote_viewer_hosts_behind(hosts: &[RemoteViewerHost], our_minor: u16) -> Vec<RemoteViewerHostBehind> {
+    let mut behind: Vec<RemoteViewerHostBehind> = hosts
+        .iter()
+        .filter(|host| host.peer_minor.is_none_or(|minor| minor < our_minor))
+        .map(|host| RemoteViewerHostBehind {
+            host_id: host.host_id.clone(),
+            name: host.name.clone(),
+            peer_app: host.peer_app.clone(),
+            peer_minor: host.peer_minor,
+            last_connected_at_ms: host.last_connected_at_ms,
+        })
+        .collect();
+    behind.sort_by_key(|host| std::cmp::Reverse(host.last_connected_at_ms));
+    behind
 }
 
 // ── 뷰어 쪽 저장소(내가 접속하는 PC) ─────────────────────────────────────────
@@ -104,7 +142,7 @@ fn upsert_remote_viewer_host(hosts: &mut Vec<RemoteViewerHost>, address: Decoded
         known.relay_urls = address.relay_urls;
         return known.clone();
     }
-    let added = RemoteViewerHost { host_id, name: name.to_string(), relay_urls: address.relay_urls, added_at_ms: now_ms, last_connected_at_ms: None };
+    let added = RemoteViewerHost { host_id, name: name.to_string(), relay_urls: address.relay_urls, added_at_ms: now_ms, last_connected_at_ms: None, peer_minor: None, peer_app: None };
     hosts.push(added.clone());
     added
 }
@@ -148,18 +186,26 @@ pub(crate) fn saved_remote_viewer_host_address(host: &RemoteViewerHost) -> Resul
     encode_host_address(&DecodedHostAddress { endpoint_id, relay_urls: host.relay_urls.clone() }).map_err(unusable)
 }
 
-/// 접속이 성사됐다(뷰어 net 의 `connected`) — 목록의 "마지막 접속"을 남긴다. 실패해도 접속은 그대로 간다.
-pub(crate) fn mark_remote_viewer_host_connected(app: &AppHandle, host_id: &str) {
+/// 접속이 성사됐다(뷰어 net 의 `connected`) — 목록의 "마지막 접속"과 그때 호스트의 판(`HelloAck.minor` · 앱 판)을 남긴다. 실패해도 접속은
+/// 그대로 간다.
+pub(crate) fn mark_remote_viewer_host_connected(app: &AppHandle, host_id: &str, host_minor: u16, host_app: Option<&str>) {
     let _guard = REMOTE_VIEWER_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut hosts = load_remote_viewer_hosts(app);
     // 접속해 있는 사이에 목록에서 지웠다 — 남길 항목이 없다
     let Some(host) = hosts.iter_mut().find(|host| host.host_id == host_id) else {
         return;
     };
-    host.last_connected_at_ms = Some(remote_now_ms());
+    record_remote_viewer_host_connection(host, remote_now_ms(), host_minor, host_app);
     if let Err(e) = save_remote_viewer_hosts(app, &hosts) {
         log::warn!("[remote-viewer] could not record the connection time of …{}: {e}", remote_id_tail(host_id));
     }
+}
+
+/// 판은 지난 값과 합치지 않고 이번 접속 것으로 덮는다 — 새 판이던 호스트를 옛 판으로 되돌렸으면 경고에 다시 들어가야 한다.
+fn record_remote_viewer_host_connection(host: &mut RemoteViewerHost, now_ms: u64, host_minor: u16, host_app: Option<&str>) {
+    host.last_connected_at_ms = Some(now_ms);
+    host.peer_minor = Some(host_minor);
+    host.peer_app = remote_peer_app_version(host_app);
 }
 
 fn run_remote_viewer_id_tool(app: &AppHandle) -> Result<String, IpcError> {
@@ -207,6 +253,12 @@ pub fn remote_viewer_identity(app: AppHandle) -> Result<String, IpcError> {
 #[tauri::command(async)]
 pub fn remote_viewer_hosts(app: AppHandle) -> Result<Vec<RemoteViewerHost>, IpcError> {
     Ok(load_remote_viewer_hosts(&app))
+}
+
+/// 업데이트 전 경고(설정 › 업데이트)가 묻는다 — 조회만 한다.
+#[tauri::command(async)]
+pub fn remote_viewer_hosts_behind(app: AppHandle) -> Result<Vec<RemoteViewerHostBehind>, IpcError> {
+    Ok(select_remote_viewer_hosts_behind(&load_remote_viewer_hosts(&app), REMOTE_WIRE_MINOR))
 }
 
 #[tauri::command(async)]
@@ -949,10 +1001,71 @@ mod tests {
     // 아래 JSON 은 `src/lib/ipc.ts` 의 `RemoteViewerHost` 다 — 필드를 바꾸면 TS 타입도 같은 커밋에서 바꾼다.
     #[test]
     fn viewer_host_keeps_the_json_shape_of_the_ipc_ts_type() {
-        let host = RemoteViewerHost { host_id: "AAAA".into(), name: "office".into(), relay_urls: vec!["https://relay.example.com".into()], added_at_ms: 1_700_000_000_000, last_connected_at_ms: None };
-        let json = r#"{"hostId":"AAAA","name":"office","relayUrls":["https://relay.example.com"],"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#;
+        let host = RemoteViewerHost { host_id: "AAAA".into(), name: "office".into(), relay_urls: vec!["https://relay.example.com".into()], added_at_ms: 1_700_000_000_000, last_connected_at_ms: None, peer_minor: None, peer_app: None };
+        // peerMinor · peerApp 전의 remote-hosts.json 줄은 둘 다 None(판 모름)으로 읽힌다
+        let before_peer_version = r#"{"hostId":"AAAA","name":"office","relayUrls":["https://relay.example.com"],"addedAtMs":1700000000000,"lastConnectedAtMs":null}"#;
+        assert_eq!(serde_json::from_str::<RemoteViewerHost>(before_peer_version).unwrap(), host);
+        let json = r#"{"hostId":"AAAA","name":"office","relayUrls":["https://relay.example.com"],"addedAtMs":1700000000000,"lastConnectedAtMs":null,"peerMinor":null,"peerApp":null}"#;
         assert_eq!(serde_json::to_string(&host).unwrap(), json);
-        assert_eq!(serde_json::from_str::<RemoteViewerHost>(json).unwrap(), host);
+        let connected = RemoteViewerHost { last_connected_at_ms: Some(5), peer_minor: Some(1), peer_app: Some("0.30.0".into()), ..host };
+        let json = serde_json::to_string(&connected).unwrap();
+        assert!(json.ends_with(r#""lastConnectedAtMs":5,"peerMinor":1,"peerApp":"0.30.0"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<RemoteViewerHost>(&json).unwrap(), connected);
+        let behind = RemoteViewerHostBehind { host_id: "AAAA".into(), name: "office".into(), peer_app: None, peer_minor: Some(0), last_connected_at_ms: Some(5) };
+        assert_eq!(serde_json::to_string(&behind).unwrap(), r#"{"hostId":"AAAA","name":"office","peerApp":null,"peerMinor":0,"lastConnectedAtMs":5}"#);
+    }
+
+    /// 업데이트 전 경고에 넣을 호스트 — 판이 이 PC 보다 낮았거나 모르는 것만(접속한 적 없는 것도 판 모름), 최근에 접속한 것부터.
+    #[test]
+    fn remote_viewer_hosts_behind_are_older_or_unknown_most_recent_first() {
+        let host = |name: &str, last_connected_at_ms: Option<u64>, peer_minor: Option<u16>| RemoteViewerHost {
+            host_id: name.to_string(),
+            name: name.to_string(),
+            relay_urls: Vec::new(),
+            added_at_ms: 1,
+            last_connected_at_ms,
+            peer_minor,
+            peer_app: peer_minor.map(|minor| format!("0.{minor}.0")),
+        };
+        let hosts = [
+            host("never", None, None),
+            host("old-r0", Some(10), None),
+            host("v029", Some(30), Some(0)),
+            host("same", Some(40), Some(1)),
+            host("newer", Some(50), Some(2)),
+            host("v029-recent", Some(60), Some(0)),
+        ];
+        let names = |our_minor| select_remote_viewer_hosts_behind(&hosts, our_minor).into_iter().map(|host| host.name).collect::<Vec<_>>();
+        assert_eq!(names(1), ["v029-recent", "v029", "old-r0", "never"]);
+        assert_eq!(names(2), ["v029-recent", "same", "v029", "old-r0", "never"]);
+        assert_eq!(names(0), ["old-r0", "never"]);
+        let first = &select_remote_viewer_hosts_behind(&hosts, 1)[0];
+        assert_eq!((first.peer_minor, first.peer_app.as_deref(), first.last_connected_at_ms), (Some(0), Some("0.0.0"), Some(60)));
+        assert!(select_remote_viewer_hosts_behind(&[], 1).is_empty());
+    }
+
+    /// 접속할 때마다 그 접속의 판으로 덮는다 — 경고 목록(`select_remote_viewer_hosts_behind`)의 재료다.
+    #[test]
+    fn a_connection_records_the_hosts_own_minor_and_app_and_overwrites_the_last_one() {
+        let mut host = RemoteViewerHost {
+            host_id: "AAAA".into(),
+            name: "office".into(),
+            relay_urls: Vec::new(),
+            added_at_ms: 1,
+            last_connected_at_ms: None,
+            peer_minor: None,
+            peer_app: None,
+        };
+        record_remote_viewer_host_connection(&mut host, 10, 1, Some("0.30.0"));
+        assert_eq!((host.last_connected_at_ms, host.peer_minor, host.peer_app.as_deref()), (Some(10), Some(1), Some("0.30.0")));
+        assert!(select_remote_viewer_hosts_behind(std::slice::from_ref(&host), 1).is_empty());
+        // 같은 호스트가 옛 판(앱 판을 싣지 않는 v0.29.0 이하)으로 돌아왔다 — 새 판 기록이 남지 않는다
+        record_remote_viewer_host_connection(&mut host, 20, 0, None);
+        assert_eq!((host.last_connected_at_ms, host.peer_minor, host.peer_app.as_deref()), (Some(20), Some(0), None));
+        assert_eq!(select_remote_viewer_hosts_behind(std::slice::from_ref(&host), 1).len(), 1);
+        // 판 글자가 아닌 앱 판은 남기지 않는다
+        record_remote_viewer_host_connection(&mut host, 30, 1, Some("0.30.0\r\n<b>"));
+        assert_eq!((host.peer_minor, host.peer_app), (Some(1), None));
     }
 
     #[test]
@@ -963,6 +1076,8 @@ mod tests {
             relay_urls: relay_urls.iter().map(|url| url.to_string()).collect(),
             added_at_ms: 1,
             last_connected_at_ms: None,
+            peer_minor: None,
+            peer_app: None,
         };
         let host_id = encode_endpoint_id(&[9; ENDPOINT_ID_BYTES]);
         let address = saved_remote_viewer_host_address(&saved(&host_id, &["https://relay.example.com"])).unwrap();

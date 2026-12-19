@@ -392,7 +392,11 @@ pub enum RemoteViewerLinkState {
     AwaitingApproval,
     /// `HelloAck` 의 내용 그대로. `files` = 이 세션에서 파일 창을 쓸 수 있다(`HelloAck.files`) — 이 필드 전의 뷰어 net 은 싣지 않는다.
     Connected {
+        /// 호스트의 `HelloAck.minor`(v0.29.0 이하 호스트는 0).
         minor: u16,
+        /// 호스트의 앱 판(`HelloAck.app` 을 `remote_peer_app_version` 으로 거른 것) — 옛 호스트는 없다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
         permission: RemotePermission,
         host_os: RemoteOs,
         displays: Vec<RemoteDisplay>,
@@ -732,7 +736,7 @@ mod tests {
         assert_eq!(decode_local_json_body::<ViewerNetToGuiMessage>(&encode_local_json_frame(&to_gui).unwrap()[5..]), Ok(to_gui));
         let exited = AgentToNetMessage::CaptureExited { code: None };
         assert_eq!(decode_local_json_body::<AgentToNetMessage>(&encode_local_json_frame(&exited).unwrap()[5..]), Ok(exited));
-        let connected = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor: 0, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: true, auto_approved: true, can_lock: true } };
+        let connected = ViewerNetToGuiMessage::State { state: RemoteViewerLinkState::Connected { minor: 0, app: None, permission: RemotePermission::Control, host_os: RemoteOs::Linux, displays: vec![], notices: vec![], files: true, auto_approved: true, can_lock: true } };
         let json = String::from_utf8(encode_local_json_frame(&connected).unwrap()[5..].to_vec()).unwrap();
         assert_eq!(json, r#"{"type":"State","state":{"phase":"connected","minor":0,"permission":"control","hostOs":"linux","displays":[],"notices":[],"files":true,"autoApproved":true,"canLock":true}}"#);
         // 파일 · 바로 접속 필드 전의 뷰어 net

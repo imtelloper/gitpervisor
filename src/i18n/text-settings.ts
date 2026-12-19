@@ -217,6 +217,17 @@ const ko = {
     remoteUacConfirmMessage:
       "관리자 권한 창이 뜹니다. 그 창은 원격으로 누를 수 없습니다 — 이 PC 앞에 누를 사람이 없으면 취소하세요.",
     remoteUacConfirmLabel: "업데이트 계속",
+    // 업데이트 전 경고(DOCS/remote-desktop-design.md §8.4) — 판이 이 PC 보다 낮았거나 모르는 저장된 원격 PC 가 있을 때
+    hostsBehindTitle: "원격 PC를 먼저 업데이트하세요",
+    hostsBehindMessage:
+      "마지막으로 접속했을 때 이 PC보다 옛 판이었거나 판을 모르는 원격 PC가 있습니다(아래). 이 PC를 먼저 올리면 화면 형식이 바뀌는 판에서는 그 PC에 접속하지 못할 수 있습니다 — 원격으로만 닿는 PC라면 먼저 그 PC에 접속해 업데이트하세요. 이 업데이트가 화면 형식을 바꾸지 않으면 그대로 진행해도 됩니다.",
+    hostsBehindLabel: "그래도 이 PC 업데이트",
+    // version = 원격 PC 의 앱 판 · 앱 판을 알리지 않는 옛 판(minor 0)이면 hostsBehindVersionOld · 접속 기록이 없으면 hostsBehindVersionUnknown
+    hostsBehindItem: (name: string, version: string, lastConnected: string | null) =>
+      `${name} (${version} · ${lastConnected ?? "접속한 적 없음"})`,
+    hostsBehindVersionOld: "v0.29.x 이하",
+    hostsBehindVersionUnknown: "판 모름",
+    hostsBehindMore: (count: number) => `외 ${count}대`,
     autoCheck: "시작할 때 자동으로 새 버전 확인",
     checking: "확인 중…",
     checkNow: "지금 확인",
@@ -752,6 +763,14 @@ export const settingsText = defineText(ko, {
       remoteUacConfirmMessage:
         "An administrator permission prompt will appear. It can't be clicked remotely — cancel if no one is at this PC to approve it.",
       remoteUacConfirmLabel: "Continue update",
+      hostsBehindTitle: "Update the remote PCs first",
+      hostsBehindMessage:
+        "These remote PCs were older than this PC when you last connected, or their version is unknown (below). If you update this PC first, a version that changes the screen format may not be able to reach them — if you can only reach a PC remotely, connect and update it first. If this update does not change the screen format, you can go ahead.",
+      hostsBehindLabel: "Update this PC anyway",
+      hostsBehindItem: (name, version, lastConnected) => `${name} (${version} · ${lastConnected ?? "never connected"})`,
+      hostsBehindVersionOld: "v0.29.x or older",
+      hostsBehindVersionUnknown: "version unknown",
+      hostsBehindMore: (count) => `and ${count} more`,
       autoCheck: "Check for new versions at startup",
       checking: "Checking…",
       checkNow: "Check now",

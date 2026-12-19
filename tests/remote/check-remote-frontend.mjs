@@ -652,6 +652,13 @@ console.log("뷰어 창 — 입력이 닿지 않는 상태의 알림");
   );
   check("접속할 때 실려 온 알림에도 같은 규칙이 걸린다", kinds(fromHelloAck) === "noDisplay", kinds(fromHelloAck));
 
+  // 옛 판 원격 PC(뷰어 net 이 HelloAck 를 보고 붙인 판 알림) — 접속은 그대로고 줄로만 뜨며, 영상이 와도 남고 닫으면 내려간다
+  let outdated = session.applyRemoteViewerLinkMessage(session.REMOTE_VIEWER_SESSION_START, connected([{ kind: "hostOutdated" }, { kind: "locked" }]));
+  check("옛 판 원격 PC 알림이 접속과 함께 뜬다", outdated.link.phase === "connected" && kinds(outdated) === "hostOutdated,locked", kinds(outdated));
+  outdated = session.applyRemoteViewerLinkMessage(outdated, { type: "VideoHeader", displayId: 0, rung: 0, fps: 30 });
+  check("옛 판 알림은 영상이 와도 남는다", kinds(outdated).startsWith("hostOutdated"), kinds(outdated));
+  check("닫으면 옛 판 알림이 내려간다", kinds(session.dismissRemoteHostNotice(outdated, "hostOutdated")) === "locked");
+
   // Linux Wayland 호스트: 동의 창을 누르기 전에는 화면이 없고(알림), 누른 뒤에야 영상이 온다
   let waiting = session.applyRemoteViewerLinkMessage(
     session.REMOTE_VIEWER_SESSION_START,
@@ -948,7 +955,7 @@ console.log("뷰어 창 — 바로 접속 기기 자동 재접속");
   for (const reason of ["hostStopped", "peerRemoved", "hostDisabled", "hostShutdown", "idle", "preempted", "viewerLeft", "captureFailed", "bannerLost", "unknown"]) {
     check(`의도한 종료 bye:${reason} 는 멈춘다`, plan({ kind: "bye", reason }, 1, 1_000).kind === "stop");
   }
-  for (const reason of ["rejected", "timeout", "noUi", "unknown"]) {
+  for (const reason of ["rejected", "timeout", "noUi", "peerOutdated", "unknown"]) {
     check(`거절 denied:${reason} 는 멈춘다(재시도 중이어도)`, plan({ kind: "denied", reason }, 2, 3_000).kind === "stop");
   }
   for (const kind of ["stopped", "unknownToHost", "relayRefused", "protocolViolation", "decoderFailed", "pinUnsupported"]) {

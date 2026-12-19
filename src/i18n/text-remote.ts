@@ -305,6 +305,8 @@ function koViewerDeniedReason(reason: RemoteDeniedReason): string {
       return "원격 PC에서 제때 승인하지 않아 접속이 거절됐습니다.";
     case "noUi":
       return "원격 PC에 승인 창을 띄울 수 없습니다 — 원격 PC에서 앱이 켜져 있어야 합니다.";
+    case "peerOutdated":
+      return "이 PC의 Gitpervisor가 원격 PC보다 옛 판이라 접속할 수 없습니다 — 이 PC를 업데이트하세요.";
     case "unknown":
       return "원격 PC가 접속을 거절했습니다(이 버전이 모르는 사유).";
     default: {
@@ -324,6 +326,8 @@ function enViewerDeniedReason(reason: RemoteDeniedReason): string {
       return "The remote PC did not approve in time, so the connection was rejected.";
     case "noUi":
       return "The remote PC cannot show the approval dialog — the app must be running on the remote PC.";
+    case "peerOutdated":
+      return "Gitpervisor on this PC is older than the remote PC's, so they cannot connect — update this PC.";
     case "unknown":
       return "The remote PC rejected the connection (for a reason this version does not know).";
     default: {
@@ -471,7 +475,7 @@ function enViewerEndReason(reason: RemoteViewerEndReason): string {
   }
 }
 
-// `detail` 은 원격 PC 가 준 글자다 — 뜻이 정해진 두 종류(인코더 이름 · 실패 횟수)에서만 보이고 나머지에서는 버린다.
+// `detail` 은 원격 PC 가 준 글자다 — 뜻이 정해진 종류(인코더 이름 · 실패 횟수 · 앱 판)에서만 보이고 나머지에서는 버린다. 앱 판은 Rust 가 판 글자만 남긴 것이다.
 function koHostNotice(notice: RemoteHostNotice): string {
   switch (notice.kind) {
     case "elevatedWindow":
@@ -514,6 +518,11 @@ function koHostNotice(notice: RemoteHostNotice): string {
       return "원격 PC의 로그온 화면입니다 — 로그온한 사용자가 없습니다. 로그온하면 잠시 끊겼다가 다시 이어집니다.";
     case "handingOver":
       return "원격 PC가 사용자 데스크톱으로 넘겨받는 중입니다 — 그동안 화면이 멈추고 입력이 전달되지 않습니다.";
+    case "hostOutdated":
+      // detail 이 없으면 앱 판을 알리지 않는 판(v0.29.0 이하)이다
+      return `원격 PC의 Gitpervisor(${notice.detail ? `v${notice.detail}` : "v0.29.x 이하"})가 이 PC보다 옛 판입니다. 앞으로 나올 판에서는 이 PC로 그 PC에 접속하지 못할 수 있습니다 — 지금 원격 화면에서 그 PC의 설정 › 업데이트 › [지금 업데이트하고 재시작]을 누르세요.`;
+    case "viewerOutdated":
+      return `이 PC의 Gitpervisor가 원격 PC${notice.detail ? `(v${notice.detail})` : ""}보다 옛 판입니다 — 이 PC를 업데이트하세요. 그때까지 새 기능 일부가 보이지 않습니다.`;
     case "unknown":
       return "원격 PC가 이 버전이 모르는 알림을 보냈습니다.";
     default: {
@@ -563,6 +572,10 @@ function enHostNotice(notice: RemoteHostNotice): string {
       return "This is the remote PC's sign-in screen — no one is signed in. After signing in, the connection drops briefly and then resumes.";
     case "handingOver":
       return "The remote PC is handing over to the user's desktop — the screen is paused and input is not delivered meanwhile.";
+    case "hostOutdated":
+      return `Gitpervisor on the remote PC (${notice.detail ? `v${notice.detail}` : "v0.29.x or older"}) is older than this PC's. A future version may no longer be able to connect to it from here — update it now: on the remote screen, open Settings › Updates › [Update now and restart].`;
+    case "viewerOutdated":
+      return `Gitpervisor on this PC is older than the remote PC's${notice.detail ? ` (v${notice.detail})` : ""} — update this PC. Some new features are unavailable until then.`;
     case "unknown":
       return "The remote PC sent a notice this version does not know.";
     default: {

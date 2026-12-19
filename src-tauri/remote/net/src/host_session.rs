@@ -15,7 +15,7 @@ use gpv_remote_core::quality_ladder::{QualityAckSample, QualityLadder, QualityLa
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
     encode_control_frame, encode_video_frame_len, encode_video_frame_meta, remote_extra_view_is_valid, HostToViewerMessage, RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice,
-    RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteScreenStreamConfig, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, HELLO_TIMEOUT_MS, REMOTE_EXTRA_VIEWS_MAX, REMOTE_WIRE_MINOR,
+    RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteScreenStreamConfig, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, remote_peer_app_version, HELLO_TIMEOUT_MS, REMOTE_EXTRA_VIEWS_MAX, REMOTE_WIRE_MINOR,
     SCREEN_STREAM_HEADER_MAX_BYTES, VIDEO_HEIGHT_HARD_MAX, VIDEO_WIDTH_HARD_MAX,
 };
 use gpv_screen_codec::{screen_stream_size, SCREEN_CODEC_NAME};
@@ -87,7 +87,6 @@ fn host_viewer_screen_codecs(screen_codecs: &[String], screen_codec_views: bool)
 /// 뷰어의 `Hello` 에서 세션까지 가져가는 것.
 #[derive(Clone, Copy)]
 struct HostViewerHello {
-    minor: u16,
     capture_box: (u32, u32),
     want_files: bool,
     /// `Hello.hide_video_cursor`(§10-P) — 제어 권한이 났을 때만 따른다(`host_session_draws_video_cursor`).
@@ -189,14 +188,14 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     };
     let hello = tokio::time::timeout(hello_wait, read_control_message::<_, ViewerToHostMessage>(&mut control_rx)).await;
-    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, want, max_width, max_height, want_files, hide_video_cursor, screen_codecs, video_mode, screen_codec_views }))) = hello else {
+    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, app, want, max_width, max_height, want_files, hide_video_cursor, screen_codecs, video_mode, screen_codec_views }))) = hello else {
         close_connection_now(&conn);
         return;
     };
     let (screen_codec, screen_codec_on_views) = host_viewer_screen_codecs(&screen_codecs, screen_codec_views);
     conn_log.stage(
         "hello",
-        &format!("want={} files={want_files} hideVideoCursor={hide_video_cursor} screenCodec={screen_codec} screenCodecViews={screen_codec_on_views} videoMode={video_mode} minor={minor}", conn_log_value(&want)),
+        &format!("want={} files={want_files} hideVideoCursor={hide_video_cursor} screenCodec={screen_codec} screenCodecViews={screen_codec_on_views} videoMode={video_mode} minor={minor} app={}", conn_log_value(&want), remote_peer_app_version(app.as_deref()).as_deref().unwrap_or("-")),
     );
     // 제어가 영상에 밀리지 않게 한다(§8.1)
     if let Err(e) = control_tx.set_priority(1) {
@@ -209,7 +208,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
-    let viewer_hello = HostViewerHello { minor, capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, screen_codec, screen_codec_views: screen_codec_on_views, video_mode, conn_log };
+    let viewer_hello = HostViewerHello { capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, screen_codec, screen_codec_views: screen_codec_on_views, video_mode, conn_log };
     let (reason, path, locked, denied) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
     // 거절한 접속(이미 세션이 있음 등)은 거절 사유를 적는다 — 끝 사유(hostStopped)를 적으면 뷰어가 받은 `denied busy` 와 어긋나 보였다(0.95.7 VM 실기)
     let ended = denied.map_or_else(|| format!("reason={}", conn_log_value(&reason)), |denied| format!("denied={}", conn_log_value(&denied)));
@@ -1142,7 +1141,7 @@ async fn run_host_session(
         // 잠그기는 제어 세션만(§8-K) — 보기 전용 뷰어에는 버튼을 그리게 하지 않는다. 보내 와도 route_viewer_message 가 버린다
         let can_lock = agent_can_lock && permission == RemotePermission::Control;
         let hello_ack_detail = format!("displays={} notices={} files={files} auto={auto_approved} lock={can_lock}", displays.len(), notices.len());
-        let hello_ack = HostToViewerMessage::HelloAck { minor: viewer.minor.min(REMOTE_WIRE_MINOR), permission, host_os: RemoteOs::current(), displays, notices, files, auto_approved, can_lock };
+        let hello_ack = HostToViewerMessage::HelloAck { minor: REMOTE_WIRE_MINOR, app: Some(ctx.app_version.clone()), permission, host_os: RemoteOs::current(), displays, notices, files, auto_approved, can_lock };
         if write_control_message(&mut control_tx, &hello_ack).await.is_err() {
             break 'session RemoteSessionEndReason::ConnectionLost;
         }

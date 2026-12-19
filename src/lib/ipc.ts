@@ -3794,6 +3794,8 @@ export const ipc = {
   // 뷰어 쪽(내가 접속하는 PC) — 전부 로컬 조회·저장이고 네트워크를 타지 않는다.
   remoteViewerIdentity: () => call<string>("remote_viewer_identity"),
   remoteViewerHosts: () => call<RemoteViewerHost[]>("remote_viewer_hosts"),
+  // 업데이트 전 경고(설정 › 업데이트)가 묻는다 — 판이 이 PC 보다 낮았거나 모르는 저장된 원격 PC, 최근 접속 순.
+  remoteViewerHostsBehind: () => call<RemoteViewerHostBehind[]>("remote_viewer_hosts_behind"),
   // 같은 호스트가 이미 저장돼 있으면 이름·릴레이를 덮어쓰고 그 항목을 돌려준다(오류 아님).
   remoteViewerAddHost: (address: string, name: string) =>
     callMutating<RemoteViewerHost>("remote_viewer_add_host", { address, name }),
@@ -4320,6 +4322,19 @@ export interface RemoteViewerHost {
   relayUrls: string[];
   addedAtMs: number;
   lastConnectedAtMs: number | null;
+  /** 마지막 접속 때 원격 PC 가 알린 와이어 minor — 접속한 적 없거나 그 전 기록이면 null(판 모름). */
+  peerMinor: number | null;
+  /** 마지막 접속 때 원격 PC 의 앱 판(판 글자만) — 옛 판 원격 PC 는 null. */
+  peerApp: string | null;
+}
+
+/** 이 PC 를 먼저 올리면 닿지 못할 수 있는 저장된 원격 PC — 판이 이 PC 보다 낮았거나 모른다(`remote_viewer_hosts_behind`). */
+export interface RemoteViewerHostBehind {
+  hostId: string;
+  name: string;
+  peerApp: string | null;
+  peerMinor: number | null;
+  lastConnectedAtMs: number | null;
 }
 
 /** 이 PC 에 지금 들어와 있는 수신 세션(동시에 하나). */
@@ -4448,7 +4463,8 @@ export type RemoteSessionEndReason =
 
 export type RemoteOs = "windows" | "macos" | "linux";
 
-export type RemoteDeniedReason = "busy" | "rejected" | "timeout" | "noUi" | "unknown";
+/** `peerOutdated` = 원격 PC 가 이 PC 에 보낼 수 있는 화면 형식이 없다 — 이 PC 를 올려야 한다. */
+export type RemoteDeniedReason = "busy" | "rejected" | "timeout" | "noUi" | "peerOutdated" | "unknown";
 
 /** 제어가 안 닿거나 품질이 내려간 호스트 상태(§7.5). */
 export type RemoteHostNoticeKind =
@@ -4476,6 +4492,10 @@ export type RemoteHostNoticeKind =
   | "logonScreen"
   /** 로그온이 끝나 사용자 데스크톱으로 넘어가는 중 — 그동안 화면이 멈추고 입력이 전달되지 않는다(remote-logon-screen §4.2). */
   | "handingOver"
+  /** 원격 PC 의 판(와이어 minor)이 이 PC 보다 낮다 — 그 PC 를 먼저 올리라는 알림. 뷰어 net 이 붙인다. `detail` = 원격 PC 앱 판(옛 판은 없다). */
+  | "hostOutdated"
+  /** 원격 PC 의 판이 이 PC 보다 높다 — 이 PC 를 올리라는 알림. `detail` 은 위와 같다. */
+  | "viewerOutdated"
   | "unknown";
 
 export interface RemoteHostNotice {
@@ -4553,7 +4573,10 @@ export type RemoteViewerLinkState =
   | { phase: "awaitingApproval" }
   | {
       phase: "connected";
+      /** 원격 PC 의 `HelloAck.minor`(v0.29.0 이하는 0). 기능을 켤지 정할 때는 이 PC 의 minor 와의 작은 값을 쓴다. */
       minor: number;
+      /** 원격 PC 의 앱 판(판 글자만) — 옛 판 원격 PC 는 없다. */
+      app?: string;
       permission: RemotePermission;
       hostOs: RemoteOs;
       displays: RemoteDisplay[];
