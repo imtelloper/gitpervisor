@@ -182,6 +182,7 @@ FIGCRAFT_DEFAULT_SERVER=                         (정의돼 있되 빈 값)
 FIGCRAFT_BUILD_SHA=8484515ecdaaeb1da86e4a452cad52b4d9bd5857
 FIGCRAFT_BUILD_DATE=2026-12-16                   (업스트림 커밋 날짜)
 Windows: FIGCRAFT_REQUIRE_WINRES=1, CARGO_TARGET_<트리플>_RUSTFLAGS=-C target-feature=+crt-static
+Linux · macOS: CARGO_PROFILE_RELEASE_STRIP=symbols   (심볼 표를 뺀다 — Windows 는 PDB 로 따로 나간다)
 지운다: FIGCRAFT_EMBED_CJK, FIGCRAFT_WEB_FONTS, CRAFT_FONTS_REQUIRED, FIGCRAFT_EMBED_SCRIPTS
 ```
 

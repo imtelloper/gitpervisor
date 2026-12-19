@@ -158,6 +158,10 @@ function buildEnv(work, src, triple) {
     // C 런타임을 exe 에 정적으로 묶는다 — 기본 빌드는 Windows 에 없는 VCRUNTIME140.dll 을 요구한다(stage-remote-bins.mjs 와
     // 같은 이유). RUSTFLAGS 가 있으면 이것을 덮으므로 아래 assertNoVcRuntimeImport 가 따로 잡는다.
     env[`CARGO_TARGET_${triple.toUpperCase().replace(/-/g, "_")}_RUSTFLAGS`] = "-C target-feature=+crt-static";
+  } else {
+    // 심볼 표를 뺀다 — v0.29.0 의 Linux 실행 파일 157MB 중 35MB, macOS 는 아키텍처마다 27MB 가 심볼 표였다. 잃는 것은 패닉
+    // 백트레이스의 함수 이름뿐이고 Figvisor 는 백트레이스를 쓰지 않는다. Windows 는 심볼이 PDB 로 따로 나가므로 그대로 둔다.
+    env.CARGO_PROFILE_RELEASE_STRIP = "symbols";
   }
   return env;
 }
