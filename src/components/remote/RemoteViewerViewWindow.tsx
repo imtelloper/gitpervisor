@@ -3,6 +3,7 @@
 // 접속이 끝나면 스스로 닫는다 — 승인 · 끊기 · 다시 접속은 주 창의 몫이다.
 import { useEffect, useRef, useState } from "react";
 
+import type { Messages } from "../../i18n/messages";
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, ipc, type RemoteOs, type RemotePermission, type RemoteViewerBootstrap } from "../../lib/ipc";
 import { attachRemoteInputCapture } from "../../lib/remote-input-capture";
@@ -10,7 +11,34 @@ import { parseRemoteViewerLinkMessage, planRemoteVideoRecovery, RemoteVideoCanva
 import { WindowControls } from "../WindowControls";
 import { closeRemoteViewerWindow, warnRemoteViewerHotPathFailure } from "./remote-viewer-commands";
 
-type RemoteViewWindowPhase = { kind: "waiting" } | { kind: "showing" } | { kind: "ended" } | { kind: "failed"; error: string };
+// "silent" = 기다린 지 오래인데 영상 머리도 ViewEnded 도 없다. v0.28.0 이하 호스트는 OpenView 를 모르는 메시지로 조용히 버리고,
+// HelloAck 에 보조 화면 능력 표시가 없어 미리 알 수 없다. 표시만 바꾸고 수신은 그대로라 늦게라도 영상이 오면 "showing" 이 된다.
+type RemoteViewWindowPhase =
+  | { kind: "waiting" }
+  | { kind: "silent" }
+  | { kind: "showing" }
+  | { kind: "ended" }
+  | { kind: "failed"; error: string };
+
+// 주 창의 축소 화면 대기(REMOTE_DISPLAY_THUMBNAILS_WAIT_MS 12초)보다 조금 길게 — 새 캡쳐 실행은 축소 화면보다 첫 키프레임이 늦다
+const REMOTE_VIEW_WINDOW_SILENT_AFTER_MS = 15_000;
+
+function remoteViewWindowNotice(phase: Exclude<RemoteViewWindowPhase, { kind: "showing" }>, t: Messages["remote"]["viewer"]): string {
+  switch (phase.kind) {
+    case "waiting":
+      return t.viewWindowWaiting;
+    case "silent":
+      return t.viewWindowSilent;
+    case "ended":
+      return t.viewWindowEnded;
+    case "failed":
+      return t.viewWindowAttachFailed(phase.error);
+    default: {
+      const unreachable: never = phase;
+      return unreachable;
+    }
+  }
+}
 
 export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerBootstrap }) {
   const t = useMessages().remote.viewer;
@@ -122,6 +150,15 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
     // t 는 언어가 바뀔 때만 바뀐다 — 이 창은 부트스트랩 때 한 번 정한다
   }, [attempt, bootstrap.maxWidth, bootstrap.maxHeight]);
 
+  const waiting = phase.kind === "waiting";
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setTimeout(() => {
+      setPhase((current) => (current.kind === "waiting" ? { kind: "silent" } : current));
+    }, REMOTE_VIEW_WINDOW_SILENT_AFTER_MS);
+    return () => window.clearTimeout(timer);
+  }, [waiting, attempt]);
+
   // 입력은 제어 세션이고 화면이 살아 있을 때만 — 주 창의 수집과 같은 규칙이다. 좌표는 Rust 가 이 화면 기준(ViewInput)으로 보낸다.
   const showing = phase.kind === "showing";
   useEffect(() => {
@@ -157,11 +194,7 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
         {phase.kind !== "showing" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center text-[12px]">
             <span className={`max-w-md rounded bg-black/70 px-3 py-1.5 text-white ${phase.kind === "failed" ? "text-danger" : ""}`}>
-              {phase.kind === "waiting"
-                ? t.viewWindowWaiting
-                : phase.kind === "ended"
-                  ? t.viewWindowEnded
-                  : t.viewWindowAttachFailed(phase.error)}
+              {remoteViewWindowNotice(phase, t)}
             </span>
             {phase.kind !== "waiting" && (
               <div className="flex gap-2">

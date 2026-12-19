@@ -903,6 +903,8 @@ const ko = {
     displayCardNewWindowTitle: "이 모니터를 새 창에서 같이 봅니다",
     viewWindowTitle: (hostName: string, displayNumber: number) => `${hostName} · 모니터 ${displayNumber}`,
     viewWindowWaiting: "원격 PC 의 화면을 기다리는 중…",
+    viewWindowSilent:
+      "원격 PC 에서 화면이 오지 않습니다 — 원격 PC 의 Gitpervisor 가 이 기능이 생기기 전의 판이면 다른 모니터를 새 창으로 볼 수 없습니다. 원격 PC 를 업데이트해 주세요.",
     viewWindowEnded: "이 모니터 창은 끝났습니다 — 원격 PC 가 이 모니터를 더 보내지 않습니다(주 화면이 이 모니터를 골랐거나, 모니터 구성이 바뀌었거나, 원격 PC가 이 모니터를 보낼 수 없습니다 — 주 창의 알림을 보세요).",
     viewWindowReopen: "다시 보기",
     viewWindowAttachFailed: (error: string) => `이 모니터 창을 열지 못했습니다: ${error}`,
@@ -1267,6 +1269,8 @@ export const remoteText = defineText(ko, {
       displayCardNewWindowTitle: "Also view this monitor in a new window",
       viewWindowTitle: (hostName, displayNumber) => `${hostName} · display ${displayNumber}`,
       viewWindowWaiting: "Waiting for the remote PC's screen…",
+      viewWindowSilent:
+        "The remote PC is not sending this screen — if Gitpervisor on the remote PC is a version from before this feature, it cannot show other monitors in a new window. Please update the remote PC.",
       viewWindowEnded: "This display window has ended — the remote PC no longer sends this monitor (the main view chose it, the monitors changed, or the remote PC cannot send it — see the notice in the main window).",
       viewWindowReopen: "View again",
       viewWindowAttachFailed: (error) => `Could not open this display window: ${error}`,
