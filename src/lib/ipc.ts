@@ -4,6 +4,8 @@ import { Channel, invoke, type InvokeArgs, type InvokeOptions } from "@tauri-app
 import { currentLocale } from "../i18n/locale-state";
 import { messagesFor } from "../i18n/messages";
 import type { ThemeId, ThemeName } from "./themes";
+import type { RemoteVideoCodecName } from "./remote-video-decoder";
+import type { RemoteScreenCodecLogEvent } from "./screen-codec-client";
 import type {
   ErdColumn,
   ErdColumnCreate,
@@ -3864,8 +3866,15 @@ export const ipc = {
       inputEchoMs: number | null;
       inputEchoMaxMs: number | null;
       inputEchoCount: number;
+      codec: RemoteVideoCodecName | null;
+      screenSimd: boolean | null;
+      screenFailures: number;
+      screenStalls: number;
     },
   ) => invoke<void>("remote_viewer_video_stats", { sessionId, ...stats }),
+  // 화면 코덱 사건(실패 · 멎음 · 포기) 한 줄 — 위와 같이 로그만 남기고, 실패해도 다시 부를 것이 아니라 invoke 그대로.
+  remoteViewerScreenEvent: (sessionId: number, view: RemoteViewerScreenView, event: RemoteScreenCodecLogEvent) =>
+    invoke<void>("remote_viewer_screen_event", { sessionId, view, event }),
   remoteViewerReleaseAll: (sessionId: number) => callMutating<void>("remote_viewer_release_all", { sessionId }),
   remoteViewerPause: (sessionId: number) => callMutating<void>("remote_viewer_pause", { sessionId }),
   // 호스트는 새 캡쳐 run(새 runId 의 VideoHeader + 키프레임)으로 답한다 — 디코더 오류 복구 · 숨었던 탭의 복귀도 pause → resume 이다.
@@ -4645,6 +4654,9 @@ export type RemoteViewerWindowEvent =
   | { type: "focusTab"; tab: RemoteViewerTab }
   /** 복사한 텍스트가 상한(128KiB)을 넘어 그 탭의 호스트로 보내지 않았다. 내용은 오지 않는다. */
   | { type: "clipboardTooLarge"; sessionId: number; bytes: number };
+
+/** 화면 코덱 사건을 낸 창 — 탭 창의 주 화면 · 다른 모니터 새 창(보조 화면). Rust `RemoteViewerScreenView`. */
+export type RemoteViewerScreenView = "main" | "extra";
 
 /** `remote_viewer_frames_done` 에 싣는, 마지막으로 그린 프레임 — 호스트의 품질 판단(VideoAck)에 쓰인다. */
 export interface RemoteViewerLastDrawnFrame {

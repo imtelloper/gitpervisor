@@ -56,7 +56,144 @@ fn main() {
     the_capture_child_dies_with_a_killed_agent(CaptureChild::TestPattern, "test-pattern", 5);
     clipboard_text_crosses_a_fake_control_session();
     a_screen_codec_capture_sends_only_what_the_viewer_asked_for();
-    println!("fake_agent_process: 10 scenarios passed");
+    #[cfg(feature = "remote-fault-injection")]
+    {
+        injected_screen_codec_faults_take_the_supervisors_recovery_paths();
+        println!("fake_agent_process: 11 scenarios passed (with fault injection)");
+    }
+    #[cfg(not(feature = "remote-fault-injection"))]
+    println!("fake_agent_process: 10 scenarios passed (fault injection not compiled: --features remote-fault-injection runs one more)");
+}
+
+/// 결함 주입(피처 `remote-fault-injection`, 도우미 src/capture_fault_injection.rs)이 실제 프로세스에서 감독의 복구 갈래를 태우고, 갈래마다 앱 로그의
+/// `[screen-codec] host …` 줄이 남는다. 주입은 도우미에 준 환경 변수가 캡쳐 자식(이 바이너리의 `--capture` · 시험 무늬 · gsc)으로 물려 내려가 걸린다.
+#[cfg(feature = "remote-fault-injection")]
+fn injected_screen_codec_faults_take_the_supervisors_recovery_paths() {
+    use gpv_screen_codec::ScreenDecoder;
+    let fallback_encoder = |outputs: &[AgentOutput]| match outputs.last() {
+        Some(AgentOutput::Message(AgentToNetMessage::Notice(RemoteHostNotice { detail: Some(encoder), .. }))) => encoder.clone(),
+        other => panic!("the outputs do not end with an encoder fallback: {other:?}"),
+    };
+
+    // 장을 낸 뒤 죽는 gsc 자식: 같은 gsc 를 200ms 뒤 다시 띄우기를 끝없이 되풀이한다 — 첫 장이 연속 실패 수를 0 으로 되돌려
+    // (EncoderFallback::on_first_frame) 다음 후보로도, 세션 끝으로도 가지 않는다. 지금 동작을 적어 둔 것이다(바꾸면 이 단언을 고친다).
+    let mut exits = 0;
+    let (outputs, log) = FaultedScreenCodecSession::run("gsc-exit@1:101", |message| {
+        exits += usize::from(matches!(message, AgentToNetMessage::CaptureExited { .. }));
+        exits == 6
+    });
+    let messages: Vec<&AgentToNetMessage> = outputs.iter().filter_map(|output| if let AgentOutput::Message(message) = output { Some(message) } else { None }).collect();
+    assert_eq!(messages, [&AgentToNetMessage::CaptureExited { code: Some(101) }; 6], "{outputs:?}");
+    assert!(matches!(outputs.first(), Some(AgentOutput::Video(_))), "the gsc child sent no frame before it exited: {outputs:?}");
+    assert!(count_lines(&log, "[screen-codec] host capture-failed encoder=gsc ended=exited exit=101 then=retry-same delay-ms=200 failures-in-a-row=1") >= 6, "{log:#?}");
+    assert_eq!(count_lines(&log, "then=next-candidate"), 0, "{log:#?}");
+
+    // 인코더를 못 연 gsc 자식: 장을 낸 적이 없어 곧바로 다음 후보로
+    let (outputs, log) = FaultedScreenCodecSession::run("gsc-open-fail", |message| matches!(message, AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, .. })));
+    assert!(matches!(outputs[..], [AgentOutput::Message(AgentToNetMessage::CaptureExited { code: Some(24) }), AgentOutput::Message(_)]), "{outputs:?}");
+    let next = fallback_encoder(&outputs);
+    assert_eq!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit=24 then=next-candidate encoder={next}")), 1, "{log:#?}");
+
+    // 띄우지 못한 gsc 자식: 인코더 탓이 아니라 다시 하지 않고 포기한다 — 이 끝에는 `[screen-codec]` 꼬리표가 없다(감독이 인코더 탓으로 세지 않는다)
+    let (outputs, log) = FaultedScreenCodecSession::run("gsc-spawn-fail", |message| matches!(message, AgentToNetMessage::CaptureExited { .. }));
+    assert!(matches!(outputs[..], [AgentOutput::Message(AgentToNetMessage::CaptureExited { code: None })]), "{outputs:?}");
+    assert_eq!(count_lines(&log, "capture gave up: the capture child"), 1, "{log:#?}");
+    assert_eq!(count_lines(&log, "[screen-codec]"), 0, "{log:#?}");
+
+    // 첫 장을 뒤집어 낸 자식: 진짜 디코더가 그 장을 거절한다(뷰어에서는 `decode-failed` 로 센다)
+    let session = FaultedScreenCodecSession::start("gsc-corrupt@1");
+    let mut parser = FlvVideoParser::new();
+    let mut decoder = None;
+    let refused = 'frames: loop {
+        if let AgentOutput::Video(chunk) = session.agent.next_output() {
+            parser.feed(&chunk);
+            while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
+                match item {
+                    FlvVideoItem::ScreenConfig(header) => decoder = Some(ScreenDecoder::new(&header).expect("the stream header is not gsc1")),
+                    FlvVideoItem::Frame { data, .. } => break 'frames decoder.as_mut().expect("a frame came before the stream header").decode(&data),
+                    FlvVideoItem::CursorShape(_) | FlvVideoItem::AvcConfig(_) => {}
+                }
+            }
+        }
+    };
+    println!("  fault gsc-corrupt@1: the decoder says {refused:?}");
+    assert!(refused.is_err(), "the corrupted first frame decoded");
+    session.finish();
+
+    // 첫 장 뒤에 잠든 자식: 지금의 감독은 이것을 못 잡는다(첫 장 기한은 첫 장까지만 본다) — 잡게 되면 이 단언을 바꾼다
+    let session = FaultedScreenCodecSession::start("gsc-hang@1");
+    loop {
+        if let AgentOutput::Video(_) = session.agent.next_output() {
+            break;
+        }
+    }
+    let quiet = session.agent.from_agent.recv_timeout(Duration::from_secs(3));
+    assert!(!matches!(quiet, Ok(AgentOutput::Message(AgentToNetMessage::CaptureExited { .. }))), "the supervisor now notices a hung gsc child: {quiet:?}");
+    session.finish();
+}
+
+#[cfg(feature = "remote-fault-injection")]
+fn count_lines(log: &[String], needle: &str) -> usize {
+    log.iter().filter(|line| line.contains(needle)).count()
+}
+
+/// gsc 를 청한 보기 세션 하나 — 도우미에 결함 주입 환경 변수를 준다.
+#[cfg(feature = "remote-fault-injection")]
+struct FaultedScreenCodecSession {
+    agent: AgentUnderTest,
+    _input_log: HarnessInputLog,
+}
+
+#[cfg(feature = "remote-fault-injection")]
+impl FaultedScreenCodecSession {
+    fn start(fault: &str) -> Self {
+        let input_log = HarnessInputLog::new(&format!("fault-{}", fault.replace(['@', ':'], "-")));
+        let mut fake_agent = Command::new(std::env::current_exe().unwrap());
+        // 이름은 도우미의 capture_fault_injection::CAPTURE_FAULT_ENV(크레이트 밖에 내보내지 않는다)
+        fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(&input_log.0).env("GPV_REMOTE_FAULT", fault);
+        let mut agent = AgentUnderTest::spawn(&mut fake_agent);
+        agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::View, unattended: false });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 2, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false });
+        assert_eq!(agent.next_message(), AgentToNetMessage::LockSupport { can_lock: true });
+        assert!(matches!(agent.next_message(), AgentToNetMessage::Displays { .. }));
+        Self { agent, _input_log: input_log }
+    }
+
+    /// `until` 에 맞는 메시지까지의 출력(영상 · 메시지)과, 세션을 닫은 뒤까지의 도우미 로그(캡쳐 자식의 stderr 포함).
+    fn run(fault: &str, mut until: impl FnMut(&AgentToNetMessage) -> bool) -> (Vec<AgentOutput>, Vec<String>) {
+        let session = Self::start(fault);
+        let mut outputs = Vec::new();
+        loop {
+            match session.agent.next_output() {
+                AgentOutput::Version(_) => {}
+                AgentOutput::Message(message) => {
+                    let done = until(&message);
+                    outputs.push(AgentOutput::Message(message));
+                    if done {
+                        break;
+                    }
+                }
+                // 장마다 하나가 아니라 첫 장 앞의 한 번만 남긴다 — 단언은 "장이 끝보다 먼저 왔나"만 본다
+                AgentOutput::Video(chunk) => {
+                    if !matches!(outputs.last(), Some(AgentOutput::Video(_))) {
+                        outputs.push(AgentOutput::Video(chunk));
+                    }
+                }
+            }
+        }
+        (outputs, session.finish())
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.agent.to_agent = None;
+        assert_eq!(self.agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
+        // 도우미가 끝나 stderr 가 닫히면 읽는 스레드가 채널을 닫는다
+        let mut log = Vec::new();
+        while let Ok(line) = self.agent.agent_log_lines.recv_timeout(STEP_TIMEOUT) {
+            log.push(line);
+        }
+        log
+    }
 }
 
 /// 뷰어가 gsc1 을 풀 수 있으면(`CaptureStart.screen_codec`) 캡쳐 자식은 gsc 로 돌고, 장은 요청한 만큼만 나간다(계약 §1): 요청 없이 첫 화면의

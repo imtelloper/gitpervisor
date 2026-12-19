@@ -69,15 +69,21 @@ g.Worker = class {
   terminate(): void {}
 };
 
-const { planRemoteVideoRecovery, RemoteVideoCanvasDecoder, REMOTE_VIDEO_RECOVERY_MAX, REMOTE_VIDEO_RECOVERY_WINDOW_MS } = await import("../../src/lib/remote-video-decoder.ts");
+const { planRemoteVideoRecovery, RemoteVideoCanvasDecoder, REMOTE_SCREEN_WORKER_STALL_MS, REMOTE_VIDEO_RECOVERY_MAX, REMOTE_VIDEO_RECOVERY_WINDOW_MS } = await import(
+  "../../src/lib/remote-video-decoder.ts"
+);
 const { REMOTE_SCREEN_FIRST_SCREEN_GATHER_MS, REMOTE_SCREEN_FIRST_SCREEN_STRIPS } = await import("../../src/lib/screen-codec-client.ts");
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const b64 = (bytes: number[]) => Buffer.from(bytes).toString("base64");
 
+// 앱 로그로 가는 gsc 사건 — 시험마다 비우고 본다.
+const screenEvents: Array<{ kind: string; [field: string]: unknown }> = [];
+
 function hooks(log: string[]) {
   return {
+    onScreenCodecEvent: (event: { kind: string }) => screenEvents.push(event),
     onFramesDone: () => {},
     onNeedsNewRun: (why: string) => log.push(`needsNewRun ${why}`),
     onFatal: (reason: string, detail: string) => log.push(`fatal ${reason}: ${detail}`),
@@ -159,6 +165,56 @@ test("기둥이 여럿인 실행은 기둥마다 Worker 를 띄우고, 기둥들
   assert.equal(log.filter((line) => line === "request").length, 2, "첫 요청 + 풀린 장 하나에 요청 하나");
   await sleep(REMOTE_SCREEN_FIRST_SCREEN_GATHER_MS + 20);
   assert.equal(painted, before + 4, "기둥 넷의 사각형");
+  decoder.stop();
+});
+
+test("gsc 실패는 사건마다 앱 로그로 한 줄 — 종류 · 몇 번째 · 단계 · 실행 · 장 · WASM 판이 실리고, 같은 사고의 꼬리 · 성공한 장은 보내지 않는다", async () => {
+  const log: string[] = [];
+  screenEvents.length = 0;
+  failFrames = false;
+  const decoder = new RemoteVideoCanvasDecoder(canvas as unknown as HTMLCanvasElement, { maxWidth: 3840, maxHeight: 2160 }, hooks(log));
+  screenRun(decoder, 21);
+  await tick();
+  decoder.submitVideoFrame(true, 0, new Uint8Array([1]), 10);
+  await tick();
+  await tick();
+  assert.deepEqual(screenEvents, [], "그린 장은 로그가 없다");
+  failFrames = true;
+  // 실패 뒤에는 초기화 장(keyframe)까지 버리므로 오는 장마다 초기화 장이다 — 그것도 못 푼다
+  for (let i = 1; i <= 3; i++) {
+    decoder.submitVideoFrame(true, i, new Uint8Array([1]), 10);
+    await tick();
+    await tick();
+  }
+  assert.deepEqual(
+    screenEvents.map(({ kind, failure, count, step, runId, simd, detail }) => ({ kind, failure, count, step, runId, simd, detail })),
+    [
+      { kind: "decodeFailed", failure: "corrupt", count: 1, step: "reset", runId: 21, simd: true, detail: "bad" },
+      { kind: "decodeFailed", failure: "corrupt", count: 2, step: "scalarWorker", runId: 21, simd: true, detail: "bad" },
+      { kind: "decodeFailed", failure: "corrupt", count: 3, step: "videoMode", runId: 21, simd: false, detail: "bad" },
+    ],
+  );
+  assert.deepEqual(decoder.screenCodecTotals(), { simd: false, failures: 3, stalls: 0 });
+  decoder.stop();
+});
+
+test("Worker 멎음은 실패 단계로 세지 않지만 사건 한 줄과 통계 누계에 남는다", async () => {
+  const log: string[] = [];
+  screenEvents.length = 0;
+  failFrames = false;
+  const decoder = new RemoteVideoCanvasDecoder(canvas as unknown as HTMLCanvasElement, { maxWidth: 3840, maxHeight: 2160 }, hooks(log));
+  screenRun(decoder, 22);
+  // 가짜 Worker 는 장을 늘 푼다 — 멎음은 1초 주기 검사(가짜 setInterval 은 돌지 않는다)를 직접 불러 만든다: 넣은 장이 5초 넘게 안 나왔다
+  const stallCheck = decoder as unknown as { pending: { oldestSubmittedAtMs(): number | null }; restartStalledScreenWorker(nowMs: number): void };
+  stallCheck.pending.oldestSubmittedAtMs = () => 0;
+  stallCheck.restartStalledScreenWorker(REMOTE_SCREEN_WORKER_STALL_MS + 1);
+  stallCheck.restartStalledScreenWorker(2 * REMOTE_SCREEN_WORKER_STALL_MS + 2);
+  assert.deepEqual(screenEvents, [
+    { kind: "workerStalled", count: 1, runId: 22 },
+    { kind: "workerStalled", count: 2, runId: 22 },
+  ]);
+  assert.equal(decoder.screenCodecTotals().failures, 0, "실패 단계는 그대로");
+  assert.equal(decoder.screenCodecTotals().stalls, 2);
   decoder.stop();
 });
 

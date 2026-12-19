@@ -40,6 +40,11 @@ impl EncoderFallback {
         self.candidate
     }
 
+    /// 지금 후보의 연속 실패 수 — 로그에 "몇 번째 다시 띄우기인가"를 적는다(다음 후보로 넘어가면 0).
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
     pub fn on_first_frame(&mut self) {
         self.candidate_proven = true;
         self.consecutive_failures = 0;

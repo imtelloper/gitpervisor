@@ -88,13 +88,32 @@ pub(crate) fn screen_codec_capture_child_spec(
 }
 
 /// 화면을 잡지 않는 시험 무늬 → OpenH264(가짜 모드). 띄우는 것은 다른 후보처럼 도우미 자신이다.
+/// 장면 벤치(`capture_corpus` — 환경 변수로 장면 파일을 줬을 때)는 H.264 의 소프트웨어 기준선을 재므로 Windows 의 소프트웨어 후보와 같은
+/// 크기 · fps · 상한을 쓰고 품질 단을 따른다(`windows_capture_child_specs_for_source`). 인코더는 Windows 에 든 소프트웨어 MFT 다 —
+/// OpenH264 화면 모드는 동영상 장면에서 장을 건너뛰어(1080p 8Mbps 에서 119장 중 22장만 냈다) 기준선이 비관적으로 나온다.
+/// 시험 무늬(e2e 74)는 단이 없는 OpenH264 그대로다.
 #[cfg(feature = "fake-agent")]
-pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
+pub(crate) fn fake_capture_child_spec(viewer_box: ViewerCaptureBox, rung: u8) -> crate::capture_supervisor::CaptureChildSpec {
+    fake_capture_child_spec_for(viewer_box, rung, std::env::var_os(crate::capture_corpus::FAKE_CORPUS_ENV).is_some())
+}
+
+#[cfg(feature = "fake-agent")]
+fn fake_capture_child_spec_for(viewer_box: ViewerCaptureBox, rung: u8, corpus_scene: bool) -> crate::capture_supervisor::CaptureChildSpec {
     use crate::native_capture::{NativeCaptureArgs, NativeCaptureEncoder, NativeCaptureSource};
-    let (width, height) = fake_capture_size();
-    let (width, height) = fit_inside_viewer_box(u64::from(width), u64::from(height), viewer_box);
-    let encoder = NativeCaptureEncoder::OpenH264;
-    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FAKE_CAPTURE_FPS, max_kbps: FAKE_CAPTURE_MAX_KBPS, source_fd: None, no_cursor: false };
+    let (display_width, display_height) = fake_capture_size();
+    let (encoder, width, height, fps, max_kbps) = if corpus_scene {
+        let rung_capture = quality_rung_capture(rung);
+        let (width, height) = software_encoder_frame_size(display_width, display_height, rung, viewer_box);
+        #[cfg(windows)]
+        let encoder = NativeCaptureEncoder::MfSoftware;
+        #[cfg(not(windows))]
+        let encoder = NativeCaptureEncoder::OpenH264;
+        (encoder, width, height, rung_capture.software_fps, rung_capture.max_kbps)
+    } else {
+        let (width, height) = fit_inside_viewer_box(u64::from(display_width), u64::from(display_height), viewer_box);
+        (NativeCaptureEncoder::OpenH264, width, height, FAKE_CAPTURE_FPS, FAKE_CAPTURE_MAX_KBPS)
+    };
+    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps, max_kbps, source_fd: None, no_cursor: false };
     crate::capture_supervisor::CaptureChildSpec {
         encoder_name: encoder.name(),
         args: args.to_child_args(),
@@ -110,11 +129,11 @@ pub(crate) fn fake_screen_codec_capture_child_spec(viewer_box: ViewerCaptureBox)
     screen_codec_capture_child_spec(crate::native_capture::NativeCaptureSource::TestPattern, width, height, viewer_box)
 }
 
-/// 가짜 모드의 후보 — 뷰어가 gsc1 을 풀 수 있으면 gsc 가 앞, 그 뒤 OpenH264(주 화면 · 보조 화면이 같다).
+/// 가짜 모드의 후보 — 뷰어가 gsc1 을 풀 수 있으면 gsc 가 앞, 그 뒤 H.264 하나(주 화면 · 보조 화면이 같다).
 #[cfg(feature = "fake-agent")]
-pub(crate) fn fake_capture_child_specs(viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<crate::capture_supervisor::CaptureChildSpec> {
+pub(crate) fn fake_capture_child_specs(viewer_box: ViewerCaptureBox, rung: u8, screen_codec: bool) -> Vec<crate::capture_supervisor::CaptureChildSpec> {
     let screen_codec = screen_codec.then(|| fake_screen_codec_capture_child_spec(viewer_box));
-    screen_codec.into_iter().chain([fake_capture_child_spec(viewer_box)]).collect()
+    screen_codec.into_iter().chain([fake_capture_child_spec(viewer_box, rung)]).collect()
 }
 
 /// 품질 사다리의 단 하나가 캡쳐 인자에 싣는 것(§6.7 의 표 — 값은 아직 [가정]이다).
@@ -351,7 +370,7 @@ mod fake_tests {
 
     #[test]
     fn fake_capture_runs_the_test_pattern_through_openh264() {
-        let spec = fake_capture_child_spec(ViewerCaptureBox { max_width: 3840, max_height: 2160 });
+        let spec = fake_capture_child_spec(ViewerCaptureBox { max_width: 3840, max_height: 2160 }, 0);
         assert_eq!(spec.encoder_name, "openh264");
         assert_eq!(spec.args.join(" "), "--capture --source test-pattern --encoder openh264 --size 1280x720 --fps 30 --max-kbps 4000");
         // 화면을 잡는 원본이 섞여 들어오면 e2e 가 개발자의 화면을 내보낸다
@@ -361,9 +380,20 @@ mod fake_tests {
     }
 
     #[test]
+    fn a_corpus_scene_measures_the_software_mft_on_the_rung_of_the_windows_software_candidates() {
+        let args = |rung| fake_capture_child_spec_for(ViewerCaptureBox { max_width: 3840, max_height: 2160 }, rung, true).args.join(" ");
+        #[cfg(windows)]
+        let encoder = "mf-sw";
+        #[cfg(not(windows))]
+        let encoder = "openh264";
+        assert_eq!(args(0), format!("--capture --source test-pattern --encoder {encoder} --size 1280x720 --fps 30 --max-kbps 8000"));
+        assert_eq!(args(2), format!("--capture --source test-pattern --encoder {encoder} --size 1280x720 --fps 15 --max-kbps 1500"));
+    }
+
+    #[test]
     fn fake_capture_shrinks_into_a_smaller_viewer_box() {
         let size_in = |max_width, max_height| {
-            let args = fake_capture_child_spec(ViewerCaptureBox { max_width, max_height }).args;
+            let args = fake_capture_child_spec(ViewerCaptureBox { max_width, max_height }, 0).args;
             args.windows(2).find(|pair| pair[0] == "--size").map(|pair| pair[1].clone()).unwrap()
         };
         assert_eq!(size_in(800, 600), "800x450");

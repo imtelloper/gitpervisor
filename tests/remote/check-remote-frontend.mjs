@@ -1236,7 +1236,8 @@ console.log("보조 화면 창 — 회복 예산 · gsc 포기");
   const gaveUp = gaveUpStart >= 0 ? viewWindow.slice(gaveUpStart, viewWindow.indexOf("onFatal:", gaveUpStart)) : "";
   check(
     "gsc 3번째 실패는 다시 붙지 않고 같은 디코더로 회복한다",
-    /if \(recoveryAllowed\(\)\) \{\s*decoder\.retryScreenCodec\(\);/.test(gaveUp) && !gaveUp.includes("setAttempt"),
+    // 앞의 로그 한 줄(sendRemoteViewerScreenEvent)은 회복 전에 와도 된다
+    /if \(recoveryAllowed\(\)\) \{(\s*sendRemoteViewerScreenEvent\([^;]*\);)?\s*decoder\.retryScreenCodec\(\);/.test(gaveUp) && !gaveUp.includes("setAttempt"),
   );
   check("예산이 다하면 디코더를 멈춘 뒤 실패를 보인다(호스트에 장을 더 청하지 않는다)", /decoder\.stop\(\);\s*if \(live\) setPhase\(\{ kind: "failed"/.test(gaveUp));
 }

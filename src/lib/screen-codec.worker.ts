@@ -9,9 +9,14 @@
 // 큰 화면은 세로 기둥 여럿으로 부호화된다(크레이트의 screen_columns.rs) — Worker 하나가 기둥 하나를 맡고, 장은 통째로 받아 제 구간만 푼다.
 // 기둥을 모아 한 번에 그리는 것은 부르는 쪽(screen-codec-client.ts 의 RemoteScreenColumnGather)이다.
 
+import type { RemoteScreenWorkerFault } from "./remote-screen-fault.ts";
+
 export type ScreenCodecWorkerRequest =
-  /** 새 실행의 디코더(기둥 `column` 만) — 앞 디코더는 닫는다. `scalar` = SIMD 판을 쓰지 않는다(Worker 하나에 한 번만 고른다). */
-  | { kind: "open"; runId: number; streamHeader: ArrayBuffer; scalar: boolean; column: number }
+  /**
+   * 새 실행의 디코더(기둥 `column` 만) — 앞 디코더는 닫는다. `scalar` = SIMD 판을 쓰지 않는다(Worker 하나에 한 번만 고른다).
+   * `fault` = 개발 빌드의 결함 주입(remote-screen-fault.ts) — 릴리스는 싣지 않고, 이 Worker 의 그 처리도 번들에서 빠진다.
+   */
+  | { kind: "open"; runId: number; streamHeader: ArrayBuffer; scalar: boolean; column: number; fault?: RemoteScreenWorkerFault }
   | { kind: "frame"; runId: number; seq: number; tsMs: number; bytes: ArrayBuffer };
 
 export type ScreenCodecWorkerResponse =
@@ -23,7 +28,7 @@ export type ScreenCodecWorkerResponse =
   /** 스트림 머리로 디코더를 만들지 못했다 — 이 실행의 장은 하나도 못 푼다. */
   | { kind: "openFailed"; runId: number; column: number; error: string }
   /** WASM 을 올리지 못했거나 WASM 이 멈췄다(trap) — 이 Worker 로는 더 못 푼다. */
-  | { kind: "broken"; error: string };
+  | { kind: "broken"; error: string; stage: "load" | "decode" };
 
 interface ScreenCodecExports {
   memory: WebAssembly.Memory;
@@ -128,20 +133,43 @@ function decodeScreenFrame(exports: ScreenCodecExports, request: Extract<ScreenC
 
 // 메시지는 받은 순서대로 푼다 — 첫 open 이 WASM 을 올리는 동안 온 장은 그 뒤에 줄을 선다.
 let screenCodecQueue: Promise<void> = Promise.resolve();
+/** 개발 빌드의 결함 주입 — 마지막 open 이 실어 온 것 · 그 open 이 스칼라 판을 청했나 · 이 Worker 가 받은 장의 수(1부터). */
+let screenCodecFault: RemoteScreenWorkerFault | null = null;
+let screenCodecFaultScalar = false;
+let screenCodecFaultFrames = 0;
+
+/** 개발 빌드 전용: 이 장에서 할 일 — "skip" 은 답하지 않는다(멎음). trap 은 던진다(아래 catch 가 WASM 멈춤과 같이 다룬다). */
+async function applyScreenCodecFrameFault(): Promise<"skip" | null> {
+  const fault = screenCodecFault;
+  if (!fault) return null;
+  screenCodecFaultFrames += 1;
+  if (fault.kind === "slow") await new Promise((done) => setTimeout(done, fault.ms));
+  if (fault.kind === "stall" && screenCodecFaultFrames >= fault.at) return "skip";
+  if (fault.kind === "trap" && screenCodecFaultFrames === fault.at) throw new WebAssembly.RuntimeError(`unreachable (fault injection trap@${fault.at})`);
+  return null;
+}
 
 self.onmessage = (e: MessageEvent<ScreenCodecWorkerRequest>) => {
   const request = e.data;
   screenCodecQueue = screenCodecQueue.then(async () => {
+    if (import.meta.env?.DEV && request.kind === "open") {
+      screenCodecFault = request.fault ?? null;
+      screenCodecFaultScalar = request.scalar;
+    }
     try {
+      if (import.meta.env?.DEV && !screenCodec && screenCodecFault?.kind === "load" && !(screenCodecFault.simdOnly && screenCodecFaultScalar)) {
+        throw new Error(`fault injection ${screenCodecFault.simdOnly ? "loadSimd" : "load"}`);
+      }
       screenCodecLoading ??= loadScreenCodec(request.kind === "open" && request.scalar);
       screenCodec ??= await screenCodecLoading;
     } catch (err) {
-      replyToScreenCodecClient({ kind: "broken", error: err instanceof Error ? `${err.name}: ${err.message}` : String(err) });
+      replyToScreenCodecClient({ kind: "broken", error: err instanceof Error ? `${err.name}: ${err.message}` : String(err), stage: "load" });
       return;
     }
     const { exports, simd } = screenCodec;
     try {
       if (request.kind === "frame") {
+        if (import.meta.env?.DEV && (await applyScreenCodecFrameFault()) === "skip") return;
         decodeScreenFrame(exports, request);
         return;
       }
@@ -156,7 +184,7 @@ self.onmessage = (e: MessageEvent<ScreenCodecWorkerRequest>) => {
       replyToScreenCodecClient({ kind: "opened", runId, column, width: exports.gsc_width(handle), height: exports.gsc_height(handle), simd });
     } catch (err) {
       // 디코더는 어떤 바이트에도 패닉하지 않게 짰다 — 그래도 멈췄으면 할당자 상태를 믿을 수 없으니 Worker 째 버린다.
-      replyToScreenCodecClient({ kind: "broken", error: err instanceof Error ? `${err.name}: ${err.message}` : String(err) });
+      replyToScreenCodecClient({ kind: "broken", error: err instanceof Error ? `${err.name}: ${err.message}` : String(err), stage: "decode" });
     }
   });
 };

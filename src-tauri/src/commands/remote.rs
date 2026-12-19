@@ -37,6 +37,9 @@ use crate::remote_host_link::{
     host_net_request, host_status_without_host_net, remote_binary_paths, remote_host_status_for_ui, wait_or_kill_remote_child, RemoteHostStatusForUi,
     REMOTE_HOST_APPROVAL_EVENT,
 };
+use crate::remote_viewer_screen_log::{
+    log_remote_viewer_screen_event, remote_viewer_stats_codec_text, RemoteViewerScreenEvent, RemoteViewerScreenView, RemoteViewerStatsCodec,
+};
 use crate::remote_viewer_link::{
     is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, remember_viewer_files_app, restore_viewer_tab_owner, viewer_files_host_name,
     viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_net_send_for_window_view, viewer_net_send_video_mode, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerConnectVideo, RemoteViewerTab, RemoteViewerTarget,
@@ -446,18 +449,32 @@ pub fn remote_viewer_video_stats(
     input_echo_ms: Option<u32>,
     input_echo_max_ms: Option<u32>,
     input_echo_count: u32,
+    codec: Option<RemoteViewerStatsCodec>,
+    screen_simd: Option<bool>,
+    screen_failures: u32,
+    screen_stalls: u32,
 ) -> Result<(), IpcError> {
     let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
     log::info!(
-        "[remote-viewer] video stats ({}, session #{session_id}): {fps:.1} fps, {kbps} kbps, {width}x{height} via {}, decode {} ms, drawn lag avg +{} ms max +{} ms, input echo median {} ms max {} ms ({input_echo_count} samples)",
+        "[remote-viewer] video stats ({}, session #{session_id}): {fps:.1} fps, {kbps} kbps, {width}x{height} via {}, {}, decode {} ms, drawn lag avg +{} ms max +{} ms, input echo median {} ms max {} ms ({input_echo_count} samples)",
         webview.label(),
         if webgl { "webgl" } else { "2d canvas" },
+        remote_viewer_stats_codec_text(codec, screen_simd, screen_failures, screen_stalls),
         or_dash(decode_ms.map(|ms| format!("{ms:.1}"))),
         or_dash(lag_avg_ms.map(|ms| ms.to_string())),
         or_dash(lag_ms.map(|ms| ms.to_string())),
         or_dash(input_echo_ms.map(|ms| ms.to_string())),
         or_dash(input_echo_max_ms.map(|ms| ms.to_string())),
     );
+    Ok(())
+}
+
+/// 뷰어 창의 화면 코덱 사건(디코드 실패 · 멎음 · 그림 잃음 · 포기) — 장마다가 아니라 사건 때만 온다. 줄 모양 · 상한은 `remote_viewer_screen_log`.
+/// `session_id` 는 창이 댄 값이라 탭 소유와 대조하지 않는다(`remote_viewer_video_stats` 와 같다 — 상태를 안 바꾸고 줄만 남긴다). 줄의 귀속은
+/// webview 가 준 `window=` 를 기준으로 읽는다.
+#[tauri::command(async)]
+pub fn remote_viewer_screen_event(webview: tauri::Webview, session_id: u64, view: RemoteViewerScreenView, event: RemoteViewerScreenEvent) -> Result<(), IpcError> {
+    log_remote_viewer_screen_event(webview.label(), session_id, view, &event);
     Ok(())
 }
 

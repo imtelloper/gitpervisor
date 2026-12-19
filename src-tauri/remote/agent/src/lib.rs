@@ -44,6 +44,10 @@ mod capture_pipewire;
 mod capture_snapshot;
 mod capture_supervisor;
 #[cfg(feature = "fake-agent")]
+mod capture_corpus;
+#[cfg(feature = "remote-fault-injection")]
+mod capture_fault_injection;
+#[cfg(feature = "fake-agent")]
 mod capture_test_pattern;
 #[cfg(target_os = "linux")]
 mod capture_x11;
@@ -103,6 +107,8 @@ pub mod native_capture;
 #[cfg(target_os = "linux")]
 mod portal_linux;
 mod screen_codec_capture;
+#[cfg(test)]
+mod screen_codec_vector_export;
 mod screen_rate_control;
 #[cfg(windows)]
 mod screen_saver_windows;

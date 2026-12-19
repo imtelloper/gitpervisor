@@ -3,6 +3,7 @@
 //
 // 순수한 부분(요청 창 · 장 장부 · 사각형 좌표 · 기둥 수 · 기둥 답 모으기 · 실패 단계)은 tests/unit/screen-codec-client.test.ts 가 잰다. Worker 를 만드는 것은
 // 부를 때뿐이라 node 에서 이 파일을 불러도 된다.
+import type { RemoteScreenWorkerFault } from "./remote-screen-fault.ts";
 import type { ScreenCodecWorkerRequest, ScreenCodecWorkerResponse } from "./screen-codec.worker";
 
 /** `Hello.screenCodecs` 에 싣는 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_NAME`. */
@@ -77,6 +78,40 @@ export function planRemoteScreenFailure(failuresInSession: number): RemoteScreen
   if (failuresInSession === 2) return "scalarWorker";
   return "videoMode";
 }
+
+/**
+ * 앱 로그에 남기는 실패 종류(src-tauri/src/remote_viewer_screen_log.rs 의 `RemoteScreenCodecFailureKind`). load · trap · script 는 Worker 가
+ * 멈춘 갈래(`RemoteScreenWorkerBreak`), 나머지는 장 · 머리 하나를 못 푼 것이다.
+ */
+export type RemoteScreenCodecFailureKind = "checksum" | "sequence" | "corrupt" | "needsReset" | "open" | "load" | "trap" | "script" | "canvas";
+/** Worker 가 멈춘 갈래 — WASM 을 못 올림 · 풀던 중 멈춤(trap · 메모리) · 스크립트 오류(Worker onerror). */
+export type RemoteScreenWorkerBreak = "load" | "trap" | "script";
+
+/** 장 하나를 못 푼 사유(디코더 문구)의 종류 — 문구는 screen-codec 크레이트의 `difference.rs` · `lib.rs` 가 낸다. */
+export function remoteScreenDecodeFailureKind(error: string): RemoteScreenCodecFailureKind {
+  if (error.includes("reconstruction hash mismatch")) return "checksum";
+  if (error.includes("sequence gap")) return "sequence";
+  if (error.includes("waiting for a reset frame")) return "needsReset";
+  return "corrupt";
+}
+
+/** 화면 코덱 사건 — 앱 로그 한 줄(`[screen-codec] viewer …`)이 된다. 사건 때만 보낸다(장마다 보내지 않는다). Rust `RemoteViewerScreenEvent`. */
+export type RemoteScreenCodecLogEvent =
+  | {
+      kind: "decodeFailed";
+      failure: RemoteScreenCodecFailureKind;
+      /** 이 접속에서 몇 번째 실패인가(planRemoteScreenFailure 의 그 수). */
+      count: number;
+      step: RemoteScreenFailurePlan;
+      runId: number;
+      seq: number | null;
+      /** 그때 돌던 WASM 판 — 아직 안 열렸으면 null. */
+      simd: boolean | null;
+      detail: string;
+    }
+  | { kind: "workerStalled"; count: number; runId: number }
+  | { kind: "pictureLost"; runId: number }
+  | { kind: "gaveUp"; count: number; then: "h264" | "endSession" | "freshWorker" | "viewFailed" };
 
 /**
  * gsc 실행 하나의 장부(순수). `drawn` 은 그렸거나 **버린** 장의 누계다 — 호스트는 이 수로 몫을 내주므로 버린 장을 안 세면 요청이
@@ -253,7 +288,7 @@ export function remoteScreenColumnCount(streamHeader: Uint8Array): number | null
 
 /** 기둥 Worker 들의 답을 모은 것 — 실행 하나에 한 벌. 장은 기둥이 다 답해야 한 번에 그린다. */
 export type RemoteScreenCodecWorkerEvent =
-  | { kind: "opened"; runId: number; width: number; height: number }
+  | { kind: "opened"; runId: number; width: number; height: number; simd: boolean }
   | { kind: "openFailed"; runId: number; error: string }
   | { kind: "failed"; runId: number; seq: number; error: string }
   | { kind: "decoded"; runId: number; seq: number; tsMs: number; uploads: RemoteScreenRectUpload[]; width: number; height: number };
@@ -283,7 +318,7 @@ export class RemoteScreenColumnGather {
       case "opened":
         if (this.openSettled || ++this.opened < this.columns) return null;
         this.openSettled = true;
-        return { kind: "opened", runId: this.runId, width: answer.width, height: answer.height };
+        return { kind: "opened", runId: this.runId, width: answer.width, height: answer.height, simd: answer.simd };
       case "openFailed":
         if (this.openSettled) return null;
         this.openSettled = true;
@@ -338,12 +373,20 @@ export class RemoteScreenCodecWorkers {
   private workers: Worker[] = [];
   private gather: RemoteScreenColumnGather | null = null;
   private readonly onEvent: (event: RemoteScreenCodecWorkerEvent) => void;
-  private readonly onBroken: (why: string) => void;
+  private readonly onBroken: (why: string, kind: RemoteScreenWorkerBreak) => void;
+  /** 개발 빌드의 결함 주입 — 릴리스에서는 늘 null 이다(remote-screen-fault.ts). */
+  private readonly fault: RemoteScreenWorkerFault | null;
 
-  constructor(scalar: boolean, onEvent: (event: RemoteScreenCodecWorkerEvent) => void, onBroken: (why: string) => void) {
+  constructor(
+    scalar: boolean,
+    onEvent: (event: RemoteScreenCodecWorkerEvent) => void,
+    onBroken: (why: string, kind: RemoteScreenWorkerBreak) => void,
+    fault: RemoteScreenWorkerFault | null = null,
+  ) {
     this.scalar = scalar;
     this.onEvent = onEvent;
     this.onBroken = onBroken;
+    this.fault = fault;
   }
 
   open(runId: number, streamHeader: Uint8Array): void {
@@ -353,7 +396,9 @@ export class RemoteScreenCodecWorkers {
     this.gather = new RemoteScreenColumnGather(runId, columns);
     this.workers.forEach((worker, column) => {
       const copy = streamHeader.slice().buffer;
-      worker.postMessage({ kind: "open", runId, streamHeader: copy, scalar: this.scalar, column } satisfies ScreenCodecWorkerRequest, [copy]);
+      const open: Extract<ScreenCodecWorkerRequest, { kind: "open" }> = { kind: "open", runId, streamHeader: copy, scalar: this.scalar, column };
+      if (import.meta.env?.DEV && this.fault) open.fault = this.fault;
+      worker.postMessage(open, [copy]);
     });
   }
 
@@ -378,7 +423,7 @@ export class RemoteScreenCodecWorkers {
     worker.onmessage = (e: MessageEvent<ScreenCodecWorkerResponse>) => {
       if (!this.workers.includes(worker)) return;
       if (e.data.kind === "broken") {
-        this.fail(e.data.error);
+        this.fail(e.data.error, e.data.stage === "load" ? "load" : "trap");
         return;
       }
       const event = this.gather?.add(e.data);
@@ -387,13 +432,13 @@ export class RemoteScreenCodecWorkers {
     // 스크립트 로드 실패 · 처리 안 된 예외 — 넣어 둔 장이 영영 안 나오지 않게 부른 쪽이 묶음째 갈아 끼운다.
     worker.onerror = (e) => {
       if (!this.workers.includes(worker)) return;
-      this.fail(e.message || "screen codec worker failed");
+      this.fail(e.message || "screen codec worker failed", "script");
     };
     return worker;
   }
 
-  private fail(why: string): void {
+  private fail(why: string, kind: RemoteScreenWorkerBreak): void {
     this.terminate();
-    this.onBroken(why);
+    this.onBroken(why, kind);
   }
 }

@@ -44,6 +44,8 @@ mod remote_host_permissions_macos;
 mod remote_viewer_clipboard;
 // 뷰어 net 링크와, 뷰어 창이 부를 수 있는 커맨드를 좁히는 가드(§9.3).
 mod remote_viewer_link;
+// 뷰어 창의 화면 코덱 실패 · 초기화를 앱 로그 한 줄로(뷰어 창에는 로그 권한이 없다).
+mod remote_viewer_screen_log;
 // 뷰어 창의 스냅샷 파일 저장 — 저장 대화상자 · 쓰기는 이 프로세스가 한다(창에는 권한이 없다).
 mod remote_viewer_snapshot;
 // macOS: 뷰어 창이 앞에 있는 동안 단축키 없는 앱 메뉴 — ⌘Q 가 이 앱을 끄지 않고 원격 PC 로 가게(§7.2).
@@ -2064,6 +2066,7 @@ pub fn run() {
             commands::remote_viewer_input,
             commands::remote_viewer_frames_done,
             commands::remote_viewer_video_stats,
+            commands::remote_viewer_screen_event,
             commands::remote_viewer_release_all,
             commands::remote_viewer_pause,
             commands::remote_viewer_resume,
@@ -2777,6 +2780,8 @@ mod tests {
             ("commands/remote.rs", "remote_viewer_screen_request"),
             ("commands/remote.rs", "remote_viewer_screen_reset"),
             ("commands/remote.rs", "remote_viewer_video_mode"),
+            // 앱 로그에 동기로 쓴다 — 메인 스레드의 로그 쓰기가 화면을 멈춘 적이 있다(2026-12-08).
+            ("commands/remote.rs", "remote_viewer_screen_event"),
             ("commands/remote.rs", "remote_host_peers"),
             ("commands/remote.rs", "remote_host_peer_add"),
             ("commands/remote.rs", "remote_host_peer_update"),

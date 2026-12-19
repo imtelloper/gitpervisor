@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 mod conn_log;
+#[cfg(feature = "local-test-relay")]
+mod dev_link_emulation;
 mod file_transfer_io;
 pub mod host;
 pub mod host_agent_link;

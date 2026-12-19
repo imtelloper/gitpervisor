@@ -56,13 +56,15 @@ fn remote_viewer_window_label(nth: u64) -> String {
 
 /// 뷰어 창이 부를 수 있는 앱 커맨드 — **이름 목록**이다. 접두사(`remote_viewer_`)로 걸면 저장된 PC 의 릴레이 URL 을 바꾸는
 /// `remote_viewer_edit_host` 와 그 형제들이 같이 열린다. 여기 더하는 커맨드는 "부른 창의 탭(세션)"에만 작용해야 한다.
-pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 27] = [
+pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 28] = [
     "remote_viewer_bootstrap",
     "remote_viewer_window_attach",
     "remote_viewer_connect",
     "remote_viewer_input",
     "remote_viewer_frames_done",
     "remote_viewer_video_stats",
+    // 화면 코덱 사건을 앱 로그 한 줄로 — 정해진 종류 · 숫자만 받고 1분 상한이 있다(remote_viewer_screen_log.rs). 탭 · 세션에 작용하지 않는다
+    "remote_viewer_screen_event",
     "remote_viewer_release_all",
     "remote_viewer_pause",
     "remote_viewer_resume",
@@ -1875,7 +1877,7 @@ mod tests {
     const NO_QUEUE: fn() -> u64 = || 0;
 
     #[test]
-    fn viewer_window_reaches_only_the_twenty_seven_viewer_commands() {
+    fn viewer_window_reaches_only_the_twenty_eight_viewer_commands() {
         // 허용 목록을 여기 한 번 더 적는다 — 목록에 이름을 더하려면 이 줄도 고쳐야 한다(= 눈으로 한 번 더 본다)
         let mut expected = [
             "remote_viewer_bootstrap",
@@ -1897,6 +1899,7 @@ mod tests {
             "remote_viewer_release_all",
             "remote_viewer_resume",
             "remote_viewer_save_snapshot",
+            "remote_viewer_screen_event",
             "remote_viewer_screen_request",
             "remote_viewer_screen_reset",
             "remote_viewer_select_display",

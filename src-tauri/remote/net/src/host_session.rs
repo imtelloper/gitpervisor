@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::host::{
     host_clipboard_text_for_viewer, host_display_mode_request_due, host_display_thumbnails_request_due, host_lock_request_due, host_screen_request_to_forward, host_session_allows_files, host_session_draws_video_cursor, HOST_DISPLAY_MODE_MIN_INTERVAL_MS, HOST_LOCK_MIN_INTERVAL_MS, idle_deadline_passed, route_viewer_message, HostCaptureRestartGate, HostConnectionStage, HostInputRateWindow,
-    HostScreenResetGate, HostViewerMessageAction, ViewerKey,
+    host_screen_reset_log_line, HostScreenResetGate, HostScreenResetOutcome, HostViewerMessageAction, ViewerKey,
 };
 use crate::host_agent_link::{
     end_agent_session, send_to_agent, session_end_reason_reported_by_agent, spawn_agent_frame_reader, AgentLinkWriter, CaptureRunItem, CaptureRunSplitter, HostAgentEvent,
@@ -157,6 +157,9 @@ pub(crate) async fn close_after_last_message(conn: &Connection, mut control_tx: 
 /// 제어 스트림을 읽어 채널로 옮긴다. 스트림이 끝나거나 규약을 어기면(256KiB 초과 · JSON 아님) 채널이 닫힌다.
 fn spawn_viewer_message_reader(mut control_rx: RecvStream) -> mpsc::Receiver<ViewerToHostMessage> {
     let (messages_tx, messages_rx) = mpsc::channel(VIEWER_MESSAGE_QUEUE);
+    // 벤치의 회선 흉내 — 왕복 지연을 뷰어 → 호스트 쪽에 싣는다(dev_link_emulation.rs)
+    #[cfg(feature = "local-test-relay")]
+    let messages_tx = crate::dev_link_emulation::delay_viewer_messages(messages_tx, VIEWER_MESSAGE_QUEUE);
     tokio::spawn(async move {
         while let Ok(Some(message)) = read_control_message::<_, ViewerToHostMessage>(&mut control_rx).await {
             if messages_tx.send(message).await.is_err() {
@@ -345,6 +348,8 @@ async fn write_host_video_runs(conn: Connection, mut queue: mpsc::Receiver<HostV
             HostVideoOut::Frame { run_id, frame } => {
                 // 머리를 쓰지 못한 실행 · 이미 버린 실행의 프레임은 갈 곳이 없다
                 let Some((_, stream)) = open.as_mut().filter(|(open_run, _)| *open_run == run_id) else { continue };
+                #[cfg(feature = "local-test-relay")]
+                crate::dev_link_emulation::pace_video_bytes(frame.len()).await;
                 let alive = run_id >= *dead_before.borrow();
                 if !alive {
                     let _already_closed = stream.reset(VarInt::from_u32(0));
@@ -437,6 +442,8 @@ struct HostVideoRelay {
     /// 이 실행에서 도우미에 마지막으로 넘긴 `(drawn, up_to)`.
     screen_request_forwarded: (u32, u32),
     screen_reset: HostScreenResetGate,
+    /// 이 실행에서 쓴 초기화 로그 줄 수(`host_screen_reset_log_line`).
+    screen_reset_logged: u32,
 }
 
 /// 화면 코덱 실행의 머리에 적는 fps — 캡쳐 자식의 상한(`--fps`)이다. 장은 바뀔 때만 오므로 실제 수는 이보다 적다.
@@ -499,6 +506,7 @@ impl HostVideoRelay {
             screen_frames_forwarded: 0,
             screen_request_forwarded: (0, 0),
             screen_reset: HostScreenResetGate::default(),
+            screen_reset_logged: 0,
         };
         (relay, writer)
     }
@@ -654,17 +662,31 @@ impl HostVideoRelay {
 
     /// 뷰어의 `ScreenReset` — 간격 안이면 미루고, 간격이 찼으면 지금 넘긴다.
     async fn want_screen_reset(&mut self, agent: &mut AgentLinkWriter, run_id: u32) -> std::io::Result<()> {
-        if self.is_current_screen_run(run_id) {
+        let current = self.is_current_screen_run(run_id);
+        if current {
             self.screen_reset.want();
         }
-        self.send_due_screen_reset(agent).await
-    }
-
-    async fn send_due_screen_reset(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
-        if self.screen_reset.take_due(self.session_ms()) {
-            send_to_agent(agent, &NetToAgentMessage::ScreenReset { view: self.view }).await?;
+        if !self.send_due_screen_reset(agent).await? {
+            self.log_screen_reset(if current { HostScreenResetOutcome::Deferred } else { HostScreenResetOutcome::Ignored }, run_id);
         }
         Ok(())
+    }
+
+    /// true = 지금 도우미에 넘겼다.
+    async fn send_due_screen_reset(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<bool> {
+        if !self.screen_reset.take_due(self.session_ms()) {
+            return Ok(false);
+        }
+        send_to_agent(agent, &NetToAgentMessage::ScreenReset { view: self.view }).await?;
+        self.log_screen_reset(HostScreenResetOutcome::Followed, self.run_id);
+        Ok(true)
+    }
+
+    fn log_screen_reset(&mut self, outcome: HostScreenResetOutcome, run_id: u32) {
+        if let Some(line) = host_screen_reset_log_line(outcome, self.view, run_id, self.screen_frames_forwarded, self.screen_reset_logged) {
+            eprintln!("{line}");
+        }
+        self.screen_reset_logged = self.screen_reset_logged.saturating_add(1);
     }
 
     /// 접속 통계 줄에 붙는 지금 실행의 코덱 — 화면 코덱이면 넘긴 장과 뷰어가 아직 그렸다고 알리지 않은 장.
@@ -684,6 +706,7 @@ impl HostVideoRelay {
         self.screen_frames_forwarded = 0;
         self.screen_request_forwarded = (0, 0);
         self.screen_reset.cancel();
+        self.screen_reset_logged = 0;
         let Ok(header_frame) = encode_control_frame(&header) else {
             eprintln!("remote-net: video stream header of run {} does not fit a control frame", self.run_id);
             self.abandon_run();
@@ -1411,10 +1434,10 @@ async fn run_host_session(
                     }
                 },
                 _ = tokio::time::sleep(Duration::from_millis(screen_reset_wait.unwrap_or(0))), if screen_reset_wait.is_some() => {
-                    let mut sent = video.send_due_screen_reset(&mut agent).await;
+                    let mut sent = video.send_due_screen_reset(&mut agent).await.map(drop);
                     for relay in &mut extra_views.relays {
                         if sent.is_ok() {
-                            sent = relay.send_due_screen_reset(&mut agent).await;
+                            sent = relay.send_due_screen_reset(&mut agent).await.map(drop);
                         }
                     }
                     (sent, Ok(()))

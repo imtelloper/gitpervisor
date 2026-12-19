@@ -277,9 +277,9 @@ impl DesktopBackend {
             Self::Wayland(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
-            // 가짜는 모니터마다 같은 시험 무늬이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다).
+            // 가짜는 모니터마다 같은 시험 무늬이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다). 장면 벤치만 단을 따른다.
             #[cfg(feature = "fake-agent")]
-            Self::Fake(_) => crate::capture_args::fake_capture_child_specs(viewer_box, screen_codec),
+            Self::Fake(_) => crate::capture_args::fake_capture_child_specs(viewer_box, rung, screen_codec),
         }
     }
 
@@ -297,7 +297,7 @@ impl DesktopBackend {
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box, screen_codec),
             #[cfg(feature = "fake-agent")]
-            Self::Fake(fake) if display_id < fake.display_count => crate::capture_args::fake_capture_child_specs(viewer_box, screen_codec),
+            Self::Fake(fake) if display_id < fake.display_count => crate::capture_args::fake_capture_child_specs(viewer_box, rung, screen_codec),
             _ => Vec::new(),
         }
     }

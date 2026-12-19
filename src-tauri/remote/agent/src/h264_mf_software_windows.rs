@@ -128,7 +128,7 @@ pub(crate) struct MfSoftwareH264Encoder {
 
 impl MfSoftwareH264Encoder {
     pub(crate) fn open(width: u32, height: u32, fps: u32, max_kbps: u32) -> Result<Self, String> {
-        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let workers = crate::native_capture::host_logical_cpus();
         Self::open_with_properties(width, height, fps, max_kbps, mf_software_codec_properties(mf_software_rate_control(max_kbps), mf_software_worker_threads(workers)))
             .map(|(encoder, _refused)| encoder)
     }

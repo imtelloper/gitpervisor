@@ -1,6 +1,7 @@
 // 자체 화면 코덱 실행의 순수한 부분 — 요청 창 · 장 장부(drawn 누계) · 첫 화면 모으기 · 사각형 올리기 자리 · 실패 단계. `npm run test:unit`.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -10,6 +11,7 @@ import {
   RemoteScreenColumnGather,
   RemoteScreenFirstScreenGather,
   remoteScreenColumnCount,
+  remoteScreenDecodeFailureKind,
   remoteScreenRectUploads,
   RemoteScreenRunLedger,
   RemoteScreenRttFloor,
@@ -161,7 +163,7 @@ function columnDecoded(runId: number, column: number, seq: number, rect: [number
 test("기둥 답 모으기 — 장은 모든 기둥이 답해야 한 번에, 사각형은 기둥 순서로 모여 나온다", () => {
   const gather = new RemoteScreenColumnGather(3, 2);
   assert.equal(gather.add({ kind: "opened", runId: 3, column: 1, width: 64, height: 32, simd: true }), null);
-  assert.deepEqual(gather.add({ kind: "opened", runId: 3, column: 0, width: 64, height: 32, simd: true }), { kind: "opened", runId: 3, width: 64, height: 32 });
+  assert.deepEqual(gather.add({ kind: "opened", runId: 3, column: 0, width: 64, height: 32, simd: true }), { kind: "opened", runId: 3, width: 64, height: 32, simd: true });
   assert.equal(gather.add(columnDecoded(3, 1, 1, [32, 0, 8, 8])), null, "한 기둥만 답했다");
   assert.equal(gather.add(columnDecoded(3, 1, 2, null)), null);
   const first = gather.add(columnDecoded(3, 0, 1, [0, 8, 16, 8]));
@@ -201,6 +203,23 @@ test("세션의 n 번째 실패: 초기화 → 스칼라 판 → 동영상 모�
   assert.equal(planRemoteScreenFailure(2), "scalarWorker");
   assert.equal(planRemoteScreenFailure(3), "videoMode");
   assert.equal(planRemoteScreenFailure(9), "videoMode");
+});
+
+test("디코더 사유 → 로그의 실패 종류 — 그 문구는 코덱 크레이트가 실제로 내는 것이다", () => {
+  const codecSource = ["difference.rs", "lib.rs"]
+    .map((file) => readFileSync(new URL(`../../src-tauri/remote/screen-codec/src/${file}`, import.meta.url), "utf8"))
+    .join("\n");
+  const cases: Array<[string, string, string]> = [
+    ["reconstruction hash mismatch at sequence 7", "checksum", "reconstruction hash mismatch"],
+    ["sequence gap: got 9, want 8", "sequence", "sequence gap"],
+    ["screen codec: waiting for a reset frame", "needsReset", "waiting for a reset frame"],
+  ];
+  for (const [error, kind, phrase] of cases) {
+    assert.equal(remoteScreenDecodeFailureKind(error), kind, error);
+    // 크레이트가 문구를 바꾸면 여기서 빨개진다 — 안 그러면 로그가 말없이 전부 corrupt 로 센다
+    assert.ok(codecSource.includes(phrase), `screen-codec 크레이트에 "${phrase}" 가 없다`);
+  }
+  assert.equal(remoteScreenDecodeFailureKind("bad"), "corrupt");
 });
 
 test("첫 화면 모으기 — 띠 수만큼 풀리면 한 번에, 그 뒤로는 오는 대로", () => {

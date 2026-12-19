@@ -51,7 +51,7 @@ import {
 } from "../../lib/remote-viewer-session";
 import { remoteViewerTabPaused } from "../../lib/remote-viewer-tabs";
 import { RemoteViewerVideoModeSync } from "../../lib/remote-viewer-video-mode";
-import { enqueueRemoteViewerCommand, warnRemoteViewerHotPathFailure } from "./remote-viewer-commands";
+import { enqueueRemoteViewerCommand, sendRemoteViewerScreenEvent, warnRemoteViewerHotPathFailure } from "./remote-viewer-commands";
 import { RemoteViewerSessionControls, type RemoteViewerSnapshotResult, type RemoteViewerTabSummary } from "./RemoteViewerToolbar";
 
 const remoteViewerCardBtnCls = "shrink-0 rounded border border-edge px-3 py-1.5 text-[12px] hover:bg-raised";
@@ -358,6 +358,7 @@ export function RemoteViewerSession({
           const nowMs = performance.now();
           if (stats.fps > 0 && nowMs - statsLoggedAtMs >= 10_000) {
             statsLoggedAtMs = nowMs;
+            const screenTotals = decoder.screenCodecTotals();
             ipc
               .remoteViewerVideoStats(sessionId, {
                 fps: stats.fps,
@@ -371,6 +372,10 @@ export function RemoteViewerSession({
                 inputEchoMs: stats.inputEchoMs === null ? null : Math.round(stats.inputEchoMs),
                 inputEchoMaxMs: stats.inputEchoMaxMs === null ? null : Math.round(stats.inputEchoMaxMs),
                 inputEchoCount: stats.inputEchoCount,
+                codec: stats.codec,
+                screenSimd: screenTotals.simd,
+                screenFailures: screenTotals.failures,
+                screenStalls: screenTotals.stalls,
               })
               .catch((e: unknown) => warnRemoteViewerHotPathFailure("video_stats", e));
           }
@@ -383,12 +388,16 @@ export function RemoteViewerSession({
         onScreenReset: (runId) => {
           void enqueueRemoteViewerCommand("screen_reset", () => ipc.remoteViewerScreenReset(sessionId, runId));
         },
+        onScreenCodecEvent: (event) => sendRemoteViewerScreenEvent(sessionId, "main", event),
         onScreenCodecGaveUp: (why) => {
           console.warn(`[remote-viewer] session #${sessionId}: the screen codec gave up, falling back to video mode: ${why}`);
+          const count = decoder.screenCodecTotals().failures;
           if (!h264) {
+            sendRemoteViewerScreenEvent(sessionId, "main", { kind: "gaveUp", count, then: "endSession" });
             endSession({ kind: "decoderFailed" }, true);
             return;
           }
+          sendRemoteViewerScreenEvent(sessionId, "main", { kind: "gaveUp", count, then: "h264" });
           setVideoMode(true);
           videoModeRef.current = true;
           videoModeSyncRef.current?.sync();

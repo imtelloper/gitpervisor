@@ -15,7 +15,7 @@ import {
   type RemoteVideoCodecName,
 } from "../../lib/remote-video-decoder";
 import { WindowControls } from "../WindowControls";
-import { closeRemoteViewerWindow, warnRemoteViewerHotPathFailure } from "./remote-viewer-commands";
+import { closeRemoteViewerWindow, sendRemoteViewerScreenEvent, warnRemoteViewerHotPathFailure } from "./remote-viewer-commands";
 
 // "silent" = 기다린 지 오래인데 영상 머리도 ViewEnded 도 없다. v0.28.0 이하 호스트는 OpenView 를 모르는 메시지로 조용히 버리고,
 // HelloAck 에 보조 화면 능력 표시가 없어 미리 알 수 없다. 표시만 바꾸고 수신은 그대로라 늦게라도 영상이 오면 "showing" 이 된다.
@@ -109,14 +109,18 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
           if (sessionId === null) return;
           ipc.remoteViewerScreenReset(sessionId, runId).catch((e: unknown) => warnRemoteViewerHotPathFailure("screen_reset", e));
         },
+        onScreenCodecEvent: (event) => sendRemoteViewerScreenEvent(sessionId, "extra", event),
         // 3번째 실패. 주 창처럼 세션을 [동영상 모드]로 내리면 주 화면까지 H.264 가 된다 — 이 창의 디코더만 처음(SIMD 판)부터 다시 띄워
         // 같은 실행을 초기화 장으로 잇는다. 다시 붙지 않으므로 호스트 재시작 · 역압 셈을 지나지 않는다.
         onScreenCodecGaveUp: (why) => {
           console.warn(`[remote-viewer] extra view: the screen codec failed again: ${why}`);
+          const count = decoder.screenCodecTotals().failures;
           if (recoveryAllowed()) {
+            sendRemoteViewerScreenEvent(sessionId, "extra", { kind: "gaveUp", count, then: "freshWorker" });
             decoder.retryScreenCodec();
             return;
           }
+          sendRemoteViewerScreenEvent(sessionId, "extra", { kind: "gaveUp", count, then: "viewFailed" });
           // 포기한 디코더는 오는 장을 버리며 곧바로 다음 장을 청한다 — 멈추지 않으면 [다시 보기]까지 호스트가 이 화면을 계속 인코딩해 보낸다.
           // 요청이 끊기면 호스트는 이미 보낸 장(요청 창 이하) 뒤로 쉰다. 그 몫은 [다시 보기]의 붙기 · 창 닫기가 셈에서 뺀다
           decoder.stop();

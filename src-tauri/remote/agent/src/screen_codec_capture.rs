@@ -13,7 +13,7 @@ use gpv_remote_core::flv::FlvCursorShape;
 use gpv_remote_core::wire::{SCREEN_FIRST_SCREEN_STRIPS, SCREEN_FRAMES_IN_FLIGHT_MAX, SCREEN_FRAMES_WITHOUT_REQUEST, VIDEO_FRAME_MAX_BYTES};
 use gpv_screen_codec::{screen_codec_columns, EncodedScreenFrame, ScreenCodecError, ScreenEncoder, SCREEN_QUALITY_COARSEST};
 
-use crate::native_capture::{next_capture_due, CaptureBgraSource, CaptureLoopStats, NativeCaptureArgs, CAPTURE_EXIT_BAD_ARGS, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_OK};
+use crate::native_capture::{host_logical_cpus, next_capture_due, CaptureBgraSource, CaptureFrameLog, CaptureLoopStats, NativeCaptureArgs, CAPTURE_EXIT_BAD_ARGS, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_OK};
 use crate::screen_rate_control::ScreenRateControl;
 
 pub(crate) const SCREEN_PULL_MESSAGE_BYTES: usize = 13;
@@ -96,7 +96,7 @@ fn top_rows(bgra: &[u8], width: u32, rows: u32) -> &[u8] {
 
 /// `columns` = 부호기가 이 화면에 고른 세로 기둥 수(`gpv_screen_codec::screen_codec_columns`).
 pub(crate) fn screen_codec_threads(columns: usize) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let cores = host_logical_cpus();
     if columns <= 1 {
         return (cores / 2).clamp(1, SCREEN_CODEC_THREADS_MAX);
     }
@@ -246,7 +246,15 @@ fn encode_screen_frame_within_limit(
 
 /// BGRA 원본을 gsc 로 부호화해 FLV 로 낸다. `requests` 는 감독 루프가 쓰는 stdin 이다. 돌려주는 값이 종료 코드다.
 pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, request: &NativeCaptureArgs, requests: impl Read + Send + 'static, output: impl Write) -> i32 {
-    let mut encoder = match ScreenEncoder::new(request.width, request.height, screen_codec_threads(screen_codec_columns(request.width, request.height))) {
+    #[cfg(feature = "remote-fault-injection")]
+    let mut faults = crate::capture_fault_injection::ScreenCaptureFaults::new(crate::capture_fault_injection::capture_fault_from_env());
+    #[cfg(feature = "remote-fault-injection")]
+    if faults.open_fails() {
+        agent_log!("capture: fault injection fails the screen codec open");
+        return CAPTURE_EXIT_ENCODER_OPEN_FAILED;
+    }
+    let threads = screen_codec_threads(screen_codec_columns(request.width, request.height));
+    let mut encoder = match ScreenEncoder::new(request.width, request.height, threads) {
         Ok(encoder) => encoder,
         Err(problem) => {
             agent_log!("capture: {problem}");
@@ -271,6 +279,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
     let mut last_grab: Option<Instant> = None;
     let mut rate = ScreenRateControl::new(started);
     let mut stats = CaptureLoopStats::new(started);
+    let mut frame_log = CaptureFrameLog::from_env(request, started, Some(threads));
     // 몫이 없을 때 잡힌 그림 — 몫이 오면 그때까지 새 그림이 없으면 이것을 낸다.
     let mut held = Vec::new();
     let mut has_held = false;
@@ -417,13 +426,22 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
             }
             Some((Ok((kind, quality)), capture_took, encode_took)) => {
                 stats.on_frame(capture_took, encode_took, Some(out.len()));
+                // 띠는 첫 장의 그림을 나눠 내는 동안 원본이 더 바뀌었을 수 있다 — 바뀐 때를 싣지 않는다
+                let changed = if is_strip { None } else { source.shown_picture_changed_at() };
+                frame_log.on_frame(ts_ms, capture_took, encode_took, out.len(), Some(quality), kind == EncodedScreenFrame::Reset, changed);
                 Some((kind == EncodedScreenFrame::Reset, quality))
             }
         };
         // 모양은 장이 없어도 낸다 — 화면이 멈춘 채 커서만 바뀌면 H.264 경로는 같은 그림의 장을 하나 더 내 그 앞에 모양을 실었다
         let cursor = source.take_cursor_shape();
+        #[cfg(feature = "remote-fault-injection")]
+        let after_frame = frame.and_then(|_| faults.on_frame(&mut out));
         if let Err(code) = writer.write(cursor.as_ref(), frame.map(|(reset, _)| (reset, out.as_slice())), ts_ms) {
             return code;
+        }
+        #[cfg(feature = "remote-fault-injection")]
+        if let Some(after) = after_frame {
+            return crate::capture_fault_injection::finish_after_screen_frame(after);
         }
         if let Some((is_reset, quality)) = frame {
             shared.state.lock().unwrap_or_else(|e| e.into_inner()).sent += 1;

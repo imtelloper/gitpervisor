@@ -627,6 +627,34 @@ impl HostScreenResetGate {
     }
 }
 
+/// 뷰어의 `ScreenReset` 을 어떻게 했나 — 로그 한 줄(`[screen-codec] host reset-…`). 뷰어 쪽 사건 줄과 맞대어 "청한 초기화가 실제로 나갔나"를 센다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostScreenResetOutcome {
+    /// 도우미에 넘겼다(밀렸던 것을 간격이 찬 뒤 넘긴 것도).
+    Followed,
+    /// 간격(`HOST_SCREEN_RESET_MIN_INTERVAL_MS`) 안이라 미뤘다 — 찬 뒤 한 번 따른다.
+    Deferred,
+    /// 지난 실행 · H.264 실행의 것이라 버렸다.
+    Ignored,
+}
+
+/// 실행 하나에 이만큼만 쓴다 — 고장 난 뷰어가 5초마다 다시 청해도 로그가 줄을 서지 않게(로그 쓰기가 영상 경로를 멈춘 적이 있다).
+pub const HOST_SCREEN_RESET_LOG_LINES_PER_RUN: u32 = 6;
+
+/// `logged` = 이 실행에서 이미 쓴 줄 수. 상한을 넘으면 None, 마지막 줄에는 그 뒤로 안 쓴다고 적는다.
+pub fn host_screen_reset_log_line(outcome: HostScreenResetOutcome, view: u8, run_id: u32, frames_forwarded: u32, logged: u32) -> Option<String> {
+    if logged >= HOST_SCREEN_RESET_LOG_LINES_PER_RUN {
+        return None;
+    }
+    let outcome = match outcome {
+        HostScreenResetOutcome::Followed => "followed",
+        HostScreenResetOutcome::Deferred => "deferred",
+        HostScreenResetOutcome::Ignored => "ignored",
+    };
+    let last = if logged + 1 == HOST_SCREEN_RESET_LOG_LINES_PER_RUN { " (no more reset lines for this run)" } else { "" };
+    Some(format!("[screen-codec] host reset-{outcome} view={view} run={run_id} after-frames={frames_forwarded}{last}"))
+}
+
 /// 뷰어의 `ScreenRequest` 를 도우미에 넘길 값(계약 §1-3). `last` = 이 실행에서 마지막으로 넘긴 `(drawn, up_to)`, `forwarded` = 이 실행에서
 /// 뷰어로 넘긴 장 수. 뷰어는 믿지 않는다: 넘긴 것보다 많이 그렸다고 하지 못하고, 걸린 장은 `SCREEN_FRAMES_IN_FLIGHT_MAX` 를 넘지 못한다.
 /// 두 값은 줄어들지 않는다(늦게 온 옛 요청 · 창이 줄어든 요청은 지난 값을 남긴다). None = 넘길 것이 없다(바뀐 것이 없다).
@@ -1509,6 +1537,23 @@ mod tests {
         gate.want();
         gate.cancel();
         assert!(!gate.take_due(T0 + 10 * HOST_SCREEN_RESET_MIN_INTERVAL_MS) && gate.wait_ms(T0).is_none());
+    }
+
+    #[test]
+    fn each_screen_reset_decision_is_one_tagged_line_and_only_the_first_few_of_a_run_are_logged() {
+        assert_eq!(
+            host_screen_reset_log_line(HostScreenResetOutcome::Followed, 0, 4, 120, 0).as_deref(),
+            Some("[screen-codec] host reset-followed view=0 run=4 after-frames=120")
+        );
+        assert_eq!(
+            host_screen_reset_log_line(HostScreenResetOutcome::Deferred, 2, 4, 0, 1).as_deref(),
+            Some("[screen-codec] host reset-deferred view=2 run=4 after-frames=0")
+        );
+        assert_eq!(
+            host_screen_reset_log_line(HostScreenResetOutcome::Ignored, 0, 3, 7, HOST_SCREEN_RESET_LOG_LINES_PER_RUN - 1).as_deref(),
+            Some("[screen-codec] host reset-ignored view=0 run=3 after-frames=7 (no more reset lines for this run)")
+        );
+        assert_eq!(host_screen_reset_log_line(HostScreenResetOutcome::Followed, 0, 4, 120, HOST_SCREEN_RESET_LOG_LINES_PER_RUN), None);
     }
 
     #[test]

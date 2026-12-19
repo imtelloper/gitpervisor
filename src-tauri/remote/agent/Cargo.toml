@@ -9,6 +9,9 @@ publish = false
 # 프로필이 아니라 피처로 가른다 — prod 모드 e2e 빌드가 릴리스 프로필로도 켤 수 있어야 하고, 출하 빌드에는
 # "입력을 파일에 적는" 코드가 컴파일되지 않아야 한다.
 fake-agent = []
+# 화면 코덱 캡쳐 자식의 결함 주입(src/capture_fault_injection.rs — 환경 변수 GPV_REMOTE_FAULT). 개발 · 시험 빌드 전용이다: 출하 빌드에 넣으면
+# 환경 변수 하나로 원격 화면이 깨진다. 메인 크레이트의 `remote_fault_injection_never_reaches_a_release_build` 가 릴리스 설정을 지킨다.
+remote-fault-injection = []
 
 # 네트워크 크레이트(iroh · reqwest · hyper · quinn · tokio)를 넣지 않는다 — 관리자 권한으로 돌 수 있는 프로세스에
 # 네트워크 코드가 없다는 것이 이 크레이트의 존재 이유다(설계서 §3.1, §12.3 ② 구조 테스트).

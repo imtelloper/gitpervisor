@@ -428,12 +428,12 @@ impl CaptureSupervision {
                 Some(CaptureSupervisorEvent::OutputEnded { run }) => {
                     // 이미 거둔 실행이 남긴 이벤트는 흘려보낸다.
                     if matches!(&self.phase, CapturePhase::Running { child, .. } if child.run == run) {
-                        self.finish_failed_run(Duration::from_millis(CAPTURE_EXIT_GRACE_MS), EncoderFallback::on_capture_exited);
+                        self.finish_failed_run(Duration::from_millis(CAPTURE_EXIT_GRACE_MS), EncoderFallback::on_capture_exited, CaptureRunEnd::Exited);
                     }
                 }
                 None => match &self.phase {
                     // 종료 코드를 기다리지 않고 기한에 죽인다 — 인코더를 못 열고도 끝나지 않는 ffmpeg 가 있다(M0 V2: amf).
-                    CapturePhase::Running { .. } => self.finish_failed_run(Duration::ZERO, EncoderFallback::on_first_frame_timeout),
+                    CapturePhase::Running { .. } => self.finish_failed_run(Duration::ZERO, EncoderFallback::on_first_frame_timeout, CaptureRunEnd::FirstFrameTimeout),
                     CapturePhase::WaitingToRetry { .. } => self.retry_once_the_desktop_is_back(),
                     CapturePhase::Idle => {}
                 },
@@ -450,7 +450,7 @@ impl CaptureSupervision {
         }
     }
 
-    fn finish_failed_run(&mut self, exit_grace: Duration, failure: fn(&mut EncoderFallback) -> EncoderFallbackStep) {
+    fn finish_failed_run(&mut self, exit_grace: Duration, failure: fn(&mut EncoderFallback) -> EncoderFallbackStep, ended: CaptureRunEnd) {
         let CapturePhase::Running { child, first_frame_deadline, stand_in } = std::mem::replace(&mut self.phase, CapturePhase::Idle) else { return };
         self.drop_screen_requests();
         // `--logon-child` 에는 "이 사용자로 띄우기"가 없다(그 사용자가 SYSTEM 이다) — 인코더 탓 규칙을 그대로 탄다
@@ -507,7 +507,14 @@ impl CaptureSupervision {
             self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(CAPTURE_DISPLAY_WAKE_RETRY_MS) };
             return;
         }
-        match failure(&mut wanted.fallback) {
+        let step = failure(&mut wanted.fallback);
+        let encoder_name = |index: usize| wanted.request.candidates.get(index).map_or("-", |spec| spec.encoder_name);
+        let next_encoder = match step {
+            EncoderFallbackStep::NextCandidate { candidate } => Some(encoder_name(candidate)),
+            _ => None,
+        };
+        agent_log!("{}", capture_run_failure_line(encoder_name(candidate), code, ended, step, wanted.fallback.consecutive_failures(), next_encoder));
+        match step {
             EncoderFallbackStep::Retry { delay_ms } => self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(delay_ms) },
             EncoderFallbackStep::NextCandidate { candidate } => {
                 let detail = wanted.request.candidates.get(candidate).map(|spec| spec.encoder_name.to_string());
@@ -586,7 +593,11 @@ impl CaptureSupervision {
                 };
                 match relayed {
                     Some(relayed) => Ok(relayed),
-                    None => RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display())),
+                    None => {
+                        #[cfg(feature = "remote-fault-injection")]
+                        let program = &crate::capture_fault_injection::capture_program_for_fault(program, spec.encoder_name, (spec.encoder_name == "gsc").then(crate::capture_fault_injection::capture_fault_from_env).flatten());
+                        RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display()))
+                    }
                 }
             }
             None => Err("this agent's own path could not be read at startup, so it cannot start its capture child".to_string()),
@@ -605,6 +616,31 @@ impl CaptureSupervision {
             }
         }
     }
+}
+
+/// 실행이 어떻게 끝났나 — 감독의 판정 줄에 적는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureRunEnd {
+    Exited,
+    /// 첫 장이 `ENCODER_FIRST_FRAME_TIMEOUT_MS` 안에 안 와 감독이 죽였다.
+    FirstFrameTimeout,
+}
+
+/// 인코더 탓으로 센 끝 하나와 감독의 다음 걸음 — 로그 한 줄. 화면 코덱 자식이면 `[screen-codec] host` 꼬리표를 붙인다: 뷰어의 사건 줄과
+/// 같이 grep 해 "gsc 가 몇 번 죽었고 H.264 로 몇 번 내려갔나"를 센다(`then=next-candidate encoder=…` 가 내려간 것이다).
+fn capture_run_failure_line(encoder: &str, code: Option<i32>, ended: CaptureRunEnd, step: EncoderFallbackStep, failures_in_a_row: u32, next_encoder: Option<&str>) -> String {
+    let tag = if encoder == crate::native_capture::NativeCaptureEncoder::ScreenCodec.name() { "[screen-codec] host " } else { "" };
+    let ended = match ended {
+        CaptureRunEnd::Exited => "exited",
+        CaptureRunEnd::FirstFrameTimeout => "first-frame-timeout",
+    };
+    let code = code.map_or_else(|| "none".to_owned(), |code| code.to_string());
+    let then = match step {
+        EncoderFallbackStep::Retry { delay_ms } => format!("retry-same delay-ms={delay_ms} failures-in-a-row={failures_in_a_row}"),
+        EncoderFallbackStep::NextCandidate { .. } => format!("next-candidate encoder={}", next_encoder.unwrap_or("-")),
+        EncoderFallbackStep::EndSession => "end-session".to_owned(),
+    };
+    format!("{tag}capture-failed encoder={encoder} ended={ended} exit={code} then={then}")
 }
 
 /// 캡쳐 자식 하나 — 이 도우미가 띄운 것이거나, 권한 입력 중계가 지금의 입력 데스크톱에 SYSTEM 으로 띄운 것(부록 D-7).
@@ -1059,6 +1095,22 @@ mod tests {
         let written = written_net_frames(&written);
         let messages = exited_frames(&written);
         assert_eq!(messages[..2], [&exited_with(CAPTURE_EXIT_ENCODER_OPEN_FAILED), &fell_back_to("openh264")], "{messages:?}");
+    }
+
+    #[test]
+    fn a_failed_capture_run_is_one_line_and_only_screen_codec_runs_carry_the_screen_codec_tag() {
+        assert_eq!(
+            capture_run_failure_line("gsc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited, EncoderFallbackStep::NextCandidate { candidate: 1 }, 0, Some("mf-hw")),
+            format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit={CAPTURE_EXIT_ENCODER_OPEN_FAILED} then=next-candidate encoder=mf-hw")
+        );
+        assert_eq!(
+            capture_run_failure_line("gsc", None, CaptureRunEnd::FirstFrameTimeout, EncoderFallbackStep::Retry { delay_ms: 500 }, 2, None),
+            "[screen-codec] host capture-failed encoder=gsc ended=first-frame-timeout exit=none then=retry-same delay-ms=500 failures-in-a-row=2"
+        );
+        assert_eq!(
+            capture_run_failure_line("mf-sw", Some(101), CaptureRunEnd::Exited, EncoderFallbackStep::EndSession, 5, None),
+            "capture-failed encoder=mf-sw ended=exited exit=101 then=end-session"
+        );
     }
 
     #[test]

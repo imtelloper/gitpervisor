@@ -240,7 +240,12 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
     match (request.source, request.encoder) {
         #[cfg(feature = "fake-agent")]
         (NativeCaptureSource::TestPattern, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec) => {
-            encode(&mut crate::capture_test_pattern::TestPatternSource::new(request.width, request.height))
+            // 벤치(`tests/bench/remote-fps.mjs`)가 장면 파일을 주면 시험 무늬 대신 그것을 띄운다
+            match crate::capture_corpus::CorpusSource::from_env(request.width, request.height) {
+                Some(Ok(mut corpus)) => encode(&mut corpus),
+                Some(Err(code)) => code,
+                None => encode(&mut crate::capture_test_pattern::TestPatternSource::new(request.width, request.height)),
+            }
         }
         #[cfg(target_os = "linux")]
         (NativeCaptureSource::X11 { left, top, width, height }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::ScreenCodec) => match open_x11_capture_source(left, top, width, height, &request) {
@@ -307,6 +312,12 @@ pub(crate) trait CaptureBgraSource {
     /// Ok(Some(bgra)) = 내보낼 크기(`--size`)의 BGRA 한 장(행 간격 = 폭 × 4), Ok(None) = 그때까지 화면이 바뀌지 않았다(아무것도 내지 않는다),
     /// Err(code) = 그 종료 코드로 캡쳐를 끝낸다.
     fn next_frame(&mut self, wait_until: std::time::Instant) -> Result<Option<&[u8]>, i32>;
+
+    /// 마지막으로 낸 그림이 원본에서 바뀐 시각 — 벤치의 장 기록(`CaptureFrameLog`)만 쓴다. 바뀐 때를 아는 원본(장면 묶음)만 Some.
+    /// 긁기 시작한 시각으로 지연을 재면 원본이 바뀌기를 기다린 시간이 지연에 섞인다(30fps 장면이면 최대 33ms).
+    fn shown_picture_changed_at(&self) -> Option<std::time::Instant> {
+        None
+    }
 
     /// 마지막으로 내지 않은 커서 모양(input-1 1단계) — 바뀌었고 보일 때만 Some, 숨었으면 한 번 숨음 표지(`FlvCursorShape::hidden`, §10-P).
     /// 모양을 모르는 원본은 늘 None.
@@ -439,6 +450,7 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
     let started = Instant::now();
     let mut next_request = started;
     let mut stats = CaptureLoopStats::new(started);
+    let mut frame_log = CaptureFrameLog::from_env(request, started, None);
     let mut refine = OpenH264StillRefine::new(request.fps, request.max_kbps);
     loop {
         // 간격은 한 장을 청하기 시작한 시각부터 센다 — 돌아온 뒤부터 세면 긁는 시간(X11 약 5ms)만큼 주기가 늘어 30fps 요청이 27fps 가
@@ -462,6 +474,7 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
             Ok(Some(bgra)) => bgra,
             Ok(None) if refine.wants_refine() => {
                 let ts_ms = started.elapsed().as_millis() as u32;
+                let encode_started = Instant::now();
                 let annexb = match encoder.encode_last_picture(ts_ms) {
                     Ok(annexb) => annexb,
                     Err(problem) => {
@@ -471,6 +484,8 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
                 };
                 refine.on_refine_frame();
                 stats.on_refine_output(annexb.len());
+                // 보정 장도 FLV 로 나가 뷰어가 풀고 그린다 — 기록에서 빠지면 벤치의 세 셈(host · decoded · painted)이 어긋난다
+                frame_log.on_refine_frame(ts_ms, encode_started.elapsed(), annexb.len());
                 if let Err(code) = writer.write_access_unit(annexb, ts_ms) {
                     return code;
                 }
@@ -493,7 +508,9 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
                 return CAPTURE_EXIT_ENCODE_FAILED;
             }
         };
-        stats.on_frame(capture_took, encode_started.elapsed(), Some(annexb.len()));
+        let encode_took = encode_started.elapsed();
+        stats.on_frame(capture_took, encode_took, Some(annexb.len()));
+        frame_log.on_frame(ts_ms, capture_took, encode_took, annexb.len(), None, false, source.shown_picture_changed_at());
         refine.on_real_frame(annexb.len());
         if let Some(shape) = source.take_cursor_shape() {
             cursor_shapes.put(shape);
@@ -631,6 +648,94 @@ impl CaptureLoopStats {
     }
 }
 
+/// 원격 초당 장 수 벤치(`tests/bench/remote-fps.mjs`)가 흉내 낼 PC 의 논리 프로세서 수(가짜 도우미 빌드에서만 읽는다).
+#[cfg(feature = "fake-agent")]
+const FAKE_LOGICAL_CPUS_ENV: &str = "GPV_REMOTE_FAKE_LOGICAL_CPUS";
+/// 같은 벤치의 장마다 기록이 갈 폴더 — 캡쳐 자식마다 `capture-<pid>.jsonl`.
+#[cfg(feature = "fake-agent")]
+const FAKE_FRAME_LOG_ENV: &str = "GPV_REMOTE_FAKE_FRAME_LOG";
+
+/// 인코더 스레드 수를 정하는 곳은 전부 이것을 본다. Windows 의 `available_parallelism` 은 프로세스 선호도를 보지 않는다(GetSystemInfo) —
+/// 벤치가 호스트 프로세스를 코어 4개에 묶어도 이 PC 의 24코어 몫으로 스레드를 띄워 서로 다툰다(코어보다 많으면 파면 진행이 크게
+/// 느려진다 — `gpv_screen_codec` 의 screen_column_threads 주석, 2026-12-17). 그래서 벤치는 흉내 낼 PC 의 수를 따로 준다.
+pub(crate) fn host_logical_cpus() -> usize {
+    #[cfg(feature = "fake-agent")]
+    if let Some(cpus) = std::env::var(FAKE_LOGICAL_CPUS_ENV).ok().and_then(|text| text.trim().parse::<usize>().ok()).filter(|cpus| (1..=1024).contains(cpus)) {
+        return cpus;
+    }
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// 벤치용 장마다 한 줄(JSON) — 10초 묶음(`CaptureLoopStats`)으로는 분포를 못 본다. 가짜 도우미 빌드에서 `GPV_REMOTE_FAKE_FRAME_LOG` 를
+/// 줬을 때만 열린다. 출하 빌드에서는 늘 비어 있다. 화면 내용은 적지 않는다 — 시각 · 크기 · 바이트 수만(§11.6).
+/// 쓰기가 실패하면 한 번 알리고 기록만 그만둔다 — 벤치의 기록 때문에 캡쳐가 멈추면 안 된다.
+pub(crate) struct CaptureFrameLog {
+    file: Option<std::fs::File>,
+    /// FLV 타임스탬프 0 — `chg` 를 같은 기준(ms)으로 적는다.
+    started: std::time::Instant,
+}
+
+impl CaptureFrameLog {
+    /// 첫 줄은 이 실행의 인자와 시각 기준 — `startUnixMs` 는 `started`(FLV 타임스탬프 0)의 유닉스 시각(ms)이다. 같은 PC 의 뷰어가
+    /// `performance.timeOrigin + performance.now()` 와 빼서 캡쳐 → 그리기 지연을 잰다.
+    #[cfg_attr(not(feature = "fake-agent"), allow(unused_variables))]
+    pub(crate) fn from_env(request: &NativeCaptureArgs, started: std::time::Instant, threads: Option<usize>) -> Self {
+        #[cfg(feature = "fake-agent")]
+        if let Some(dir) = std::env::var_os(FAKE_FRAME_LOG_ENV) {
+            let path = std::path::Path::new(&dir).join(format!("capture-{}.jsonl", std::process::id()));
+            let start_unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64() * 1000.0) - started.elapsed().as_secs_f64() * 1000.0;
+            let head = serde_json::json!({
+                "encoder": request.encoder.name(), "width": request.width, "height": request.height, "fps": request.fps,
+                "maxKbps": request.max_kbps, "threads": threads, "logicalCpus": host_logical_cpus(), "startUnixMs": start_unix_ms,
+            });
+            let file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    agent_log!("capture: the frame log {} could not be opened: {error}", path.display());
+                    None
+                }
+            };
+            let mut log = Self { file, started };
+            log.write_line(&head.to_string());
+            return log;
+        }
+        Self { file: None, started }
+    }
+
+    /// `ts_ms` = 그 장의 FLV 타임스탬프. H.264 루프는 긁은 뒤, gsc 루프는 긁기 전에 찍는다 — 벤치가 `grab` 으로 맞춘다.
+    /// `changed` = 원본에서 그 그림이 바뀐 시각(`shown_picture_changed_at`) — `chg`(started 기준 ms)로 적고, 벤치는 지연을 여기서 잰다.
+    pub(crate) fn on_frame(&mut self, ts_ms: u32, grab: std::time::Duration, encode: std::time::Duration, bytes: usize, quality: Option<u8>, reset: bool, changed: Option<std::time::Instant>) {
+        if self.file.is_none() {
+            return;
+        }
+        let quality = quality.map_or_else(|| "null".to_owned(), |quality| quality.to_string());
+        let changed = changed.map_or_else(|| "null".to_owned(), |at| format!("{:.3}", at.saturating_duration_since(self.started).as_secs_f64() * 1000.0));
+        self.write_line(&format!(
+            r#"{{"ts":{ts_ms},"grab":{:.3},"enc":{:.3},"bytes":{bytes},"q":{quality},"reset":{reset},"chg":{changed}}}"#,
+            grab.as_secs_f64() * 1000.0,
+            encode.as_secs_f64() * 1000.0
+        ));
+    }
+
+    /// OpenH264 정지 보정 장 — 원본은 그대로고 마지막 그림을 다시 넣었다. 긁지 않았으니 `grab` 0, 바뀐 때가 없으니 `chg` null.
+    pub(crate) fn on_refine_frame(&mut self, ts_ms: u32, encode: std::time::Duration, bytes: usize) {
+        if self.file.is_none() {
+            return;
+        }
+        self.write_line(&format!(r#"{{"ts":{ts_ms},"grab":0,"enc":{:.3},"bytes":{bytes},"q":null,"reset":false,"chg":null,"refine":true}}"#, encode.as_secs_f64() * 1000.0));
+    }
+
+    fn write_line(&mut self, line: &str) {
+        use std::io::Write;
+        let Some(file) = self.file.as_mut() else { return };
+        // 한 줄 = 쓰기 한 번 — 감독 루프가 자식을 죽여도 쓴 줄은 남는다(버퍼에 들고 있지 않는다)
+        if let Err(error) = file.write_all(format!("{line}\n").as_bytes()) {
+            agent_log!("capture: the frame log stopped: {error}");
+            self.file = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,6 +746,25 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_frame_log_carries_when_the_picture_changed_and_marks_refine_frames() {
+        use std::time::{Duration, Instant};
+        let path = std::env::temp_dir().join(format!("gpv-frame-log-test-{}.jsonl", std::process::id()));
+        let started = Instant::now();
+        let mut log = CaptureFrameLog { file: Some(std::fs::File::create(&path).unwrap()), started };
+        log.on_frame(40, Duration::from_millis(3), Duration::from_millis(7), 900, Some(60), false, Some(started + Duration::from_micros(33_333)));
+        log.on_frame(80, Duration::from_millis(3), Duration::from_millis(7), 900, None, true, None);
+        log.on_refine_frame(120, Duration::from_millis(2), 40);
+        drop(log);
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(lines[0]["chg"].as_f64(), Some(33.333));
+        assert_eq!((lines[0]["q"].as_u64(), lines[0]["refine"].as_bool()), (Some(60), None));
+        assert!(lines[1]["chg"].is_null() && lines[1]["reset"] == true);
+        assert_eq!((lines[2]["ts"].as_u64(), lines[2]["grab"].as_f64(), lines[2]["refine"].as_bool()), (Some(120), Some(0.0), Some(true)));
+        assert!(lines[2]["chg"].is_null());
     }
 
     #[test]

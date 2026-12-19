@@ -67,6 +67,10 @@ pub(crate) struct RemoteBinaryPaths {
     pub agent: PathBuf,
 }
 
+/// 벤치가 릴리스 프로필로 구운 net · 도우미가 있는 폴더(`remote_binary_paths`).
+#[cfg(feature = "remote-dev-tools")]
+const REMOTE_BIN_DIR_ENV: &str = "GPV_REMOTE_BIN_DIR";
+
 fn remote_binary_file_name(base: &str) -> String {
     format!("{base}{}", std::env::consts::EXE_SUFFIX)
 }
@@ -79,6 +83,17 @@ fn remote_binary_file_name(base: &str) -> String {
 /// 폴더 이름이 내용 해시라, 이 폴더를 공유하는 샤드·dev 앱이 서로 다른 빌드의 바이너리를 집지 않는다.
 pub(crate) fn remote_binary_paths(app: &AppHandle) -> Result<RemoteBinaryPaths, IpcError> {
     let missing = |what: &dyn std::fmt::Display| IpcError::new(ErrorCode::ToolNotFound, text_remote::remote_binary_missing(what));
+    // 원격 초당 장 수 벤치(tests/bench/remote-fps.mjs)는 net · 도우미를 릴리스 프로필로 따로 굽는다 — 디버그 도우미의 인코드 시간은
+    // 출하본의 것이 아니다. 그 폴더를 그대로 쓴다(사본을 만들지 않는다 — 벤치만 쓰는 폴더라 잠겨도 된다). dev 도구 빌드에만 있다.
+    #[cfg(feature = "remote-dev-tools")]
+    if let Some(dir) = std::env::var_os(REMOTE_BIN_DIR_ENV) {
+        let dir = PathBuf::from(dir);
+        let paths = RemoteBinaryPaths { net: dir.join(remote_binary_file_name(REMOTE_NET_BIN)), agent: dir.join(remote_binary_file_name(REMOTE_AGENT_BIN)) };
+        if let Some(absent) = [&paths.net, &paths.agent].into_iter().find(|path| !path.is_file()) {
+            return Err(missing(&absent.display()));
+        }
+        return Ok(paths);
+    }
     let main_exe = std::env::current_exe().map_err(|e| missing(&e))?;
     let Some(built_dir) = main_exe.parent() else {
         return Err(missing(&main_exe.display()));
@@ -1393,5 +1408,104 @@ mod tests {
         assert!(wait_or_kill_remote_child(&mut lingering, Duration::from_millis(150)).unwrap().is_none());
         assert!(started.elapsed() >= Duration::from_millis(150));
         assert!(lingering.try_wait().unwrap().is_some(), "killed child must already be reaped");
+    }
+
+    /// 원격 초당 장 수 벤치(tests/bench/remote-fps.mjs)의 스위치는 dev 피처 빌드에만 있어야 한다 — 출하본이 환경 변수 하나로 장면 파일을
+    /// 화면 대신 보내거나 net · 도우미를 다른 폴더에서 집으면 안 된다. 스위치 이름의 정의가 cfg 아래에 있으면 피처 없는 빌드에서 그
+    /// 이름을 쓰는 코드는 컴파일되지 않으므로, 이름 리터럴이 (가) cfg 로 묶인 모듈 파일 안이나 (나) 바로 윗줄이 그 피처의 cfg 인 곳에만
+    /// 있는지 본다. 이름은 조각으로 둔다 — 통째로 쓰면 이 시험이 자기 자신을 잡는다.
+    #[test]
+    fn remote_bench_switches_exist_only_in_dev_feature_builds() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let gated_modules = [
+            ("remote/agent/src", "capture_corpus", "fake-agent"),
+            ("remote/agent/src", "capture_fault_injection", "remote-fault-injection"),
+            ("remote/net/src", "dev_link_emulation", "local-test-relay"),
+        ];
+        for (dir, module, feature) in gated_modules {
+            let lib = std::fs::read_to_string(root.join(dir).join("lib.rs")).unwrap();
+            let lines: Vec<&str> = lib.lines().map(str::trim).collect();
+            let at = lines.iter().position(|line| *line == format!("mod {module};")).unwrap_or_else(|| panic!("{dir}/lib.rs declares no mod {module}"));
+            assert_eq!(lines[at - 1], format!("#[cfg(feature = \"{feature}\")]"), "{dir}/lib.rs: mod {module} must compile only with {feature}");
+        }
+        let switches = [
+            ("FAKE_CORPUS", "fake-agent"),
+            ("FAKE_LOGICAL_CPUS", "fake-agent"),
+            ("FAKE_FRAME_LOG", "fake-agent"),
+            ("FAULT", "remote-fault-injection"),
+            ("DEV_LINK", "local-test-relay"),
+            ("BIN_DIR", "remote-dev-tools"),
+        ];
+        // 조각으로 둔다 — 이 파일도 훑으므로 통째로 쓰면 아래의 "조립된 이름" 검사가 이 시험을 잡는다
+        let prefix = ["GPV", "REMOTE", ""].join("_");
+        let mut found = vec![0; switches.len()];
+        let mut stack: Vec<std::path::PathBuf> = ["src", "remote/agent/src", "remote/net/src", "remote/core/src", "remote/bins/src"].iter().map(|dir| root.join(dir)).collect();
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                stack.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") || gated_modules.iter().any(|(_, module, _)| path.file_stem().is_some_and(|stem| stem == *module)) {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                // format!("…{x}") · concat!("…", "FAKE_…") 로 조립한 이름은 아래의 리터럴 검사를 지난다 — 조립 자체를 막는다(CLAUDE.md: 식별자를 런타임에 조립하지 않는다)
+                assert!(
+                    !line.contains(&format!("{prefix}\"")) && !line.contains(&format!("{prefix}{{")),
+                    "{}:{} assembles a {prefix}… name — write the whole name as one literal so this test can see it",
+                    path.display(),
+                    index + 1
+                );
+                for (switch, (name, feature)) in switches.iter().enumerate() {
+                    if !line.contains(&format!("\"{prefix}{name}")) {
+                        continue;
+                    }
+                    found[switch] += 1;
+                    let above = index.checked_sub(1).map_or("", |above| lines[above].trim());
+                    assert_eq!(above, format!("#[cfg(feature = \"{feature}\")]"), "{}:{} names {prefix}{name} outside the {feature} feature", path.display(), index + 1);
+                }
+            }
+        }
+        // 이름을 바꾸거나 지워서 검사가 아무것도 안 보게 되면 빨개진다 — 모듈 안에만 있는 둘(장면 · 회선)은 위의 mod 선언이 지킨다
+        for ((name, _), count) in switches.iter().zip(found) {
+            assert!(count > 0 || matches!(*name, "FAKE_CORPUS" | "FAULT" | "DEV_LINK"), "{prefix}{name} was not found — update this test");
+        }
+    }
+
+    /// 원격 결함 주입(도우미 capture_fault_injection.rs · 뷰어 remote-screen-fault.ts)은 개발 빌드 전용이다 — 출하본이 환경 변수 하나로 원격
+    /// 화면을 깨뜨리면 안 된다. 릴리스 설치 파일을 굽는 설정 어디에서도 그 피처(또는 그것을 켜는 dev-tools)가 켜지지 않는지 본다. 뷰어 쪽은
+    /// 릴리스 번들을 구워 보는 tests/remote/check-remote-fault-not-shipped.mjs 가 지킨다.
+    #[test]
+    fn remote_fault_injection_never_reaches_a_release_build() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo = root.parent().unwrap();
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        // 조각으로 둔다 — 통째로 쓰면 이 파일(src-tauri/src)을 훑는 다른 검사가 이 시험을 잡을 수 있다
+        let feature = ["remote", "fault", "injection"].join("-");
+        let release_yml = read(&repo.join(".github/workflows/release.yml"));
+        let stage = read(&repo.join("scripts/stage-remote-bins.mjs"));
+        for (path, text) in [
+            ("release.yml", release_yml.clone()),
+            ("stage-remote-bins.mjs", stage.clone()),
+            ("tauri.conf.json", read(&root.join("tauri.conf.json"))),
+            ("tauri.remote-bins.conf.json", read(&root.join("tauri.remote-bins.conf.json"))),
+            ("src-tauri/Cargo.toml", read(&root.join("Cargo.toml"))),
+        ] {
+            assert!(!text.contains(&feature), "{path} names the {feature} feature");
+        }
+        // 릴리스의 원격 실행 파일은 stage-remote-bins 가 피처 없이 굽는다 — dev-tools 가 이 피처를 켠다
+        assert!(stage.contains("\"gpv-remote-bins\"") && !stage.contains("--features") && !stage.contains("--all-features"), "stage-remote-bins.mjs builds the remote binaries with features");
+        assert!(!release_yml.contains("--all-features") && !release_yml.contains("dev-tools") && !release_yml.contains("build:remote-bins"), "release.yml builds with the dev features");
+        // 이 피처를 켜는 곳은 도우미 · bins 의 피처 표뿐이고, 어느 것도 기본 피처가 아니다
+        for manifest in ["remote/agent/Cargo.toml", "remote/bins/Cargo.toml"] {
+            let text = read(&root.join(manifest));
+            assert!(text.contains(&format!("{feature} = [")), "{manifest} no longer declares {feature} — update this test");
+            assert!(!text.lines().any(|line| line.trim_start().starts_with("default") && (line.contains(&feature) || line.contains("dev-tools"))), "{manifest} turns {feature} on by default");
+        }
+        let package = read(&repo.join("package.json"));
+        let scripts_turning_it_on: Vec<&str> = package.lines().filter(|line| line.contains(" dev-tools") || line.contains(&feature)).map(str::trim).collect();
+        assert!(scripts_turning_it_on.iter().all(|line| line.starts_with("\"build:remote-bins\"")), "{scripts_turning_it_on:?}");
     }
 }
