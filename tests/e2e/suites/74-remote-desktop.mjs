@@ -28,6 +28,7 @@ import { randomBytes } from "node:crypto";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { connectDocWindowProd, connectLabel, docWindowsBefore, newDocWindow } from "../lib/cdp.mjs";
 
@@ -41,6 +42,9 @@ const TERM_ID = "gpv-e2e-74-term";
 const BROWSER_ID = "gpv-e2e-74-browser";
 // 뷰어 창은 창마다 `remote-viewer-<n>` 이다(n 은 앱이 떠 있는 동안 다시 쓰지 않는다) — 줄기로 찾는다.
 const VIEWER = "remote-viewer";
+// 시험용 Cisco OpenH264 사본(shard.mjs 가 앱에 물려준다) — 없으면 [동영상 모드](H.264) 단언을 건너뛴다.
+const CISCO_OPENH264_DIR = fileURLToPath(new URL("../../../src-tauri/target/gpv-openh264/", import.meta.url));
+const hasCiscoOpenH264 = () => existsSync(CISCO_OPENH264_DIR) && readdirSync(CISCO_OPENH264_DIR).some((name) => !name.endsWith(".part"));
 
 async function poll(fn, ok, tries, ms) {
   let v;
@@ -109,6 +113,8 @@ const SAMPLE_CANVAS = `(() => {
   }
   return { w: cv.width, h: cv.height, colors: colors.size, saturated, hash, invisible: cv.classList.contains("invisible") };
 })()`;
+/** 보조 화면 창의 canvas — 읽는 법은 위와 같다. */
+const SAMPLE_VIEW_CANVAS = SAMPLE_CANVAS.replace("remote-viewer-canvas", "remote-viewer-view-canvas");
 
 /** canvas 위에 마우스·키·휠을 낸다. 좌표는 **그려진 영상의 몇 %** 로 정한다 — 기대값은 그 비율 × 65535 다. */
 const SEND_INPUT = `(() => {
@@ -283,13 +289,132 @@ export async function run({ cdp: main, report: r, fix, port }) {
   const ariaPressed = (sel) => viewer.eval(`document.querySelector(${J(sel)})?.getAttribute("aria-pressed") ?? null`).catch(() => null);
   const pictureDetail = (s) => (s ? `${s.w}×${s.h} · 색 ${s.colors}가지 · 채도 높은 점 ${s.saturated}/5184` : "canvas 를 읽지 못함");
   /** 그 뒤로도 **계속** 그려지는가 — 간격을 두고 세 번 읽어 전부 달라야 한다(시험 무늬는 매 프레임 움직인다). */
-  const pictureKeepsMoving = async () => {
+  const pictureKeepsMoving = async (c = viewer, sample = SAMPLE_CANVAS) => {
     const hashes = [];
     for (let i = 0; i < 3; i++) {
       if (i) await sleep(1200);
-      hashes.push((await viewer.eval(SAMPLE_CANVAS).catch(() => null))?.hash ?? null);
+      hashes.push((await c.eval(sample).catch(() => null))?.hash ?? null);
     }
     return { ok: hashes.every((h) => h !== null) && new Set(hashes).size === 3, hashes };
+  };
+
+  // ── 보조 화면 창(모니터 고르기 카드의 [새 창]) — 앱은 가짜 모니터 둘로 뜬다(shard.mjs 의 GPV_REMOTE_FAKE_DISPLAY_COUNT=2) ──
+  // 보조 창의 라벨도 `remote-viewer-<n>` 이다 — 이미 아는 라벨을 빼고 새로 뜬 창에 붙는다. 그 창이 보조 창인지는 뿌리 요소로 가린다.
+  const VIEW_CANVAS = '[data-gpv="remote-viewer-view-canvas"]';
+  const viewCodec = (c) => dom(c, VIEW_CANVAS).then((d) => d?.data.codec ?? null);
+  const viewPhase = (c) => dom(c, '[data-gpv="remote-viewer-view-root"]').then((d) => d?.data.state ?? null);
+  const windowGone = (label) => connectLabel(label, { port, tries: 1 }).then((c) => (c.close(), false), () => true);
+  const openViewWindow = async (known) => {
+    if (!(await click(viewer, '[data-gpv="remote-viewer-display-picker"]'))) return { why: "툴바에 모니터 고르기가 없다(모니터가 하나로 보인다)" };
+    const cards = await poll(() => viewer.eval(`document.querySelectorAll('[data-gpv="remote-viewer-display-card"]').length`).catch(() => 0), (n) => n >= 2, 20, 250);
+    const newWindow = '[data-gpv="remote-viewer-display-new-window"][data-display-id="1"]';
+    if (!(await poll(() => click(viewer, newWindow), (v) => v === true, 20, 250))) return { why: `둘째 모니터 카드의 [새 창]이 없다(카드 ${cards}장)` };
+    for (let i = 0; i < 3; i++) {
+      const c = await connectLabel(VIEWER, { port, prefix: true, exclude: known }).catch(() => null);
+      if (!c) continue;
+      if ((await poll(() => viewPhase(c), (v) => v !== null, 20, 250)) !== null) return { cdp: c, cards };
+      known = [...known, c.label];
+      c.close();
+    }
+    return { why: "새로 뜬 보조 화면 창을 찾지 못했다" };
+  };
+  const closeViewWindow = async (c) => {
+    await c.eval(`void window.__TAURI_INTERNALS__.invoke("remote_viewer_close_window", {})`).catch(() => {});
+    c.close();
+    return (await poll(() => windowGone(c.label), (v) => v === true, 20, 250)) === true;
+  };
+  /** 보조 창이 둘째 모니터를 gsc1 로 그리는지 — 판정은 그 창의 DOM(data-codec · data-state)과 canvas 화소로 한다. */
+  const checkViewShowsScreenCodec = async (c, what) => {
+    // dev 창은 StrictMode 라 붙기가 두 번 간다 — 첫 화면이 1~2초 늦을 수 있어 넉넉히 기다린다
+    const pic = await poll(() => c.eval(SAMPLE_VIEW_CANVAS).catch(() => null), showsTestPattern, 120, 250);
+    const moving = await pictureKeepsMoving(c, SAMPLE_VIEW_CANVAS);
+    const codec = await poll(() => viewCodec(c), (v) => v === "gsc1", 40, 250);
+    const phase = await viewPhase(c);
+    return r.check(
+      `${what} — 보조 창 canvas 에 둘째 모니터의 시험 무늬가 자체 화면 코덱(gsc1)으로 그려지고 계속 움직인다(data-state=showing · data-codec=gsc1)`,
+      showsTestPattern(pic) && pic.invisible === false && moving.ok && codec === "gsc1" && phase === "showing",
+      `${pictureDetail(pic)} · ${J(moving.hashes)} · data-codec=${J(codec)} · data-state=${phase}`,
+    );
+  };
+  // 부하 관찰(판정 아님) — GPV_E2E_74_LOAD_DWELL_S=<초> 를 주면 주 화면만 볼 때와 보조 창을 같이 볼 때를 그만큼씩 머물며 앱 로그의 캡쳐 통계
+  // (10초마다 한 줄 · 자식마다)와 창의 console.warn 을 모아 info 로 남긴다. 앱 로그 시각은 UTC 초 단위다.
+  const LOAD_DWELL_MS = Number(process.env.GPV_E2E_74_LOAD_DWELL_S || 0) * 1000;
+  const observeLoad = async (what, windows) => {
+    const HOOK_WARN = `(() => { if (window.__gpv74Warn) return; window.__gpv74Warn = []; const warn = console.warn;
+      console.warn = (...a) => { window.__gpv74Warn.push(a.map(String).join(" ").slice(0, 200)); warn(...a); }; })()`;
+    for (const c of windows) await c.eval(HOOK_WARN).catch(() => {});
+    const from = Math.floor(Date.now() / 1000) * 1000;
+    await sleep(LOAD_DWELL_MS);
+    const until = Date.now();
+    const lines = appLog().split("\n").filter((line) => {
+      const m = /^\[(\d+)-(\d+)-(\d+)\]\[(\d+):(\d+):(\d+)\]/.exec(line);
+      const at = m && Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+      return at && at >= from && at <= until;
+    }).join("\n");
+    const encode = [...lines.matchAll(/capture: stats [\d.]+s: sent ([\d.]+) fps .*?encode avg ([\d.]+) ms max ([\d.]+) ms/g)].map((m) => `${m[1]}fps/${m[2]}/${m[3]}ms`);
+    const arrival = [...lines.matchAll(/arrival stats [^:]*: (\d+) frames, lag avg \+(\d+) ms max \+(\d+) ms, (\d+) B queued/g)].map((m) => `${m[1]}장 +${m[2]}/${m[3]}ms 대기${m[4]}B`);
+    const warns = [];
+    for (const c of windows) warns.push(...((await c.eval("(window.__gpv74Warn ?? []).splice(0)").catch(() => [])) ?? []));
+    r.info(`부하 관찰 — ${what} ${LOAD_DWELL_MS / 1000}s: 캡쳐 통계(fps/인코드 평균/최대) ${J(encode)} · 도착 ${J(arrival)} · 창 경고 ${warns.length}건 ${J(warns.slice(0, 6))}`);
+  };
+  const checkExtraViewWindow = async (tag, { videoModeSel }) => {
+    const mainLabel = viewer.label;
+    if (LOAD_DWELL_MS) await observeLoad("주 화면만", [viewer]);
+    const first = await openViewWindow([mainLabel]);
+    if (!r.check(`${tag}모니터 고르기(카드 둘) → 둘째 모니터 [새 창] → 보조 화면 창이 뜨고 CDP 로 붙는다`, !!first.cdp, first.why ?? `${first.cdp.label} · 카드 ${first.cards}장`)) return;
+    let view = first.cdp;
+    await checkViewShowsScreenCodec(view, `${tag}보조 창`);
+    if (LOAD_DWELL_MS) await observeLoad("주 + 보조 화면", [viewer, view]);
+    await shot(view, tag ? "08-extra-view-prod.png" : "08-extra-view.png");
+    const refreshClicked = await click(view, '[data-gpv="remote-viewer-view-refresh"]');
+    const afterRefresh = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
+    r.check(
+      `${tag}보조 창 [새로 고침]이 있고, 누른 뒤에도 영상이 gsc1 로 이어진다`,
+      refreshClicked && afterRefresh.ok && (await viewCodec(view)) === "gsc1",
+      `눌림=${refreshClicked} · ${J(afterRefresh.hashes)} · data-codec=${J(await viewCodec(view))}`,
+    );
+    const mainMoving = await pictureKeepsMoving();
+    r.check(`${tag}보조 창이 떠 있는 동안 주 창 영상도 계속 움직인다`, mainMoving.ok, J(mainMoving.hashes));
+
+    // 닫고 같은 모니터를 다시 연다 — 다시 보여야 한다(옛 창의 정리가 새 창의 캡쳐를 지우면 '대기'에서 멎는다)
+    const firstLabel = view.label;
+    r.check(`${tag}보조 창을 닫으면 그 창이 사라진다`, await closeViewWindow(view), firstLabel);
+    const second = await openViewWindow([mainLabel, firstLabel]);
+    if (!r.check(`${tag}같은 모니터를 다시 [새 창]으로 열면 새 보조 창이 뜬다`, !!second.cdp, second.why ?? second.cdp.label)) return;
+    view = second.cdp;
+    await checkViewShowsScreenCodec(view, `${tag}다시 연 보조 창`);
+
+    if (videoModeSel && hasCiscoOpenH264()) {
+      // [동영상 모드]는 세션 단위다 — 주 창에서 켜면 보조 창도 H.264 로, 끄면 둘 다 gsc1 로 돌아온다
+      await click(viewer, videoModeSel);
+      const onMain = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
+      const onView = await poll(() => viewCodec(view), (c) => c === "H.264", 80, 250);
+      const movingOn = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
+      r.check(
+        `${tag}주 창 [동영상 모드] 켜기 → 보조 창도 H.264 로 그려지고 영상이 이어진다`,
+        onMain === "H.264" && onView === "H.264" && movingOn.ok && (await viewPhase(view)) === "showing",
+        `주 data-codec=${J(onMain)} · 보조 data-codec=${J(onView)} · ${J(movingOn.hashes)}`,
+      );
+      await click(viewer, videoModeSel);
+      const offMain = await poll(canvasCodec, (c) => c === "gsc1", 80, 250);
+      const offView = await poll(() => viewCodec(view), (c) => c === "gsc1", 80, 250);
+      const movingOff = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
+      r.check(
+        `${tag}[동영상 모드] 끄기 → 주 창 · 보조 창 둘 다 다시 gsc1 로 그려진다`,
+        offMain === "gsc1" && offView === "gsc1" && movingOff.ok && (await ariaPressed(videoModeSel)) === "false",
+        `주 data-codec=${J(offMain)} · 보조 data-codec=${J(offView)} · ${J(movingOff.hashes)}`,
+      );
+    } else if (videoModeSel) {
+      r.skip(`${tag}보조 창의 [동영상 모드] 왕복`, `시험용 Cisco OpenH264 사본이 없다(${CISCO_OPENH264_DIR}) — H.264 를 낼 인코더가 없다`);
+    }
+
+    const viewLabel = view.label;
+    r.check(`${tag}다시 연 보조 창도 닫으면 사라진다`, await closeViewWindow(view), viewLabel);
+    // 보조 화면의 캡쳐 자식도 끝난다 — 살아 있는 캡쳐 자식은 주 화면 것 하나뿐이다
+    const aliveCaptures = await poll(async () => capturePids().filter(pidAlive), (pids) => pids.length === 1, 60, 250);
+    r.check(`${tag}보조 창을 닫으면 그 화면의 캡쳐 자식도 끝나 주 화면 것 하나만 남는다`, aliveCaptures.length === 1, `살아 있는 캡쳐 자식 ${J(aliveCaptures)}`);
+    const mainAfter = await pictureKeepsMoving();
+    r.check(`${tag}보조 창을 닫은 뒤에도 주 창 영상은 계속 움직인다(접속은 그대로)`, mainAfter.ok && (await viewerState()) === "connected", `${J(mainAfter.hashes)} · ${await viewerState()}`);
   };
 
   // 승인 창이 뜨는 순간과 [허용]이 풀리는 순간을 페이지 시계로 적는다 — 러너의 폴링 간격이 판정에 끼지 않게.
@@ -769,6 +894,8 @@ export async function run({ cdp: main, report: r, fix, port }) {
     await checkViewerWindowBoundary(prod ? "(prod) 뷰어 창 경계 " : "뷰어 창 경계 ");
 
     if (prod) {
+      // 보조 화면 창도 CSP 아래에서 gsc1 로 그린다 — 창 종류는 같아도 페이지(?remoteView=1)가 달라 Worker · WASM 을 따로 띄운다
+      await checkExtraViewWindow("(prod · CSP 아래) ", { videoModeSel: null });
       // 끊고 닫는다 — prod 블록은 여기까지다
       await click(viewer, '[data-gpv="remote-viewer-disconnect"]');
       r.check("(prod) [끊기] → 뷰어 창이 끊김 화면(stopped)", (await poll(endReason, (v) => v === "stopped", 40, 250)) === "stopped", String(await endReason()));
@@ -1021,8 +1148,9 @@ export async function run({ cdp: main, report: r, fix, port }) {
       codecBack === "gsc1" && movingBack.ok && (await ariaPressed(videoModeSel)) === "false" && (await viewerState()) === "connected",
       `data-codec=${J(codecBack)} · ${J(movingBack.hashes)} · ${await viewerState()}`,
     );
-    // 모드를 바꿀 때마다 캡쳐 자식이 새로 뜬다 — 세션 뒤 정리 판정은 지금 자식으로 한다(앞 자식은 이미 끝났다).
-    sessionPids.capture = capturePids().at(-1);
+    await checkExtraViewWindow("", { videoModeSel });
+    // 모드를 바꿀 때마다 캡쳐 자식이 새로 뜬다 — 세션 뒤 정리 판정은 지금 살아 있는 자식으로 한다(앞 자식 · 보조 화면 자식은 이미 끝났다).
+    sessionPids.capture = capturePids().filter(pidAlive).at(-1) ?? capturePids().at(-1);
 
     // 툴바 [한/영] — 키 위치가 아니라 hangulToggle 하나로 간다. 누를 때 포커스를 가져가면 canvas blur 가 키를 떼고 타자가 끊긴다.
     const hangulMouseDownKeepsFocus = await viewer.eval(`(() => { const b = document.querySelector('[data-gpv="remote-viewer-hangul"]'); if (!b) return null;

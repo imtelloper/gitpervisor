@@ -627,6 +627,8 @@ async function main() {
         GPV_E2E_CDP_PORT: String(port),
         // 원격 데스크톱: 로컬 테스트 릴레이 + 가짜 도우미(화면을 잡지 않고 입력을 파일에 적는다). 수신을 켜기 전에는 아무것도 안 뜬다.
         GPV_REMOTE_E2E: "1",
+        // 가짜 모니터 둘 — 74 가 둘째 모니터를 보조 화면 창(모니터 고르기 [새 창])으로 연다. 도우미가 물려받는다.
+        GPV_REMOTE_FAKE_DISPLAY_COUNT: "2",
         ...openh264Env,
       },
       `app${i}`,
