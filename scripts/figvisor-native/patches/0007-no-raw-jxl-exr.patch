@@ -1,0 +1,999 @@
+Figvisor patch 0007 — no camera raw, JPEG XL or OpenEXR codecs in the native build.
+Base: 8484515 + 0001 + 0002 + 0003 + 0004 + 0005 + 0006. Apply with git apply.
+Why: these image formats were published less than twenty years ago or include proprietary camera
+maker compression, and the project ships no format whose status has not been checked one by one. Camera
+raw development (craft-raw, craft-crw, craft-develop) covers several makers' compressed formats;
+JPEG XL comes in as a decoder (jxl-oxide, through craft-raw's JPEG XL DNG support) and as a lossless
+encoder (zune-jpegxl, craft-image-codecs' default `jxl-encode`); the exr crate has no switch for
+single compression methods, so OpenEXR goes as a whole. WebP stays (image-webp).
+- Cargo.toml, crates/format/Cargo.toml: no craft-raw or craft-develop (nor craft-color-transform and
+  craft-crop-geom, which only the raw development used). craft-tiff, already in the graph through
+  craft-image-codecs, recognises raw files.
+- crates/format/Cargo.toml, crates/render/Cargo.toml: craft-image-codecs gets its default features
+  minus `exr` and `jxl-encode` instead of `default`.
+- crates/format/src/raw.rs: no decoder or development. A camera raw file is still recognised (maker
+  signatures; a TIFF that is a DNG or marks a sensor mosaic) and refused with "camera raw files
+  aren't supported in this version", rather than opening as the small preview its TIFF container
+  may carry. File pickers no longer offer raw extensions; opening or dropping one gives the reason.
+- crates/format/src/lib.rs: OpenEXR and JPEG XL images are refused like HEIF and AVIF (0004). Bytes
+  already in a document (an OpenEXR or JPEG XL image) are kept through load and save; upstream
+  stored developed JPEGs, never raw bytes.
+- Tests: raw_gate_tests (format), raw_tests (engine) and two float-thumbnail tests that make their
+  images as OpenEXR (render) are compiled out with #[cfg(false)]; codec_free_tests.rs checks the
+  refusals, that an ordinary TIFF still opens, and that such bytes survive a save and a load.
+- Cargo.lock: craft-raw, craft-crw, craft-develop, craft-develop-model, craft-color-transform,
+  craft-crop-geom, craft-cms, md-5, jxl-oxide and its jxl-* crates, zune-jpegxl, exr, bit_field,
+  lebe, multiversion(-macros), target-features and zune-inflate leave the graph.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 5f259afbd..22b9045f5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -604,12 +604,6 @@ dependencies = [
+  "serde",
+ ]
+ 
+-[[package]]
+-name = "bit_field"
+-version = "0.10.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cb2907cc03d08cdb1c6724ad0670ce67c4a71e1c45a6d7635224011714cfc4b1"
+-
+ [[package]]
+ name = "bitflags"
+ version = "1.3.2"
+@@ -1369,15 +1363,6 @@ dependencies = [
+  "egui",
+ ]
+ 
+-[[package]]
+-name = "craft-cms"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "md-5",
+- "rayon",
+-]
+-
+ [[package]]
+ name = "craft-codepage"
+ version = "0.1.0"
+@@ -1391,16 +1376,6 @@ dependencies = [
+  "serde",
+ ]
+ 
+-[[package]]
+-name = "craft-color-transform"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "craft-cms",
+- "craft-color",
+- "serde",
+-]
+-
+ [[package]]
+ name = "craft-control"
+ version = "0.1.0"
+@@ -1427,22 +1402,6 @@ dependencies = [
+  "subtle",
+ ]
+ 
+-[[package]]
+-name = "craft-crop-geom"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "serde",
+-]
+-
+-[[package]]
+-name = "craft-crw"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "thiserror 2.0.21",
+-]
+-
+ [[package]]
+ name = "craft-dds"
+ version = "0.1.0"
+@@ -1451,33 +1410,6 @@ dependencies = [
+  "rayon",
+ ]
+ 
+-[[package]]
+-name = "craft-develop"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "craft-color",
+- "craft-color-transform",
+- "craft-crop-geom",
+- "craft-develop-model",
+- "craft-raw",
+- "rayon",
+- "serde",
+- "serde_json",
+-]
+-
+-[[package]]
+-name = "craft-develop-model"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "craft-crop-geom",
+- "craft-metadata",
+- "miniz_oxide 0.9.1",
+- "serde",
+- "serde_json",
+-]
+-
+ [[package]]
+ name = "craft-docpath"
+ version = "0.1.0"
+@@ -1659,7 +1591,6 @@ dependencies = [
+  "craft-metadata",
+  "craft-tiff",
+  "crc32fast",
+- "exr",
+  "flate2",
+  "half",
+  "hayro-jpeg2000",
+@@ -1673,7 +1604,6 @@ dependencies = [
+  "tiff",
+  "zune-core",
+  "zune-jpeg",
+- "zune-jpegxl",
+ ]
+ 
+ [[package]]
+@@ -1828,24 +1758,6 @@ dependencies = [
+  "web-sys",
+ ]
+ 
+-[[package]]
+-name = "craft-raw"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=6086036ba1adcaca4dc460da2810a870b02a837a#6086036ba1adcaca4dc460da2810a870b02a837a"
+-dependencies = [
+- "chrono",
+- "craft-crw",
+- "craft-metadata",
+- "craft-tiff",
+- "jxl-oxide",
+- "miniz_oxide 0.9.1",
+- "rayon",
+- "serde",
+- "thiserror 2.0.21",
+- "zune-core",
+- "zune-jpeg",
+-]
+-
+ [[package]]
+ name = "craft-settings"
+ version = "0.1.0"
+@@ -2925,22 +2837,6 @@ dependencies = [
+  "pin-project-lite",
+ ]
+ 
+-[[package]]
+-name = "exr"
+-version = "1.74.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cb29d0be702adf92c645d9b2f93472906ba83d400e59f98adb3770ce5c18c2f6"
+-dependencies = [
+- "bit_field",
+- "half",
+- "lebe",
+- "miniz_oxide 0.8.9",
+- "multiversion",
+- "rayon-core",
+- "smallvec",
+- "zune-inflate",
+-]
+-
+ [[package]]
+ name = "fastrand"
+ version = "2.5.0"
+@@ -3143,7 +3039,6 @@ dependencies = [
+  "craft-docpath",
+  "craft-font-catalog",
+  "craft-font-store",
+- "craft-raw",
+  "deunicode",
+  "figcraft-collab",
+  "figcraft-color",
+@@ -3180,17 +3075,14 @@ name = "figcraft-format"
+ version = "0.21.0"
+ dependencies = [
+  "craft-color",
+- "craft-color-transform",
+- "craft-crop-geom",
+- "craft-develop",
+  "craft-fig",
+  "craft-figcraft-format",
+  "craft-figma-rest",
+  "craft-image-codecs",
+  "craft-jpeg",
+  "craft-penpot",
+- "craft-raw",
+  "craft-sketch",
++ "craft-tiff",
+  "craft-zip",
+  "figcraft-doc",
+  "figcraft-layout",
+@@ -4794,182 +4686,6 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
+-[[package]]
+-name = "jxl-bitstream"
+-version = "1.1.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b480e752277e29eb4054f69546887a9b84656fe78c08f54ba5850ced98a378fe"
+-dependencies = [
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-coding"
+-version = "1.0.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cd972bcd125e776f1eb241ac50e39f956095a1c2770c64736c968f8946bd9a3c"
+-dependencies = [
+- "jxl-bitstream",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-color"
+-version = "0.11.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f316b1358c1711755b3ee8e8cb5c4a1dad12e796233088a7a513440782de80b2"
+-dependencies = [
+- "jxl-bitstream",
+- "jxl-coding",
+- "jxl-grid",
+- "jxl-image",
+- "jxl-oxide-common",
+- "jxl-threadpool",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-frame"
+-version = "0.13.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2d967c6fd669c7c01060b5022d8835fa82fd46b06ffc98b549f17600a097c2b3"
+-dependencies = [
+- "jxl-bitstream",
+- "jxl-coding",
+- "jxl-grid",
+- "jxl-image",
+- "jxl-modular",
+- "jxl-oxide-common",
+- "jxl-threadpool",
+- "jxl-vardct",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-grid"
+-version = "0.6.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "01671307879a033bfa52e6e8784b941aca770b3f3a7d33830b455b6844f793fb"
+-dependencies = [
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-image"
+-version = "0.13.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c5f752d62577c702a94dbbce4045caf08cb58639e8a4d56464b40ecf33ffe565"
+-dependencies = [
+- "jxl-bitstream",
+- "jxl-grid",
+- "jxl-oxide-common",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-jbr"
+-version = "0.2.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e35d032bcec660647828527ff42c6f5776d2fd44b8357f9f6d9ac6dc07218e46"
+-dependencies = [
+- "brotli-decompressor 5.0.3",
+- "jxl-bitstream",
+- "jxl-frame",
+- "jxl-grid",
+- "jxl-image",
+- "jxl-modular",
+- "jxl-oxide-common",
+- "jxl-threadpool",
+- "jxl-vardct",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-modular"
+-version = "0.11.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2a2f045b24c738dd91d482be385512b512721ae08a671bd4b27bf1c47f215235"
+-dependencies = [
+- "jxl-bitstream",
+- "jxl-coding",
+- "jxl-grid",
+- "jxl-oxide-common",
+- "jxl-threadpool",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-oxide"
+-version = "0.12.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d36c662923f47586880211f3bc7c0d83fb3a9b410d278c7bde93450748abeef3"
+-dependencies = [
+- "brotli-decompressor 5.0.3",
+- "jxl-bitstream",
+- "jxl-color",
+- "jxl-frame",
+- "jxl-grid",
+- "jxl-image",
+- "jxl-jbr",
+- "jxl-oxide-common",
+- "jxl-render",
+- "jxl-threadpool",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-oxide-common"
+-version = "1.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b62394c5021b3a9e7e0dbb2d639d555d019090c9946c39f6d3b09d390db4157b"
+-dependencies = [
+- "jxl-bitstream",
+-]
+-
+-[[package]]
+-name = "jxl-render"
+-version = "0.12.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d34386bfdb6a19b5a30cc9beb4d475d537422c31ae8c39bb69640fcce3fcaf19"
+-dependencies = [
+- "bytemuck",
+- "jxl-bitstream",
+- "jxl-coding",
+- "jxl-color",
+- "jxl-frame",
+- "jxl-grid",
+- "jxl-image",
+- "jxl-modular",
+- "jxl-oxide-common",
+- "jxl-threadpool",
+- "jxl-vardct",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-threadpool"
+-version = "1.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "25f15eb830aa77a7f21148d72e153562a26bfe570139bd4922eab1908dd499d3"
+-dependencies = [
+- "tracing",
+-]
+-
+-[[package]]
+-name = "jxl-vardct"
+-version = "0.11.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ce72a18c6d3a47172ab6c479be2bdb56f22066b5d7092663f03b4490820b4511"
+-dependencies = [
+- "jxl-bitstream",
+- "jxl-coding",
+- "jxl-grid",
+- "jxl-modular",
+- "jxl-oxide-common",
+- "jxl-threadpool",
+- "tracing",
+-]
+-
+ [[package]]
+ name = "keyboard-types"
+ version = "0.8.3"
+@@ -5063,12 +4779,6 @@ version = "0.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
+ 
+-[[package]]
+-name = "lebe"
+-version = "0.5.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
+-
+ [[package]]
+ name = "libc"
+ version = "0.2.191"
+@@ -5230,16 +4940,6 @@ version = "0.3.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
+ 
+-[[package]]
+-name = "md-5"
+-version = "0.10.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+-dependencies = [
+- "cfg-if",
+- "digest 0.10.7",
+-]
+-
+ [[package]]
+ name = "memchr"
+ version = "2.8.3"
+@@ -5330,28 +5030,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "multiversion"
+-version = "0.8.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "eb8a68be21d0755f83bfe47e79b896cc732687cf1903f0e50585e8d6ecc53076"
+-dependencies = [
+- "multiversion-macros",
+- "target-features",
+-]
+-
+-[[package]]
+-name = "multiversion-macros"
+-version = "0.8.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a05e0c3c3e4edaa21d87c645852ed0b0c3663752bcc6ec43353bd6189dce35e1"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 2.0.119",
+- "target-features",
+-]
+-
+ [[package]]
+ name = "naga"
+ version = "30.0.1"
+@@ -7671,12 +7349,6 @@ dependencies = [
+  "libc",
+ ]
+ 
+-[[package]]
+-name = "target-features"
+-version = "0.1.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
+-
+ [[package]]
+ name = "target-lexicon"
+ version = "0.13.5"
+@@ -9697,15 +9369,6 @@ version = "0.5.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+ 
+-[[package]]
+-name = "zune-inflate"
+-version = "0.2.54"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "73ab332fe2f6680068f3582b16a24f90ad7096d5d39b974d1c0aff0125116f02"
+-dependencies = [
+- "simd-adler32",
+-]
+-
+ [[package]]
+ name = "zune-jpeg"
+ version = "0.5.15"
+@@ -9715,15 +9378,6 @@ dependencies = [
+  "zune-core",
+ ]
+ 
+-[[package]]
+-name = "zune-jpegxl"
+-version = "0.5.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cba11ecd07cc23351500e840ae03841b7e4997923ec8e4832ee3ae199ea0b6b4"
+-dependencies = [
+- "zune-core",
+-]
+-
+ [[package]]
+ name = "zvariant"
+ version = "5.15.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index ddee9dce5..ce410fe45 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -97,8 +97,8 @@ craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "6
+ craft-heif = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+ # Camera raw files (craft-libs): the container decoders, and the shared develop stages that turn
+ # sensor data into a picture (demosaic, white balance, colour matrices, tone).
+-craft-raw = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+-craft-develop = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
++# Figvisor: no camera raw decoder (patch 0007); craft-tiff recognises raw files to refuse them.
++craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+ craft-color-transform = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+ craft-crop-geom = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+ craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a", features = ["frames"] }
+diff --git a/crates/engine/Cargo.toml b/crates/engine/Cargo.toml
+index ce6d7510f..1bbe40683 100644
+--- a/crates/engine/Cargo.toml
++++ b/crates/engine/Cargo.toml
+@@ -57,7 +57,5 @@ sha2 = { workspace = true }
+ figcraft-format = { workspace = true, features = ["test-support"] }
+ zip = { workspace = true }
+ wat = { workspace = true }
+-# Writes the DNG files the camera raw tests open.
+-craft-raw = { workspace = true }
+ # Parses the Android layout XML the code tests generate (already in the tree through figcraft-vectordrawable).
+ roxmltree = "0.21"
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 432ec2cc8..bd371dc31 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -799,7 +799,8 @@ mod proto_responsive_tests;
+ mod proto_run_tests;
+ #[cfg(test)]
+ mod proto_tail_tests;
+-#[cfg(test)]
++// Figvisor (patch 0007): no camera raw decoder to write or develop the test DNGs.
++#[cfg(false)]
+ mod raw_tests;
+ #[cfg(test)]
+ mod rename_content_tests;
+diff --git a/crates/format/Cargo.toml b/crates/format/Cargo.toml
+index 57ca455dc..2d8af2881 100644
+--- a/crates/format/Cargo.toml
++++ b/crates/format/Cargo.toml
+@@ -36,16 +36,14 @@ craft-figcraft-format = { workspace = true }
+ craft-figma-rest = { workspace = true }
+ craft-jpeg = { workspace = true }
+ craft-image-codecs = { workspace = true }
+-# Recognises camera raw files on every target; only native builds develop them (src/raw.rs).
+-craft-raw = { workspace = true }
++# Figvisor: recognises camera raw files to refuse them; no target develops them (patch 0007, src/raw.rs).
++craft-tiff = { workspace = true }
+ 
+ # Camera raw development (src/raw.rs), video fills (src/video.rs) and timeline audio (src/audio.rs);
+ # the browser build leaves them out (#2720).
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ # Figvisor: no video, sound, HEIF or AVIF codecs here either (patch 0004) — the desktop build
+-# keeps the browser's `video_web.rs` / `audio_web.rs` and refuses HEIF and AVIF.
++# keeps the browser's `video_web.rs` / `audio_web.rs` and refuses HEIF and AVIF. No camera raw
++# development, OpenEXR or JPEG XL either (patch 0007): the codec defaults without `exr` and `jxl-encode`.
+ craft-color = { workspace = true }
+-craft-image-codecs = { workspace = true, features = ["default"] }
+-craft-develop = { workspace = true }
+-craft-color-transform = { workspace = true }
+-craft-crop-geom = { workspace = true }
++craft-image-codecs = { workspace = true, features = ["dds", "dicom", "dpx", "fits", "iff", "jp2", "jpegls", "pnm", "tga", "tiff", "webp", "xpm"] }
+diff --git a/crates/format/src/codec_free_tests.rs b/crates/format/src/codec_free_tests.rs
+index aa4261546..d47f6ccd8 100644
+--- a/crates/format/src/codec_free_tests.rs
++++ b/crates/format/src/codec_free_tests.rs
+@@ -1,6 +1,6 @@
+-//! Figvisor (patch 0004): the desktop build has no video, sound, HEIF or AVIF codecs. Such files
+-//! are refused with a reason when added, and a document that already holds them keeps their bytes
+-//! through a load and a save.
++//! Figvisor (patches 0004, 0007): the desktop build has no video, sound, HEIF, AVIF, OpenEXR,
++//! JPEG XL or camera raw codecs. Such files are refused with a reason when added, and a document
++//! that already holds them keeps their bytes through a load and a save.
+ 
+ use super::*;
+ 
+@@ -40,3 +40,57 @@ fn codec_bytes_already_in_a_document_survive_a_load_and_a_save() {
+         assert_eq!(kept.as_slice(), bytes, "{hash}");
+     }
+ }
++
++// Figvisor (patch 0007): no OpenEXR, JPEG XL or camera raw decoder either.
++const EXR: &[u8] = b"\x76\x2f\x31\x01\x02\0\0\0channels\0chlist\0\x12\0\0\0";
++const JXL: &[u8] = b"\xff\x0a\xfa\x7f\x01\x90\x08";
++const JXL_BOX: &[u8] = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ";
++/// A DNG's TIFF structure: IFD0 with only `DNGVersion` 1.4.
++const DNG: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\xc6\x01\0\x04\0\0\0\x01\x04\0\0\0\0\0\0";
++/// A sensor mosaic in an otherwise plain TIFF: IFD0 with `PhotometricInterpretation` CFA.
++const CFA_TIFF: &[u8] = b"MM\0*\0\0\0\x08\0\x01\x01\x06\0\x03\0\0\0\x01\x80\x23\0\0\0\0\0\0";
++const RAW_SIGNATURES: [&[u8]; 6] = [
++    b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\0\0\0\x08free",
++    b"FUJIFILMCCD-RAW 0201FF383501",
++    b"IIRO\x08\0\0\0\0\0\0\0",
++    b"IIU\0\x18\0\0\0\x88\xe7\x74\xd8",
++    b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0",
++    b"II\x1a\0\0\0HEAPCCDR\0\0\0\0",
++];
++
++#[test]
++fn exr_jxl_and_camera_raw_files_are_refused_with_a_reason() {
++    for (bytes, why) in [(EXR, "OpenEXR"), (JXL, "JPEG XL"), (JXL_BOX, "JPEG XL")] {
++        let err = add_image(&mut Document::new("File"), bytes.to_vec()).unwrap_err().to_string();
++        assert!(err.contains(why) && err.contains("aren't supported in this version"), "{err}");
++    }
++    for bytes in RAW_SIGNATURES.iter().chain(&[DNG, CFA_TIFF]) {
++        assert!(raw::is_camera_raw(bytes), "{bytes:?}");
++        let err = add_image(&mut Document::new("File"), bytes.to_vec()).unwrap_err().to_string();
++        assert!(err.contains("camera raw files aren't supported in this version"), "{err}");
++    }
++    const { assert!(!raw::SUPPORTED) };
++    assert!(raw::openable_extensions().is_empty() && raw::is_extension("CR3") && raw::is_extension("dng"));
++}
++
++#[test]
++fn an_ordinary_tiff_is_not_taken_for_a_camera_raw() {
++    let image = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgb, vec![255, 0, 0, 0, 0, 255]).unwrap();
++    let tiff = craft_image_codecs::encode(&image, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).unwrap();
++    assert!(!raw::is_camera_raw(&tiff));
++    assert_eq!(add_image(&mut Document::new("File"), tiff).unwrap().1, 2);
++}
++
++#[test]
++fn exr_and_jxl_bytes_already_in_a_document_survive_a_load_and_a_save() {
++    let mut d = Document::new("File");
++    let kept = [EXR, JXL, JXL_BOX, DNG];
++    for bytes in kept {
++        d.images.insert(image_hash(bytes), ImageData::new(Arc::new(bytes.to_vec()), 64, 48));
++    }
++    let (loaded, _) = load_bytes(&save_bytes(&d, None).unwrap()).unwrap();
++    let (again, _) = load_bytes(&save_bytes(&loaded, None).unwrap()).unwrap();
++    for bytes in kept {
++        assert_eq!(again.images.get(&image_hash(bytes)).and_then(ImageData::bytes).expect("kept").as_slice(), bytes);
++    }
++}
+diff --git a/crates/format/src/lib.rs b/crates/format/src/lib.rs
+index 123f26960..39de48ba8 100644
+--- a/crates/format/src/lib.rs
++++ b/crates/format/src/lib.rs
+@@ -221,8 +221,8 @@ fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+     }
+ }
+ 
+-/// Register encoded image bytes with the document; returns the hash and pixel size. A camera raw
+-/// file is developed first and the document keeps the developed picture (see [`raw`]).
++/// Register encoded image bytes with the document; returns the hash and pixel size. Camera raw
++/// files are refused (see [`raw`]).
+ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32), FormatError> {
+     let (bytes, w, h) = prepare_image(bytes)?;
+     let hash = image_hash(&bytes);
+@@ -230,10 +230,13 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
+     Ok((hash, w, h))
+ }
+ 
+-/// Encoded image `bytes` as [`add_image`] keeps them (a camera raw file developed), with their
+-/// pixel size, without registering them: what a preview of an image still to place shows.
++/// Encoded image `bytes` as [`add_image`] keeps them, with their pixel size, without registering
++/// them: what a preview of an image still to place shows.
+ pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError> {
+-    let bytes = developed_if_raw(bytes)?;
++    // Figvisor (patch 0007): no camera raw decoder; a raw file is refused, not opened as its TIFF preview.
++    if raw::is_camera_raw(&bytes) {
++        return Err(raw::unavailable());
++    }
+     if let Some(format) = desktop_image_format(&bytes) {
+         return Err(FormatError::Corrupt(format!("{} images aren't supported in this version; convert to PNG, JPEG or WebP", format.name())));
+     }
+@@ -254,8 +257,10 @@ pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError>
+ fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
+     use craft_image_codecs::Format;
+     if !cfg!(target_arch = "wasm32") {
+-        // Figvisor (patch 0004): no HEVC or AV1 decoder in the desktop build either.
+-        return craft_image_codecs::detect(bytes).filter(|format| matches!(format, Format::Heif | Format::Avif));
++        // Figvisor: no HEVC or AV1 decoder in the desktop build either (patch 0004), and no OpenEXR
++        // or JPEG XL codec (patch 0007).
++        return craft_image_codecs::detect(bytes)
++            .filter(|format| matches!(format, Format::Heif | Format::Avif | Format::OpenExr | Format::Jxl));
+     }
+     craft_image_codecs::detect(bytes).filter(|format| {
+         matches!(
+@@ -279,23 +284,6 @@ fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
+     })
+ }
+ 
+-/// `bytes`, or the picture developed from them when they are a camera raw file. Camera makers
+-/// write raw files in TIFF containers, so a TIFF the raw reader claims but can't develop stays the
+-/// TIFF it is when it reads as one.
+-fn developed_if_raw(bytes: Vec<u8>) -> Result<Vec<u8>, FormatError> {
+-    if !raw::is_camera_raw(&bytes) {
+-        return Ok(bytes);
+-    }
+-    if !raw::SUPPORTED {
+-        return Err(raw::unavailable());
+-    }
+-    match raw::develop(&bytes) {
+-        Ok(developed) => Ok(developed.bytes),
+-        Err(_) if stored_dimensions(&bytes).is_ok() => Ok(bytes),
+-        Err(e) => Err(e),
+-    }
+-}
+-
+ /// Image bytes with their pixel size (0×0 when they can't be decoded).
+ pub(crate) fn image_data(data: Vec<u8>) -> ImageData {
+     let (w, h) = stored_dimensions(&data).unwrap_or((0, 0));
+@@ -1301,7 +1289,8 @@ mod jpeg_tests;
+ mod large_tests;
+ #[cfg(test)]
+ mod lazy_image_tests;
+-#[cfg(test)]
++// Figvisor (patch 0007): checks the raw development this build leaves out; codec_free_tests checks the refusal.
++#[cfg(false)]
+ mod raw_gate_tests;
+ #[cfg(test)]
+ mod staging_tests;
+diff --git a/crates/format/src/raw.rs b/crates/format/src/raw.rs
+index be4c499df..2d0c73547 100644
+--- a/crates/format/src/raw.rs
++++ b/crates/format/src/raw.rs
+@@ -1,66 +1,17 @@
+ //! Camera raw files (Panasonic RW2, Canon CR2 / CR3, Nikon NEF, Sony ARW, Fujifilm RAF, Olympus
+-//! ORF, DNG and the other containers [`craft_raw`] decodes) as images.
++//! ORF, DNG and the other maker containers).
+ //!
+-//! A raw file holds sensor samples, not a picture, so it is developed once, when it enters a
+-//! document, and the document keeps the result: a JPEG at quality 95 with full chroma resolution,
+-//! untagged and so read as sRGB. Drawing, export, collaboration and the browser build then see an
+-//! ordinary image; the raw file itself is not stored. (A PNG of the same picture is several times
+-//! larger, and every collaborator downloads the document's images.)
+-//!
+-//! The development is the camera's as-shot rendering at neutral settings, made of the shared
+-//! stages in `craft-develop`:
+-//!
+-//! 1. [`craft_raw::decode_with`]: black and white levels, the active area and default crop, the
+-//!    file's own corrections as DNG opcodes (defect pixels, the in-camera distortion correction of
+-//!    RW2 and NEF files).
+-//! 2. The demosaic (AHD) of the white-balanced mosaic, cropped and with the pixel aspect applied
+-//!    ([`RawDevelopExt::develop_balanced_masked`]).
+-//! 3. Clipped highlights rebuilt from the channels that did not clip ([`highlight`]).
+-//! 4. The as-shot white balance and the camera's colour matrices to linear ITU-R BT.2020 (the DNG
+-//!    colour model, DNG 1.7.1 chapter 6), raised by the file's baseline exposure.
+-//! 5. The generic tone curve on luminance ([`ToneMap::rolloff_hdr`] at neutral settings).
+-//! 6. BT.2020 to BT.709 primaries, colours outside them desaturated toward their luminance
+-//!    ([`gamut_map`]), the sRGB transfer function (IEC 61966-2-1) and the file's orientation.
+-//!
+-//! Not applied: the look tables and tone curve of a camera profile that some DNGs carry, lens
+-//! corrections a file only records as metadata, noise reduction and sharpening.
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-use craft_color_transform::{Mat3, REC2020, SRGB};
+-#[cfg(not(target_arch = "wasm32"))]
+-use craft_develop::finish::gamut_map;
+-#[cfg(not(target_arch = "wasm32"))]
+-use craft_develop::raster::{Image, par_rows};
+-#[cfg(not(target_arch = "wasm32"))]
+-use craft_develop::sensor::{Method, RawDevelopExt, color, highlight};
+-#[cfg(not(target_arch = "wasm32"))]
+-use craft_develop::tone::ToneMap;
++//! Figvisor (patch 0007): this build has no camera raw decoder. Several of these formats use maker
++//! compression published less than twenty years ago and the others were never checked one by one,
++//! so none of them ship. A raw file is recognised (its maker signature, or the raw markers of its
++//! TIFF structure) and refused with a reason, instead of opening as the small preview its TIFF
++//! container may carry. Upstream developed raw files into a JPEG on entry, so a document never
++//! holds raw bytes.
+ 
+ use crate::FormatError;
+ 
+-#[cfg(not(target_arch = "wasm32"))]
+-/// A normalised sensor sample (1 = the white level) at or above this counts as clipped.
+-const CLIP: f32 = 0.99;
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-/// The most samples a raw file may declare: the pixels of the largest image the renderer decodes
+-/// (512 MiB of RGBA), so a raw that develops is also one the canvas can draw.
+-const MAX_SAMPLES: usize = 1 << 27;
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-/// JPEG quality of the developed picture.
+-const QUALITY: u8 = 95;
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-/// Luminance weights of the BT.2020 primaries (ITU-R BT.2020, table 4).
+-const LUMA_2020: [f32; 3] = [0.2627, 0.6780, 0.0593];
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-/// Luminance weights of the BT.709 primaries (ITU-R BT.709, item 3.2).
+-const LUMA_709: [f32; 3] = [0.2126, 0.7152, 0.0722];
+-
+-/// The file extensions of the raw containers [`craft_raw`] decodes, lower case. Opening goes by the
+-/// extension; whether the bytes are a raw file is still [`is_camera_raw`]'s to say.
++/// The file extensions of the camera raw containers, lower case. Opening such a file goes to the
++/// image import, which refuses it with [`unavailable`].
+ pub const EXTENSIONS: [&str; 21] = [
+     "3fr", "arw", "cr2", "cr3", "crw", "dng", "erf", "fff", "mef", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw",
+ ];
+@@ -70,127 +21,37 @@ pub fn is_extension(ext: &str) -> bool {
+     EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext))
+ }
+ 
+-/// Whether `bytes` are a camera raw file (decodable in this build or not).
++/// Whether `bytes` are a camera raw file: a maker signature, or a TIFF that is a DNG or marks a
++/// sensor mosaic (CFA photometric, a raw-only compression, CFA pattern tags).
+ pub fn is_camera_raw(bytes: &[u8]) -> bool {
+-    craft_raw::probe(bytes).is_some()
+-}
+-
+-/// Whether this build develops camera raw files. The browser version only recognises them
+-/// ([`is_camera_raw`]): the decoders and the development would add about a megabyte to the page
+-/// (#2720).
+-pub const SUPPORTED: bool = !cfg!(target_arch = "wasm32");
+-
+-/// The camera raw extensions this build's file pickers offer: [`EXTENSIONS`], or none when the
+-/// build can't develop them ([`SUPPORTED`]).
+-pub fn openable_extensions() -> &'static [&'static str] {
+-    if SUPPORTED { &EXTENSIONS } else { &[] }
++    let signature = (bytes.len() >= 12 && &bytes[4..12] == b"ftypcrx ")
++        || [&b"FUJIFILMCCD-RAW"[..], b"IIRO", b"IIRS", b"MMOR", b"IIU\0", b"\0MRM", b"FOVb"].iter().any(|m| bytes.starts_with(m))
++        || (bytes.len() >= 14 && (bytes.starts_with(b"II") || bytes.starts_with(b"MM")) && &bytes[6..14] == b"HEAPCCDR")
++        || (bytes.len() >= 10 && bytes.starts_with(b"II*\0") && &bytes[8..10] == b"CR");
++    signature || (craft_tiff::Tiff::sniff(bytes).is_some() && craft_tiff::Tiff::parse(bytes).is_ok_and(|t| tiff_is_raw(&t)))
+ }
+ 
+-/// A camera raw file developed into an image.
+-#[derive(Clone, Debug)]
+-pub struct Developed {
+-    /// The picture, encoded.
+-    pub bytes: Vec<u8>,
+-    pub width: u32,
+-    pub height: u32,
++fn tiff_is_raw(t: &craft_tiff::Tiff) -> bool {
++    use craft_tiff::tags;
++    t.ifds.first().is_some_and(|ifd0| ifd0.contains(tags::DNG_VERSION))
++        || t.all_ifds().iter().any(|i| {
++            i.u16(tags::PHOTOMETRIC) == Some(tags::photometric::CFA)
++                || i.u16(tags::COMPRESSION).is_some_and(|c| matches!(c, 34713 | 32767 | 32769 | 32770 | 99 | 65535))
++                || i.contains(0x7010)
++                || i.contains(tags::CFA_PATTERN_EP)
++                || i.contains(tags::CFA_REPEAT_PATTERN_DIM)
++        })
+ }
+ 
+-/// Develop the camera raw file `bytes` (see the module docs). An error names what stopped it: not
+-/// a raw file, a raw variant this build doesn't decode, or damaged data.
+-#[cfg(not(target_arch = "wasm32"))]
+-pub fn develop(bytes: &[u8]) -> Result<Developed, FormatError> {
+-    let format = craft_raw::probe(bytes).ok_or_else(|| raw_error("not a camera raw file"))?;
+-    if !format.is_supported() {
+-        return Err(raw_error(format!("{format:?} files can't be read")));
+-    }
+-    let mut limits = craft_raw::Limits::default();
+-    limits.max_samples = MAX_SAMPLES;
+-    let raw = craft_raw::decode_with(bytes, &limits).map_err(|e| raw_error(e.to_string()))?;
+-
+-    let white = color::as_shot_white_xy(&raw);
+-    let transform = color::camera_transform(&raw, white);
+-    let wb = transform.wb;
+-    let (mut picture, clipped) = raw.develop_balanced_masked(Method::Ahd, wb, CLIP).map_err(|e| raw_error(e.to_string()))?;
+-    match clipped {
+-        Some(mask) => highlight::reconstruct_masked(&mut picture, wb, CLIP, [1.0; 3], &mask),
+-        None => highlight::reconstruct(&mut picture, wb, CLIP),
+-    };
+-
+-    let gain = 2f64.powf(transform.baseline_exposure);
+-    let gain = if gain.is_finite() { gain } else { 1.0 };
+-    // White-balanced camera RGB → scene-linear BT.2020, the baseline exposure included.
+-    let to_2020 = rows(&transform.matrix.mul(&Mat3::diag(f64::from(wb[0]) * gain, f64::from(wb[1]) * gain, f64::from(wb[2]) * gain)));
+-    let to_709 = rows(&SRGB.from_xyz().mul(&REC2020.to_xyz()));
+-    let tone = ToneMap::rolloff_hdr(0.0, 0.0, 0.0, 1.0);
+-
+-    let (width, height) = (picture.width, picture.height);
+-    let mut rgb: Image<[u8; 3]> = Image::new(width, height);
+-    let source = &picture.data;
+-    par_rows(&mut rgb.data, width, |y, row| {
+-        for (x, out) in row.iter_mut().enumerate() {
+-            let scene = apply(&to_2020, source[y * width + x]);
+-            let luminance = dot(LUMA_2020, scene);
+-            let display = if luminance > 0.0 { scene.map(|c| c * tone.apply(luminance) / luminance) } else { [0.0; 3] };
+-            let (linear, _) = gamut_map(apply(&to_709, display), LUMA_709);
+-            *out = linear.map(encode_srgb);
+-        }
+-    });
+-    drop(picture);
+-    let rgb = rgb.into_oriented(craft_crop_geom::Orientation::from_exif(raw.orientation.to_exif()));
+-    let (width, height) = (u32::try_from(rgb.width).map_err(|_| too_large())?, u32::try_from(rgb.height).map_err(|_| too_large())?);
++/// Whether this build develops camera raw files: never (see the module docs).
++pub const SUPPORTED: bool = false;
+ 
+-    let image = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb.data.into_flattened())
+-        .map_err(|e| raw_error(e.to_string()))?;
+-    let options = craft_image_codecs::EncodeOptions {
+-        jpeg_quality: QUALITY,
+-        jpeg_chroma_subsampling: false,
+-        embed_icc: false,
+-        embed_metadata: false,
+-        ..Default::default()
+-    };
+-    let bytes = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &options).map_err(|e| raw_error(e.to_string()))?;
+-    Ok(Developed { bytes, width, height })
+-}
+-
+-/// The browser build can't develop raw files ([`SUPPORTED`]).
+-#[cfg(target_arch = "wasm32")]
+-pub fn develop(_bytes: &[u8]) -> Result<Developed, FormatError> {
+-    Err(unavailable())
++/// The camera raw extensions this build's file pickers offer: none.
++pub fn openable_extensions() -> &'static [&'static str] {
++    &[]
+ }
+ 
+ /// Why a camera raw file doesn't open in this build.
+ pub fn unavailable() -> FormatError {
+-    raw_error("camera raw files open in the desktop app only, not in the browser version")
+-}
+-
+-fn raw_error(reason: impl std::fmt::Display) -> FormatError {
+-    FormatError::Corrupt(format!("unsupported image: camera raw: {reason}"))
+-}
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-fn too_large() -> FormatError {
+-    raw_error("the picture is too large")
+-}
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-fn rows(m: &Mat3) -> [[f32; 3]; 3] {
+-    m.0.map(|row| row.map(|v| v as f32))
+-}
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-fn apply(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+-    m.map(|row| dot(row, v))
+-}
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+-}
+-
+-#[cfg(not(target_arch = "wasm32"))]
+-/// Linear `v` (0 to 1) as an 8-bit sRGB code (IEC 61966-2-1, the inverse of its equation 1).
+-fn encode_srgb(v: f32) -> u8 {
+-    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+-    let e = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+-    (e * 255.0 + 0.5) as u8
++    FormatError::Corrupt("camera raw files aren't supported in this version; convert to PNG, JPEG, TIFF or WebP".into())
+ }
+diff --git a/crates/render/Cargo.toml b/crates/render/Cargo.toml
+index 2b0f3724b..69357de9d 100644
+--- a/crates/render/Cargo.toml
++++ b/crates/render/Cargo.toml
+@@ -25,8 +25,9 @@ crc32fast = { workspace = true }
+ log = { workspace = true }
+ 
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+-# Figvisor: no `heif` (HEVC) or `avif-decode` (AV1) — patch 0004.
+-craft-image-codecs = { workspace = true, features = ["default"] }
++# Figvisor: no `heif` (HEVC) or `avif-decode` (AV1) — patch 0004; the defaults without `exr` and
++# `jxl-encode` — patch 0007.
++craft-image-codecs = { workspace = true, features = ["dds", "dicom", "dpx", "fits", "iff", "jp2", "jpegls", "pnm", "tga", "tiff", "webp", "xpm"] }
+ rayon = "1"
+ 
+ [dev-dependencies]
+diff --git a/crates/render/src/image_profile_tests.rs b/crates/render/src/image_profile_tests.rs
+index e6b992dc9..a61e68944 100644
+--- a/crates/render/src/image_profile_tests.rs
++++ b/crates/render/src/image_profile_tests.rs
+@@ -420,6 +420,8 @@ fn profile_parser_survives_junk() {
+     let _ = Source::of(&[0x89, b'P', b'N', b'G']);
+ }
+ 
++// Figvisor (patch 0007): no OpenEXR codec to make the float image.
++#[cfg(false)]
+ #[test]
+ fn f32_thumbnail_averages_before_quantizing() {
+     let samples = [0.0_f32, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 1.0].repeat(2);
+@@ -433,6 +435,8 @@ fn f32_thumbnail_averages_before_quantizing() {
+     assert_eq!(p.data(), &[0, 0, 0, 255]);
+ }
+ 
++// Figvisor (patch 0007): no OpenEXR codec to make the float images.
++#[cfg(false)]
+ #[test]
+ fn non_finite_f32_and_f16_thumbnails_clamp_like_full_size_decode() {
+     let samples = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0, 1.0, f32::NEG_INFINITY, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];

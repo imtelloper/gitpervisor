@@ -8,6 +8,8 @@
 //   2. 업데이터 — 업스트림 판은 시작할 때 GitHub 릴리스를 확인하고 업스트림 설치 파일로 자신을 갈아 끼운다. 우리 판을 원본
 //      FigCraft 로 바꿔 버리고, figcraft:// 링크 등록은 따로 깔린 FigCraft 의 링크를 가로챈다 → 0005 가 끈다.
 //   3. 표장 — 수정판은 ArtCraft 이름 · 로고를 쓸 수 없다(업스트림 docs/brand/LICENSE-brand.txt) → 0001~0003 · 0005.
+//   4. 이미지 형식 — 카메라 RAW · JPEG XL · OpenEXR 은 공개된 지 20년이 안 됐거나 제조사 독점 압축이 섞여 있고, 하나씩 확인되지
+//      않은 것은 싣지 않는다(CLAUDE.md 「라이선스」) → 0007 이 디코더 · 인코더를 빼고 그런 파일을 이유와 함께 거절한다.
 //
 // 저장소 밖에서 빌드한다: 업스트림 작업 사본과 target 이 수십 GB 이고, 저장소 안 src-tauri/target 에 두면 Gitpervisor 빌드와
 // 잠금 · 캐시가 엉킨다. 작업 폴더는 --work, 없으면 FIGVISOR_BUILD_DIR, 그것도 없으면 저장소 옆 형제 폴더 figvisor-build 다.
@@ -37,6 +39,11 @@ const PATCHES = fs.readdirSync(path.join(HERE, "patches")).filter((f) => f.endsW
 const CODEC_CRATES = /^(craft-video|craft-audio|craft-media|craft-heif|heic-rs|rav1e|rav1d|dav1d.*|openh264.*|x264.*|x265.*|libde265.*|ffmpeg.*|vpx.*|libvpx.*|fdk-aac.*|symphonia.*|opus|audiopus.*|minimp3.*)$/;
 // craft-image-codecs 는 남지만 이 피처는 HEVC(HEIF) · AV1(AVIF) 디코더를 끌어온다.
 const CODEC_FEATURES = { "craft-image-codecs": ["heif", "avif-decode", "craft-video"] };
+// 0007 이 뺀 이미지 형식의 구현. 카메라 RAW(craft-raw · craft-crw · craft-develop*), JPEG XL(jxl-oxide 와 jxl-* 하위 크레이트 ·
+// craft-jxl · zune-jpegxl), OpenEXR(exr). craft-image-codecs 기본 피처를 통째로 다시 켜면 exr · jxl-encode 가 되살아나므로
+// 피처도 본다.
+const IMAGE_FORMAT_CRATES = /^(craft-raw|craft-crw|craft-develop.*|craft-jxl|jxl-.*|zune-jpegxl|exr)$/;
+const IMAGE_FORMAT_FEATURES = { "craft-image-codecs": ["exr", "jxl", "jxl-encode"] };
 
 // 실행 파일에 있으면 안 되는 문자열(UTF-8 · UTF-16LE 둘 다 본다): 0001 이 About 에서 뺀 링크 · 문장과 업스트림 공유 서버(빈
 // FIGCRAFT_DEFAULT_SERVER 가 먹었는지).
@@ -168,7 +175,10 @@ function checkCodecs(src, triple) {
   const bad = pkgs.filter((p) => CODEC_CRATES.test(p.name)).map((p) => `${p.name} ${p.version}`);
   for (const p of pkgs) for (const f of CODEC_FEATURES[p.name] ?? []) if (p.features.includes(f)) bad.push(`${p.name} feature "${f}"`);
   if (bad.length) throw new Error(`${triple}: patent-encumbered codecs in the graph: ${bad.join(", ")}`);
-  log(`${triple}: no codec crates among ${pkgs.length} packages`);
+  const formats = pkgs.filter((p) => IMAGE_FORMAT_CRATES.test(p.name)).map((p) => `${p.name} ${p.version}`);
+  for (const p of pkgs) for (const f of IMAGE_FORMAT_FEATURES[p.name] ?? []) if (p.features.includes(f)) formats.push(`${p.name} feature "${f}"`);
+  if (formats.length) throw new Error(`${triple}: image formats patch 0007 leaves out are back in the graph: ${formats.join(", ")}`);
+  log(`${triple}: no codec or left-out image format crates among ${pkgs.length} packages`);
 }
 
 const count = (text, s) => text.split(s).length - 1;
@@ -293,7 +303,8 @@ function writeNotices(src) {
     patchList,
     "",
     "Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no",
-    "H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 / MP3 / Opus / Vorbis / FLAC code.",
+    "video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),",
+    "no HEIF / AVIF, OpenEXR, JPEG XL or camera raw decoders. WebP still images are decoded (image-webp).",
     "",
     "Fonts compiled in: egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons) and Inter",
     "(SIL Open Font License 1.1). Interface icons: Lucide (ISC), Phosphor (MIT), Tabler (MIT), IBM Carbon",

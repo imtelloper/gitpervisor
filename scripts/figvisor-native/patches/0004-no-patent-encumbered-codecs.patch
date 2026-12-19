@@ -1,7 +1,8 @@
 Figvisor patch 0004 — no patent-encumbered media codecs in the native build.
 Base: 8484515 + 0001 + 0002 + 0003 (applies on its own too). Apply with git apply.
 Why: Gitpervisor does not build and ship H.264, HEVC, AAC and similar codecs from source (patent
-royalties a copyright notice doesn't cover); VP8/VP9 and AV1 are left out as well. Upstream's
+royalties a copyright notice doesn't cover); VP8/VP9 and AV1 video are left out as well (WebP
+still images keep decoding through image-webp: a lossy WebP is one VP8 intra frame). Upstream's
 desktop build compiles them (craft-video, craft-audio, craft-heif/heic-rs, AVIF through
 craft-video) with no feature to turn them off. The browser build already runs without any of them
 (video_web.rs, audio_web.rs, HEIF/AVIF refused); this makes every target take that path.

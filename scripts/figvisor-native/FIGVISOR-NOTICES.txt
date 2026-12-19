@@ -102,9 +102,21 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
   0006-single-instance.patch — one process per settings folder: a second start hands its files to the first.
       apps/figcraft/src/main.rs
       apps/figcraft/src/single_instance.rs
+  0007-no-raw-jxl-exr.patch — no camera raw, JPEG XL or OpenEXR codecs in the native build.
+      Cargo.lock
+      Cargo.toml
+      crates/engine/Cargo.toml
+      crates/engine/src/lib.rs
+      crates/format/Cargo.toml
+      crates/format/src/codec_free_tests.rs
+      crates/format/src/lib.rs
+      crates/format/src/raw.rs
+      crates/render/Cargo.toml
+      crates/render/src/image_profile_tests.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
-H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 / MP3 / Opus / Vorbis / FLAC code.
+video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),
+no HEIF / AVIF, OpenEXR, JPEG XL or camera raw decoders. WebP still images are decoded (image-webp).
 
 Fonts compiled in: egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons) and Inter
 (SIL Open Font License 1.1). Interface icons: Lucide (ISC), Phosphor (MIT), Tabler (MIT), IBM Carbon
@@ -112,7 +124,7 @@ Fonts compiled in: egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-f
 
 This software is based in part on the work of the Independent JPEG Group (jpeg-encoder crate, IJG licence).
 
-Rust crates compiled in (union of the Windows, Linux and macOS builds): 686. Those whose licence
+Rust crates compiled in (union of the Windows, Linux and macOS builds): 658. Those whose licence
 expression is not plain MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode / CC0 / BSL-1.0 / MPL-2.0: epaint_default_fonts 0.37.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0); imbl 7.0.2 (MPL-2.0+); imbl-sized-chunks 0.2.0 (MPL-2.0+); jpeg-encoder 0.7.1 ((MIT OR Apache-2.0) AND IJG); webpki-root-certs 1.0.11 (CDLA-Permissive-2.0); webpki-roots 1.0.11 (CDLA-Permissive-2.0).
 
 ##############################################################################
@@ -6008,34 +6020,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-bit_field 0.10.4 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as anstream 1.0.0: LICENSE-APACHE
-
---- LICENSE-MIT
-The MIT License (MIT)
-
-Copyright (c) 2016 Philipp Oppermann
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-==============================================================================
 bit-set 0.10.0 — Apache-2.0 OR MIT — crates.io
 ==============================================================================
 --- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
@@ -8609,15 +8593,6 @@ craft-cloud-ui 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craf
 --- NOTICE: same text as craft-appkit 0.1.0: NOTICE
 
 ==============================================================================
-craft-cms 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as craft-appkit 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft-appkit 0.1.0: NOTICE
-
-==============================================================================
 craft-codepage 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
@@ -8628,15 +8603,6 @@ craft-codepage 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craf
 
 ==============================================================================
 craft-color 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as craft-appkit 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft-appkit 0.1.0: NOTICE
-
-==============================================================================
-craft-color-transform 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
@@ -8663,43 +8629,7 @@ craft-control-protocol 0.1.0 — MIT OR Apache-2.0 — https://github.com/storyt
 --- NOTICE: same text as craft-appkit 0.1.0: NOTICE
 
 ==============================================================================
-craft-crop-geom 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as craft-appkit 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft-appkit 0.1.0: NOTICE
-
-==============================================================================
-craft-crw 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as craft-appkit 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft-appkit 0.1.0: NOTICE
-
-==============================================================================
 craft-dds 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as craft-appkit 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft-appkit 0.1.0: NOTICE
-
-==============================================================================
-craft-develop 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as craft-appkit 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft-appkit 0.1.0: NOTICE
-
-==============================================================================
-craft-develop-model 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
@@ -9060,15 +8990,6 @@ All adapted source is licensed MIT OR Apache-2.0.
 
 ==============================================================================
 craft-quit 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as craft-appkit 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft-appkit 0.1.0: NOTICE
-
-==============================================================================
-craft-raw 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
@@ -11695,44 +11616,6 @@ event-listener-strategy 0.5.4 — Apache-2.0 OR MIT — crates.io
 --- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-exr 1.74.3 — BSD-3-Clause — crates.io
-==============================================================================
---- LICENSE.md
-# Licenses
-
-This Rust implementation of the OpenEXR image format
-and the exrs crate are not affiliated with the 
-[OpenEXR project](https://www.openexr.com/) or the 
-[ACADEMY SOFTWARE FOUNDATION](https://www.aswf.io/).
-
-
-## The OpenEXR Image Format: [BSD-3-Clause](https://github.com/AcademySoftwareFoundation/openexr/blob/master/LICENSE.md)
-Copyright (c) Contributors to the OpenEXR Project. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-## The `exrs` Project, and independent Rust implementation of the official OpenEXR Image Format: Also [BSD-3-Clause](https://github.com/AcademySoftwareFoundation/openexr/blob/master/LICENSE.md)
-Copyright (c) Contributors to the exrs Project. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
 fastrand 2.5.0 — Apache-2.0 OR MIT — crates.io
@@ -15862,97 +15745,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-jxl-bitstream 1.1.0 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-coding 1.0.1 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-color 0.11.0 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-frame 0.13.3 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-grid 0.6.2 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-image 0.13.0 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-jbr 0.2.1 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-modular 0.11.3 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-oxide 0.12.6 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-oxide-common 1.0.0 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-render 0.12.4 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-threadpool 1.0.0 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
-jxl-vardct 0.11.1 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
-
---- LICENSE-MIT: same text as adler2 2.0.1: LICENSE-MIT
-
-==============================================================================
 keyboard-types 0.8.3 — MIT OR Apache-2.0 — crates.io
 ==============================================================================
 --- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
@@ -16000,37 +15792,6 @@ kurbo 0.13.1 — Apache-2.0 OR MIT — crates.io
 --- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as fearless_simd 0.4.1: LICENSE-MIT
-
-==============================================================================
-lebe 0.5.3 — BSD-3-Clause — crates.io
-==============================================================================
---- LICENSE-BSD-3-Clause
-Copyright (c) 2022 Contributors to the lebe Project. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without modification,
-are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice,
-this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-this list of conditions and the following disclaimer in the documentation
-and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its contributors
-may be used to endorse or promote products derived from this software without
-specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
-USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
 libc 0.2.191 — MIT OR Apache-2.0 — crates.io
@@ -16744,40 +16505,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-md-5 0.10.6 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
-
---- LICENSE-MIT
-Copyright (c) 2006-2009 Graydon Hoare
-Copyright (c) 2009-2013 Mozilla Foundation
-Copyright (c) 2016 Artyom Pavlov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-==============================================================================
 memchr 2.8.3 — Unlicense OR MIT — crates.io
 ==============================================================================
 --- COPYING: same text as aho-corasick 1.1.5: COPYING
@@ -17411,20 +17138,6 @@ PackageDownloadLocation: git://github.com/tauri-apps/muda
 PackageDownloadLocation: git+https://github.com/tauri-apps/muda.git
 PackageDownloadLocation: git+ssh://github.com/tauri-apps/muda.git
 Creator: Person: Daniel Thompson-Yvetot
-
-==============================================================================
-multiversion 0.8.1 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
-
---- LICENSE-MIT
-Copyright 2019 Caleb Zulawski
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 naga 30.0.1 — MIT OR Apache-2.0 — crates.io
@@ -21606,7 +21319,34 @@ sha2 0.10.9 — MIT OR Apache-2.0 — crates.io
 ==============================================================================
 --- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
 
---- LICENSE-MIT: same text as md-5 0.10.6: LICENSE-MIT
+--- LICENSE-MIT
+Copyright (c) 2006-2009 Graydon Hoare
+Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2016 Artyom Pavlov
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 sha2 0.11.3 — MIT OR Apache-2.0 — crates.io
@@ -22781,20 +22521,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-==============================================================================
-target-features 0.1.6 — MIT OR Apache-2.0 — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
-
---- LICENSE-MIT
-Copyright 2022 Caleb Zulawski
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 tempfile 3.27.0 — MIT OR Apache-2.0 — crates.io
@@ -26919,21 +26645,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-zune-inflate 0.2.54 — MIT OR Apache-2.0 OR Zlib — crates.io
-==============================================================================
-(the package carries no licence file; its licence is the SPDX expression above)
-
-==============================================================================
 zune-jpeg 0.5.15 — MIT OR Apache-2.0 OR Zlib — crates.io
-==============================================================================
---- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
-
---- LICENSE-MIT: same text as zune-core 0.5.3: LICENSE-MIT
-
---- LICENSE-ZLIB: same text as zune-core 0.5.3: LICENSE-ZLIB
-
-==============================================================================
-zune-jpegxl 0.5.2 — MIT OR Apache-2.0 OR Zlib — crates.io
 ==============================================================================
 --- LICENSE-APACHE: same text as ahash 0.8.12: LICENSE-APACHE
 

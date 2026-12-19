@@ -376,7 +376,8 @@ rm -f installers/Gitpervisor_<이전버전>*
 - 빌드는 `node scripts/figvisor-native/build.mjs [--work <폴더>]` — 업스트림을 고정 커밋으로 **저장소 밖** 작업 폴더에 받아
   `patches/` 를 걸고 검사한 뒤 `src-tauri/binaries/` 에 놓는다. CI 는 `.github/actions/figvisor-bin` 이 캐시에서 꺼내거나 빌드한다.
 - 지우지 마라: `patches/.gitattributes` 의 `-text`(0002 에 업스트림 CR 이 있다) · 0004 의 코덱 제거(되살리지 않는다) ·
-  0005 의 업데이터 · 링크 등록 끄기 · build.mjs 의 코덱 · 표장 검사.
+  0005 의 업데이터 · 링크 등록 끄기 · 0007 의 이미지 형식 제거(카메라 RAW · JPEG XL · OpenEXR, 되살리지 않는다) ·
+  build.mjs 의 코덱 · 이미지 형식 · 표장 검사.
 - 업스트림 판 올리기는 `scripts/figvisor-native/PROVENANCE.md`. 패치 · build.mjs 를 바꾸면 **main 을 먼저 밀어**
   `figvisor.yml` 이 캐시를 데우고 세 OS 빌드를 확인하게 한 뒤 태그를 민다(태그 실행은 main 캐시만 읽는다).
 

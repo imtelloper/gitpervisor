@@ -17,21 +17,22 @@ Gitpervisor 는 그것을 `FIGCRAFT_CONFIG_DIR=<Gitpervisor 데이터>/figvisor`
 | 저장소 | 커밋 | 쓰는 방식 |
 |---|---|---|
 | https://github.com/storytold/figcraft | `8484515ecdaaeb1da86e4a452cad52b4d9bd5857` (태그 v0.21.0, 커밋 날짜 2026-12-16) | 소스를 받아 `patches/` 를 차례로 건 뒤 `-p figcraft` 만 빌드한다 |
-| https://github.com/storytold/craft-libs | `6086036ba1adcaca4dc460da2810a870b02a837a` | cargo git 의존성. 고치지 않는다(Cargo.lock 에 고정, 73개 패키지) |
+| https://github.com/storytold/craft-libs | `6086036ba1adcaca4dc460da2810a870b02a837a` | cargo git 의존성. 고치지 않는다(Cargo.lock 에 고정, 0007 뒤 66개 패키지) |
 | https://github.com/storytold/egui | `c4550042e06a4bb43b2c453464b21e247e295dff` | cargo git 의존성(egui 포크, `[patch]`). 고치지 않는다 |
 | https://github.com/storytold/winit | `3fd7ae64762f82a73b78bd24f453f82c4291067d` | cargo git 의존성(winit 포크). 고치지 않는다 |
 | https://github.com/storytold/craft-ai-integrations | `d94a3593adcff504eaaad9e5aee4c84fd2f07a72` | cargo git 의존성(`craft-ai-agents` 하나). 고치지 않는다 |
 | https://github.com/storytold/craft-fonts | — | **쓰지 않는다.** 네이티브 판은 시스템 글꼴을 쓴다(`CRAFT_FONTS_DIR` 을 없는 경로로 덮는다) |
 
 git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"` 줄 그대로다. 패치 0004 가 Cargo.lock 에서 패키지 다섯 개
-(craft-audio · craft-heif · craft-media · craft-video · heic-rs)를 뺐을 뿐 rev 는 바꾸지 않는다.
+(craft-audio · craft-heif · craft-media · craft-video · heic-rs)를, 0007 이 카메라 RAW · JPEG XL · OpenEXR 구현과 그것만 쓰던
+패키지 29개를 뺐을 뿐 rev 는 바꾸지 않는다.
 
 ## 패치가 고친 원본 파일
 
-`patches/*.patch` 여섯 개를 번호순으로 `git apply` 한다(0005 는 아이콘 바이너리가 있어 `git diff --binary` 형식). 각 패치 머리에
-영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0006 을 차례로 걸면 트리가 `2d85e89a9c61d30eb2b3024ea11da531eede0d4a` 가 된다
-(2026-12-18 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0005 까지의 트리는
-`7dee56f591e8f414a8ed6bf2a47c417159095f38`). `patches/.gitattributes` 의 `*.patch -text` 는
+`patches/*.patch` 일곱 개를 번호순으로 `git apply` 한다(0005 는 아이콘 바이너리가 있어 `git diff --binary` 형식). 각 패치 머리에
+영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0007 을 차례로 걸면 트리가 `b957b7b42f7588f194dbe6f1dd36a1792cc8512a` 가 된다
+(2026-12-19 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0006 까지의 트리는
+`2d85e89a9c61d30eb2b3024ea11da531eede0d4a`, 0001→0005 까지는 `7dee56f591e8f414a8ed6bf2a47c417159095f38`). `patches/.gitattributes` 의 `*.patch -text` 는
 지우지 마라: 0002 의 `framework.rs` 헝크는 업스트림 파일의 CR 을 담고 있어, 루트의 `* text=auto eol=lf` 가 적용되면 CR 이
 빠져 패치가 걸리지 않는다.
 
@@ -111,28 +112,45 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 | `apps/figcraft/src/single_instance.rs`(새 파일) | 첫 실행이 `<설정 폴더>/instance.lock` 에 OS 배타 잠금(`File::try_lock`)을 수명 내내 쥐고, 127.0.0.1 임시 포트와 토큰(craft-control `new_token`)을 `instance.json` 에 원자적으로 쓴다(Unix 0600). 잠금을 못 얻은 실행은 창을 만들기 전에 파일 절대경로를 한 줄 JSON 으로 넘기고 `ok` 를 받으면 exit 0. `ok` 는 받는 쪽의 프레임이 파일을 실제로 연 뒤에만 온다(최대 8초 — 첫 프레임이 5~7초 걸린 실측) — 못 열면 파일을 도로 빼고 답 없이 끊으므로, 첫 프레임 전에 그래픽 재시작 · 크래시 · 멈춤이 난 프로세스에 넘긴 파일이 사라지지 않는다. 10초 동안 잠금 → 전달을 되풀이하고(낡은 instance.json 은 잠금이 풀려 있어 믿지 않는다), 끝내 실패하면 지난 세션 없이(`--fresh` 처럼) 따로 뜬다. 받는 쪽은 토큰이 맞을 때만 `file.open`(run_user, CLI 파일 인자와 같은 길)으로 열고 주 창을 최소화 해제 · 포커스한다. 메시지 64KiB · 한 줄 전체 2초 제한. Windows 는 보내는 쪽이 `AllowSetForegroundWindow(pid)`(winsafe, 기존 의존성) |
 | `apps/figcraft/src/main.rs` | 인자 해석 직후 · 글꼴 · 설정 로드 전에 결정. `--control` / `FIGCRAFT_CONTROL_PORT` · 자동화 루트(`--automation-*-root`) 실행과 설정 폴더 없는 실행은 건너뛴다(루트 실행이 주인이 되면 넘겨받은 파일이 루트 밖이라 거절된다). 초대 링크가 있는 실행은 넘길 수 없어 따로 뜬다. `on_exit` 끝(세션 저장 뒤)과 `graphics.finish` 직전에 잠금을 내려놓는다 — 그래픽 재시작으로 뜬 자식이 죽어 가는 부모에게 파일을 넘기지 않고 스스로 첫 인스턴스가 된다 |
 
+### 0007-no-raw-jxl-exr.patch — 카메라 RAW · JPEG XL · OpenEXR 제거
+
+근거: CLAUDE.md 「라이선스」(걸릴 수 있으면 피한다). 공개된 지 20년이 안 됐거나 제조사 독점 압축이 섞인 형식이라, 하나씩 확인되지
+않은 것은 싣지 않는다(2026-12-19 사용자 결정: 걸리는 형식만 빼고 싣는다). 업스트림 데스크톱 판은 이것들을 모두 켜고 컴파일한다. 카메라 RAW 는
+형식별 피처 대신 craft-raw 를 통째로 뺐고(남길 형식을 하나씩 확인하지 않아도 된다), exr 크레이트에는 압축 방식 하나만 끄는 피처가
+없어 OpenEXR 도 통째로 뺀다. WebP 는 남긴다(사용자 결정 — 본체 앱도 같은 디코더를 싣는다).
+
+| 원본 파일 | 변경 |
+|---|---|
+| `Cargo.toml`, `crates/format/Cargo.toml` | craft-raw · craft-develop 와 그것만 쓰던 craft-color-transform · craft-crop-geom 을 뺐다. RAW 를 알아보려고 craft-tiff(이미 craft-image-codecs 로 그래프에 있다)를 직접 쓴다 |
+| `crates/format/Cargo.toml`, `crates/render/Cargo.toml` | craft-image-codecs 가 `default` 대신 기본 피처에서 `exr` · `jxl-encode` 를 뺀 목록 |
+| `crates/format/src/raw.rs` | 디코드 · 현상을 지웠다. 제조사 서명과 TIFF 구조(DNGVersion · CFA 표시 · RAW 전용 압축 값)로 RAW 를 알아보고 "camera raw files aren't supported in this version" 으로 거절한다 — TIFF 컨테이너 안의 작은 미리보기로 열리지 않게. 파일 고르기 창에서 RAW 확장자를 뺐다(`openable_extensions` 가 빈 목록). 끌어 놓거나 열면 이유가 뜬다 |
+| `crates/format/src/lib.rs` | OpenEXR · JPEG XL 이미지를 HEIF · AVIF(0004)처럼 이유와 함께 거절한다. 문서에 이미 든 그 바이트는 열기 · 저장을 거쳐도 보존된다(업스트림은 RAW 를 넣을 때 JPEG 로 현상해 넣었으므로 문서에 RAW 바이트는 없다) |
+| `crates/engine/Cargo.toml`, `crates/engine/src/lib.rs`, `crates/render/src/image_profile_tests.rs`, `crates/format/src/lib.rs` | RAW 시험(`raw_tests` · `raw_gate_tests`)과 OpenEXR 로 부동소수 그림을 만드는 render 시험 둘을 `#[cfg(false)]` 로 뺐다 |
+| `crates/format/src/codec_free_tests.rs` | 거절(OpenEXR · JPEG XL 두 꼴 · RAW 서명 여섯 · DNG · CFA TIFF), 보통 TIFF 는 여전히 열림, 바이트 보존을 확인한다 |
+| `Cargo.lock` | craft-raw · craft-crw · craft-develop · craft-develop-model · craft-color-transform · craft-crop-geom · craft-cms · md-5 · jxl-oxide 와 jxl-* 12개 · zune-jpegxl · exr · bit_field · lebe · multiversion(-macros) · target-features · zune-inflate 가 빠졌다 |
+
 빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
 가 컴파일 때 읽는다).
 
 ## 고치지 않고 통째로 컴파일해 쓰는 범위
 
-`apps/figcraft` 에서 normal 의존성을 따라 닿는 패키지의 다섯 타깃 합집합 **686개**(`node license-inventory.mjs <figcraft> --md`,
-proc-macro 제외). 타깃별: Windows x64 525 · Linux x64 591 · Linux ARM64 589 · macOS ARM64 549 · macOS x64 551.
+`apps/figcraft` 에서 normal 의존성을 따라 닿는 패키지의 다섯 타깃 합집합 **658개**(`node license-inventory.mjs <figcraft> --md`,
+proc-macro 제외). 타깃별: Windows x64 497 · Linux x64 563 · Linux ARM64 563 · macOS ARM64 523 · macOS x64 523.
 
 - **figcraft 워크스페이스 19개:** figcraft, figcraft-agent, figcraft-collab, figcraft-collab-net, figcraft-color, figcraft-doc,
   figcraft-engine, figcraft-format, figcraft-geom, figcraft-layout, figcraft-mcp, figcraft-pathops, figcraft-pdf, figcraft-plugin,
   figcraft-render, figcraft-svg, figcraft-text, figcraft-ui-egui, figcraft-vectordrawable. 위 표의 파일만 패치로 바꿨다.
-- **craft-libs @6086036 의 패키지 70개:** craft-appkit, atomic, automation, behavior, cloud-ui, cms, codepage, color,
-  color-transform, control, control-protocol, crop-geom, crw, dds, develop, develop-model, docpath, fig, figcraft-format,
+- **craft-libs @6086036 의 패키지 63개:** craft-appkit, atomic, automation, behavior, cloud-ui, codepage, color,
+  control, control-protocol, dds, docpath, fig, figcraft-format,
   figma-rest, flags, font-catalog, font-os-windows, font-store, fonts-build, geom, gif, host, i18n, image-codecs, jpeg, keymap,
-  kiwi, menu, metadata, nightly, pathops, pdf, penpot, platform, quit, raw, settings, sketch, svg, tablet, theme, tiff, tracked,
+  kiwi, menu, metadata, nightly, pathops, pdf, penpot, platform, quit, settings, sketch, svg, tablet, theme, tiff, tracked,
   ui, ui-canvas, ui-contract, ui-panels, ui-patterns, ui-shell, ui-widgets, update, vectordrawable, wayland, win32, window, xml,
   zip(모두 `craft-` 접두사), 그리고 craft-libs 안의 hayro, hayro-interpret, hayro-jbig2, hayro-syntax, krilla, vello_common 0.0.8,
   vello_cpu 0.0.8.
 - **egui 포크 @c455004 의 10개:** ecolor, eframe, egui, egui_extras, egui_glow, egui-wgpu, egui-winit, emath, epaint,
   epaint_default_fonts.
 - **winit 포크 @3fd7ae6:** winit. **craft-ai-integrations @d94a359:** craft-ai-agents.
-- **crates.io 585개:** 목록과 라이선스는 `LICENSES.md`.
+- **crates.io 564개:** 목록과 라이선스는 `LICENSES.md`.
 - craft-update(업데이터)는 그래프에 남아 컴파일된다(Cargo.lock 을 그대로 두어 `--locked` 를 지키려고). 0005 로 실행되지 않는다.
 
 ## 빌드 도구(빌드에만 쓰고 싣지 않는다)
@@ -167,6 +185,6 @@ Windows: FIGCRAFT_REQUIRE_WINRES=1, CARGO_TARGET_<트리플>_RUSTFLAGS=-C target
 지운다: FIGCRAFT_EMBED_CJK, FIGCRAFT_WEB_FONTS, CRAFT_FONTS_REQUIRED, FIGCRAFT_EMBED_SCRIPTS
 ```
 
-산출물(2026-12-18, x86_64-pc-windows-msvc, 패치 0001~0006): `figvisor-x86_64-pc-windows-msvc.exe` 136,432,128 바이트,
-sha256 `93b8bed1e3f747c0284b558d860ae747d0b28024496fe2fff6a697a98941b906`. 같은 커밋 · 같은 도구여도 바이트 단위 재현은
+산출물(2026-12-19, x86_64-pc-windows-msvc, 패치 0001~0007): `figvisor-x86_64-pc-windows-msvc.exe` 130,810,368 바이트
+(0001~0006 은 136,432,128), sha256 `bfea21c66c72fd4406ae04d6d8d17978f72fb4f24dc7ed19ddf6c4161c2989e3`. 같은 커밋 · 같은 도구여도 바이트 단위 재현은
 확인하지 않았다.
