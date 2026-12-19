@@ -1,0 +1,76 @@
+# 자체 화면 코덱(src-tauri/remote/screen-codec)을 x86_64 · Linux ARM · Apple Silicon 러너에서 시험하고 속도를 잰다 — 개발기는 x86 뿐이라
+# aarch64 에서 비트열이 x86 과 같은지, 인코드의 어느 단계가 얼마를 먹는지는 여기서만 잰다.
+#   · 시험은 debug · release 둘 다 돈다: SIMD 대조 시험의 끝값(wild) 갈래는 debug_assertions 가 꺼진 release 에서만 돈다.
+#   · 속도 탐침(speed_probe.rs)은 늘 돈다 — 코덱이 바뀌는 푸시가 드물고 몇 분이면 끝난다. 결과 JSON 의 `hash` 를 러너끼리 견준다
+#     (같은 장면 · 크기 · 눈금이면 아키텍처와 무관하게 같아야 한다). 판정은 같은 러너 안의 비율로 한다 — 러너는 공유 VM 이라 절대값이 흔들린다.
+#   · 코덱은 의존성이 0 이라 깔 것도 캐시할 것도 없다. `-p gpv-screen-codec` 은 작업공간의 다른 패키지를 빌드하지 않는다.
+name: screen-codec-arch
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - src-tauri/remote/screen-codec/**
+      - .github/workflows/screen-codec-arch.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: src-tauri
+
+jobs:
+  codec:
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86_64(AVX2) 기준 · Linux ARM · Apple M1(3 vCPU — 탐침의 스레드 기본값이 코어 수를 따르는 까닭)
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+
+      - name: Runner info
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/probe"
+          {
+            uname -a
+            if [ "$RUNNER_OS" = macOS ]; then
+              sysctl -n machdep.cpu.brand_string
+              sw_vers
+            else
+              lscpu
+            fi
+            rustc -vV
+          } | tee "$GITHUB_WORKSPACE/probe/runner.txt"
+
+      - name: Codec tests (debug)
+        run: |
+          cargo test -p gpv-screen-codec --lib --locked
+
+      - name: Codec tests (release — wild-value SIMD checks run only here)
+        run: |
+          cargo test -p gpv-screen-codec --lib --locked --release
+
+      # 시험이 빨개도 잰다 — 탐침도 장마다 복호 결과를 인코더 복원과 견주므로 어긋남이 시간과 함께 남는다.
+      # grep 이 한 줄도 못 찾으면 실패한다: 탐침이 아무것도 못 찍었는데 초록이면 안 된다.
+      - name: Speed probe
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p gpv-screen-codec --lib --locked --release screen_codec_speed_probe -- --ignored --nocapture | tee "$GITHUB_WORKSPACE/probe/probe.log"
+          grep '^{' "$GITHUB_WORKSPACE/probe/probe.log" > "$GITHUB_WORKSPACE/probe/probe.jsonl"
+          { echo '```'; cat "$GITHUB_WORKSPACE/probe/probe.jsonl"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: probe-${{ matrix.runner }}
+          path: probe/

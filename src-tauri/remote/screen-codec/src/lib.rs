@@ -451,4 +451,6 @@ mod bitstream_fixed_vectors;
 #[cfg(test)]
 mod decoder_fuzzing;
 #[cfg(test)]
+mod speed_probe;
+#[cfg(test)]
 mod tests;

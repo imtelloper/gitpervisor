@@ -3,9 +3,9 @@
 use crate::*;
 
 /// 결정적 의사 난수(xorshift) — 시험 그림용.
-struct Noise(u64);
+pub(crate) struct Noise(pub(crate) u64);
 impl Noise {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -14,7 +14,7 @@ impl Noise {
 }
 
 /// 단색 바탕 + 글자 비슷한 두 색 무늬. `shift` 만큼 위로 굴린 화면이다.
-fn text_like_bgra(width: u32, height: u32, shift: u32) -> Vec<u8> {
+pub(crate) fn text_like_bgra(width: u32, height: u32, shift: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
