@@ -70,8 +70,6 @@ mod displays_macos;
 mod displays_windows;
 #[cfg(target_os = "linux")]
 mod displays_x11;
-// Windows 의 소프트웨어 후보 · X11 · macOS · 가짜 모드의 시험 무늬가 쓴다.
-mod h264_openh264;
 #[cfg(windows)]
 mod h264_mf_windows;
 #[cfg(windows)]
@@ -137,27 +135,6 @@ pub const AGENT_EXIT_PANICKED: i32 = 101;
 /// `host_clipboard::FakeHostClipboard`). 환경 변수라 net 을 거쳐 띄운 도우미에도 닿는다.
 #[cfg(feature = "fake-agent")]
 pub const FAKE_AGENT_HOST_CLIPBOARD_ENV: &str = "GPV_FAKE_AGENT_HOST_CLIPBOARD";
-
-/// 시험이 로드할 Cisco OpenH264 라이브러리: `GPV_OPENH264_LIB`, 없으면 메인 크레이트의 받아 두기 시험이 놓는 `src-tauri/target/gpv-openh264/<파일>`.
-/// 없으면 받는 명령을 알리며 멈춘다 — 건너뛰면 인코더를 쓰는 시험이 통째로 빠진 채 초록이 된다. 찾으면 이 프로세스의 `GPV_OPENH264_LIB` 로도
-/// 둔다(한 번) — 후보 목록(session_guard)과 이 프로세스가 띄우는 도우미 · 캡쳐 자식이 같은 파일을 본다. 출하 코드는 부르지 않는다.
-#[doc(hidden)]
-pub fn cisco_openh264_library_for_tests() -> std::path::PathBuf {
-    use gpv_remote_core::cisco_openh264::{cisco_openh264_binary_for_this_build, GPV_OPENH264_LIB};
-    static SET_FOR_THIS_PROCESS: std::sync::Once = std::sync::Once::new();
-    let library = std::env::var_os(GPV_OPENH264_LIB).filter(|value| !value.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| {
-        let binary = cisco_openh264_binary_for_this_build().unwrap_or_else(|| panic!("Cisco ships no OpenH264 binary for {} {}", std::env::consts::OS, std::env::consts::ARCH));
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gpv-openh264").join(binary.file_name)
-    });
-    assert!(
-        library.is_file(),
-        "the Cisco OpenH264 library {} is not there — fetch it once with `cargo test --manifest-path src-tauri/Cargo.toml --lib cisco_openh264_fetch_for_development -- --ignored` (or point {GPV_OPENH264_LIB} at a copy)",
-        library.display()
-    );
-    // 이 프로세스의 다른 스레드가 libc 로 환경을 읽는 중일 수 있어 한 번만 쓴다(같은 값이다).
-    SET_FOR_THIS_PROCESS.call_once(|| std::env::set_var(GPV_OPENH264_LIB, &library));
-    library
-}
 
 /// 주 루프가 아직 꺼내지 않은 net 메시지의 상한. 읽기 스레드는 세션의 끝을 바로 보려고 주 루프를 기다리지 않고 읽으므로,
 /// 상한이 없으면 뷰어가 일으킨 캡쳐 재시작이 처리 속도(자식 kill + spawn)보다 빨리 와서 끝없이 쌓인다. 넘기면 링크가

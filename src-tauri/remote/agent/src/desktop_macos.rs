@@ -285,7 +285,7 @@ mod tests {
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert!(recorded.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         let specs = desktop.capture_child_specs(primary, 0, DEFAULT_BOX, false);
-        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["h264_videotoolbox", "openh264"]);
+        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["h264_videotoolbox"]);
         let main = enumerate_macos_displays().into_iter().find(|display| display.primary).unwrap();
         for spec in &specs {
             assert!(spec.args.windows(2).any(|pair| pair[0] == "--source" && pair[1] == format!("macos:{}", main.id)), "{:?}", spec.args);

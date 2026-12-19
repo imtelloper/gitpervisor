@@ -170,7 +170,7 @@ pub(crate) struct MfHardwareH264Encoder {
 
 /// Windows N · KN 판은 Media Feature Pack 이 없으면 mfplat.dll 이 없다. 도우미 exe 는 그것을 지연 로드하므로(remote/bins/build.rs) MF 함수를
 /// 처음 부르기 전에 반드시 이것을 거친다 — 건너뛰면 지연 로드 실패 예외(0xC06D007E)로 캡쳐 자식이 죽어, 열기 실패 종료 코드로 다음 인코더
-/// 후보(openh264)로 넘어가지 못한다.
+/// 후보로 넘어가지 못한다.
 pub(crate) fn media_foundation_available() -> Result<(), String> {
     system32_library_loads("mfplat.dll")
         .map_err(|error| format!("Media Foundation is not on this Windows (mfplat.dll: {error}) — N and KN editions need the Media Feature Pack"))
@@ -205,7 +205,7 @@ pub(crate) fn mft_friendly_name(activate: &IMFActivate) -> String {
     }
 }
 
-/// 이 어댑터의 하드웨어 H.264 인코더(정렬된 첫 번째). 없으면 Err — 감독 루프가 OpenH264 로 내려간다.
+/// 이 어댑터의 하드웨어 H.264 인코더(정렬된 첫 번째). 없으면 Err — 감독 루프가 다음 후보로 내려간다.
 fn hardware_h264_encoder_on_adapter(adapter_luid: LUID) -> Result<IMFActivate, String> {
     let mut attributes: Option<IMFAttributes> = None;
     unsafe { MFCreateAttributes(&mut attributes, 1) }.map_err(|error| format!("MFCreateAttributes failed: {error}"))?;
@@ -585,7 +585,7 @@ mod tests {
     }
 
 
-    use crate::h264_openh264::still_picture_measure::{measure_file, psnr_y, MEASURE_SIZE};
+    use super::still_picture_measure::{measure_file, psnr_y, ScrollDocument, MEASURE_SIZE, SCROLL_LINE_HEIGHT};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
@@ -688,8 +688,8 @@ mod tests {
             .collect()
     }
 
-    /// 상한에 붙은 움직임 2초 뒤 같은 NV12 텍스처를 `STILL_FRAMES` 장 더 넣고 장마다 바이트 · PSNR(Y)을 찍는다(`h264_openh264` 의
-    /// `still_picture_measure`). 화면을 잡지도 창을 띄우지도 않는다(합성 NV12). 이 무늬(움직이는 동안 23dB)는 실제 화면보다 훨씬 가혹하다 —
+    /// 상한에 붙은 움직임 2초 뒤 같은 NV12 텍스처를 `STILL_FRAMES` 장 더 넣고 장마다 바이트 · PSNR(Y)을 찍는다(`still_picture_measure`).
+    /// 화면을 잡지도 창을 띄우지도 않는다(합성 NV12). 이 무늬(움직이는 동안 23dB)는 실제 화면보다 훨씬 가혹하다 —
     /// 판단은 아래 `hardware_encoder_refines_a_scrolled_page` 로 했다(DOCS/remote-native-capture-design.md §8 2026-12-08).
     /// `cargo test -p gpv-remote-agent --lib hardware_encoder_refines_a_still_picture -- --ignored --nocapture`
     #[test]
@@ -711,7 +711,7 @@ mod tests {
     }
 
     fn measure_hardware_still_refinement(fps: u32, max_kbps: u32, still: MfStillMeasure) {
-        use crate::h264_openh264::still_picture_measure::{decode_y_planes, moving_screen_luma, print_still_refinement_table, STILL_FRAMES};
+        use super::still_picture_measure::{decode_y_planes, moving_screen_luma, print_still_refinement_table, STILL_FRAMES};
         use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
 
         let (width, height) = MEASURE_SIZE;
@@ -774,64 +774,8 @@ mod tests {
 
     // ───────── 실제 스크롤에 가까운 그림(2026-12-08 두 번째 측정) ─────────
 
-    const SCROLL_LINE_HEIGHT: usize = 18;
-    const SCROLL_CELL_WIDTH: usize = 9;
     /// 움직이는 동안 장마다 미는 픽셀 — 세 줄 · 한 줄. NVIDIA 는 세 줄(54px)이면 움직이는 동안 18dB(QvS 0 — 33 이면 25dB)로 움직임 예측이 못 따라온다(2026-12-08).
     const SCROLL_STEPS: [usize; 2] = [3 * SCROLL_LINE_HEIGHT, SCROLL_LINE_HEIGHT];
-
-    fn scroll_mix(mut x: u64) -> u64 {
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        x ^ (x >> 33)
-    }
-
-    /// 어두운 바탕(30)에 밝은(220) "글자 줄" 문서 — 줄 높이 18, 글자 칸 9 마다 무작위 5×9 점 무늬, 줄 길이 · 빈 줄 · 낱말 사이 빈칸도
-    /// 무작위(같은 시드라 늘 같은 문서). 장은 이 문서를 세로로만 정수 픽셀 민 창이다 — 순수 평행 이동이라 움직임 예측이 먹어야 한다.
-    struct ScrollDocument {
-        size: (usize, usize),
-        luma: Vec<u8>,
-    }
-
-    impl ScrollDocument {
-        fn new(size: (usize, usize), rows: usize) -> Self {
-            let width = size.0;
-            let luma = (0..width * rows)
-                .map(|at| {
-                    let (x, y) = (at % width, at / width);
-                    let (line, row, cell, column) = (y / SCROLL_LINE_HEIGHT, y % SCROLL_LINE_HEIGHT, x / SCROLL_CELL_WIDTH, x % SCROLL_CELL_WIDTH);
-                    if !(4..13).contains(&row) || !(2..7).contains(&column) {
-                        return 30;
-                    }
-                    let line_hash = scroll_mix(line as u64 ^ 0x5eed);
-                    if line_hash % 7 == 0 || cell as u64 >= 20 + line_hash % 194 {
-                        return 30;
-                    }
-                    let glyph = scroll_mix(((line as u64) << 20) ^ cell as u64 ^ 0x9e37_79b9);
-                    let bit = 8 + (row - 4) * 5 + (column - 2);
-                    if glyph % 6 != 0 && (glyph >> bit) & 1 == 1 { 220 } else { 30 }
-                })
-                .collect();
-            Self { size, luma }
-        }
-
-        /// 문서의 `top` 줄부터 한 화면(Y 평면).
-        fn view(&self, top: usize) -> &[u8] {
-            let (width, height) = self.size;
-            &self.luma[top * width..(top + height) * width]
-        }
-
-        /// 같은 문서에 `top` 화면 가운데쯤 글자 사이 커서(2×16 밝은 막대)를 그린 것 — 깜빡이는 커서 장.
-        fn with_cursor(&self, top: usize) -> Self {
-            let width = self.size.0;
-            let mut luma = self.luma.clone();
-            for row in top + 501..top + 517 {
-                luma[row * width + 961..row * width + 963].fill(235);
-            }
-            Self { size: self.size, luma }
-        }
-    }
 
     #[derive(Debug, Clone, Copy)]
     struct MfScrollFrame {
@@ -1298,6 +1242,140 @@ mod tests {
                     print_scroll_variant(&rig, &document, (60, 8_000, step), label, overrides);
                 }
             }
+        }
+    }
+}
+
+/// 움직임이 멈춘 뒤 같은 그림을 인코더에 몇 장 더 넣으면 마지막 장의 흐림이 걷히는가(2026-12-08 — 화질 보정 장 측정). 하드웨어 MFT 와
+/// 소프트웨어 MFT(`h264_mf_software_windows`)의 `#[ignore]` 측정이 같은 그림 · 같은 표를 쓴다. ffmpeg 이 PATH 에 있어야 한다(출력을 풀어 원본과 견준다).
+#[cfg(test)]
+pub(crate) mod still_picture_measure {
+    pub(crate) const MEASURE_SIZE: (usize, usize) = (1920, 1080);
+    /// 움직임 뒤에 넣는 같은 그림의 장 수.
+    pub(crate) const STILL_FRAMES: usize = 12;
+
+    /// 움직임 구간 `index` 번째 장의 Y 평면. 위 3/4 은 가는 글자 줄 비슷한 무늬를 장마다 아래로 37 · 옆으로 11 픽셀 밀고, 아래 1/4 은
+    /// 장마다 바뀌는 약한 잡음(±8)이다 — 상한에 붙어 QP 가 오르게.
+    pub(crate) fn moving_screen_luma(index: usize) -> Vec<u8> {
+        let (width, height) = MEASURE_SIZE;
+        let noise_from = height * 3 / 4;
+        (0..width * height)
+            .map(|at| {
+                let (x, y) = (at % width, at / width);
+                if y < noise_from {
+                    let (tx, ty) = (x + index * 11, y + index * 37);
+                    let mut h = ((tx / 6) as u32).wrapping_mul(0x9e37_79b9) ^ ((ty / 14) as u32).wrapping_mul(0x85eb_ca6b);
+                    h ^= h >> 13;
+                    if ty % 14 < 10 && tx % 6 < 4 && h % 3 != 0 { 220 } else { 30 }
+                } else {
+                    let mut h = (at as u32).wrapping_mul(0x9e37_79b9) ^ (index as u32).wrapping_mul(0x85eb_ca6b);
+                    h ^= h >> 15;
+                    120 + (h.wrapping_mul(0x2c1b_3c6d) >> 28) as u8
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn psnr_y(decoded: &[u8], reference: &[u8]) -> f64 {
+        let squared: u64 = decoded.iter().zip(reference).map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum();
+        let mse = squared as f64 / reference.len() as f64;
+        if mse == 0.0 { 99.0 } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+    }
+
+    /// `encoded`(FLV · Annex B)를 ffmpeg 로 풀어 장마다 Y 평면을 돌려준다. 장 수를 바꾸지 않게 passthrough.
+    pub(crate) fn decode_y_planes(encoded: &std::path::Path) -> Vec<Vec<u8>> {
+        let (width, height) = MEASURE_SIZE;
+        let decoded = encoded.with_extension("yuv");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(encoded)
+            .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p"])
+            .arg(&decoded)
+            .status()
+            .expect("ffmpeg on PATH");
+        assert!(status.success(), "ffmpeg could not decode {}", encoded.display());
+        let raw = std::fs::read(&decoded).unwrap();
+        std::fs::remove_file(&decoded).unwrap();
+        raw.chunks_exact(width * height * 3 / 2).map(|frame| frame[..width * height].to_vec()).collect()
+    }
+
+    /// 움직임 마지막 세 장과 정지 장마다 (번호 · 바이트 · 그때 화면에 있는 그림의 PSNR(Y)). `outputs` = 나온 장의 (넣은 번호, 바이트) —
+    /// 건너뛴 장은 없다. `reference_y(n)` = n 번째로 넣은 그림의 Y(인코더 입력 그대로).
+    pub(crate) fn print_still_refinement_table(label: &str, moving: usize, outputs: &[(usize, usize)], decoded: &[Vec<u8>], reference_y: impl Fn(usize) -> Vec<u8>) {
+        assert_eq!(outputs.len(), decoded.len(), "{label}: every encoded frame decodes");
+        let text_rows = MEASURE_SIZE.0 * MEASURE_SIZE.1 * 3 / 4;
+        println!("{label}: {} frames in, {} came out", moving + STILL_FRAMES, outputs.len());
+        for index in moving - 3..moving + STILL_FRAMES {
+            let Some(shown) = outputs.iter().rposition(|&(input, _)| input <= index) else { continue };
+            let bytes = outputs.iter().find(|&&(input, _)| input == index).map_or(0, |&(_, bytes)| bytes);
+            let reference = reference_y(index.min(moving - 1));
+            let kind = if index < moving { "moving".to_string() } else { format!("still +{}", index - moving + 1) };
+            println!(
+                "  {index:>4} {kind:>9} {bytes:>7} B  PSNR(Y) {:.2} dB (text {:.2})",
+                psnr_y(&decoded[shown], &reference),
+                psnr_y(&decoded[shown][..text_rows], &reference[..text_rows])
+            );
+        }
+    }
+
+    /// 측정 파일을 둘 곳 — `GPV_MEASURE_DIR`, 없으면 임시 폴더. 측정이 끝나면 지운다.
+    pub(crate) fn measure_file(name: &str) -> std::path::PathBuf {
+        std::env::var_os("GPV_MEASURE_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join(name)
+    }
+
+    pub(crate) const SCROLL_LINE_HEIGHT: usize = 18;
+    const SCROLL_CELL_WIDTH: usize = 9;
+    fn scroll_mix(mut x: u64) -> u64 {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ (x >> 33)
+    }
+
+    /// 어두운 바탕(30)에 밝은(220) "글자 줄" 문서 — 줄 높이 18, 글자 칸 9 마다 무작위 5×9 점 무늬, 줄 길이 · 빈 줄 · 낱말 사이 빈칸도
+    /// 무작위(같은 시드라 늘 같은 문서). 장은 이 문서를 세로로만 정수 픽셀 민 창이다 — 순수 평행 이동이라 움직임 예측이 먹어야 한다.
+    pub(crate) struct ScrollDocument {
+        size: (usize, usize),
+        luma: Vec<u8>,
+    }
+
+    impl ScrollDocument {
+        pub(crate) fn new(size: (usize, usize), rows: usize) -> Self {
+            let width = size.0;
+            let luma = (0..width * rows)
+                .map(|at| {
+                    let (x, y) = (at % width, at / width);
+                    let (line, row, cell, column) = (y / SCROLL_LINE_HEIGHT, y % SCROLL_LINE_HEIGHT, x / SCROLL_CELL_WIDTH, x % SCROLL_CELL_WIDTH);
+                    if !(4..13).contains(&row) || !(2..7).contains(&column) {
+                        return 30;
+                    }
+                    let line_hash = scroll_mix(line as u64 ^ 0x5eed);
+                    if line_hash % 7 == 0 || cell as u64 >= 20 + line_hash % 194 {
+                        return 30;
+                    }
+                    let glyph = scroll_mix(((line as u64) << 20) ^ cell as u64 ^ 0x9e37_79b9);
+                    let bit = 8 + (row - 4) * 5 + (column - 2);
+                    if glyph % 6 != 0 && (glyph >> bit) & 1 == 1 { 220 } else { 30 }
+                })
+                .collect();
+            Self { size, luma }
+        }
+
+        /// 문서의 `top` 줄부터 한 화면(Y 평면).
+        pub(crate) fn view(&self, top: usize) -> &[u8] {
+            let (width, height) = self.size;
+            &self.luma[top * width..(top + height) * width]
+        }
+
+        /// 같은 문서에 `top` 화면 가운데쯤 글자 사이 커서(2×16 밝은 막대)를 그린 것 — 깜빡이는 커서 장.
+        pub(crate) fn with_cursor(&self, top: usize) -> Self {
+            let width = self.size.0;
+            let mut luma = self.luma.clone();
+            for row in top + 501..top + 517 {
+                luma[row * width + 961..row * width + 963].fill(235);
+            }
+            Self { size: self.size, luma }
         }
     }
 }

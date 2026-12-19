@@ -57,6 +57,8 @@ import { RemoteViewerSessionControls, type RemoteViewerSnapshotResult, type Remo
 const remoteViewerCardBtnCls = "shrink-0 rounded border border-edge px-3 py-1.5 text-[12px] hover:bg-raised";
 // 원격 PC 는 모니터마다 캡쳐 자식을 차례로 띄운다(한 장에 첫 장 기다림 3초까지) — 모니터 셋이 다 늦어도 들어오는 기한.
 const REMOTE_DISPLAY_THUMBNAILS_WAIT_MS = 12_000;
+// 도우미의 gsc 인코더 이름(`NativeCaptureEncoder::ScreenCodec.name()`) — `encoderFallback` 알림의 detail 로 온다.
+const REMOTE_HOST_SCREEN_CODEC_ENCODER = "gsc";
 
 export function RemoteViewerSession({
   tab,
@@ -93,6 +95,14 @@ export function RemoteViewerSession({
   // [다시 접속]과 메인 창의 [접속](끝난 탭)이 올린다. 다시 접속은 처음부터다(§11.1) — 새 Channel · 새 디코더 · 호스트의 승인도 다시.
   const [attempt, setAttempt] = useState(0);
   const [view, setView] = useState<RemoteViewerSessionView>(REMOTE_VIEWER_SESSION_START);
+  // 원격 PC 의 [동영상 모드]가 gsc 로 왔다(H.264 인코더가 없는 Linux 호스트 · H.264 후보가 다 실패한 Windows) — gsc 를 포기하면 내려갈 곳이 없다.
+  const hostVideoModeIsScreenCodec = view.encoderFallback === REMOTE_HOST_SCREEN_CODEC_ENCODER;
+  const hostVideoModeIsScreenCodecRef = useRef(hostVideoModeIsScreenCodec);
+  useEffect(() => {
+    hostVideoModeIsScreenCodecRef.current = hostVideoModeIsScreenCodec;
+    // 포기하고 [동영상 모드]를 청했는데 다시 gsc 가 온다 — 디코더는 그 장을 버리므로 화면이 아무 말 없이 멎는다. 끝내고 까닭을 보인다.
+    if (hostVideoModeIsScreenCodec && decoderRef.current?.screenCodecGaveUp()) endSessionRef.current?.({ kind: "decoderFailed" });
+  }, [hostVideoModeIsScreenCodec]);
   const [userPaused, setUserPaused] = useState(false);
   const [videoStats, setVideoStats] = useState<RemoteVideoStats | null>(null);
   // 클립보드 공유(§7.7) — 기본 켜짐, 이 탭이 사는 동안만(저장하지 않는다). 다시 접속해도 그대로다.
@@ -392,7 +402,7 @@ export function RemoteViewerSession({
         onScreenCodecGaveUp: (why) => {
           console.warn(`[remote-viewer] session #${sessionId}: the screen codec gave up, falling back to video mode: ${why}`);
           const count = decoder.screenCodecTotals().failures;
-          if (!h264) {
+          if (!h264 || hostVideoModeIsScreenCodecRef.current) {
             sendRemoteViewerScreenEvent(sessionId, "main", { kind: "gaveUp", count, then: "endSession" });
             endSession({ kind: "decoderFailed" }, true);
             return;

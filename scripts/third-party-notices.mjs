@@ -12,8 +12,8 @@
 //   - 번들 바이너리: ConPTY(Windows, resources/conpty).
 //   - Figvisor(메인 exe 옆에 싣는 별도 실행 파일 — FigCraft 수정판): scripts/figvisor-native/build.mjs 가 만든
 //     FIGVISOR-NOTICES.txt 를 파일 끝 한 절로 그대로 붙인다. 그 파일은 커밋 대상이라 없으면 멈춘다.
-// 앱이 실행 중에 받아 오는 것(ffmpeg · whisper.cpp · llama.cpp · LSP · node · 원격 받기의 Cisco OpenH264)은 그쪽 배포처에서 직접
-// 받으므로 여기 없다 — 대신 파일 머리에 그 사실을 적는다. OpenH264 는 Cisco 배포 조건의 고지 문장을 그대로 싣는다.
+// 앱이 실행 중에 사용자 요청으로 받아 오는 것(ffmpeg · whisper.cpp · llama.cpp · LSP · node)은 그쪽 배포처에서 직접 받으므로 여기
+// 없다 — 대신 파일 머리에 그 사실을 적는다.
 //
 // 라이선스 문구는 패키지 폴더(와 그 한 단계 아래 — 번들된 C 라이브러리 자리)의 LICENSE · COPYING · NOTICE 파일에서 읽는다.
 // 파일이 없는 패키지는 SPDX 식별자로 표준 문구를 붙인다(MIT 는 저작자 줄을 Cargo/npm 메타데이터에서).
@@ -246,12 +246,10 @@ function render(all, figvisor) {
     "reproduced in full in the second part of this file.",
     "Gitpervisor 에는 아래 오픈소스 구성 요소가 들어 있습니다. 각각의 라이선스 전문은 이 파일 뒷부분에 있습니다.",
     "",
-    "Components that Gitpervisor downloads at run time (FFmpeg, whisper.cpp, llama.cpp, language servers, Node.js, AI models,",
-    "and the OpenH264 codec for remote access) are fetched from their publishers and are not part of this distribution;",
-    "they keep their own licenses.",
-    "OpenH264 Video Codec provided by Cisco Systems, Inc. — downloaded from Cisco's server; it can be turned off in Settings › Remote.",
-    "실행 중에 받는 구성 요소(FFmpeg · whisper.cpp · llama.cpp · 언어 서버 · Node.js · AI 모델 · 원격 접속의 OpenH264 코덱)는 각",
-    "배포처에서 직접 받으며 이 배포물에 들어 있지 않습니다. 각자의 라이선스를 따릅니다. OpenH264 는 Cisco 서버에서 받고 설정 › 원격에서 끌 수 있습니다.",
+    "Components that Gitpervisor downloads on request at run time (FFmpeg, whisper.cpp, llama.cpp, language servers,",
+    "Node.js, AI models) are fetched from their publishers and are not part of this distribution; they keep their own licenses.",
+    "실행 중 요청에 따라 받는 구성 요소(FFmpeg · whisper.cpp · llama.cpp · 언어 서버 · Node.js · AI 모델)는 각 배포처에서 직접",
+    "받으며 이 배포물에 들어 있지 않습니다. 각자의 라이선스를 따릅니다.",
     "",
     "Source code for components under the MPL-2.0 is available at the URLs listed for them.",
     "",

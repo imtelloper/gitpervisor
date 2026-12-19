@@ -189,7 +189,13 @@ fn display_restore_entries(bytes: &[u8]) -> Vec<(String, u32, u32)> {
 }
 
 impl HostGui {
+    /// 가짜 도우미는 어느 OS 에서나 H.264 를 내므로 호스트도 H.264 가 있다고 친다.
     async fn start(state_dir: &Path, relay: HostRelayOverride, agent_launcher: HostAgentLauncher) -> Self {
+        Self::start_hosting(state_dir, relay, agent_launcher, true).await
+    }
+
+    /// `host_has_h264` = 이 호스트에 H.264 인코더가 있다고 칠지 — 거짓이면 Linux 호스트처럼 자체 화면 코덱을 모르는 뷰어를 거절한다.
+    async fn start_hosting(state_dir: &Path, relay: HostRelayOverride, agent_launcher: HostAgentLauncher, host_has_h264: bool) -> Self {
         let (mut to_net, net_reader) = pipe();
         let (net_writer, mut from_net) = pipe();
         let trashed = Arc::new(Mutex::new(Vec::new()));
@@ -204,8 +210,15 @@ impl HostGui {
             restores.lock().unwrap_or_else(|e| e.into_inner()).push(std::fs::read(path)?);
             Ok(())
         });
-        let options =
-            HostNetOptions { app_version: APP_VERSION.into(), state_dir: state_dir.to_path_buf(), agent_launcher, display_restorer, relay_override: Some(relay), file_trash_override: Some(fake_trash) };
+        let options = HostNetOptions {
+            app_version: APP_VERSION.into(),
+            state_dir: state_dir.to_path_buf(),
+            agent_launcher,
+            display_restorer,
+            relay_override: Some(relay),
+            file_trash_override: Some(fake_trash),
+            host_has_h264_override: Some(host_has_h264),
+        };
         let net = tokio::spawn(run_host_net(options, net_reader, net_writer));
         within("the host GUI link version exchange", open_local_link(&mut from_net, &mut to_net, APP_VERSION)).await.unwrap();
         Self { to_net: Some(to_net), from_net, next_id: 0, events: VecDeque::new(), net, trashed, display_restores }
@@ -440,9 +453,13 @@ impl PairedHost {
     }
 
     async fn start_on(relay: TestRelay, label: &str, allow_control: bool) -> Self {
+        Self::start_hosting(relay, label, allow_control, true).await
+    }
+
+    async fn start_hosting(relay: TestRelay, label: &str, allow_control: bool, host_has_h264: bool) -> Self {
         let dir = ScratchDir::new(label);
         let (launcher, agents) = fake_agent_launcher();
-        let mut host = HostGui::start(&dir.0.join("remote-host"), relay.host_override(), launcher).await;
+        let mut host = HostGui::start_hosting(&dir.0.join("remote-host"), relay.host_override(), launcher, host_has_h264).await;
         let viewer_key_file = dir.0.join("remote-viewer.key");
         let viewer_id = viewer_id_of_key_file(&viewer_key_file);
         assert!(matches!(host.request(peer_add(&viewer_id, "desk", allow_control)).await, Ok(HostControlReply::Peer { .. })));
@@ -1111,7 +1128,7 @@ async fn a_viewer_that_did_not_announce_the_screen_codec_only_ever_gets_h264() {
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
-/// H.264 후보가 다 실패하는 호스트(Cisco OpenH264 도 OS 인코더도 없다)에서 [동영상 모드]를 켰다 — 주 화면 · 보조 화면 모두 화면 코덱을 마지막
+/// H.264 후보가 다 실패하는 호스트(H.264 인코더가 없는 Linux · Windows N 판)에서 [동영상 모드]를 켰다 — 주 화면 · 보조 화면 모두 화면 코덱을 마지막
 /// 후보로 청하고, 도우미가 낸 그 실행이 뷰어에 닿아 화면이 이어진다(당김도 그 실행으로 간다). 그 뒤로 이 세션은 [동영상 모드]여도 화면 코덱을
 /// 먼저 청하고, 토글은 다시 띄우지 않는다(어느 쪽이든 화면 코덱이다).
 #[tokio::test(flavor = "multi_thread")]
@@ -1315,6 +1332,47 @@ async fn a_v029_or_v028_viewer_connects_and_hears_the_hosts_own_minor_and_app() 
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
+/// H.264 인코더가 없는 호스트(Linux)에 자체 화면 코덱을 모르는 v0.28.0 뷰어가 오면 `Hello` 에서 `peerOutdated` 로 거절한다 — 승인 창도
+/// 도우미도 없고, 접속 기록에 그 기기가 남는다. v0.28.0 이 이 사유를 "모르는 사유"로 읽는 것은 wire.rs 의
+/// `old_viewers_and_hosts_still_read_each_other` 가 잰다. 화면 코덱을 알리는 v0.29.0 뷰어와 제품 뷰어는 같은 호스트에 그대로 들어온다.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outdated_viewer_a_host_without_h264_cannot_serve_is_refused_and_audited() {
+    let mut paired = PairedHost::start_hosting(TestRelay::start().await, "outdated-viewer", false, false).await;
+    let v028_hello = |screen_codecs: Vec<String>| ViewerToHostMessage::Hello {
+        minor: 0,
+        app: None,
+        want: RemotePermission::View,
+        max_width: 3840,
+        max_height: 2160,
+        want_files: false,
+        hide_video_cursor: false,
+        screen_codecs,
+        video_mode: false,
+        screen_codec_views: false,
+    };
+    let endpoint = bare_viewer_endpoint(&paired.viewer_key_file, &paired.relay).await;
+    let conn = within("the v0.28 viewer to connect", endpoint.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
+    let (mut control_tx, mut control_rx) = conn.open_bi().await.unwrap();
+    write_control_message(&mut control_tx, &v028_hello(Vec::new())).await.unwrap();
+    let answer = within("the host's answer", read_control_message::<_, HostToViewerMessage>(&mut control_rx)).await.unwrap();
+    assert_eq!(answer, Some(HostToViewerMessage::Denied { reason: RemoteDeniedReason::PeerOutdated }));
+    endpoint.close().await;
+    assert!(paired.host.events.iter().all(|event| !matches!(event, HostNetToGuiMessage::ApprovalChanged { .. } | HostNetToGuiMessage::SessionChanged { .. })), "거절한 접속에 승인 창이 떴다");
+    assert!(paired.agents.try_recv().is_err(), "거절한 접속에 도우미가 떴다");
+    let audit = paired.host.audit().await;
+    assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::PeerOutdatedRefused { name, viewer_id } if name == "desk" && *viewer_id == paired.viewer_id)), "{audit:?}");
+
+    // 화면 코덱을 아는 뷰어는 같은 호스트에 들어와 화면 코덱을 받는다 — 거절은 판이 아니라 능력으로 한다
+    let displays = vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
+    let (raw, first_capture) = RawSession::start_sending(&mut paired, RemoteApprovalDecision::View, &v028_hello(vec![gpv_screen_codec::SCREEN_CODEC_NAME.to_string()]), displays).await;
+    assert!(matches!(first_capture, Some(NetToAgentMessage::CaptureStart { screen_codec: true, .. })), "{first_capture:?}");
+    raw.end().await;
+    let (mut viewer, mut agent) = paired.screen_codec_session().await;
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_monitor_change_reaches_the_viewer_and_the_next_runs_carry_the_new_display_number() {
     let mut paired = PairedHost::start("monitors", true).await;
@@ -1357,10 +1415,10 @@ async fn a_session_whose_agent_gives_up_or_dies_ends_as_capture_failed() {
     let mut paired = PairedHost::start("agent-fail", true).await;
     // 도우미가 스스로 세션을 끝냈다(마지막 인코더 후보까지 실패 — §6.9): 사유가 뷰어에 가고, net 은 다시 묻지 않고 링크만 닫는다
     let (mut viewer, mut agent, _session) = paired.session(RemotePermission::View, RemoteApprovalDecision::View).await;
-    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("openh264".into()) })).await;
+    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("h264_mf_sw".into()) })).await;
     agent.send(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::CaptureFailed }).await;
     assert_eq!(agent.next().await, None);
-    assert!(matches!(viewer.next().await, ViewerOutput::Message(ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some(ref detail) })) if detail == "openh264"));
+    assert!(matches!(viewer.next().await, ViewerOutput::Message(ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some(ref detail) })) if detail == "h264_mf_sw"));
     assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::CaptureFailed });
     paired.host.event("the session to end", |event| matches!(event, HostNetToGuiMessage::SessionChanged { session: None }).then_some(())).await;
 
@@ -1932,6 +1990,7 @@ async fn local_links_with_another_app_version_are_not_served() {
         display_restorer: Arc::new(|_: &Path| Ok(())),
         relay_override: Some(relay.host_override()),
         file_trash_override: None,
+        host_has_h264_override: None,
     };
     let host = tokio::spawn(run_host_net(options, net_reader, net_writer));
     write_frame_bytes(&mut to_net, &encode_local_version_frame("0.0.1-other").unwrap()).await.unwrap();

@@ -1,6 +1,6 @@
 //! `--capture --source dxgi:<어댑터>:<출력>` 의 원본(DOCS/remote-native-capture-design.md §3.1 · §8): DXGI Desktop Duplication 으로 그
 //! 출력을 복제하고, 커서를 섞고, D3D11 비디오 프로세서로 내보낼 크기로 바꾼다. 하드웨어 경로는 NV12 텍스처를 GPU 에 둔 채 MFT
-//! (`h264_mf_windows`)에 넘기고, 소프트웨어 경로는 BGRA 를 CPU 로 읽어 소프트웨어 MFT · OpenH264 에 넘긴다 — 축소는 두 경로 모두 GPU 가 한다.
+//! (`h264_mf_windows`)에 넘기고, 소프트웨어 경로는 BGRA 를 CPU 로 읽어 소프트웨어 MFT · 화면 코덱에 넘긴다 — 축소는 두 경로 모두 GPU 가 한다.
 //! 화면 내용은 이 프로세스의 메모리를 지나 stdout 으로만 간다. 로그에는 크기 · 결과 코드만 쓴다(본 설계서 §11.6).
 
 use std::collections::VecDeque;
@@ -953,7 +953,7 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
     let output_size = (request.width, request.height);
     let mut duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size, !request.no_cursor)?;
     if !duplication.has_video_processor {
-        // GPU 없는 어댑터에는 하드웨어 H.264 도 없다 — 인코더 실패(24)로 끝내야 감독 루프가 화면 깨우기 재시도 없이 OpenH264 로 간다.
+        // GPU 없는 어댑터에는 하드웨어 H.264 도 없다 — 인코더 실패(24)로 끝내야 감독 루프가 화면 깨우기 재시도 없이 다음 후보로 간다.
         // 영상 프로세서를 열다 실패하면 원본 실패(21)라 꺼진 화면으로 보고 1초를 더 썼다(0.95.8 VM: 첫 키프레임 ~1초 늦음)
         agent_log!("capture: display adapter {adapter_index} has no video processor — no hardware H.264 here");
         return Err(CAPTURE_EXIT_ENCODER_OPEN_FAILED);
@@ -1043,7 +1043,7 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
 
 // ───────────────────────── 소프트웨어 경로: BGRA → CPU ─────────────────────────
 
-/// `--source dxgi:… --encoder mf-sw · openh264` 의 원본. 내보낼 크기의 BGRA 를 스테이징으로 읽어 낸다 — 축소는 GPU 가 하고, 비디오
+/// `--source dxgi:… --encoder mf-sw · gsc` 의 원본. 내보낼 크기의 BGRA 를 스테이징으로 읽어 낸다 — 축소는 GPU 가 하고, 비디오
 /// 프로세서가 없는 장치(GPU 없는 PC)에서만 CPU 가 한다.
 pub(crate) struct DxgiBgraSource {
     duplication: DxgiDesktopDuplication,

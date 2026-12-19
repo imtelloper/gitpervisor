@@ -3,8 +3,7 @@
 # 테스트가 직접 연 루프백 연결이 내 PID · ESTABLISHED · 보낸 바이트와 함께 나오는가(net_live_own_loopback_has_owner_state_and_bytes).
 # macOS nettop 출력 형식은 개발기에서 본 적이 없어, 실패하면 로그에 찍힌 원문으로 파서(pc_care/net_traffic.rs)를 고친다.
 # 원격 도우미의 인코더(DOCS/remote-native-capture-design.md §3.1) — 화면은 잡지 않는다(시험 무늬 · 합성 그림):
-#   · Cisco 가 배포한 OpenH264 .so · .dylib 이 Linux · macOS 에서 해시 확인을 지나 실제로 로드되고 인코딩하는가.
-#   · Linux: 도우미 캡쳐 자식이 Xvfb 화면을 잡아 Cisco 라이브러리로 인코딩한 FLV 가 뷰어 검사를 지나는가(x11_capture_process).
+#   · Linux: 도우미 캡쳐 자식이 Xvfb 화면을 잡아 화면 코덱(gsc)으로 낸 FLV 를 뷰어의 디코더가 푸는가(x11_capture_process).
 #   · macOS VideoToolbox 가 실제로 인코딩하는가 — 넣은 장마다 한 장, 첫 장만 SPS · PPS · IDR, 버려진 장 0, FLV 가 뷰어 검사를 지난다.
 name: platform-probe
 
@@ -43,22 +42,16 @@ jobs:
         working-directory: src-tauri
         run: cargo test --lib net_live -- --ignored --nocapture
 
-      # → src-tauri/target/gpv-openh264/ — 도우미 시험(`cisco_openh264_library_for_tests`)이 그 자리를 본다.
-      - name: Fetch the Cisco OpenH264 binary
-        if: ${{ !cancelled() }}
-        working-directory: src-tauri
-        run: cargo test --lib cisco_openh264_fetch_for_development -- --ignored --nocapture
-
       # 인코더 · 시험 무늬 · 후보 인자 시험만 — 실제 화면 · X 서버가 필요한 것(capture_macos · desktop_* · x11_capture_process)은 이름으로 뺀다.
-      - name: Remote agent encoders (Cisco OpenH264 load, VideoToolbox)
+      - name: Remote agent encoders (VideoToolbox, capture arguments)
         if: ${{ !cancelled() }}
         working-directory: src-tauri
         # 한 줄 스칼라로 쓰면 `:: ` 가 YAML 매핑으로 읽혀 워크플로 파일이 통째로 거절된다.
         run: |
           cargo test -p gpv-remote-agent --features fake-agent --lib -- --nocapture native_capture:: h264_ capture_args:: capture_test_pattern::
 
-      # 도우미를 실제 프로세스로 띄워 Xvfb 화면을 잡고 Cisco 라이브러리로 인코딩한다 — Linux 호스트의 유일한 인코더 길이다.
-      - name: X11 capture child with the Cisco OpenH264 library (Xvfb)
+      # 도우미를 실제 프로세스로 띄워 Xvfb 화면을 잡고 화면 코덱으로 낸다 — Linux 호스트의 유일한 인코더 길이다.
+      - name: X11 capture child with the screen codec (Xvfb)
         if: ${{ !cancelled() && startsWith(matrix.platform, 'ubuntu-') }}
         working-directory: src-tauri
         run: cargo test -p gpv-remote-agent --features fake-agent --test x11_capture_process -- --nocapture

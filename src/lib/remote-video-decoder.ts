@@ -926,6 +926,11 @@ export class RemoteVideoCanvasDecoder {
     return true;
   }
 
+  /** gsc 를 포기하고 [동영상 모드]로 내려가는 중이다 — 그동안 오는 gsc 실행의 장은 버린다. */
+  screenCodecGaveUp(): boolean {
+    return this.screenGaveUp;
+  }
+
   /** 10초 통계 줄에 싣는 이 접속의 gsc 누계. */
   screenCodecTotals(): { simd: boolean | null; failures: number; stalls: number } {
     return { simd: this.screenSimd, failures: this.screenFailuresTotal, stalls: this.screenStalls };

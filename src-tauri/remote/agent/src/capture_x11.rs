@@ -1,8 +1,8 @@
 //! X11 화면의 캡쳐 원본(DOCS/remote-native-capture-design.md §3.2) — `--capture --source x11:<x>,<y>,<w>x<h>` 가 쓴다.
 //! 루트 창의 모니터 사각형을 MIT-SHM 으로 공유 메모리에 긁고(ffmpeg x11grab 이 하던 일), XFixes 의 커서 그림을 CPU 로 섞는다.
 //!
-//! 1/fps 마다 긁되 그림(커서 섞기 전)과 커서 자리 · 모양이 지난번과 같으면 내지 않는다 — 안 바뀐 화면도 OpenH264 에 넣으면 1080p 한
-//! 장에 13ms 가 든다(§8). 긁은 그림은 공유 메모리의 두 칸에 번갈아 받고 비교는 memcmp 한 번이다(복사가 없다).
+//! 1/fps 마다 긁되 그림(커서 섞기 전)과 커서 자리 · 모양이 지난번과 같으면 내지 않는다 — 안 바뀐 화면도 소프트웨어 인코더에 넣으면
+//! 1080p 한 장에 13ms 가 들었다(§8). 긁은 그림은 공유 메모리의 두 칸에 번갈아 받고 비교는 memcmp 한 번이다(복사가 없다).
 
 use std::time::{Duration, Instant};
 
@@ -588,7 +588,7 @@ mod tests {
         };
         for (width, height) in [(monitor.width, monitor.height), (monitor.width * 2 / 3 & !1, monitor.height * 2 / 3 & !1)] {
             let source = NativeCaptureSource::X11 { left: monitor.left as u32, top: monitor.top as u32, width: monitor.width, height: monitor.height };
-            let request = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::OpenH264, width, height, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false };
+            let request = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false };
             let mut capture = X11CaptureSource::open(&display_name, rect, &request).unwrap();
             let (mut grabs, mut renders, mut changed) = (Vec::new(), Vec::new(), 0);
             for _ in 0..ROUNDS {

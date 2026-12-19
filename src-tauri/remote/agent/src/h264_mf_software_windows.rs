@@ -1,6 +1,6 @@
 //! `--capture --encoder mf-sw`: Windows 에 들어 있는 Microsoft H.264 소프트웨어 인코더 MFT(동기 — `CLSID_MSH264EncoderMFT`).
-//! Windows 라이선스로 덮이고 받을 것이 없어서 Cisco OpenH264(h264_openh264.rs)를 받기 전에도, 그것을 로드하지 않는 권한 있는 프로세스
-//! (로그온 화면 서비스 · 권한 입력 중계가 띄운 SYSTEM 캡쳐)에서도 쓴다. 후보 순서는 하드웨어 MFT → 이것 → OpenH264(capture_args.rs).
+//! Windows 라이선스로 덮이고 받을 것이 없어서 권한 있는 프로세스(로그온 화면 서비스 · 권한 입력 중계가 띄운 SYSTEM 캡쳐)에서도 쓴다.
+//! 후보 순서는 하드웨어 MFT → 이것(capture_args.rs).
 //! 이 MFT 가 없는 판(Windows N · KN, Media Foundation 기능이 없는 Server)에서는 열기 실패(`CAPTURE_EXIT_ENCODER_OPEN_FAILED`)로 끝나
 //! 감독 루프가 다음 후보로 간다.
 //!
@@ -48,11 +48,11 @@ fn mf_software_rate_control(max_kbps: u32) -> MfHardwareRateControl {
 
 /// BGRA(sRGB) → I420(Y · U · V 평면을 행 간격 없이 잇댄 것), BT.709 제한 범위(Y 16–235 · 색 16–240). 색은 2×2 마다 평균 하나.
 /// 이 MFT 는 SPS 에 색 정보(VUI)를 적지 않는다(ffprobe 로 "unknown", 2026-12-15) — 색 정보가 없는 스트림을 뷰어(WebCodecs)는 BT.709 제한
-/// 범위로 본다("Pick Color Space"). 그래서 OpenH264 경로의 변환(`YUVBuffer` — BT.601, 그쪽은 VUI 에 그렇게 적는다)을 쓰지 않는다.
+/// 범위로 본다("Pick Color Space"). 그래서 BT.601 변환을 쓰지 않는다.
 fn bgra_to_i420_bt709(bgra: &[u8], width: usize, height: usize, i420: &mut [u8]) {
     let (luma, chroma) = i420.split_at_mut(width * height);
     let (u_plane, v_plane) = chroma.split_at_mut(width * height / 4);
-    // 밝기와 색을 따로 돈다 — 한 루프에 섞으면 1440p 한 장이 8ms 였다(따로 돌면 3.9ms, `YUVBuffer` 는 SIMD 로 1.5ms — 릴리스, 2026-12-15).
+    // 밝기와 색을 따로 돈다 — 한 루프에 섞으면 1440p 한 장이 8ms 였다(따로 돌면 3.9ms — 릴리스, 2026-12-15).
     for (pixel, luma) in bgra.as_chunks::<4>().0.iter().zip(luma.iter_mut()) {
         let (b, g, r) = (u32::from(pixel[0]), u32::from(pixel[1]), u32::from(pixel[2]));
         // 0.2126 · 0.7152 · 0.0722 × 219/255 × 1024 — 256 배로는 초록이 한 단계 어긋난다
@@ -80,7 +80,7 @@ fn mf_software_codec_properties(rate: MfHardwareRateControl, worker_threads: u32
         property("AVEncCommonMeanBitRate", CODECAPI_AVEncCommonMeanBitRate, mf_variant_u32(rate.mean_bps), true),
         property("AVEncCommonMaxBitRate", CODECAPI_AVEncCommonMaxBitRate, mf_variant_u32(rate.max_bps), true),
         property("AVEncCommonBufferSize", CODECAPI_AVEncCommonBufferSize, mf_variant_u32(rate.buffer_bits), false),
-        // 실행 머리의 IDR 하나(OpenH264 · 하드웨어 경로와 같은 계약). 뷰어가 키프레임이 필요하면 net 이 캡쳐를 다시 띄운다.
+        // 실행 머리의 IDR 하나(하드웨어 경로와 같은 계약). 뷰어가 키프레임이 필요하면 net 이 캡쳐를 다시 띄운다.
         property("AVEncMPVGOPSize", CODECAPI_AVEncMPVGOPSize, mf_variant_u32(u32::MAX), false),
         property("AVEncMPVDefaultBPictureCount", CODECAPI_AVEncMPVDefaultBPictureCount, mf_variant_u32(0), false),
         property("AVEncCommonQualityVsSpeed", CODECAPI_AVEncCommonQualityVsSpeed, mf_variant_u32(MF_SOFTWARE_QUALITY_VS_SPEED), false),
@@ -427,19 +427,16 @@ mod tests {
     }
 }
 
-/// 실측(손으로): 해상도별 장당 인코딩 시간 · 바이트 · 키프레임 · PSNR 을 OpenH264(Cisco)와 나란히, 그리고 같은 그림을 다시 넣을 때(보정 장).
+/// 실측(손으로): 해상도별 장당 인코딩 시간 · 바이트 · 키프레임 · PSNR, 그리고 같은 그림을 다시 넣을 때(보정 장).
 /// ffmpeg 이 PATH 에 있어야 한다. 화면을 잡지 않는다(시험 무늬 · 합성 그림).
 /// `cargo test -p gpv-remote-agent --features fake-agent --lib mf_software_measure -- --ignored --nocapture --test-threads=1`
 #[cfg(all(test, feature = "fake-agent"))]
 mod measure_tests {
     use super::*;
-    use crate::h264_openh264::still_picture_measure::{measure_file, psnr_y};
+    use crate::h264_mf_windows::still_picture_measure::{measure_file, psnr_y};
 
-    fn open_encoder(kind: &str, (width, height): (usize, usize), fps: u32, max_kbps: u32) -> Box<dyn BgraH264Encoder> {
-        match kind {
-            "mf-sw" => Box::new(MfSoftwareH264Encoder::open(width as u32, height as u32, fps, max_kbps).unwrap()),
-            _ => Box::new(crate::h264_openh264::OpenH264ScreenEncoder::open(&crate::cisco_openh264_library_for_tests(), width as u32, height as u32, fps, max_kbps).unwrap()),
-        }
+    fn open_encoder((width, height): (usize, usize), fps: u32, max_kbps: u32) -> MfSoftwareH264Encoder {
+        MfSoftwareH264Encoder::open(width as u32, height as u32, fps, max_kbps).unwrap()
     }
 
     /// Annex B 를 ffmpeg 로 풀어 장마다 Y 평면.
@@ -467,30 +464,25 @@ mod measure_tests {
         raw.chunks_exact(width * height * 3 / 2).map(|frame| frame[..width * height].to_vec()).collect()
     }
 
-    /// 그 인코더가 넣는 변환 그대로의 Y — mf-sw 는 BT.709, OpenH264 는 BT.601(색이 있는 그림에서 기준이 갈린다).
-    fn luma_of(kind: &str, bgra: &[u8], (width, height): (usize, usize)) -> Vec<u8> {
-        use openh264::formats::{BgraSliceU8, YUVBuffer, YUVSource};
-        if kind == "mf-sw" {
-            let mut i420 = vec![0; width * height * 3 / 2];
-            bgra_to_i420_bt709(bgra, width, height, &mut i420);
-            i420.truncate(width * height);
-            return i420;
-        }
-        let mut yuv = YUVBuffer::new(width, height);
-        yuv.read_bgra8(BgraSliceU8::new(bgra, (width, height)));
-        yuv.y().to_vec()
+    /// 인코더가 넣는 변환(BT.709) 그대로의 Y.
+    fn luma_of(bgra: &[u8], (width, height): (usize, usize)) -> Vec<u8> {
+        let mut i420 = vec![0; width * height * 3 / 2];
+        bgra_to_i420_bt709(bgra, width, height, &mut i420);
+        i420.truncate(width * height);
+        i420
     }
 
     /// 시험 무늬(e2e 74 와 같은 그림 — 화면 전체가 장마다 바뀐다) 5초 · 30fps · 단 0 상한(8000k).
     #[test]
-    #[ignore = "measures the Microsoft software H.264 encoder next to OpenH264 — run by hand (needs ffmpeg)"]
+    #[ignore = "measures the Microsoft software H.264 encoder — run by hand (needs ffmpeg)"]
     fn mf_software_measure_encode_time_by_size() {
         use crate::capture_test_pattern::TestPatternSource;
         const FPS: u32 = 30;
         const FRAMES: usize = 150;
         for size in [(1280, 720), (1920, 1080), (2560, 1440)] {
-            for kind in ["mf-sw", "openh264"] {
-                let mut encoder = open_encoder(kind, size, FPS, 8_000);
+            {
+                let kind = "mf-sw";
+                let mut encoder = open_encoder(size, FPS, 8_000);
                 let mut source = TestPatternSource::new(size.0 as u32, size.1 as u32);
                 let (mut times, mut stream, mut bytes, mut keyframes, mut empty, mut references) = (Vec::new(), Vec::new(), 0usize, 0, 0, Vec::new());
                 for index in 0..FRAMES {
@@ -503,7 +495,7 @@ mod measure_tests {
                     keyframes += usize::from(annexb.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 5));
                     if !annexb.is_empty() {
                         stream.extend_from_slice(annexb);
-                        references.push(luma_of(kind, &bgra, size));
+                        references.push(luma_of(&bgra, size));
                     }
                 }
                 drop(encoder);
@@ -532,17 +524,18 @@ mod measure_tests {
         }
     }
 
-    /// 실제 화면에 가까운 글자 문서 스크롤(하드웨어 §8 표 1 · OpenH264 표 8 과 같은 문서) 2초 뒤 같은 그림 2초 — 상한 · 화질 · 시간 · 보정 장.
+    /// 실제 화면에 가까운 글자 문서 스크롤(하드웨어 §8 표 1 과 같은 문서) 2초 뒤 같은 그림 2초 — 상한 · 화질 · 시간 · 보정 장.
     #[test]
     #[ignore = "measures the Microsoft software H.264 encoder on a scrolled page — run by hand (needs ffmpeg)"]
     fn mf_software_measure_scrolled_page() {
-        use crate::h264_openh264::still_picture_tests::{OpenH264ScrollDocument, SCROLL_LINE_HEIGHT};
+        use crate::h264_mf_windows::still_picture_measure::{ScrollDocument, SCROLL_LINE_HEIGHT};
         for size in [(1920usize, 1080usize), (2560, 1440)] {
-            let document = OpenH264ScrollDocument::new(size, size.1 + 2 * 30 * 3 * SCROLL_LINE_HEIGHT);
+            let document = ScrollDocument::new(size, size.1 + 2 * 30 * 3 * SCROLL_LINE_HEIGHT);
             for step in [3 * SCROLL_LINE_HEIGHT, SCROLL_LINE_HEIGHT] {
                 for (fps, max_kbps) in [(30u32, 8_000u32), (30, 4_000), (15, 1_500)] {
-                    for kind in ["mf-sw", "openh264"] {
-                        let mut encoder = open_encoder(kind, size, fps, max_kbps);
+                    {
+                        let kind = "mf-sw";
+                        let mut encoder = open_encoder(size, fps, max_kbps);
                         let moving = 2 * fps as usize;
                         let total = moving + 2 * fps as usize;
                         let (mut stream, mut outputs, mut times, mut refs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -553,7 +546,7 @@ mod measure_tests {
                             let annexb = if index < moving {
                                 let bgra: Vec<u8> = document.view(top).iter().flat_map(|&v| [v, v, v, 255]).collect();
                                 let annexb = encoder.encode_bgra(&bgra, ts).unwrap();
-                                refs.push(luma_of(kind, &bgra, size));
+                                refs.push(luma_of(&bgra, size));
                                 annexb
                             } else {
                                 encoder.encode_last_picture(ts).unwrap()
@@ -593,17 +586,18 @@ mod measure_tests {
         }
     }
 
-    /// 상한에 붙은 움직임 2초 뒤 같은 그림을 40장(`OPENH264_STILL_REFINE_FRAMES`) 더 넣는다 — 보정 장이 화질을 올리는가 · 매번 큰가.
+    /// 상한에 붙은 움직임 2초 뒤 같은 그림을 40장(`SOFTWARE_STILL_REFINE_FRAMES`) 더 넣는다 — 보정 장이 화질을 올리는가 · 매번 큰가.
     #[test]
     #[ignore = "measures how the Microsoft software H.264 encoder treats a repeated picture — run by hand (needs ffmpeg)"]
     fn mf_software_measure_still_refine() {
-        use crate::h264_openh264::still_picture_measure::{moving_screen_luma, MEASURE_SIZE};
+        use crate::h264_mf_windows::still_picture_measure::{moving_screen_luma, MEASURE_SIZE};
         const STILL: usize = 40;
         let size = MEASURE_SIZE;
         let bgra_of = |index: usize| -> Vec<u8> { moving_screen_luma(index).into_iter().flat_map(|v| [v, v, v, 255]).collect() };
         for (fps, max_kbps) in [(30u32, 8_000u32), (30, 4_000), (15, 1_500)] {
-            for kind in ["mf-sw", "openh264"] {
-                let mut encoder = open_encoder(kind, size, fps, max_kbps);
+            {
+                let kind = "mf-sw";
+                let mut encoder = open_encoder(size, fps, max_kbps);
                 let moving = 2 * fps as usize;
                 let (mut stream, mut outputs, mut times) = (Vec::new(), Vec::new(), Vec::new());
                 let mut last = Vec::new();
@@ -624,7 +618,7 @@ mod measure_tests {
                 let decoded = decode_luma(&stream, size, &format!("refine-{kind}-{fps}-{max_kbps}"));
                 let produced: Vec<usize> = (0..outputs.len()).filter(|&i| outputs[i] > 0).collect();
                 assert_eq!(decoded.len(), produced.len(), "{kind}: every encoded frame decodes");
-                let reference = luma_of(kind, &last, size);
+                let reference = luma_of(&last, size);
                 // 넣은 장마다 그때 화면에 있는 그림(마지막으로 나온 장)의 PSNR — 정지 그림 기준
                 let shown_psnr = |index: usize| produced.iter().rposition(|&p| p <= index).map(|at| psnr_y(&decoded[at], &reference));
                 let moving_kbps = outputs[1..moving].iter().sum::<usize>() as f64 * 8.0 / ((moving - 1) as f64 / f64::from(fps)) / 1000.0;

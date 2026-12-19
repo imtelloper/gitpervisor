@@ -1,6 +1,6 @@
-//! `--capture --encoder vt`: macOS 의 VideoToolbox H.264 인코더. 모든 Mac 에 있고 OS 라이선스로 덮이며 받을 것이 없어서, Cisco OpenH264
-//! (h264_openh264.rs)를 받기 전에도 · 그것을 로드하지 않는 권한 있는 프로세스(로그인 창의 LaunchDaemon · LaunchAgent)에서도 쓴다.
-//! 후보 순서는 이것 → OpenH264(capture_args.rs). 하드웨어 인코더가 없으면 VideoToolbox 가 스스로 Apple 의 소프트웨어 인코더를 고른다.
+//! `--capture --encoder vt`: macOS 의 VideoToolbox H.264 인코더. 모든 Mac 에 있고 OS 라이선스로 덮이며 받을 것이 없어서 권한 있는
+//! 프로세스(로그인 창의 LaunchDaemon · LaunchAgent)에서도 쓴다. macOS 의 H.264 후보는 이것 하나다(capture_args.rs). 하드웨어 인코더가
+//! 없으면 VideoToolbox 가 스스로 Apple 의 소프트웨어 인코더를 고른다.
 //!
 //! VideoToolbox 는 비동기(출력 콜백)지만 `BgraH264Encoder` 는 "한 장 넣고 그 장을 받는다"다 — 넣을 때마다
 //! `VTCompressionSessionCompleteFrames` 로 그 장의 콜백이 끝날 때까지 기다린다.
@@ -23,7 +23,7 @@ fn videotoolbox_rate_control(max_kbps: u32) -> VideoToolboxRateControl {
     VideoToolboxRateControl { average_bps: max_bps / 4 * 3, limit_bytes_per_second: max_bps / 8 }
 }
 
-/// 키프레임 간격 — 실행 머리의 IDR 하나뿐이다(OpenH264 · MF 경로와 같은 무한 GOP). 0 은 "인코더가 고른다"라 쓰지 않는다.
+/// 키프레임 간격 — 실행 머리의 IDR 하나뿐이다(MF 경로와 같은 무한 GOP). 0 은 "인코더가 고른다"라 쓰지 않는다.
 #[cfg(target_os = "macos")]
 const VIDEOTOOLBOX_MAX_KEY_FRAME_INTERVAL: i64 = i32::MAX as i64;
 /// 키프레임 간격(초) — 0 = 제한 없음(헤더의 기본값과 같지만 명시한다).

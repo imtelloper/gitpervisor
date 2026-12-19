@@ -220,6 +220,8 @@ function koAuditLine(entry: RemoteAuditEntry): string {
       return `기기 삭제: ${entry.name}`;
     case "unknownKeyRefused":
       return `등록하지 않은 기기의 접속 ${fmtInt(entry.count)}건을 끊었습니다`;
+    case "peerOutdatedRefused":
+      return `옛 판 뷰어 ${entry.name}의 접속을 거절했습니다 — 이 PC가 보낼 수 있는 화면 형식을 그 기기의 Gitpervisor가 풀지 못합니다. 그 PC의 앱을 업데이트하세요`;
     case "sessionStarted":
       return `접속 시작: ${entry.name} · ${koPermission(entry.permission)}${entry.autoApproved ? " · 자동 승인(승인 없이 바로 접속)" : ""}`;
     case "sessionEnded":
@@ -262,6 +264,8 @@ function enAuditLine(entry: RemoteAuditEntry): string {
       return `Device removed: ${entry.name}`;
     case "unknownKeyRefused":
       return `Refused ${fmtInt(entry.count)} ${plural(entry.count, "connection", "connections")} from unregistered devices`;
+    case "peerOutdatedRefused":
+      return `Refused outdated viewer ${entry.name}: its Gitpervisor cannot decode any screen format this PC can send. Update the app on that PC`;
     case "sessionStarted":
       return `Session started: ${entry.name} · ${enPermission(entry.permission)}${entry.autoApproved ? " · approved automatically (connect without approval)" : ""}`;
     case "sessionEnded":
@@ -306,7 +310,8 @@ function koViewerDeniedReason(reason: RemoteDeniedReason): string {
     case "noUi":
       return "원격 PC에 승인 창을 띄울 수 없습니다 — 원격 PC에서 앱이 켜져 있어야 합니다.";
     case "peerOutdated":
-      return "이 PC의 Gitpervisor가 원격 PC보다 옛 판이라 접속할 수 없습니다 — 이 PC를 업데이트하세요.";
+      // 최신 판이어도 이 창에서 WebAssembly 가 막혀 자체 화면 코덱을 알리지 못하면 같은 사유로 거절된다.
+      return "원격 PC가 보낼 수 있는 화면 형식을 이 PC가 풀지 못해 접속할 수 없습니다 — 이 PC의 Gitpervisor를 업데이트하세요. 이미 최신이면 이 PC에서 WebAssembly가 막혀 있지 않은지 확인하세요.";
     case "unknown":
       return "원격 PC가 접속을 거절했습니다(이 버전이 모르는 사유).";
     default: {
@@ -327,7 +332,7 @@ function enViewerDeniedReason(reason: RemoteDeniedReason): string {
     case "noUi":
       return "The remote PC cannot show the approval dialog — the app must be running on the remote PC.";
     case "peerOutdated":
-      return "Gitpervisor on this PC is older than the remote PC's, so they cannot connect — update this PC.";
+      return "This PC cannot decode any picture format the remote PC can send, so they cannot connect — update Gitpervisor on this PC. If it is already up to date, check that WebAssembly is not blocked on this PC.";
     case "unknown":
       return "The remote PC rejected the connection (for a reason this version does not know).";
     default: {
@@ -501,10 +506,10 @@ function koHostNotice(notice: RemoteHostNotice): string {
         ? `원격 PC의 인코더가 바뀌었습니다: ${notice.detail}`
         : "원격 PC의 인코더가 바뀌었습니다.";
     case "captureToolMissing":
-      // detail "openh264" = 그 PC 에 쓸 수 있는 H.264 인코더가 없다(Cisco OpenH264 를 아직 안 받았거나 껐다 — session_guard.rs). 새 앱끼리의
-      // 화면(주 화면 · 모니터 새 창)은 자체 화면 코덱이라 H.264 가 필요 없다 — 이 알림은 [동영상 모드] · 옛 버전 앱일 때 온다.
+      // detail "openh264" 는 v0.29 까지의 호스트만 보낸다 — 그 PC 에 쓸 수 있는 H.264 인코더가 없다(그 판은 Cisco 코덱을 받아야 했다).
+      // 새 판 호스트는 H.264 인코더가 없으면 자체 화면 코덱으로 보내므로 업데이트를 권한다.
       return notice.detail === "openh264"
-        ? "원격 PC에 쓸 수 있는 H.264 인코더가 없습니다 — [동영상 모드]는 H.264로 보냅니다([동영상 모드]를 끄면 H.264 없이 받습니다). 그 PC의 설정 › 원격에서 OpenH264 코덱을 받거나, 그 PC의 앱이 옛 버전이면 업데이트하세요."
+        ? "원격 PC의 앱이 옛 버전이라 쓸 수 있는 H.264 인코더가 없습니다 — [동영상 모드]와 모니터 새 창은 H.264로 보냅니다([동영상 모드]를 끄면 주 화면은 H.264 없이 받습니다). 그 PC의 앱을 업데이트하세요."
         : "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -558,7 +563,7 @@ function enHostNotice(notice: RemoteHostNotice): string {
         : "The remote PC switched encoders.";
     case "captureToolMissing":
       return notice.detail === "openh264"
-        ? "The remote PC has no H.264 encoder it can use — [Video mode] is sent as H.264 (turn off [Video mode] to receive without H.264). Download the OpenH264 codec in Settings › Remote on that PC, or update the app there if it is an older version."
+        ? "The app on the remote PC is an older version with no H.264 encoder it can use — [Video mode] and monitors opened in a new window are sent as H.264 (turn off [Video mode] to receive the main view without H.264). Update the app on that PC."
         : "The app on the remote PC is out of date — update it.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -739,16 +744,6 @@ const ko = {
     idleHint:
       "제어 세션에 키보드 · 마우스 입력이 이만큼 없으면 이 PC가 연결을 끊습니다. 0 = 끄기. 보기 전용 세션은 끊지 않습니다. 원격 세션 중이거나 제어 세션이 끝난 뒤 10분 동안은 늘리거나 끌 수 없습니다(줄이기는 언제나 됩니다).",
     idleInvalid: (max: number) => `0~${max} 사이의 정수를 넣으세요`,
-    openh264: "OpenH264 코덱 받기",
-    openh264Hint:
-      "Cisco 서버에서 직접 받습니다(약 1MB). 하드웨어 인코더가 없는 PC와 Linux에서, 상대가 [동영상 모드]를 켰거나, 모니터를 새 창으로 보거나, 옛 버전 앱으로 접속할 때 이 PC의 화면을 보내는 데 씁니다 — 새 앱끼리의 주 화면은 이것 없이 됩니다. 끄면 받지 않고 받아 둔 파일도 지웁니다.",
-    openh264StateMissing: "아직 받지 않았습니다",
-    openh264StateDownloading: "받는 중…",
-    openh264StateReady: (version: string) => `준비됨 (${version})`,
-    openh264StateFailed: (reason: string) => `받지 못했습니다: ${reason}`,
-    openh264SaveFirst: "저장하면 적용됩니다",
-    openh264Fetch: "지금 받기",
-    openh264Retry: "다시 시도",
     portMapping: "공유기에 포트 열기 요청(UPnP · NAT-PMP · PCP)",
     portMappingOn: "요청하기",
     portMappingHint:
@@ -1107,16 +1102,6 @@ export const remoteText = defineText(ko, {
       idleHint:
         "This PC ends a control session after this many minutes without keyboard or mouse input. 0 = off. View-only sessions are never ended. During a remote session, and for 10 minutes after a control session ends, it can only be lowered, not raised or turned off.",
       idleInvalid: (max) => `Enter a whole number from 0 to ${max}`,
-      openh264: "Download the OpenH264 codec",
-      openh264Hint:
-        "Downloaded directly from Cisco's server (about 1 MB). On PCs without a hardware encoder and on Linux, used to send this PC's screen when the other side turns on [Video mode], opens a monitor in a new window, or connects with an older version of the app — the main view between newer apps works without it. Turning it off stops downloading and deletes the downloaded file.",
-      openh264StateMissing: "Not downloaded yet",
-      openh264StateDownloading: "Downloading…",
-      openh264StateReady: (version) => `Ready (${version})`,
-      openh264StateFailed: (reason) => `Download failed: ${reason}`,
-      openh264SaveFirst: "Applies when you save",
-      openh264Fetch: "Download now",
-      openh264Retry: "Retry",
       portMapping: "Ask the router to open a port (UPnP · NAT-PMP · PCP)",
       portMappingOn: "Ask",
       portMappingHint:

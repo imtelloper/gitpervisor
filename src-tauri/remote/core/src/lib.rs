@@ -7,7 +7,6 @@
 #![forbid(unsafe_code)]
 
 pub mod avc;
-pub mod cisco_openh264;
 pub mod display_restore_file;
 pub mod encoder_fallback;
 pub mod file_audit_lines;

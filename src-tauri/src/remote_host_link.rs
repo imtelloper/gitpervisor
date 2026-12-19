@@ -15,7 +15,6 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use gpv_remote_core::cisco_openh264::GPV_OPENH264_LIB;
 use gpv_remote_core::file_audit_lines::{file_audit_tail, FileAuditEntry, FILE_AUDIT_FILE_NAME};
 use gpv_remote_core::host_config_file::HostConfigFile;
 use gpv_remote_core::host_control_messages::{
@@ -477,21 +476,6 @@ fn host_net_command(app: &AppHandle) -> Result<Command, IpcError> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // 도우미의 소프트웨어 인코더(Cisco OpenH264 — remote_openh264_codec.rs). 받았든 아니든 넘긴다 — 도우미가 후보를 만들 때마다 파일을
-    // 보므로 net 을 띄운 뒤에 받아도 다음 캡쳐부터 쓰인다. e2e(가짜 도우미)는 드라이버가 앱에 준 시험용 사본을 그대로 물려준다.
-    let e2e_library = dev_tools == RemoteDevTools::LocalTestRelayAndFakeAgent && std::env::var_os(GPV_OPENH264_LIB).is_some();
-    if !e2e_library {
-        // 경로를 못 정하면(Cisco 가 이 대상용을 배포하지 않는다 등) 소프트웨어 후보만 빠진다 — net 까지 막지 않는다
-        match crate::remote_openh264_codec::cisco_openh264_library_path(app) {
-            Ok(library) => {
-                command.env(GPV_OPENH264_LIB, library);
-            }
-            Err(e) => {
-                command.env_remove(GPV_OPENH264_LIB);
-                log::warn!("[remote] the host has no software H.264 encoder: {}", e.message);
-            }
-        }
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

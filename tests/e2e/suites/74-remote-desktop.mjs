@@ -28,7 +28,6 @@ import { randomBytes } from "node:crypto";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { connectDocWindowProd, connectLabel, docWindowsBefore, newDocWindow } from "../lib/cdp.mjs";
 
@@ -42,9 +41,8 @@ const TERM_ID = "gpv-e2e-74-term";
 const BROWSER_ID = "gpv-e2e-74-browser";
 // 뷰어 창은 창마다 `remote-viewer-<n>` 이다(n 은 앱이 떠 있는 동안 다시 쓰지 않는다) — 줄기로 찾는다.
 const VIEWER = "remote-viewer";
-// 시험용 Cisco OpenH264 사본(shard.mjs 가 앱에 물려준다) — 없으면 [동영상 모드](H.264) 단언을 건너뛴다.
-const CISCO_OPENH264_DIR = fileURLToPath(new URL("../../../src-tauri/target/gpv-openh264/", import.meta.url));
-const hasCiscoOpenH264 = () => existsSync(CISCO_OPENH264_DIR) && readdirSync(CISCO_OPENH264_DIR).some((name) => !name.endsWith(".part"));
+// 가짜 도우미의 H.264 는 Windows 내장 소프트웨어 인코더(mf-sw)뿐이다 — 다른 OS 의 가짜 호스트는 [동영상 모드]여도 자체 화면 코덱으로 보낸다.
+const FAKE_HOST_HAS_H264 = process.platform === "win32";
 
 async function poll(fn, ok, tries, ms) {
   let v;
@@ -384,7 +382,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     view = second.cdp;
     await checkViewShowsScreenCodec(view, `${tag}다시 연 보조 창`);
 
-    if (videoModeSel && hasCiscoOpenH264()) {
+    if (videoModeSel && FAKE_HOST_HAS_H264) {
       // [동영상 모드]는 세션 단위다 — 주 창에서 켜면 보조 창도 H.264 로, 끄면 둘 다 gsc1 로 돌아온다
       await click(viewer, videoModeSel);
       const onMain = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
@@ -405,7 +403,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
         `주 data-codec=${J(offMain)} · 보조 data-codec=${J(offView)} · ${J(movingOff.hashes)}`,
       );
     } else if (videoModeSel) {
-      r.skip(`${tag}보조 창의 [동영상 모드] 왕복`, `시험용 Cisco OpenH264 사본이 없다(${CISCO_OPENH264_DIR}) — H.264 를 낼 인코더가 없다`);
+      r.skip(`${tag}보조 창의 [동영상 모드] 왕복`, `가짜 호스트의 H.264 인코더(mf-sw)는 Windows 에만 있다(${process.platform})`);
     }
 
     const viewLabel = view.label;
@@ -1132,14 +1130,24 @@ export async function run({ cdp: main, report: r, fix, port }) {
     const videoModeSel = '[data-gpv="remote-viewer-video-mode"]';
     const videoModeOff = await ariaPressed(videoModeSel);
     const videoModeClicked = await click(viewer, videoModeSel);
-    const codecH264 = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
-    const movingH264 = await pictureKeepsMoving();
-    const refreshInVideoMode = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !v, 20, 250);
-    r.check(
-      "[동영상 모드] 켜기 → 같은 세션이 H.264 로 그려지고 영상이 이어진다 · 버튼이 눌린 상태 · [새로 고침]은 사라진다",
-      videoModeOff === "false" && videoModeClicked && codecH264 === "H.264" && movingH264.ok && (await ariaPressed(videoModeSel)) === "true" && !refreshInVideoMode,
-      `처음 aria-pressed=${videoModeOff} · 눌림=${videoModeClicked} · data-codec=${J(codecH264)} · ${J(movingH264.hashes)} · [새로 고침]=${!!refreshInVideoMode}`,
-    );
+    if (FAKE_HOST_HAS_H264) {
+      const codecH264 = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
+      const movingH264 = await pictureKeepsMoving();
+      const refreshInVideoMode = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !v, 20, 250);
+      r.check(
+        "[동영상 모드] 켜기 → 같은 세션이 H.264 로 그려지고 영상이 이어진다 · 버튼이 눌린 상태 · [새로 고침]은 사라진다",
+        videoModeOff === "false" && videoModeClicked && codecH264 === "H.264" && movingH264.ok && (await ariaPressed(videoModeSel)) === "true" && !refreshInVideoMode,
+        `처음 aria-pressed=${videoModeOff} · 눌림=${videoModeClicked} · data-codec=${J(codecH264)} · ${J(movingH264.hashes)} · [새로 고침]=${!!refreshInVideoMode}`,
+      );
+    } else {
+      // H.264 인코더가 없는 호스트 — 자체 화면 코덱이 마지막 후보로 화면을 잇는다
+      const movingTail = await pictureKeepsMoving();
+      r.check(
+        "[동영상 모드] 켜기(H.264 인코더가 없는 호스트) → 자체 화면 코덱이 화면을 잇고 접속은 그대로다",
+        videoModeOff === "false" && videoModeClicked && movingTail.ok && (await canvasCodec()) === "gsc1" && (await viewerState()) === "connected",
+        `처음 aria-pressed=${videoModeOff} · 눌림=${videoModeClicked} · data-codec=${J(await canvasCodec())} · ${J(movingTail.hashes)} · ${await viewerState()}`,
+      );
+    }
     await click(viewer, videoModeSel);
     const codecBack = await poll(canvasCodec, (c) => c === "gsc1", 80, 250);
     const movingBack = await pictureKeepsMoving();

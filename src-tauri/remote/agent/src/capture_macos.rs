@@ -1,6 +1,6 @@
 //! macOS 화면의 캡쳐 원본 — `--capture --source macos:<디스플레이 번호>` 가 쓴다. `CGDisplayCreateImage` 로 한 장씩 긁어(픽셀 크기 —
 //! Retina 는 포인트의 두 배) 내보낼 크기로 줄인다. 긁은 그림이 지난번과 같으면 내지 않는다(X11 원본과 같은 규칙 — 안 바뀐 화면을
-//! OpenH264 에 넣지 않는다).
+//! 인코더에 넣지 않는다).
 //!
 //! 이 API 는 커서를 담지 않는다 — 뷰어에서는 자기 포인터가 보인다(커서 섞기는 다음 단계). 화면 기록 권한이 없으면 창이 빠진
 //! 바탕화면만 담긴다 — 끝내지 않고 그대로 내고, 도우미가 뷰어에 `permissionNeeded` 를 알린다.
@@ -245,7 +245,7 @@ mod tests {
     fn the_main_display_is_grabbed_as_bgra_and_scaled_to_the_request() {
         use crate::native_capture::{NativeCaptureEncoder, NativeCaptureSource};
         let main = unsafe { CGMainDisplayID() };
-        let request = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: main }, encoder: NativeCaptureEncoder::OpenH264, width: 640, height: 400, fps: 15, max_kbps: 1500, source_fd: None, no_cursor: false };
+        let request = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: main }, encoder: NativeCaptureEncoder::ScreenCodec, width: 640, height: 400, fps: 15, max_kbps: 1500, source_fd: None, no_cursor: false };
         let mut source = MacCaptureSource::open(main, &request).expect("the main display did not open");
         let started = Instant::now();
         let frame = source.next_frame(Instant::now()).unwrap().expect("the first frame is always sent").len();

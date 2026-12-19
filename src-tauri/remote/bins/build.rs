@@ -19,7 +19,7 @@ fn main() {
     println!("cargo:rustc-env=GPV_APP_VERSION={app_version}");
 
     // Windows N · KN 판은 Media Feature Pack 이 없으면 mfplat.dll 이 없다 — 정적 임포트면 도우미가 아예 뜨지 못해 MF 와 무관한 캡쳐
-    // (OpenH264) · 입력 중계 · 서비스까지 죽는다. 지연 로드로 바꾸고, MF 인코더는 처음 부르기 전에 DLL 이 있는지 본다
+    // (화면 코덱) · 입력 중계 · 서비스까지 죽는다. 지연 로드로 바꾸고, MF 인코더는 처음 부르기 전에 DLL 이 있는지 본다
     // (`h264_mf_windows::media_foundation_available`). 이 확인을 거치지 않은 MF 호출은 0xC06D007E 예외로 프로세스를 죽인다.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("cargo sets CARGO_CFG_TARGET_OS for build scripts");
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").expect("cargo sets CARGO_CFG_TARGET_ENV for build scripts");

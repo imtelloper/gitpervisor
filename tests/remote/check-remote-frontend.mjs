@@ -662,7 +662,7 @@ console.log("뷰어 창 — 입력이 닿지 않는 상태의 알림");
   // Linux Wayland 호스트: 동의 창을 누르기 전에는 화면이 없고(알림), 누른 뒤에야 영상이 온다
   let waiting = session.applyRemoteViewerLinkMessage(
     session.REMOTE_VIEWER_SESSION_START,
-    connected([{ kind: "needsLocalConsent" }, { kind: "encoderFallback", detail: "openh264" }]),
+    connected([{ kind: "needsLocalConsent" }, { kind: "encoderFallback", detail: "mf-sw" }]),
   );
   waiting = shown(waiting, "noDisplay");
   check("화면이 오기 전에는 그 알림이 떠 있다", kinds(waiting) === "needsLocalConsent,encoderFallback,noDisplay", kinds(waiting));
@@ -821,11 +821,11 @@ console.log("뷰어 창 — 연결 불안정 · 품질 단 표시");
   check("새 실행의 머리가 품질을 갈아 끼운다", view.quality?.rung === 0 && view.quality.boost === true && view.quality.fps === 60);
 
   check("접속 때 실려 온 인코더 대체를 보인다", connected.encoderFallback === "x264");
-  view = apply(view, { type: "Notice", kind: "encoderFallback", detail: "openh264" });
-  check("세션 도중의 대체가 그것을 갈아 끼운다", view.encoderFallback === "openh264");
+  view = apply(view, { type: "Notice", kind: "encoderFallback", detail: "mf-sw" });
+  check("세션 도중의 대체가 그것을 갈아 끼운다", view.encoderFallback === "mf-sw");
   view = session.dismissRemoteHostNotice(view, "encoderFallback");
-  check("알림을 닫아도 통계 줄의 인코더는 남는다", view.encoderFallback === "openh264" && !view.notices.some((n) => n.kind === "encoderFallback"));
-  check("다른 알림은 인코더를 바꾸지 않는다", apply(view, { type: "Notice", kind: "locked" }).encoderFallback === "openh264");
+  check("알림을 닫아도 통계 줄의 인코더는 남는다", view.encoderFallback === "mf-sw" && !view.notices.some((n) => n.kind === "encoderFallback"));
+  check("다른 알림은 인코더를 바꾸지 않는다", apply(view, { type: "Notice", kind: "locked" }).encoderFallback === "mf-sw");
 }
 
 // ── 느린 디코더 따라잡기(B-4 video-2) ─────

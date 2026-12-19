@@ -255,6 +255,8 @@ async fn run_remote_net_command(app_version: String, command: RemoteNetCommand) 
                 relay_override,
                 #[cfg(feature = "local-test-relay")]
                 file_trash_override: None,
+                #[cfg(feature = "local-test-relay")]
+                host_has_h264_override: None,
             };
             let exit_code = run_host_net(options, tokio::io::stdin(), tokio::io::stdout()).await;
             #[cfg(feature = "local-test-relay")]

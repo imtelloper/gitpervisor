@@ -114,22 +114,20 @@ impl X11Desktop {
         }
     }
 
-    /// 후보는 도우미 자신의 `--capture`(OpenH264) 하나다 — 뷰어가 gsc1 을 풀 수 있으면 그 앞에 gsc. 비어 있으면 잡을 모니터가 없다.
-    pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
+    /// 후보는 도우미 자신의 `--capture` gsc 하나다(뷰어가 gsc1 을 풀 수 있을 때) — Linux 에는 H.264 인코더가 없다. 비어 있으면 잡을 모니터가
+    /// 없거나 뷰어가 gsc1 을 모른다. 포인터 기준은 후보와 상관없이 그 모니터로 옮긴다.
+    pub(crate) fn capture_child_specs(&mut self, display_id: u32, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         let monitors = enumerate_x11_monitors(&self.x);
         let display_id = current_display_id(&self.offered, &monitors, display_id);
         self.captured = display_output_for_id(&monitors, display_id).copied();
         self.input.aim_pointer_at(self.captured.map(|monitor| monitor.root_rect));
         let Some(monitor) = self.captured else { return Vec::new() };
-        let openh264 = crate::capture_args::x11_capture_child_spec(monitor.root_rect, rung, viewer_box);
-        let screen_codec = screen_codec.then(|| crate::capture_args::x11_screen_codec_capture_child_spec(monitor.root_rect, viewer_box));
-        screen_codec.into_iter().chain([openh264]).collect()
+        screen_codec.then(|| crate::capture_args::x11_screen_codec_capture_child_spec(monitor.root_rect, viewer_box)).into_iter().collect()
     }
 
-    pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
+    pub(crate) fn view_capture_child_specs(&self, display_id: u32, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         let Some(monitor) = display_output_for_id(&self.offered, display_id) else { return Vec::new() };
-        let screen_codec = screen_codec.then(|| crate::capture_args::x11_screen_codec_capture_child_spec(monitor.root_rect, viewer_box));
-        screen_codec.into_iter().chain([crate::capture_args::x11_capture_child_spec(monitor.root_rect, rung, viewer_box)]).collect()
+        screen_codec.then(|| crate::capture_args::x11_screen_codec_capture_child_spec(monitor.root_rect, viewer_box)).into_iter().collect()
     }
 
     pub(crate) fn aim_pointer_at_display(&mut self, display_id: u32) {
@@ -141,7 +139,7 @@ impl X11Desktop {
     pub(crate) fn snapshot_requests(&self) -> Vec<(u32, crate::native_capture::NativeCaptureArgs)> {
         crate::capture_snapshot::snapshot_requests(&self.offered, self.captured.as_ref(), |monitor| {
             let rect = monitor.root_rect;
-            // 루트 창 좌표는 0 이상이다 — RandR 모니터는 루트 창 안에 있다(`x11_capture_child_spec` 과 같다).
+            // 루트 창 좌표는 0 이상이다 — RandR 모니터는 루트 창 안에 있다(`x11_screen_codec_capture_child_spec` 과 같다).
             (crate::native_capture::NativeCaptureSource::X11 { left: rect.left.max(0) as u32, top: rect.top.max(0) as u32, width: rect.width, height: rect.height }, rect.width, rect.height)
         })
     }
@@ -297,11 +295,13 @@ mod tests {
         // 캡쳐 전의 이동은 버려진다
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert!(recorded.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        let specs = desktop.capture_child_specs(0, 0, DEFAULT_BOX, false);
-        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["openh264"]);
+        // H.264 후보는 없다 — gsc1 을 모르는 뷰어에게는 후보가 없어도 포인터 기준은 그 모니터로 간다(아래 이동)
+        assert!(desktop.capture_child_specs(0, DEFAULT_BOX, false).is_empty());
+        let specs = desktop.capture_child_specs(0, DEFAULT_BOX, true);
+        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["gsc"]);
         assert!(specs[0].args.windows(2).any(|pair| pair[0] == "--source" && pair[1] == "x11:0,0,1280x720"), "{:?}", specs[0].args);
         // 사라진 번호는 주 모니터로 간다
-        assert_eq!(desktop.capture_child_specs(7, 0, DEFAULT_BOX, false)[0].args, specs[0].args);
+        assert_eq!(desktop.capture_child_specs(7, DEFAULT_BOX, true)[0].args, specs[0].args);
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert_eq!(recorded.lock().unwrap_or_else(|e| e.into_inner()).as_slice(), [X11InjectedInput::Motion { x: 1279, y: 719 }]);
         // 구성이 그대로면 할 일이 없다
@@ -344,7 +344,7 @@ mod tests {
         let mut backend = DesktopBackend::X11(X11Desktop::connect(&xvfb.display_name).unwrap());
         let displays = backend.displays();
         assert_eq!(displays, [RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: vec![big, small] }]);
-        assert!(backend.capture_child_specs(0, 0, DEFAULT_BOX, false)[0].args.contains(&"x11:0,0,1280x720".to_string()));
+        assert!(backend.capture_child_specs(0, 0, DEFAULT_BOX, true)[0].args.contains(&"x11:0,0,1280x720".to_string()));
         // 메뉴에 없는 값 · 지금 값 · 알린 적 없는 번호는 거절한다
         assert!(backend.set_display_mode(0, RemoteDisplayMode { width: 640, height: 480 }).unwrap_err().contains("does not offer"));
         assert!(backend.set_display_mode(0, big).unwrap_err().contains("already runs"));
@@ -358,7 +358,7 @@ mod tests {
         let change = backend.display_change().expect("the mode change was not noticed");
         assert_eq!(change.capture, crate::desktop_backend::DisplayChangeCapture::Restart { display_id: 0 });
         assert_eq!(change.displays, [RemoteDisplay { id: 0, width: 800, height: 600, primary: true, modes: vec![big, small] }]);
-        assert!(backend.capture_child_specs(0, 0, DEFAULT_BOX, false)[0].args.contains(&"x11:0,0,800x600".to_string()));
+        assert!(backend.capture_child_specs(0, 0, DEFAULT_BOX, true)[0].args.contains(&"x11:0,0,800x600".to_string()));
 
         // 테스트 백엔드의 되돌리기는 X 서버를 건드리지 않는다
         let originals = [DisplayRestoreEntry { device: set.device.clone(), width: 1280, height: 720 }];

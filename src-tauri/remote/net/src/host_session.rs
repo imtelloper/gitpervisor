@@ -57,8 +57,8 @@ const VIEWER_MESSAGE_QUEUE: usize = 64;
 pub(crate) enum HostEvent {
     /// 핸드셰이크 뒤의 정본 검사: TLS 가 인증한 키가 페어 목록에 있는가.
     Authenticated { viewer: ViewerKey, paired: oneshot::Sender<bool> },
-    /// 뷰어의 `Hello`. 답(거절 · 승인 · 종료)은 `commands` 로 간다.
-    Hello { conn_serial: u64, viewer: ViewerKey, want: RemotePermission, want_files: bool, commands: mpsc::UnboundedSender<HostConnCommand> },
+    /// 뷰어의 `Hello`. 답(거절 · 승인 · 종료)은 `commands` 로 간다. `screen_codec` = 뷰어가 이 빌드의 화면 코덱을 알렸다.
+    Hello { conn_serial: u64, viewer: ViewerKey, want: RemotePermission, want_files: bool, screen_codec: bool, commands: mpsc::UnboundedSender<HostConnCommand> },
     PathChanged { conn_serial: u64, path: RemoteConnectionPath },
     /// 세션이 모니터 해상도를 바꿨다(원격 도입 설계서 §8-N) — `change.from` 은 그 모니터의 세션 전 해상도다.
     DisplayModeChanged { conn_serial: u64, change: RemoteHostDisplayModeChange },
@@ -82,6 +82,17 @@ fn announce_session_ending(ctx: &HostConnectionContext) {
 fn host_viewer_screen_codecs(screen_codecs: &[String], screen_codec_views: bool) -> (bool, bool) {
     let main = screen_codecs.iter().any(|name| name == SCREEN_CODEC_NAME);
     (main, main && screen_codec_views)
+}
+
+/// 이 PC 에 H.264 인코더 후보가 있다 — Windows 는 Media Foundation, macOS 는 VideoToolbox, Linux 는 없다. `Hello` 를 받을 때는 도우미가
+/// 떠 있지 않아 실제 인코더를 물을 수 없으므로 OS 로 정한다. MF 가 빠진 Windows N/KN 은 참으로 남는다 — 들인 뒤 화면이 오지 않는다고
+/// 알리는 편이, 쓸 수 있는 PC 를 잘못 막는 것보다 낫다.
+pub(crate) const HOST_HAS_H264: bool = cfg!(any(windows, target_os = "macos"));
+
+/// 이 호스트가 그 뷰어에게 보낼 화면 형식이 하나라도 있다. 없으면 세션을 세워 봐야 화면이 오지 않는다 — `Hello` 에서 `PeerOutdated` 로
+/// 거절한다(자체 화면 코덱을 모르는 옛 뷰어 + H.264 인코더가 없는 호스트).
+pub(crate) fn host_can_serve_viewer(viewer_screen_codec: bool, host_has_h264: bool) -> bool {
+    viewer_screen_codec || host_has_h264
 }
 
 /// 뷰어의 `Hello` 에서 세션까지 가져가는 것.
@@ -203,7 +214,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
     }
 
     let (commands_tx, commands) = mpsc::unbounded_channel();
-    if ctx.events.send(HostEvent::Hello { conn_serial: ctx.conn_serial, viewer, want, want_files, commands: commands_tx }).is_err() {
+    if ctx.events.send(HostEvent::Hello { conn_serial: ctx.conn_serial, viewer, want, want_files, screen_codec, commands: commands_tx }).is_err() {
         close_connection_now(&conn);
         return;
     }
@@ -1582,6 +1593,18 @@ mod tests {
         assert_eq!(host_viewer_screen_codecs(&[], true), (false, false));
         assert_eq!(host_viewer_screen_codecs(&["gsc9".to_string()], true), (false, false));
         assert_eq!(host_viewer_screen_codecs(&gsc, true), (true, true));
+    }
+
+    #[test]
+    fn a_viewer_is_served_when_it_knows_the_screen_codec_or_this_host_has_h264() {
+        use super::{host_can_serve_viewer, host_viewer_screen_codecs, SCREEN_CODEC_NAME};
+        let served = |screen_codecs: &[String], host_has_h264: bool| host_can_serve_viewer(host_viewer_screen_codecs(screen_codecs, false).0, host_has_h264);
+        // v0.28 뷰어(코덱 없음): H.264 가 있는 호스트만 섬긴다
+        assert!(served(&[], true));
+        assert!(!served(&[], false));
+        // v0.29 이상 뷰어: H.264 없이도 섬긴다 — 이름이 이 빌드의 것과 다르면 모르는 것과 같다
+        assert!(served(&[SCREEN_CODEC_NAME.to_string()], false));
+        assert!(!served(&["gsc9".to_string()], false));
     }
 
     #[test]

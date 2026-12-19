@@ -124,11 +124,14 @@ test("gsc 를 포기한 뒤 호스트가 gsc 그대로인데 동영상 모드를
     await tick();
   }
   assert.ok(log.includes("gaveUp"), log.join("\n"));
+  // 뷰어는 이것으로 "포기한 뒤 호스트가 [동영상 모드]에도 gsc 를 보낸다"를 알아채 세션을 끝낸다(RemoteViewerSession)
+  assert.equal(decoder.screenCodecGaveUp(), true);
   const made = workersMade;
   log.length = 0;
 
   failFrames = false;
   decoder.retryScreenCodec();
+  assert.equal(decoder.screenCodecGaveUp(), false);
   assert.equal(workersMade, made + 1, "Worker 를 다시 띄운다");
   assert.ok(log.includes("reset"), "초기화 장을 청한다");
   const before = painted;

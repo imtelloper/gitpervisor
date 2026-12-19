@@ -2,9 +2,9 @@
 //! 감독 루프(`capture_supervisor`)가 도우미 자신을 이 모드로 띄운다 — stdout 계약은 ffmpeg 를 띄우던 때(N1 이전)와 같다(머리 9B →
 //! avcC 태그 → 영상 태그 …). stderr 에는 사유 한 줄만 쓴다. 화면 내용 · 픽셀은 어디에도 찍지 않는다(본 설계서 §11.6).
 //!
-//! 도는 조합: Windows 의 `dxgi:` + `mf-hw` · `mf-sw` · `openh264`, Linux 의 `x11:` + `openh264` · `pipewire:` + `openh264`(Wayland — 포털의
-//! PipeWire 연결을 `--source-fd` 로 물려받는다), macOS 의 `macos:` + `vt` · `openh264`,
-//! `fake-agent` 빌드의 `test-pattern` + `openh264`(Windows 는 `mf-sw`, macOS 는 `vt` 도). 그 밖(다른 OS 의 원본)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
+//! 도는 조합: Windows 의 `dxgi:` + `mf-hw` · `mf-sw`, macOS 의 `macos:` + `vt`, `fake-agent` 빌드의 `test-pattern` + `mf-sw`(Windows) · `vt`(macOS),
+//! 그리고 어느 원본이든 `gsc`(Linux 의 `x11:` · `pipewire:` 는 `gsc` 뿐 — Wayland 는 포털의 PipeWire 연결을 `--source-fd` 로 물려받는다).
+//! 그 밖(다른 OS 의 원본 · 이 OS 에 없는 인코더)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
 
 /// 부모(도우미)가 stdout 을 닫았다 — 거둬 가는 정상 끝이다.
 pub const CAPTURE_EXIT_OK: i32 = 0;
@@ -40,7 +40,6 @@ pub(crate) enum NativeCaptureSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeCaptureEncoder {
-    OpenH264,
     /// Media Foundation 하드웨어 H.264 MFT(N2).
     MfHardware,
     /// Windows 에 들어 있는 Microsoft H.264 소프트웨어 인코더 MFT(`h264_mf_software_windows`).
@@ -55,7 +54,6 @@ impl NativeCaptureEncoder {
     /// `--encoder` 의 값이자 `HostNotice { encoderFallback }.detail` 과 로그에 싣는 이름.
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::OpenH264 => "openh264",
             Self::MfHardware => "mf-hw",
             Self::MfSoftware => "mf-sw",
             Self::VideoToolbox => "vt",
@@ -162,7 +160,6 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
             "--source" => source.replace(parse_native_capture_source(value).ok_or_else(invalid)?).is_some(),
             "--encoder" => {
                 let parsed = match value.as_str() {
-                    "openh264" => NativeCaptureEncoder::OpenH264,
                     "mf-hw" => NativeCaptureEncoder::MfHardware,
                     "mf-sw" => NativeCaptureEncoder::MfSoftware,
                     "vt" => NativeCaptureEncoder::VideoToolbox,
@@ -216,30 +213,18 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             return CAPTURE_EXIT_BAD_ARGS;
         }
     };
-    // OpenH264 는 원본을 열기 전에 본다 — 쓸 수 없으면 화면을 건드릴 일이 없다. 후보 목록이 이미 걸렀어도 다시 본다: 권한 입력 중계 ·
-    // 로그온 화면 서비스가 이 프로세스를 SYSTEM 으로 띄웠을 수 있고, 목록을 만든 뒤 사용자가 코덱을 껐을 수 있다.
-    let openh264_library = match request.encoder {
-        NativeCaptureEncoder::OpenH264 => match crate::h264_openh264::cisco_openh264_library_for_this_process() {
-            Ok(library) => library,
-            Err(unusable) => {
-                agent_log!("capture: OpenH264 is not used: {unusable}");
-                return CAPTURE_EXIT_ENCODER_OPEN_FAILED;
-            }
-        },
-        NativeCaptureEncoder::MfHardware | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec => std::path::PathBuf::new(),
-    };
     // 인코더는 원본을 연 뒤에 연다(감독 루프의 `capture_exit_is_not_about_the_screen` 이 그 순서를 안다).
     #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", feature = "fake-agent")), allow(unused_variables))]
     let encode = |source: &mut dyn CaptureBgraSource| match request.encoder {
         NativeCaptureEncoder::ScreenCodec => crate::screen_codec_capture::run_screen_codec_capture(source, &request, std::io::stdin(), std::io::stdout().lock()),
-        _ => match open_bgra_h264_encoder(&request, &openh264_library) {
+        _ => match open_bgra_h264_encoder(&request) {
             Ok(mut encoder) => run_bgra_capture(source, &request, encoder.as_mut(), std::io::stdout().lock()),
             Err(code) => code,
         },
     };
     match (request.source, request.encoder) {
         #[cfg(feature = "fake-agent")]
-        (NativeCaptureSource::TestPattern, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec) => {
+        (NativeCaptureSource::TestPattern, NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec) => {
             // 벤치(`tests/bench/remote-fps.mjs`)가 장면 파일을 주면 시험 무늬 대신 그것을 띄운다
             match crate::capture_corpus::CorpusSource::from_env(request.width, request.height) {
                 Some(Ok(mut corpus)) => encode(&mut corpus),
@@ -248,17 +233,17 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             }
         }
         #[cfg(target_os = "linux")]
-        (NativeCaptureSource::X11 { left, top, width, height }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::ScreenCodec) => match open_x11_capture_source(left, top, width, height, &request) {
+        (NativeCaptureSource::X11 { left, top, width, height }, NativeCaptureEncoder::ScreenCodec) => match open_x11_capture_source(left, top, width, height, &request) {
             Ok(mut source) => encode(&mut source),
             Err(code) => code,
         },
         #[cfg(target_os = "macos")]
-        (NativeCaptureSource::MacDisplay { display_id }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec) => match crate::capture_macos::MacCaptureSource::open(display_id, &request) {
+        (NativeCaptureSource::MacDisplay { display_id }, NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec) => match crate::capture_macos::MacCaptureSource::open(display_id, &request) {
             Ok(mut source) => encode(&mut source),
             Err(code) => code,
         },
         #[cfg(target_os = "linux")]
-        (NativeCaptureSource::PipeWire { node_id }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::ScreenCodec) => {
+        (NativeCaptureSource::PipeWire { node_id }, NativeCaptureEncoder::ScreenCodec) => {
             use std::os::fd::FromRawFd;
             let Some(fd) = request.source_fd else {
                 agent_log!("capture: a PipeWire source needs --source-fd (the portal's PipeWire connection)");
@@ -277,7 +262,7 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             crate::capture_dxgi_windows::run_dxgi_capture_with_hardware_h264(adapter_index, output_index, &request)
         }
         #[cfg(windows)]
-        (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::OpenH264 | NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::ScreenCodec) => {
+        (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::ScreenCodec) => {
             match crate::capture_dxgi_windows::DxgiBgraSource::open(adapter_index, output_index, &request) {
                 Ok(mut source) => encode(&mut source),
                 Err(code) => code,
@@ -407,24 +392,24 @@ impl<W: std::io::Write> FlvStreamWriter<W> {
     }
 }
 
-/// CPU 의 BGRA 를 받는 H.264 인코더 — OpenH264(Cisco) · Windows 의 MF 소프트웨어 MFT · macOS 의 VideoToolbox 가 구현하고 `run_bgra_capture` 가 쓴다.
+/// CPU 의 BGRA 를 받는 H.264 인코더 — Windows 의 MF 소프트웨어 MFT · macOS 의 VideoToolbox 가 구현하고 `run_bgra_capture` 가 쓴다.
 /// 하드웨어 MFT(`h264_mf_windows`)는 GPU 텍스처를 받고 출력을 스스로 써서 모양이 달라 여기 들지 않는다.
 pub(crate) trait BgraH264Encoder {
     /// `bgra` = 내보낼 크기의 BGRA 한 장(행 간격 = 폭 × 4). 돌려주는 것은 그 장의 Annex B 접근 단위 — 비어 있으면 이 장은 나가지 않았다
     /// (레이트 컨트롤이 건너뜀). `ts_ms` 는 실행 시작부터의 캡쳐 시각이다.
     fn encode_bgra(&mut self, bgra: &[u8], ts_ms: u32) -> Result<&[u8], String>;
 
-    /// 마지막으로 `encode_bgra` 에 넣은 그림을 다시 인코딩한다(정지 직후 화질 보정 장 — `OpenH264StillRefine`).
+    /// 마지막으로 `encode_bgra` 에 넣은 그림을 다시 인코딩한다(정지 직후 화질 보정 장 — `SoftwareStillRefine`).
     fn encode_last_picture(&mut self, ts_ms: u32) -> Result<&[u8], String>;
 }
 
-/// `request.encoder` 의 BGRA 인코더를 연다 — 원본을 연 뒤에 부른다. `openh264_library` 는 이 프로세스가 써도 된다고 판정받은 Cisco
-/// 라이브러리다(`cisco_openh264_library_for_this_process` — OpenH264 일 때만 쓴다). Err = 종료 코드.
+/// `request.encoder` 의 BGRA 인코더를 연다 — 원본을 연 뒤에 부른다. Err = 종료 코드.
+/// Windows · macOS 밖에는 BGRA 를 받는 H.264 인코더가 없다 — 그 빌드에서는 모든 갈래가 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
 #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", feature = "fake-agent")), allow(dead_code))]
-fn open_bgra_h264_encoder(request: &NativeCaptureArgs, openh264_library: &std::path::Path) -> Result<Box<dyn BgraH264Encoder>, i32> {
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables, unreachable_code))]
+fn open_bgra_h264_encoder(request: &NativeCaptureArgs) -> Result<Box<dyn BgraH264Encoder>, i32> {
     let (width, height, fps, max_kbps) = (request.width, request.height, request.fps, request.max_kbps);
     let opened: Result<Box<dyn BgraH264Encoder>, String> = match request.encoder {
-        NativeCaptureEncoder::OpenH264 => crate::h264_openh264::OpenH264ScreenEncoder::open(openh264_library, width, height, fps, max_kbps).map(|encoder| Box::new(encoder) as _),
         #[cfg(windows)]
         NativeCaptureEncoder::MfSoftware => crate::h264_mf_software_windows::MfSoftwareH264Encoder::open(width, height, fps, max_kbps).map(|encoder| Box::new(encoder) as _),
         #[cfg(target_os = "macos")]
@@ -451,7 +436,7 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
     let mut next_request = started;
     let mut stats = CaptureLoopStats::new(started);
     let mut frame_log = CaptureFrameLog::from_env(request, started, None);
-    let mut refine = OpenH264StillRefine::new(request.fps, request.max_kbps);
+    let mut refine = SoftwareStillRefine::new(request.fps, request.max_kbps);
     loop {
         // 간격은 한 장을 청하기 시작한 시각부터 센다 — 돌아온 뒤부터 세면 긁는 시간(X11 약 5ms)만큼 주기가 늘어 30fps 요청이 27fps 가
         // 됐다(N3 실측). 한 장이 간격보다 오래 걸렸으면 밀린 장을 몰아 내지 않고 지금부터 다시 센다. 원본이 None 을 돌려줘도 다음
@@ -468,7 +453,7 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
             agent_log!("capture: {line}");
         }
         let capture_started = Instant::now();
-        // 보정 장이 남았으면 이 눈금에서 변화를 한 번만 보고(원본이 기다리지 않게) 없으면 마지막 그림을 다시 넣는다(`OpenH264StillRefine`).
+        // 보정 장이 남았으면 이 눈금에서 변화를 한 번만 보고(원본이 기다리지 않게) 없으면 마지막 그림을 다시 넣는다(`SoftwareStillRefine`).
         let wait_until = if refine.wants_refine() { capture_started } else { capture_started + Duration::from_secs(1) };
         let bgra = match source.next_frame(wait_until) {
             Ok(Some(bgra)) => bgra,
@@ -521,31 +506,31 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
     }
 }
 
-/// 소프트웨어 경로의 정지 직후 보정 장 수. 2026-12-09 1080p · 1440p 글자 문서 스크롤 2초 뒤 같은 그림 반복(§8 표 8): 상한에 눌린 조건
+/// 소프트웨어 경로의 정지 직후 보정 장 수. 2026-12-09 1080p · 1440p 글자 문서 스크롤 2초 뒤 같은 그림 반복(§8 표 8 — 그때의 소프트웨어 인코더): 상한에 눌린 조건
 /// (30fps 4000k · 15fps 1500k 의 54px)은 레이트 컨트롤이 움직임 마지막 장을 건너뛰어 화면에 앞 그림이 남고, 다시 넣으면 그 그림이 나온
 /// 뒤 +3.4~+6.8dB 오른다 — 마지막으로 바이트가 나온 장이 늦게는 +36장(1440p 15fps). 그 뒤는 13B 짜리 건너뛴 장뿐이다.
-const OPENH264_STILL_REFINE_FRAMES: u32 = 40;
+const SOFTWARE_STILL_REFINE_FRAMES: u32 = 40;
 /// 실제 장의 출력이 장당 예산(상한 / fps)의 이 분의 일 이상이면 "눌렸다"로 본다 — 하드웨어 경로(`DXGI_STILL_REFINE_HEAVY_DIVISOR`)와 같은 기준.
-const OPENH264_STILL_REFINE_HEAVY_DIVISOR: u64 = 4;
+const SOFTWARE_STILL_REFINE_HEAVY_DIVISOR: u64 = 4;
 
-/// 정지 직후 화질 보정 장을 몇 장 더 넣을지(하드웨어 경로의 `DxgiStillRefine` 과 같은 규칙). OpenH264 는 동기라 출력 크기를 넣은 장마다
-/// 곧바로 안다. 하드웨어와 다른 점 하나: 레이트 컨트롤이 실제 장을 건너뛰면(빈 출력) 그 그림은 뷰어에 가지 않았다 — 눌린 것으로 보고
+/// 정지 직후 화질 보정 장을 몇 장 더 넣을지(하드웨어 경로의 `DxgiStillRefine` 과 같은 규칙). BGRA 인코더는 한 장 넣고 그 장을 받으므로
+/// 출력 크기를 넣은 장마다 곧바로 안다. 하드웨어와 다른 점 하나: 레이트 컨트롤이 실제 장을 건너뛰면(빈 출력) 그 그림은 뷰어에 가지 않았다 — 눌린 것으로 보고
 /// 채운다. 보정 장의 출력은 아무리 커도 채우지 않고, 가벼운 실제 장(깜빡이는 커서)은 남은 수를 그대로 둔다.
 #[derive(Debug)]
-pub(crate) struct OpenH264StillRefine {
+pub(crate) struct SoftwareStillRefine {
     remaining: u32,
     heavy_bytes: usize,
 }
 
-impl OpenH264StillRefine {
+impl SoftwareStillRefine {
     pub(crate) fn new(fps: u32, max_kbps: u32) -> Self {
         let frame_budget = u64::from(max_kbps) * 1000 / 8 / u64::from(fps.max(1));
-        Self { remaining: 0, heavy_bytes: (frame_budget / OPENH264_STILL_REFINE_HEAVY_DIVISOR) as usize }
+        Self { remaining: 0, heavy_bytes: (frame_budget / SOFTWARE_STILL_REFINE_HEAVY_DIVISOR) as usize }
     }
 
     pub(crate) fn on_real_frame(&mut self, bytes: usize) {
         if bytes == 0 || bytes >= self.heavy_bytes {
-            self.remaining = OPENH264_STILL_REFINE_FRAMES;
+            self.remaining = SOFTWARE_STILL_REFINE_FRAMES;
         }
     }
 
@@ -717,7 +702,7 @@ impl CaptureFrameLog {
         ));
     }
 
-    /// OpenH264 정지 보정 장 — 원본은 그대로고 마지막 그림을 다시 넣었다. 긁지 않았으니 `grab` 0, 바뀐 때가 없으니 `chg` null.
+    /// 소프트웨어 경로의 정지 보정 장 — 원본은 그대로고 마지막 그림을 다시 넣었다. 긁지 않았으니 `grab` 0, 바뀐 때가 없으니 `chg` null.
     pub(crate) fn on_refine_frame(&mut self, ts_ms: u32, encode: std::time::Duration, bytes: usize) {
         if self.file.is_none() {
             return;
@@ -739,9 +724,9 @@ impl CaptureFrameLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "fake-agent")]
+    #[cfg(all(feature = "fake-agent", any(windows, target_os = "macos")))]
     use std::io::{self, Write};
-    #[cfg(feature = "fake-agent")]
+    #[cfg(all(feature = "fake-agent", any(windows, target_os = "macos")))]
     use std::time::{Duration, Instant};
 
     fn args(line: &str) -> Vec<String> {
@@ -795,9 +780,9 @@ mod tests {
     }
 
     #[test]
-    fn openh264_still_refine_follows_only_heavy_or_skipped_real_frames() {
+    fn software_still_refine_follows_only_heavy_or_skipped_real_frames() {
         // 30fps 4000k: 장당 16666B, 문턱 4166B
-        let mut refine = OpenH264StillRefine::new(30, 4_000);
+        let mut refine = SoftwareStillRefine::new(30, 4_000);
         assert!(!refine.wants_refine(), "nothing before the first frame");
         // 가벼운 실제 장(깜빡이는 커서)은 채우지 않는다
         refine.on_real_frame(400);
@@ -815,11 +800,11 @@ mod tests {
             refine.on_refine_frame();
             sent += 1;
         }
-        assert_eq!(sent, OPENH264_STILL_REFINE_FRAMES);
+        assert_eq!(sent, SOFTWARE_STILL_REFINE_FRAMES);
         refine.on_refine_frame();
         assert!(!refine.wants_refine(), "does not wrap below zero");
         // 15fps 1500k: 장당 12500B, 문턱 3125B
-        let mut refine = OpenH264StillRefine::new(15, 1_500);
+        let mut refine = SoftwareStillRefine::new(15, 1_500);
         refine.on_real_frame(3_124);
         assert!(!refine.wants_refine());
         refine.on_real_frame(3_125);
@@ -850,7 +835,7 @@ mod tests {
     #[test]
     fn arguments_round_trip_through_the_child_command_line() {
         let requests = [
-            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::OpenH264, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false },
+            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::MfSoftware, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false },
             NativeCaptureArgs {
                 source: NativeCaptureSource::Dxgi { adapter_index: 1, output_index: 2 },
                 encoder: NativeCaptureEncoder::MfHardware,
@@ -863,7 +848,7 @@ mod tests {
             },
             NativeCaptureArgs {
                 source: NativeCaptureSource::X11 { left: 1920, top: 0, width: 2560, height: 1440 },
-                encoder: NativeCaptureEncoder::OpenH264,
+                encoder: NativeCaptureEncoder::ScreenCodec,
                 width: 1280,
                 height: 720,
                 fps: 15,
@@ -871,8 +856,8 @@ mod tests {
                 source_fd: None,
                 no_cursor: true,
             },
-            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::OpenH264, width: 2560, height: 1662, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false },
-            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::OpenH264, width: 1600, height: 900, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false },
+            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 2560, height: 1662, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false },
+            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1600, height: 900, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false },
             NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, encoder: NativeCaptureEncoder::MfSoftware, width: 2560, height: 1440, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false },
             NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 1 }, encoder: NativeCaptureEncoder::VideoToolbox, width: 2218, height: 1440, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false },
             // gsc 는 홀수 크기를 그대로 받는다
@@ -890,14 +875,14 @@ mod tests {
         assert_eq!(requests[2].to_child_args()[2], "x11:1920,0,2560x1440");
         // 커서를 그리지 않는 실행(§10-P)만 끝에 값 없는 인자가 붙는다 — 어디에 와도 읽는다
         assert_eq!(requests[2].to_child_args().last().map(String::as_str), Some("--no-cursor"));
-        assert_eq!(parse_native_capture_args(&args("--no-cursor --source test-pattern --encoder openh264 --size 1280x720 --fps 30 --max-kbps 4000")), Ok(NativeCaptureArgs { no_cursor: true, ..requests[0] }));
+        assert_eq!(parse_native_capture_args(&args("--no-cursor --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000")), Ok(NativeCaptureArgs { no_cursor: true, ..requests[0] }));
         assert_eq!(requests[3].to_child_args()[2], "macos:69734662");
         assert_eq!(requests[4].to_child_args()[2], "pipewire:63");
         assert_eq!(requests[5].to_child_args().join(" "), "--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 4000");
         assert_eq!(requests[6].to_child_args().join(" "), "--capture --source macos:1 --encoder vt --size 2218x1440 --fps 30 --max-kbps 8000");
         assert_eq!(requests[7].to_child_args().join(" "), "--capture --source dxgi:0:1 --encoder gsc --size 1366x767 --fps 60 --max-kbps 8000");
         // 순서는 상관없다
-        assert_eq!(parse_native_capture_args(&args("--fps 30 --max-kbps 4000 --size 1280x720 --encoder openh264 --source test-pattern")), Ok(requests[0]));
+        assert_eq!(parse_native_capture_args(&args("--fps 30 --max-kbps 4000 --size 1280x720 --encoder mf-sw --source test-pattern")), Ok(requests[0]));
         // 물려받은 fd 는 감독 루프가 띄울 때 끝에 붙인다 — 조립한 줄에는 없다
         assert!(!requests.iter().any(|request| request.to_child_args().iter().any(|arg| arg == "--source-fd")));
         let mut line = requests[4].to_child_args();
@@ -907,7 +892,7 @@ mod tests {
 
     #[test]
     fn bad_arguments_are_refused_with_the_reason() {
-        const FULL: [(&str, &str); 5] = [("--source", "test-pattern"), ("--encoder", "openh264"), ("--size", "1280x720"), ("--fps", "30"), ("--max-kbps", "4000")];
+        const FULL: [(&str, &str); 5] = [("--source", "test-pattern"), ("--encoder", "mf-sw"), ("--size", "1280x720"), ("--fps", "30"), ("--max-kbps", "4000")];
         let line_with = |flag: &str, value: &str| -> Vec<String> {
             FULL.iter().flat_map(|&(name, default)| [name, if name == flag { value } else { default }]).map(str::to_string).collect()
         };
@@ -943,41 +928,39 @@ mod tests {
     #[test]
     fn sources_this_build_lacks_end_with_their_own_code() {
         let line = |source: &str, encoder: &str| args(&format!("--source {source} --encoder {encoder} --size 640x360 --fps 30 --max-kbps 1500"));
-        // OpenH264 줄은 라이브러리 판정을 지나야 원본 · 빌드 검사에 닿는다
-        crate::cisco_openh264_library_for_tests();
         // Windows 에서는 화면을 잡는다(그 시험은 capture_supervisor.rs 의 #[ignore]) — 여기서는 없는 어댑터로 여는 데서 끝나는 것만 본다.
         #[cfg(not(windows))]
         for encoder in ["mf-hw", "mf-sw"] {
             assert_eq!(run_native_capture(&line("dxgi:0:0", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
         }
         #[cfg(windows)]
-        for encoder in ["mf-hw", "mf-sw", "openh264", "gsc"] {
+        for encoder in ["mf-hw", "mf-sw", "gsc"] {
             assert_eq!(run_native_capture(&line("dxgi:99:0", encoder)), CAPTURE_EXIT_SOURCE_OPEN_FAILED, "{encoder}");
         }
         #[cfg(not(windows))]
         assert_eq!(run_native_capture(&line("dxgi:0:0", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         // Linux 에서는 화면을 잡는다(그 시험은 tests/x11_capture_process.rs) — 여기서 부르면 테스트의 stdout 에 FLV 를 쏟는다.
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(run_native_capture(&line("x11:0,0,640x360", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
+        assert_eq!(run_native_capture(&line("x11:0,0,640x360", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         // macOS 에서는 없는 디스플레이 번호로 여는 데서 끝난다(화면을 잡는 시험은 capture_macos.rs)
         #[cfg(target_os = "macos")]
-        for encoder in ["openh264", "vt"] {
+        for encoder in ["gsc", "vt"] {
             assert_eq!(run_native_capture(&line("macos:4294967290", encoder)), CAPTURE_EXIT_SOURCE_OPEN_FAILED, "{encoder}");
         }
         #[cfg(not(target_os = "macos"))]
-        for encoder in ["openh264", "vt"] {
+        for encoder in ["gsc", "vt"] {
             assert_eq!(run_native_capture(&line("macos:1", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
         }
         // VideoToolbox 는 macOS 에만 있다 — 다른 OS 의 원본과는 묶이지 않는다
         assert_eq!(run_native_capture(&line("dxgi:0:0", "vt")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         // Linux 에서는 물려받은 PipeWire 연결 없이는 띄우지 않는다(화면을 잡는 시험은 desktop_wayland.rs 의 #[ignore])
         #[cfg(target_os = "linux")]
-        assert_eq!(run_native_capture(&line("pipewire:63", "openh264")), CAPTURE_EXIT_BAD_ARGS);
+        assert_eq!(run_native_capture(&line("pipewire:63", "gsc")), CAPTURE_EXIT_BAD_ARGS);
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(run_native_capture(&line("pipewire:63", "openh264")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
+        assert_eq!(run_native_capture(&line("pipewire:63", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         assert_eq!(run_native_capture(&line("test-pattern", "mf-hw")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         #[cfg(not(feature = "fake-agent"))]
-        for encoder in ["openh264", "mf-sw", "vt"] {
+        for encoder in ["gsc", "mf-sw", "vt"] {
             assert_eq!(run_native_capture(&line("test-pattern", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
         }
         // 소프트웨어 MFT 는 Windows 에만 · VideoToolbox 는 macOS 에만 있다 — 시험 무늬를 연 뒤 인코더를 열 때 끝난다(stdout 에는 아무것도 쓰지 않는다)
@@ -989,13 +972,13 @@ mod tests {
     }
 
     /// 부모가 `frames` 장을 받은 뒤 파이프를 닫는다.
-    #[cfg(feature = "fake-agent")]
+    #[cfg(all(feature = "fake-agent", any(windows, target_os = "macos")))]
     struct ClosingPipe {
         written: Vec<u8>,
         writes_left: usize,
     }
 
-    #[cfg(feature = "fake-agent")]
+    #[cfg(all(feature = "fake-agent", any(windows, target_os = "macos")))]
     impl Write for ClosingPipe {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if self.writes_left == 0 {
@@ -1011,17 +994,17 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fake-agent")]
+    /// H.264 인코더가 BGRA 를 받는 OS(Windows · macOS)에서만 — Linux 에는 H.264 인코더가 없다.
+    #[cfg(all(feature = "fake-agent", any(windows, target_os = "macos")))]
     #[test]
     fn the_test_pattern_streams_flv_the_viewer_accepts_until_the_pipe_closes() {
-        the_test_pattern_streams_flv_through(NativeCaptureEncoder::OpenH264);
         #[cfg(windows)]
         the_test_pattern_streams_flv_through(NativeCaptureEncoder::MfSoftware);
         #[cfg(target_os = "macos")]
         the_test_pattern_streams_flv_through(NativeCaptureEncoder::VideoToolbox);
     }
 
-    #[cfg(feature = "fake-agent")]
+    #[cfg(all(feature = "fake-agent", any(windows, target_os = "macos")))]
     fn the_test_pattern_streams_flv_through(encoder: NativeCaptureEncoder) {
         use gpv_remote_core::avc::{avc_stream_shape, check_avcc_frame_carries_no_parameter_sets};
         use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
@@ -1031,7 +1014,7 @@ mod tests {
         let mut source = crate::capture_test_pattern::TestPatternSource::new(width, height);
         let mut pipe = ClosingPipe { written: Vec::new(), writes_left: 10 };
         let started = Instant::now();
-        let mut encoder = open_bgra_h264_encoder(&request, &crate::cisco_openh264_library_for_tests()).unwrap();
+        let mut encoder = open_bgra_h264_encoder(&request).unwrap();
         assert_eq!(run_bgra_capture(&mut source, &request, encoder.as_mut(), &mut pipe), CAPTURE_EXIT_OK);
         // 열 번의 쓰기는 fps 간격이다 — 인코더가 낼 수 있는 만큼 쏟아내지 않는다
         assert!(started.elapsed() >= Duration::from_millis(9 * 1000 / u64::from(FPS) - 20), "{:?}: {:?}", request.encoder, started.elapsed());

@@ -257,8 +257,8 @@ impl DesktopBackend {
     /// 그 디스플레이를 그 품질 단으로, 뷰어 상자 안으로 잡는 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
     /// 이 호출부터 포인터 좌표는 그 디스플레이 안의 자리로 읽힌다 — 뷰어가 보는 화면과 포인터가 가는 화면이 같아야 한다.
     /// `screen_codec` = 뷰어가 gsc1 을 풀 수 있다(`CaptureStart.screen_codec`) — gsc 후보를 맨 앞에 둔다.
-    // 디스플레이 번호와 품질 단을 쓰는 백엔드는 Windows 와 X11 이다(가짜는 둘 다 없다).
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+    // 품질 단은 H.264 후보가 있는 백엔드(Windows · macOS · Windows 의 가짜)만 쓴다 — Linux 의 후보는 gsc 뿐이다.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
     pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         match self {
             Self::Unavailable => Vec::new(),
@@ -272,9 +272,9 @@ impl DesktopBackend {
                 windows_capture_child_specs(&outputs, display_id, rung, viewer_box, screen_codec)
             }
             #[cfg(target_os = "linux")]
-            Self::X11(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
+            Self::X11(desktop) => desktop.capture_child_specs(display_id, viewer_box, screen_codec),
             #[cfg(target_os = "linux")]
-            Self::Wayland(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
+            Self::Wayland(desktop) => desktop.capture_child_specs(display_id, viewer_box, screen_codec),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.capture_child_specs(display_id, rung, viewer_box, screen_codec),
             // 가짜는 모니터마다 같은 시험 무늬이고 품질 단이 없다 — 뷰어 상자는 지킨다(넘으면 뷰어 net 이 끊는다). 장면 벤치만 단을 따른다.
@@ -287,13 +287,13 @@ impl DesktopBackend {
     /// 번호는 마지막으로 알린 목록의 것이다. 비어 있으면 그 모니터를 따로 잡을 수 없다(Wayland 는 포털이 고른 하나뿐).
     /// `screen_codec` = 뷰어가 보조 화면도 gsc1 로 받는다(`ViewCaptureStart.screen_codec`) — 주 화면과 같이 gsc 후보를 맨 앞에 둔다. 당김은
     /// 화면 번호를 단 `ScreenRequest` 가 그 화면 감독의 자식 stdin 으로 간다(`SessionGuard::screen_capture_for_view`).
-    #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(unused_variables))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
     pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         match self {
             #[cfg(windows)]
             Self::Windows(desktop) => windows_capture_child_specs(&desktop.offered, display_id, rung, viewer_box, screen_codec),
             #[cfg(target_os = "linux")]
-            Self::X11(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box, screen_codec),
+            Self::X11(desktop) => desktop.view_capture_child_specs(display_id, viewer_box, screen_codec),
             #[cfg(target_os = "macos")]
             Self::MacOs(desktop) => desktop.view_capture_child_specs(display_id, rung, viewer_box, screen_codec),
             #[cfg(feature = "fake-agent")]
@@ -863,11 +863,13 @@ mod fake_tests {
         fake.display_count = 2;
         let displays = backend.displays();
         assert_eq!(displays.iter().map(|display| (display.id, display.primary)).collect::<Vec<_>>(), [(0, true), (1, false)]);
-        assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, true)), ["gsc", "openh264"]);
-        assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, false)), ["openh264"]);
+        // H.264 후보는 Windows 의 가짜에만 있다(소프트웨어 MFT — 그 OS 의 호스트를 본뜬다)
+        let h264: &[&str] = if cfg!(windows) { &["h264_mf_sw"] } else { &[] };
+        assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, true)), [&["gsc"][..], h264].concat());
+        assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, false)), h264);
         assert!(backend.view_capture_child_specs(2, 0, DEFAULT_BOX, true).is_empty());
         // 주 화면과 같은 후보다
-        assert_eq!(names(backend.capture_child_specs(0, 0, DEFAULT_BOX, true)), ["gsc", "openh264"]);
+        assert_eq!(names(backend.capture_child_specs(0, 0, DEFAULT_BOX, true)), [&["gsc"][..], h264].concat());
     }
 }
 
@@ -895,9 +897,9 @@ mod windows_tests {
                 .map(|spec| (spec.encoder_name, spec.args.windows(2).find(|pair| pair[0] == "--source").map(|pair| pair[1].clone()).unwrap_or_default()))
                 .collect()
         };
-        // 제조사와 상관없이 하드웨어 MFT → OpenH264 → 소프트웨어 MFT — MFT 는 자식이 캡쳐 어댑터의 LUID 로 고른다
-        assert_eq!(names_and_source(0), [("h264_mf", "dxgi:0:0".to_string()), ("openh264", "dxgi:0:0".to_string()), ("h264_mf_sw", "dxgi:0:0".to_string())]);
-        assert_eq!(names_and_source(2), [("h264_mf", "dxgi:1:1".to_string()), ("openh264", "dxgi:1:1".to_string()), ("h264_mf_sw", "dxgi:1:1".to_string())]);
+        // 제조사와 상관없이 하드웨어 MFT → 소프트웨어 MFT — MFT 는 자식이 캡쳐 어댑터의 LUID 로 고른다
+        assert_eq!(names_and_source(0), [("h264_mf", "dxgi:0:0".to_string()), ("h264_mf_sw", "dxgi:0:0".to_string())]);
+        assert_eq!(names_and_source(2), [("h264_mf", "dxgi:1:1".to_string()), ("h264_mf_sw", "dxgi:1:1".to_string())]);
         // 사라진 번호는 주 모니터(원점의 출력)로 돌아간다
         assert_eq!(names_and_source(9), names_and_source(1));
         assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX, false).is_empty());
@@ -921,7 +923,7 @@ mod windows_tests {
         let sizes = |outputs: &[DxgiDisplayOutput]| -> Vec<String> {
             windows_capture_child_specs(outputs, 0, 0, DEFAULT_BOX, false).into_iter().map(|spec| spec.args.windows(2).find(|pair| pair[0] == "--size").map(|pair| pair[1].clone()).unwrap_or_default()).collect()
         };
-        assert_eq!(sizes(&before), ["1024x768", "1024x768", "1024x768"]);
-        assert_eq!(sizes(&after), ["1600x900", "1600x900", "1600x900"]);
+        assert_eq!(sizes(&before), ["1024x768", "1024x768"]);
+        assert_eq!(sizes(&after), ["1600x900", "1600x900"]);
     }
 }

@@ -131,9 +131,6 @@ struct SessionCapture {
     viewer_box: ViewerCaptureBox,
     /// gsc 후보의 자리(`CaptureStart.screen_codec` · `screen_codec_last`) — 다시 띄울 때도 같은 자리에 둔다.
     screen_codec: ScreenCodecCandidate,
-    /// Cisco OpenH264 를 쓸 수 없어 그 후보를 뺐다 — 남은 후보(Windows 의 하드웨어 · 소프트웨어 MFT)까지 다 실패하면 세션을 끝내지 않고
-    /// 그 사유를 알린다. 그때는 띄울 후보가 하나도 남지 않았고, 코덱을 받으면 다음 캡쳐부터 OpenH264 가 후보에 든다.
-    openh264_left_out: bool,
 }
 
 pub(crate) struct SessionGuard {
@@ -253,16 +250,10 @@ impl SessionGuard {
         // 커서는 늘 영상에 그린다 — 뷰어 포인터는 주 화면 창의 것이다
         let candidates: Vec<_> = self.backend.view_capture_child_specs(display_id, rung, viewer_box, screen_codec != ScreenCodecCandidate::Absent).into_iter().map(|spec| capture_spec_with_video_cursor(spec, true)).collect();
         let candidates = screen_codec.place(candidates);
-        let openh264 = crate::h264_openh264::cisco_openh264_library_for_this_process().map(drop).map_err(|unusable| unusable.to_string());
-        let candidates = match view_encoder_candidates(candidates, openh264) {
-            Ok(candidates) => candidates,
-            Err(notice) => {
-                if let Some(notice) = notice {
-                    self.net.send_message(&AgentToNetMessage::Notice(notice));
-                }
-                return ended(&self.net, "no encoder candidate is left");
-            }
-        };
+        // 잡을 모니터가 없는 것은 그 창만의 일이다 — 세션 전체의 알림으로 올리지 않는다
+        if candidates.is_empty() {
+            return ended(&self.net, "no encoder candidate for that display");
+        }
         let slot = usize::from(view - 1);
         if self.view_captures[slot].is_none() {
             let Some(spawn) = &self.spawn_view_capture else { return ended(&self.net, "this agent does not run extra views") };
@@ -486,10 +477,16 @@ impl SessionGuard {
 
     fn start_capture(&mut self, display_id: u32, rung: u8, boost: bool, cursor: bool, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecCandidate) {
         match self.capture_request_for_session(display_id, rung, boost, cursor, viewer_box, screen_codec) {
-            Ok((request, openh264_left_out)) => {
+            Ok(request) => {
+                if screen_codec.lands_on_screen_codec(&request.candidates) {
+                    self.net.send_message(&AgentToNetMessage::Notice(RemoteHostNotice {
+                        kind: RemoteHostNoticeKind::EncoderFallback,
+                        detail: Some(crate::native_capture::NativeCaptureEncoder::ScreenCodec.name().to_string()),
+                    }));
+                }
                 let request_id = self.capture.start(request);
                 if let Some(session) = &mut self.active {
-                    session.capture = Some(SessionCapture { request_id, rung, boost, cursor, viewer_box, screen_codec, openh264_left_out });
+                    session.capture = Some(SessionCapture { request_id, rung, boost, cursor, viewer_box, screen_codec });
                     session.main_display_id = Some(display_id);
                 }
                 // 캡쳐 인자를 만들며 포인터 기준이 주 화면으로 갔다 — 보조 화면 창에서 입력 중이었으면 되돌린다
@@ -505,8 +502,8 @@ impl SessionGuard {
         }
     }
 
-    /// Ok = (요청, OpenH264 후보를 뺐는가). Err = 캡쳐를 띄우지 않는 이유(뷰어에 알릴 것이 있으면 Some).
-    fn capture_request_for_session(&mut self, display_id: u32, rung: u8, boost: bool, cursor: bool, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecCandidate) -> Result<(CaptureRequest, bool), Option<RemoteHostNotice>> {
+    /// Err = 캡쳐를 띄우지 않는 이유(뷰어에 알릴 것이 있으면 Some).
+    fn capture_request_for_session(&mut self, display_id: u32, rung: u8, boost: bool, cursor: bool, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecCandidate) -> Result<CaptureRequest, Option<RemoteHostNotice>> {
         if self.active.is_none() {
             // 세션 없이는 화면을 잡지 않는다.
             agent_log!("CaptureStart without a session was refused");
@@ -519,10 +516,12 @@ impl SessionGuard {
             .map(|spec| capture_spec_with_video_cursor(capture_spec_with_peak_boost(spec, rung, boost), cursor))
             .collect();
         let candidates = screen_codec.place(candidates);
-        // 라이브러리 파일은 목록을 만들 때마다 본다 — 메인 앱이 세션 도중에 받아도 다음 캡쳐부터 쓰인다.
-        let openh264 = crate::h264_openh264::cisco_openh264_library_for_this_process().map(drop).map_err(|unusable| unusable.to_string());
-        let (candidates, openh264_left_out) = encoder_candidates_for_this_host(candidates, openh264).map_err(Some)?;
-        Ok((CaptureRequest { program: self.capture_program.clone(), candidates }, openh264_left_out))
+        // ponytail: H.264 후보가 없는 호스트(Linux)에서 gsc 를 청하지 않은 캡쳐도 여기로 와 "디스플레이 없음"으로 보인다. gsc1 을 모르는
+        // 뷰어는 net 이 `Hello` 에서 거절한다(`host_can_serve_viewer`) — 남는 것은 세션 도중 화면 코덱을 버린 세션(`screen_codec_unavailable`)뿐이다.
+        if candidates.is_empty() {
+            return Err(Some(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None }));
+        }
+        Ok(CaptureRequest { program: self.capture_program.clone(), candidates })
     }
 
     fn send_notice(&self, kind: RemoteHostNoticeKind) {
@@ -645,13 +644,7 @@ impl SessionGuard {
 
     pub(crate) fn on_capture_gave_up(&mut self, request_id: u64) {
         let Some(session) = &mut self.active else { return };
-        let Some(capture) = session.capture.filter(|capture| capture.request_id == request_id) else { return };
-        // OpenH264 를 뺀 채 남은 후보(하드웨어 · 소프트웨어 MFT)까지 실패했다 — captureFailed 로 끝내면 뷰어는 "캡쳐 실패"만 안다. 캡쳐가 하나도 없는
-        // 경우(`encoder_candidates_for_this_host`)와 같이 세션을 두고 사유를 알린다(디스플레이가 없을 때와 같은 꼴).
-        if capture.openh264_left_out {
-            session.capture = None;
-            agent_log!("capture gave up without the OpenH264 candidate; telling the viewer the host needs the Cisco OpenH264 codec");
-            self.net.send_message(&AgentToNetMessage::Notice(openh264_missing_notice()));
+        if !session.capture.is_some_and(|capture| capture.request_id == request_id) {
             return;
         }
         self.end_session(SessionEndTrigger::CaptureGaveUp);
@@ -721,46 +714,11 @@ impl ScreenCodecCandidate {
         }
         candidates
     }
-}
 
-/// 뷰어에 "이 PC 에는 쓸 수 있는 H.264 인코더가 없다 — 호스트의 설정 › 원격에서 OpenH264 코덱을 받아야 한다"를 알린다. 새 알림 종류를
-/// 만들지 않고 "캡쳐 도구가 없다"(`captureToolMissing` — 옛 ffmpeg 시절의 것)에 인코더 이름을 싣는다: 옛 뷰어도 읽고(업데이트 안내로),
-/// 새 뷰어는 `detail` 로 코덱 안내를 고른다.
-fn openh264_missing_notice() -> RemoteHostNotice {
-    RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: Some(crate::native_capture::NativeCaptureEncoder::OpenH264.name().to_string()) }
-}
-
-/// OpenH264 를 쓸 수 없으면(`openh264` = 그 사유) 그 후보를 뺀다. Ok = (남은 후보, 코덱 안내를 띄울 수 있는가). Err = 띄울 후보가 없다 — 처음부터
-/// 없으면 디스플레이가 없는 것이고, OpenH264 를 빼서 없어졌으면 인코더가 없는 것이다. gsc 후보가 남았으면 안내하지 않는다(계약 §3) — 그 뷰어는
-/// OpenH264 없이 볼 수 있고, 다 실패했다면 코덱을 받아도 풀리지 않는 일이다.
-fn encoder_candidates_for_this_host(candidates: Vec<crate::capture_supervisor::CaptureChildSpec>, openh264: Result<(), String>) -> Result<(Vec<crate::capture_supervisor::CaptureChildSpec>, bool), RemoteHostNotice> {
-    if candidates.is_empty() {
-        return Err(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None });
-    }
-    let Err(unusable) = openh264 else { return Ok((candidates, false)) };
-    let openh264_name = crate::native_capture::NativeCaptureEncoder::OpenH264.name();
-    let before = candidates.len();
-    let candidates: Vec<_> = candidates.into_iter().filter(|spec| spec.encoder_name != openh264_name).collect();
-    let left_out = candidates.len() != before;
-    if left_out {
-        agent_log!("the OpenH264 encoder candidate was left out: {unusable}");
-    }
-    if candidates.is_empty() {
-        return Err(openh264_missing_notice());
-    }
-    let screen_codec_name = crate::native_capture::NativeCaptureEncoder::ScreenCodec.name();
-    let has_screen_codec = candidates.iter().any(|spec| spec.encoder_name == screen_codec_name);
-    Ok((candidates, left_out && !has_screen_codec))
-}
-
-/// 보조 화면의 후보 — gsc 후보가 있으면 OpenH264 가 없어도 뜬다(주 화면과 같은 규칙). Err(Some) = 주 창에도 알릴 사유다: 보조 화면을 H.264 로만
-/// 받는 뷰어(v0.29.0)에서는 주 화면이 gsc 로 잘 나와도 보조 화면은 OpenH264 가 없으면 못 뜨는데, `ViewEnded` 만으로는 보조 창이 엉뚱한
-/// 사유(모니터 구성 변경)를 보인다. 후보가 처음부터 없는 것(NoDisplay)은 그 모니터만의 일이라 세션 전체의 알림으로 올리지 않는다.
-fn view_encoder_candidates(candidates: Vec<crate::capture_supervisor::CaptureChildSpec>, openh264: Result<(), String>) -> Result<Vec<crate::capture_supervisor::CaptureChildSpec>, Option<RemoteHostNotice>> {
-    match encoder_candidates_for_this_host(candidates, openh264) {
-        Ok((candidates, _)) => Ok(candidates),
-        Err(notice) if notice.kind == RemoteHostNoticeKind::NoDisplay => Err(None),
-        Err(notice) => Err(Some(notice)),
+    /// [동영상 모드]인데 H.264 후보가 없어 gsc 가 첫 후보다(Linux). H.264 후보가 다 실패해 gsc 로 내려간 Windows 와 같은 `EncoderFallback`
+    /// 알림을 보낸다 — 화면 코덱을 포기하고 [동영상 모드]로 온 뷰어는 이것으로 갈 곳이 없다는 것을 안다(모르면 버릴 gsc 장만 받아 화면이 멎는다).
+    fn lands_on_screen_codec(self, candidates: &[crate::capture_supervisor::CaptureChildSpec]) -> bool {
+        self == Self::Last && candidates.first().is_some_and(|spec| spec.encoder_name == crate::native_capture::NativeCaptureEncoder::ScreenCodec.name())
     }
 }
 
@@ -1089,13 +1047,12 @@ mod tests {
     #[test]
     fn only_the_sessions_own_capture_request_can_end_it() {
         let input_log = TempFakeInputLog::new("capture-gave-up");
-        // 가짜 백엔드의 후보는 OpenH264 하나다 — 라이브러리가 있어야 목록에 남는다
-        crate::cisco_openh264_library_for_tests();
         // 없는 실행 파일이라 캡쳐는 뜨지 않지만 요청 번호는 세션에 남는다
         let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false });
+        // gsc 후보는 어느 OS 의 가짜 백엔드에도 있다(H.264 후보는 Windows 에만)
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false });
         guard.on_capture_gave_up(41);
         assert_eq!(markers(&input_log), ["sessionStart"]);
         guard.on_capture_gave_up(0);
@@ -1108,11 +1065,10 @@ mod tests {
         use crate::desktop_backend::DisplayChangeCapture::{Keep, Move, NoTarget, Restart};
         use gpv_remote_core::wire::RemoteDisplay;
         let input_log = TempFakeInputLog::new("display-change");
-        crate::cisco_openh264_library_for_tests();
         let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false, cursor: false, screen_codec: false, screen_codec_last: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false, cursor: false, screen_codec: true, screen_codec_last: false });
         let one_display = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
         let mut due = guard.desktop_probe_due_at().expect("a session schedules a probe");
         let mut probe_with = |guard: &mut SessionGuard, capture| {
@@ -1519,53 +1475,32 @@ mod encoder_candidate_tests {
         }
     }
 
-    fn names(result: Result<(Vec<CaptureChildSpec>, bool), RemoteHostNotice>) -> Result<(Vec<&'static str>, bool), RemoteHostNotice> {
-        result.map(|(specs, left_out)| (specs.iter().map(|spec| spec.encoder_name).collect(), left_out))
+    fn names(specs: Vec<CaptureChildSpec>) -> Vec<&'static str> {
+        specs.iter().map(|spec| spec.encoder_name).collect()
     }
 
-    #[test]
-    fn the_openh264_candidate_is_kept_only_while_the_library_is_usable() {
-        let missing = || Err("the library is not there".to_string());
-        // 쓸 수 있으면 그대로
-        assert_eq!(names(encoder_candidates_for_this_host(vec![spec("h264_mf"), spec("openh264")], Ok(()))), Ok((vec!["h264_mf", "openh264"], false)));
-        // Windows: 두 MFT 가 남고, 뺐다는 것을 기억한다(그것까지 실패하면 세션을 두고 사유를 알린다) — 소프트웨어 MFT 는 빼지 않는다
-        let windows = || vec![spec("h264_mf"), spec("openh264"), spec("h264_mf_sw")];
-        assert_eq!(names(encoder_candidates_for_this_host(windows(), missing())), Ok((vec!["h264_mf", "h264_mf_sw"], true)));
-        assert_eq!(names(encoder_candidates_for_this_host(windows(), Ok(()))), Ok((vec!["h264_mf", "openh264", "h264_mf_sw"], false)));
-        // 소프트웨어 MFT 하나만 남아도 안내는 띄우지 않는다
-        assert_eq!(names(encoder_candidates_for_this_host(vec![spec("openh264"), spec("h264_mf_sw")], missing())), Ok((vec!["h264_mf_sw"], true)));
-        // macOS: VideoToolbox 는 OS 에 들어 있어 빼지 않는다(로그인 창의 권한 있는 프로세스에서도)
-        assert_eq!(names(encoder_candidates_for_this_host(vec![spec("h264_videotoolbox"), spec("openh264")], missing())), Ok((vec!["h264_videotoolbox"], true)));
-        // Linux · 가짜: 후보가 사라진다 — 디스플레이가 없는 것이 아니라 인코더가 없는 것이다
-        assert_eq!(names(encoder_candidates_for_this_host(vec![spec("openh264")], missing())), Err(openh264_missing_notice()));
-        assert_eq!(openh264_missing_notice(), RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureToolMissing, detail: Some("openh264".into()) });
-        // gsc 후보가 있으면 OpenH264 가 없어도 코덱 안내를 띄우지 않는다(gsc 를 풀 수 있는 뷰어다)
-        assert_eq!(names(encoder_candidates_for_this_host(vec![spec("gsc"), spec("openh264")], missing())), Ok((vec!["gsc"], false)));
-        assert_eq!(names(encoder_candidates_for_this_host(vec![spec("gsc"), spec("h264_mf"), spec("openh264"), spec("h264_mf_sw")], missing())), Ok((vec!["gsc", "h264_mf", "h264_mf_sw"], false)));
-        // 처음부터 없으면 디스플레이가 없는 것이다(라이브러리와 상관없이)
-        for openh264 in [Ok(()), missing()] {
-            assert_eq!(names(encoder_candidates_for_this_host(Vec::new(), openh264)), Err(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None }));
-        }
-    }
-
-    /// [동영상 모드](`screen_codec_last`): gsc 는 H.264 후보들 뒤의 마지막 후보다 — H.264 를 쓸 수 있으면 그것이 먼저고, 못 쓰는 호스트에서도
-    /// gsc 가 남아 화면이 이어진다(코덱 안내로 화면을 잃지 않는다). 화면 코덱을 알리지 않은 뷰어(둘 다 false)에게는 예전 그대로 H.264 뿐이다.
+    /// [동영상 모드](`screen_codec_last`): gsc 는 H.264 후보들 뒤의 마지막 후보다 — H.264 를 쓸 수 있으면 그것이 먼저고, H.264 후보가 없는
+    /// 호스트(Linux)에서도 gsc 가 남아 화면이 이어진다. 화면 코덱을 알리지 않은 뷰어(둘 다 false)에게는 H.264 후보뿐이다.
     #[test]
     fn video_mode_keeps_the_screen_codec_as_the_last_candidate() {
-        let missing = || Err("the library is not there".to_string());
         assert_eq!(ScreenCodecCandidate::of_capture_start(false, true), ScreenCodecCandidate::Last);
         assert_eq!(ScreenCodecCandidate::of_capture_start(true, false), ScreenCodecCandidate::First);
         assert_eq!(ScreenCodecCandidate::of_capture_start(true, true), ScreenCodecCandidate::First);
         assert_eq!(ScreenCodecCandidate::of_capture_start(false, false), ScreenCodecCandidate::Absent);
 
-        // Windows 의 꼴: H.264 후보끼리의 순서(하드웨어 MFT → OpenH264 → 소프트웨어 MFT)는 그대로, gsc 만 맨 뒤로
-        let windows = || vec![spec("gsc"), spec("h264_mf"), spec("openh264"), spec("h264_mf_sw")];
-        let last = ScreenCodecCandidate::Last.place(windows());
-        assert_eq!(last.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["h264_mf", "openh264", "h264_mf_sw", "gsc"]);
-        assert_eq!(names(encoder_candidates_for_this_host(last, missing())), Ok((vec!["h264_mf", "h264_mf_sw", "gsc"], false)));
-        assert_eq!(names(encoder_candidates_for_this_host(ScreenCodecCandidate::First.place(windows()), Ok(()))), Ok((vec!["gsc", "h264_mf", "openh264", "h264_mf_sw"], false)));
+        // Windows 의 꼴: H.264 후보끼리의 순서(하드웨어 MFT → 소프트웨어 MFT)는 그대로, gsc 만 맨 뒤로
+        let windows = || vec![spec("gsc"), spec("h264_mf"), spec("h264_mf_sw")];
+        assert_eq!(names(ScreenCodecCandidate::Last.place(windows())), ["h264_mf", "h264_mf_sw", "gsc"]);
+        assert_eq!(names(ScreenCodecCandidate::First.place(windows())), ["gsc", "h264_mf", "h264_mf_sw"]);
+        // Linux 의 꼴: H.264 후보가 없어 gsc 하나다
+        assert_eq!(names(ScreenCodecCandidate::Last.place(vec![spec("gsc")])), ["gsc"]);
+        // 그때만 [동영상 모드]가 곧바로 gsc 라고 알린다 — H.264 후보가 있으면 내려가는 것은 감독 루프가 알린다
+        assert!(ScreenCodecCandidate::Last.lands_on_screen_codec(&ScreenCodecCandidate::Last.place(vec![spec("gsc")])));
+        assert!(!ScreenCodecCandidate::Last.lands_on_screen_codec(&ScreenCodecCandidate::Last.place(windows())));
+        assert!(!ScreenCodecCandidate::First.lands_on_screen_codec(&ScreenCodecCandidate::First.place(windows())));
+        assert!(!ScreenCodecCandidate::Last.lands_on_screen_codec(&[]));
 
-        // 가짜 백엔드(Linux 와 같은 꼴 — H.264 후보는 OpenH264 하나)가 실제로 내는 후보로: Cisco 가 없으면 gsc 하나가 남는다
+        // 가짜 백엔드가 실제로 내는 후보로(가짜는 그 OS 의 호스트를 본뜬다 — H.264 후보는 Windows 에만 있다)
         #[cfg(feature = "fake-agent")]
         {
             use crate::desktop_backend::FakeDesktop;
@@ -1573,31 +1508,16 @@ mod encoder_candidate_tests {
             let input_log = TempFakeInputLog::new("video-mode-last");
             let mut backend = DesktopBackend::Fake(FakeDesktop::open(&input_log.0).unwrap());
             let box_ = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
-            let main = |backend: &mut DesktopBackend, place: ScreenCodecCandidate| place.place(backend.capture_child_specs(0, 0, box_, place != ScreenCodecCandidate::Absent));
-            assert_eq!(names(encoder_candidates_for_this_host(main(&mut backend, ScreenCodecCandidate::Last), Ok(()))), Ok((vec!["openh264", "gsc"], false)));
-            assert_eq!(names(encoder_candidates_for_this_host(main(&mut backend, ScreenCodecCandidate::Last), missing())), Ok((vec!["gsc"], false)));
-            // 알리지 않은 뷰어: 예전 그대로 — Cisco 가 없으면 코덱 안내다
-            assert_eq!(names(encoder_candidates_for_this_host(main(&mut backend, ScreenCodecCandidate::Absent), missing())), Err(openh264_missing_notice()));
+            let main = |backend: &mut DesktopBackend, place: ScreenCodecCandidate| names(place.place(backend.capture_child_specs(0, 0, box_, place != ScreenCodecCandidate::Absent)));
+            #[cfg(windows)]
+            assert_eq!(main(&mut backend, ScreenCodecCandidate::Last), ["h264_mf_sw", "gsc"]);
+            #[cfg(not(windows))]
+            assert_eq!(main(&mut backend, ScreenCodecCandidate::Last), ["gsc"]);
             // 보조 화면도 같은 규칙
             let DesktopBackend::Fake(fake) = &mut backend else { unreachable!() };
             fake.display_count = 2;
-            let view = ScreenCodecCandidate::Last.place(backend.view_capture_child_specs(1, 0, box_, true));
-            let view_names = view_encoder_candidates(view, missing()).map(|specs| specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>());
-            assert_eq!(view_names, Ok(vec!["gsc"]));
+            let view = names(ScreenCodecCandidate::Last.place(backend.view_capture_child_specs(1, 0, box_, true)));
+            assert_eq!(view.last(), Some(&"gsc"));
         }
-    }
-
-    /// 보조 화면이 OpenH264 가 없어 못 뜨면 주 창에도 코덱 안내가 간다 — 주 화면이 gsc 로 나오는 세션에서는 그 밖에 알 길이 없다.
-    #[test]
-    fn an_extra_view_without_an_h264_encoder_tells_the_main_window_why() {
-        let missing = || Err("the library is not there".to_string());
-        let names = |result: Result<Vec<CaptureChildSpec>, Option<RemoteHostNotice>>| result.map(|specs| specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>());
-        assert_eq!(names(view_encoder_candidates(vec![spec("openh264")], missing())), Err(Some(openh264_missing_notice())));
-        assert_eq!(names(view_encoder_candidates(vec![spec("openh264")], Ok(()))), Ok(vec!["openh264"]));
-        assert_eq!(names(view_encoder_candidates(vec![spec("h264_mf"), spec("openh264")], missing())), Ok(vec!["h264_mf"]));
-        // 보조 화면도 gsc 로 받는 뷰어면 OpenH264 가 없어도 gsc 로 뜬다
-        assert_eq!(names(view_encoder_candidates(vec![spec("gsc"), spec("openh264")], missing())), Ok(vec!["gsc"]));
-        // 잡을 모니터가 없는 것은 그 창만의 일이다
-        assert_eq!(names(view_encoder_candidates(Vec::new(), missing())), Err(None));
     }
 }

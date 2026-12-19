@@ -21,6 +21,8 @@ use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, 
 use serde_json::json;
 
 const TEST_APP_VERSION: &str = "0.0.0-test";
+/// 가짜 호스트는 그 OS 의 실제 호스트를 본뜬다 — H.264 후보(소프트웨어 MFT)는 Windows 에만 있고, 그 밖에서는 화면 코덱(gsc)으로 청한다.
+const FAKE_HOST_HAS_H264: bool = cfg!(windows);
 /// 가짜 도우미에 이 환경 변수를 주면 그것이 띄우는 캡쳐 자식(이 바이너리의 `--capture`)이 "화면이 멈춰 아무것도 쓰지 않는
 /// 캡쳐 자식" 역을 한다 — 환경 변수는 도우미에서 캡쳐 자식으로 물려 내려간다.
 const SILENT_CAPTURE_CHILD_ENV: &str = "GPV_FAKE_AGENT_PROCESS_SILENT_CAPTURE";
@@ -39,8 +41,6 @@ fn main() {
         Some("--stand-in-net") => stand_in_net(Path::new(&args[1])),
         _ => {}
     }
-    // 시험 무늬 캡쳐 자식은 Cisco OpenH264 로 인코딩한다 — 이 프로세스가 둔 `GPV_OPENH264_LIB` 를 도우미 · 캡쳐 자식이 물려받는다
-    gpv_remote_agent::cisco_openh264_library_for_tests();
     the_token_check_mode_answers_with_its_exit_code_and_nothing_else();
     the_real_backend_lists_displays_without_capturing_or_locking();
     a_capture_child_without_a_first_frame_is_killed_at_the_deadline();
@@ -356,7 +356,7 @@ fn a_backlog_of_capture_restarts_does_not_delay_session_end() {
     let mut restarts_then_end = Vec::new();
     for _ in 0..2_000 {
         restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStop).unwrap());
-        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false }).unwrap());
+        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !FAKE_HOST_HAS_H264, screen_codec_last: false }).unwrap());
     }
     restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }).unwrap());
     let asked_at = Instant::now();
@@ -410,7 +410,7 @@ fn a_capture_child_without_a_first_frame_is_killed_at_the_deadline() {
 /// 가짜 도우미가 띄우는 캡쳐 자식이 무엇을 하는가.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptureChild {
-    /// 시험 무늬를 OpenH264 로 낸다(제품의 가짜 모드 그대로).
+    /// 시험 무늬를 낸다(제품의 가짜 모드 그대로 — Windows 는 소프트웨어 MFT 의 H.264, 그 밖은 gsc).
     TestPattern,
     /// 아무것도 쓰지 않고 `SILENT_CAPTURE_TOOL_LIFETIME` 동안 산다.
     Silent,
@@ -450,7 +450,7 @@ impl AgentUnderTest {
         }
         let mut agent = Self::spawn(&mut fake_agent);
         agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
-        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !FAKE_HOST_HAS_H264, screen_codec_last: false });
         agent
     }
 
@@ -507,22 +507,34 @@ impl AgentUnderTest {
         }
     }
 
-    /// 프레임 태그 `count` 개가 올 때까지 읽는다. 돌려주는 값은 (avcC, 첫 프레임부터 마지막 프레임까지 걸린 시간).
-    fn read_video_frames(&self, count: usize) -> (Vec<u8>, Duration) {
+    /// 프레임 태그 `count` 개가 올 때까지 읽는다. 돌려주는 값은 (코덱, 첫 프레임부터 마지막 프레임까지 걸린 시간). gsc 실행은 청한 만큼만
+    /// 오므로 장을 받을 때마다 뷰어처럼 다음 장을 청한다.
+    fn read_video_frames(&mut self, count: usize) -> (String, Duration) {
+        use gpv_remote_core::wire::SCREEN_FRAMES_IN_FLIGHT_MAX;
         let mut parser = FlvVideoParser::new();
-        let mut avcc = None;
+        let mut codec = None;
         let mut frame_arrivals = Vec::new();
         while frame_arrivals.len() < count {
             if let AgentOutput::Video(flv_chunk) = self.next_output() {
                 parser.feed(&flv_chunk);
                 while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
                     match item {
-                        FlvVideoItem::AvcConfig(config) => avcc = Some(config),
-                        FlvVideoItem::ScreenConfig(_) => panic!("the fake capture sent a screen codec header nobody asked for"),
+                        FlvVideoItem::AvcConfig(config) => {
+                            assert!(FAKE_HOST_HAS_H264, "the fake capture sent H.264 on a host without an H.264 candidate");
+                            codec = Some(gpv_remote_core::avc::avc_codec_string(&config).unwrap());
+                        }
+                        FlvVideoItem::ScreenConfig(_) => {
+                            assert!(!FAKE_HOST_HAS_H264, "the fake capture sent a screen codec header nobody asked for");
+                            codec = Some(gpv_screen_codec::SCREEN_CODEC_NAME.to_string());
+                        }
                         FlvVideoItem::Frame { keyframe, .. } => {
-                            assert!(avcc.is_some(), "a frame came before the avcC");
+                            assert!(codec.is_some(), "a frame came before the stream head");
                             assert!(keyframe || !frame_arrivals.is_empty(), "the first frame is not a keyframe");
                             frame_arrivals.push(Instant::now());
+                            if !FAKE_HOST_HAS_H264 {
+                                let drawn = frame_arrivals.len() as u32;
+                                self.send(&NetToAgentMessage::ScreenRequest { view: 0, drawn, up_to: drawn + SCREEN_FRAMES_IN_FLIGHT_MAX, viewer_ms: 0 });
+                            }
                         }
                         // 시험 무늬는 첫 프레임 앞에 커서 모양을 한 번 끼운다
                         FlvVideoItem::CursorShape(_) => assert!(frame_arrivals.is_empty(), "a cursor shape came after the first frame"),
@@ -530,7 +542,7 @@ impl AgentUnderTest {
                 }
             }
         }
-        (avcc.unwrap(), frame_arrivals[count - 1] - frame_arrivals[0])
+        (codec.unwrap(), frame_arrivals[count - 1] - frame_arrivals[0])
     }
 
     fn exit_code(&mut self) -> i32 {
@@ -676,11 +688,10 @@ fn closing_the_link_stops_capture_then_ends_the_session() {
     assert!(matches!(agent.next_output(), AgentOutput::Message(AgentToNetMessage::Displays { displays, .. }) if displays == expected_displays));
     let capture_child = WatchedProcess::open(agent.capture_child_pid());
 
-    let (avcc, thirty_frames_took) = agent.read_video_frames(31);
-    let codec = gpv_remote_core::avc::avc_codec_string(&avcc).unwrap();
+    let (codec, thirty_frames_took) = agent.read_video_frames(31);
     println!("  link-closed: codec {codec}, 30 frame intervals in {thirty_frames_took:?}");
-    // 30fps 로 흐른다 — 인코더가 낼 수 있는 만큼 쏟아내는 것이 아니다
-    assert!(thirty_frames_took >= Duration::from_millis(700), "{thirty_frames_took:?}");
+    // 후보의 fps(H.264 30 · gsc 60)로 흐른다 — 인코더가 낼 수 있는 만큼 쏟아내는 것이 아니다
+    assert!(thirty_frames_took >= Duration::from_millis(if FAKE_HOST_HAS_H264 { 700 } else { 400 }), "{thirty_frames_took:?}");
 
     agent.send(&control_left_down());
     wait_for_input_log_lines(&input_log.0, 2);
@@ -694,8 +705,9 @@ fn closing_the_link_stops_capture_then_ends_the_session() {
             AgentOutput::Version(_) => panic!("a second version frame"),
         }
     }
+    // gsc 자식은 장 요청 파이프가 닫히면 스스로 끝으로 가므로 거두기 전에 끝났을 수도 있다(0)
     assert!(
-        matches!(closing_messages[..], [AgentToNetMessage::CaptureExited { code: None }, AgentToNetMessage::SessionEnded { locked: true, reason: gpv_remote_core::wire::RemoteSessionEndReason::ConnectionLost }]),
+        matches!(closing_messages[..], [AgentToNetMessage::CaptureExited { code: None | Some(0) }, AgentToNetMessage::SessionEnded { locked: true, reason: gpv_remote_core::wire::RemoteSessionEndReason::ConnectionLost }]),
         "{closing_messages:?}"
     );
     assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);

@@ -212,6 +212,8 @@ pub enum RemoteAuditEvent {
     PeerRemoved { name: String, viewer_id: String },
     /// 미등록 키의 접속 — 잡음으로 기록을 밀어내지 못하게 건수로 뭉친다(§5.7).
     UnknownKeyRefused { count: u32 },
+    /// 등록된 기기인데 이 호스트가 보낼 화면 형식이 없어 `Hello` 에서 거절했다 — 자체 화면 코덱을 모르는 옛 뷰어가 H.264 인코더 없는 호스트에 왔다.
+    PeerOutdatedRefused { name: String, viewer_id: String },
     SessionStarted {
         name: String,
         viewer_id: String,
@@ -493,6 +495,10 @@ mod tests {
             (
                 RemoteAuditEvent::SessionDowngraded { name: "desk".into(), viewer_id: "gpv-rv1:AA".into() },
                 r#"{"atMs":5,"kind":"sessionDowngraded","name":"desk","viewerId":"gpv-rv1:AA"}"#,
+            ),
+            (
+                RemoteAuditEvent::PeerOutdatedRefused { name: "desk".into(), viewer_id: "gpv-rv1:AA".into() },
+                r#"{"atMs":5,"kind":"peerOutdatedRefused","name":"desk","viewerId":"gpv-rv1:AA"}"#,
             ),
             (
                 RemoteAuditEvent::DisplayModeChanged {

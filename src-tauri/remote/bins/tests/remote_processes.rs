@@ -29,8 +29,8 @@ use gpv_remote_core::local_frame::{
 };
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    decode_video_frame_meta, RemoteDisplay, RemoteDisplayMode, RemoteInputEvent, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT,
-    VIEWER_MAX_WIDTH_DEFAULT,
+    decode_video_frame_meta, RemoteDisplay, RemoteDisplayMode, RemoteInputEvent, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, SCREEN_FRAMES_IN_FLIGHT_MAX,
+    VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
 };
 use serde_json::json;
 
@@ -46,6 +46,8 @@ const PEER_NAME: &str = "process-test";
 const CAPTURE_CHILD_PID_LOG: &str = "capture child spawned pid=";
 /// GUI 가 싣는 값(`VIEWER_MAX_WIDTH_DEFAULT` × `VIEWER_MAX_HEIGHT_DEFAULT`).
 const VIEWER_BOX_DEFAULT: (u32, u32) = (VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT);
+/// 가짜 도우미는 그 OS 의 실제 호스트를 본뜬다 — H.264 후보(소프트웨어 MFT)는 Windows 에만 있고, 그 밖에서는 뷰어가 화면 코덱(gsc)으로 청한다.
+const FAKE_HOST_HAS_H264: bool = cfg!(windows);
 
 /// 시나리오마다 릴레이 · net 둘 · 도우미 · 캡쳐 자식이 뜬다. 겹쳐 돌리면 느린 회차에서 기한 단언이 서로를 깨뜨린다.
 static ONE_SCENARIO_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -269,8 +271,6 @@ struct HostNetLaunch<'a> {
 
 impl HostNetUnderTest {
     fn start(launch: &HostNetLaunch) -> Self {
-        // 가짜 도우미의 시험 무늬도 Cisco OpenH264 로 인코딩한다 — 이 프로세스가 둔 `GPV_OPENH264_LIB` 를 net → 도우미 → 캡쳐 자식이 물려받는다
-        gpv_remote_agent::cisco_openh264_library_for_tests();
         let mut args = os_args(&[&"--host", &"--state-dir", &launch.state_dir, &"--agent-exe", &REMOTE_AGENT_EXE]);
         if let Some(log) = launch.fake_agent_log {
             args.extend(os_args(&[&"--dev-local-relay", &"--dev-fake-agent-log", &log]));
@@ -384,7 +384,7 @@ impl ViewerNetUnderTest {
     /// `max_size` = `Start` 의 `maxWidth`/`maxHeight` — 뷰어 net 이 `Hello` 에 싣고, 그것을 넘는 스트림에서 끊는다.
     fn connect_declaring(key_file: &Path, host_address: &str, want: RemotePermission, (max_width, max_height): (u32, u32)) -> Self {
         let mut viewer = Self { net: RemoteNetUnderTest::start("viewer", os_args(&[&"--viewer", &"--key-file", &key_file, &"--dev-insecure-relay"])) };
-        viewer.send(&GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width, max_height, viewer_key: None, handover: false, hide_video_cursor: false, screen_codec: false, video_mode: false });
+        viewer.send(&GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width, max_height, viewer_key: None, handover: false, hide_video_cursor: false, screen_codec: !FAKE_HOST_HAS_H264, video_mode: false });
         viewer
     }
 
@@ -425,8 +425,9 @@ impl ViewerNetUnderTest {
         }
     }
 
-    /// `after_run` 보다 뒤의 실행이 시작될 때까지 읽고, 그 머리와 이어지는 프레임 `frames` 장을 확인한다.
-    fn video_run_after(&self, after_run: u32, frames: usize) -> RemoteVideoStreamHeader {
+    /// `after_run` 보다 뒤의 실행이 시작될 때까지 읽고, 그 머리와 이어지는 프레임 `frames` 장을 확인한다. 화면 코덱 실행은 청한 만큼만 오므로
+    /// 장을 받을 때마다 GUI 처럼 다음 장을 청한다.
+    fn video_run_after(&mut self, after_run: u32, frames: usize) -> RemoteVideoStreamHeader {
         let header = loop {
             match self.next("a video stream header") {
                 ViewerOutput::Message(ViewerNetToGuiMessage::VideoHeader(header)) if header.run_id > after_run => break header,
@@ -439,6 +440,10 @@ impl ViewerNetUnderTest {
                     // 새 실행의 첫 프레임이 키프레임이 아니면 디코더가 풀 수 없다
                     assert!(keyframe || index > 0, "run {} did not start with a keyframe", header.run_id);
                     assert!(avcc_frame_len > 0);
+                    if header.screen.is_some() {
+                        let drawn = index as u32 + 1;
+                        self.send(&GuiToViewerNetMessage::ScreenRequest { view: 0, run_id: header.run_id, drawn, up_to: drawn + SCREEN_FRAMES_IN_FLIGHT_MAX, viewer_ms: 0 });
+                    }
                 }
                 ViewerOutput::Message(ViewerNetToGuiMessage::VideoHeader(next)) => panic!("run {} ended after {index} frames (run {} began)", header.run_id, next.run_id),
                 ViewerOutput::Message(_) => {}
@@ -532,7 +537,7 @@ impl LiveRemoteSession {
         host.add_peer(&viewer_id);
 
         let connecting_since = Instant::now();
-        let viewer = ViewerNetUnderTest::connect_declaring(&viewer_key, &host_address, RemotePermission::Control, viewer_box);
+        let mut viewer = ViewerNetUnderTest::connect_declaring(&viewer_key, &host_address, RemotePermission::Control, viewer_box);
         assert_eq!(viewer.next_state("its first state"), RemoteViewerLinkState::Connecting);
         assert_eq!(viewer.next_state("the approval wait"), RemoteViewerLinkState::AwaitingApproval);
         let session = host.approve(&viewer_id, decision);
@@ -550,9 +555,12 @@ impl LiveRemoteSession {
         let agent = WatchedProcess::open(agent_pid_in_host_pid_file(&state_dir, host.net.process.id()));
         let capture_children = vec![WatchedProcess::open(host.net.logged_number_after(CAPTURE_CHILD_PID_LOG))];
         let first_run = viewer.video_run_after(0, 5);
-        // 뷰어 net 은 머리의 크기를 avcC 의 SPS 에서 읽은 값으로 바꿔 넘긴다 — 같은 avcC 를 core 파서로 다시 읽어 맞춰 본다
-        let picture = avc_stream_shape(&first_run.avcc_bytes().unwrap()).unwrap().picture;
-        assert_eq!((picture.width, picture.height), expected_picture);
+        assert_eq!(first_run.screen.is_none(), FAKE_HOST_HAS_H264, "{first_run:?}");
+        if first_run.screen.is_none() {
+            // 뷰어 net 은 머리의 크기를 avcC 의 SPS 에서 읽은 값으로 바꿔 넘긴다 — 같은 avcC 를 core 파서로 다시 읽어 맞춰 본다
+            let picture = avc_stream_shape(&first_run.avcc_bytes().unwrap()).unwrap().picture;
+            assert_eq!((picture.width, picture.height), expected_picture);
+        }
         assert_eq!((first_run.width, first_run.height, first_run.display_id), (expected_picture.0, expected_picture.1, 0));
         Self { viewer, host, agent, capture_children, first_run, fake_agent_log, scratch }
     }

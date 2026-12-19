@@ -601,13 +601,6 @@ async function main() {
     }
   }
 
-  // 가짜 도우미의 시험 무늬도 Cisco OpenH264 로 인코딩한다 — 받아 둔 시험용 사본을 앱 → net → 도우미에 물려준다(remote_host_link.rs).
-  // 없으면 74 의 영상 단언이 "인코더 없음"으로 빨개진다. 받기: cargo test --manifest-path src-tauri/Cargo.toml --lib cisco_openh264_fetch_for_development -- --ignored
-  const openh264Dir = join(REPO, "src-tauri", "target", "gpv-openh264");
-  const openh264File = existsSync(openh264Dir) ? readdirSync(openh264Dir).find((name) => !name.endsWith(".part")) : undefined;
-  const openh264Env = openh264File ? { GPV_OPENH264_LIB: join(openh264Dir, openh264File) } : {};
-  if (!openh264File) console.warn(`경고: ${openh264Dir} 에 Cisco OpenH264 시험용 사본이 없습니다 — 원격 영상 단언(74)이 실패합니다`);
-
   // ── 샤드별 앱 인스턴스 ──
   const inst = [];
   for (const i of INSTANCES) {
@@ -629,7 +622,6 @@ async function main() {
         GPV_REMOTE_E2E: "1",
         // 가짜 모니터 둘 — 74 가 둘째 모니터를 보조 화면 창(모니터 고르기 [새 창])으로 연다. 도우미가 물려받는다.
         GPV_REMOTE_FAKE_DISPLAY_COUNT: "2",
-        ...openh264Env,
       },
       `app${i}`,
     );

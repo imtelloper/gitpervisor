@@ -37,7 +37,7 @@ use crate::host_logon_mode::{host_logon_state_from_bootstrap, logon_service_agen
 use crate::host_logon_screen_limits::{logon_screen_session_overdue, LogonScreenSessionLimiter};
 use gpv_remote_core::host_config_file::HostConfigFile;
 use crate::host_peers::{HostStateDir, HOST_AUDIT_FILE_NAME, HOST_CONFIG_FILE_NAME, HOST_KEY_FILE_NAME, HOST_PID_FILE_NAME};
-use crate::host_session::{serve_host_connection, HostConnCommand, HostConnectionContext, HostEvent, HostSessionStateFiles, LAST_MESSAGE_FLUSH_TIMEOUT_MS};
+use crate::host_session::{host_can_serve_viewer, serve_host_connection, HostConnCommand, HostConnectionContext, HostEvent, HostSessionStateFiles, HOST_HAS_H264, LAST_MESSAGE_FLUSH_TIMEOUT_MS};
 use crate::net_endpoint::{bind_remote_endpoint, close_remote_endpoint, load_or_create_secret_key_file, relay_map_from_urls, secret_key_from_text, RelayCertificateTrust};
 use crate::remote_frame_io::LocalLinkOpenError;
 use crate::{REMOTE_NET_EXIT_FAILURE, REMOTE_NET_EXIT_OK, REMOTE_NET_EXIT_VERSION_MISMATCH};
@@ -71,6 +71,9 @@ pub struct HostNetOptions {
     /// 실제 휴지통 대신 쓰는 것(통합 테스트) — 테스트가 이 PC 의 휴지통에 파일을 넣지 않게.
     #[cfg(feature = "local-test-relay")]
     pub file_trash_override: Option<HostFileTrash>,
+    /// 이 PC 에 H.264 인코더가 있다고 칠지(통합 테스트) — None 이면 OS 로 정한다(`HOST_HAS_H264`). 가짜 도우미는 어느 OS 에서나 H.264 를 낸다.
+    #[cfg(feature = "local-test-relay")]
+    pub host_has_h264_override: Option<bool>,
 }
 
 /// `--host --logon-mode`(remote-logon-screen §4.1). 상태 폴더 · 도우미 실행 파일이 없다 — 상태는 stdin 의 시작 프레임으로, 도우미는
@@ -86,6 +89,8 @@ struct HostRuntimeSetup {
     app_version: String,
     agent_launcher: HostAgentLauncher,
     display_restorer: HostDisplayRestorer,
+    /// 자체 화면 코덱을 모르는 뷰어도 섬길 수 있다(`host_can_serve_viewer`).
+    host_has_h264: bool,
     #[cfg(feature = "local-test-relay")]
     relay_override: Option<HostRelayOverride>,
     #[cfg(feature = "local-test-relay")]
@@ -204,11 +209,18 @@ impl HostRuntime {
             relay_override,
             #[cfg(feature = "local-test-relay")]
             file_trash_override,
+            #[cfg(feature = "local-test-relay")]
+            host_has_h264_override,
         } = options;
+        #[cfg(feature = "local-test-relay")]
+        let host_has_h264 = host_has_h264_override.unwrap_or(HOST_HAS_H264);
+        #[cfg(not(feature = "local-test-relay"))]
+        let host_has_h264 = HOST_HAS_H264;
         let setup = HostRuntimeSetup {
             app_version,
             agent_launcher,
             display_restorer,
+            host_has_h264,
             #[cfg(feature = "local-test-relay")]
             relay_override,
             #[cfg(feature = "local-test-relay")]
@@ -533,12 +545,20 @@ impl HostRuntime {
             // 엔드포인트를 닫으며 중단시킨 연결 태스크가 그 직전에 넣어 둔 Hello. 답을 받을 쪽이 없는 연결에 승인 요청을 만들면
             // ConnectionFinished 가 영영 오지 않아, 그 요청(허용을 누르면 세션)이 남는다
             HostEvent::Hello { commands, .. } if commands.is_closed() => {}
-            HostEvent::Hello { conn_serial, viewer, want, want_files, commands } => match self.policy.on_hello(conn_serial, &viewer, want, now_ms) {
+            HostEvent::Hello { conn_serial, viewer, want, want_files, screen_codec, commands } => match self.policy.on_hello(conn_serial, &viewer, want, host_can_serve_viewer(screen_codec, self.setup.host_has_h264), now_ms) {
                 HostHelloOutcome::NotPaired => {
                     self.audit.count_unknown_key_refusal(now_ms);
                     let _connection_gone = commands.send(HostConnCommand::CloseSilently);
                 }
                 HostHelloOutcome::Denied(reason) => {
+                    // 무인 PC 라 토스트는 띄우지 않는다 — 접속 기록에만 남긴다(앞에 사람이 있다면 거절당한 뷰어 쪽이다)
+                    if reason == RemoteDeniedReason::PeerOutdated {
+                        if let Some(index) = self.policy.config().peer_index_of_key(&viewer) {
+                            let peer = &self.policy.config().peers[index].peer;
+                            let event = RemoteAuditEvent::PeerOutdatedRefused { name: peer.name.clone(), viewer_id: peer.viewer_id.clone() };
+                            self.record_audit(now_ms, event);
+                        }
+                    }
                     let _connection_gone = commands.send(HostConnCommand::Deny(reason));
                 }
                 HostHelloOutcome::AskGui(request) => {
@@ -950,6 +970,7 @@ where
         agent_launcher: logon_service_agent_launcher(sender.clone(), agent_pipes.clone()),
         // 부르지 않는다 — 로그온 화면 세션에는 복구 파일이 없고(`HostConnectionContext.state_files`) 해상도 바꾸기도 받지 않는다
         display_restorer: Arc::new(|path: &Path| Err(io::Error::other(format!("logon mode restores no display modes ({})", path.display())))),
+        host_has_h264: HOST_HAS_H264,
         #[cfg(feature = "local-test-relay")]
         relay_override: options.relay_override,
         #[cfg(feature = "local-test-relay")]
@@ -987,6 +1008,8 @@ mod tests {
             relay_override: None,
             #[cfg(feature = "local-test-relay")]
             file_trash_override: None,
+            #[cfg(feature = "local-test-relay")]
+            host_has_h264_override: None,
         };
         (HostRuntime::start(options, gui_link.unwrap().sender), dir, (gui_to_net, net_to_gui))
     }
@@ -997,13 +1020,13 @@ mod tests {
         // 엔드포인트를 닫으며 중단시킨 연결 태스크가 그 직전에 큐에 넣은 Hello — 답을 받을 쪽이 이미 없다
         let (commands, receiver) = mpsc::unbounded_channel();
         drop(receiver);
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 1, viewer: DESK, want: RemotePermission::View, want_files: false, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 1, viewer: DESK, want: RemotePermission::View, want_files: false, screen_codec: true, commands });
         assert!(runtime.policy.pending_approval().is_none(), "사라진 연결이 승인 요청을 남겼다");
         assert!(runtime.live_commands.is_empty());
 
         // 살아 있는 연결의 Hello 는 그대로 승인 요청이 된다
         let (commands, _alive) = mpsc::unbounded_channel();
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 2, viewer: DESK, want: RemotePermission::View, want_files: false, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 2, viewer: DESK, want: RemotePermission::View, want_files: false, screen_codec: true, commands });
         assert!(runtime.policy.pending_approval().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1014,7 +1037,7 @@ mod tests {
         let turn_on = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: true, logon_access: None };
         runtime.apply_config_request(&turn_on, epoch_ms_now()).await.unwrap();
         let (commands, mut receiver) = mpsc::unbounded_channel();
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 3, viewer: DESK, want: RemotePermission::Control, want_files: true, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 3, viewer: DESK, want: RemotePermission::Control, want_files: true, screen_codec: true, commands });
         assert!(runtime.policy.pending_approval().is_none());
         match receiver.try_recv() {
             // 연결 태스크가 HelloAck.auto_approved 로 뷰어에 알린다(자동 재접속의 근거)
@@ -1031,7 +1054,7 @@ mod tests {
         let turn_off = HostControlRequest::PeerUpdate { viewer_id: encode_viewer_id(&DESK), name: "desk".into(), allow_control: true, auto_approve: false, logon_access: None };
         runtime.apply_config_request(&turn_off, epoch_ms_now()).await.unwrap();
         let (commands, mut receiver) = mpsc::unbounded_channel();
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 4, viewer: DESK, want: RemotePermission::Control, want_files: true, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 4, viewer: DESK, want: RemotePermission::Control, want_files: true, screen_codec: true, commands });
         let request_id = runtime.policy.pending_approval().expect("바로 접속을 끄면 승인 요청이 떠야 한다").request_id.clone();
         let decide = HostControlRequest::SessionDecide { request_id, decision: RemoteApprovalDecision::Control, remember: false };
         runtime.answer_gui_request(decide).await.unwrap();
@@ -1047,7 +1070,7 @@ mod tests {
         let task = runtime.connections.spawn(std::future::pending());
         runtime.open_connections.insert(task.id(), (DESK, 7));
         let (commands, _alive) = mpsc::unbounded_channel();
-        runtime.on_host_event(HostEvent::Hello { conn_serial: 7, viewer: DESK, want: RemotePermission::View, want_files: false, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial: 7, viewer: DESK, want: RemotePermission::View, want_files: false, screen_codec: true, commands });
         assert!(runtime.policy.pending_approval().is_some());
         task.abort();
         let joined = runtime.connections.join_next_with_id().await.expect("the aborted task is still in the set");
@@ -1070,6 +1093,7 @@ mod tests {
             app_version: "test".into(),
             agent_launcher: Arc::new(|| Box::pin(std::future::ready(Err(std::io::Error::other("no agent in this test"))))),
             display_restorer: Arc::new(|_| Err(std::io::Error::other("no agent in this test"))),
+            host_has_h264: HOST_HAS_H264,
             #[cfg(feature = "local-test-relay")]
             relay_override: None,
             #[cfg(feature = "local-test-relay")]
@@ -1082,7 +1106,7 @@ mod tests {
     /// Hello 하나를 넣고 연결 태스크가 받은 첫 명령을 돌려준다.
     fn logon_hello(runtime: &mut HostRuntime, conn_serial: u64) -> (Option<HostConnCommand>, mpsc::UnboundedReceiver<HostConnCommand>) {
         let (commands, mut receiver) = mpsc::unbounded_channel();
-        runtime.on_host_event(HostEvent::Hello { conn_serial, viewer: DESK, want: RemotePermission::Control, want_files: true, commands });
+        runtime.on_host_event(HostEvent::Hello { conn_serial, viewer: DESK, want: RemotePermission::Control, want_files: true, screen_codec: true, commands });
         (receiver.try_recv().ok(), receiver)
     }
 

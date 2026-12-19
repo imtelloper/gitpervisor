@@ -26,17 +26,8 @@ pub fn set_settings(
     settings: Settings,
 ) -> Result<(), IpcError> {
     runner::set_git_override(settings.git_path.as_ref().map(PathBuf::from));
-    let openh264_changed = {
-        let mut current = state.settings.write().unwrap_or_else(|e| e.into_inner());
-        let changed = current.remote_cisco_openh264 != settings.remote_cisco_openh264;
-        *current = settings.clone();
-        changed
-    };
+    *state.settings.write().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     state::save_settings(&app, &settings)?;
-    // 끄면 받아 둔 Cisco OpenH264 를 지우고, 켜면(받기가 켜져 있을 때) 뒤에서 받는다
-    if openh264_changed {
-        crate::remote_openh264_codec::sync_cisco_openh264_in_background(&app);
-    }
     crate::mcp::apply(&app, &settings);
     // 아래 이벤트를 받은 창들이 `ui_language_resolved`를 다시 묻는다 — 그 전에 걸어 둬야 새 값을 받는다.
     let before = crate::i18n::lang();

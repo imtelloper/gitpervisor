@@ -34,7 +34,6 @@ mod proc_icons;
 mod process_priority;
 // 원격 데스크톱 — 호스트 net 을 자식으로 띄우고 stdio 프레임으로 말한다(DOCS/remote-desktop-design.md §3.2).
 mod remote_host_link;
-mod remote_openh264_codec;
 // 원격 접속 긴급 끊기 전역 단축키(§5.4) — 릴리스 빌드에만 등록한다.
 mod remote_host_panic_stop;
 // macOS: 받기를 켤 때 앱이 직접 화면 기록 · 손쉬운 사용 허용 창을 띄운다(도우미가 청하면 OS 가 띄우지 않는다).
@@ -1128,6 +1127,23 @@ const FLOAT_LABEL_PREFIX: &str = "float-";
 /// PTY paneId로 보고 세션을 죽인다(open_doc_window 주석).
 const DOC_LABEL_PREFIX: &str = "doc-";
 
+/// v0.29 까지 원격 받기가 Cisco 서버에서 받아 두던 OpenH264 폴더(`<앱 로컬 데이터>/openh264/`)를 지운다 — 원격은 이제 그것을 쓰지 않는다.
+/// 매 시작마다 부른다(없으면 아무것도 안 한다 · 지우지 못하면 다음 시작에 다시 한다). 다음 판에서 이 함수와 호출을 지워도 된다.
+fn remove_leftover_cisco_openh264_dir(app: &tauri::AppHandle) {
+    let dir = match app.path().app_local_data_dir() {
+        Ok(base) => base.join("openh264"),
+        Err(e) => {
+            log::warn!("[remote] could not resolve the app local data folder to remove the old OpenH264 folder: {e}");
+            return;
+        }
+    };
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => log::info!("[remote] removed the old Cisco OpenH264 folder {}", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("[remote] could not remove the old Cisco OpenH264 folder {}: {e}", dir.display()),
+    }
+}
+
 /// UI 언어가 바뀌면 떠 있는 보조 창의 제목을 새 언어로 다시 쓴다 — 제목은 창을 만들 때 한 번만 받는다
 /// (DOCS/i18n-design.md §4.4). 문서 창(`doc-`)의 제목은 프론트가 준 파일 이름이라 언어와 무관하다.
 pub(crate) fn retitle_aux_windows(app: &tauri::AppHandle) {
@@ -1626,8 +1642,7 @@ pub fn run() {
             // 승인 요청의 OS 알림은 net 을 띄우기 전에 걸어 둔다 — 뜨자마자 온 요청도 놓치지 않게(§5.4).
             commands::notify_remote_host_approval_requests(app.handle());
             remote_host_link::start_if_enabled(app.handle());
-            // 받기가 켜져 있으면 Cisco OpenH264 를 뒤에서 받아 두고, 설정에서 껐으면 남은 것을 지운다(remote_openh264_codec.rs).
-            remote_openh264_codec::sync_cisco_openh264_in_background(app.handle());
+            remove_leftover_cisco_openh264_dir(app.handle());
             // 재시작 때 이어서 열 Claude 세션 — 지난 기록을 읽고 20초 주기 스냅샷을 시작한다(태스크 78).
             claude_resume::start(app.handle());
             // LSP 유휴 서버 리퍼 — 10분 방치된 언어 서버 종료(태스크 17 §3.4).
@@ -2046,8 +2061,6 @@ pub fn run() {
             commands::remote_host_status,
             commands::remote_host_config_get,
             commands::remote_host_config_set,
-            commands::remote_openh264_status,
-            commands::remote_openh264_fetch,
             commands::remote_host_address,
             commands::remote_host_peers,
             commands::remote_host_peer_add,
@@ -2584,35 +2597,29 @@ mod tests {
         assert!(offending.is_empty(), "도우미 크레이트가 네트워크 크레이트에 의존한다:\n{}", offending.join("\n"));
     }
 
-    /// H.264 특허: Cisco 가 사용료를 대신 내는 것은 Cisco 가 배포한 OpenH264 바이너리뿐이다(CLAUDE.md 「라이선스」). 소스로 빌드해
-    /// 실으면 그 몫이 우리에게 온다 — 도우미는 `libloading` 으로 받은 바이너리만 로드한다(remote_openh264_codec.rs).
+    /// H.264 특허: 원격은 OpenH264 를 싣지도 받지도 않는다(CLAUDE.md 「라이선스」 — 코덱을 소스에서 빌드해 배포하면 사용료가 우리에게
+    /// 온다). 도우미 Cargo.toml 에 openh264 줄이 다시 생기거나 잠금 파일에 openh264 · openh264-sys2 · nasm-rs(어셈블러 빌드 도구)가 나타나면
+    /// 빨갛다 — 어느 크레이트가 끌어왔든 잠금 파일에는 남는다.
     #[test]
     fn remote_agent_openh264_is_never_built_from_source() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let openh264_lines = |manifest_text: &str| -> Vec<String> {
             manifest_text.lines().map(str::trim).filter(|line| !line.starts_with('#') && line.starts_with("openh264")).map(str::to_string).collect()
         };
-        let built_from_source = |line: &str| !line.contains("default-features = false") || line.contains("\"source\"") || !line.contains("\"libloading\"");
+        let locked_packages = |lock_text: &str| -> Vec<String> {
+            ["openh264", "openh264-sys2", "nasm-rs"].into_iter().filter(|name| lock_text.lines().any(|line| line.trim() == format!("name = \"{name}\""))).map(str::to_string).collect()
+        };
         // 판정 자체가 고장 나 있으면 아래 단언이 무엇이든 통과시킨다 — 걸려야 할 것이 걸리는지 먼저 본다.
-        assert_eq!(openh264_lines("# openh264 = \"0.9\"\nopenh264 = \"0.9\"\nserde = \"1\"\n"), ["openh264 = \"0.9\""]);
-        assert!(built_from_source("openh264 = \"0.9\""));
-        assert!(built_from_source("openh264 = { version = \"0.9\", default-features = false, features = [\"source\", \"libloading\"] }"));
-        assert!(!built_from_source("openh264 = { version = \"0.9\", default-features = false, features = [\"libloading\"] }"));
+        assert_eq!(openh264_lines("# openh264 = \"0.9\"\nopenh264 = { version = \"0.9\", default-features = false }\nserde = \"1\"\n"), ["openh264 = { version = \"0.9\", default-features = false }"]);
+        assert_eq!(locked_packages("[[package]]\nname = \"openh264-sys2\"\n[[package]]\nname = \"nasm-rs\"\n[[package]]\nname = \"openh264-extra\"\n"), ["openh264-sys2", "nasm-rs"]);
 
         let agent_manifest = root.join("remote").join("agent").join("Cargo.toml");
         let text = std::fs::read_to_string(&agent_manifest).expect("remote/agent/Cargo.toml");
         let lines = openh264_lines(&text);
-        assert_eq!(lines.len(), 1, "{}: expected exactly one openh264 dependency line, found {lines:?}", agent_manifest.display());
-        assert!(
-            !built_from_source(&lines[0]),
-            "{}: openh264 must be `default-features = false, features = [\"libloading\"]` — building OpenH264 from source makes us liable \
-             for H.264 patent royalties that Cisco only covers for its own binaries: {}",
-            agent_manifest.display(),
-            lines[0]
-        );
-        // 다른 크레이트가 소스 빌드 피처를 켜도 잠금 파일에 어셈블러 빌드 도구가 다시 나타난다
+        assert!(lines.is_empty(), "{}: the remote agent depends on openh264 again — the remote desktop ships no OpenH264 (H.264 patent): {lines:?}", agent_manifest.display());
         let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
-        assert!(!lock.contains("name = \"nasm-rs\""), "Cargo.lock pulls nasm-rs again — something builds OpenH264 from source (H.264 patent)");
+        let locked = locked_packages(&lock);
+        assert!(locked.is_empty(), "Cargo.lock pulls {locked:?} again — something brings OpenH264 back (H.264 patent)");
     }
 
     /// 원격에서 받은 입력을 이 PC 에 넣는 길은 net → 도우미뿐이다(DOCS/remote-desktop-design.md §2.3 원칙 3) —
@@ -2778,8 +2785,6 @@ mod tests {
             ("commands/remote.rs", "remote_host_status"),
             ("commands/remote.rs", "remote_host_config_get"),
             ("commands/remote.rs", "remote_host_config_set"),
-            ("commands/remote.rs", "remote_openh264_status"),
-            ("commands/remote.rs", "remote_openh264_fetch"), // 네트워크(Cisco 서버) · 디스크 쓰기
             ("commands/remote.rs", "remote_host_address"),
             // 화면 코덱 실행 동안 장마다 불린다 — 뷰어 net 의 대기열이 차 있으면 기다리지 않고 실패하지만, 메인 스레드에 두지 않는다.
             ("commands/remote.rs", "remote_viewer_screen_request"),

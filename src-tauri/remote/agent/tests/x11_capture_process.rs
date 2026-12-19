@@ -1,5 +1,6 @@
-//! X11 캡쳐 자식(`--capture --source x11:…` — capture_x11.rs)을 실제 프로세스로 띄워 stdout 의 FLV 를 뷰어의 검사로 잰다. 이
-//! 바이너리가 자기 자신을 캡쳐 자식으로 다시 띄운다 — libtest 하네스는 `--capture` 를 모르는 옵션으로 거절하므로 하네스를 끈다.
+//! X11 캡쳐 자식(`--capture --source x11:… --encoder gsc` — capture_x11.rs · screen_codec_capture.rs)을 실제 프로세스로 띄워 stdout 의 FLV 를
+//! 화면 코덱 디코더로 푼다. Linux 의 후보는 gsc 뿐이다. 장은 청한 만큼만 나오므로 뷰어처럼 stdin 으로 다음 장을 청한다. 이 바이너리가
+//! 자기 자신을 캡쳐 자식으로 다시 띄운다 — libtest 하네스는 `--capture` 를 모르는 옵션으로 거절하므로 하네스를 끈다.
 //!
 //! 기본은 이 시험만의 Xvfb 화면이다(Xvfb 가 없으면 SKIPPED). `-- --ignored` 는 지금 쓰는 X 화면(`$DISPLAY`)을 잡는다 — **사용자가
 //! 허락했을 때만**: `DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority cargo test -p gpv-remote-agent --test x11_capture_process -- --ignored`
@@ -17,14 +18,15 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod x11 {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use gpv_remote_core::avc::{avc_codec_string, avc_stream_shape, check_avcc_frame_carries_no_parameter_sets};
     use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
+    use gpv_remote_core::wire::{SCREEN_FIRST_SCREEN_STRIPS, SCREEN_FRAMES_IN_FLIGHT_MAX};
+    use gpv_screen_codec::ScreenDecoder;
     use x11rb::connection::Connection;
     use x11rb::protocol::randr::ConnectionExt as _;
     use x11rb::protocol::xproto::{ChangeGCAux, ConnectionExt as _, CreateGCAux, Rectangle};
@@ -35,14 +37,14 @@ mod x11 {
     const CAPTURE_EXIT_SOURCE_CHANGED: i32 = 23;
     /// 감독 루프의 첫 프레임 기한(capture_supervisor.rs).
     const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(2);
+    /// screen_codec_capture.rs 의 stdin 메시지 — `[u8 종류][u32 LE drawn][u32 LE up_to][u32 LE viewer_ms]`, 종류 1 = 요청.
+    const SCREEN_PULL_KIND_REQUEST: u8 = 1;
 
     pub(super) fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().map(String::as_str) == Some("--capture") {
             std::process::exit(gpv_remote_agent::run_remote_agent(TEST_APP_VERSION, args));
         }
-        // 캡쳐 자식은 Cisco OpenH264 로 인코딩한다 — 이 프로세스가 둔 `GPV_OPENH264_LIB` 를 물려받는다
-        gpv_remote_agent::cisco_openh264_library_for_tests();
         let ignored_only = args.iter().any(|arg| arg == "--ignored");
         let with_ignored = ignored_only || args.iter().any(|arg| arg == "--include-ignored");
         if !ignored_only {
@@ -56,7 +58,7 @@ mod x11 {
         println!("x11_capture_process: passed");
     }
 
-    /// 띄운 캡쳐 자식 하나. stdout 은 읽기 스레드가 메모리에 모은다.
+    /// 띄운 캡쳐 자식 하나. stdout 은 읽기 스레드가 메모리에 모으고, 받은 장을 세어 다음 장을 청한다(뷰어가 다 그렸다고 하는 것과 같다).
     struct CaptureChild {
         process: Child,
         started: Instant,
@@ -64,30 +66,50 @@ mod x11 {
         reader: Option<JoinHandle<()>>,
     }
 
+    fn screen_pull_request(drawn: u32, up_to: u32) -> [u8; 13] {
+        let mut message = [0u8; 13];
+        message[0] = SCREEN_PULL_KIND_REQUEST;
+        message[1..5].copy_from_slice(&drawn.to_le_bytes());
+        message[5..9].copy_from_slice(&up_to.to_le_bytes());
+        message
+    }
+
     impl CaptureChild {
         fn spawn(display: &str, source: &str, (width, height): (u32, u32), fps: u32, max_kbps: u32) -> Self {
-            let args = format!("--capture --source {source} --encoder openh264 --size {width}x{height} --fps {fps} --max-kbps {max_kbps}");
+            let args = format!("--capture --source {source} --encoder gsc --size {width}x{height} --fps {fps} --max-kbps {max_kbps}");
             let started = Instant::now();
             let mut process = Command::new(std::env::current_exe().unwrap())
                 .args(args.split(' '))
                 .env("DISPLAY", display)
                 .env("XDG_SESSION_TYPE", "x11")
                 .env_remove("WAYLAND_DISPLAY")
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap_or_else(|error| panic!("the capture child did not start: {error}"));
             let mut stdout = process.stdout.take().unwrap();
+            let mut requests = process.stdin.take().unwrap();
             let received = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::clone(&received);
             let reader = std::thread::spawn(move || {
                 let mut chunk = vec![0; 1 << 16];
+                let mut granted_after = 0;
                 // 0 = 자식이 끝나 파이프가 닫혔다. 읽기 오류도 같은 끝이다 — 단언은 받은 바이트로 한다.
                 while let Ok(read) = stdout.read(&mut chunk) {
                     if read == 0 {
                         break;
                     }
-                    sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..read]);
+                    let frames = {
+                        let mut received = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        received.extend_from_slice(&chunk[..read]);
+                        frame_count_in(&received)
+                    };
+                    if frames > granted_after {
+                        granted_after = frames;
+                        let drawn = frames as u32;
+                        // 쓰기 실패 = 자식이 끝났다 — 위의 읽기가 곧 0 을 본다
+                        let _ = requests.write_all(&screen_pull_request(drawn, drawn + SCREEN_FRAMES_IN_FLIGHT_MAX)).and_then(|()| requests.flush());
+                    }
                 }
             });
             println!("  capture child pid {}: {args}", process.id());
@@ -95,7 +117,7 @@ mod x11 {
         }
 
         fn frame_count(&self) -> usize {
-            flv_items(&self.received.lock().unwrap_or_else(|e| e.into_inner())).iter().filter(|item| matches!(item, FlvVideoItem::Frame { .. })).count()
+            frame_count_in(&self.received.lock().unwrap_or_else(|e| e.into_inner()))
         }
 
         /// 프레임이 `count` 장이 된 때(시작부터). None = `timeout` 안에 오지 않았다.
@@ -147,12 +169,17 @@ mod x11 {
         std::iter::from_fn(|| parser.next_item().expect("capture output is FLV video")).collect()
     }
 
-    /// 뷰어 net 이 거는 검사를 그대로 건다. 프레임 수를 돌려준다.
+    fn frame_count_in(flv: &[u8]) -> usize {
+        flv_items(flv).iter().filter(|item| matches!(item, FlvVideoItem::Frame { .. })).count()
+    }
+
+    /// 뷰어가 하는 대로 화면 코덱 디코더로 푼다. 프레임 수를 돌려준다.
     fn check_the_viewer_accepts(flv: &[u8], picture: (u32, u32), label: &str) -> usize {
         let mut items = flv_items(flv).into_iter();
-        let Some(FlvVideoItem::AvcConfig(avcc)) = items.next() else { panic!("{label}: the first video tag is not an avcC") };
-        let shape = avc_stream_shape(&avcc).unwrap_or_else(|error| panic!("{label}: the viewer would refuse the avcC: {error}"));
-        assert_eq!((shape.picture.width, shape.picture.height), picture, "{label}");
+        let Some(FlvVideoItem::ScreenConfig(header)) = items.next() else { panic!("{label}: the first video tag is not a screen codec header") };
+        let mut decoder = ScreenDecoder::new(&header).unwrap_or_else(|error| panic!("{label}: the viewer would refuse the stream header: {error:?}"));
+        let size = decoder.size();
+        assert_eq!((size.width, size.height), picture, "{label}");
         let (mut frames, mut last_ts_ms) = (0, None);
         for item in items {
             let (keyframe, ts_ms, data) = match item {
@@ -161,13 +188,15 @@ mod x11 {
                 FlvVideoItem::CursorShape(_) => continue,
                 FlvVideoItem::AvcConfig(_) | FlvVideoItem::ScreenConfig(_) => panic!("{label}: a second stream head in one run"),
             };
-            assert_eq!(keyframe, frames == 0, "{label}: frame {frames} — only the first frame is an IDR");
-            assert!(last_ts_ms.is_none_or(|last| ts_ms > last), "{label}: frame {frames} has timestamp {ts_ms} after {last_ts_ms:?}");
-            check_avcc_frame_carries_no_parameter_sets(&data, shape.nal_length_bytes).unwrap_or_else(|error| panic!("{label}: the viewer would refuse frame {frames}: {error}"));
+            // 초기화 장은 실행 머리에만 — 청하지 않은 초기화(`ScreenReset`)는 없다
+            assert_eq!(keyframe, frames == 0, "{label}: frame {frames} — only the first frame resets the picture");
+            // 첫 화면의 띠들은 한 번 긁은 그림이라 시각이 같을 수 있다
+            assert!(last_ts_ms.is_none_or(|last| ts_ms >= last), "{label}: frame {frames} has timestamp {ts_ms} after {last_ts_ms:?}");
+            decoder.decode(&data).unwrap_or_else(|error| panic!("{label}: the viewer would refuse frame {frames}: {error:?}"));
             last_ts_ms = Some(ts_ms);
             frames += 1;
         }
-        println!("  {label}: {frames} frames, {} bytes of FLV, {}", flv.len(), avc_codec_string(&avcc).unwrap());
+        println!("  {label}: {frames} frames, {} bytes of FLV, {}", flv.len(), gpv_screen_codec::SCREEN_CODEC_NAME);
         frames
     }
 
@@ -268,17 +297,19 @@ mod x11 {
         let whole_screen = format!("x11:0,0,{}x{}", SIZE.0, SIZE.1);
         let mut pids = Vec::new();
 
-        // ① 멈춘 화면: 첫 장은 곧바로, 그 뒤로는 아무것도 내지 않는다 — 칠하면 다음 장이 온다
-        let child = CaptureChild::spawn(&xvfb.display_name, &whole_screen, SIZE, 30, 8000);
+        // ① 멈춘 화면: 첫 화면(띠 `SCREEN_FIRST_SCREEN_STRIPS` 장)은 곧바로, 그 뒤로는 청해도 아무것도 내지 않는다 — 칠하면 다음 장이 온다
+        let first_screen = SCREEN_FIRST_SCREEN_STRIPS as usize;
+        let child = CaptureChild::spawn(&xvfb.display_name, &whole_screen, SIZE, 60, 8000);
         pids.push(child.process.id());
         let first_frame_after = child.wait_for_frames(1, Duration::from_secs(10)).expect("no first frame within 10 s");
+        assert!(child.wait_for_frames(first_screen, Duration::from_secs(10)).is_some(), "the first screen did not arrive in {first_screen} strips");
         let cpu_before_still = child.cpu_seconds();
         std::thread::sleep(Duration::from_secs(1));
         let still_cpu = child.cpu_seconds() - cpu_before_still;
-        assert_eq!(child.frame_count(), 1, "a still screen produced more frames");
+        assert_eq!(child.frame_count(), first_screen, "a still screen produced more frames");
         painter.fill(0x0000_ff00, 200, 200, 300, 120);
-        assert!(child.wait_for_frames(2, Duration::from_secs(2)).is_some(), "painting the screen did not produce a frame");
-        // ② 계속 바뀌는 화면(띠 하나가 10ms 마다 움직인다): fps 상한까지 낸다
+        assert!(child.wait_for_frames(first_screen + 1, Duration::from_secs(2)).is_some(), "painting the screen did not produce a frame");
+        // ② 계속 바뀌는 화면(띠 하나가 10ms 마다 움직인다): 청하는 만큼 낸다
         let moving_for = Duration::from_secs(2);
         let (frames_before, cpu_before, moving_from) = (child.frame_count(), child.cpu_seconds(), Instant::now());
         let mut step = 0u16;
@@ -298,18 +329,18 @@ mod x11 {
         );
         assert!(first_frame_after < FIRST_FRAME_DEADLINE, "the first frame came after {first_frame_after:?}");
         check_the_viewer_accepts(&flv, SIZE, "1920x1080 still then moving");
-        // 디버그 빌드 · 어셈블리 없는 OpenH264 라도 단색 띠 화면은 30fps 의 절반은 낸다
+        // 바뀐 띠만 싣고 장마다 청하는 왕복이 끼어도 초당 15장은 낸다(상한 60)
         assert!(moving_frames >= 30, "{moving_frames} frames in {moving_for:?} of a moving screen");
 
-        // ③ 2/3 로 줄여 내보낸다
-        let child = CaptureChild::spawn(&xvfb.display_name, &whole_screen, (1280, 720), 30, 4000);
+        // ③ 2/3 로 줄여 내보낸다(뷰어 상자가 작을 때 — `shrink_inside_viewer_box`)
+        let child = CaptureChild::spawn(&xvfb.display_name, &whole_screen, (1280, 720), 60, 8000);
         pids.push(child.process.id());
         painter.fill(0x00ff_00ff, 0, 0, 640, 360);
         assert!(child.wait_for_frames(1, Duration::from_secs(10)).is_some(), "no scaled first frame within 10 s");
         check_the_viewer_accepts(&child.kill(), (1280, 720), "1920x1080 sent as 1280x720");
 
         // ④ 루트 창 밖의 사각형(모니터 구성이 바뀐 뒤의 옛 인자): "원본이 바뀜" 으로 스스로 끝난다 — 감독 루프가 새 인자로 다시 띄운다
-        let mut child = CaptureChild::spawn(&xvfb.display_name, "x11:1000,0,1920x1080", SIZE, 30, 8000);
+        let mut child = CaptureChild::spawn(&xvfb.display_name, "x11:1000,0,1920x1080", SIZE, 60, 8000);
         pids.push(child.process.id());
         assert_eq!(child.wait_exit(Duration::from_secs(10)), Some(CAPTURE_EXIT_SOURCE_CHANGED));
         assert!(child.kill().is_empty(), "a refused rectangle still wrote to stdout");
@@ -335,24 +366,17 @@ mod x11 {
         let source = format!("x11:{left},{top},{width}x{height}");
         let (width, height) = (u32::from(width), u32::from(height));
         let mut pids = Vec::new();
-        // 품질 사다리의 세 단(capture_args.rs 의 x11_capture_child_spec — 2560×1440 안의 모니터 기준): 단의 분수를 곱하되 짧은 변은
-        // 바닥(단 1 은 1080 · 단 2 는 720, 원본이 더 작으면 원본)까지만
-        let rung_size = |numerator: u32, denominator: u32, floor: u32| {
-            let short_side = width.min(height);
-            let floor = short_side.min(floor);
-            let (numerator, denominator) = if short_side * numerator / denominator < floor { (floor, short_side) } else { (numerator, denominator) };
-            (width * numerator / denominator & !1, height * numerator / denominator & !1)
-        };
-        for (rung, size, fps, max_kbps) in [(0, (width & !1, height & !1), 30, 8000), (1, rung_size(2, 3, 1080), 30, 4000), (2, rung_size(1, 2, 720), 15, 1500)] {
-            let child = CaptureChild::spawn(&display_name, &source, size, fps, max_kbps);
+        // 화면 크기 그대로(capture_args.rs 의 x11_screen_codec_capture_child_spec) · 뷰어 상자가 작을 때의 2/3
+        for size in [(width, height), (width * 2 / 3, height * 2 / 3)] {
+            let child = CaptureChild::spawn(&display_name, &source, size, 60, 8000);
             pids.push(child.process.id());
-            let first_frame_after = child.wait_for_frames(1, Duration::from_secs(10)).unwrap_or_else(|| panic!("rung {rung}: no first frame within 10 s"));
+            let first_frame_after = child.wait_for_frames(1, Duration::from_secs(10)).unwrap_or_else(|| panic!("{size:?}: no first frame within 10 s"));
             std::thread::sleep(RUN_FOR);
             let cpu = child.cpu_seconds();
             let flv = child.kill();
-            let frames = check_the_viewer_accepts(&flv, size, &format!("rung {rung} {}x{height} sent as {}x{}", width, size.0, size.1));
-            println!("  rung {rung}: first frame after {first_frame_after:?}, {frames} frames in {RUN_FOR:?} after it (only changed pictures are sent), CPU {cpu:.2} s");
-            assert!(first_frame_after < FIRST_FRAME_DEADLINE, "rung {rung}: the first frame came after {first_frame_after:?}");
+            let frames = check_the_viewer_accepts(&flv, size, &format!("{width}x{height} sent as {}x{}", size.0, size.1));
+            println!("  {size:?}: first frame after {first_frame_after:?}, {frames} frames in {RUN_FOR:?} after it (only changed pictures are sent), CPU {cpu:.2} s");
+            assert!(first_frame_after < FIRST_FRAME_DEADLINE, "{size:?}: the first frame came after {first_frame_after:?}");
         }
         assert_no_shared_memory_left_by(&pids);
     }

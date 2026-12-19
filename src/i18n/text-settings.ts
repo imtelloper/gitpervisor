@@ -545,7 +545,6 @@ const ko = {
     appUpdate: { label: "앱 업데이트", keywords: ["업데이트", "버전", "새 버전", "설치"] },
     autoUpdateCheck: { label: "시작 시 자동 확인", keywords: ["자동", "확인", "업데이트"] },
     thirdPartyNotices: { label: "오픈소스 라이선스", keywords: ["라이선스", "라이센스", "오픈소스", "고지", "저작권"] },
-    remoteCiscoOpenh264: { label: "OpenH264 코덱 받기", keywords: ["openh264", "cisco", "시스코", "코덱", "h.264", "인코더", "원격"] },
   },
 };
 
@@ -1099,7 +1098,6 @@ export const settingsText = defineText(ko, {
       appUpdate: { label: "App update", keywords: ["update", "version", "upgrade"] },
       autoUpdateCheck: { label: "Check automatically at startup", keywords: ["auto", "check"] },
       thirdPartyNotices: { label: "Open-source licenses", keywords: ["license", "open source", "notice", "copyright"] },
-      remoteCiscoOpenh264: { label: "Download the OpenH264 codec", keywords: ["openh264", "cisco", "codec", "h.264", "encoder", "remote"] },
     },
   },
 });

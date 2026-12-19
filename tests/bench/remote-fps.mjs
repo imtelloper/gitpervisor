@@ -20,8 +20,8 @@
 //   --link fast|kbps:<n>,rtt:<ms>   회선 흉내(호스트 net 안 — dev_link_emulation.rs).
 //   --viewer p4|e4|p8|<16진 마스크>   뷰어 프로세스(앱 · WebView2 · 뷰어 net)를 묶을 논리 프로세서. 기본 = 호스트가 안 쓰는 코어 여덟.
 //   --host-load <코어>    호스트 코어에 묶인 바쁜 스레드(호스트가 동영상을 트는 부하 흉내). 1.5 = 스레드 둘이 75%씩.
-//   --mode gsc|h264|both  h264 = 뷰어의 [동영상 모드]. 장면이면 Windows 에 든 소프트웨어 H.264 MFT(Windows 소프트웨어 후보와 같은 크기 · fps ·
-//                         상한 · 단), 시험 무늬면 OpenH264 — 하드웨어 MFT 는 못 잰다(가짜 원본은 GPU 텍스처가 아니다).
+//   --mode gsc|h264|both  h264 = 뷰어의 [동영상 모드] — Windows 에 든 소프트웨어 H.264 MFT. 장면이면 Windows 소프트웨어 후보와 같은 크기 · fps ·
+//                         상한 · 단, 시험 무늬면 단 없이 — 하드웨어 MFT 는 못 잰다(가짜 원본은 GPU 텍스처가 아니다).
 //   --seconds 20 --warmup 5
 //
 // 열: lat = 장면 원본이 그 그림으로 바뀐 때(장 기록의 chg — 눈금 시작) → 뷰어 canvas 에 그린 때 + 회선 편도. 바뀐 때를 모르는 시험 무늬는
@@ -107,12 +107,6 @@ function buildBenchBinaries() {
     stdio: "inherit",
   });
   if (bins.status !== 0) process.exit(2);
-}
-
-function openh264Lib() {
-  const dir = join(TAURI, "target", "gpv-openh264");
-  const file = existsSync(dir) ? readdirSync(dir).find((n) => !n.endsWith(".part")) : undefined;
-  return file ? join(dir, file) : null;
 }
 
 function corpusFile(scene) {
@@ -290,7 +284,7 @@ function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs }) {
     const host = run?.byTs.get(d.tsMs);
     if (!host) continue;
     enc.push(host.enc);
-    // OpenH264 정지 보정 장 — 화면은 그대로다(지연이 없다)
+    // 소프트웨어 경로의 정지 보정 장 — 화면은 그대로다(지연이 없다)
     if (host.refine) continue;
     const painted = sortedPaints.find((p) => p >= d.at - 0.5);
     if (host.chg == null) latFromGrab += 1;
@@ -366,7 +360,6 @@ async function runCell(a) {
   const frameLogDir = join(dataDir, "frames");
   mkdirSync(frameLogDir);
   writeFileSync(join(dataDir, "settings.json"), J({ settings: { uiLanguage: "ko" } }));
-  const lib = openh264Lib();
   const env = {
     GPV_DATA_DIR: dataDir,
     GPV_WEBVIEW_DIR: join(dataDir, "webview"),
@@ -375,7 +368,6 @@ async function runCell(a) {
     GPV_REMOTE_BIN_DIR: BIN_DIR,
     GPV_REMOTE_FAKE_FRAME_LOG: frameLogDir,
     GPV_REMOTE_FAKE_LOGICAL_CPUS: String(logical),
-    ...(lib ? { GPV_OPENH264_LIB: lib } : {}),
     ...(a.link !== "fast" ? { GPV_REMOTE_DEV_LINK: a.link } : {}),
     ...(corpus
       ? {
@@ -446,8 +438,8 @@ async function runCell(a) {
       }
       const toAbs = Date.now();
       const after = processTree(appPid);
-      // 장면의 H.264 후보는 소프트웨어 MFT, 시험 무늬는 OpenH264 다(capture_args.rs `fake_capture_child_spec`)
-      const encoder = !wantVideoMode ? "gsc" : corpus ? "mf-sw" : "openh264";
+      // 가짜의 H.264 후보는 장면이든 시험 무늬든 소프트웨어 MFT 다(capture_args.rs `fake_capture_child_spec`)
+      const encoder = wantVideoMode ? "mf-sw" : "gsc";
       const s = summarize({ logs: readFrameLogs(frameLogDir), viewer: viewerLog, fromAbs, toAbs, encoder, oneWayMs });
       const hostAffinities = [...new Set(after.tree.filter(isHostProcess).map((p) => p.affinity))];
       // 부하가 정말 호스트 코어에 묶여 돌았는지 — 코어 몫(loadCores)과 선호도를 표에 남긴다

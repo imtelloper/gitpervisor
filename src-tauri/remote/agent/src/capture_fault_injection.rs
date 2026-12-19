@@ -175,7 +175,7 @@ mod tests {
 
         let program = Path::new("bin").join("agent.exe");
         assert_ne!(capture_program_for_fault(&program, "gsc", Some(CaptureFault::SpawnFail)), program);
-        assert_eq!(capture_program_for_fault(&program, "openh264", Some(CaptureFault::SpawnFail)), program, "only the gsc child");
+        assert_eq!(capture_program_for_fault(&program, "h264_mf_sw", Some(CaptureFault::SpawnFail)), program, "only the gsc child");
         assert_eq!(capture_program_for_fault(&program, "gsc", None), program);
     }
 

@@ -788,30 +788,12 @@ pub fn remote_host_config_get(app: AppHandle) -> Result<RemoteHostConfig, IpcErr
 #[tauri::command(async)]
 pub fn remote_host_config_set(app: AppHandle, patch: RemoteHostConfigPatch) -> Result<(), IpcError> {
     let turns_reception_off = patch.enabled == Some(false);
-    let turns_reception_on = patch.enabled == Some(true);
     host_net_done(&app, HostControlRequest::ConfigSet { patch }, "ConfigSet")?;
-    // 받기를 켰다 — 소프트웨어 인코더(Cisco OpenH264)가 없으면 뒤에서 받는다. 켜기는 그것을 기다리지 않는다
-    if turns_reception_on {
-        crate::remote_openh264_codec::sync_cisco_openh264_in_background(&app);
-    }
     // 받기 끄기는 로그온 화면까지 끈다(remote-logon-screen §3.3 내리는 변경) — 다시 켜면 [다시 맞추기](승격)가 사본을 새로 쓴다
     if turns_reception_off {
         crate::remote_logon_lease::propagate_logon_revoke(LogonRevokeRequest::Disable);
     }
     Ok(())
-}
-
-/// 설정 › 원격의 Cisco OpenH264 줄.
-#[tauri::command(async)]
-pub fn remote_openh264_status(app: AppHandle) -> Result<crate::remote_openh264_codec::RemoteOpenh264Status, IpcError> {
-    crate::remote_openh264_codec::cisco_openh264_status(&app)
-}
-
-/// [지금 받기] · [다시 시도] — 받기가 끝날 때까지 기다린다(뒤에서 받는 중이면 그것을).
-#[tauri::command(async)]
-pub async fn remote_openh264_fetch(app: AppHandle) -> Result<crate::remote_openh264_codec::RemoteOpenh264Status, IpcError> {
-    crate::remote_openh264_codec::fetch_cisco_openh264(&app).await?;
-    crate::remote_openh264_codec::cisco_openh264_status(&app)
 }
 
 #[tauri::command(async)]

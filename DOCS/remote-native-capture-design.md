@@ -78,42 +78,33 @@ ffmpeg 를 떼면 따라오는 것:
 | 변환(GPU 경로) | D3D11 비디오 프로세서(`ID3D11VideoProcessor`) — BGRA → NV12, 축소도 여기서 | 프레임이 GPU 를 떠나지 않는다 |
 | 변환(CPU 경로) | 스테이징 텍스처로 읽어 공용 BGRA → I420 | |
 | 인코더 ① | **Media Foundation 하드웨어 H.264 MFT** — 캡쳐 어댑터와 같은 어댑터의 것(NVIDIA NVENC · Intel QSV · AMD AMF 가 전부 MFT 로 나온다) | OS 내장. 벤더별 SDK 셋 대신 인터페이스 하나 |
-| 인코더 ② | **OpenH264**(Cisco 바이너리를 실행 중에 로드 — §5 빌드) | 받아 두었을 때만 |
-| 인코더 ③ | **Microsoft H.264 소프트웨어 MFT**(`h264_mf_software_windows.rs`) | OS 내장 · 받을 것 없음. Windows N/KN · Media Foundation 없는 Server 에는 없다 |
+| 인코더 ② | **Microsoft H.264 소프트웨어 MFT**(`h264_mf_software_windows.rs`) | OS 내장 · 받을 것 없음. Windows N/KN · Media Foundation 없는 Server 에는 없다 |
 
-**인코더 후보(2026-12-16 — OS 마다 시도 순서, `capture_args.rs`)**
+**인코더 후보(2026-12-20 — OS 마다 시도 순서, `capture_args.rs`)**
 
 | OS | 후보(`encoder_name`) | `--encoder` |
 |---|---|---|
-| Windows | `h264_mf` → `openh264` → `h264_mf_sw` | `mf-hw` · `openh264` · `mf-sw` |
-| macOS | `h264_videotoolbox` → `openh264` | `vt` · `openh264` |
-| Linux(X11 · Wayland) | `openh264` | `openh264` |
+| Windows | `h264_mf` → `h264_mf_sw` | `mf-hw` · `mf-sw` |
+| macOS | `h264_videotoolbox` | `vt` |
+| Linux(X11 · Wayland) | 없음 | — |
 
-- `openh264` 는 Cisco 바이너리를 받아 둔 비권한 프로세스에서만 후보에 남는다(`session_guard.rs` 의 `encoder_candidates_for_this_host` —
-  SYSTEM · 승격 · root 는 로드하지 않는다). 두 MFT · VideoToolbox 는 OS 것이라 권한 있는 프로세스(Windows 로그온 화면 · 권한 입력 중계,
-  맥 로그인 창)에서도 남는다.
-- 어댑터 벤더로 거르는 표는 없다(하드웨어 MFT 열거가 어댑터 LUID 로 거른다). 소프트웨어 후보(`h264_mf_sw` · `openh264` · macOS 둘 다)는
+- H.264 후보는 [동영상 모드] · 옛 판 뷰어 · 자체 화면 코덱(gsc) 자식이 실패했을 때만 쓴다 — 새 판 뷰어의 화면은 gsc 가 먼저다
+  (`DOCS/remote-screen-codec-design.md`). [동영상 모드]여도 뷰어가 gsc 를 알렸으면 H.264 후보 뒤에 gsc 가 마지막 후보로 붙는다
+  (`session_guard.rs` 의 `ScreenCodecCandidate::Last`) — H.264 후보가 없는 호스트(Linux · Windows N/KN)도 화면이 이어진다.
+- 두 MFT · VideoToolbox 는 OS 것이라 권한 있는 프로세스(Windows 로그온 화면 · 권한 입력 중계, 맥 로그인 창)에서도 후보에 남는다.
+- 어댑터 벤더로 거르는 표는 없다(하드웨어 MFT 열거가 어댑터 LUID 로 거른다). 소프트웨어 후보(`h264_mf_sw` · macOS VideoToolbox)는
   2560×1440 상자 · 소프트웨어 fps 다.
-- **Windows 에서 `openh264` 가 `h264_mf_sw` 보다 앞이다(2026-12-16 사용자 결정)** — GPU 없는 PC 의 평소 데스크톱을 0.26 까지 쓰던 인코더로
-  돌린다. 실측(이 개발기, 릴리스 빌드, 같은 입력, 30fps): 한 장 인코딩 1코어 1440p `mf-sw` 30.0ms(p95 37.9) 대 `openh264` 11.5ms, 2코어
-  1440p 14.0 대 10.8ms, 전체 코어는 같다. 1500k · 15fps 단에서 1080p 54px 스크롤이 멈춘 뒤 2초 동안 `mf-sw` 는 18.9dB 에 머물고 `openh264` 는
-  38.1dB 로 회복한다. 움직이는 동안 화질은 `mf-sw` 가 낫다(1080p 54px 8000k 42.1 대 38.6dB).
-- **보안 화면 대역**(`capture_supervisor.rs` 의 `security_screen_stand_in`): 지금 후보가 `openh264` 이고 입력 데스크톱이 보안 화면(UAC ·
-  잠금)이고 권한 입력 중계가 SYSTEM 캡쳐를 띄울 수 있으면, 그 실행만 뒤 후보 중 `openh264` 가 아닌 첫 후보(`h264_mf_sw`)를 중계로 띄운다.
-  후보는 `openh264` 그대로다(뷰어에 encoderFallback 을 보내지 않는다) — 데스크톱이 돌아오면 대역이 화면 탓 코드로 끝나고 다음 실행은
-  `openh264` 가 이 사용자로 뜬다. 대역은 세지 않는다: 인코더 탓(24 · 빌드에 없음 · 인자)으로 끝나면 그 요청에서 대역을 접고 `openh264` 를
-  이 사용자로 띄운다(22 → 데스크톱 대기). 중계가 대역을 띄우지 못하면 `openh264` 로 간다. 대역의 프레임은 `openh264` 를 채택하지 않는다.
-  이 규칙이 없으면 GPU 없는 PC 의 UAC · 잠금 화면이 보이지 않는다(0.27.0 은 `h264_mf_sw` 가 앞이라 중계로 떠서 보였다).
+- **2026-12-20 Cisco OpenH264 를 걷어냈다.** 앱은 H.264 코덱을 싣지도 받지도 않는다(H.264 특허 — CLAUDE.md 「라이선스」). 그와 함께 권한 화면의
+  "OpenH264 대신 `h264_mf_sw` 를 중계로 띄우는 대역" 규칙도 사라졌다 — 지금 후보를 그대로 중계에 넘긴다. 앱은 시작 때 v0.29 까지 받아 두던
+  `<앱 로컬 데이터>/openh264/` 폴더를 지운다(`lib.rs` 의 `remove_leftover_cisco_openh264_dir`). 아래 0.96.1 측정은 그 전의 기록이다.
 - **macOS VideoToolbox — GitHub 러너(macOS arm64) 실측 통과(2026-12-15, `platform-probe`)**: 넣은 장마다 그 장이 곧바로 나오고 첫 장만
-  SPS · PPS · IDR 이다(`videotoolbox_returns_each_picture_at_once_with_one_idr_at_the_head`). Cisco `.dylib`(arm64) · Linux `.so` 도 같은
-  회차에서 해시 확인을 지나 로드 · 인코딩했고, Linux 는 도우미 캡쳐 자식이 Xvfb 화면을 잡는 것까지 통과했다(`x11_capture_process`).
+  SPS · PPS · IDR 이다(`videotoolbox_returns_each_picture_at_once_with_one_idr_at_the_head`).
   `[미실측]` 실제 Mac 의 화면 · 로그인 창(LaunchDaemon/Agent) 컨텍스트 · Intel Mac · 상한(`DataRateLimits`)이 실제 화면에서 지켜지는가.
   크기 · fps 는 잰 뒤에 하드웨어 값으로 올린다.
 - **Windows N · KN 판(Media Feature Pack 없음 — mfplat.dll 이 없다)**: 도우미는 `mfplat.dll` 을 지연 로드하고(`remote/bins/build.rs`) 두 MFT 는
-  열기 전에 DLL 유무를 본다(`media_foundation_available`) — 없으면 종료 코드 24 로 끝나 `openh264` 로 내려간다. **권한 있는 프로세스에는
-  남는 후보가 없다**: 잠금 화면 · UAC 창 · 로그온 화면은 보이지 않는다(뷰어는 "화면을 기다리는 중…", 입력은 닿는다 — 2026-12-16 VM 에서
-  mfplat.dll 이름을 바꿔 실측). 해결은 그 PC 에 Media Feature Pack 을 까는 것이다(`DOCS/TROUBLESHOOTING.md` §22). Cisco 라이브러리를
-  SYSTEM 에 로드시키는 식으로 메우지 마라(§5 빌드 — 권한 상승 통로).
+  열기 전에 DLL 유무를 본다(`media_foundation_available`) — 없으면 종료 코드 24 로 끝난다. H.264 후보가 하나도 남지 않는다: 새 판 뷰어는 gsc 로
+  평소 데스크톱 · 잠금 화면 · UAC 창 · 로그온 화면을 다 받고, 옛 판 뷰어(gsc 를 모른다)는 화면을 받지 못한다. 해결은 그 PC 에 Media Feature
+  Pack 을 까는 것이다(`DOCS/TROUBLESHOOTING.md` §22).
 
 **GPU 가 없는 PC**(가상 머신 · 기본 디스플레이 어댑터로 도는 서버): `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` 를 단 11.x 장치를 만들지 못한다
 (`DXGI_ERROR_UNSUPPORTED`) — 접속하자마자 `captureFailed` 로 끝났다(2026-12-08 Hyper-V VM 실기). 그 플래그 없이 다시 만들면 소프트웨어
@@ -144,7 +135,7 @@ Microsoft 소프트웨어 H.264 MFT 는 처음엔 넣지 않았다(OpenH264 가 
 | 캡쳐 | XShm(`x11rb` 의 `shm` 피처 — 이미 쓰는 크레이트, 순수 Rust) — 모니터 사각형을 공유 메모리로 | ffmpeg `x11grab` 이 하던 일 |
 | 커서 | XFixes `GetCursorImage` → CPU 로 섞는다 | |
 | 변환 | 공용 BGRA → I420 | |
-| 인코더 | OpenH264 | VAAPI 는 실기에서 잰 뒤(§13-Q43 그대로) |
+| 인코더 | 자체 화면 코덱(gsc) — H.264 인코더는 없다(2026-12-20 OpenH264 제거, §3.1) | VAAPI 는 실기에서 잰 뒤(§13-Q43 그대로) |
 
 고정 fps 로 긁는 것은 지금과 같다. XDamage 로 "바뀐 때만"은 재서 넣는다(정지 화면의 CPU).
 
@@ -160,7 +151,7 @@ Microsoft 소프트웨어 H.264 MFT 는 처음엔 넣지 않았다(OpenH264 가 
 ```
 gitpervisor-remote-agent --capture
     --source   dxgi:<어댑터>:<출력> | x11:<x>,<y>,<w>x<h> | test-pattern
-    --encoder  mf-hw | mf-sw | vt | openh264
+    --encoder  mf-hw | mf-sw | vt | gsc
     --size     <W>x<H>        # 내보낼 크기(짝수) — capture_frame_size 가 정한 값 그대로
     --fps      <n>            # 상한. 화면이 안 바뀌면 프레임을 내지 않는다
     --max-kbps <n>            # 단의 상한(8000 · 4000 · 1500). mf-hw 는 PeakConstrainedVBR/CBR + 버퍼 — 품질 모드는 상한을 안 지킨다(§8)
@@ -181,8 +172,7 @@ gitpervisor-remote-agent --capture
 
 ## 5. 코드 배치
 
-새 크레이트를 만들지 않는다 — 도우미 크레이트(`remote/agent`)에 파일을 더한다. 네트워크 크레이트가 없다는 구조 테스트는 그대로 통과한다
-(`openh264` 의 `source` 피처는 빌드 때도 실행 때도 아무것도 받지 않는다 `[확인 — 0.9.10, BSD-2-Clause]`).
+새 크레이트를 만들지 않는다 — 도우미 크레이트(`remote/agent`)에 파일을 더한다. 네트워크 크레이트가 없다는 구조 테스트는 그대로 통과한다.
 
 | 파일 | 내용 |
 |---|---|
@@ -206,6 +196,11 @@ gitpervisor-remote-agent --capture
 `GPV_OPENH264_LIB` 로 경로를 넘긴다(`src-tauri/src/remote_openh264_codec.rs`). 캡쳐 자식은 크레이트의 해시 허용 목록과 맞을 때만
 로드하고(`from_blob_path`), 권한 있는 프로세스(SYSTEM · 승격 · root)는 로드하지 않는다. 그래서 NASM · C 컴파일러가 빌드에 필요 없고,
 CI 의 NASM 설치 · 어셈블리 판 확인 단계와 `remote/bins/build.rs` 의 NASM 검사를 지웠다. 아래 기록의 NASM · C 판 이야기는 그 전의 것이다.
+
+**2026-12-20 부터 OpenH264 를 받지도 않는다** — 도우미의 `openh264` 의존성 · `h264_openh264.rs` · 앱의 받기(`remote_openh264_codec.rs`) ·
+설정 › 원격 「OpenH264 코덱 받기」를 지웠다(§3.1). 구조 테스트 `remote_agent_openh264_is_never_built_from_source`(`src-tauri/src/lib.rs`)가
+도우미 `Cargo.toml` 의 `openh264` 줄과 잠금 파일의 `openh264` · `openh264-sys2` · `nasm-rs` 가 되살아나면 빨개진다. 위 표의 `h264_openh264.rs` 줄과
+의존성 문단은 그 전의 기록이다.
 
 ## 6. 정해야 할 것
 

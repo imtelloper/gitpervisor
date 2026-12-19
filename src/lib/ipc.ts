@@ -391,7 +391,6 @@ export interface Settings {
   mcpToken: string; // Bearer 토큰 — 켤 때 McpSection 이 만든다, 비면 서버가 안 뜬다
   mcpAllowWrites: boolean; // 기본 false — 쓰기 도구(터미널 열기·입력)를 연다(DOCS/agent-worktree-orchestration-design.md §4.1)
   mcpSessionSearch: boolean; // 기본 false — 읽기 도구 search_sessions(지난 대화 검색)를 연다. 쓰기 토글과 독립(DOCS/session-search-design.md §9)
-  remoteCiscoOpenh264: boolean; // 기본 true — 원격 받기의 Cisco OpenH264 코덱을 Cisco 서버에서 받는다. 끄면 받아 둔 것도 지운다(remote_openh264_codec.rs)
 }
 
 /** 저장된 설정 기준의 MCP 서버 상태 — 폼의 미저장 값과 다를 수 있다. */
@@ -3928,9 +3927,6 @@ export const ipc = {
   remoteHostConfigSet: (patch: RemoteHostConfigPatch) =>
     callMutating<void>("remote_host_config_set", { patch }),
   remoteHostAddress: () => call<RemoteHostAddress>("remote_host_address"),
-  remoteOpenh264Status: () => call<RemoteOpenh264Status>("remote_openh264_status"),
-  // 받기가 끝날 때까지 기다린다(약 1MB · 백엔드 시한 2분).
-  remoteOpenh264Fetch: () => callMutating<RemoteOpenh264Status>("remote_openh264_fetch", {}, 180_000),
   remoteHostPeers: () => call<RemoteHostPeer[]>("remote_host_peers"),
   remoteHostPeerAdd: (viewerId: string, name: string, allowControl: boolean) =>
     callMutating<RemoteHostPeer>("remote_host_peer_add", { viewerId, name, allowControl }),
@@ -4382,13 +4378,6 @@ export interface RemoteHostConfig {
   portMapping: boolean;
 }
 
-/** `remote_openh264_status` — 받아 둔 Cisco OpenH264(remote_openh264_codec.rs). failed 는 마지막 받기의 사유다. */
-export type RemoteOpenh264Status =
-  | { state: "missing" }
-  | { state: "downloading" }
-  | { state: "ready"; version: string }
-  | { state: "failed"; reason: string };
-
 /** `remote_host_config_set` — 준 필드만 바꾼다. 켜기 · 릴레이 변경 · 포트 매핑 켜기 · 유휴 끊김을 늘리거나 끄기는 권한을 올리는 변경(§5.7)이라 `BUSY` 로 거절될 수 있다. */
 export interface RemoteHostConfigPatch {
   enabled?: boolean;
@@ -4750,6 +4739,8 @@ export type RemoteAuditEntry = { atMs: number } & (
   | { kind: "peerRemoved"; name: string; viewerId: string }
   /** 등록되지 않은 키의 접속 — 잡음으로 기록을 밀어내지 못하게 건수로 뭉친다. */
   | { kind: "unknownKeyRefused"; count: number }
+  /** 등록된 기기지만 이 PC 가 보낼 화면 형식이 없어 거절했다 — 자체 화면 코덱을 모르는 옛 뷰어 + H.264 인코더가 없는 이 PC. */
+  | { kind: "peerOutdatedRefused"; name: string; viewerId: string }
   /** autoApproved: 승인 창 없이 기기의 autoApprove 로 섰다. */
   | { kind: "sessionStarted"; name: string; viewerId: string; permission: RemotePermission; autoApproved: boolean }
   | {
