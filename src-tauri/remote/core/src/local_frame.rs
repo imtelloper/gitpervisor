@@ -191,9 +191,13 @@ pub enum NetToAgentMessage {
         /// 때만 false 다. true 면 이 필드 전과 JSON 이 같다(없으면 그린다).
         #[serde(default = "capture_cursor_default", skip_serializing_if = "capture_cursor_is_default")]
         cursor: bool,
-        /// 뷰어가 자체 화면 코덱을 풀 수 있고 [동영상 모드]가 아니다 — 첫 후보가 그 코덱이고, 못 띄우면 H.264 후보로 내려간다.
+        /// 뷰어가 자체 화면 코덱을 풀 수 있고 [동영상 모드]가 아니다(또는 그 호스트에서 H.264 후보가 다 실패했다) — 첫 후보가 그 코덱이고, 못 띄우면 H.264 후보로 내려간다.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         screen_codec: bool,
+        /// [동영상 모드]인데 뷰어가 자체 화면 코덱을 풀 수 있다 — H.264 후보가 먼저고, 다 실패하면 마지막으로 그 코덱을 띄운다. H.264 를 못 쓰는
+        /// 호스트에서 토글 하나로 화면을 잃지 않게. `screen_codec` 과 함께 켜지 않는다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        screen_codec_last: bool,
     },
     CaptureStop,
     /// 뷰어의 `ScreenRequest` · `ViewScreenRequest`(`wire`) — net 이 지금 실행의 것인지와 `SCREEN_FRAMES_IN_FLIGHT_MAX` 를 본 것.
@@ -238,6 +242,9 @@ pub enum NetToAgentMessage {
         /// `CaptureStart.screen_codec` 과 같다 — 뷰어가 보조 화면에도 화면 코덱을 알렸을 때(`Hello.screen_codec_views`)만 true.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         screen_codec: bool,
+        /// `CaptureStart.screen_codec_last` 와 같다(보조 화면도 화면 코덱을 알린 뷰어만).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        screen_codec_last: bool,
     },
     ViewCaptureStop { view: u8 },
     /// 이 뒤의 `Inject` 포인터 좌표는 그 보조 화면의 모니터 기준이다(0 = 주 화면). net 이 바뀔 때만 보낸다.
@@ -631,29 +638,33 @@ mod tests {
         assert_eq!(&frame[5..], br#"{"type":"SessionStart","label":"desk","permission":"control","unattended":false}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(start));
 
-        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440, boost: false, cursor: true, screen_codec: false };
+        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440, boost: false, cursor: true, screen_codec: false, screen_codec_last: false };
         let frame = encode_local_json_frame(&capture).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":1,"rung":2,"maxWidth":2560,"maxHeight":1440}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(capture));
         // 상자를 싣기 전의 net 이 보낸 모양은 기본 상자로 읽는다(boost 도 없으면 false, cursor 가 없으면 그린다)
         assert_eq!(
             decode_local_json_body::<NetToAgentMessage>(br#"{"type":"CaptureStart","displayId":0,"rung":1}"#),
-            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false })
+            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false })
         );
-        let boosted = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: true, cursor: true, screen_codec: false };
+        let boosted = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: true, cursor: true, screen_codec: false, screen_codec_last: false };
         let frame = encode_local_json_frame(&boosted).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"boost":true}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(boosted));
         // 영상에 커서를 그리지 않는 실행(§10-P)만 싣는다
-        let no_cursor = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: false, screen_codec: false };
+        let no_cursor = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: false, screen_codec: false, screen_codec_last: false };
         let frame = encode_local_json_frame(&no_cursor).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"cursor":false}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(no_cursor));
         // 화면 코덱은 켜진 실행만 싣는다 — 도우미 쪽 요청 · 초기화는 실행 번호 없이 간다(net 이 지금 실행의 것만 넘긴다)
         let screen_messages = [
             (
-                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true },
+                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true}"#[..],
+            ),
+            (
+                NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: false, screen_codec_last: true },
+                &br#"{"type":"CaptureStart","displayId":0,"rung":1,"maxWidth":1920,"maxHeight":1080,"screenCodecLast":true}"#[..],
             ),
             (NetToAgentMessage::ScreenRequest { view: 0, drawn: 4, up_to: 7, viewer_ms: 12 }, br#"{"type":"ScreenRequest","drawn":4,"upTo":7,"viewerMs":12}"#),
             (NetToAgentMessage::ScreenReset { view: 0 }, br#"{"type":"ScreenReset"}"#),
@@ -959,11 +970,15 @@ mod tests {
             (NetToAgentMessage::ScreenRequest { view: 1, drawn: 4, up_to: 7, viewer_ms: 12 }, &br#"{"type":"ScreenRequest","view":1,"drawn":4,"upTo":7,"viewerMs":12}"#[..]),
             (NetToAgentMessage::ScreenReset { view: 2 }, br#"{"type":"ScreenReset","view":2}"#),
             (
-                NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: true },
+                NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: true, screen_codec_last: false },
                 br#"{"type":"ViewCaptureStart","view":1,"displayId":1,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true}"#,
             ),
             (
-                NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: false },
+                NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: false, screen_codec_last: true },
+                br#"{"type":"ViewCaptureStart","view":1,"displayId":1,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodecLast":true}"#,
+            ),
+            (
+                NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: false, screen_codec_last: false },
                 br#"{"type":"ViewCaptureStart","view":1,"displayId":1,"rung":0,"maxWidth":1920,"maxHeight":1080}"#,
             ),
         ];

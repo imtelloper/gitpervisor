@@ -414,12 +414,18 @@ struct HostVideoRelay {
     view_rung: Option<u8>,
     /// 뷰어가 `Hello.screen_codecs` 로 자체 화면 코덱을 알렸다.
     viewer_screen_codec: bool,
-    /// 뷰어의 [동영상 모드] — 켜져 있으면 알렸어도 H.264 로 보낸다.
+    /// 뷰어의 [동영상 모드] — 켜져 있으면 알렸어도 H.264 를 먼저 청하고, 화면 코덱은 H.264 후보가 다 실패했을 때의 마지막 후보다.
     video_mode: bool,
     /// 마지막 `CaptureStart` 가 화면 코덱을 청했다. 그동안은 품질 사다리를 돌리지 않는다 — 사다리는 재시작으로 단을 바꾸는데 재시작은
     /// 코덱의 상태(뷰어가 가진 화면)를 버린다.
     /// 도우미가 화면 코덱을 못 띄워 H.264 로 내려가면(그 실행의 머리가 avcC 다) 거짓이 된다 — 그 실행부터 사다리가 돈다.
     sent_screen_codec: bool,
+    /// 마지막 `CaptureStart` 가 화면 코덱을 마지막 후보로 청했다([동영상 모드]). 그 실행이 화면 코덱으로 오면 `sent_screen_codec` 이 된다.
+    sent_screen_codec_last: bool,
+    /// [동영상 모드]인데 도우미가 마지막 후보인 화면 코덱 실행을 냈다 — 이 호스트에서 H.264 후보가 다 실패했다. 이 세션의 다음
+    /// `CaptureStart` 부터는 [동영상 모드]여도 화면 코덱을 먼저 청하고, 토글은 다시 띄우지 않는다(어느 쪽이든 화면 코덱이다).
+    /// ponytail: `screen_codec_unavailable` 와 같이 세션이 끝날 때까지다. H.264 가 일시적으로 실패한 것이면 다시 접속해야 H.264 로 돌아간다.
+    h264_unavailable: bool,
     /// 화면 코덱을 청했는데 도우미가 H.264 실행을 냈다(그 PC 에서 gsc 캡쳐가 안 뜬다 · 옛 도우미). 이 세션의 다음 `CaptureStart` 부터는
     /// 청하지 않는다 — 다시 띄울 때마다 실패할 gsc 를 먼저 시도하지 않게.
     /// ponytail: 세션이 끝날 때까지 H.264 다. 도우미가 일시적으로 실패한 것이면 다시 접속해야 gsc 로 돌아간다.
@@ -486,6 +492,8 @@ impl HostVideoRelay {
             viewer_screen_codec: false,
             video_mode: false,
             sent_screen_codec: false,
+            sent_screen_codec_last: false,
+            h264_unavailable: false,
             screen_codec_unavailable: false,
             run_is_screen: false,
             screen_frames_forwarded: 0,
@@ -556,7 +564,9 @@ impl HostVideoRelay {
     async fn start_capture_if_due(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
         if self.restart_gate.take_due_start(self.session_ms()) {
             let (max_width, max_height) = self.capture_box;
-            let screen_codec = self.viewer_screen_codec && !self.video_mode && !self.screen_codec_unavailable;
+            let screen_codec_usable = self.viewer_screen_codec && !self.screen_codec_unavailable;
+            let screen_codec = screen_codec_usable && (!self.video_mode || self.h264_unavailable);
+            let screen_codec_last = screen_codec_usable && !screen_codec;
             // 화면 코덱 실행은 사다리 밖이다 — 원본 크기 · boost 없이(계약 §3). 보조 화면은 자기 사다리가 없어 주 화면의 단을 쓴다
             let quality = match self.view_rung {
                 Some(rung) => (rung, false),
@@ -564,12 +574,13 @@ impl HostVideoRelay {
                 None => (self.ladder.rung(), self.ladder.peak_boost()),
             };
             let start = if self.view == 0 {
-                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor, screen_codec }
+                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor, screen_codec, screen_codec_last }
             } else {
-                NetToAgentMessage::ViewCaptureStart { view: self.view, display_id: self.display_id, rung: quality.0, max_width, max_height, screen_codec }
+                NetToAgentMessage::ViewCaptureStart { view: self.view, display_id: self.display_id, rung: quality.0, max_width, max_height, screen_codec, screen_codec_last }
             };
             send_to_agent(agent, &start).await?;
             self.sent_screen_codec = screen_codec;
+            self.sent_screen_codec_last = screen_codec_last;
             self.sent_quality = Some(quality);
             self.step_up_wanted_since_ms = None;
             self.capturing = true;
@@ -616,7 +627,7 @@ impl HostVideoRelay {
         }
         self.video_mode = on;
         eprintln!("remote-net: the viewer turned video mode {}", if on { "on" } else { "off" });
-        if !self.viewer_screen_codec || self.screen_codec_unavailable {
+        if !self.viewer_screen_codec || self.screen_codec_unavailable || self.h264_unavailable {
             return Ok(());
         }
         self.ladder = QualityLadder::new();
@@ -729,7 +740,7 @@ impl HostVideoRelay {
                     out
                 }
                 // 뷰어가 알리지 않았으면 청하지 않았다 — 옛 뷰어는 avcc 없는 머리에서 끊는다
-                CaptureRunItem::ScreenRunStarted { .. } if !self.sent_screen_codec => {
+                CaptureRunItem::ScreenRunStarted { .. } if !self.sent_screen_codec && !self.sent_screen_codec_last => {
                     eprintln!("remote-net: the agent started a screen codec run nobody asked for, dropping it");
                     self.abandon_run();
                     return false;
@@ -761,6 +772,13 @@ impl HostVideoRelay {
                         screen: Some(RemoteScreenStreamConfig::new(SCREEN_CODEC_NAME, &stream_header)),
                     };
                     let Some(out) = self.begin_run(header) else { return false };
+                    if self.sent_screen_codec_last {
+                        eprintln!("remote-net: video mode is on but every H.264 candidate failed on this host; view {} stays on {SCREEN_CODEC_NAME} for this session", self.view);
+                        // 화면 코덱 실행은 사다리 밖이다(재시작이 코덱의 화면을 버린다)
+                        self.sent_screen_codec = true;
+                        self.sent_screen_codec_last = false;
+                        self.h264_unavailable = true;
+                    }
                     eprintln!("remote-net: run {} of view {} started with codec {SCREEN_CODEC_NAME} at {}x{}", self.run_id, self.view, size.width, size.height);
                     out
                 }
@@ -877,6 +895,8 @@ impl HostExtraViews {
         relay.video_mode = main.video_mode;
         // 이 PC 에서 주 화면의 화면 코덱 캡쳐가 안 떴으면 보조 화면도 처음부터 H.264 로 — 실패할 것을 먼저 띄우지 않게
         relay.screen_codec_unavailable = main.screen_codec_unavailable;
+        // 주 화면이 [동영상 모드]에서 화면 코덱으로 내려갔으면 보조 화면도 처음부터 화면 코덱으로 — 같은 PC 의 같은 인코더다
+        relay.h264_unavailable = main.h264_unavailable;
         eprintln!("remote-net: view {view} opens display {display_id} at rung {rung}");
         relay.restart_capture(agent).await?;
         self.relays.push(relay);
