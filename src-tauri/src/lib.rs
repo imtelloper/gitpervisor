@@ -1504,6 +1504,9 @@ pub fn run() {
                 .level_for("rustls", log::LevelFilter::Warn)
                 .level_for("notify", log::LevelFilter::Warn)
                 .level_for("notify_debouncer_full", log::LevelFilter::Warn)
+                // GNOME Wayland 에는 data-control 프로토콜이 없어 arboard 가 클립보드를 열 때마다 "X11 로 내려간다"는 WARN 을 찍는다.
+                // 원격 뷰어의 클립보드 동기화가 0.4초마다 여니 접속 중 로그의 9할이 이 줄이었다(2026-12-20 VM: 3분 반에 562줄 중 514줄).
+                .level_for("arboard", log::LevelFilter::Error)
                 .max_file_size(10_000_000)
                 .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(8))
                 // 줄 머리는 QueuedLogger 가 호출 시각으로 이미 붙였다 — 플러그인이 또 붙이면 두 번 찍히고 시각도 "쓴 시각"이 된다.
