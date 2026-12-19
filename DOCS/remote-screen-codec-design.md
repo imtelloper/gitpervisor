@@ -132,8 +132,10 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
 
 인코더 판단만 바꾸는 것(탐색 · λ · 문턱 · 띠 나누기 판단 · 보정 계수)은 비트열이 그대로라 이름을 올리지 않는다. 대신 §8 규칙 안에 있어야 한다.
 
-`gsc1` 은 아직 한 번도 배포되지 않았다(브랜치 `screen-codec`). 그래서 2026-12-17 의 문법 변경(스트림 머리의 기둥 수 바이트 · 색 16×16 계수 문맥 · 복사와 문맥 벡터의 나이 · 변환층의 앞 장 참조[장 머리 1바이트 · 인터 MB 의 참조 번호])은 이름을 올리지 않고 넣었다 — **첫 릴리스 뒤부터** 위 1번이 적용된다.
-2026-12-18 의 문법 변경(밝기 보상 값의 단위 · 부호 문맥, 계수 자리 문법 — §10.6)도 같은 까닭으로 이름을 올리지 않았다.
+**`gsc1` 은 v0.29.0(2026-12-19)으로 배포됐다.** 이제 디코더가 읽는 것을 한 비트라도 바꾸면 위 1번(새 이름)이 반드시 필요하다 — 이미 설치된 v0.29.0 뷰어 · 호스트가
+`gsc1` 을 지금의 뜻으로 읽으므로, 이름을 그대로 두면 판이 섞인 접속에서 화면이 깨지거나 끊긴다.
+배포 전에는 옛 `gsc1` 을 가진 상대가 없어서 2026-12-17 의 문법 변경(스트림 머리의 기둥 수 바이트 · 색 16×16 계수 문맥 · 복사와 문맥 벡터의 나이 · 변환층의 앞 장 참조[장 머리 1바이트 · 인터 MB 의 참조 번호])과
+2026-12-18 의 문법 변경(밝기 보상 값의 단위 · 부호 문맥, 계수 자리 문법 — §10.6)은 이름을 올리지 않고 넣었다. 그 예외는 끝났다.
 
 ## 5. 보내기
 
@@ -143,14 +145,18 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
 
 | 무엇 | 모양 |
 |---|---|
-| `Hello`(뷰어 → 호스트) | `screenCodecs: ["gsc1"]`(비면 싣지 않음), `videoMode: bool`(false 면 싣지 않음) |
-| 영상 머리 `RemoteVideoStreamHeader` | `screen: { codec, streamHeader(base64) }`. gsc 실행이면 `avcc` 는 비어 싣지 않는다. 크기는 머리의 숫자가 아니라 `screen_stream_size` 로 읽는다 |
+| `Hello`(뷰어 → 호스트) | `screenCodecs: ["gsc1"]`(비면 싣지 않음), `videoMode: bool`(false 면 싣지 않음), `screenCodecViews: bool`(false 면 싣지 않음 — 2026-12-19. 보조 화면도 gsc 로 받는다. 새 뷰어는 `screenCodecs` 를 실을 때 언제나 같이 싣는다. `screenCodecs` 목록에 섞지 않는다 — 그 목록은 비트열 판 이름이다, §4.6) |
+| 영상 머리 `RemoteVideoStreamHeader` | `screen: { codec, streamHeader(base64) }`. gsc 실행이면 `avcc` 는 비어 싣지 않는다. 크기는 머리의 숫자가 아니라 `screen_stream_size` 로 읽는다. `view` ≥ 1(보조 화면)인 gsc 머리는 `screenCodecViews` 를 실은 뷰어에게만 간다 — 아니면 뷰어 net 이 규약 위반으로 끊는다(v0.29.0 뷰어가 그렇다) |
 | 영상 프레임 | 틀 그대로 `[u32 길이][u8 flags][u32 시각][본문]`, 본문 = 장 하나, 상한 4MiB. 초기화 장 = keyframe |
 | `ScreenRequest { runId, drawn, upTo, viewerMs }` | **누계 둘**: 이 실행에서 끝낸(그렸거나 버린) 장 수, 모두 합쳐 보내도 되는 장 수. 겹치거나 늦어도 안전하다. `viewerMs` = 마지막으로 끝낸 장이 창에 닿아 그려지기까지(§5.3) |
 | `ScreenReset { runId }` | 초기화 장을 청한다 |
-| `VideoMode { on }` | [동영상 모드] 토글. 바뀌면 호스트가 캡쳐를 다시 띄운다(새 실행) |
+| `ViewScreenRequest { view, runId, drawn, upTo, viewerMs }` · `ViewScreenReset { view, runId }` | 보조 화면(`view` = 1 ~ 3)의 당김(2026-12-19). 주 화면은 위 두 메시지 그대로다. 기존 메시지에 `view` 필드를 더하지 않은 까닭: 옛 호스트가 그 필드를 버리고 주 화면 요청으로 읽는다(선례 `Input` / `ViewInput`). 호스트는 0 · 범위 밖 번호 · 닫힌 화면의 것을 버린다 |
+| `VideoMode { on }` | [동영상 모드] 토글. 바뀌면 호스트가 캡쳐를 다시 띄운다(새 실행) — 보조 화면도 같이(§7) |
 
-옛 호스트는 새 메시지를 `Unknown` 으로 버린다. 호스트 안 FLV 파이프는 코덱 id 15 · `ScreenConfig` 태그를 더했다(`core/src/flv.rs`) — 와이어에는 나가지 않는다.
+옛 호스트는 새 메시지를 `Unknown` 으로 버리고 `Hello` 의 모르는 필드(`screenCodecViews`)도 버린다 — 와이어 타입에 `deny_unknown_fields` 가 없다. v0.29.0 호스트의 `Hello` 모양으로 새 `Hello` · `ViewScreen*` 를 읽는 시험이 `core/src/wire.rs` 에 있다.
+로컬 메시지(`GuiToViewerNetMessage` · `NetToAgentMessage` 의 `ScreenRequest` · `ScreenReset`)에는 `view`, `ViewCaptureStart` 에는 `screenCodec` 을 더했다(2026-12-19) —
+0 · 거짓이면 싣지 않아 주 화면의 바이트는 전과 같다. 로컬 링크는 판이 같아야 붙으므로 여기는 옛 판을 걱정하지 않는다.
+호스트 안 FLV 파이프는 코덱 id 15 · `ScreenConfig` 태그를 더했다(`core/src/flv.rs`) — 와이어에는 나가지 않는다.
 
 ### 5.2 당김(pull)
 
@@ -166,7 +172,8 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
    잃었을지 모르는 요청은 1초, 초기화는 5초마다 다시 보낸다 `[가정]`.
 3. 호스트 net 은 지금 실행의 것만 받아 `upTo ≤ 넘긴 장 + 8`, `drawn ≤ 넘긴 장` 으로 자르고 줄어들지 않을 때만 도우미로 넘긴다(`host.rs host_screen_request_to_forward`).
    `ScreenReset` 은 1초에 한 번만 따르되 늦게 온 것을 잃지 않는다(`HostScreenResetGate`).
-4. 도우미는 자식 stdin 에 **13바이트 고정 메시지** `[u8 종류][u32 LE drawn][u32 LE upTo][u32 LE viewerMs]` 를 쓴다(1 = 요청, 2 = 초기화). 자식이 한 번 더 자른다.
+   보조 화면은 중계마다 이 셈 · 간격을 따로 둔다. 실행 번호는 중계마다 따로 세므로 **화면 번호로 중계를 먼저 고른다**(2026-12-19 — 안 그러면 다른 화면의 누계를 올린다).
+4. 도우미는 그 화면 감독의 자식 stdin 에(`SessionGuard::screen_capture_for_view` — 0 = 주 화면, 닫힌 번호 · 범위 밖은 버린다) **13바이트 고정 메시지** `[u8 종류][u32 LE drawn][u32 LE upTo][u32 LE viewerMs]` 를 쓴다(1 = 요청, 2 = 초기화). 자식이 한 번 더 자른다.
    stdin EOF = 정상 끝, 모르는 종류 = `CAPTURE_EXIT_BAD_ARGS`.
 5. 자식은 몫이 있을 때만 **그때의 최신 화면**을 부호화한다. 바뀐 것이 없으면 아무것도 내지 않고 몫도 쓰지 않는다. 몫이 없는 동안은 100ms 마다 커서 모양만 본다.
 
@@ -195,9 +202,11 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
 
 | 언제 | 무엇을 |
 |---|---|
-| 접속 · 모니터 전환 · 해상도 변경 · 보안 화면 오가기 · [동영상 모드] 토글 | 캡쳐 자식이 새로 뜬다(새 실행). 첫 장이 초기화 장이다 |
-| 디코드 실패(확인값 · 순번 · 손상) · WebGL 컨텍스트 복구 · Worker 멎음 5초 · [새로 고침] | 뷰어가 `ScreenReset`. 실패 뒤 초기화 장까지 오는 장은 버리되 **`drawn` 에 센다**(안 세면 몫이 모자라 멎는다) |
+| 접속 · 모니터 전환 · 해상도 변경 · 보안 화면 오가기 · [동영상 모드] 토글(보조 화면 포함) | 캡쳐 자식이 새로 뜬다(새 실행). 첫 장이 초기화 장이다 |
+| 보조 화면: 같은 번호 · 같은 모니터로 다시 온 `OpenView`(창이 다시 붙음 · [다시 보기]) | 새 실행(`restart_capture`, 2026-12-19). 전에는 호스트가 아무것도 하지 않아 다시 붙은 창의 새 디코더가 그리지 못했다 |
+| 디코드 실패(확인값 · 순번 · 손상) · WebGL 컨텍스트 복구 · Worker 멎음 5초 · [새로 고침] | 뷰어가 `ScreenReset`(보조 창은 `ViewScreenReset`). 실패 뒤 초기화 장까지 오는 장은 버리되 **`drawn` 에 센다**(안 세면 몫이 모자라 멎는다) |
 | 한 세션에서 실패 2번째 · 3번째 | 2번째: SIMD 판을 버리고 스칼라 판 Worker + 초기화. 3번째: 이 세션은 [동영상 모드](H.264)로 내려간다 |
+| 보조 화면 창에서 실패 2번째 · 3번째(2026-12-19) | 2번째는 같다(창마다 센다). 3번째: 세션을 [동영상 모드]로 내리지 않는다 — 주 화면까지 H.264 가 된다. 그 창의 디코더만 처음(SIMD 판)부터 다시 띄워 같은 실행을 초기화 장으로 잇는다(다시 붙지 않는다). 회복 예산(`planRemoteVideoRecovery`, 30초에 5번)을 넘으면 디코더를 멈추고 실패 표시 + [다시 보기]. 예산 장부는 다시 붙기를 건너 남는다 — 전에는 붙을 때마다 비워져 상한이 걸리지 않았다 |
 | 도우미가 gsc 자식을 못 띄움 | 후보 목록의 다음(H.264)으로 내려가고, 호스트 net 은 그 세션 동안 gsc 를 다시 청하지 않는다 |
 
 ## 6. 앱에 넣기
@@ -215,14 +224,14 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
 |---|---|
 | 캡쳐 자식 당김 루프 · stdin 메시지 · 상한 넘침 · 화질 눈금 | `agent/src/screen_codec_capture.rs`(스레드 = 코어 절반, 1 ~ 8. 기둥이 여럿이면 코어의 2/3, 많아야 16 — 기둥마다 고르게 나눈다) · `screen_rate_control.rs` |
 | gsc 후보(맨 앞, 화면 크기 그대로 — 짝수로 내리지 않음, 뷰어 상자 안으로) | `agent/src/capture_args.rs`, OS 마다 `desktop_*.rs` · `desktop_backend.rs` |
-| 자식 stdin 파이프 | `agent/src/capture_supervisor.rs`(gsc 자식만), SYSTEM 중계 `input_relay_windows.rs`(`-in`) |
+| 자식 stdin 파이프 | `agent/src/capture_supervisor.rs`(gsc 자식만 — 감독마다 하나, 보조 화면 감독도 자기 것), 화면 번호로 감독 고르기 `session_guard.rs screen_capture_for_view`, SYSTEM 중계 `input_relay_windows.rs`(`-in`) |
 | 세션 · 요청 자르기 · 초기화 간격 · 동영상 모드 | `net/src/host_session.rs` · `net/src/host.rs` |
 | 머리 검사 · `Hello` | `net/src/viewer.rs` |
-| 창 ↔ 앱 커맨드 | `src-tauri/src/commands/remote.rs`(`remote_viewer_screen_request` · `_screen_reset` · `_video_mode`, `remote_viewer_connect` 의 `screenCodec` · `videoMode`), 창 허용 목록 `remote_viewer_link.rs` |
-| TS | `src/lib/ipc.ts`(요청은 초당 수십 번이고 누계라 `invoke` 그대로, 초기화 · 토글은 `callMutating`), `screen-codec.worker.ts`, `screen-codec-client.ts`, `remote-video-decoder.ts`, `remote-viewer-video-mode.ts`, `components/remote/RemoteViewerSession.tsx` · `RemoteViewerToolbar.tsx`, 문구 `i18n/text-remote.ts` |
+| 창 ↔ 앱 커맨드 | `src-tauri/src/commands/remote.rs`(`remote_viewer_screen_request` · `_screen_reset` · `_video_mode`, `remote_viewer_connect` 의 `screenCodec` · `videoMode`), 창 허용 목록 `remote_viewer_link.rs`. 보조 창도 같은 요청 · 초기화 커맨드를 부르고 화면 번호는 앱이 그 창의 라벨로 정한다(`viewer_net_send_for_window_view` — 창이 남의 화면 번호를 고르지 못한다) |
+| TS | `src/lib/ipc.ts`(요청은 초당 수십 번이고 누계라 `invoke` 그대로, 초기화 · 토글은 `callMutating`), `screen-codec.worker.ts`, `screen-codec-client.ts`, `remote-video-decoder.ts`, `remote-viewer-video-mode.ts`, `components/remote/RemoteViewerSession.tsx` · `RemoteViewerToolbar.tsx`, 보조 창 `RemoteViewerViewWindow.tsx`, 문구 `i18n/text-remote.ts` |
 | WASM 굽기 | `scripts/build-screen-codec-wasm.mjs` — predev · prebuild · predev:app · pretest:unit · e2e 드라이버가 부른다. CI 는 `wasm32-unknown-unknown` 타깃을 더했다 |
 
-뷰어는 `Worker` 와 `WebAssembly` 가 있으면 `Hello` 에 gsc1 을 싣는다. H.264 디코더가 없는 PC(Windows N 등)도 gsc 가 되면 접속한다 — 둘 다 없을 때만 "풀 수 없음"이다.
+뷰어는 `Worker` 와 `WebAssembly` 가 있으면 `Hello` 에 gsc1 을 싣는다. H.264 디코더가 없는 PC(Windows N 등)도 gsc 가 되면 접속한다 — 둘 다 없을 때만 "풀 수 없음"이다. 그런 PC 에서 보조 화면(다른 모니터 새 창)은 호스트도 새 판이어야 열린다(§6.3).
 호스트 설정의 OpenH264 [파일에서 가져오기]는 지웠다(자동 받기 · 끄기 · Cisco 표시는 남았다 — 옛 뷰어 · [동영상 모드]가 쓴다).
 
 ### 6.2 OS · 권한 · 뷰어 창
@@ -240,18 +249,37 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
   화면이 멈춰 아래 띠가 통째로 검정이라 빠지면 60ms 뒤에 그려진다. 띠 수 · 60ms 는 `wire.rs` 와 `screen-codec-client.ts` 에 같이 있다.
 - 세로 기둥이 여럿인 실행은 기둥마다 Worker 하나(WASM 인스턴스 하나)를 띄워 장을 모두에 보내고, 같은 장의 답이 다 모이면 한 번에 그린다
   (`RemoteScreenColumnGather` — 기둥마다 따로 그리면 화면이 찢어진다). 기둥 하나라도 못 풀면 그 장 전체가 실패이고 실패는 한 번만 센다.
-  SharedArrayBuffer 는 쓰지 않는다 — 앱 전체의 격리 헤더를 바꿔야 한다.
+  SharedArrayBuffer 는 쓰지 않는다 — 앱 전체의 격리 헤더를 바꿔야 한다. 보조 화면 창도 창마다 이 묶음을 따로 띄운다(Worker 수 상한은 없다 — §13).
 - `.wasm` 은 커밋하지 않는다(`src/lib/screen-codec-wasm/`, gitignore).
 
 ### 6.3 모니터 여러 개 보기와 맞물림(2026-12-18 main 병합)
 
 main 의 "다른 모니터를 새 창으로"(보조 화면 — `remote-desktop-design.md` §6.8)와 함께 쓸 때 정한 것 `[확인]`:
 
-- **gsc 는 주 화면(view 0)만이다. 보조 화면은 언제나 H.264 다** — 옛 상대 · [동영상 모드]와 똑같이. 당김 규약(`ScreenRequest` 누계 · 자식 stdin ·
-  `ScreenReset`)과 창의 Worker 디코더가 화면 하나만 알고, 화면마다 나누려면 와이어에 화면 번호 · 창마다 디코더가 새로 필요해서다.
-  막는 곳 셋: 도우미 `view_capture_child_specs` 가 gsc 후보를 넣지 않고, 호스트 net 의 보조 화면 중계는 `viewer_screen_codec` 이 늘 거짓이며,
-  뷰어 net 은 `view` ≥ 1 인 gsc 실행을 규약 위반으로 끊는다. 그래서 WebCodecs 가 없는 뷰어(N 판 등)에서는 보조 화면이 열리지 않는다(창이 실패를 보인다).
-- 보조 화면은 원래대로 열 때 주 화면 사다리의 단을 쓴다. gsc 세션에서는 그 사다리가 돌지 않으므로 처음 단(가장 높은 단)이다.
+- **보조 화면도 gsc1 이다**(2026-12-19, 뷰어가 `Hello.screenCodecViews` 를 실었을 때). 주 화면과 같은 실행 · 당김 규약을 쓰고, 당김은 화면 번호를 단
+  `ViewScreenRequest` · `ViewScreenReset`(§5.1)으로 한다. 호스트는 화면마다 중계 · 요청 누계 · 초기화 간격을, 도우미는 화면마다 감독 · 자식 stdin 을 따로 둔다.
+  뷰어는 창마다 디코더(Worker 묶음)가 하나이고, 보조 창은 자기 화면의 당김만 보낸다(화면 번호는 앱이 창 라벨로 정한다 — 새 커맨드는 없다).
+  보조 창에도 [새로 고침]과 코덱 이름이 보인다. 2026-12-18 병합 때는 gsc 가 주 화면(view 0)만이었고 보조 화면은 언제나 H.264 였다 — 그때 막던 곳 셋은 이렇게 바뀌었다:
+  - 도우미 `view_capture_child_specs` 는 `ViewCaptureStart.screenCodec` 이 참이면 gsc 후보를 맨 앞에 둔다(주 화면과 같은 순서). 거짓이면 전처럼 H.264 후보만이다.
+  - 호스트 net 의 보조 화면 중계는 `host_viewer_screen_codecs` 가 "주 화면 gsc 를 알렸고 `screenCodecViews` 도 실었다"일 때만 gsc 를 청한다(`HostExtraViews.screen_codec`).
+    주 화면의 gsc 캡쳐가 그 PC 에서 안 떴으면(`screen_codec_unavailable`) 새로 여는 보조 화면도 처음부터 H.264 다.
+  - 뷰어 net 의 `view == 0` 조건을 지웠다 — gsc 를 알린 새 뷰어는 언제나 `screenCodecViews` 도 싣는다(같은 웹뷰 · 같은 번들이라 주 창이 풀면 보조 창도 푼다).
+    알리지 않은 뷰어에게 온 보조 화면 gsc 머리는 여전히 규약 위반이다.
+
+  **옛 판과는 지금처럼 H.264 다.** v0.29.0 뷰어는 `view` ≥ 1 인 gsc 실행을 받으면 세션 전체를 끊으므로 호스트는 그 표시가 없으면 청하지 않는다(시험:
+  `host_viewer_screen_codecs` 의 v0.29.0 칸 · `wire.rs` 의 v0.29.0 `Hello` 모양 디코드). 옛 호스트(v0.29.0 이하)는 `screenCodecViews` 를 버리고 보조 화면을
+  H.264 로 보낸다 — H.264 디코더가 없는 뷰어(N 판 등)에서는 그 창이 열리지 않고 "원격 PC 의 Gitpervisor 가 옛 버전이면 업데이트하라"는 안내를 보인다(`viewWindowNeedsH264` — 전에는 일반 실패 문구였다). 호스트 쪽 판이라 피할 수 없다.
+
+  자동 시험 `[확인]`: 가짜 도우미에 모니터 둘(`GPV_REMOTE_FAKE_DISPLAY_COUNT=2`)을 두고 중계 세션 시험(`net/tests/relay_session.rs`)이 gsc 보조 화면 · 옛 뷰어 흉내 ·
+  닫고 다시 열기 · 같은 모니터 다시 청하기를 지난다. 보조 화면 e2e 는 아직 없다.
+  미실측 — **실기 필수**: 실물 다중 모니터 PC(gsc 보조 화면 둘 이상 동시 부호화), H.264 디코더가 없는 실제 뷰어, Linux · macOS 호스트의 보조 화면(X11 · macOS 갈래는 Windows 개발기에서 컴파일되지 않아 CI 로만 본다).
+- **같이 고친 결함 넷**(2026-12-19 — 코드를 읽어 찾았고 새 시험으로 막았다 — 앞의 둘은 중계 세션 시험, 뒤의 둘은 웹뷰 없이 부를 수 없어 소스를 읽는 시험(`remote_viewer_link.rs` · `tests/remote/check-remote-frontend.mjs`)과 단위 시험이다. 넷 다 코덱과 상관없는 보조 화면 경로라 H.264 보조 화면에도 걸렸을 것이다 `[추정]`):
+  - 닫았다 같은 번호로 다시 열면 화면이 안 나왔다 — 새 중계가 실행 번호를 처음부터 세어, 화면마다 지난 번호 이하를 버리는 뷰어 net 이 버렸다. 호스트가 화면마다 닫힌 중계의 마지막 번호를 기억해 잇는다(`HostExtraViews.closed_run_ids`).
+  - 보조 창의 디코더가 실패하면 복구되지 않았다 — 같은 모니터로 다시 청하면 호스트가 아무것도 하지 않았다. 이제 새 실행이다(§5.4).
+  - 보조 창이 다시 붙을 때, 옛 페이지가 끝냈다고 돌려주지 않은 바이트가 역압 셈에 남아 다시 붙을 때마다 세션 상한에 쌓였다(끝내 주 창까지 멎을 수 있다). 붙을 때마다 그 몫을 뺀다(`remote_viewer_link.rs viewer_view_window_attached`).
+  - 보조 창의 회복 횟수 장부가 다시 붙을 때마다 비워져 30초 5번 상한이 걸리지 않았다(실패하는 창이 끝없이 다시 붙는다). 장부를 붙기 밖에 둔다(§5.4).
+- gsc 로 가는 보조 화면은 품질 단을 쓰지 않는다(gsc 후보는 화면 크기 그대로, 뷰어 상자 안으로). H.264 로 가는 보조 화면(옛 뷰어 · [동영상 모드] · gsc 를 못 띄운 PC)은
+  원래대로 열 때 주 화면 사다리의 단을 쓴다 — gsc 세션에서는 그 사다리가 돌지 않으므로 처음 단(가장 높은 단)이다.
 - 주 화면의 모니터 전환 · 구성 변경은 새 캡쳐 자식(새 실행)이라 초기화 장 · 요청 누계(`begin_run`) · 화질 눈금(자식의 새 `screen_rate_control`)이 처음부터다.
   주 화면이 보조 화면이 보던 모니터를 고르면 그 보조 화면을 닫고(`ViewEnded`) 전환한다 — main 의 규칙 그대로.
 - 영상 머리는 `view` 와 `screen` 을 둘 다 싣는다(둘 다 기본값이면 빠진다). 축소 화면 자식(`--snapshot`)은 gsc 인자가 아니어서 stdin 파이프를 받지 않는다.
@@ -259,7 +287,8 @@ main 의 "다른 모니터를 새 창으로"(보조 화면 — `remote-desktop-d
 ## 7. [동영상 모드]
 
 자동으로 섞지 않는다. 툴바 [동영상 모드]를 켜면 세션이 H.264 경로(그래픽카드 인코더가 있으면 그것)로 간다. 탭마다 기억하고, 다시 접속 · 창 옮기기에도 유지되며 디스크에는 저장하지 않는다.
-gsc 실행에서만 [새로 고침]이 보인다. 통계 줄에 지금 코덱(H.264 / gsc1)이 나온다.
+세션의 모든 화면에 걸린다 — 켜고 끌 때 호스트가 보조 화면 중계도 다시 띄우고, 보조 창은 새 머리를 받아 디코더를 바꾼다(2026-12-19). 보조 창에 따로 토글을 두지 않는다.
+gsc 실행에서만 [새로 고침]이 보인다(보조 창에도). 통계 줄에 지금 코덱(H.264 / gsc1)이 나온다 — 보조 창은 제목줄에.
 
 동영상 장면에서의 차이 `[실측]`: 전체 화면 동영상(눈금 40)은 HEVC 보다 밝기 기준 58% 크고, 인코드 47 · WASM 디코드 34ms 라 초당 20장 안팎이다. 작은 동영상 창은 인코드 10ms 로 30장이 된다.
 
@@ -329,7 +358,10 @@ gsc 실행에서만 [새로 고침]이 보인다. 통계 줄에 지금 코덱(H.
 
 ### 10.1 조건
 
-Core Ultra 9 275HX(P코어에 묶은 8스레드), 1920×1080 · 120장 장면, RTT 20ms. 장면은 브라우저로 그린 앱 화면 흉내와 공개 사진 · 영상이다 — **실제 화면을 캡쳐해 재지 않았다.**
+Core Ultra 9 275HX(논리 코어 16 ~ 23 에 묶은 8스레드 — 마스크 `0xFF0000`), 1920×1080 · 120장 장면, RTT 20ms.
+처음에는 이것을 "P코어에 묶은 8스레드"라고 적었는데 틀렸다: 2026-12-19 에 코어 종류를 다시 읽어 보니 이 PC 의 P코어는 논리 0 · 1 · 10 ~ 13 · 22 · 23 이라,
+그 여덟은 **E코어 6 + P코어 2** 다 `[실측]`. §10 의 "8스레드" 인코드 숫자는 이 조건의 값이며 고치지 않고 둔다. 같은 날 같은 벤치로 견준 1080p 전체 화면 동영상(눈금 40) 인코드 p50 / p95:
+`0xFF0000` 44.1 / 52.0ms · 묶지 않음 42.2 / 48.5ms, P코어 8개(`0xC03C03`)에 묶으면 p50 39ms 안팎 `[실측]` — P코어만 쓰는 호스트에서는 표보다 조금 빠를 수 있다. 장면은 브라우저로 그린 앱 화면 흉내와 공개 사진 · 영상이다 — **실제 화면을 캡쳐해 재지 않았다.**
 상대: x265 medium 4:4:4(움직임 찾기 1024), libaom AV1 화면 설정 4:4:4, NVENC HEVC 4:4:4 p7, 그리고 쓰던 H.264(Media Foundation 4:2:0). 개발용 24장면 + 처음 보는 8장면.
 크기 · 화질은 우리 디코더가 푼 화소로 쟀고, 검증자가 여덟 점을 따로 다시 재 바이트까지 같았다.
 
@@ -575,12 +607,15 @@ HEVC 와의 거리는 좁혀졌지만 뒤집히지 않았다 `[실측 — HEVC �
 **한 것** `[확인: 브랜치 screen-codec]`: 크레이트(세 층 · 범위 부호기 · 초기 표 · 해시 · 스레드 풀 · WASM ABI), 캡쳐 자식 당김 루프와 화질 눈금, 와이어 · 도우미 ·
 호스트 net · 뷰어 net, SYSTEM 중계의 stdin 파이프, 앱 커맨드 · Worker · 부분 업로드 · 물러나기 단계, 툴바 [동영상 모드] · [새로 고침] · 통계 코덱 이름,
 OpenH264 [파일에서 가져오기] 제거, CI wasm32 타깃, e2e 74(prod 포함), 단위 시험. 2026-12-17 개선(큰 화면 세로 기둥 · 첫 화면 띠 · 변환 결정 속도 · 색 계수 문맥 · 구조층 앞 장 참조)은 §10.4, 2026-12-18 뷰어 WASM 손 커널은 §10.5, 같은 날의 지도 · 사진 · 동영상(조기 skip 한 번 더 거르기 · 밝기 보상 값의 비트 · 계수 자리 문법)은 §10.6.
+v0.29.0(2026-12-19)으로 배포했다(주 화면). 그 뒤 main 에 보조 화면(다른 모니터 새 창)의 gsc 와 보조 화면 결함 넷을 넣었다(2026-12-19, §6.3) — 다음 판부터 나간다.
 
 **남은 것**
 
 | 무엇 | 조건 |
 |---|---|
-| 릴리스 | 사용자 결정. main 병합은 2026-12-18(§6.3). 릴리스 전 `node tests/e2e/shard.mjs prod`, 긴 퍼징(`GSC_FUZZ_CASES=40000`)과 4K e2e 한 번(§11) |
+| 다음 릴리스(보조 화면 gsc 포함) | 사용자 결정. 릴리스 전 `node tests/e2e/shard.mjs prod`, 긴 퍼징(`GSC_FUZZ_CASES=40000`)과 4K e2e 한 번(§11). 비트열을 바꿨으면 판 이름부터(§4.6) |
+| 보조 화면 gsc 의 e2e · 실기 | e2e(가짜 모니터 둘 — 보조 창의 Worker · WASM 이 CSP 아래 실제 창에서 도는지, prod 포함)는 아직 없다. 실물 다중 모니터 · H.264 디코더가 없는 실제 뷰어 · Linux · macOS 호스트의 보조 화면은 **실기 필수**(§6.3) |
+| 보조 화면의 자원 천장 | 조건부 — 잰 값이 문제를 보일 때: 보조 창 Worker 수 상한(지금은 창마다 기둥 수만큼), 보조 창에 왕복 넘기기(지금은 요청 창 2 고정), 화면 여럿일 때 인코더 스레드 몫 나누기(§13) |
 | CI 의 네이티브 = WASM 대조 · 규칙 소스 테스트 | §11 의 "없다" |
 | macOS · Linux 호스트, WKWebView · WebKitGTK 뷰어 / SYSTEM 화면(잠금 · UAC · 로그온) — Windows 10 · 11 · Server, **N 판 한 대** | **실기 필수** / VM 실기 |
 | 실제 화면 캡쳐로 하루 써 보기 | Windows ↔ Windows, 실제 배경 화면 · 동영상 섞인 작업 |
@@ -598,4 +633,8 @@ Cisco 를 자동으로 받는 코드는 남는다 — 옛 뷰어와 [동영상 �
 | WebKit 두 웹뷰에서 WASM · SIMD 가 다르게 돈다 | 스칼라 판 · 확인값 · 실패 2번째에 스칼라, 3번째에 H.264 |
 | 뷰어 창 메시지 상한(초당 300건 · 미반환 8MiB) | 장 하나 = 메시지 하나, 걸린 장은 많아야 8. 장 상한 4MiB |
 | 코덱을 우리가 떠안는다 · 동영상 위주 사용자에게 나빠진다 | 정수만 · 한 크레이트 · 매 장 확인값 · 언제든 [동영상 모드] · 통계 줄의 코덱 이름 |
-| 비트열을 고치고 판 이름을 안 올린다 | 고정 벡터 시험이 빨개지고, 그 실패 문구가 이름을 올리라고 한다 |
+| 비트열을 고치고 판 이름을 안 올린다 | 고정 벡터 시험이 빨개지고, 그 실패 문구가 이름을 올리라고 한다. v0.29.0 이 나간 뒤라 예외가 없다(§4.6) |
+| 보조 화면 gsc 를 v0.29.0 뷰어에 보내면 그 세션 전체가 끊긴다(2026-12-19) | 호스트는 `Hello.screenCodecViews` 가 있을 때만 청한다 — `host_viewer_screen_codecs` 시험(v0.29.0 칸)과 `wire.rs` 의 v0.29.0 `Hello` 모양 디코드 시험 |
+| 보조 화면의 뷰어 Worker 수(2026-12-19) | 창마다 기둥 수(1 · 2 · 4)만큼 띄운다 — 4K 창 넷이면 Worker 16개, 메모리 약 2.8GB `[추정]`. **재지 않았다.** 상한은 Worker 하나가 기둥 여럿을 차례로 푸는 길이고, 잰 값이 문제를 보일 때 한다(`RemoteViewerViewWindow.tsx` 의 `ponytail:` 주석) |
+| 호스트 스레드 과다 구독(2026-12-19) | 주 화면과 보조 화면 셋이 동시에 gsc 로 돌면 캡쳐 자식마다 따로 코어 절반(기둥이 여럿이면 2/3)의 스레드를 잡는다 — 합치면 코어 수를 넘는다 `[추정]`. **재지 않았다.** 화면마다 몫을 나누는 것은 재 보고 정한다 |
+| 보조 창의 요청 창이 늘 2(2026-12-19) | 보조 창은 왕복을 받지 않는다(경로 · 링크 상태는 주 창에만 온다) — 왕복 100ms 길에서 보조 화면은 초당 약 20장이 천장이다 `[추정 — 창 2 / 왕복]`. 넘기려면 앱이 보조 창에도 왕복을 보내야 한다 |
