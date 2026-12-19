@@ -686,6 +686,9 @@ async function domBlock({ cdp, r }) {
       // 완료 작업의 지난 마감일은 빨갛지 않아야 한다(2026-12-07 사용자 보고) — 완료 전엔 빨간 칸이 있어야 단언이 의미가 있다.
       const overRowDanger = `!!document.querySelector('[data-gpv="pm-table-row"][data-pm-task-id="${T.over}"] .text-danger')`;
       r.check("표: 완료 전 기한 지난 작업의 마감일 칸은 빨갛다", (await cdp.eval(overRowDanger)) === true);
+      // 9b 기준은 9a(b0)가 아니라 완료 직전 값이다 — 캘린더 단계의 작업(마감 = 이번 달 10~25일)이 그새 오늘을 지나
+      // 기한 지남에 더해진다(2026-12-19: 12-17 로 끌린 작업 때문에 before=after=1).
+      const bPre = await poll(() => badgeVsSum(cdp), (v) => v?.match, 25);
       const bulkBtn = `[...(${inModal('[data-gpv="pm-table-bulk"]')})?.querySelectorAll("button") ?? []].find((b)=>${J(BULK_STATUS)}.includes(b.textContent.trim()))`;
       const bb = await poll(() => io.rectOf(bulkBtn), (v) => !!v, 15);
       if (r.check("표: 일괄 막대 [상태]", !!bb)) {
@@ -706,11 +709,12 @@ async function domBlock({ cdp, r }) {
         r.check("표: 완료한 작업은 마감일이 지났어도 빨갛지 않다", dangerGone === false);
 
         // ── 9b. 기한 지난 작업을 끝냈으니 배지가 하나 준다 ──
-        const b1 = await poll(() => badgeVsSum(cdp), (v) => v?.match && v.sum === (b0?.sum ?? NaN) - 1, 25);
+        const aOver = (b) => b?.list.find((p) => p.id === A)?.overdueCount ?? NaN;
+        const b1 = await poll(() => badgeVsSum(cdp), (v) => v?.match && v.sum === (bPre?.sum ?? NaN) - 1, 25);
         r.check(
           "기한 지남 배지: 완료 처리 뒤 합이 1 줄고 배지도 같다(0 이면 없다)",
-          !!b1?.match && b1.sum === (b0?.sum ?? NaN) - 1 && b1.list.find((p) => p.id === A)?.overdueCount === 0,
-          J({ before: b0?.sum, after: b1?.sum, text: b1?.text }),
+          !!bPre?.match && !!b1?.match && b1.sum === bPre.sum - 1 && aOver(b1) === aOver(bPre) - 1,
+          J({ before: bPre?.sum, after: b1?.sum, text: b1?.text, aOver: [aOver(bPre), aOver(b1)] }),
         );
       }
     }

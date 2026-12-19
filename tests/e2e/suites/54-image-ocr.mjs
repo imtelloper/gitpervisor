@@ -369,6 +369,9 @@ export async function run({ cdp, report: r, fix }) {
 
       // ── ④ 패널 · ⑤ 강조 · ⑥ 복사 · ⑦ 닫기 ────────────────────────────────
       savedClip = await clipboard();
+      // 포인터를 창 구석으로 치운다 — 앞 스위트(14 의 셀 끌기 등)가 남긴 CDP 포인터 자리에 패널 줄이 뜨면 Chromium 이
+      // 레이아웃 뒤 mouseover 를 보내 hover 없이 강조가 생긴다(2026-12-19 샤드 1: hover전=1).
+      await cdp._send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0, button: "none", buttons: 0 });
       const clicked = await clickRun();
       const p1 = await poll(panel, (v) => !!v && v.lines.length > 0, 40, 250);
       r.check(
