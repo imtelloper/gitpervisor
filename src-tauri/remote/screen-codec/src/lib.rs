@@ -184,7 +184,7 @@ impl ScreenEncoder {
         Self::new_with_columns(width, height, threads, screen_codec_columns(width, height))
     }
 
-    /// 기둥 수를 정해 연다 — 측정 도구 · 시험용. 앱은 `new` 가 크기로 고른 수를 쓴다.
+    /// 기둥 수를 정해 연다 — 측정 도구 · 시험, 그리고 도우미가 [화면] 단계의 기둥 수 하한(크기로 고른 수보다 많을 때)으로 쓴다.
     #[doc(hidden)]
     pub fn new_with_columns(width: u32, height: u32, threads: usize, columns: usize) -> Result<Self, ScreenCodecError> {
         check_screen_edges(width, height)?;

@@ -17,7 +17,7 @@ use gpv_remote_core::local_frame::{
     NetToAgentMessage, AGENT_ELEVATED_TOKEN_CHECK_ARG, LOCAL_FRAME_PREFIX_BYTES,
 };
 use gpv_remote_core::redacted::Redacted;
-use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteScreenProfile, RemoteSessionEndReason};
 use serde_json::json;
 
 const TEST_APP_VERSION: &str = "0.0.0-test";
@@ -56,13 +56,14 @@ fn main() {
     the_capture_child_dies_with_a_killed_agent(CaptureChild::TestPattern, "test-pattern", 5);
     clipboard_text_crosses_a_fake_control_session();
     a_screen_codec_capture_sends_only_what_the_viewer_asked_for();
+    a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child();
     #[cfg(feature = "remote-fault-injection")]
     {
         injected_screen_codec_faults_take_the_supervisors_recovery_paths();
-        println!("fake_agent_process: 11 scenarios passed (with fault injection)");
+        println!("fake_agent_process: 12 scenarios passed (with fault injection)");
     }
     #[cfg(not(feature = "remote-fault-injection"))]
-    println!("fake_agent_process: 10 scenarios passed (fault injection not compiled: --features remote-fault-injection runs one more)");
+    println!("fake_agent_process: 11 scenarios passed (fault injection not compiled: --features remote-fault-injection runs one more)");
 }
 
 /// 결함 주입(피처 `remote-fault-injection`, 도우미 src/capture_fault_injection.rs)이 실제 프로세스에서 감독의 복구 갈래를 태우고, 갈래마다 앱 로그의
@@ -153,7 +154,7 @@ impl FaultedScreenCodecSession {
         fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(&input_log.0).env("GPV_REMOTE_FAULT", fault);
         let mut agent = AgentUnderTest::spawn(&mut fake_agent);
         agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::View, unattended: false });
-        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 2, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 2, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
         assert_eq!(agent.next_message(), AgentToNetMessage::LockSupport { can_lock: true });
         assert!(matches!(agent.next_message(), AgentToNetMessage::Displays { .. }));
         Self { agent, _input_log: input_log }
@@ -205,7 +206,7 @@ fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
     fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(&input_log.0);
     let mut agent = AgentUnderTest::spawn(&mut fake_agent);
     agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::View, unattended: false });
-    agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 2, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false });
+    agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 2, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
     assert_eq!(agent.next_message(), AgentToNetMessage::LockSupport { can_lock: true });
     assert!(matches!(agent.next_message(), AgentToNetMessage::Displays { .. }));
     let capture_child = WatchedProcess::open(agent.capture_child_pid());
@@ -251,6 +252,57 @@ fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
     agent.to_agent = None;
     assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
     assert!(capture_child.exits_within(Duration::ZERO), "the capture child outlived an agent that exited normally");
+}
+
+/// [화면] 단계(`CaptureStart.screen_profile`)가 실제 캡쳐 자식까지 닿는다: 1920x1080 가짜 화면을 느린 회선으로 청하면 1280x720 · 기둥 둘 ·
+/// 초당 20장 상한의 gsc 실행이 오고 장이 풀린다. 시험 무늬는 요청 크기로 그리므로 축소기(D3D11 · 면적 평균)는 지나지 않는다 — 인자 · 스트림
+/// 머리까지를 잰다(축소 화질은 capture_frame_scale 시험과 실기).
+fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
+    use gpv_screen_codec::ScreenDecoder;
+    let input_log = HarnessInputLog::new("screen-profile");
+    let mut fake_agent = Command::new(std::env::current_exe().unwrap());
+    fake_agent.args(["--child", "--fake", "--fake-input-log"]).arg(&input_log.0).env("GPV_REMOTE_FAKE_CAPTURE_SIZE", "1920x1080");
+    let mut agent = AgentUnderTest::spawn(&mut fake_agent);
+    agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::View, unattended: false });
+    agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::SlowLink });
+    assert_eq!(agent.next_message(), AgentToNetMessage::LockSupport { can_lock: true });
+    assert!(matches!(agent.next_message(), AgentToNetMessage::Displays { .. }));
+
+    let mut parser = FlvVideoParser::new();
+    let (mut header, mut decoded) = (None, 0);
+    while decoded < 2 {
+        let AgentOutput::Video(chunk) = agent.next_output() else { continue };
+        parser.feed(&chunk);
+        while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
+            match item {
+                FlvVideoItem::ScreenConfig(bytes) => header = Some((ScreenDecoder::new(&bytes).expect("the stream header is not gsc1"), bytes)),
+                FlvVideoItem::Frame { data, .. } => {
+                    let (decoder, _) = header.as_mut().expect("a frame came before the stream header");
+                    decoder.decode(&data).unwrap_or_else(|problem| panic!("frame {decoded} does not decode: {problem}"));
+                    decoded += 1;
+                }
+                FlvVideoItem::CursorShape(_) => {}
+                FlvVideoItem::AvcConfig(_) => panic!("a screen codec run sent an avcC"),
+            }
+        }
+    }
+    let (decoder, bytes) = header.unwrap();
+    // 머리 9번째 바이트가 기둥 수다(screen_columns.rs)
+    assert_eq!((decoder.size().width, decoder.size().height, bytes[8]), (1280, 720, 2), "the slow link run");
+
+    agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
+    loop {
+        if let AgentOutput::Message(AgentToNetMessage::SessionEnded { .. }) = agent.next_output() {
+            break;
+        }
+    }
+    agent.to_agent = None;
+    assert_eq!(agent.exit_code(), gpv_remote_agent::AGENT_EXIT_OK);
+    let mut log = Vec::new();
+    while let Ok(line) = agent.agent_log_lines.recv_timeout(STEP_TIMEOUT) {
+        log.push(line);
+    }
+    assert!(log.iter().any(|line| line.contains("capture: screen codec 1280x720, at most 20 fps, 2 columns")), "{log:#?}");
 }
 
 /// 제어 세션의 클립보드 스레드가 실제 프로세스에서 양쪽으로 돈다(§7.7). 가짜 클립보드라 이 PC 의 클립보드는 건드리지 않는다 —
@@ -302,7 +354,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
             assert!(cfg!(windows), "only the Windows backend enumerates displays so far");
             assert_eq!(displays.iter().filter(|display| display.primary).count(), 1, "{displays:?}");
             assert!(displays.iter().enumerate().all(|(index, display)| display.id == index as u32 && display.width >= 2 && display.height >= 2), "{displays:?}");
-            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false });
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
             // 캡쳐 자식은 도우미 자신이다(여기서는 조용한 대역) — 따로 넘겨받는 실행 파일이 없다
             let silent_child = WatchedProcess::open(agent.0.capture_child_pid());
             // 첫 프레임 기한(2초) 전에 세션을 끝낸다 — 정리가 돌던 캡쳐 자식을 거둔 뒤에 끝을 알린다
@@ -314,7 +366,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
         None => {
             assert!(displays.is_empty(), "{displays:?}");
             assert_eq!(agent.next_message(), no_display);
-            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false });
+            agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
             assert_eq!(agent.next_message(), no_display);
             assert_eq!(agent.next_message(), AgentToNetMessage::CaptureExited { code: None });
             agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
@@ -356,7 +408,7 @@ fn a_backlog_of_capture_restarts_does_not_delay_session_end() {
     let mut restarts_then_end = Vec::new();
     for _ in 0..2_000 {
         restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStop).unwrap());
-        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !FAKE_HOST_HAS_H264, screen_codec_last: false }).unwrap());
+        restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !FAKE_HOST_HAS_H264, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst }).unwrap());
     }
     restarts_then_end.extend(encode_local_json_frame(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }).unwrap());
     let asked_at = Instant::now();
@@ -450,7 +502,7 @@ impl AgentUnderTest {
         }
         let mut agent = Self::spawn(&mut fake_agent);
         agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::Control, unattended: true });
-        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !FAKE_HOST_HAS_H264, screen_codec_last: false });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !FAKE_HOST_HAS_H264, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
         agent
     }
 

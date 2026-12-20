@@ -2097,7 +2097,7 @@ pub fn run() {
             commands::remote_viewer_video_cursor,
             commands::remote_viewer_screen_request,
             commands::remote_viewer_screen_reset,
-            commands::remote_viewer_video_mode,
+            commands::remote_viewer_screen_profile,
             commands::remote_viewer_disconnect,
             commands::remote_viewer_close_tab,
             commands::remote_viewer_move_tab_to_new_window,
@@ -2789,7 +2789,7 @@ mod tests {
             // 화면 코덱 실행 동안 장마다 불린다 — 뷰어 net 의 대기열이 차 있으면 기다리지 않고 실패하지만, 메인 스레드에 두지 않는다.
             ("commands/remote.rs", "remote_viewer_screen_request"),
             ("commands/remote.rs", "remote_viewer_screen_reset"),
-            ("commands/remote.rs", "remote_viewer_video_mode"),
+            ("commands/remote.rs", "remote_viewer_screen_profile"),
             // 앱 로그에 동기로 쓴다 — 메인 스레드의 로그 쓰기가 화면을 멈춘 적이 있다(2026-12-08).
             ("commands/remote.rs", "remote_viewer_screen_event"),
             ("commands/remote.rs", "remote_host_peers"),

@@ -31,6 +31,8 @@ export type RemoteViewerLinkView =
   | { phase: "awaitingApproval" }
   | {
       phase: "connected";
+      /** 원격 PC 의 와이어 minor(v0.29.0 이하는 0) — 그 판이 아는 기능만 내놓는다(`remoteScreenProfilesOffered`). */
+      minor: number;
       permission: RemotePermission;
       hostOs: RemoteOs;
       displays: RemoteDisplay[];
@@ -181,6 +183,7 @@ export function applyRemoteViewerLinkMessage(
             ...view,
             link: {
               phase: "connected",
+              minor: state.minor,
               permission: state.permission,
               hostOs: state.hostOs,
               displays: state.displays,

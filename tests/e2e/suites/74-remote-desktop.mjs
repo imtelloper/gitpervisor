@@ -41,8 +41,23 @@ const TERM_ID = "gpv-e2e-74-term";
 const BROWSER_ID = "gpv-e2e-74-browser";
 // 뷰어 창은 창마다 `remote-viewer-<n>` 이다(n 은 앱이 떠 있는 동안 다시 쓰지 않는다) — 줄기로 찾는다.
 const VIEWER = "remote-viewer";
-// 가짜 도우미의 H.264 는 Windows 내장 소프트웨어 인코더(mf-sw)뿐이다 — 다른 OS 의 가짜 호스트는 [동영상 모드]여도 자체 화면 코덱으로 보낸다.
+// 가짜 도우미의 H.264 는 Windows 내장 소프트웨어 인코더(mf-sw)뿐이다 — 다른 OS 의 가짜 호스트는 H.264 안전망을 청해도 자체 화면 코덱으로 보낸다.
 const FAKE_HOST_HAS_H264 = process.platform === "win32";
+// 가짜 화면의 크기(remote/agent/src/capture_args.rs fake_capture_size — 회차가 GPV_REMOTE_FAKE_CAPTURE_SIZE 로 키운다).
+const [FAKE_W, FAKE_H] = (process.env.GPV_REMOTE_FAKE_CAPTURE_SIZE || "1280x720").split("x").map(Number);
+// [화면] 단계가 캡쳐 자식에 거는 장 수 상한 · 화소 예산(capture_args.rs screen_profile_capture). 예산을 넘으면 종횡비대로 줄인다 — 가짜 화면이
+// 16:9 일 때만 그 결과가 예산 크기 그대로라 크기를 단언한다(다른 비율이면 크기는 보지 않는다).
+const SCREEN_PROFILE_EXPECT = {
+  textFirst: { fps: 60, budget: null },
+  videoSharp: { fps: 30, budget: [1920, 1080] },
+  videoSmooth: { fps: 60, budget: [1280, 720] },
+  slowLink: { fps: 20, budget: [1280, 720] },
+};
+function screenProfileSize(profile) {
+  const budget = SCREEN_PROFILE_EXPECT[profile].budget;
+  if (!budget || FAKE_W * FAKE_H <= budget[0] * budget[1]) return `${FAKE_W}x${FAKE_H}`;
+  return FAKE_W * 9 === FAKE_H * 16 ? `${budget[0]}x${budget[1]}` : null;
+}
 
 async function poll(fn, ok, tries, ms) {
   let v;
@@ -284,7 +299,6 @@ export async function run({ cdp: main, report: r, fix, port }) {
   const waitForPicture = () => poll(() => viewer.eval(SAMPLE_CANVAS).catch(() => null), showsTestPattern, 80, 250);
   /** 마지막으로 그린 장의 코덱("gsc1" · "H.264") — 아직 못 그렸으면 "". */
   const canvasCodec = () => dom(viewer, '[data-gpv="remote-viewer-canvas"]').then((d) => d?.data.codec ?? null);
-  const ariaPressed = (sel) => viewer.eval(`document.querySelector(${J(sel)})?.getAttribute("aria-pressed") ?? null`).catch(() => null);
   const pictureDetail = (s) => (s ? `${s.w}×${s.h} · 색 ${s.colors}가지 · 채도 높은 점 ${s.saturated}/5184` : "canvas 를 읽지 못함");
   /** 그 뒤로도 **계속** 그려지는가 — 간격을 두고 세 번 읽어 전부 달라야 한다(시험 무늬는 매 프레임 움직인다). */
   const pictureKeepsMoving = async (c = viewer, sample = SAMPLE_CANVAS) => {
@@ -294,6 +308,52 @@ export async function run({ cdp: main, report: r, fix, port }) {
       hashes.push((await c.eval(sample).catch(() => null))?.hash ?? null);
     }
     return { ok: hashes.every((h) => h !== null) && new Set(hashes).size === 3, hashes };
+  };
+
+  // ── [화면] 단계 — 툴바의 고르기(select). 판정은 훅 없이: 앱 로그의 캡쳐 자식 줄(실제 인자), canvas 의 data-codec · data-video-size(받은 영상) ──
+  const PROFILE_SEL = '[data-gpv="remote-viewer-screen-profile"]';
+  /** 사용자가 고르는 것과 같은 길 — React 가 쥔 select 라 네이티브 setter + change 이벤트. */
+  const pickProfile = (profile) =>
+    viewer
+      .eval(`(() => { const e = document.querySelector(${J(PROFILE_SEL)}); if (!e || e.disabled) return false;
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(e, ${J(profile)});
+        e.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`)
+      .catch(() => false);
+  /** 글자가 흐려지는 단계면 상자가 강조색이다. */
+  const profileAccented = () =>
+    viewer.eval(`document.querySelector(${J(PROFILE_SEL)})?.closest("label")?.className.includes("text-accent") ?? null`).catch(() => null);
+  /** 캡쳐 자식이 연 화면 코덱 실행마다 한 줄(remote/agent/src/screen_codec_capture.rs) — 크기 · 장 수 상한 · 기둥 수 · 스레드. */
+  const screenCodecRuns = () =>
+    [...appLog().matchAll(/capture: screen codec (\d+)x(\d+), at most (\d+) fps, (\d+) columns, (\d+) threads/g)].map((m) => ({
+      size: `${m[1]}x${m[2]}`,
+      fps: Number(m[3]),
+      columns: Number(m[4]),
+      threads: Number(m[5]),
+    }));
+  const canvasVideoSize = (c = viewer, sel = '[data-gpv="remote-viewer-canvas"]') => dom(c, sel).then((d) => d?.data.videoSize ?? null);
+  /** 단계를 고르고, 주 화면(+ 보조 창들)의 캡쳐 자식이 그 단계의 인자로 다시 떴는지 · 받은 영상의 크기와 코덱이 그대로 gsc1 인지 잰다.
+   *  `sizedColumns` = 원래 크기에서 크기로 고른 기둥 수(글자 우선 실행의 수). 동영상 단계는 2 다 — 줄인 크기(1080p 예산 이하)는 크기로
+   *  고르면 기둥 하나라 하한 2 가 이긴다(screen-codec screen_column_count). */
+  const checkScreenProfilePick = async (tag, profile, sizedColumns, views = []) => {
+    const before = screenCodecRuns().length;
+    const picked = await pickProfile(profile);
+    const want = { ...SCREEN_PROFILE_EXPECT[profile], columns: profile === "textFirst" ? sizedColumns : 2, size: screenProfileSize(profile) };
+    const matches = (run) => run.fps === want.fps && run.columns === want.columns && (want.size === null || run.size === want.size);
+    // 주 화면과 보조 창마다 새 실행 하나씩 — 단계는 세션 단위라 같이 다시 뜬다
+    const runs = await poll(() => screenCodecRuns().slice(before), (l) => l.length >= 1 + views.length && l.every(matches), 80, 250);
+    const size = await poll(() => canvasVideoSize(), (v) => want.size === null || v === want.size, 40, 250);
+    const codec = await poll(canvasCodec, (c) => c === "gsc1", 40, 250);
+    const moving = await pictureKeepsMoving();
+    const viewSizes = [];
+    for (const v of views) viewSizes.push([await poll(() => canvasVideoSize(v, VIEW_CANVAS), (x) => want.size === null || x === want.size, 40, 250), await viewCodec(v)]);
+    const value = (await dom(viewer, PROFILE_SEL))?.value ?? null;
+    const accented = await profileAccented();
+    return r.check(
+      `${tag}[화면] ${profile} 고르기 → 캡쳐 자식이 ${want.size ?? "(크기는 안 봄)"} · 초당 ${want.fps}장 상한 · 기둥 ${want.columns}로 다시 뜨고${views.length ? ` (보조 창 ${views.length}개도)` : ""}, 받은 영상이 그 크기의 gsc1 로 이어진다 · 상자 강조색은 글자 우선이 아닐 때만`,
+      picked && value === profile && runs.length >= 1 + views.length && runs.every(matches) && (want.size === null || size === want.size) && codec === "gsc1" && moving.ok &&
+        viewSizes.every(([s, c]) => (want.size === null || s === want.size) && c === "gsc1") && accented === (profile !== "textFirst"),
+      `골랐음=${picked} · 값=${value} · 새 실행 ${J(runs)} · data-video-size=${J(size)} · data-codec=${J(codec)} · ${J(moving.hashes)} · 보조 ${J(viewSizes)} · 강조=${accented}`,
+    );
   };
 
   // ── 보조 화면 창(모니터 고르기 카드의 [새 창]) — 앱은 가짜 모니터 둘로 뜬다(shard.mjs 의 GPV_REMOTE_FAKE_DISPLAY_COUNT=2) ──
@@ -355,7 +415,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     for (const c of windows) warns.push(...((await c.eval("(window.__gpv74Warn ?? []).splice(0)").catch(() => [])) ?? []));
     r.info(`부하 관찰 — ${what} ${LOAD_DWELL_MS / 1000}s: 캡쳐 통계(fps/인코드 평균/최대) ${J(encode)} · 도착 ${J(arrival)} · 창 경고 ${warns.length}건 ${J(warns.slice(0, 6))}`);
   };
-  const checkExtraViewWindow = async (tag, { videoModeSel }) => {
+  const checkExtraViewWindow = async (tag, { screenProfiles }) => {
     const mainLabel = viewer.label;
     if (LOAD_DWELL_MS) await observeLoad("주 화면만", [viewer]);
     const first = await openViewWindow([mainLabel]);
@@ -382,28 +442,27 @@ export async function run({ cdp: main, report: r, fix, port }) {
     view = second.cdp;
     await checkViewShowsScreenCodec(view, `${tag}다시 연 보조 창`);
 
-    if (videoModeSel && FAKE_HOST_HAS_H264) {
-      // [동영상 모드]는 세션 단위다 — 주 창에서 켜면 보조 창도 H.264 로, 끄면 둘 다 gsc1 로 돌아온다
-      await click(viewer, videoModeSel);
-      const onMain = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
-      const onView = await poll(() => viewCodec(view), (c) => c === "H.264", 80, 250);
-      const movingOn = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
-      r.check(
-        `${tag}주 창 [동영상 모드] 켜기 → 보조 창도 H.264 로 그려지고 영상이 이어진다`,
-        onMain === "H.264" && onView === "H.264" && movingOn.ok && (await viewPhase(view)) === "showing",
-        `주 data-codec=${J(onMain)} · 보조 data-codec=${J(onView)} · ${J(movingOn.hashes)}`,
-      );
-      await click(viewer, videoModeSel);
-      const offMain = await poll(canvasCodec, (c) => c === "gsc1", 80, 250);
-      const offView = await poll(() => viewCodec(view), (c) => c === "gsc1", 80, 250);
-      const movingOff = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
-      r.check(
-        `${tag}[동영상 모드] 끄기 → 주 창 · 보조 창 둘 다 다시 gsc1 로 그려진다`,
-        offMain === "gsc1" && offView === "gsc1" && movingOff.ok && (await ariaPressed(videoModeSel)) === "false",
-        `주 data-codec=${J(offMain)} · 보조 data-codec=${J(offView)} · ${J(movingOff.hashes)}`,
-      );
-    } else if (videoModeSel) {
-      r.skip(`${tag}보조 창의 [동영상 모드] 왕복`, `가짜 호스트의 H.264 인코더(mf-sw)는 Windows 에만 있다(${process.platform})`);
+    if (screenProfiles) {
+      // [화면] 단계는 세션 단위다 — 주 창에서 고르면 보조 창의 실행도 그 단계로 다시 뜨고, 되돌리면 둘 다 돌아온다
+      const sized = screenCodecRuns()[0]?.columns ?? 1;
+      await checkScreenProfilePick(`${tag}보조 창이 떠 있을 때 `, "videoSmooth", sized, [view]);
+      const movingView = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
+      r.check(`${tag}단계를 바꾼 뒤에도 보조 창 영상이 이어진다`, movingView.ok && (await viewPhase(view)) === "showing", J(movingView.hashes));
+      if (FAKE_HOST_HAS_H264) {
+        // H.264 안전망도 세션 단위다 — 보조 창도 H.264 로 그려야 한다(그 창의 needsH264 길). 이어지는 고르기가 둘 다 gsc1 로 되돌린다
+        const fallbackSent = await callIn(viewer, "remote_viewer_screen_profile", { sessionId: await viewerSessionId(), profile: "videoSmooth", h264Fallback: true });
+        const onMain = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
+        const onView = await poll(() => viewCodec(view), (c) => c === "H.264", 80, 250);
+        const movingH264 = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
+        r.check(
+          `${tag}H.264 안전망 → 주 창 · 보조 창 둘 다 H.264 로 그려지고 보조 창 영상이 이어진다`,
+          fallbackSent.ok && onMain === "H.264" && onView === "H.264" && movingH264.ok && (await viewPhase(view)) === "showing",
+          `${fallbackSent.ok ? "ok" : fallbackSent.message} · 주 data-codec=${J(onMain)} · 보조 data-codec=${J(onView)} · ${J(movingH264.hashes)}`,
+        );
+      } else {
+        r.skip(`${tag}보조 창의 H.264 안전망 왕복`, `가짜 호스트의 H.264 인코더(mf-sw)는 Windows 에만 있다(${process.platform})`);
+      }
+      await checkScreenProfilePick(`${tag}보조 창이 떠 있을 때 `, "textFirst", sized, [view]);
     }
 
     const viewLabel = view.label;
@@ -892,8 +951,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     await checkViewerWindowBoundary(prod ? "(prod) 뷰어 창 경계 " : "뷰어 창 경계 ");
 
     if (prod) {
+      // [화면] 고르기 — 훅 없이(DOM · 앱 로그) 한 번 고르고 되돌린다. 동영상 단계도 gsc1 실행이다(H.264 로 가지 않는다)
+      const sizedProd = screenCodecRuns()[0]?.columns ?? 1;
+      await checkScreenProfilePick("(prod · CSP 아래) ", "videoSmooth", sizedProd);
+      await checkScreenProfilePick("(prod) ", "textFirst", sizedProd);
       // 보조 화면 창도 CSP 아래에서 gsc1 로 그린다 — 창 종류는 같아도 페이지(?remoteView=1)가 달라 Worker · WASM 을 따로 띄운다
-      await checkExtraViewWindow("(prod · CSP 아래) ", { videoModeSel: null });
+      await checkExtraViewWindow("(prod · CSP 아래) ", { screenProfiles: false });
       // 끊고 닫는다 — prod 블록은 여기까지다
       await click(viewer, '[data-gpv="remote-viewer-disconnect"]');
       r.check("(prod) [끊기] → 뷰어 창이 끊김 화면(stopped)", (await poll(endReason, (v) => v === "stopped", 40, 250)) === "stopped", String(await endReason()));
@@ -1126,37 +1189,44 @@ export async function run({ cdp: main, report: r, fix, port }) {
       !!refreshShown && refreshClicked && afterRefresh.ok && (await canvasCodec()) === "gsc1",
       `버튼=${!!refreshShown} · 눌림=${refreshClicked} · ${J(afterRefresh.hashes)} · data-codec=${J(await canvasCodec())}`,
     );
-    // [동영상 모드] — 켜면 같은 세션이 H.264 로 바뀌고(호스트가 캡쳐를 다시 띄운다), 끄면 gsc1 로 돌아온다. 접속은 끊기지 않는다.
-    const videoModeSel = '[data-gpv="remote-viewer-video-mode"]';
-    const videoModeOff = await ariaPressed(videoModeSel);
-    const videoModeClicked = await click(viewer, videoModeSel);
+    // [화면] 고르기 — 처음은 글자 우선이고 원래 크기다. 단계를 고르면 같은 세션의 캡쳐가 그 단계의 인자로 다시 뜨고(호스트가 캡쳐를 다시
+    // 띄운다), 네 단계 모두 gsc1 이다. 접속은 끊기지 않는다.
+    const profileStart = await poll(() => dom(viewer, PROFILE_SEL), (v) => !!v, 20, 250);
+    const sizeStart = await poll(() => canvasVideoSize(), (v) => !!v, 20, 250);
+    const sized = screenCodecRuns()[0]?.columns ?? null;
+    r.check(
+      "[화면] 고르기가 있고 처음은 글자 우선이다 — 원래 크기의 gsc1 · 상자 강조색 없음 · H.264 안전망 꺼짐",
+      profileStart?.value === "textFirst" && profileStart.data.h264Fallback === "false" && sizeStart === `${FAKE_W}x${FAKE_H}` && (await canvasCodec()) === "gsc1" && (await profileAccented()) === false && sized !== null,
+      `${J(profileStart && { value: profileStart.value, ...profileStart.data })} · data-video-size=${J(sizeStart)} · 첫 실행 ${J(screenCodecRuns()[0])}`,
+    );
+    for (const profile of ["videoSmooth", "videoSharp", "slowLink", "textFirst"]) await checkScreenProfilePick("", profile, sized ?? 1);
+    const refreshInVideo = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !!v, 20, 250);
+    r.check("동영상 단계를 지나도 [새로 고침]은 남는다(네 단계 모두 gsc1 실행이다)", !!refreshInVideo, `[새로 고침]=${!!refreshInVideo}`);
+
+    // H.264 안전망 — 화면 코덱이 거듭 실패했을 때 창이 보내는 커맨드를 직접 부른다(고르기에는 H.264 자리가 없다). 단계를 다시 고르면 gsc1 로 돌아온다.
+    const fallbackSent = await callIn(viewer, "remote_viewer_screen_profile", { sessionId: await viewerSessionId(), profile: "textFirst", h264Fallback: true });
     if (FAKE_HOST_HAS_H264) {
       const codecH264 = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
       const movingH264 = await pictureKeepsMoving();
-      const refreshInVideoMode = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !v, 20, 250);
+      const refreshInH264 = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !v, 20, 250);
       r.check(
-        "[동영상 모드] 켜기 → 같은 세션이 H.264 로 그려지고 영상이 이어진다 · 버튼이 눌린 상태 · [새로 고침]은 사라진다",
-        videoModeOff === "false" && videoModeClicked && codecH264 === "H.264" && movingH264.ok && (await ariaPressed(videoModeSel)) === "true" && !refreshInVideoMode,
-        `처음 aria-pressed=${videoModeOff} · 눌림=${videoModeClicked} · data-codec=${J(codecH264)} · ${J(movingH264.hashes)} · [새로 고침]=${!!refreshInVideoMode}`,
+        "H.264 안전망(remote_viewer_screen_profile h264Fallback) → 같은 세션이 H.264 로 그려지고 영상이 이어진다 · [새로 고침]은 사라진다",
+        fallbackSent.ok && codecH264 === "H.264" && movingH264.ok && !refreshInH264,
+        `${fallbackSent.ok ? "ok" : fallbackSent.message} · data-codec=${J(codecH264)} · ${J(movingH264.hashes)} · [새로 고침]=${!!refreshInH264}`,
       );
     } else {
       // H.264 인코더가 없는 호스트 — 자체 화면 코덱이 마지막 후보로 화면을 잇는다
       const movingTail = await pictureKeepsMoving();
       r.check(
-        "[동영상 모드] 켜기(H.264 인코더가 없는 호스트) → 자체 화면 코덱이 화면을 잇고 접속은 그대로다",
-        videoModeOff === "false" && videoModeClicked && movingTail.ok && (await canvasCodec()) === "gsc1" && (await viewerState()) === "connected",
-        `처음 aria-pressed=${videoModeOff} · 눌림=${videoModeClicked} · data-codec=${J(await canvasCodec())} · ${J(movingTail.hashes)} · ${await viewerState()}`,
+        "H.264 안전망(H.264 인코더가 없는 호스트) → 자체 화면 코덱이 화면을 잇고 접속은 그대로다",
+        fallbackSent.ok && movingTail.ok && (await canvasCodec()) === "gsc1" && (await viewerState()) === "connected",
+        `${fallbackSent.ok ? "ok" : fallbackSent.message} · data-codec=${J(await canvasCodec())} · ${J(movingTail.hashes)} · ${await viewerState()}`,
       );
     }
-    await click(viewer, videoModeSel);
-    const codecBack = await poll(canvasCodec, (c) => c === "gsc1", 80, 250);
-    const movingBack = await pictureKeepsMoving();
-    r.check(
-      "[동영상 모드] 끄기 → 다시 gsc1 로 그려지고 영상이 이어진다 · 접속은 그대로다",
-      codecBack === "gsc1" && movingBack.ok && (await ariaPressed(videoModeSel)) === "false" && (await viewerState()) === "connected",
-      `data-codec=${J(codecBack)} · ${J(movingBack.hashes)} · ${await viewerState()}`,
-    );
-    await checkExtraViewWindow("", { videoModeSel });
+    await checkScreenProfilePick("H.264 안전망 뒤 ", "videoSmooth", sized ?? 1);
+    await checkScreenProfilePick("", "textFirst", sized ?? 1);
+    r.check("[화면] 단계를 오가도 접속은 그대로다", (await viewerState()) === "connected", String(await viewerState()));
+    await checkExtraViewWindow("", { screenProfiles: true });
     // 모드를 바꿀 때마다 캡쳐 자식이 새로 뜬다 — 세션 뒤 정리 판정은 지금 살아 있는 자식으로 한다(앞 자식 · 보조 화면 자식은 이미 끝났다).
     sessionPids.capture = capturePids().filter(pidAlive).at(-1) ?? capturePids().at(-1);
 

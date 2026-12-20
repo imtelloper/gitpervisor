@@ -67,6 +67,8 @@
 | 접속 기록 | Connection history | 호스트의 감사 로그를 보이는 목록 |
 | 접속 표시 · 원격 접속 중 | Session indicator · Remote session active | 접속받는 PC 화면 위쪽에 세션 내내 떠 있는 띠 — "원격 접속 중 — 이름 · 보기/제어 [끊기]". 코드와 설계서는 "세션 배너"라 부른다. 도우미가 그리므로 띠의 문구는 `src-tauri/remote/agent/src/banner_text.rs`에 있고(언어는 OS 표시 언어), 화면 문구에서는 "접속 표시"로 가리킨다 |
 | 무인 접속 · 무인 PIN | Unattended access · Unattended PIN | M2 — 지금은 뷰어의 "PIN 미지원" 문구에만 나온다 |
+| 화면 (뷰어 툴바의 고르기) · 화면 단계 | Screen setting | 원격 화면을 보내는 방식 넷. 코드 이름은 screen profile(`RemoteScreenProfile`). 고르기의 aria 이름은 "화면 보내는 방식 / How the screen is sent" |
+| 글자 우선 · 동영상 선명 · 동영상 부드럽게 · 느린 회선 | Text first · Video, sharp · Video, smooth · Slow connection | 화면 단계의 네 이름. 동영상 둘과 느린 회선은 항목 이름 뒤에 크기("· 1080p" · "· 720p")를 붙인다 |
 
 ## 1-3. 프로젝트 — 작업 관리 (DOCS/project-tasks-design.md)
 

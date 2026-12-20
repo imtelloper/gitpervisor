@@ -7,7 +7,8 @@ import { Camera, ChevronDown, ClipboardCheck, ClipboardX, Download, Eye, Film, F
 import { type Ref, useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
-import { errorMessage, type RemoteConnectionPath, type RemoteViewerTab } from "../../lib/ipc";
+import { errorMessage, type RemoteConnectionPath, type RemoteScreenProfile, type RemoteViewerTab } from "../../lib/ipc";
+import { parseRemoteScreenProfile, REMOTE_SCREEN_PROFILE_H264_FALLBACK_VALUE } from "../../lib/remote-screen-profile";
 import { parseRemoteViewerCursorShape, REMOTE_VIEWER_CURSOR_SHAPES, type RemoteViewerCursorShape } from "../../lib/remote-viewer-cursor";
 import { REMOTE_VIEWER_SCALE_PERCENTS, type RemoteVideoStats, type RemoteViewerScale } from "../../lib/remote-video-decoder";
 import type { RemoteDisplayThumbnailState } from "../../lib/remote-display-thumbnail";
@@ -27,8 +28,11 @@ const remoteViewerToolBtnCls = `${remoteViewerToolBtnBaseCls} text-fg-muted hove
 const remoteViewerDividerCls = "h-4 w-px shrink-0 bg-edge";
 // 창 폭이 줄면 글자부터 접는다(2026-12-14 사용자) — 2xl 아래는 select 를 아이콘 + ▾ 로(고른 값은 펼치거나 툴팁으로 본다), xl 아래는
 // 권한 · 경로 · 끊기 · 다시 시작 같은 버튼 글자를 숨긴다. 탭 줄은 언제나 창 폭이라 화면 폭 기준 접두어로 충분하다.
-const remoteViewerSelectBoxCls =
-  "relative mr-1 flex h-6 shrink-0 items-center rounded-md border border-edge bg-base text-fg-muted transition-colors focus-within:border-accent hover:border-fg-dim";
+const remoteViewerSelectBoxBaseCls =
+  "relative mr-1 flex h-6 shrink-0 items-center rounded-md border transition-colors focus-within:border-accent hover:border-fg-dim";
+const remoteViewerSelectBoxCls = `${remoteViewerSelectBoxBaseCls} border-edge bg-base text-fg-muted`;
+// 글자가 흐려지는 [화면] 단계 — 켠 토글과 같은 강조색으로 상자를 칠한다(좁은 창에서 값 글자를 접어도 보인다)
+const remoteViewerSelectBoxAccentCls = `${remoteViewerSelectBoxBaseCls} border-accent/50 bg-accent/15 text-accent`;
 const remoteViewerSelectCls =
   "h-full cursor-pointer appearance-none bg-transparent pl-6 pr-6 text-[11px] text-fg outline-none max-2xl:w-12 max-2xl:text-transparent";
 // select 가 글자를 투명하게 접어도 펼친 목록은 읽혀야 한다 — option 은 select 의 글자색을 물려받는다.
@@ -252,7 +256,7 @@ export function RemoteViewerSessionControls({
   videoStats,
   userPaused,
   onTogglePause,
-  videoMode,
+  screenProfile,
   onScreenRefresh,
   onSecureAttention,
   onToggleHangul,
@@ -274,8 +278,15 @@ export function RemoteViewerSessionControls({
   videoStats: RemoteVideoStats | null;
   userPaused: boolean;
   onTogglePause: () => void;
-  /** [동영상 모드] — 접속해 있고 이 창이 H.264 를 풀 때만 준다. */
-  videoMode?: { on: boolean; onToggle: () => void };
+  /** [화면] 단계 — 접속해 있고 `choices` 가 있을 때만 준다(remoteScreenProfileChoices). `now` = 지금 받는 영상 크기(통계), `h264Fallback` = 화면
+   *  코덱이 거듭 실패해 H.264 로 받는 중. */
+  screenProfile?: {
+    value: RemoteScreenProfile;
+    choices: readonly RemoteScreenProfile[];
+    h264Fallback: boolean;
+    now: { width: number; height: number } | null;
+    onChange: (profile: RemoteScreenProfile) => void;
+  };
   /** [새로 고침](초기화 장) — 지금 그리는 것이 자체 화면 코덱(gsc1)일 때만 준다. */
   onScreenRefresh?: () => void;
   /** 한/영과 같은 조건에 호스트가 Windows 일 때만 준다(SAS 는 Windows 호스트만 낸다) — 없으면 버튼을 그리지 않는다. */
@@ -618,20 +629,40 @@ export function RemoteViewerSessionControls({
               <RefreshCw size={12} aria-hidden />
             </button>
           )}
-          {videoMode && (
-            <button
-              data-gpv="remote-viewer-video-mode"
-              aria-pressed={videoMode.on}
-              title={videoMode.on ? t.videoModeOnTitle : t.videoModeOffTitle}
-              aria-label={t.videoMode}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={videoMode.onToggle}
-              className={videoMode.on ? `${remoteViewerToolBtnBaseCls} bg-accent/15 text-accent hover:bg-accent/25` : remoteViewerToolBtnCls}
+          {screenProfile && (
+            <label
+              className={screenProfile.value === "textFirst" && !screenProfile.h264Fallback ? remoteViewerSelectBoxCls : remoteViewerSelectBoxAccentCls}
+              title={screenProfile.h264Fallback ? t.screenProfileH264FallbackTitle : t.screenProfileTitle(screenProfile.value, screenProfile.now)}
             >
-              <Film size={12} aria-hidden />
-              {/* 켜져 있을 때만 이름을 보인다 — "끝나면 잠그기"와 같은 규칙 */}
-              {videoMode.on && <span className={remoteViewerNarrowHiddenCls}>{t.videoMode}</span>}
-            </button>
+              <Film size={12} className="pointer-events-none absolute left-2" aria-hidden />
+              <select
+                data-gpv="remote-viewer-screen-profile"
+                data-h264-fallback={screenProfile.h264Fallback ? "true" : "false"}
+                aria-label={t.screenProfileLabel}
+                value={screenProfile.h264Fallback ? REMOTE_SCREEN_PROFILE_H264_FALLBACK_VALUE : screenProfile.value}
+                onChange={(e) => screenProfile.onChange(parseRemoteScreenProfile(e.target.value))}
+                className={remoteViewerSelectCls}
+              >
+                {screenProfile.h264Fallback && (
+                  <option value={REMOTE_SCREEN_PROFILE_H264_FALLBACK_VALUE} disabled className={remoteViewerOptionCls}>
+                    {t.screenProfileH264Fallback}
+                  </option>
+                )}
+                {screenProfile.choices.map((profile) => (
+                  <option key={profile} value={profile} className={remoteViewerOptionCls}>
+                    {
+                      ({
+                        textFirst: t.screenProfileTextFirst,
+                        videoSharp: t.screenProfileVideoSharp,
+                        videoSmooth: t.screenProfileVideoSmooth,
+                        slowLink: t.screenProfileSlowLink,
+                      } satisfies Record<RemoteScreenProfile, string>)[profile]
+                    }
+                  </option>
+                ))}
+              </select>
+              <ChevronDown size={12} className="pointer-events-none absolute right-1.5" aria-hidden />
+            </label>
           )}
           <button
             data-gpv="remote-viewer-pause"

@@ -576,6 +576,30 @@ console.log("화면 맞춤 — 배치와 포인터 좌표");
     const margin = input.remotePointerFromClient(20, 282, box, { width: 1920, height: 1080 });
     check("창에 맞춤(2D) — 가운데는 가운데 · 좌우 여백은 영상 밖", center.inside && near(center.x, 32768) && near(center.y, 32768) && !margin.inside && margin.x === 0, JSON.stringify({ center, margin }));
   }
+  {
+    // [화면] 단계가 줄여 보낸 실행(도우미 capture_args 의 화소 예산 — 짝수로 내림): 같은 상자 · 같은 점은 원래 크기 실행과 같은 원격 화소로
+    // 간다(정규 좌표는 그린 사각형 안의 비율이고, 호스트는 스트림이 아니라 모니터 크기로 푼다). 종횡비를 내림한 실행은 원격 화소 ±1
+    const remotePx = (n, display) => ({ x: Math.round((n.x / input.REMOTE_POINTER_NORMALIZED_MAX) * (display.width - 1)), y: Math.round((n.y / input.REMOTE_POINTER_NORMALIZED_MAX) * (display.height - 1)) });
+    const cases = [
+      { display: { width: 1920, height: 1080 }, stream: { width: 1280, height: 720 }, box: { left: 0, top: 32, width: 1000, height: 600 }, slack: 0 },
+      { display: { width: 3840, height: 2160 }, stream: { width: 1920, height: 1080 }, box: { left: 10, top: 40, width: 1600, height: 900 }, slack: 0 },
+      { display: { width: 5120, height: 1440 }, stream: { width: 1810, height: 508 }, box: { left: 0, top: 32, width: 1800, height: 700 }, slack: 1 },
+      { display: { width: 1366, height: 768 }, stream: { width: 1280, height: 718 }, box: { left: 0, top: 32, width: 1000, height: 600 }, slack: 1 },
+    ];
+    const misses = [];
+    for (const { display, stream, box, slack } of cases) {
+      for (const [fx, fy] of [[0.5, 0.5], [0.1, 0.2], [0.93, 0.81]]) {
+        const rect = input.remoteVideoRectInBox(box.width, box.height, display.width, display.height);
+        const clientX = box.left + rect.left + rect.width * fx;
+        const clientY = box.top + rect.top + rect.height * fy;
+        const full = remotePx(input.remotePointerFromClient(clientX, clientY, box, display), display);
+        const shrunk = remotePx(input.remotePointerFromClient(clientX, clientY, box, stream), display);
+        const off = Math.max(Math.abs(full.x - shrunk.x), Math.abs(full.y - shrunk.y));
+        if (off > slack) misses.push({ display, stream, fx, fy, full, shrunk });
+      }
+    }
+    check("줄여 보낸 실행에서도 누른 점이 같은 원격 화소로 간다", misses.length === 0, JSON.stringify(misses));
+  }
 }
 
 // ── 입력 → 화면 지연(RemoteInputEchoWindow) ─────────────────────────────────
@@ -1047,9 +1071,17 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     const command = read("src-tauri/src/commands/remote.rs");
     check(
       "인계 묶음의 시도만 handover 로 접속한다",
-      /const handover = reconnectSeriesRef\.current\?\.handover === true;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover, videoCursor, screenCodec, videoMode\)/.test(viewerSession),
+      /const handover = reconnectSeriesRef\.current\?\.handover === true;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover, videoCursor, screenCodec, h264Fallback, screenProfileRef\.current\)/.test(viewerSession),
     );
-    check("ipc 래퍼가 handover 를 remote_viewer_connect 에 싣는다", /callMutating<void>\("remote_viewer_connect", \{ sessionId, onMessage, handover, videoCursor, screenCodec, videoMode \}\)/.test(ipcSource));
+    check("ipc 래퍼가 handover 를 remote_viewer_connect 에 싣는다", /callMutating<void>\("remote_viewer_connect", \{ sessionId, onMessage, handover, videoCursor, screenCodec, h264Fallback, screenProfile \}\)/.test(ipcSource));
+    // [화면] 고르기는 원격 PC 의 minor 만 본다(remoteScreenProfilesOffered) — 그것이 min(원격 PC, 이 PC) 와 같으려면 이 판의 와이어 minor 가 문턱 이상이어야 한다
+    const wireMinor = Number(/pub const REMOTE_WIRE_MINOR: u16 = (\d+);/.exec(read("src-tauri/remote/core/src/wire.rs"))?.[1]);
+    const profilesMinor = Number(/export const REMOTE_SCREEN_PROFILES_MIN_WIRE_MINOR = (\d+);/.exec(read("src/lib/remote-screen-profile.ts"))?.[1]);
+    check(
+      "[화면] 고르기의 문턱(minor)이 이 판의 와이어 minor 이하다 — 원격 PC 의 minor 만 봐도 min(원격 PC, 이 PC) 판정과 같다",
+      Number.isInteger(wireMinor) && Number.isInteger(profilesMinor) && profilesMinor >= 2 && profilesMinor <= wireMinor,
+      `REMOTE_WIRE_MINOR=${wireMinor} · 문턱=${profilesMinor}`,
+    );
     check("Rust 커맨드가 handover 를 받는다(없으면 일반 접속)", /pub fn remote_viewer_connect\([^)]*handover: Option<bool>[^)]*\)/.test(command) && /handover == Some\(true\)/.test(command));
     // 커서 2단계(§10-P): 접속마다(자동 재접속 · 인계 재접속 포함) 지금 커서 선택이 실린다. 없으면 그린다(옛 창 · 빠진 인자)
     check(

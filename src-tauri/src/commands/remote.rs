@@ -27,7 +27,7 @@ use gpv_remote_core::host_control_messages::{
 use gpv_remote_core::local_frame::GuiToViewerNetMessage;
 use gpv_remote_core::logon_revoke_request::LogonRevokeRequest;
 use gpv_remote_core::wire::{
-    remote_peer_app_version, retain_injectable_input_events, RemoteInputEvent, RemotePermission, REMOTE_WIRE_MINOR, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
+    remote_peer_app_version, retain_injectable_input_events, RemoteInputEvent, RemotePermission, RemoteScreenProfile, REMOTE_WIRE_MINOR, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -44,7 +44,7 @@ use crate::remote_viewer_screen_log::{
 };
 use crate::remote_viewer_link::{
     is_remote_viewer_window_label, move_viewer_tab_to_new_window, place_remote_viewer_tab, remember_viewer_files_app, restore_viewer_tab_owner, viewer_files_host_name,
-    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_net_send_for_window_view, viewer_net_send_video_mode, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerConnectVideo, RemoteViewerTab, RemoteViewerTarget,
+    viewer_net_connect, viewer_net_disconnect, viewer_net_send, viewer_net_send_for_window_view, viewer_net_send_screen_profile, viewer_clipboard_view, viewer_tab_close, viewer_tab_paused, viewer_video_frames_done, viewer_window_attached, viewer_window_destroyed, RemoteViewerConnectVideo, RemoteViewerTab, RemoteViewerTarget,
     RemoteViewerWindowEvent, viewer_display_window_failed, viewer_net_release_all, viewer_net_send_input, viewer_open_display_window, viewer_view_window_attached, RemoteViewerViewWindow, ViewerDisplayWindowPlan,
 };
 use crate::state::AppState;
@@ -431,8 +431,8 @@ pub fn remote_viewer_window_attach(webview: tauri::Webview, on_event: Channel<Re
 /// 그 창이 탭의 주인이어야 하고, 역압과 접속 뒤 정리가 그 창 몫의 Channel 큐를 본다.
 /// `handover` = 로그온 화면 세션의 인계 뒤 다시 거는 접속(뷰어 net 이 다이얼을 짧게 끊어 다시 건다) — 없으면 일반 접속이다.
 /// `video_cursor` = 영상에 커서를 그리기를 바라는가(원격 도입 설계서 §10-P — 창의 커서 선택이 "원격 모양"이면 false). 없으면 그린다.
-/// `screen_codec` = 창의 화면 코덱 디코더(WASM)가 떴다 — 뷰어 net 이 호스트에 알린다. `video_mode` = 이 탭의 [동영상 모드](H.264 로 받는다).
-/// 둘 다 없으면 false(지금까지의 H.264 접속)다.
+/// `screen_codec` = 창의 화면 코덱 디코더(WASM)가 떴다 — 뷰어 net 이 호스트에 알린다. `h264_fallback` = 화면 코덱이 거듭 실패해 H.264 로
+/// 받는다(없으면 false). `screen_profile` = 이 탭의 [화면] 단계(없거나 모르는 이름이면 글자 우선 — 탭에는 아는 넷만 적는다).
 #[tauri::command(async)]
 pub fn remote_viewer_connect(
     webview: tauri::Webview,
@@ -441,9 +441,15 @@ pub fn remote_viewer_connect(
     handover: Option<bool>,
     video_cursor: Option<bool>,
     screen_codec: Option<bool>,
-    video_mode: Option<bool>,
+    h264_fallback: Option<bool>,
+    screen_profile: Option<RemoteScreenProfile>,
 ) -> Result<(), IpcError> {
-    let video = RemoteViewerConnectVideo { hide_video_cursor: video_cursor == Some(false), screen_codec: screen_codec == Some(true), video_mode: video_mode == Some(true) };
+    let video = RemoteViewerConnectVideo {
+        hide_video_cursor: video_cursor == Some(false),
+        screen_codec: screen_codec == Some(true),
+        h264_fallback: h264_fallback == Some(true),
+        screen_profile: screen_profile.unwrap_or_default().known(),
+    };
     viewer_net_connect(webview, session_id, on_message, handover == Some(true), video)
 }
 
@@ -627,10 +633,11 @@ pub fn remote_viewer_screen_reset(webview: tauri::Webview, session_id: u64, run_
     viewer_net_send_for_window_view(webview.label(), session_id, |view| GuiToViewerNetMessage::ScreenReset { view, run_id })
 }
 
-/// 이 탭의 [동영상 모드] — `on` 이면 호스트가 H.264 로, 아니면 화면 코덱으로 다시 띄운다(화면 코덱을 알린 접속만 바뀐다). 보기 전용 세션도 된다.
+/// 이 탭의 [화면] 단계와 H.264 안전망 — 호스트가 청할 것이 바뀌었을 때만 캡쳐를 다시 띄운다(화면 코덱을 알린 접속만 바뀐다). `h264_fallback`
+/// 이면 H.264 로, 아니면 그 단계의 화면 코덱 실행으로. 모르는 단계 이름은 글자 우선이다. 보기 전용 세션도 된다.
 #[tauri::command(async)]
-pub fn remote_viewer_video_mode(webview: tauri::Webview, session_id: u64, on: bool) -> Result<(), IpcError> {
-    viewer_net_send_video_mode(webview.label(), session_id, on)
+pub fn remote_viewer_screen_profile(webview: tauri::Webview, session_id: u64, profile: RemoteScreenProfile, h264_fallback: bool) -> Result<(), IpcError> {
+    viewer_net_send_screen_profile(webview.label(), session_id, profile, h264_fallback)
 }
 
 /// 그 탭의 접속만 끊는다(탭은 남는다 — 끊김 화면 · 다시 접속). 접속이 없어도 성공이다. 돌아온 시점에는 뷰어 net 이 사라져 있다 —
@@ -1077,11 +1084,14 @@ mod tests {
     fn viewer_window_types_keep_the_json_shape_of_the_ipc_ts_types() {
         let bootstrap = RemoteViewerBootstrap { ui_language: "ko".into(), theme: "darcula".into(), max_width: 3840, max_height: 2160 };
         assert_eq!(serde_json::to_string(&bootstrap).unwrap(), r#"{"uiLanguage":"ko","theme":"darcula","maxWidth":3840,"maxHeight":2160}"#);
-        let tab = RemoteViewerTab { session_id: 7, host_name: "office".into(), want: RemotePermission::Control, video_mode: true };
-        assert_eq!(serde_json::to_string(&tab).unwrap(), r#"{"sessionId":7,"hostName":"office","want":"control","videoMode":true}"#);
+        let tab = RemoteViewerTab { session_id: 7, host_name: "office".into(), want: RemotePermission::Control, screen_profile: RemoteScreenProfile::VideoSmooth, h264_fallback: true };
+        assert_eq!(
+            serde_json::to_string(&tab).unwrap(),
+            r#"{"sessionId":7,"hostName":"office","want":"control","screenProfile":"videoSmooth","h264Fallback":true}"#
+        );
         assert_eq!(
             serde_json::to_string(&RemoteViewerWindowEvent::FocusTab { tab }).unwrap(),
-            r#"{"type":"focusTab","tab":{"sessionId":7,"hostName":"office","want":"control","videoMode":true}}"#
+            r#"{"type":"focusTab","tab":{"sessionId":7,"hostName":"office","want":"control","screenProfile":"videoSmooth","h264Fallback":true}}"#
         );
         assert_eq!(
             serde_json::to_string(&RemoteViewerWindowEvent::ClipboardTooLarge { session_id: 7, bytes: 200_000 }).unwrap(),

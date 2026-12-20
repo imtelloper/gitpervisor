@@ -59,6 +59,8 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
   const [title, setTitle] = useState<string | null>(null);
   const [control, setControl] = useState<{ sessionId: number; hostOs: RemoteOs } | null>(null);
   const [codec, setCodec] = useState<RemoteVideoCodecName | null>(null);
+  // 지금 받는 영상의 크기("1280x720") — 주 창의 [화면] 단계가 이 화면도 줄여 보내는지 e2e 가 훅 없이 읽는다.
+  const [videoSize, setVideoSize] = useState("");
   // 회복 예산(30초에 5번)은 다시 붙기를 건너 살아야 한다 — effect 안에 두면 붙을 때마다 비워져 실패하는 창이 끝없이 다시 붙는다.
   const recoveryAtMsRef = useRef<number[]>([]);
   // 결과가 아니라 Promise 를 둔다 — 옛 호스트의 H.264 머리가 탐침보다 먼저 와도 onFatal 이 답을 기다려 단계를 정한다.
@@ -81,6 +83,7 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
     };
     setPhase({ kind: "waiting" });
     setCodec(null);
+    setVideoSize("");
     // ponytail: 창마다 기둥 수(1 · 2 · 4)만큼 Worker 를 띄운다 — 4K 창 넷이면 16개. 잰 값이 문제를 보이면 Worker 하나가 기둥 여럿을 차례로 푼다.
     // 보조 창은 setRttMs 를 부르지 않는다(경로 · 링크 상태는 주 창에만 온다) — 요청 창이 늘 2 라 왕복 100ms 길에서 초당 약 20장이 천장이다.
     const decoder = new RemoteVideoCanvasDecoder(
@@ -98,7 +101,9 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
           else setPhase({ kind: "failed", error: why });
         },
         onStats: (stats) => {
-          if (live) setCodec(stats.codec);
+          if (!live) return;
+          setCodec(stats.codec);
+          setVideoSize(stats.size ? `${stats.size.width}x${stats.size.height}` : "");
         },
         // 화면 번호는 Rust 가 이 창의 라벨로 정한다 — 이 창은 자기 번호를 모른다
         onScreenRequest: (runId, drawn, upTo, viewerMs) => {
@@ -110,7 +115,7 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
           ipc.remoteViewerScreenReset(sessionId, runId).catch((e: unknown) => warnRemoteViewerHotPathFailure("screen_reset", e));
         },
         onScreenCodecEvent: (event) => sendRemoteViewerScreenEvent(sessionId, "extra", event),
-        // 3번째 실패. 주 창처럼 세션을 [동영상 모드]로 내리면 주 화면까지 H.264 가 된다 — 이 창의 디코더만 처음(SIMD 판)부터 다시 띄워
+        // 3번째 실패. 주 창처럼 세션을 H.264 안전망으로 내리면 주 화면까지 H.264 가 된다 — 이 창의 디코더만 처음(SIMD 판)부터 다시 띄워
         // 같은 실행을 초기화 장으로 잇는다. 다시 붙지 않으므로 호스트 재시작 · 역압 셈을 지나지 않는다.
         onScreenCodecGaveUp: (why) => {
           console.warn(`[remote-viewer] extra view: the screen codec failed again: ${why}`);
@@ -255,6 +260,7 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
           ref={canvasRef}
           data-gpv="remote-viewer-view-canvas"
           data-codec={codec ?? ""}
+          data-video-size={videoSize}
           tabIndex={0}
           className={`h-full w-full object-contain outline-none ${showing || phase.kind === "ended" ? "" : "invisible"}`}
         />

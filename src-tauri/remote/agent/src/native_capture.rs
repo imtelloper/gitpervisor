@@ -23,6 +23,12 @@ pub const CAPTURE_EXIT_ENCODE_FAILED: i32 = 25;
 pub(crate) const NATIVE_CAPTURE_ARG: &str = "--capture";
 /// 영상에 커서를 그리지 않는다(`NativeCaptureArgs::no_cursor`).
 const NATIVE_CAPTURE_NO_CURSOR_ARG: &str = "--no-cursor";
+const NATIVE_CAPTURE_THREADS_ARG: &str = "--threads";
+/// `--threads` 의 상한 — 정책의 상한(16)보다 넉넉하지만 SYSTEM 캡쳐 자식에 닿는 인자라 터무니없는 값은 거절한다.
+const NATIVE_CAPTURE_THREADS_MAX: usize = 64;
+const NATIVE_CAPTURE_COLUMNS_ARG: &str = "--columns";
+/// `--columns` 의 상한 — 코덱의 기둥 수 상한(`gpv_screen_codec` 의 screen_columns.rs `SCREEN_COLUMNS_MAX`)과 같다.
+const NATIVE_CAPTURE_COLUMNS_MAX: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeCaptureSource {
@@ -80,6 +86,12 @@ pub(crate) struct NativeCaptureArgs {
     /// 원본(PipeWire · macOS · 시험 무늬)은 받고 무시한다. SYSTEM 캡처의 정규형 검사(`relay_capture_args_refusal`)가 이 필드 · 파서 ·
     /// `to_child_args` 의 왕복을 보므로 셋을 같이 고친다.
     pub(crate) no_cursor: bool,
+    /// gsc 부호화 스레드(`--threads`) — 도우미가 세션의 화면 수로 나눈 몫(`screen_codec_threads`). None 이면 자식이 이 화면 혼자로 본다.
+    /// H.264 인코더는 받지 않는다. `relay_capture_args_refusal` 이 왕복을 보므로 파서 · `to_child_args` 와 같이 고친다.
+    pub(crate) threads: Option<usize>,
+    /// gsc 세로 기둥 수(`--columns`) — [화면] 단계가 크기로 고른 수보다 늘릴 때만 싣는다(`capture_spec_with_screen_profile`). None 이면 크기로
+    /// 고른다(`screen_codec_columns` — 글자 우선의 비트열이 이 필드 전과 같다). `threads` 와 같은 규칙으로 파서 · `to_child_args` 와 같이 고친다.
+    pub(crate) columns: Option<usize>,
 }
 
 impl NativeCaptureArgs {
@@ -107,6 +119,12 @@ impl NativeCaptureArgs {
             self.max_kbps.to_string(),
         ]
         .into();
+        if let Some(threads) = self.threads {
+            args.extend([NATIVE_CAPTURE_THREADS_ARG.to_string(), threads.to_string()]);
+        }
+        if let Some(columns) = self.columns {
+            args.extend([NATIVE_CAPTURE_COLUMNS_ARG.to_string(), columns.to_string()]);
+        }
         // 그리는 실행은 이 필드 전과 인자가 같다
         if self.no_cursor {
             args.push(NATIVE_CAPTURE_NO_CURSOR_ARG.into());
@@ -143,7 +161,7 @@ fn parse_native_capture_source(text: &str) -> Option<NativeCaptureSource> {
 
 /// `args` 는 `NATIVE_CAPTURE_ARG` 뒤의 인자. 모르는 인자 · 같은 인자 두 번 · 빠진 인자는 전부 거절한다.
 pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCaptureArgs, String> {
-    let (mut source, mut encoder, mut size, mut fps, mut max_kbps, mut source_fd) = (None, None, None, None, None, None);
+    let (mut source, mut encoder, mut size, mut fps, mut max_kbps, mut source_fd, mut threads, mut columns) = (None, None, None, None, None, None, None, None);
     let mut no_cursor = false;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -173,6 +191,8 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
             "--max-kbps" => max_kbps.replace(value.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(invalid)?).is_some(),
             // 0~2 는 표준 입출력이다(stdout 이 FLV 스트림이다).
             "--source-fd" => source_fd.replace(value.parse::<i32>().ok().filter(|&n| n >= 3).ok_or_else(invalid)?).is_some(),
+            NATIVE_CAPTURE_THREADS_ARG => threads.replace(value.parse::<usize>().ok().filter(|n| (1..=NATIVE_CAPTURE_THREADS_MAX).contains(n)).ok_or_else(invalid)?).is_some(),
+            NATIVE_CAPTURE_COLUMNS_ARG => columns.replace(value.parse::<usize>().ok().filter(|n| (1..=NATIVE_CAPTURE_COLUMNS_MAX).contains(n)).ok_or_else(invalid)?).is_some(),
             _ => return Err(format!("unknown argument: {flag}")),
         };
         if already {
@@ -186,6 +206,14 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
     if encoder != NativeCaptureEncoder::ScreenCodec && (width % 2 != 0 || height % 2 != 0) {
         return Err(format!("--size \"{width}x{height}\" is not valid"));
     }
+    if encoder != NativeCaptureEncoder::ScreenCodec {
+        if threads.is_some() {
+            return Err(format!("{NATIVE_CAPTURE_THREADS_ARG} is only for the gsc encoder"));
+        }
+        if columns.is_some() {
+            return Err(format!("{NATIVE_CAPTURE_COLUMNS_ARG} is only for the gsc encoder"));
+        }
+    }
     Ok(NativeCaptureArgs {
         source: source.ok_or_else(|| missing("--source"))?,
         encoder,
@@ -195,6 +223,8 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
         max_kbps: max_kbps.ok_or_else(|| missing("--max-kbps"))?,
         source_fd,
         no_cursor,
+        threads,
+        columns,
     })
 }
 
@@ -835,7 +865,7 @@ mod tests {
     #[test]
     fn arguments_round_trip_through_the_child_command_line() {
         let requests = [
-            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::MfSoftware, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false },
+            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::MfSoftware, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false, threads: None, columns: None },
             NativeCaptureArgs {
                 source: NativeCaptureSource::Dxgi { adapter_index: 1, output_index: 2 },
                 encoder: NativeCaptureEncoder::MfHardware,
@@ -845,6 +875,8 @@ mod tests {
                 max_kbps: 8000,
                 source_fd: None,
                 no_cursor: false,
+                threads: None,
+                columns: None,
             },
             NativeCaptureArgs {
                 source: NativeCaptureSource::X11 { left: 1920, top: 0, width: 2560, height: 1440 },
@@ -855,13 +887,15 @@ mod tests {
                 max_kbps: 1500,
                 source_fd: None,
                 no_cursor: true,
+                threads: Some(4),
+                columns: Some(2),
             },
-            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 2560, height: 1662, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false },
-            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1600, height: 900, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false },
-            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, encoder: NativeCaptureEncoder::MfSoftware, width: 2560, height: 1440, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false },
-            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 1 }, encoder: NativeCaptureEncoder::VideoToolbox, width: 2218, height: 1440, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false },
+            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 2560, height: 1662, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None },
+            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1600, height: 900, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None },
+            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, encoder: NativeCaptureEncoder::MfSoftware, width: 2560, height: 1440, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false, threads: None, columns: None },
+            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 1 }, encoder: NativeCaptureEncoder::VideoToolbox, width: 2218, height: 1440, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None },
             // gsc 는 홀수 크기를 그대로 받는다
-            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1366, height: 767, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false },
+            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1366, height: 767, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None },
         ];
         for request in requests {
             let line = request.to_child_args();
@@ -873,6 +907,8 @@ mod tests {
             "--capture --source dxgi:1:2 --encoder mf-hw --size 2560x1080 --fps 60 --max-kbps 8000"
         );
         assert_eq!(requests[2].to_child_args()[2], "x11:1920,0,2560x1440");
+        // gsc 의 스레드 몫 · 기둥 수는 상한 뒤 · `--no-cursor` 앞이다 — SYSTEM 캡쳐의 정규형 검사가 이 자리를 본다
+        assert_eq!(requests[2].to_child_args().join(" "), "--capture --source x11:1920,0,2560x1440 --encoder gsc --size 1280x720 --fps 15 --max-kbps 1500 --threads 4 --columns 2 --no-cursor");
         // 커서를 그리지 않는 실행(§10-P)만 끝에 값 없는 인자가 붙는다 — 어디에 와도 읽는다
         assert_eq!(requests[2].to_child_args().last().map(String::as_str), Some("--no-cursor"));
         assert_eq!(parse_native_capture_args(&args("--no-cursor --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000")), Ok(NativeCaptureArgs { no_cursor: true, ..requests[0] }));
@@ -903,6 +939,23 @@ mod tests {
         assert_eq!(refused(&[line_with("", ""), args("--fps")].concat()), "--fps needs a value");
         assert_eq!(refused(&[line_with("", ""), args("--source-fd 5 --source-fd 6")].concat()), "--source-fd was given twice");
         assert_eq!(refused(&[line_with("", ""), args("--no-cursor --no-cursor")].concat()), "--no-cursor was given twice");
+        // 스레드 몫은 gsc 만 받는다 · 1 ~ 64 · 한 번
+        assert_eq!(refused(&[line_with("", ""), args("--threads 4")].concat()), "--threads is only for the gsc encoder");
+        let gsc = line_with("--encoder", "gsc");
+        assert_eq!(parse_native_capture_args(&[gsc.clone(), args("--threads 64")].concat()).map(|parsed| parsed.threads), Ok(Some(64)));
+        assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.threads), Ok(None));
+        assert_eq!(refused(&[gsc.clone(), args("--threads 3 --threads 4")].concat()), "--threads was given twice");
+        for threads in ["0", "65", "-1", "x"] {
+            assert_eq!(refused(&[gsc.clone(), args(&format!("--threads {threads}"))].concat()), format!("--threads {threads:?} is not valid"));
+        }
+        // 기둥 수도 gsc 만 · 1 ~ 4 · 한 번
+        assert_eq!(refused(&[line_with("", ""), args("--columns 2")].concat()), "--columns is only for the gsc encoder");
+        assert_eq!(parse_native_capture_args(&[gsc.clone(), args("--columns 4")].concat()).map(|parsed| parsed.columns), Ok(Some(4)));
+        assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.columns), Ok(None));
+        assert_eq!(refused(&[gsc.clone(), args("--columns 2 --columns 2")].concat()), "--columns was given twice");
+        for columns in ["0", "5", "-1", "x"] {
+            assert_eq!(refused(&[gsc.clone(), args(&format!("--columns {columns}"))].concat()), format!("--columns {columns:?} is not valid"));
+        }
         // 0 · 1 · 2 는 표준 입출력이다 — 그것을 PipeWire 연결로 읽으면 프레임 스트림이 깨진다
         for fd in ["2", "-1", "x"] {
             assert_eq!(refused(&[line_with("", ""), args(&format!("--source-fd {fd}"))].concat()), format!("--source-fd {fd:?} is not valid"));
@@ -1010,7 +1063,7 @@ mod tests {
         use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
         const FPS: u32 = 30;
         let (width, height) = (640, 360);
-        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FPS, max_kbps: 1500, source_fd: None, no_cursor: false };
+        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FPS, max_kbps: 1500, source_fd: None, no_cursor: false, threads: None, columns: None };
         let mut source = crate::capture_test_pattern::TestPatternSource::new(width, height);
         let mut pipe = ClosingPipe { written: Vec::new(), writes_left: 10 };
         let started = Instant::now();

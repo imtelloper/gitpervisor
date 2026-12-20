@@ -222,13 +222,15 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
 
 | 자리 | 파일 `[확인]` |
 |---|---|
-| 캡쳐 자식 당김 루프 · stdin 메시지 · 상한 넘침 · 화질 눈금 | `agent/src/screen_codec_capture.rs`(스레드 = 코어 절반, 1 ~ 8. 기둥이 여럿이면 코어의 2/3, 많아야 16 — 기둥마다 고르게 나눈다) · `screen_rate_control.rs` |
+| 캡쳐 자식 당김 루프 · stdin 메시지 · 상한 넘침 · 화질 눈금 | `agent/src/screen_codec_capture.rs` · `screen_rate_control.rs` |
+| 부호화 스레드 몫 | 도우미가 정해 gsc 후보에 `--threads` 로 싣는다(`capture_args.rs capture_spec_with_screen_profile`, 식은 `screen_codec_capture.rs screen_codec_threads`, 코어 세기는 `host_cpus.rs`). SMT 가 있는 PC 는 물리 코어 수(기둥 하나, 많아야 8) · 논리의 2/3(기둥 여럿, 많아야 16), SMT 가 없는 PC 는 물리 − 1. 그 몫을 세션에서 gsc 로 도는 화면 수(주 + 보조, H.264 가 앞인 화면은 세지 않는다)로 나눈다 — net 이 방금(3초 안) 멈춘 화면도 센다: 재시작 관문에 걸리면 멈춤 둘이 먼저 가고 시작은 주 화면부터 가기 때문이다(`session_guard.rs screen_codec_screens`). 보조 화면이 늘면 주 화면(첫 후보가 gsc 일 때)을 다시 띄워 나눈다(`session_guard.rs resplit_main_capture_threads` — 늘 때만). 스레드 수는 비트열을 바꾸지 않는다 |
 | gsc 후보(맨 앞, 화면 크기 그대로 — 짝수로 내리지 않음, 뷰어 상자 안으로) | `agent/src/capture_args.rs`, OS 마다 `desktop_*.rs` · `desktop_backend.rs` |
+| [화면] 단계(사용자가 고름 — 글자 우선 · 동영상 선명 · 동영상 부드럽게 · 느린 회선) | 와이어 `Hello.screenProfile` · `VideoMode.screenProfile`(minor 2) → net 이 화면 코덱을 먼저 청하는 실행에만 `CaptureStart` · `ViewCaptureStart` 의 `screenProfile` 로 싣는다(`host_session.rs host_capture_request`) → 도우미가 gsc 후보 인자를 바꾼다(`capture_args.rs screen_profile_capture` · `capture_spec_with_screen_profile`): 화소 예산(선명 1920×1080 만큼 · 부드럽게 · 느린 회선 1280×720 만큼, 넘을 때만 종횡비대로 줄이고 짝수로 내림), 장 수 상한 `--fps`(30 · 60 · 20), 기둥 수 하한 2(`--columns`, 크기로 고른 수와 같으면 싣지 않는다). 글자 우선은 크기 · fps · 기둥이 그대로라 비트열이 단계 전과 같다. 크기는 원본이 이미 가진 축소 길(D3D11 비디오 프로세서 · `BgraBoxScaler` · gst `videoscale`)로 줄인다. 단계를 바꾸면 새 실행(초기화 장)으로 다시 뜨고 보조 화면도 같은 단계를 따른다 |
 | 자식 stdin 파이프 | `agent/src/capture_supervisor.rs`(gsc 자식만 — 감독마다 하나, 보조 화면 감독도 자기 것), 화면 번호로 감독 고르기 `session_guard.rs screen_capture_for_view`, SYSTEM 중계 `input_relay_windows.rs`(`-in`) |
-| 세션 · 요청 자르기 · 초기화 간격 · 동영상 모드 | `net/src/host_session.rs` · `net/src/host.rs` |
+| 세션 · 요청 자르기 · 초기화 간격 · [화면] 단계 · H.264 안전망 | `net/src/host_session.rs` · `net/src/host.rs` |
 | 머리 검사 · `Hello` | `net/src/viewer.rs` |
-| 창 ↔ 앱 커맨드 | `src-tauri/src/commands/remote.rs`(`remote_viewer_screen_request` · `_screen_reset` · `_video_mode`, `remote_viewer_connect` 의 `screenCodec` · `videoMode`), 창 허용 목록 `remote_viewer_link.rs`. 보조 창도 같은 요청 · 초기화 커맨드를 부르고 화면 번호는 앱이 그 창의 라벨로 정한다(`viewer_net_send_for_window_view` — 창이 남의 화면 번호를 고르지 못한다) |
-| TS | `src/lib/ipc.ts`(요청은 초당 수십 번이고 누계라 `invoke` 그대로, 초기화 · 토글은 `callMutating`), `screen-codec.worker.ts`, `screen-codec-client.ts`, `remote-video-decoder.ts`, `remote-viewer-video-mode.ts`, `components/remote/RemoteViewerSession.tsx` · `RemoteViewerToolbar.tsx`, 보조 창 `RemoteViewerViewWindow.tsx`, 문구 `i18n/text-remote.ts` |
+| 창 ↔ 앱 커맨드 | `src-tauri/src/commands/remote.rs`(`remote_viewer_screen_request` · `_screen_reset` · `_screen_profile`, `remote_viewer_connect` 의 `screenCodec` · `h264Fallback` · `screenProfile`), 창 허용 목록 `remote_viewer_link.rs`. 보조 창도 같은 요청 · 초기화 커맨드를 부르고 화면 번호는 앱이 그 창의 라벨로 정한다(`viewer_net_send_for_window_view` — 창이 남의 화면 번호를 고르지 못한다) |
+| TS | `src/lib/ipc.ts`(요청은 초당 수십 번이고 누계라 `invoke` 그대로, 초기화 · 토글은 `callMutating`), `screen-codec.worker.ts`, `screen-codec-client.ts`, `remote-video-decoder.ts`, `remote-screen-profile.ts`, `components/remote/RemoteViewerSession.tsx` · `RemoteViewerToolbar.tsx`, 보조 창 `RemoteViewerViewWindow.tsx`, 문구 `i18n/text-remote.ts` |
 | WASM 굽기 | `scripts/build-screen-codec-wasm.mjs` — predev · prebuild · predev:app · pretest:unit · e2e 드라이버가 부른다. CI 는 `wasm32-unknown-unknown` 타깃을 더했다 |
 
 뷰어는 `Worker` 와 `WebAssembly` 가 있으면 `Hello` 에 gsc1 을 싣는다. H.264 디코더가 없는 PC(Windows N 등)도 gsc 가 되면 접속한다 — 둘 다 없을 때만 "풀 수 없음"이다. 그런 PC 에서 보조 화면(다른 모니터 새 창)은 호스트도 새 판이어야 열린다(§6.3).
@@ -592,7 +594,7 @@ HEVC 와의 거리는 좁혀졌지만 뒤집히지 않았다 `[실측 — HEVC �
 - **agent · net · core `cargo test`**: 당김 루프 · 요청 자르기 · 초기화 간격 · 화질 눈금(가짜 길), 첫 화면 띠(멈춘 화면 · 몫 · 도중 초기화), 와이어 · FLV · 옛 판과의 JSON.
   크레이트는 띠로 낸 첫 화면이 끝에 원본과 같은지(눈금 0, 기둥 1 · 4)를 본다.
 - **`npm run test:unit`**(`tests/unit/screen-codec-*.test.ts` · `remote-video-decoder.test.ts`): 요청 창 · 장부 · 첫 화면 모으기 · 실패 단계 · WASM C ABI 모양 · wasm32 손 커널 자가 검사(`gsc_kernel_self_check` — 네이티브 `cargo test` 가 못 보는 simd128 커널을 WASM 안에서 스칼라 본문과 견준다. 0 이 아니면 어긋난 커널 번호).
-- **e2e 74**: gsc1 로 그려짐 · [새로 고침] · [동영상 모드] 왕복. **prod 블록**은 CSP 아래에서 훅 없이. `GPV_REMOTE_FAKE_CAPTURE_SIZE=3840x2160` 을 주면 가짜 화면이 4K 가 되어 기둥 넷 · Worker 넷 길을 실제 웹뷰에서 지난다(기본 1280×720 은 기둥이 하나다) — 그 회차에서는 다른 작업이 CPU 를 쓰고 있으면 "첫 접속이 보낸 바이트 100KB 초과" 단언 하나가 빨개질 수 있다(기본 크기에 맞춘 값이다 — 조용할 때는 통과한다).
+- **e2e 74**: gsc1 로 그려짐 · [새로 고침] · [화면] 단계 고르기(앱 로그의 캡쳐 자식 줄 · canvas `data-video-size`) · H.264 안전망 왕복. **prod 블록**은 CSP 아래에서 훅 없이. `GPV_REMOTE_FAKE_CAPTURE_SIZE=3840x2160` 을 주면 가짜 화면이 4K 가 되어 기둥 넷 · Worker 넷 길을 실제 웹뷰에서 지난다(기본 1280×720 은 기둥이 하나다) — 그 회차에서는 다른 작업이 CPU 를 쓰고 있으면 "첫 접속이 보낸 바이트 100KB 초과" 단언 하나가 빨개질 수 있다(기본 크기에 맞춘 값이다 — 조용할 때는 통과한다). 그 회차의 [화면] 단계 단언(4K → 1920×1080 · 1280×720)은 인자와 스트림 크기만 본다 — 가짜 시험 무늬는 요청 크기로 그려 축소기를 지나지 않는다.
 - **고정 벡터**(`bitstream_fixed_vectors.rs`) · **퍼징**(`decoder_fuzzing.rs`, 손으로 돌리는 ignored 시험 — 1만 장 이상 패닉 0). 네이티브 = WASM(SIMD · 스칼라)은 24장면 × 눈금 셋을 손으로 대조했다.
 - 크레이트 시험은 **dev · release 두 프로필**로 돌린다 — 넘침 검사는 dev 에서만 걸리고(범위 밖 값을 넣는 SIMD 대조는 release 에서만 돈다), 퍼징은 release 가 빠르다.
 - **2026-12-17 개선 뒤에 돌린 것**(마지막 판): 크레이트 54(dev · release) · 고정 벡터, agent 245 + 가짜 도우미 10장면 · core 140 · net 120 + 중계 59 · 단위 210 · tsc, 네이티브 = WASM(4K — 사진 · 영상 / 차트 · 보드 / 글자 묶음, simd · 스칼라, 기둥 1 · 4), e2e 74 dev 121/0/1skip · prod 44/0 · 4K 121/0/1skip, 긴 퍼징(release — 160×96 · 320×96 기둥 넷 각 4만 건, 1080p 800 · 2560×1600 200 · 4K 200건, 패닉 0). 인코더 판단만 고친 마지막 수정(보정 · 켜는 문턱) 뒤에는 크레이트 · agent · e2e 74 dev 를 다시 돌렸다(디코더는 그대로다).
@@ -615,7 +617,7 @@ v0.29.0(2026-12-19)으로 배포했다(주 화면). 그 뒤 main 에 보조 화�
 |---|---|
 | 다음 릴리스(보조 화면 gsc 포함) | 사용자 결정. 릴리스 전 `node tests/e2e/shard.mjs prod`, 긴 퍼징(`GSC_FUZZ_CASES=40000`)과 4K e2e 한 번(§11). 비트열을 바꿨으면 판 이름부터(§4.6) |
 | 보조 화면 gsc 의 e2e · 실기 | e2e(가짜 모니터 둘 — 보조 창의 Worker · WASM 이 CSP 아래 실제 창에서 도는지, prod 포함)는 아직 없다. 실물 다중 모니터 · H.264 디코더가 없는 실제 뷰어 · Linux · macOS 호스트의 보조 화면은 **실기 필수**(§6.3) |
-| 보조 화면의 자원 천장 | 조건부 — 잰 값이 문제를 보일 때: 보조 창 Worker 수 상한(지금은 창마다 기둥 수만큼), 보조 창에 왕복 넘기기(지금은 요청 창 2 고정), 화면 여럿일 때 인코더 스레드 몫 나누기(§13) |
+| 보조 화면의 자원 천장 | 조건부 — 잰 값이 문제를 보일 때: 보조 창 Worker 수 상한(지금은 창마다 기둥 수만큼), 보조 창에 왕복 넘기기(지금은 요청 창 2 고정), 보조 화면끼리 스레드 몫 다시 나누기(§13) |
 | CI 의 네이티브 = WASM 대조 · 규칙 소스 테스트 | §11 의 "없다" |
 | macOS · Linux 호스트, WKWebView · WebKitGTK 뷰어 / SYSTEM 화면(잠금 · UAC · 로그온) — Windows 10 · 11 · Server, **N 판 한 대** | **실기 필수** / VM 실기 |
 | 실제 화면 캡쳐로 하루 써 보기 | Windows ↔ Windows, 실제 배경 화면 · 동영상 섞인 작업 |
@@ -636,5 +638,5 @@ Cisco 를 자동으로 받는 코드는 2026-12-20 에 지웠다 — Linux · Wi
 | 비트열을 고치고 판 이름을 안 올린다 | 고정 벡터 시험이 빨개지고, 그 실패 문구가 이름을 올리라고 한다. v0.29.0 이 나간 뒤라 예외가 없다(§4.6) |
 | 보조 화면 gsc 를 v0.29.0 뷰어에 보내면 그 세션 전체가 끊긴다(2026-12-19) | 호스트는 `Hello.screenCodecViews` 가 있을 때만 청한다 — `host_viewer_screen_codecs` 시험(v0.29.0 칸)과 `wire.rs` 의 v0.29.0 `Hello` 모양 디코드 시험 |
 | 보조 화면의 뷰어 Worker 수(2026-12-19) | 창마다 기둥 수(1 · 2 · 4)만큼 띄운다 — 4K 창 넷이면 Worker 16개, 메모리 약 2.8GB `[추정]`. **재지 않았다.** 상한은 Worker 하나가 기둥 여럿을 차례로 푸는 길이고, 잰 값이 문제를 보일 때 한다(`RemoteViewerViewWindow.tsx` 의 `ponytail:` 주석) |
-| 호스트 스레드 과다 구독(2026-12-19) | 주 화면과 보조 화면 셋이 동시에 gsc 로 돌면 캡쳐 자식마다 따로 코어 절반(기둥이 여럿이면 2/3)의 스레드를 잡는다 — 합치면 코어 수를 넘는다 `[추정]`. **재지 않았다.** 화면마다 몫을 나누는 것은 재 보고 정한다 |
+| 호스트 스레드 과다 구독(2026-12-19) | 화면마다 따로 몫을 잡던 때 이 PC 의 4K 주 + 보조(화면마다 16스레드, 24코어)는 인코드 평균이 +80% 안팎이었다 `[실측 — e2e 74 부하 관찰 2026-12-20]`. 이제 몫을 화면 수로 나눈다(§6 의 "부호화 스레드 몫"). 남은 것: 보조 화면끼리는 다시 나누지 않아 셋째 화면이 열리면 합이 세션 몫의 7/6 까지 간다 · 보조 화면을 닫아도 주 화면은 다음 재시작까지 나눈 몫으로 돈다(`ponytail:`). 나눈 뒤의 부하는 아직 재지 않았다 |
 | 보조 창의 요청 창이 늘 2(2026-12-19) | 보조 창은 왕복을 받지 않는다(경로 · 링크 상태는 주 창에만 온다) — 왕복 100ms 길에서 보조 화면은 초당 약 20장이 천장이다 `[추정 — 창 2 / 왕복]`. 넘기려면 앱이 보조 창에도 왕복을 보내야 한다 |

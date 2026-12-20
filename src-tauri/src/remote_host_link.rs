@@ -1415,6 +1415,7 @@ mod tests {
         let switches = [
             ("FAKE_CORPUS", "fake-agent"),
             ("FAKE_LOGICAL_CPUS", "fake-agent"),
+            ("FAKE_PHYSICAL_CPUS", "fake-agent"),
             ("FAKE_FRAME_LOG", "fake-agent"),
             ("FAULT", "remote-fault-injection"),
             ("DEV_LINK", "local-test-relay"),

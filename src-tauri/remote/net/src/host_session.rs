@@ -15,7 +15,7 @@ use gpv_remote_core::quality_ladder::{QualityAckSample, QualityLadder, QualityLa
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
     encode_control_frame, encode_video_frame_len, encode_video_frame_meta, remote_extra_view_is_valid, HostToViewerMessage, RemoteConnectionPath, RemoteDeniedReason, RemoteDisplay, RemoteHostNotice,
-    RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteScreenStreamConfig, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, remote_peer_app_version, HELLO_TIMEOUT_MS, REMOTE_EXTRA_VIEWS_MAX, REMOTE_WIRE_MINOR,
+    RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteScreenProfile, RemoteScreenStreamConfig, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, remote_peer_app_version, HELLO_TIMEOUT_MS, REMOTE_EXTRA_VIEWS_MAX, REMOTE_WIRE_MINOR,
     SCREEN_STREAM_HEADER_MAX_BYTES, VIDEO_HEIGHT_HARD_MAX, VIDEO_WIDTH_HARD_MAX,
 };
 use gpv_screen_codec::{screen_stream_size, SCREEN_CODEC_NAME};
@@ -108,6 +108,8 @@ struct HostViewerHello {
     screen_codec_views: bool,
     /// `Hello.video_mode` — 세션 도중에는 `VideoMode` 가 바꾼다.
     video_mode: bool,
+    /// `Hello.screen_profile`(없으면 글자 우선, 모르는 이름도 글자 우선) — 세션 도중에는 `VideoMode.screen_profile` 이 바꾼다.
+    screen_profile: RemoteScreenProfile,
     conn_log: RemoteConnLog,
 }
 
@@ -199,14 +201,15 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     };
     let hello = tokio::time::timeout(hello_wait, read_control_message::<_, ViewerToHostMessage>(&mut control_rx)).await;
-    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, app, want, max_width, max_height, want_files, hide_video_cursor, screen_codecs, video_mode, screen_codec_views }))) = hello else {
+    let Ok(Ok(Some(ViewerToHostMessage::Hello { minor, app, want, max_width, max_height, want_files, hide_video_cursor, screen_codecs, video_mode, screen_codec_views, screen_profile }))) = hello else {
         close_connection_now(&conn);
         return;
     };
     let (screen_codec, screen_codec_on_views) = host_viewer_screen_codecs(&screen_codecs, screen_codec_views);
+    let screen_profile = screen_profile.unwrap_or_default().known();
     conn_log.stage(
         "hello",
-        &format!("want={} files={want_files} hideVideoCursor={hide_video_cursor} screenCodec={screen_codec} screenCodecViews={screen_codec_on_views} videoMode={video_mode} minor={minor} app={}", conn_log_value(&want), remote_peer_app_version(app.as_deref()).as_deref().unwrap_or("-")),
+        &format!("want={} files={want_files} hideVideoCursor={hide_video_cursor} screenCodec={screen_codec} screenCodecViews={screen_codec_on_views} videoMode={video_mode} screenProfile={} minor={minor} app={}", conn_log_value(&want), conn_log_value(&screen_profile), remote_peer_app_version(app.as_deref()).as_deref().unwrap_or("-")),
     );
     // 제어가 영상에 밀리지 않게 한다(§8.1)
     if let Err(e) = control_tx.set_priority(1) {
@@ -219,7 +222,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
-    let viewer_hello = HostViewerHello { capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, screen_codec, screen_codec_views: screen_codec_on_views, video_mode, conn_log };
+    let viewer_hello = HostViewerHello { capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, screen_codec, screen_codec_views: screen_codec_on_views, video_mode, screen_profile, conn_log };
     let (reason, path, locked, denied) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
     // 거절한 접속(이미 세션이 있음 등)은 거절 사유를 적는다 — 끝 사유(hostStopped)를 적으면 뷰어가 받은 `denied busy` 와 어긋나 보였다(0.95.7 VM 실기)
     let ended = denied.map_or_else(|| format!("reason={}", conn_log_value(&reason)), |denied| format!("denied={}", conn_log_value(&denied)));
@@ -431,6 +434,10 @@ struct HostVideoRelay {
     viewer_screen_codec: bool,
     /// 뷰어의 [동영상 모드] — 켜져 있으면 알렸어도 H.264 를 먼저 청하고, 화면 코덱은 H.264 후보가 다 실패했을 때의 마지막 후보다.
     video_mode: bool,
+    /// 뷰어가 고른 [화면] 단계 — 화면 코덱을 먼저 청하는 실행에만 실린다(`host_capture_request`).
+    screen_profile: RemoteScreenProfile,
+    /// 마지막 `CaptureStart` 에 실은 단계 — 통계 줄용.
+    sent_screen_profile: RemoteScreenProfile,
     /// 마지막 `CaptureStart` 가 화면 코덱을 청했다. 그동안은 품질 사다리를 돌리지 않는다 — 사다리는 재시작으로 단을 바꾸는데 재시작은
     /// 코덱의 상태(뷰어가 가진 화면)를 버린다.
     /// 도우미가 화면 코덱을 못 띄워 H.264 로 내려가면(그 실행의 머리가 avcC 다) 거짓이 된다 — 그 실행부터 사다리가 돈다.
@@ -454,6 +461,24 @@ struct HostVideoRelay {
     screen_reset: HostScreenResetGate,
     /// 이 실행에서 쓴 초기화 로그 줄 수(`host_screen_reset_log_line`).
     screen_reset_logged: u32,
+}
+
+/// 한 화면의 `CaptureStart` · `ViewCaptureStart` 가 청하는 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostCaptureRequest {
+    screen_codec: bool,
+    screen_codec_last: bool,
+    screen_profile: RemoteScreenProfile,
+}
+
+/// 화면 코덱은 뷰어가 알렸고 이 세션에서 안 뜬 적이 없을 때 청한다 — [동영상 모드](`video_mode`)면 H.264 뒤의 마지막 후보로, 다만 H.264 가 다
+/// 실패한 호스트(`h264_unavailable`)에서는 늘 먼저. [화면] 단계는 화면 코덱을 먼저 청할 때만 싣는다: H.264 실행에는 뜻이 없고, 그때 글자
+/// 우선으로 두어야 단계만 바뀐 `VideoMode` 가 H.264 실행을 쓸데없이 다시 띄우지 않는다.
+fn host_capture_request(viewer_screen_codec: bool, screen_codec_unavailable: bool, h264_unavailable: bool, video_mode: bool, screen_profile: RemoteScreenProfile) -> HostCaptureRequest {
+    let usable = viewer_screen_codec && !screen_codec_unavailable;
+    let screen_codec = usable && (!video_mode || h264_unavailable);
+    let screen_profile = if screen_codec { screen_profile.known() } else { RemoteScreenProfile::TextFirst };
+    HostCaptureRequest { screen_codec, screen_codec_last: usable && !screen_codec, screen_profile }
 }
 
 /// 화면 코덱 실행의 머리에 적는 fps — 캡쳐 자식의 상한(`--fps`)이다. 장은 바뀔 때만 오므로 실제 수는 이보다 적다.
@@ -508,6 +533,8 @@ impl HostVideoRelay {
             // 주 화면은 세션이, 보조 화면은 `HostExtraViews::open` 이 Hello 를 보고 켠다
             viewer_screen_codec: false,
             video_mode: false,
+            screen_profile: RemoteScreenProfile::TextFirst,
+            sent_screen_profile: RemoteScreenProfile::TextFirst,
             sent_screen_codec: false,
             sent_screen_codec_last: false,
             h264_unavailable: false,
@@ -582,9 +609,7 @@ impl HostVideoRelay {
     async fn start_capture_if_due(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<()> {
         if self.restart_gate.take_due_start(self.session_ms()) {
             let (max_width, max_height) = self.capture_box;
-            let screen_codec_usable = self.viewer_screen_codec && !self.screen_codec_unavailable;
-            let screen_codec = screen_codec_usable && (!self.video_mode || self.h264_unavailable);
-            let screen_codec_last = screen_codec_usable && !screen_codec;
+            let HostCaptureRequest { screen_codec, screen_codec_last, screen_profile } = self.capture_request();
             // 화면 코덱 실행은 사다리 밖이다 — 원본 크기 · boost 없이(계약 §3). 보조 화면은 자기 사다리가 없어 주 화면의 단을 쓴다
             let quality = match self.view_rung {
                 Some(rung) => (rung, false),
@@ -592,11 +617,12 @@ impl HostVideoRelay {
                 None => (self.ladder.rung(), self.ladder.peak_boost()),
             };
             let start = if self.view == 0 {
-                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor, screen_codec, screen_codec_last }
+                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor, screen_codec, screen_codec_last, screen_profile }
             } else {
-                NetToAgentMessage::ViewCaptureStart { view: self.view, display_id: self.display_id, rung: quality.0, max_width, max_height, screen_codec, screen_codec_last }
+                NetToAgentMessage::ViewCaptureStart { view: self.view, display_id: self.display_id, rung: quality.0, max_width, max_height, screen_codec, screen_codec_last, screen_profile }
             };
             send_to_agent(agent, &start).await?;
+            self.sent_screen_profile = screen_profile;
             self.sent_screen_codec = screen_codec;
             self.sent_screen_codec_last = screen_codec_last;
             self.sent_quality = Some(quality);
@@ -637,19 +663,28 @@ impl HostVideoRelay {
         Ok(())
     }
 
-    /// [동영상 모드]를 바꾼다. 화면 코덱을 알린 뷰어만 실제로 바뀐다(아니면 늘 H.264 다). 캡쳐 중이면 새 실행으로, 사다리는 처음부터 —
-    /// 화면 코덱 실행 동안 멈춰 있던 사다리의 옛 단으로 H.264 를 띄우지 않는다. `peak_boost_allowed` = 지금 직결이다.
-    async fn set_video_mode(&mut self, agent: &mut AgentLinkWriter, on: bool, peak_boost_allowed: bool) -> std::io::Result<()> {
-        if on == self.video_mode {
-            return Ok(());
-        }
+    fn capture_request(&self) -> HostCaptureRequest {
+        host_capture_request(self.viewer_screen_codec, self.screen_codec_unavailable, self.h264_unavailable, self.video_mode, self.screen_profile)
+    }
+
+    /// 뷰어의 `VideoMode` — H.264 안전망(`on`)과 [화면] 단계(`screen_profile`, None = 그대로). 청할 것이 바뀔 때만 새 실행으로 다시 띄운다
+    /// (단계를 바꾸면 새 크기 · 기둥의 새 실행이 초기화 장으로 시작한다). 화면 코덱을 청하는지가 뒤집힐 때만 사다리를 처음부터 — 화면 코덱
+    /// 실행 동안 멈춰 있던 사다리의 옛 단으로 H.264 를 띄우지 않는다. `peak_boost_allowed` = 지금 직결이다.
+    async fn set_video_mode(&mut self, agent: &mut AgentLinkWriter, on: bool, screen_profile: Option<RemoteScreenProfile>, peak_boost_allowed: bool) -> std::io::Result<()> {
+        let before = self.capture_request();
         self.video_mode = on;
-        eprintln!("remote-net: the viewer turned video mode {}", if on { "on" } else { "off" });
-        if !self.viewer_screen_codec || self.screen_codec_unavailable || self.h264_unavailable {
+        if let Some(profile) = screen_profile {
+            self.screen_profile = profile.known();
+        }
+        let after = self.capture_request();
+        if after == before {
             return Ok(());
         }
-        self.ladder = QualityLadder::new();
-        self.ladder.set_peak_boost_allowed(peak_boost_allowed);
+        eprintln!("remote-net: view {} follows the viewer: video mode {}, screen profile {}", self.view, if on { "on" } else { "off" }, conn_log_value(&self.screen_profile));
+        if after.screen_codec != before.screen_codec {
+            self.ladder = QualityLadder::new();
+            self.ladder.set_peak_boost_allowed(peak_boost_allowed);
+        }
         if self.capturing {
             self.restart_capture(agent).await?;
         }
@@ -705,7 +740,7 @@ impl HostVideoRelay {
             return "codec=h264".into();
         }
         let behind = self.screen_frames_forwarded.saturating_sub(self.screen_request_forwarded.0);
-        format!("codec={SCREEN_CODEC_NAME} frames={} behind={behind}", self.screen_frames_forwarded)
+        format!("codec={SCREEN_CODEC_NAME} frames={} behind={behind} profile={}", self.screen_frames_forwarded, conn_log_value(&self.sent_screen_profile))
     }
 
     /// 새 실행의 머리 — 실행 번호를 올리고 그 실행의 장부를 비운다. 머리가 제어 프레임에 들지 않으면 실행을 버리고 None.
@@ -926,6 +961,7 @@ impl HostExtraViews {
         relay.run_id = self.closed_run_id(view);
         relay.viewer_screen_codec = self.screen_codec;
         relay.video_mode = main.video_mode;
+        relay.screen_profile = main.screen_profile;
         // 이 PC 에서 주 화면의 화면 코덱 캡쳐가 안 떴으면 보조 화면도 처음부터 H.264 로 — 실패할 것을 먼저 띄우지 않게
         relay.screen_codec_unavailable = main.screen_codec_unavailable;
         // 주 화면이 [동영상 모드]에서 화면 코덱으로 내려갔으면 보조 화면도 처음부터 화면 코덱으로 — 같은 PC 의 같은 인코더다
@@ -1122,6 +1158,7 @@ async fn run_host_session(
     let (mut video, video_writer) = HostVideoRelay::start(conn, 0, primary_display_id(&displays), known_display_ids, viewer.capture_box, viewer.conn_log, video_cursor);
     video.viewer_screen_codec = viewer.screen_codec;
     video.video_mode = viewer.video_mode;
+    video.screen_profile = viewer.screen_profile;
     let mut extra_views = HostExtraViews { screen_codec: viewer.screen_codec_views, ..HostExtraViews::default() };
 
     let mut last_path = None;
@@ -1332,12 +1369,12 @@ async fn run_host_session(
                             }
                         }
                         // 세션의 모든 화면에 — 토글의 뜻이 "이 세션 영상을 H.264 로"다
-                        HostViewerMessageAction::VideoMode { on } => {
+                        HostViewerMessageAction::VideoMode { on, screen_profile } => {
                             let direct = selected_connection_path(conn).is_some_and(|(path, _)| path == RemoteConnectionPath::Direct);
-                            let mut switched = video.set_video_mode(&mut agent, on, direct).await;
+                            let mut switched = video.set_video_mode(&mut agent, on, screen_profile, direct).await;
                             for relay in &mut extra_views.relays {
                                 if switched.is_ok() {
-                                    switched = relay.set_video_mode(&mut agent, on, direct).await;
+                                    switched = relay.set_video_mode(&mut agent, on, screen_profile, direct).await;
                                 }
                             }
                             (switched, Ok(()))
@@ -1605,6 +1642,29 @@ mod tests {
         // v0.29 이상 뷰어: H.264 없이도 섬긴다 — 이름이 이 빌드의 것과 다르면 모르는 것과 같다
         assert!(served(&[SCREEN_CODEC_NAME.to_string()], false));
         assert!(!served(&["gsc9".to_string()], false));
+    }
+
+    /// 청할 것의 표 — 단계는 화면 코덱을 먼저 청할 때만 실린다. 옛 뷰어의 [동영상 모드](`on`)는 지금처럼 H.264 먼저 · 화면 코덱은 꼬리다.
+    #[test]
+    fn host_capture_request_table() {
+        use super::{host_capture_request as request, HostCaptureRequest as Want, RemoteScreenProfile as P};
+        let want = |screen_codec, screen_codec_last, screen_profile| Want { screen_codec, screen_codec_last, screen_profile };
+        // (뷰어가 알림, 이 세션에서 gsc 가 안 뜸, H.264 가 다 실패함, 동영상 모드, 단계)
+        let table = [
+            ((true, false, false, false, P::VideoSmooth), want(true, false, P::VideoSmooth)),
+            ((true, false, false, false, P::Unknown), want(true, false, P::TextFirst)),
+            // 동영상 모드(옛 뷰어 · 실패 안전망) — H.264 먼저, 단계는 싣지 않는다
+            ((true, false, false, true, P::VideoSharp), want(false, true, P::TextFirst)),
+            // H.264 가 다 실패한 호스트 — 동영상 모드여도 화면 코덱이 먼저고 단계가 산다
+            ((true, false, true, true, P::SlowLink), want(true, false, P::SlowLink)),
+            // 화면 코덱을 모르는 뷰어 · 이 세션에서 gsc 가 안 뜸 — 단계는 뜻이 없다
+            ((false, false, false, false, P::VideoSmooth), want(false, false, P::TextFirst)),
+            ((true, true, false, false, P::VideoSmooth), want(false, false, P::TextFirst)),
+            ((true, true, true, true, P::VideoSmooth), want(false, false, P::TextFirst)),
+        ];
+        for ((viewer, unavailable, h264_unavailable, video_mode, profile), expected) in table {
+            assert_eq!(request(viewer, unavailable, h264_unavailable, video_mode, profile), expected, "{viewer} {unavailable} {h264_unavailable} {video_mode} {profile:?}");
+        }
     }
 
     #[test]

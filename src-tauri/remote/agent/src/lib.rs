@@ -78,6 +78,7 @@ mod h264_mf_software_windows;
 #[cfg(any(target_os = "macos", test))]
 mod h264_videotoolbox_macos;
 mod host_clipboard;
+mod host_cpus;
 #[cfg(target_os = "linux")]
 mod inject_wayland;
 #[cfg(windows)]
@@ -794,7 +795,7 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use gpv_remote_core::redacted::Redacted;
-    use gpv_remote_core::wire::{RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteSessionEndReason};
+    use gpv_remote_core::wire::{RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteScreenProfile, RemoteSessionEndReason};
 
     /// 보조 화면 감독의 사본은 영상을 `ViewVideo`(앞에 번호)로, 실행 끝을 `ViewCaptureExited` 로 쓴다 — 주 화면의 것과 섞이면 net 이 다른
     /// 창의 영상을 주 화면 실행에 이어 붙인다.
@@ -942,7 +943,7 @@ mod tests {
     fn a_build_without_a_desktop_backend_says_so_instead_of_pretending() {
         let messages = vec![
             NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: true },
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst },
             NetToAgentMessage::Inject { events: Redacted::new(vec![key("KeyA", true)]) },
             NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft },
         ];
@@ -1000,7 +1001,7 @@ mod tests {
         ];
         let messages = vec![
             NetToAgentMessage::SessionStart { label: "desk\u{202e}\r\n".into(), permission: RemotePermission::Control, unattended: false },
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst },
             NetToAgentMessage::Inject { events: Redacted::new(events) },
             NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft },
         ];
@@ -1089,7 +1090,7 @@ mod tests {
         let (events, incoming) = mpsc::channel();
         let queued = [
             // 읽기 스레드가 `SessionEnd` 를 봤을 때 아직 줄 서 있던 일 — 하나씩 하면 그만큼 눌린 키 해제가 늦는다
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst },
             inject("KeyA"),
             NetToAgentMessage::ReleaseAll,
             NetToAgentMessage::CaptureStop,

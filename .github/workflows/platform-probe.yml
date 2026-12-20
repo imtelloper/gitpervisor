@@ -42,13 +42,13 @@ jobs:
         working-directory: src-tauri
         run: cargo test --lib net_live -- --ignored --nocapture
 
-      # 인코더 · 시험 무늬 · 후보 인자 시험만 — 실제 화면 · X 서버가 필요한 것(capture_macos · desktop_* · x11_capture_process)은 이름으로 뺀다.
+      # 인코더 · 시험 무늬 · 후보 인자 · 코어 세기(host_cpus — sysfs · sysctl 은 그 OS 에서만 돈다) 시험만 — 실제 화면 · X 서버가 필요한 것(capture_macos · desktop_* · x11_capture_process)은 이름으로 뺀다.
       - name: Remote agent encoders (VideoToolbox, capture arguments)
         if: ${{ !cancelled() }}
         working-directory: src-tauri
         # 한 줄 스칼라로 쓰면 `:: ` 가 YAML 매핑으로 읽혀 워크플로 파일이 통째로 거절된다.
         run: |
-          cargo test -p gpv-remote-agent --features fake-agent --lib -- --nocapture native_capture:: h264_ capture_args:: capture_test_pattern::
+          cargo test -p gpv-remote-agent --features fake-agent --lib -- --nocapture native_capture:: h264_ capture_args:: capture_test_pattern:: host_cpus:: screen_codec_capture::tests::thread_policy
 
       # 도우미를 실제 프로세스로 띄워 Xvfb 화면을 잡고 화면 코덱으로 낸다 — Linux 호스트의 유일한 인코더 길이다.
       - name: X11 capture child with the screen codec (Xvfb)

@@ -30,7 +30,7 @@ use gpv_remote_core::local_frame::{
     LocalFrameError, LocalFrameKind, RemoteViewerDisconnectReason, RemoteViewerLinkState, ViewerNetToGuiMessage,
 };
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
-use gpv_remote_core::wire::{RemoteHostNotice, RemotePermission, REMOTE_EXTRA_VIEWS_MAX, VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
+use gpv_remote_core::wire::{RemoteHostNotice, RemotePermission, RemoteScreenProfile, REMOTE_EXTRA_VIEWS_MAX, VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
 use serde::Serialize;
 use tauri::ipc::{Channel, Response};
 use tauri::Manager;
@@ -81,10 +81,10 @@ pub(crate) const REMOTE_VIEWER_WINDOW_COMMANDS: [&str; 28] = [
     "remote_viewer_set_display_mode",
     // 영상에 커서를 그릴지 바꾼다(§10-P) — 제어 세션만 지나간다(뷰어 net · 호스트 net 이 거른다)
     "remote_viewer_video_cursor",
-    // 화면 코덱의 장 요청 · 초기화 · [동영상 모드] — 그 탭이 받는 영상에만 작용한다(보기 전용 세션도 지나간다)
+    // 화면 코덱의 장 요청 · 초기화 · [화면] 단계 — 그 탭이 받는 영상에만 작용한다(보기 전용 세션도 지나간다)
     "remote_viewer_screen_request",
     "remote_viewer_screen_reset",
-    "remote_viewer_video_mode",
+    "remote_viewer_screen_profile",
     "remote_viewer_disconnect",
     "remote_viewer_close_tab",
     "remote_viewer_move_tab_to_new_window",
@@ -364,9 +364,10 @@ pub(crate) struct RemoteViewerTab {
     pub session_id: u64,
     pub host_name: String,
     pub want: RemotePermission,
-    /// 이 탭의 [동영상 모드] — 창이 마지막으로 `remote_viewer_video_mode` 에 넘긴 값. 새 창으로 옮긴 탭이 이 값으로 시작한다(안 그러면 새 창이
-    /// 꺼짐으로 시작해 호스트를 gsc 로 되돌렸다).
-    pub video_mode: bool,
+    /// 이 탭의 [화면] 단계와 H.264 안전망 — 창이 마지막으로 `remote_viewer_screen_profile` 에 넘긴 값. 새 창으로 옮긴 탭이 이 값으로
+    /// 시작한다(안 그러면 새 창이 글자 우선으로 시작해 호스트를 되돌렸다). 단계는 늘 아는 넷 중 하나다(`known` 을 거쳐 적는다).
+    pub screen_profile: RemoteScreenProfile,
+    pub h264_fallback: bool,
 }
 
 /// 뷰어 창이 `remote_viewer_window_attach` 로 받는 알림 — `src/lib/ipc.ts` 의 `RemoteViewerWindowEvent`. 이 창은 이벤트 권한이
@@ -667,7 +668,7 @@ pub(crate) fn place_remote_viewer_tab(target: RemoteViewerTarget, host_name: &st
         let new_window = existing.is_none();
         let window = existing.unwrap_or_else(|| link.next_window_label());
         link.sessions_opened += 1;
-        let tab = RemoteViewerTab { session_id: link.sessions_opened, host_name: host_name.to_string(), want: target.want, video_mode: false };
+        let tab = RemoteViewerTab { session_id: link.sessions_opened, host_name: host_name.to_string(), want: target.want, screen_profile: RemoteScreenProfile::TextFirst, h264_fallback: false };
         link.tabs.push(ViewerTab { tab: tab.clone(), host_id: target.host_id, owner_window: window.clone(), connect_gate: Arc::default(), connecting: 0, net: None });
         if !new_window {
             link.send_window_event(&window, RemoteViewerWindowEvent::FocusTab { tab: tab.clone() });
@@ -783,7 +784,8 @@ fn start_viewer_net_session(
         handover,
         hide_video_cursor: requested.hide_video_cursor,
         screen_codec: requested.screen_codec,
-        video_mode: requested.video_mode,
+        h264_fallback: requested.h264_fallback,
+        screen_profile: requested.screen_profile,
     };
     let net_exe = remote_binary_paths(app)?.net;
     let key_file = crate::commands::remote_viewer_key_file(app)?;
@@ -1294,8 +1296,10 @@ pub(crate) struct RemoteViewerConnectVideo {
     pub hide_video_cursor: bool,
     /// 창의 화면 코덱 디코더가 떴다.
     pub screen_codec: bool,
-    /// 이 탭의 [동영상 모드].
-    pub video_mode: bool,
+    /// 화면 코덱이 거듭 실패해 H.264 로 받는다(실패 3번째의 안전망).
+    pub h264_fallback: bool,
+    /// 이 탭의 [화면] 단계.
+    pub screen_profile: RemoteScreenProfile,
 }
 
 /// 그 탭의 접속을 시작하고 곧바로 돌아온다 — 이후 진행은 `to_window` 로 간다. 그 탭의 접속이 이미 살아 있으면(새 창으로 옮겼다 ·
@@ -1396,12 +1400,14 @@ pub(crate) fn viewer_net_send_for_window_view(window: &str, session_id: u64, mes
     viewer_net_try_send(session, encode_viewer_net_message(&message(view))?)
 }
 
-/// 탭의 [동영상 모드]를 적고 그 탭의 뷰어 net 에 넘긴다. 보내기가 실패해도(대기열이 참) 탭의 선택은 이 값이다 — 창이 다시 보낸다.
-pub(crate) fn viewer_net_send_video_mode(window: &str, session_id: u64, on: bool) -> Result<(), IpcError> {
-    let frame = encode_viewer_net_message(&GuiToViewerNetMessage::VideoMode { on })?;
+/// 탭의 [화면] 단계 · H.264 안전망을 적고 그 탭의 뷰어 net 에 넘긴다. 보내기가 실패해도(대기열이 참) 탭의 선택은 이 값이다 — 창이 다시 보낸다.
+pub(crate) fn viewer_net_send_screen_profile(window: &str, session_id: u64, profile: RemoteScreenProfile, h264_fallback: bool) -> Result<(), IpcError> {
+    let profile = profile.known();
+    let frame = encode_viewer_net_message(&GuiToViewerNetMessage::ScreenProfile { profile, h264_fallback })?;
     let mut link = viewer_link();
     let tab = link.tab_owned_by(session_id, window)?;
-    tab.tab.video_mode = on;
+    tab.tab.screen_profile = profile;
+    tab.tab.h264_fallback = h264_fallback;
     let session = tab.net.as_ref().ok_or_else(viewer_net_not_connected)?;
     viewer_net_try_send(session, frame)
 }
@@ -1901,12 +1907,12 @@ mod tests {
             "remote_viewer_resume",
             "remote_viewer_save_snapshot",
             "remote_viewer_screen_event",
+            "remote_viewer_screen_profile",
             "remote_viewer_screen_request",
             "remote_viewer_screen_reset",
             "remote_viewer_select_display",
             "remote_viewer_set_display_mode",
             "remote_viewer_video_cursor",
-            "remote_viewer_video_mode",
             "remote_viewer_video_stats",
             "remote_viewer_window_attach",
         ];
@@ -2551,7 +2557,7 @@ mod tests {
 
     fn test_tab(session_id: u64, owner_window: &str) -> ViewerTab {
         ViewerTab {
-            tab: RemoteViewerTab { session_id, host_name: format!("host {session_id}"), want: RemotePermission::Control, video_mode: false },
+            tab: RemoteViewerTab { session_id, host_name: format!("host {session_id}"), want: RemotePermission::Control, screen_profile: RemoteScreenProfile::TextFirst, h264_fallback: false },
             host_id: format!("host-{session_id}"),
             owner_window: owner_window.to_string(),
             connect_gate: Arc::default(),
@@ -2621,18 +2627,26 @@ mod tests {
         end_viewer_net_session(session);
     }
 
-    /// [동영상 모드]는 탭에 적힌다 — 새 창으로 옮긴 탭(`move_viewer_tab_to_new_window` 가 주는 사본)이 그 값으로 시작한다. 접속이 없거나
-    /// 보내기가 실패해도 적는다(창이 다시 보낸다). 남의 탭이면 적지 않는다.
+    /// [화면] 단계 · H.264 안전망은 탭에 적힌다 — 새 창으로 옮긴 탭(`move_viewer_tab_to_new_window` 가 주는 사본)이 그 값으로 시작한다.
+    /// 접속이 없거나 보내기가 실패해도 적는다(창이 다시 보낸다). 남의 탭이면 적지 않는다. 모르는 단계는 글자 우선으로 적는다 — 탭의 값은
+    /// TS 유니온(넷)으로 가므로 `unknown` 이 새면 안 된다.
     #[test]
-    fn a_tab_remembers_its_video_mode_for_the_window_it_moves_to() {
+    fn a_tab_remembers_its_screen_profile_for_the_window_it_moves_to() {
         let session_id = u64::MAX - 51;
-        let window = "remote-viewer-test-video-mode";
+        let window = "remote-viewer-test-screen-profile";
         viewer_link().tabs.push(test_tab(session_id, window));
-        assert_eq!(viewer_net_send_video_mode(window, session_id, true).map_err(|e| e.code), Err(viewer_net_not_connected().code));
-        assert_eq!(viewer_net_send_video_mode("remote-viewer-test-other", session_id, false).map_err(|e| e.code), Err(ErrorCode::PermissionDenied));
-        let remembered = viewer_link().tabs.iter().find(|tab| tab.tab.session_id == session_id).map(|tab| tab.tab.clone());
+        let remembered = || viewer_link().tabs.iter().find(|tab| tab.tab.session_id == session_id).map(|tab| (tab.tab.screen_profile, tab.tab.h264_fallback));
+        assert_eq!(viewer_net_send_screen_profile(window, session_id, RemoteScreenProfile::VideoSmooth, true).map_err(|e| e.code), Err(viewer_net_not_connected().code));
+        assert_eq!(
+            viewer_net_send_screen_profile("remote-viewer-test-other", session_id, RemoteScreenProfile::SlowLink, false).map_err(|e| e.code),
+            Err(ErrorCode::PermissionDenied)
+        );
+        let after_owner = remembered();
+        assert_eq!(viewer_net_send_screen_profile(window, session_id, RemoteScreenProfile::Unknown, false).map_err(|e| e.code), Err(viewer_net_not_connected().code));
+        let after_unknown = remembered();
         viewer_link().tabs.retain(|tab| tab.tab.session_id != session_id);
-        assert_eq!(remembered.map(|tab| tab.video_mode), Some(true));
+        assert_eq!(after_owner, Some((RemoteScreenProfile::VideoSmooth, true)));
+        assert_eq!(after_unknown, Some((RemoteScreenProfile::TextFirst, false)));
     }
 
     /// 탭을 새 창으로 옮긴다: 새 창은 그 세션의 마지막 상태부터 받고, 영상은 새 캡쳐 run 을 청하며, 옛 창이 끝내지 않은 몫은 셈에서

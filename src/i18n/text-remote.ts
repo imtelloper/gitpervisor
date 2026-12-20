@@ -17,6 +17,7 @@ import type {
   RemoteLogonLeaseState,
   RemotePermission,
   RemoteRelayState,
+  RemoteScreenProfile,
   RemoteSessionEndReason,
 } from "../lib/ipc";
 import type { RemoteLogonServiceNotice } from "../lib/remote-logon-access";
@@ -509,7 +510,7 @@ function koHostNotice(notice: RemoteHostNotice): string {
       // detail "openh264" 는 v0.29 까지의 호스트만 보낸다 — 그 PC 에 쓸 수 있는 H.264 인코더가 없다(그 판은 Cisco 코덱을 받아야 했다).
       // 새 판 호스트는 H.264 인코더가 없으면 자체 화면 코덱으로 보내므로 업데이트를 권한다.
       return notice.detail === "openh264"
-        ? "원격 PC의 앱이 옛 버전이라 쓸 수 있는 H.264 인코더가 없습니다 — [동영상 모드]와 모니터 새 창은 H.264로 보냅니다([동영상 모드]를 끄면 주 화면은 H.264 없이 받습니다). 그 PC의 앱을 업데이트하세요."
+        ? "원격 PC의 앱이 옛 버전이라 쓸 수 있는 H.264 인코더가 없습니다 — 모니터 새 창은 H.264로 보냅니다. 그 PC의 앱을 업데이트하세요."
         : "원격 PC의 앱이 오래된 버전입니다 — 업데이트하세요.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -563,7 +564,7 @@ function enHostNotice(notice: RemoteHostNotice): string {
         : "The remote PC switched encoders.";
     case "captureToolMissing":
       return notice.detail === "openh264"
-        ? "The app on the remote PC is an older version with no H.264 encoder it can use — [Video mode] and monitors opened in a new window are sent as H.264 (turn off [Video mode] to receive the main view without H.264). Update the app on that PC."
+        ? "The app on the remote PC is an older version with no H.264 encoder it can use — monitors opened in a new window are sent as H.264. Update the app on that PC."
         : "The app on the remote PC is out of date — update it.";
     case "pinFailuresSinceLastSession":
       return notice.detail
@@ -896,7 +897,7 @@ const ko = {
     inputEchoTitle: (medianMs: number, maxMs: number, count: number) =>
       `입력한 뒤 화면이 바뀌어 그려지기까지 — 최근 10초의 중앙값 / 최댓값: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (표본 ${fmtInt(count)}개)`,
     videoStatsTitle:
-      "코덱: H.264(동영상 모드 · 옛 버전 원격 PC) 또는 gsc1(글자 · 문서용 화면 코덱) · fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
+      "코덱: gsc1(자체 화면 코덱) 또는 H.264(옛 버전 원격 PC · 화면 코덱이 실패했을 때) · fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리거나 [화면] 단계가 줄여 보내면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
     qualityLine: (rung: number, boost: boolean, encoderFallback: string | null) =>
       `단 ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
     qualityTitle:
@@ -926,10 +927,33 @@ const ko = {
     secureAttentionTitle: "원격 PC에 Ctrl+Alt+Del을 보냅니다(Windows 원격 PC, 설치본)",
     hangulToggle: "한/영",
     hangulToggleTitle: "원격 PC의 한/영 입력을 바꿉니다 — 내 키보드의 한/영 키가 원격 PC에서 안 먹을 때 씁니다",
-    videoMode: "동영상 모드",
-    videoModeOffTitle:
-      "영상을 볼 때 켜세요 — 동영상 · 게임처럼 화면 전체가 계속 움직일 때 더 부드럽습니다(원격 PC의 그래픽카드 인코더를 씁니다). 글자 · 문서 작업에는 꺼 둔 쪽이 더 선명하고 빠릅니다.",
-    videoModeOnTitle: "동영상 모드를 켰습니다 — 끄면 글자 · 문서 작업에 맞는 선명한 화면으로 돌아갑니다.",
+    screenProfileLabel: "화면 보내는 방식",
+    screenProfileTextFirst: "글자 우선",
+    screenProfileVideoSharp: "동영상 선명 · 1080p",
+    screenProfileVideoSmooth: "동영상 부드럽게 · 720p",
+    screenProfileSlowLink: "느린 회선 · 720p",
+    screenProfileTitle: (profile: RemoteScreenProfile, now: { width: number; height: number } | null) => {
+      const what = ((): string => {
+        switch (profile) {
+          case "textFirst":
+            return "글자 · 문서가 가장 선명합니다 — 원격 화면을 원래 크기로, 바뀐 곳만 보냅니다(초당 60장까지).";
+          case "videoSharp":
+            return "동영상용 — 1080p 만큼의 화소로 줄여 초당 30장까지 보냅니다. 원격 화면이 1080p 보다 크면 글자가 흐려집니다.";
+          case "videoSmooth":
+            return "동영상 · 게임용 — 720p 만큼으로 줄여 초당 60장까지 보냅니다. 움직임이 가장 매끄럽고 글자는 흐립니다.";
+          case "slowLink":
+            return "회선이 느릴 때 — 720p 만큼으로 줄여 초당 20장까지 보냅니다. 글자는 흐립니다.";
+          default: {
+            const unreachable: never = profile;
+            return unreachable;
+          }
+        }
+      })();
+      return now ? `${what} 지금 ${now.width}×${now.height}.` : what;
+    },
+    screenProfileH264Fallback: "H.264 로 받는 중",
+    screenProfileH264FallbackTitle:
+      "화면 코덱이 거듭 실패해 지금은 H.264 로 받고 있습니다 — 단계를 고르면 화면 코덱으로 돌아갑니다.",
     screenRefresh: "새로 고침",
     screenRefreshTitle: "화면 전체를 더 선명하게 다시 받습니다 — 흐릿하게 남은 곳이 있을 때 누르세요",
     scaleLabel: "화면 배율",
@@ -1255,7 +1279,7 @@ export const remoteText = defineText(ko, {
       inputEchoTitle: (medianMs, maxMs, count) =>
         `From input to the changed screen being drawn — median / maximum over the last 10 s: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (${fmtInt(count)} ${plural(count, "sample", "samples")})`,
       videoStatsTitle:
-        "codec: H.264 (video mode · older remote PC) or gsc1 (screen codec for text and documents) · fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · video size (shrinks when the remote PC lowers its quality step) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
+        "codec: gsc1 (our screen codec) or H.264 (older remote PC, or after the screen codec failed) · fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · picture size (smaller when the remote PC lowers its quality step or the [Screen] setting scales it down) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
       qualityLine: (rung, boost, encoderFallback) => `step ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
       qualityTitle:
         "step: the quality step the remote PC chose (0 is the highest; the number grows when the network backs up) · +: direct connection, using double the top bitrate · the encoder name shows only when the remote PC fell back to another encoder",
@@ -1283,10 +1307,33 @@ export const remoteText = defineText(ko, {
       secureAttentionTitle: "Send Ctrl+Alt+Del to the remote PC (Windows remote PC, installed version)",
       hangulToggle: "Han/Eng",
       hangulToggleTitle: "Switch Korean/English input on the remote PC — use this when your keyboard's Han/Eng key does not work there",
-      videoMode: "Video mode",
-      videoModeOffTitle:
-        "Turn this on when watching video — smoother when the whole screen keeps moving, as in videos or games (uses the remote PC's graphics card encoder). For text and documents, leaving it off is sharper and faster.",
-      videoModeOnTitle: "Video mode is on — turn it off to go back to the sharp picture made for text and documents.",
+      screenProfileLabel: "How the screen is sent",
+      screenProfileTextFirst: "Text first",
+      screenProfileVideoSharp: "Video, sharp · 1080p",
+      screenProfileVideoSmooth: "Video, smooth · 720p",
+      screenProfileSlowLink: "Slow connection · 720p",
+      screenProfileTitle: (profile, now) => {
+        const what = ((): string => {
+          switch (profile) {
+            case "textFirst":
+              return "Sharpest for text and documents — sends the remote screen at full size, only what changed (up to 60 frames a second).";
+            case "videoSharp":
+              return "For video — scales down to about 1080p worth of pixels and sends up to 30 frames a second. Text gets blurry if the remote screen is larger than 1080p.";
+            case "videoSmooth":
+              return "For video and games — scales down to about 720p and sends up to 60 frames a second. Smoothest motion; text is blurry.";
+            case "slowLink":
+              return "For slow connections — scales down to about 720p and sends up to 20 frames a second. Text is blurry.";
+            default: {
+              const unreachable: never = profile;
+              return unreachable;
+            }
+          }
+        })();
+        return now ? `${what} Now ${now.width}×${now.height}.` : what;
+      },
+      screenProfileH264Fallback: "Receiving as H.264",
+      screenProfileH264FallbackTitle:
+        "The screen codec kept failing, so the screen is coming as H.264 for now — pick a setting to go back to the screen codec.",
       screenRefresh: "Refresh",
       screenRefreshTitle: "Receive the whole screen again, sharper — press this when some part looks blurry",
       scaleLabel: "Screen scale",

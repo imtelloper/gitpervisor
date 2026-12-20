@@ -1994,6 +1994,16 @@ mod tests {
         let screen_codec = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000"]);
         assert_eq!(relay_capture_args_refusal(&screen_codec), None);
         assert!(crate::native_capture::capture_args_take_screen_requests(&screen_codec));
+        // 도우미가 싣는 스레드 몫(`--threads`)도 정규형 자리면 받는다 — 빠지면 UAC · 잠금 · 로그온 화면의 gsc 캡처가 말없이 거절된다
+        let shared = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--no-cursor"]);
+        assert_eq!(relay_capture_args_refusal(&shared), None);
+        let threads_last = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000", "--no-cursor", "--threads", "3"]);
+        assert_eq!(relay_capture_args_refusal(&threads_last).as_deref(), Some("the capture arguments are not in their canonical form"));
+        // [화면] 단계의 기둥 수(`--columns`)도 — 스레드 몫 뒤가 정규형 자리다
+        let profiled = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--columns", "2", "--no-cursor"]);
+        assert_eq!(relay_capture_args_refusal(&profiled), None);
+        let columns_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--columns", "2", "--threads", "3"]);
+        assert_eq!(relay_capture_args_refusal(&columns_first).as_deref(), Some("the capture arguments are not in their canonical form"));
         assert!(!crate::native_capture::capture_args_take_screen_requests(&canonical_capture_args()));
         // 같은 인자라도 자리가 정규형과 다르면 받지 않는다
         let mut no_cursor_first = canonical_capture_args();

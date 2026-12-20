@@ -17,7 +17,7 @@ use gpv_remote_core::local_frame::{encode_local_video_frame, encode_local_view_v
 use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    clipboard_text_is_sendable, decode_video_frame_meta, remote_extra_view_is_valid, remote_peer_app_version, REMOTE_EXTRA_VIEWS_MAX, RemoteHostNoticeKind, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteCursorImage, RemoteDisplay, RemoteDisplayThumbnail, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, retain_sane_display_modes,
+    clipboard_text_is_sendable, decode_video_frame_meta, remote_extra_view_is_valid, remote_peer_app_version, REMOTE_EXTRA_VIEWS_MAX, RemoteHostNoticeKind, video_frame_payload_len, HostToViewerMessage, RemoteConnectionPath, RemoteCursorImage, RemoteDisplay, RemoteDisplayThumbnail, RemoteHostNotice, RemoteInputEvent, RemoteOs, RemotePermission, RemoteScreenProfile, retain_sane_display_modes,
     RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, REMOTE_ALPN, REMOTE_WIRE_MINOR, SCREEN_STREAM_HEADER_MAX_BYTES, VIDEO_ACK_INTERVAL_MS, VIDEO_FRAME_META_BYTES,
     WIRE_LEN_PREFIX_BYTES,
 };
@@ -691,7 +691,9 @@ struct ViewerStart {
     handover: bool,
     hide_video_cursor: bool,
     screen_codec: bool,
-    video_mode: bool,
+    /// `Hello.video_mode` — 화면 코덱 실패 안전망(H.264 로 받는다).
+    h264_fallback: bool,
+    screen_profile: RemoteScreenProfile,
 }
 
 /// 인계 재접속에서 `redials` 번 다시 건 다이얼을 언제 버릴지(그 다이얼을 건 때부터 ms). None = 전체 기한까지 둔다 — 핸드셰이크에
@@ -705,7 +707,7 @@ fn viewer_hello(start: &ViewerStart) -> ViewerToHostMessage {
     // 보기 전용은 뷰어 포인터를 쓰지 않는다. 호스트도 제어 권한이 난 세션에서만 따른다)
     let hide_video_cursor = start.hide_video_cursor && start.want == RemotePermission::Control;
     let screen_codecs = if start.screen_codec { vec![gpv_screen_codec::SCREEN_CODEC_NAME.to_string()] } else { Vec::new() };
-    ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, app: Some(start.app_version.clone()), want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true, hide_video_cursor, screen_codecs, video_mode: start.video_mode, screen_codec_views: start.screen_codec }
+    ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, app: Some(start.app_version.clone()), want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true, hide_video_cursor, screen_codecs, video_mode: start.h264_fallback, screen_codec_views: start.screen_codec, screen_profile: Some(start.screen_profile) }
 }
 
 /// 시작조차 못 한 경우(주소 문자열 · 키 · 소켓). GUI 가 이미 검증한 값들이라 여기 오면 설치·환경 문제다 — 종료 코드로 알린다.
@@ -996,7 +998,9 @@ async fn viewer_session_on_connection(
                             Ok(())
                         }
                     },
-                    Some(GuiToViewerNetMessage::VideoMode { on }) if key_fixups.is_some() => write_control_message(&mut control_tx, &ViewerToHostMessage::VideoMode { on }).await,
+                    Some(GuiToViewerNetMessage::ScreenProfile { profile, h264_fallback }) if key_fixups.is_some() => {
+                        write_control_message(&mut control_tx, &ViewerToHostMessage::VideoMode { on: h264_fallback, screen_profile: Some(profile) }).await
+                    }
                     // 파일 요청 — 이 세션에서 파일이 안 되면 `filesNotAllowed` 로 답한다. 답 · 진행 · 끝은 파일 쪽이 GUI 로 직접 보낸다
                     Some(GuiToViewerNetMessage::FileRpc { id, request }) => {
                         files.rpc(id, request).await;
@@ -1038,7 +1042,7 @@ async fn viewer_session_on_connection(
                         | GuiToViewerNetMessage::VideoCursor { .. }
                         | GuiToViewerNetMessage::ScreenRequest { .. }
                         | GuiToViewerNetMessage::ScreenReset { .. }
-                        | GuiToViewerNetMessage::VideoMode { .. },
+                        | GuiToViewerNetMessage::ScreenProfile { .. },
                     ) => Ok(()),
                 };
                 (to_host, Ok(()))
@@ -1140,8 +1144,8 @@ where
     let exit_code = 'session: {
         let start = loop {
             match gui_messages.recv().await {
-                Some(GuiToViewerNetMessage::Start { host, want, max_width, max_height, viewer_key, handover, hide_video_cursor, screen_codec, video_mode }) => {
-                    break ViewerStart { host, app_version: options.app_version.clone(), want, max_width, max_height, viewer_key, handover, hide_video_cursor, screen_codec, video_mode };
+                Some(GuiToViewerNetMessage::Start { host, want, max_width, max_height, viewer_key, handover, hide_video_cursor, screen_codec, h264_fallback, screen_profile }) => {
+                    break ViewerStart { host, app_version: options.app_version.clone(), want, max_width, max_height, viewer_key, handover, hide_video_cursor, screen_codec, h264_fallback, screen_profile };
                 }
                 None | Some(GuiToViewerNetMessage::Stop) => break 'session REMOTE_NET_EXIT_OK,
                 // Start 전에는 할 일이 없다
@@ -1338,11 +1342,14 @@ mod tests {
             handover: false,
             hide_video_cursor: true,
             screen_codec: true,
-            video_mode: false,
+            h264_fallback: false,
+            screen_profile: RemoteScreenProfile::VideoSharp,
         };
         match viewer_hello(&start) {
-            ViewerToHostMessage::Hello { minor, app, hide_video_cursor, screen_codecs, .. } => {
+            ViewerToHostMessage::Hello { minor, app, hide_video_cursor, screen_codecs, video_mode, screen_profile, .. } => {
                 assert_eq!((minor, app.as_deref(), hide_video_cursor, screen_codecs), (REMOTE_WIRE_MINOR, Some("0.30.0"), false, vec![SCREEN_CODEC_NAME.to_string()]));
+                // 단계는 늘 싣는다(옛 호스트는 버린다) — 안전망은 `video_mode` 로 간다
+                assert_eq!((video_mode, screen_profile), (false, Some(RemoteScreenProfile::VideoSharp)));
             }
             other => panic!("expected Hello, got {other:?}"),
         }
@@ -1353,7 +1360,7 @@ mod tests {
     fn the_screen_codec_name_and_the_wire_minor_move_together() {
         assert_eq!(
             (REMOTE_WIRE_MINOR, SCREEN_CODEC_NAME),
-            (1, "gsc1"),
+            (2, "gsc1"),
             "형식 이름을 올렸으면 minor 를 올리고 옛 이름의 디코더를 얼려 실어라(remote-desktop-design §8.4, remote-screen-codec-design §4.6)"
         );
     }

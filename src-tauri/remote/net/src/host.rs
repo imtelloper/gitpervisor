@@ -14,7 +14,7 @@ use gpv_remote_core::host_control_messages::{
 use gpv_remote_core::peer_text::sanitize_peer_text;
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    clipboard_text_is_sendable, remote_extra_view_is_valid, retain_injectable_input_events, RemoteConnectionPath, RemoteDeniedReason, RemoteInputEvent, RemotePermission, RemoteSessionEndReason,
+    clipboard_text_is_sendable, remote_extra_view_is_valid, retain_injectable_input_events, RemoteConnectionPath, RemoteDeniedReason, RemoteInputEvent, RemotePermission, RemoteScreenProfile, RemoteSessionEndReason,
     ViewerToHostMessage, APPROVAL_TIMEOUT_MS, INPUT_EVENTS_PER_SECOND_MAX, SCREEN_FRAMES_IN_FLIGHT_MAX,
 };
 
@@ -503,8 +503,8 @@ pub enum HostViewerMessageAction {
     ScreenRequest { view: u8, run_id: u32, drawn: u32, up_to: u32, viewer_ms: u32 },
     /// 자체 화면 코덱 실행의 초기화 장 요청 — 간격은 세션 루프가 그 화면 중계의 `HostScreenResetGate` 로 본다.
     ScreenReset { view: u8, run_id: u32 },
-    /// 뷰어의 [동영상 모드] — `on` 이면 H.264 로 보낸다.
-    VideoMode { on: bool },
+    /// `on` 이면 H.264 로 보낸다(옛 뷰어의 [동영상 모드] · 새 뷰어의 실패 안전망). `screen_profile` = 새 [화면] 단계(없으면 그대로).
+    VideoMode { on: bool, screen_profile: Option<RemoteScreenProfile> },
 }
 
 /// 축소 화면 요청을 따르는 최소 간격 — 모니터마다 캡쳐 자식을 띄우는 일이라 뷰어가 폭주시키지 못하게.
@@ -711,7 +711,7 @@ pub fn route_viewer_message(stage: HostConnectionStage, message: ViewerToHostMes
             HostViewerMessageAction::ScreenRequest { view, run_id, drawn, up_to, viewer_ms }
         }
         ViewerToHostMessage::ViewScreenReset { view, run_id } if in_session && remote_extra_view_is_valid(view) => HostViewerMessageAction::ScreenReset { view, run_id },
-        ViewerToHostMessage::VideoMode { on } if in_session => HostViewerMessageAction::VideoMode { on },
+        ViewerToHostMessage::VideoMode { on, screen_profile } if in_session => HostViewerMessageAction::VideoMode { on, screen_profile },
         // 두 번째 Hello · Pin(M2) · 승인 전의 SelectDisplay · Pong · 보기 전용 세션의 잠그기 · 모르는 type
         _ => HostViewerMessageAction::Ignore,
     }
@@ -1498,7 +1498,11 @@ mod tests {
             (ViewerToHostMessage::ScreenReset { run_id: 2 }, HostViewerMessageAction::ScreenReset { view: 0, run_id: 2 }),
             (ViewerToHostMessage::ViewScreenRequest { view: 1, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }, HostViewerMessageAction::ScreenRequest { view: 1, run_id: 2, drawn: 1, up_to: 3, viewer_ms: 5 }),
             (ViewerToHostMessage::ViewScreenReset { view: 3, run_id: 2 }, HostViewerMessageAction::ScreenReset { view: 3, run_id: 2 }),
-            (ViewerToHostMessage::VideoMode { on: true }, HostViewerMessageAction::VideoMode { on: true }),
+            (ViewerToHostMessage::VideoMode { on: true, screen_profile: None }, HostViewerMessageAction::VideoMode { on: true, screen_profile: None }),
+            (
+                ViewerToHostMessage::VideoMode { on: false, screen_profile: Some(RemoteScreenProfile::VideoSmooth) },
+                HostViewerMessageAction::VideoMode { on: false, screen_profile: Some(RemoteScreenProfile::VideoSmooth) },
+            ),
         ];
         for (message, action) in messages {
             for permission in [RemotePermission::Control, RemotePermission::View] {

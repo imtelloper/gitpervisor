@@ -33,7 +33,7 @@ pub(crate) fn snapshot_requests<T: PartialEq>(offered: &[T], captured: Option<&T
             let (source, source_width, source_height) = source_of(output);
             let (width, height) = gpv_remote_core::wire::display_thumbnail_size(source_width, source_height)?;
             // 인코더 · fps · 비트레이트는 파서가 요구할 뿐 이 모드는 쓰지 않는다
-            let request = NativeCaptureArgs { source, encoder: crate::native_capture::NativeCaptureEncoder::ScreenCodec, width, height, fps: 1, max_kbps: 1, source_fd: None, no_cursor: true };
+            let request = NativeCaptureArgs { source, encoder: crate::native_capture::NativeCaptureEncoder::ScreenCodec, width, height, fps: 1, max_kbps: 1, source_fd: None, no_cursor: true, threads: None, columns: None };
             Some((index as u32, request))
         })
         .collect()
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn snapshot_args_are_the_capture_args_under_their_own_mode() {
-        let request = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 7 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 256, height: 144, fps: 1, max_kbps: 1, source_fd: None, no_cursor: true };
+        let request = NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 7 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 256, height: 144, fps: 1, max_kbps: 1, source_fd: None, no_cursor: true, threads: None, columns: None };
         let args = snapshot_child_args(&request);
         assert_eq!(args[0], CAPTURE_SNAPSHOT_ARG);
         assert_eq!(parse_native_capture_args(&args[1..]), Ok(request));

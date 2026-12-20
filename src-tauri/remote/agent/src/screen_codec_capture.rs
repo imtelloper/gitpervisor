@@ -13,7 +13,8 @@ use gpv_remote_core::flv::FlvCursorShape;
 use gpv_remote_core::wire::{SCREEN_FIRST_SCREEN_STRIPS, SCREEN_FRAMES_IN_FLIGHT_MAX, SCREEN_FRAMES_WITHOUT_REQUEST, VIDEO_FRAME_MAX_BYTES};
 use gpv_screen_codec::{screen_codec_columns, EncodedScreenFrame, ScreenCodecError, ScreenEncoder, SCREEN_QUALITY_COARSEST};
 
-use crate::native_capture::{host_logical_cpus, next_capture_due, CaptureBgraSource, CaptureFrameLog, CaptureLoopStats, NativeCaptureArgs, CAPTURE_EXIT_BAD_ARGS, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_OK};
+use crate::host_cpus::HostCpus;
+use crate::native_capture::{next_capture_due, CaptureBgraSource, CaptureFrameLog, CaptureLoopStats, NativeCaptureArgs, CAPTURE_EXIT_BAD_ARGS, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_OK};
 use crate::screen_rate_control::ScreenRateControl;
 
 pub(crate) const SCREEN_PULL_MESSAGE_BYTES: usize = 13;
@@ -94,13 +95,21 @@ fn top_rows(bgra: &[u8], width: u32, rows: u32) -> &[u8] {
     &bgra[..rows as usize * width as usize * 4]
 }
 
-/// `columns` = 부호기가 이 화면에 고른 세로 기둥 수(`gpv_screen_codec::screen_codec_columns`).
-pub(crate) fn screen_codec_threads(columns: usize) -> usize {
-    let cores = host_logical_cpus();
-    if columns <= 1 {
-        return (cores / 2).clamp(1, SCREEN_CODEC_THREADS_MAX);
-    }
-    (cores * 2 / 3).clamp(1, SCREEN_CODEC_COLUMN_THREADS_MAX)
+/// 한 화면의 부호화 스레드. `columns` = 그 실행의 세로 기둥 수(`gpv_screen_codec::screen_codec_columns`), `screens` = 이 세션에서 동시에
+/// 도는 화면 수(주 + 보조). 스레드 수는 비트열을 바꾸지 않는다(`encoder_threads.rs`).
+/// SMT 가 있는 PC 는 물리 코어 수(기둥 하나) · 논리의 2/3(기둥 여럿) — 형제 논리 코어가 사용자 몫으로 남는다. SMT 가 없는 PC 는 물리 코어 하나를
+/// 사용자 몫으로 남긴다: 코어 절반만 쓰면 4코어 · 8코어 노트북과 Apple Silicon 이 코어를 놀리고, 다 쓰면 호스트가 영상을 트는 동안 진다
+/// (4코어 재생 부하에서 4스레드 56.8ms · 3스레드 47.2ms). 세션 몫을 화면 수로 나눈다 — 화면마다 다 가져가면 합이 코어를 넘어 파면이 서로를
+/// 기다린다(이 PC 의 4K 주 + 보조가 화면마다 16스레드일 때 인코드 +80%, 2026-12-20).
+pub(crate) fn screen_codec_threads(cpus: HostCpus, columns: usize, screens: usize) -> usize {
+    let smt = cpus.logical > cpus.physical;
+    let (cap, session) = match (columns <= 1, smt) {
+        (true, true) => (SCREEN_CODEC_THREADS_MAX, cpus.physical),
+        (false, true) => (SCREEN_CODEC_COLUMN_THREADS_MAX, cpus.logical * 2 / 3),
+        (true, false) => (SCREEN_CODEC_THREADS_MAX, cpus.physical.saturating_sub(1)),
+        (false, false) => (SCREEN_CODEC_COLUMN_THREADS_MAX, cpus.physical.saturating_sub(1)),
+    };
+    (session.clamp(1, cap) / screens.max(1)).max(1)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,8 +262,22 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
         agent_log!("capture: fault injection fails the screen codec open");
         return CAPTURE_EXIT_ENCODER_OPEN_FAILED;
     }
-    let threads = screen_codec_threads(screen_codec_columns(request.width, request.height));
-    let mut encoder = match ScreenEncoder::new(request.width, request.height, threads) {
+    let sized_columns = screen_codec_columns(request.width, request.height);
+    let mut columns = request.columns.unwrap_or(sized_columns);
+    // 도우미는 세션의 화면 수를 알아 `--threads` 를 싣는다. 없으면(측정 도구 · 옛 시험) 이 화면 혼자로 본다
+    let threads = request.threads.unwrap_or_else(|| screen_codec_threads(HostCpus::of_this_host(), columns, 1));
+    // 크기로 고른 수면 `ScreenEncoder::new` 와 같은 인코더다. 단계가 늘린 기둥이 그 폭에 안 들어가면(채운 폭 < 128) 크기로 고른 수로 연다 —
+    // 화면을 잃느니 기둥 하나로 보낸다
+    let opened = match ScreenEncoder::new_with_columns(request.width, request.height, threads, columns) {
+        Err(problem) if columns != sized_columns => {
+            agent_log!("capture: {problem}; opening the screen codec with {sized_columns} columns instead");
+            columns = sized_columns;
+            ScreenEncoder::new(request.width, request.height, threads)
+        }
+        opened => opened,
+    };
+    agent_log!("capture: screen codec {}x{}, at most {} fps, {columns} columns, {threads} threads", request.width, request.height, request.fps);
+    let mut encoder = match opened {
         Ok(encoder) => encoder,
         Err(problem) => {
             agent_log!("capture: {problem}");
@@ -572,7 +595,34 @@ mod tests {
 
     fn request(width: u32, height: u32) -> NativeCaptureArgs {
         use crate::native_capture::{NativeCaptureEncoder, NativeCaptureSource};
-        NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 60, max_kbps: 8_000, source_fd: None, no_cursor: false }
+        NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 60, max_kbps: 8_000, source_fd: None, no_cursor: false, threads: None, columns: None }
+    }
+
+    /// [화면] 단계의 기둥 수(`--columns`)로 연다 — 스트림 머리 9번째 바이트가 기둥 수다. 단계가 늘린 기둥이 그 폭에 안 들어가면 크기로 고른
+    /// 수로 열어 화면은 이어진다.
+    #[test]
+    fn the_columns_argument_opens_that_many_columns_or_falls_back_to_the_sized_count() {
+        let header_columns = |width: u32, height: u32, columns: Option<usize>| {
+            let (to_child, incoming) = mpsc::channel::<Vec<u8>>();
+            let output = SharedOutput::default();
+            let mut source = RecordingPattern::new(width as usize, height as usize);
+            let request = NativeCaptureArgs { threads: Some(2), columns, ..request(width, height) };
+            let looped = {
+                let output = output.clone();
+                std::thread::spawn(move || run_screen_codec_capture(&mut source, &request, ChannelReader { incoming, pending: Vec::new() }, output))
+            };
+            let items = wait_for_frames(&output, 1);
+            drop(to_child);
+            assert_eq!(looped.join().unwrap(), CAPTURE_EXIT_OK);
+            match items.first() {
+                Some(FlvVideoItem::ScreenConfig(header)) => header[8],
+                other => panic!("the run did not start with its stream header: {other:?}"),
+            }
+        };
+        assert_eq!(header_columns(320, 240, None), 1);
+        assert_eq!(header_columns(320, 240, Some(2)), 2);
+        // 채운 폭 104 는 기둥 둘(64 이상씩)에 모자란다
+        assert_eq!(header_columns(100, 60, Some(2)), 1);
     }
 
     #[test]
@@ -854,13 +904,53 @@ mod tests {
         assert_eq!(screen_pull_request_message(0x0102_0304, 7, 0x0506), [1, 4, 3, 2, 1, 7, 0, 0, 0, 6, 5, 0, 0]);
     }
 
+    /// 혼자 도는 화면은 어느 PC 에서도 옛 식(논리의 절반 · 기둥 여럿이면 2/3)보다 적게 쓰지 않고, SMT 가 없는 PC 에서는 물리 코어 하나를 남기며,
+    /// 화면이 여럿이면 합이 세션 몫을 넘지 않는다(몫의 바닥 1 때문에 화면 수 − 1 까지).
     #[test]
-    fn the_codec_uses_half_the_cores_within_its_bounds() {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let threads = screen_codec_threads(1);
-        assert!((1..=SCREEN_CODEC_THREADS_MAX).contains(&threads), "{threads}");
-        // 기둥이 여럿이면 더 쓰되 코어의 2/3 를 넘지 않는다
-        let columns = screen_codec_threads(gpv_screen_codec::screen_codec_columns(3840, 2160));
-        assert!(columns >= threads && columns <= (cores * 2 / 3).max(1) && columns <= SCREEN_CODEC_COLUMN_THREADS_MAX, "{columns} of {cores} cores");
+    fn thread_policy_never_takes_fewer_than_before_alone_and_never_more_than_the_cores() {
+        let old = |logical: usize, columns: usize| if columns <= 1 { (logical / 2).clamp(1, SCREEN_CODEC_THREADS_MAX) } else { (logical * 2 / 3).clamp(1, SCREEN_CODEC_COLUMN_THREADS_MAX) };
+        let mut checked = 0;
+        for physical in 1..=64 {
+            for logical in [physical, physical * 2] {
+                let cpus = HostCpus { logical, physical };
+                for columns in 1..=4 {
+                    let alone = screen_codec_threads(cpus, columns, 1);
+                    assert!(alone >= old(logical, columns), "{cpus:?} {columns} columns: {alone} < {}", old(logical, columns));
+                    assert!(alone <= logical, "{cpus:?} {columns} columns: {alone}");
+                    if logical == physical {
+                        assert!(alone <= physical.saturating_sub(1).max(1), "{cpus:?} {columns} columns: {alone} leaves no core to the user");
+                    }
+                    for screens in 2..=4 {
+                        let each = screen_codec_threads(cpus, columns, screens);
+                        assert!(each >= 1 && each * screens <= alone + screens - 1, "{cpus:?} {columns} columns × {screens} screens: {each} each of {alone}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 64 * 2 * 4);
+        // 0 화면(부르는 쪽 실수)도 혼자로 본다
+        assert_eq!(screen_codec_threads(HostCpus { logical: 8, physical: 8 }, 1, 0), 7);
+    }
+
+    #[test]
+    fn thread_policy_table() {
+        let cpus = |logical, physical| HostCpus { logical, physical };
+        // (PC, 기둥 하나 화면 1 · 2 · 3, 기둥 여럿 화면 1 · 2 · 3)
+        let table = [
+            (cpus(8, 4), [4, 2, 1], [5, 2, 1]),
+            (cpus(4, 4), [3, 1, 1], [3, 1, 1]),
+            (cpus(16, 8), [8, 4, 2], [10, 5, 3]),
+            (cpus(8, 8), [7, 3, 2], [7, 3, 2]),
+            (cpus(12, 10), [8, 4, 2], [8, 4, 2]),
+            (cpus(24, 24), [8, 4, 2], [16, 8, 5]),
+            (cpus(4, 2), [2, 1, 1], [2, 1, 1]),
+            (cpus(2, 2), [1, 1, 1], [1, 1, 1]),
+            (cpus(1, 1), [1, 1, 1], [1, 1, 1]),
+        ];
+        for (host, one_column, columns) in table {
+            assert_eq!([1, 2, 3].map(|screens| screen_codec_threads(host, 1, screens)), one_column, "{host:?} one column");
+            assert_eq!([1, 2, 3].map(|screens| screen_codec_threads(host, 4, screens)), columns, "{host:?} columns");
+        }
     }
 }

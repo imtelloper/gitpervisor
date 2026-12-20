@@ -1775,7 +1775,9 @@ ALPN은 `gpv-rd/1` 하나다 — 페어링에는 연결이 없어(§5.1) 페어�
 - **마이너 = `Hello.minor`/`HelloAck.minor`**. **각자 자기 `REMOTE_WIRE_MINOR` 를 싣고, 기능을 켤지 정하는 쪽이 둘 중 작은 값을 고른다**
   (2026-12-20 — 그 전 판(v0.29.0 이하)의 호스트는 `HelloAck.minor` 에 둘 중 작은 값을 실었다. 그 판들은 늘 0 이라 뜻이 겹치지 않는다).
   **상대가 알아야 하는 것이 바뀔 때만 올린다** — 1 = 앱 판을 와이어에 실은 판(`Hello.app` · `HelloAck.app`, 로그 · 문구용, 받는 쪽이
-  `remote_peer_app_version` 으로 판 글자 32자까지만 받는다). 다음은 [화면] 단계 메뉴(2) · 다음 화면 형식(3)에서 올린다. 화면 형식 이름을
+  `remote_peer_app_version` 으로 판 글자 32자까지만 받는다), 2 = [화면] 단계(`Hello.screenProfile` · `VideoMode.screenProfile` — 선택 필드라
+  옛 호스트는 버린다. 그래서 뷰어는 둘 중 작은 값이 2 이상일 때만 단계 고르기를 보인다. `VideoMode.on` 의 뜻 "H.264 로 보내라"는 그대로다 —
+  옛 뷰어의 [동영상 모드] · 실패 안전망이 이 뜻에 기댄다). 다음은 다음 화면 형식(3)에서 올린다. 화면 형식 이름을
   올리면 minor 도 같이 올리고, 옛 이름의 디코더는 얼려 한동안 같이 싣는다 — 옛 원격 PC 에 업데이트하러 들어갈 화면이 남게(묶음 시험
   `the_screen_codec_name_and_the_wire_minor_move_together`, 비트열 규칙은 remote-screen-codec-design §4.6).
 - **뷰어는 판으로 호스트를 거절하지 않는다**(2026-12-20 사용자 결정 — 모든 PC 를 새 판으로 올리되, 원격으로만 닿는 PC 에 못 들어가는 일은

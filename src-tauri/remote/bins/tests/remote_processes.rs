@@ -29,7 +29,7 @@ use gpv_remote_core::local_frame::{
 };
 use gpv_remote_core::redacted::Redacted;
 use gpv_remote_core::wire::{
-    decode_video_frame_meta, RemoteDisplay, RemoteDisplayMode, RemoteInputEvent, RemotePermission, RemoteSessionEndReason, RemoteVideoStreamHeader, SCREEN_FRAMES_IN_FLIGHT_MAX,
+    decode_video_frame_meta, RemoteDisplay, RemoteDisplayMode, RemoteInputEvent, RemotePermission, RemoteScreenProfile, RemoteSessionEndReason, RemoteVideoStreamHeader, SCREEN_FRAMES_IN_FLIGHT_MAX,
     VIDEO_FRAME_META_BYTES, VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT,
 };
 use serde_json::json;
@@ -384,7 +384,7 @@ impl ViewerNetUnderTest {
     /// `max_size` = `Start` 의 `maxWidth`/`maxHeight` — 뷰어 net 이 `Hello` 에 싣고, 그것을 넘는 스트림에서 끊는다.
     fn connect_declaring(key_file: &Path, host_address: &str, want: RemotePermission, (max_width, max_height): (u32, u32)) -> Self {
         let mut viewer = Self { net: RemoteNetUnderTest::start("viewer", os_args(&[&"--viewer", &"--key-file", &key_file, &"--dev-insecure-relay"])) };
-        viewer.send(&GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width, max_height, viewer_key: None, handover: false, hide_video_cursor: false, screen_codec: !FAKE_HOST_HAS_H264, video_mode: false });
+        viewer.send(&GuiToViewerNetMessage::Start { host: host_address.into(), want, max_width, max_height, viewer_key: None, handover: false, hide_video_cursor: false, screen_codec: !FAKE_HOST_HAS_H264, h264_fallback: false, screen_profile: RemoteScreenProfile::TextFirst });
         viewer
     }
 

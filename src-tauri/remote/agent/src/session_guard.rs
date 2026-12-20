@@ -17,14 +17,15 @@ use gpv_remote_core::peer_text::{sanitize_peer_text, PEER_TEXT_MAX_CHARS};
 use gpv_remote_core::pressed_keys::PressedKeyLedger;
 use gpv_remote_core::wire::{
     clipboard_text_is_sendable, remote_extra_view_is_valid, retain_injectable_input_events, RemoteDisplayMode, REMOTE_EXTRA_VIEWS_MAX, RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission,
-    RemoteSessionEndReason,
+    RemoteScreenProfile, RemoteSessionEndReason,
 };
 
-use crate::capture_args::{capture_spec_with_peak_boost, capture_spec_with_video_cursor};
+use crate::capture_args::{capture_spec_with_peak_boost, capture_spec_with_screen_profile, capture_spec_with_video_cursor};
 use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
 use crate::control_reach::{ControlReachNotices, DesktopControlReach, CONTROL_REACH_PROBE_INTERVAL_MS};
 use crate::desktop_backend::{DesktopBackend, DisplayChange, ViewerCaptureBox};
 use crate::host_clipboard::HostClipboardSync;
+use crate::host_cpus::HostCpus;
 use crate::logon_child::{logon_child_locks_at_session_end, LogonChildDesktopReach, LogonChildGate};
 use crate::NetFrameWriter;
 
@@ -109,6 +110,36 @@ struct ActiveSession {
     views: Vec<SessionViewCapture>,
     /// 지금 포인터 좌표가 어느 화면 기준인가(`InputView`) — 0 = 주 화면.
     input_view: u8,
+    /// net 이 멈춘 gsc 화면(0 = 주 화면)과 그 시각 — `screen_codec_screens` 가 `RESTARTING_SCREEN_GRACE` 동안 센다.
+    stopped_screen_codec_screens: Vec<(u8, Instant)>,
+}
+
+/// net 이 멈춘 화면을 아직 도는 화면으로 세는 시간. net 은 다시 띄울 때 멈춤은 곧바로, 시작은 재시작 간격(1초) 뒤 틱에 보내므로 주 화면과
+/// 보조 화면이 둘 다 멈췄다가 주 화면부터 뜰 수 있다 — 그때 주 화면이 혼자 몫으로 뜨면 이어 뜨는 보조 화면 때문에 곧바로 또 다시 뜬다.
+/// 간격 1초 + 틱 1초에 여유를 더했다.
+const RESTARTING_SCREEN_GRACE: Duration = Duration::from_secs(3);
+
+impl ActiveSession {
+    /// gsc 부호화 스레드 몫을 나눌 화면 수 — 띄우는 화면(`starting`, 0 = 주 화면) 자신 + 그 밖에 gsc 가 앞인 화면(도는 것과 net 이 방금 멈춘 것).
+    /// H.264 가 앞인 화면은 세지 않는다 — gsc 스레드 풀을 쓰지 않는다(하드웨어 MFT 는 GPU 다).
+    fn screen_codec_screens(&self, starting: u8, now: Instant) -> usize {
+        let mut others: Vec<u8> = self.views.iter().filter(|running| running.leads_with_screen_codec).map(|running| running.view).collect();
+        if self.capture.is_some_and(|capture| capture.screens.is_some()) {
+            others.push(0);
+        }
+        others.extend(self.stopped_screen_codec_screens.iter().filter(|(_, at)| now.saturating_duration_since(*at) < RESTARTING_SCREEN_GRACE).map(|(screen, _)| *screen));
+        others.sort_unstable();
+        others.dedup();
+        1 + others.iter().filter(|&&screen| screen != starting).count()
+    }
+
+    /// net 이 화면을 멈췄다(`CaptureStop` · `ViewCaptureStop`). 도우미가 스스로 닫은 보조 화면(모니터 구성 변경)은 돌아오지 않으니 적지 않는다.
+    fn note_stopped_screen(&mut self, screen: u8, led_with_screen_codec: bool, now: Instant) {
+        self.stopped_screen_codec_screens.retain(|(stopped, at)| *stopped != screen && now.saturating_duration_since(*at) < RESTARTING_SCREEN_GRACE);
+        if led_with_screen_codec {
+            self.stopped_screen_codec_screens.push((screen, now));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +147,8 @@ struct SessionViewCapture {
     view: u8,
     display_id: u32,
     request_id: u64,
+    /// 첫 후보가 gsc 다 — 주 화면과 gsc 스레드 몫을 나눈다.
+    leads_with_screen_codec: bool,
 }
 
 /// 보조 화면 감독을 띄우는 것 — 처음 쓰는 번호에서 한 번. 테스트의 가드에는 없다(보조 화면은 곧바로 `ViewEnded`).
@@ -129,8 +162,11 @@ struct SessionCapture {
     /// 영상에 커서를 그리는가(`CaptureStart.cursor`) — 모니터가 바뀌어 다시 띄울 때도 그대로 싣는다.
     cursor: bool,
     viewer_box: ViewerCaptureBox,
-    /// gsc 후보의 자리(`CaptureStart.screen_codec` · `screen_codec_last`) — 다시 띄울 때도 같은 자리에 둔다.
-    screen_codec: ScreenCodecCandidate,
+    /// gsc 후보의 자리와 [화면] 단계 — 다시 띄울 때도 같게 둔다.
+    screen_codec: ScreenCodecPlan,
+    /// 띄울 때 스레드 몫을 나눈 화면 수 — 보조 화면이 늘어 이보다 많아지면 다시 나눠 띄운다(`resplit_main_capture_threads`). None = 첫 후보가
+    /// gsc 가 아니다([동영상 모드]의 H.264) — 몫을 쓰지 않으니 보조 화면 때문에 다시 띄우지 않는다.
+    screens: Option<usize>,
 }
 
 pub(crate) struct SessionGuard {
@@ -147,6 +183,8 @@ pub(crate) struct SessionGuard {
     spawn_view_capture: Option<ViewCaptureSpawner>,
     /// 보조 화면 번호(1..)마다 감독 하나 — 처음 쓸 때 띄우고 프로세스와 같이 산다(감독 스레드는 끝나지 않는다).
     view_captures: Vec<Option<CaptureSupervisor>>,
+    /// gsc 부호화 스레드 몫의 재료 — 시작할 때 한 번 센다.
+    host_cpus: HostCpus,
 }
 
 impl SessionGuard {
@@ -161,6 +199,7 @@ impl SessionGuard {
             thumbnails_running: Arc::new(AtomicBool::new(false)),
             spawn_view_capture: None,
             view_captures: (0..REMOTE_EXTRA_VIEWS_MAX).map(|_| None).collect(),
+            host_cpus: HostCpus::of_this_host(),
         }
     }
 
@@ -177,8 +216,9 @@ impl SessionGuard {
     pub(crate) fn on_net_message(&mut self, message: NetToAgentMessage) {
         match message {
             NetToAgentMessage::SessionStart { label, permission, unattended } => self.start_session(&label, permission, unattended),
-            NetToAgentMessage::CaptureStart { display_id, rung, max_width, max_height, boost, cursor, screen_codec, screen_codec_last } => {
-                self.start_capture(display_id, rung, boost, cursor, ViewerCaptureBox { max_width, max_height }, ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last))
+            NetToAgentMessage::CaptureStart { display_id, rung, max_width, max_height, boost, cursor, screen_codec, screen_codec_last, screen_profile } => {
+                let screen = ScreenCodecPlan { candidate: ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last), profile: screen_profile };
+                self.start_capture(display_id, rung, boost, cursor, ViewerCaptureBox { max_width, max_height }, screen)
             }
             // 지금 자식이 gsc 가 아니면(H.264 로 내려갔으면) 쓸 곳이 없어 버려진다 — net 은 실행 머리로 그것을 안다.
             NetToAgentMessage::ScreenRequest { view, drawn, up_to, viewer_ms } => {
@@ -194,6 +234,8 @@ impl SessionGuard {
             NetToAgentMessage::CaptureStop => {
                 self.capture.stop_and_wait();
                 if let Some(session) = &mut self.active {
+                    let led_with_screen_codec = session.capture.is_some_and(|capture| capture.screens.is_some());
+                    session.note_stopped_screen(0, led_with_screen_codec, Instant::now());
                     session.capture = None;
                 }
             }
@@ -207,8 +249,9 @@ impl SessionGuard {
             NetToAgentMessage::LockOnEnd { on } => self.set_lock_on_end(on),
             NetToAgentMessage::SetDisplayMode { display_id, width, height } => self.set_display_mode(display_id, RemoteDisplayMode { width, height }),
             NetToAgentMessage::DisplayThumbnails => self.send_display_thumbnails(),
-            NetToAgentMessage::ViewCaptureStart { view, display_id, rung, max_width, max_height, screen_codec, screen_codec_last } => {
-                self.start_view_capture(view, display_id, rung, ViewerCaptureBox { max_width, max_height }, ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last))
+            NetToAgentMessage::ViewCaptureStart { view, display_id, rung, max_width, max_height, screen_codec, screen_codec_last, screen_profile } => {
+                let screen = ScreenCodecPlan { candidate: ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last), profile: screen_profile };
+                self.start_view_capture(view, display_id, rung, ViewerCaptureBox { max_width, max_height }, screen)
             }
             NetToAgentMessage::ViewCaptureStop { view } => self.stop_view_capture(view, false),
             NetToAgentMessage::InputView { view } => {
@@ -234,8 +277,8 @@ impl SessionGuard {
     }
 
     /// 보조 화면(모니터를 새 창으로)을 띄운다. 띄우지 못하면 `ViewEnded` — net 이 뷰어 창에 알린다.
-    /// `screen_codec` = 뷰어가 보조 화면도 gsc1 로 받으면 gsc 후보의 자리(주 화면과 같은 규칙).
-    fn start_view_capture(&mut self, view: u8, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecCandidate) {
+    /// `screen_codec` = 뷰어가 보조 화면도 gsc1 로 받으면 gsc 후보의 자리와 단계(주 화면과 같은 규칙 — net 이 주 화면의 단계를 싣는다).
+    fn start_view_capture(&mut self, view: u8, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecPlan) {
         let ended = |net: &NetFrameWriter, why: &str| {
             agent_log!("view {view} on display {display_id} was not started: {why}");
             net.send_message(&AgentToNetMessage::ViewEnded { view });
@@ -247,9 +290,17 @@ impl SessionGuard {
         if self.logon_child.is_some() || self.active.is_none() {
             return ended(&self.net, "no session, or the logon screen");
         }
+        // 이 화면을 더한 수 — 같은 번호를 다시 띄우는 것은 늘어난 것이 아니다
+        let screens = self.active.as_ref().map_or(1, |session| session.screen_codec_screens(view, Instant::now()));
+        let (cpus, wants_screen_codec) = (self.host_cpus, screen_codec.candidate != ScreenCodecCandidate::Absent);
         // 커서는 늘 영상에 그린다 — 뷰어 포인터는 주 화면 창의 것이다
-        let candidates: Vec<_> = self.backend.view_capture_child_specs(display_id, rung, viewer_box, screen_codec != ScreenCodecCandidate::Absent).into_iter().map(|spec| capture_spec_with_video_cursor(spec, true)).collect();
-        let candidates = screen_codec.place(candidates);
+        let candidates: Vec<_> = self
+            .backend
+            .view_capture_child_specs(display_id, rung, viewer_box, wants_screen_codec)
+            .into_iter()
+            .map(|spec| capture_spec_with_screen_profile(capture_spec_with_video_cursor(spec, true), screen_codec.profile, cpus, screens))
+            .collect();
+        let candidates = screen_codec.candidate.place(candidates);
         // 잡을 모니터가 없는 것은 그 창만의 일이다 — 세션 전체의 알림으로 올리지 않는다
         if candidates.is_empty() {
             return ended(&self.net, "no encoder candidate for that display");
@@ -262,22 +313,45 @@ impl SessionGuard {
                 Err(error) => return ended(&self.net, &format!("its capture supervisor did not start: {error}")),
             }
         }
+        let leads_with_screen_codec = candidates.first().is_some_and(|spec| spec.encoder_name == crate::native_capture::NativeCaptureEncoder::ScreenCodec.name());
         let Some(supervisor) = &mut self.view_captures[slot] else { return };
         let request_id = supervisor.start(CaptureRequest { program: self.capture_program.clone(), candidates });
         let Some(session) = &mut self.active else { return };
         session.views.retain(|running| running.view != view);
-        session.views.push(SessionViewCapture { view, display_id, request_id });
+        session.views.push(SessionViewCapture { view, display_id, request_id, leads_with_screen_codec });
         agent_log!("view {view} captures display {display_id}");
         if session.input_view == view {
             self.aim_input();
         }
+        self.resplit_main_capture_threads();
+    }
+
+    /// 보조 화면이 늘어 주 화면이 띄울 때의 몫보다 많은 화면과 코어를 나누게 됐으면 주 화면을 새 몫으로 다시 띄운다(초기화 장 하나) — 두면
+    /// SMT 없는 8코어에서 주 7 + 보조 3 스레드로 코어를 넘겨 파면이 다툰다. 실행 중에 스레드만 바꾸는 stdin 메시지는 만들지 않는다: SYSTEM
+    /// 캡쳐 자식에 닿는 고정 13바이트 메시지(설계서 §6.3)를 넓히게 된다.
+    /// 늘어날 때만 한다 — net 은 보조 화면을 다시 띄울 때(단계 바꾸기 · 창이 다시 붙음 · 송신 대기 참) 늘 `ViewCaptureStop` 뒤 `ViewCaptureStart`
+    /// 를 보내고, 모니터 구성이 바뀌면 도우미가 보조 화면을 모두 닫는다. 줄 때마다 다시 띄우면 그때마다 주 화면이 두세 번 다시 뜬다.
+    /// ponytail: 보조 화면을 닫아도 주 화면은 다음 재시작까지 나눈 몫으로 돈다(코어를 넘기지는 않는다). 보조 화면끼리도 다시 나누지 않는다 —
+    /// 셋째 화면이 열리면 먼저 연 보조 화면은 옛 몫을 들고 있어 합이 세션 몫의 7/6 까지 간다. 주 화면이 `RESTARTING_SCREEN_GRACE` 넘게 멈춰
+    /// 있는 동안(탭 숨김 · 일시정지) 다시 뜬 보조 화면은 혼자 몫을 쥐어, 주 화면이 돌아오면 합이 세션 몫의 1.5배까지 간다(8C/8T: 7 + 3).
+    /// H.264 안전망에서 gsc 로 돌아올 때 보조 화면이 열려 있으면 주 화면이 한 번 더 뜬다 — 주 화면이 먼저 뜰 때 보조 화면은 아직 H.264 라
+    /// 세지 않는다. 보조 화면 여럿이 느리다는 보고가 오면 보조 화면도 띄울 인자를 들고 있다가 같이 다시 띄운다.
+    fn resplit_main_capture_threads(&mut self) {
+        let Some(session) = &self.active else { return };
+        let Some(running) = session.capture else { return };
+        let Some(display_id) = session.main_display_id else { return };
+        let screens = session.screen_codec_screens(0, Instant::now());
+        let Some(started_with) = running.screens.filter(|&started_with| screens > started_with) else { return };
+        agent_log!("the main screen restarts to share the encoder threads among {screens} screens (it started with {started_with})");
+        self.start_capture(display_id, running.rung, running.boost, running.cursor, running.viewer_box, running.screen_codec);
     }
 
     /// `notify` = 뷰어 창에 끝을 알린다(도우미가 스스로 거둔 것). 뷰어가 닫은 것(`ViewCaptureStop`)에는 알리지 않는다.
     fn stop_view_capture(&mut self, view: u8, notify: bool) {
         let Some(session) = &mut self.active else { return };
         let Some(at) = session.views.iter().position(|running| running.view == view) else { return };
-        session.views.remove(at);
+        let stopped = session.views.remove(at);
+        session.note_stopped_screen(view, !notify && stopped.leads_with_screen_codec, Instant::now());
         if session.input_view == view {
             session.input_view = 0;
         }
@@ -448,6 +522,7 @@ impl SessionGuard {
             main_display_id: None,
             views: Vec::new(),
             input_view: 0,
+            stopped_screen_codec_screens: Vec::new(),
         });
         // 캡쳐가 뜨기 전에 — 화면 보호기 위에서는 첫 실행이 바로 끝난다.
         self.backend.keep_screen_awake();
@@ -475,18 +550,21 @@ impl SessionGuard {
         }
     }
 
-    fn start_capture(&mut self, display_id: u32, rung: u8, boost: bool, cursor: bool, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecCandidate) {
-        match self.capture_request_for_session(display_id, rung, boost, cursor, viewer_box, screen_codec) {
+    fn start_capture(&mut self, display_id: u32, rung: u8, boost: bool, cursor: bool, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecPlan) {
+        let screens = self.active.as_ref().map_or(1, |session| session.screen_codec_screens(0, Instant::now()));
+        match self.capture_request_for_session(display_id, rung, boost, cursor, viewer_box, screen_codec, screens) {
             Ok(request) => {
-                if screen_codec.lands_on_screen_codec(&request.candidates) {
+                if screen_codec.candidate.lands_on_screen_codec(&request.candidates) {
                     self.net.send_message(&AgentToNetMessage::Notice(RemoteHostNotice {
                         kind: RemoteHostNoticeKind::EncoderFallback,
                         detail: Some(crate::native_capture::NativeCaptureEncoder::ScreenCodec.name().to_string()),
                     }));
                 }
+                let leads_with_screen_codec = request.candidates.first().is_some_and(|spec| spec.encoder_name == crate::native_capture::NativeCaptureEncoder::ScreenCodec.name());
                 let request_id = self.capture.start(request);
                 if let Some(session) = &mut self.active {
-                    session.capture = Some(SessionCapture { request_id, rung, boost, cursor, viewer_box, screen_codec });
+                    let screens = leads_with_screen_codec.then_some(screens);
+                    session.capture = Some(SessionCapture { request_id, rung, boost, cursor, viewer_box, screen_codec, screens });
                     session.main_display_id = Some(display_id);
                 }
                 // 캡쳐 인자를 만들며 포인터 기준이 주 화면으로 갔다 — 보조 화면 창에서 입력 중이었으면 되돌린다
@@ -503,7 +581,17 @@ impl SessionGuard {
     }
 
     /// Err = 캡쳐를 띄우지 않는 이유(뷰어에 알릴 것이 있으면 Some).
-    fn capture_request_for_session(&mut self, display_id: u32, rung: u8, boost: bool, cursor: bool, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecCandidate) -> Result<CaptureRequest, Option<RemoteHostNotice>> {
+    #[allow(clippy::too_many_arguments)]
+    fn capture_request_for_session(
+        &mut self,
+        display_id: u32,
+        rung: u8,
+        boost: bool,
+        cursor: bool,
+        viewer_box: ViewerCaptureBox,
+        screen_codec: ScreenCodecPlan,
+        screens: usize,
+    ) -> Result<CaptureRequest, Option<RemoteHostNotice>> {
         if self.active.is_none() {
             // 세션 없이는 화면을 잡지 않는다.
             agent_log!("CaptureStart without a session was refused");
@@ -511,11 +599,11 @@ impl SessionGuard {
         }
         let candidates: Vec<_> = self
             .backend
-            .capture_child_specs(display_id, rung, viewer_box, screen_codec != ScreenCodecCandidate::Absent)
+            .capture_child_specs(display_id, rung, viewer_box, screen_codec.candidate != ScreenCodecCandidate::Absent)
             .into_iter()
-            .map(|spec| capture_spec_with_video_cursor(capture_spec_with_peak_boost(spec, rung, boost), cursor))
+            .map(|spec| capture_spec_with_screen_profile(capture_spec_with_video_cursor(capture_spec_with_peak_boost(spec, rung, boost), cursor), screen_codec.profile, self.host_cpus, screens))
             .collect();
-        let candidates = screen_codec.place(candidates);
+        let candidates = screen_codec.candidate.place(candidates);
         // ponytail: H.264 후보가 없는 호스트(Linux)에서 gsc 를 청하지 않은 캡쳐도 여기로 와 "디스플레이 없음"으로 보인다. gsc1 을 모르는
         // 뷰어는 net 이 `Hello` 에서 거절한다(`host_can_serve_viewer`) — 남는 것은 세션 도중 화면 코덱을 버린 세션(`screen_codec_unavailable`)뿐이다.
         if candidates.is_empty() {
@@ -685,6 +773,13 @@ impl SessionGuard {
         }
         self.net.send_message(&AgentToNetMessage::SessionEnded { locked, reason });
     }
+}
+
+/// net 이 청한 gsc 실행 — 후보의 자리와 [화면] 단계(gsc 후보에만 걸린다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScreenCodecPlan {
+    candidate: ScreenCodecCandidate,
+    profile: RemoteScreenProfile,
 }
 
 /// gsc 후보의 자리. 백엔드는 gsc 를 맨 앞에 둔다(`capture_child_specs`) — `Last` 는 그것을 H.264 후보들 뒤로 옮긴다.
@@ -1052,7 +1147,7 @@ mod tests {
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
         // gsc 후보는 어느 OS 의 가짜 백엔드에도 있다(H.264 후보는 Windows 에만)
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
         guard.on_capture_gave_up(41);
         assert_eq!(markers(&input_log), ["sessionStart"]);
         guard.on_capture_gave_up(0);
@@ -1068,7 +1163,7 @@ mod tests {
         let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false, cursor: false, screen_codec: true, screen_codec_last: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false, cursor: false, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
         let one_display = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
         let mut due = guard.desktop_probe_due_at().expect("a session schedules a probe");
         let mut probe_with = |guard: &mut SessionGuard, capture| {
@@ -1204,7 +1299,7 @@ mod tests {
         fake_backend(&mut guard).display_count = 2;
         let request = |view, drawn| NetToAgentMessage::ScreenRequest { view, drawn, up_to: drawn + 3, viewer_ms: 0 };
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: true, screen_codec_last: false });
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
         assert!(guard.active.as_ref().is_some_and(|session| session.views.iter().any(|running| running.view == 1)), "view 1 did not start");
         let main = guard.capture.record_screen_requests_for_test();
         let view_1 = guard.view_captures[0].as_ref().unwrap().record_screen_requests_for_test();
@@ -1222,6 +1317,167 @@ mod tests {
         let recorded = |buffer: &Mutex<Vec<u8>>| buffer.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(recorded(&view_1), [screen_pull_request_message(2, 5, 0), screen_pull_reset_message()].concat());
         assert_eq!(recorded(&main), [screen_pull_reset_message(), screen_pull_request_message(5, 8, 0)].concat());
+    }
+
+    /// 보조 화면이 늘면 주 화면을 한 번 다시 띄워 스레드 몫을 나눈다. net 이 보조 화면을 다시 띄우는 Stop → Start 열 · 같은 번호를 다시 띄움 ·
+    /// 모니터 구성 변경 · 멈춘 주 화면에서는 주 화면을 더 띄우지 않는다.
+    #[test]
+    fn an_extra_view_splits_the_main_screens_encoder_threads_only_when_the_screens_grow() {
+        use crate::desktop_backend::DisplayChangeCapture::Move;
+        use gpv_remote_core::wire::RemoteDisplay;
+        let input_log = TempFakeInputLog::new("thread-resplit");
+        let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
+        let (guard, _) = fake_guard(&input_log, Some(missing_child));
+        let (view_net, _) = memory_net_writer();
+        let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
+        fake_backend(&mut guard).display_count = 2;
+        // SMT 없는 8코어 — 혼자면 7, 둘이면 3
+        guard.host_cpus = HostCpus { logical: 8, physical: 8 };
+        let box_ = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
+        let view_start = |view, display_id| NetToAgentMessage::ViewCaptureStart { view, display_id, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst };
+        let main = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screens));
+        // 그 몫으로 다시 띄우면 gsc 후보에 실릴 스레드
+        let threads_for = |guard: &mut SessionGuard, screens| {
+            let request = guard.capture_request_for_session(0, 0, false, true, box_, ScreenCodecPlan { candidate: ScreenCodecCandidate::First, profile: RemoteScreenProfile::TextFirst }, screens).unwrap();
+            let gsc = request.candidates.iter().find(|spec| spec.encoder_name == "gsc").unwrap();
+            crate::native_capture::parse_native_capture_args(&gsc.args[1..]).unwrap().threads
+        };
+
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
+        assert_eq!(main(&guard), Some((0, Some(1))));
+        assert_eq!(threads_for(&mut guard, 1), Some(7));
+        // 처음 여는 보조 화면 → 주 화면이 한 번 다시 떠 몫이 절반
+        guard.on_net_message(view_start(1, 1));
+        assert_eq!(main(&guard), Some((1, Some(2))));
+        assert_eq!(threads_for(&mut guard, 2), Some(3));
+        // net 이 보조 화면을 다시 띄우는 열(단계 바꾸기 · 창이 다시 붙음)과 같은 번호를 다시 띄움 — 주 화면은 그대로
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStop { view: 1 });
+        guard.on_net_message(view_start(1, 1));
+        guard.on_net_message(view_start(1, 1));
+        assert_eq!(main(&guard), Some((1, Some(2))));
+        // 닫아도 다시 띄우지 않는다(ponytail — 다음 재시작까지 나눈 몫)
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStop { view: 1 });
+        assert_eq!(main(&guard), Some((1, Some(2))));
+        guard.on_net_message(view_start(1, 1));
+        assert_eq!(main(&guard), Some((1, Some(2))));
+        // 보조 화면을 연 채 모니터 구성이 바뀌어 주 화면이 옮겨 감 — 보조 화면을 닫은 뒤 한 번만 뜬다(혼자 몫)
+        fake_backend(&mut guard).display_change = Some(DisplayChange { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }], capture: Move { display_id: 0 } });
+        let due = guard.desktop_probe_due_at().unwrap();
+        guard.probe_desktop_if_due(due);
+        assert_eq!(main(&guard), Some((2, Some(1))));
+        // 멈춘 주 화면은 살리지 않는다. 방금 멈춘 것은 곧 다시 뜰 수 있어 세고, 오래 멈춘 것(탭 숨김)은 세지 않는다
+        guard.on_net_message(NetToAgentMessage::CaptureStop);
+        guard.on_net_message(view_start(1, 1));
+        assert_eq!(main(&guard), None);
+        let now = Instant::now();
+        let screens = |guard: &SessionGuard, starting, now| guard.active.as_ref().map(|session| session.screen_codec_screens(starting, now));
+        assert_eq!(screens(&guard, 1, now), Some(2));
+        assert_eq!(screens(&guard, 1, now + RESTARTING_SCREEN_GRACE), Some(1));
+        assert_eq!(guard.capture.start(CaptureRequest { program: None, candidates: Vec::new() }), 3, "the main supervisor was started three times");
+    }
+
+    /// net 의 재시작 관문에 걸리면 멈춤 둘이 먼저 가고 틱에 주 화면 · 보조 화면 순서로 시작이 간다. 주 화면은 그 사이에 멈춘 보조 화면을 세어
+    /// 처음부터 나눈 몫으로 떠야 한다 — 혼자 몫으로 뜨면 이어 뜨는 보조 화면 때문에 곧바로 한 번 더 뜬다.
+    #[test]
+    fn a_restart_deferred_by_the_net_gate_starts_the_main_screen_once_with_the_split_share() {
+        let input_log = TempFakeInputLog::new("thread-resplit-deferred");
+        let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
+        let (guard, _) = fake_guard(&input_log, Some(missing_child));
+        let (view_net, _) = memory_net_writer();
+        let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
+        fake_backend(&mut guard).display_count = 2;
+        guard.host_cpus = HostCpus { logical: 8, physical: 8 };
+        let main_start = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSmooth };
+        let view_start = NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSmooth };
+        let main = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screens));
+
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(main_start.clone());
+        guard.on_net_message(view_start.clone());
+        assert_eq!(main(&guard), Some((1, Some(2))));
+        guard.on_net_message(NetToAgentMessage::CaptureStop);
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStop { view: 1 });
+        guard.on_net_message(main_start);
+        assert_eq!(main(&guard), Some((2, Some(2))));
+        guard.on_net_message(view_start);
+        assert_eq!(main(&guard), Some((2, Some(2))), "the view that comes back must not restart the main screen again");
+        assert_eq!(guard.capture.start(CaptureRequest { program: None, candidates: Vec::new() }), 3, "the main supervisor was started three times");
+    }
+
+    /// [화면] 단계는 gsc 후보의 인자(장 수 · 기둥 · 크기)가 되고 H.264 후보에는 걸리지 않는다. 도우미가 스스로 다시 띄울 때(보조 화면 몫 ·
+    /// 모니터 구성)도 단계는 그대로 간다 — 잃으면 보조 화면을 연 순간 주 화면이 말없이 글자 우선으로 돌아간다.
+    #[test]
+    fn the_screen_profile_reaches_the_screen_codec_candidate_and_survives_restarts_by_the_agent() {
+        use crate::desktop_backend::DisplayChangeCapture::Restart;
+        use gpv_remote_core::wire::RemoteDisplay;
+        let input_log = TempFakeInputLog::new("screen-profile");
+        let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
+        let (guard, _) = fake_guard(&input_log, Some(missing_child));
+        let (view_net, _) = memory_net_writer();
+        let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
+        fake_backend(&mut guard).display_count = 2;
+        guard.host_cpus = HostCpus { logical: 8, physical: 8 };
+        let box_ = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
+        let lines = |guard: &mut SessionGuard, profile| {
+            let request = guard.capture_request_for_session(0, 0, false, true, box_, ScreenCodecPlan { candidate: ScreenCodecCandidate::First, profile }, 1).unwrap();
+            request.candidates.iter().map(|spec| (spec.encoder_name, spec.args.join(" "))).collect::<Vec<_>>()
+        };
+        let main = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screen_codec.profile));
+
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        // 가짜 화면 1280x720 은 두 예산 안이다 — 장 수 · 기둥만 바뀐다(크기는 capture_args 의 표가 본다)
+        let test_pattern = "--capture --source test-pattern --encoder gsc --size 1280x720";
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::TextFirst)[0], ("gsc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7")));
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSharp)[0], ("gsc", format!("{test_pattern} --fps 30 --max-kbps 8000 --threads 7 --columns 2")));
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::SlowLink)[0], ("gsc", format!("{test_pattern} --fps 20 --max-kbps 8000 --threads 7 --columns 2")));
+        #[cfg(windows)]
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[1], ("h264_mf_sw", "--capture --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000".to_string()));
+
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSharp });
+        assert_eq!(main(&guard), Some((0, RemoteScreenProfile::VideoSharp)));
+        // 보조 화면이 열려 몫을 나눠 다시 뜬다 — 단계는 그대로
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSharp });
+        assert_eq!(main(&guard), Some((1, RemoteScreenProfile::VideoSharp)));
+        // 모니터 구성이 바뀌어 도우미가 다시 띄운다 — 단계는 그대로
+        fake_backend(&mut guard).display_change = Some(DisplayChange { displays: vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }], capture: Restart { display_id: 0 } });
+        let due = guard.desktop_probe_due_at().unwrap();
+        guard.probe_desktop_if_due(due);
+        assert_eq!(main(&guard), Some((2, RemoteScreenProfile::VideoSharp)));
+    }
+
+    /// [동영상 모드]로 H.264 가 앞인 주 화면은 스레드 몫을 쓰지 않는다 — 보조 화면을 열어도 다시 띄우지 않는다(H.264 실행이 이유 없이 끊긴다).
+    #[cfg(windows)]
+    #[test]
+    fn an_extra_view_leaves_a_main_screen_led_by_h264_alone() {
+        let input_log = TempFakeInputLog::new("thread-resplit-h264");
+        let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
+        let (guard, _) = fake_guard(&input_log, Some(missing_child));
+        let (view_net, _) = memory_net_writer();
+        let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
+        fake_backend(&mut guard).display_count = 2;
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: true, screen_profile: RemoteScreenProfile::TextFirst });
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
+        assert_eq!(guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screens)), Some((0, None)));
+    }
+
+    /// 거꾸로 H.264 로 도는 보조 화면(보조 화면을 gsc1 로 못 받는 옛 뷰어)도 gsc 주 화면의 몫을 나누지 않는다 — 열어도 주 화면은 그대로다.
+    #[cfg(windows)]
+    #[test]
+    fn an_extra_view_led_by_h264_leaves_the_main_screen_codec_run_alone() {
+        let input_log = TempFakeInputLog::new("thread-resplit-h264-view");
+        let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
+        let (guard, _) = fake_guard(&input_log, Some(missing_child));
+        let (view_net, _) = memory_net_writer();
+        let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
+        fake_backend(&mut guard).display_count = 2;
+        guard.on_net_message(session_start(RemotePermission::View, false));
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
+        guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 3840, max_height: 2160, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
+        let session = guard.active.as_ref().unwrap();
+        assert_eq!(session.views.iter().map(|running| (running.view, running.leads_with_screen_codec)).collect::<Vec<_>>(), [(1, false)]);
+        assert_eq!(session.capture.map(|capture| (capture.request_id, capture.screens)), Some((0, Some(1))));
     }
 }
 
@@ -1252,7 +1508,7 @@ mod control_reach_tests {
     #[test]
     fn an_extra_view_that_cannot_start_ends_at_once() {
         let (mut guard, written) = guard_without_a_desktop_backend();
-        let start = |view| NetToAgentMessage::ViewCaptureStart { view, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: false, screen_codec_last: false };
+        let start = |view| NetToAgentMessage::ViewCaptureStart { view, display_id: 1, rung: 0, max_width: 1920, max_height: 1080, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst };
         guard.on_net_message(start(1));
         guard.on_net_message(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false });
         guard.on_net_message(start(0));
