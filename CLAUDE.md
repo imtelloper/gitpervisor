@@ -149,17 +149,13 @@ New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\com.greathoon.gitpervisor.d
   - react-icons 세트는 세트마다 라이선스가 다르다(Font Awesome · Game Icons는 CC BY). 스크립트의 `REACT_ICON_SETS`에
     없는 세트를 import하면 빌드가 멈춘다 — 라이선스를 보고 추가하라.
   - 분류 요약만 보려면 `node scripts/third-party-notices.mjs --list`.
-- **특허는 저작권 고지로 해결되지 않는다.** H.264 · HEVC · AAC 같은 코덱을 소스에서 빌드해 배포하면 특허 사용료 문제가 따로 생긴다
-  (Cisco가 사용료를 내 주는 건 Cisco가 배포한 OpenH264 바이너리뿐이다). 코덱은 OS 것(Media Foundation · VideoToolbox)과
-  Cisco 바이너리(실행 중에 받는다)만 쓴다. 순서는 macOS VideoToolbox → Cisco, Windows 하드웨어 MFT → Cisco → 소프트웨어 MFT
-  (2026-12-16 — 설계 `DOCS/remote-native-capture-design.md` §3.1).
+- **특허는 저작권 고지로 해결되지 않는다.** H.264 · HEVC · AAC 같은 코덱을 소스에서 빌드해 배포하면 특허 사용료 문제가 따로 생긴다.
+  코덱은 OS 것(Media Foundation · VideoToolbox)만 쓴다 — 순서는 macOS VideoToolbox 하나, Windows 하드웨어 MFT → 소프트웨어 MFT,
+  Linux 는 H.264 인코더가 없다(설계 `DOCS/remote-native-capture-design.md` §3.1). 원격의 최종 목표는 H.264 의존을 없애는 것이다.
   - 예외는 자체 화면 코덱 gsc1(`src-tauri/remote/screen-codec`) 하나다 — 의존성 없이 새로 썼고 원격 화면의 기본이다.
     고치기 전에 `DOCS/remote-screen-codec-design.md` §8(지키는 규칙)과 §4.6(비트열을 바꿀 때)을 읽어라. 남의 코덱 소스에서 표 · 상수를 옮기지 않는다.
-  - 원격 도우미가 이 구조다(2026-12-15). OpenH264는 `libloading` 피처로만 쓰고 `source` 피처를 켜지 않는다 —
-    `remote_agent_openh264_is_never_built_from_source` 테스트가 잡는다.
-  - Cisco 조건 셋을 지운다고 정리하지 마라: Cisco 서버에서 직접 받기 · 사용자가 끌 수 있기(설정 › 원격) ·
-    "OpenH264 Video Codec provided by Cisco Systems, Inc." 표시.
-  - Cisco 라이브러리는 권한 있는 프로세스(SYSTEM · 승격 · root)에서 로드하지 않는다 — 사용자 폴더의 DLL이라 권한 상승 통로가 된다.
+  - 원격은 Cisco OpenH264 를 싣지도 실행 중에 받지도 않는다(2026-12-20 걷어냄, 사용자 결정). 되살리지 마라 — 도우미 Cargo.toml 에 openh264 줄이 생기거나
+    Cargo.lock 에 openh264 · openh264-sys2 · nasm-rs 가 나타나면 `remote_agent_openh264_is_never_built_from_source` 테스트가 빨갛다.
 - **실행 중 받는 외부 도구**(FFmpeg · whisper.cpp · llama.cpp · LSP · Node.js · AI 모델)는 각 배포처에서 직접 받는다.
   우리 릴리스 · 서버에 다시 올려 재배포하지 마라 — 그 순간 GPL 등 그 도구의 배포 의무가 우리에게 온다.
 
