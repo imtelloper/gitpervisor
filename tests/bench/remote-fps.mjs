@@ -29,6 +29,10 @@
 //   --mode gsc|h264|both  옛 이름: gsc = textFirst, h264 = h264, both = textFirst,h264(기본). --profile 을 주면 무시한다.
 //   --seconds 20 --warmup 5
 //
+// 요청 창 열: win = 호스트 캡쳐 자식이 장을 낼 때 본 창(up_to − drawn, 장 기록의 win — 자식이 더한 [화면] 단계의 보정 포함)의 값별 장 수와 중앙값,
+// viewer = 뷰어가 왕복으로 정해 청한 창(canvas 의 data-screen-window — 보정 없음, 부드럽게면 win 보다 1 작다),
+// floor = 뷰어가 창을 정한 왕복 바닥(canvas 의 data-rtt-floor — 1초 묶음을 5초마다 본 값). link = 낸 장의 kbps ÷ 회선 상한(--link kbps 일 때만).
+//
 // 열: lat = 장면 원본이 그 그림으로 바뀐 때(장 기록의 chg — 눈금 시작) → 뷰어 canvas 에 그린 때 + 회선 편도. 바뀐 때를 모르는 시험 무늬는
 // 긁기 시작부터 잰다(표에 "긁기 기준 N"). grab = 긁기 비용 — 원본이 바뀌기를 기다린 시간은 뺀다(ts 가 정수 ms 라 ±1ms).
 // 장면 원본은 BGR→BGRA 변환 · 파일 읽기(1080p 6MB · 4K 24MB/장) · (캡쳐 크기가 그림보다 작으면) 박스 축소를 캡쳐 스레드의 CPU 로 한다.
@@ -96,7 +100,8 @@ function parseArgs(argv) {
   return a;
 }
 
-// [화면] 단계마다 캡쳐 자식의 장 수 상한(remote/agent/src/capture_args.rs `screen_profile_capture`) — 새 실행이 떴는지 기록의 머리로 가린다.
+// [화면] 단계마다 캡쳐 자식의 장 수 상한(remote/agent/src/capture_args.rs `screen_profile_capture`) — 단계를 바꾼 뒤 새 실행을 기록의 머리(fps)로
+// 가린다(글자 우선 · 부드럽게는 둘 다 60 이라 못 가린다). 표의 상한은 머리에서 읽고, 머리에 fps 가 없는 옛 도우미일 때만 이 값으로 물러난다.
 const PROFILE_FPS = { textFirst: 60, videoSharp: 30, videoSmooth: 60, slowLink: 20 };
 const MODE_PROFILES = { gsc: ["textFirst"], h264: ["h264"], both: ["textFirst", "h264"] };
 
@@ -240,7 +245,8 @@ const PROBE = `(() => {
 })()`;
 const DRAIN = `(() => { const P = window.__gpvFps; P.clock.push([performance.timeOrigin + performance.now(), Date.now()]);
   return { timeOrigin: P.timeOrigin, clock: P.clock.slice(-2), decoded: P.decoded.splice(0), h264In: P.h264In.splice(0), h264Out: P.h264Out.splice(0), paints: P.paints.splice(0),
-    canvas: (() => { const c = document.querySelector('[data-gpv="remote-viewer-canvas"]'); return c ? { codec: c.dataset.codec, w: c.width, h: c.height, cssW: c.clientWidth, dpr: devicePixelRatio } : null; })() }; })()`;
+    canvas: (() => { const c = document.querySelector('[data-gpv="remote-viewer-canvas"]'); return c ? { codec: c.dataset.codec, w: c.width, h: c.height, cssW: c.clientWidth, dpr: devicePixelRatio,
+      screenWindow: c.dataset.screenWindow ?? "", rttFloor: c.dataset.rttFloor ?? "" } : null; })() }; })()`;
 
 // ── 계산 ──────────────────────────────────────────────────────────────────────
 
@@ -266,7 +272,7 @@ const grabStartMs = (f, encoder) => f.ts - (encoder === "gsc" ? 0 : f.grab);
 const grabCostMs = (f, encoder) => (f.chg == null ? f.grab : Math.max(0, f.grab - Math.max(0, f.chg - grabStartMs(f, encoder))));
 
 /** 창(window) 안의 장을 호스트 기록과 뷰어 기록으로 맞춘다. ts 는 같은 정수 ms 다(FLV 타임스탬프). */
-function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs }) {
+function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs, linkKbps, fallbackFps }) {
   const seconds = (toAbs - fromAbs) / 1000;
   // 캡쳐 실행(자식) 하나 = 기록 하나. 사다리 · 동영상 모드가 실행을 갈아 끼우면 ts 가 0 근처로 돌아가므로 장마다 "그 시각에 돌던 실행"에서 찾는다
   const runs = logs.filter((l) => l.head.encoder === encoder).sort((a, b) => a.head.startUnixMs - b.head.startUnixMs)
@@ -316,12 +322,20 @@ function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs }) {
     else latDropped += 1;
   }
   const bytes = hostFrames.reduce((s, f) => s + f.bytes, 0);
+  // 호스트가 장을 낼 때 본 요청 창 — 값별 장 수(장 기록에 win 이 없는 옛 도우미 · H.264 면 빈다)
+  const windows = hostFrames.map((f) => f.win).filter((w) => w != null);
+  const windowCounts = {};
+  for (const w of windows) windowCounts[w] = (windowCounts[w] ?? 0) + 1;
+  const viewerSamples = viewer.samples.filter((x) => x.at >= fromAbs && x.at <= toAbs);
+  const numbers = (k) => viewerSamples.map((x) => x[k]).filter((x) => x !== "" && x != null).map(Number);
+  const floors = numbers("rttFloor");
+  const viewerWindows = numbers("screenWindow");
   return {
     encoder,
     runs: runs.filter((r) => r.frames.some((f) => r.head.startUnixMs + f.ts >= fromAbs && r.head.startUnixMs + f.ts < toAbs)).length,
     size: `${runs.at(-1).head.width}x${runs.at(-1).head.height}`,
     threads: runs.at(-1).head.threads,
-    fpsCap: runs.at(-1).head.fps,
+    fpsCap: runs.at(-1).head.fps ?? fallbackFps ?? null,
     columns: encoder === "gsc" ? (columnsOfRun.get(inWindow.at(-1)?.runId) ?? null) : null,
     hostFps: hostFrames.length / seconds,
     decodedFps: inWindow.length / seconds,
@@ -336,7 +350,30 @@ function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs }) {
     latDropped,
     latFromGrab,
     kbps: (bytes * 8) / seconds / 1000,
+    linkUse: linkKbps ? (bytes * 8) / seconds / 1000 / linkKbps : null,
+    windowCounts,
+    windowP50: pct(windows, 50),
+    viewerWindows: [...new Set(viewerWindows)].sort((x, y) => x - y),
+    rttFloorMin: floors.length ? Math.min(...floors) : null,
+    rttFloorMax: floors.length ? Math.max(...floors) : null,
     qP50: pct(hostFrames.map((f) => f.q).filter((q) => q != null), 50),
+    qP10: pct(hostFrames.map((f) => f.q).filter((q) => q != null), 10),
+    qP90: pct(hostFrames.map((f) => f.q).filter((q) => q != null), 90),
+    // 마지막 실행의 처음(예열 포함)부터 창 끝까지 초마다 [초, 장 수, 눈금 중앙값, 창 중앙값] — 눈금이 오르는 데 걸린 시간 · 창이 바뀐 때를 본다
+    perSecond: (() => {
+      const last = runs.at(-1);
+      const by = new Map();
+      for (const f of last.frames) {
+        if (last.head.startUnixMs + f.ts >= toAbs) continue;
+        const s = Math.floor(f.ts / 1000);
+        const b = by.get(s) ?? { n: 0, q: [], w: [] };
+        b.n += 1;
+        if (f.q != null) b.q.push(f.q);
+        if (f.win != null) b.w.push(f.win);
+        by.set(s, b);
+      }
+      return [...by].sort((x, y) => x[0] - y[0]).map(([s, b]) => [s, b.n, pct(b.q, 50) ?? null, pct(b.w, 50) ?? null]);
+    })(),
     resets: hostFrames.filter((f) => f.reset).length,
   };
 }
@@ -435,7 +472,8 @@ async function runCell(a) {
     await call(main, "remote_host_session_decide", { requestId: pending.r.pendingApproval.requestId, decision: "view", remember: false });
 
     const oneWayMs = a.link === "fast" ? 0 : Number(/rtt:(\d+)/.exec(a.link)?.[1] ?? 0) / 2;
-    const viewerLog = { timeOrigin: 0, clockOffset: 0, decoded: [], h264In: [], h264Out: [], paints: [] };
+    const linkKbps = Number(/kbps:(\d+)/.exec(a.link)?.[1] ?? 0) || null;
+    const viewerLog = { timeOrigin: 0, clockOffset: 0, decoded: [], h264In: [], h264Out: [], paints: [], samples: [] };
     const offsets = [];
     const drain = async () => {
       const d = await viewer.eval(DRAIN);
@@ -443,6 +481,7 @@ async function runCell(a) {
       offsets.push(d.clock.at(-1)[1] - d.clock.at(-1)[0]);
       viewerLog.clockOffset = offsets.reduce((x, y) => x + y, 0) / offsets.length;
       for (const k of ["decoded", "h264In", "h264Out", "paints"]) viewerLog[k].push(...d[k]);
+      if (d.canvas) viewerLog.samples.push({ at: Date.now(), screenWindow: d.canvas.screenWindow, rttFloor: d.canvas.rttFloor });
       return d;
     };
     // 새 탭은 글자 우선 · 안전망 꺼짐으로 붙는다(remote_viewer_link.rs 의 새 탭)
@@ -464,11 +503,12 @@ async function runCell(a) {
       }
       const codec = wantH264 ? "H.264" : "gsc1";
       await poll(() => drain().then((d) => d.canvas?.codec), (c) => c === codec, 120);
-      // 단계를 바꿨으면 그 단계의 새 실행이 떠야 한다(호스트의 다시 띄우기 관문 1초) — 옛 실행을 재지 않게 기록의 머리로 기다린다
+      // 단계를 바꿨으면 그 단계의 새 실행이 떠야 한다(호스트의 다시 띄우기 관문 1초) — 옛 실행을 재지 않게 기록의 머리(뜬 시각 · fps)로 기다린다.
+      // 바꾼 뒤에 떴어도 옛 단계일 수 있다(단계 동기화가 BUSY 로 다시 보내는 사이 도우미가 스스로 다시 띄움). 머리에 fps 가 없는 옛 도우미만 시각으로 본다
       if (profile !== applied) {
         const encoderOf = wantH264 ? "mf-sw" : "gsc";
         await poll(
-          () => readFrameLogs(frameLogDir).some((l) => l.head.encoder === encoderOf && l.head.startUnixMs >= switchedAt && (wantH264 || l.head.fps === PROFILE_FPS[profile])),
+          () => readFrameLogs(frameLogDir).some((l) => l.head.encoder === encoderOf && l.head.startUnixMs >= switchedAt && (wantH264 || l.head.fps == null || l.head.fps === PROFILE_FPS[profile])),
           (x) => x,
           120,
         );
@@ -487,7 +527,7 @@ async function runCell(a) {
       const after = processTree(appPid);
       // 가짜의 H.264 후보는 장면이든 시험 무늬든 소프트웨어 MFT 다(capture_args.rs `fake_capture_child_spec`)
       const encoder = wantH264 ? "mf-sw" : "gsc";
-      const s = summarize({ logs: readFrameLogs(frameLogDir), viewer: viewerLog, fromAbs, toAbs, encoder, oneWayMs });
+      const s = summarize({ logs: readFrameLogs(frameLogDir), viewer: viewerLog, fromAbs, toAbs, encoder, oneWayMs, linkKbps, fallbackFps: PROFILE_FPS[profile] });
       const hostAffinities = [...new Set(after.tree.filter(isHostProcess).map((p) => p.affinity))];
       // 부하가 정말 호스트 코어에 묶여 돌았는지 — 코어 몫(loadCores)과 선호도를 표에 남긴다
       const loadAffinity = hostLoad ? ps(`[int64](Get-Process -Id ${hostLoad.load.pid}).ProcessorAffinity | ConvertTo-Json`) : null;
@@ -518,7 +558,8 @@ function printCell({ cell, rows }) {
         `painted ${r1(r.paintedFps)} fps (host ${r1(r.hostFps)} · decoded ${r1(r.decodedFps)}) | enc p50 ${r1(r.encP50)} p95 ${r1(r.encP95)} | ` +
         `dec p50 ${r1(r.decP50)} p95 ${r1(r.decP95)} | lat p50 ${r1(r.latP50)} p95 ${r1(r.latP95)}${r.latNegative ? ` (음수 ${r.latNegative}!)` : ""}` +
         `${r.latDropped ? ` (뺀 장 ${r.latDropped})` : ""}${r.latFromGrab ? ` (긁기 기준 ${r.latFromGrab})` : ""} | grab p50 ${r1(r.grabP50)} | ` +
-        `cpu host ${r1(r.hostCores)}${r.hostExited || r.runs > 1 ? ` (실행 ${r.runs} · 끝난 호스트 프로세스 ${r.hostExited} — 그 몫 빠짐, 낮게 나옴)` : ""} viewer ${r1(r.viewerCores)} bg ${r1(r.backgroundCores)}${r.loadCores != null ? ` load ${r1(r.loadCores)}@0x${Number(r.loadAffinity).toString(16)}` : ""} | ${Math.round(r.kbps)} kbps | q ${r.qP50 ?? "-"} | aff ${r.hostAffinities.join(",")}`,
+        `cpu host ${r1(r.hostCores)}${r.hostExited || r.runs > 1 ? ` (실행 ${r.runs} · 끝난 호스트 프로세스 ${r.hostExited} — 그 몫 빠짐, 낮게 나옴)` : ""} viewer ${r1(r.viewerCores)} bg ${r1(r.backgroundCores)}${r.loadCores != null ? ` load ${r1(r.loadCores)}@0x${Number(r.loadAffinity).toString(16)}` : ""} | ${Math.round(r.kbps)} kbps${r.linkUse != null ? ` (link ${Math.round(r.linkUse * 100)}%)` : ""} | q ${r.qP50 ?? "-"} | ` +
+        `win p50 ${r.windowP50 ?? "-"} ${J(r.windowCounts)} · viewer ${r.viewerWindows.join("/") || "-"} · floor ${r.rttFloorMin ?? "-"}~${r.rttFloorMax ?? "-"} ms | aff ${r.hostAffinities.join(",")}`,
     );
   }
   const [w, h] = cell.size.split("x").map(Number);

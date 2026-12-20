@@ -20,7 +20,7 @@ use gpv_remote_core::wire::{
     RemoteScreenProfile, RemoteSessionEndReason,
 };
 
-use crate::capture_args::{capture_spec_with_peak_boost, capture_spec_with_screen_profile, capture_spec_with_video_cursor};
+use crate::capture_args::{capture_spec_with_peak_boost, capture_spec_with_screen_profile, capture_spec_with_screen_window_extra, capture_spec_with_video_cursor};
 use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
 use crate::control_reach::{ControlReachNotices, DesktopControlReach, CONTROL_REACH_PROBE_INTERVAL_MS};
 use crate::desktop_backend::{DesktopBackend, DisplayChange, ViewerCaptureBox};
@@ -602,6 +602,8 @@ impl SessionGuard {
             .capture_child_specs(display_id, rung, viewer_box, screen_codec.candidate != ScreenCodecCandidate::Absent)
             .into_iter()
             .map(|spec| capture_spec_with_screen_profile(capture_spec_with_video_cursor(capture_spec_with_peak_boost(spec, rung, boost), cursor), screen_codec.profile, self.host_cpus, screens))
+            // 요청 창 보정은 주 화면만 — 보조 화면 실행에는 싣지 않는다(capture_spec_with_screen_window_extra)
+            .map(|spec| capture_spec_with_screen_window_extra(spec, screen_codec.profile))
             .collect();
         let candidates = screen_codec.candidate.place(candidates);
         // ponytail: H.264 후보가 없는 호스트(Linux)에서 gsc 를 청하지 않은 캡쳐도 여기로 와 "디스플레이 없음"으로 보인다. gsc1 을 모르는
@@ -1431,6 +1433,8 @@ mod tests {
         assert_eq!(lines(&mut guard, RemoteScreenProfile::TextFirst)[0], ("gsc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7")));
         assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSharp)[0], ("gsc", format!("{test_pattern} --fps 30 --max-kbps 8000 --threads 7 --columns 2")));
         assert_eq!(lines(&mut guard, RemoteScreenProfile::SlowLink)[0], ("gsc", "--capture --source test-pattern --encoder gsc --size 768x432 --fps 20 --max-kbps 8000 --threads 7 --columns 2".to_string()));
+        // 부드럽게는 주 화면에 요청 창 보정이 붙는다 — 캡쳐 자식이 청한 창보다 한 장 더 낸다
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[0], ("gsc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7 --columns 2 --window-extra 1")));
         #[cfg(windows)]
         assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[1], ("h264_mf_sw", "--capture --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000".to_string()));
 

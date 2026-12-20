@@ -84,6 +84,7 @@ pub(crate) fn screen_codec_capture_child_spec(
         no_cursor: false,
         threads: None,
         columns: None,
+        window_extra: 0,
     };
     crate::capture_supervisor::CaptureChildSpec {
         encoder_name: encoder.name(),
@@ -131,7 +132,7 @@ fn fake_capture_child_spec_for(viewer_box: ViewerCaptureBox, rung: u8, corpus_sc
         let (width, height) = fit_inside_viewer_box(u64::from(display_width), u64::from(display_height), viewer_box);
         (width, height, FAKE_CAPTURE_FPS, FAKE_CAPTURE_MAX_KBPS)
     };
-    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps, max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None };
+    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps, max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 };
     crate::capture_supervisor::CaptureChildSpec { encoder_name: WINDOWS_SOFTWARE_MF_ENCODER_NAME, args: args.to_child_args() }
 }
 
@@ -208,8 +209,8 @@ pub(crate) fn capture_spec_with_video_cursor(spec: crate::capture_supervisor::Ca
     capture_spec_with_args(spec, &args)
 }
 
-/// [화면] 단계 하나가 gsc 실행에 거는 것(DOCS/remote-screen-codec-design.md §7). 화질 눈금 범위 · 요청 창 · 색 표본은 단계와 상관없이
-/// 지금 값이다 — 단계마다 달리하게 되면 이 구조체에 칸을 더한다(눈금 범위는 `ScreenRateControl::new` 가, 요청 창은 뷰어 · 호스트가 같은 커밋에서).
+/// [화면] 단계 하나가 gsc 실행에 거는 것(DOCS/remote-screen-codec-design.md §7). 화질 눈금 범위 · 색 표본은 단계와 상관없이 지금 값이다 —
+/// 단계마다 달리하게 되면 이 구조체에 칸을 더한다(눈금 범위는 `ScreenRateControl::new` 가).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScreenProfileCapture {
     /// 화소 수 상한 — 넘으면 종횡비대로 줄인다. None = 원래 크기.
@@ -218,6 +219,9 @@ struct ScreenProfileCapture {
     fps: Option<u32>,
     /// 기둥 수 하한 — 동영상 단계는 2 이상이다(뷰어가 기둥마다 Worker 하나로 나눠 풀어 720p 60장 · 1080p 30장의 디코드가 장 간격 안에 든다).
     columns_min: usize,
+    /// 뷰어가 왕복으로 정한 요청 창 위로 캡쳐 자식이 더 내는 장 수(`--window-extra`) — 뷰어는 모른다(자식 혼자 더하고 빼서 단계가 뷰어와
+    /// 어긋나도 화질 제어가 왕복을 바로 읽는다). 주 화면 실행에만 싣는다(`capture_spec_with_screen_window_extra`).
+    window_extra: u32,
 }
 
 /// 단계 → 캡쳐 인자. 화소 예산은 짧은 변이 아니라 화소 수다 — 인코드 · 디코드 시간이 화소 수를 따라 울트라와이드 · 16:10 · 세로 화면도 같은 장 수가 나온다.
@@ -227,11 +231,14 @@ fn screen_profile_capture(profile: RemoteScreenProfile) -> ScreenProfileCapture 
     // 느린 회선: 2Mbps(RTT 40ms)에서 1080p 전체 화면 동영상을 720p 로 보내면 화질 눈금이 가장 거친 값(44)에 붙어 초당 6~8장 · 지연 p50 0.3초대였다.
     // 432p 에서 처음 눈금이 떨어지고 17~18장 · 0.08초다 — 화질(1080p 로 키워 본 PSNR)은 H.264 의 2Mbps 단(720p · 15장)과 같은 수준(2026-12-20 측정).
     const PIXELS_432P: u64 = 768 * 432;
+    // 요청 창 보정: 부드럽게만 +1 — 20Mbps(RTT 20ms, 창 2)에서 창이 장 수를 묶어 1080p 동영상이 8코어 21.4 → 29.8장 · 4코어 17.4 → 25.2장,
+    // 지연 p95 는 줄었다(2026-12-20 측정). 선명은 빠른 회선에서 뷰어 디코드가 막는 칸의 지연 p95 가 +29%, 느린 회선은 장 수가 +3% 라 0 이다.
+    const SMOOTH_WINDOW_EXTRA: u32 = 1;
     match profile {
-        RemoteScreenProfile::TextFirst | RemoteScreenProfile::Unknown => ScreenProfileCapture { pixels_max: None, fps: None, columns_min: 1 },
-        RemoteScreenProfile::VideoSharp => ScreenProfileCapture { pixels_max: Some(PIXELS_1080P), fps: Some(30), columns_min: 2 },
-        RemoteScreenProfile::VideoSmooth => ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(60), columns_min: 2 },
-        RemoteScreenProfile::SlowLink => ScreenProfileCapture { pixels_max: Some(PIXELS_432P), fps: Some(20), columns_min: 2 },
+        RemoteScreenProfile::TextFirst | RemoteScreenProfile::Unknown => ScreenProfileCapture { pixels_max: None, fps: None, columns_min: 1, window_extra: 0 },
+        RemoteScreenProfile::VideoSharp => ScreenProfileCapture { pixels_max: Some(PIXELS_1080P), fps: Some(30), columns_min: 2, window_extra: 0 },
+        RemoteScreenProfile::VideoSmooth => ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(60), columns_min: 2, window_extra: SMOOTH_WINDOW_EXTRA },
+        RemoteScreenProfile::SlowLink => ScreenProfileCapture { pixels_max: Some(PIXELS_432P), fps: Some(20), columns_min: 2, window_extra: 0 },
     }
 }
 
@@ -275,6 +282,22 @@ pub(crate) fn capture_spec_with_screen_profile(
     let columns = sized.max(shape.columns_min);
     args.columns = (columns != sized).then_some(columns);
     args.threads = Some(crate::screen_codec_capture::screen_codec_threads(cpus, columns, screens));
+    capture_spec_with_args(spec, &args)
+}
+
+/// 주 화면 gsc 후보에 [화면] 단계의 요청 창 보정(`--window-extra`)을 싣는다. 보조 화면 창은 왕복을 모른다(늘 창 2) — 그 실행에는 싣지 않는다
+/// (보조 화면 경로는 이것을 부르지 않는다). H.264 후보 · 읽히지 않는 인자 · 보정 0 은 그대로 둔다.
+pub(crate) fn capture_spec_with_screen_window_extra(spec: crate::capture_supervisor::CaptureChildSpec, profile: RemoteScreenProfile) -> crate::capture_supervisor::CaptureChildSpec {
+    use crate::native_capture::{parse_native_capture_args, NativeCaptureEncoder, NATIVE_CAPTURE_ARG};
+    let window_extra = screen_profile_capture(profile).window_extra;
+    if window_extra == 0 || spec.args.first().map(String::as_str) != Some(NATIVE_CAPTURE_ARG) {
+        return spec;
+    }
+    let Ok(mut args) = parse_native_capture_args(&spec.args[1..]) else { return spec };
+    if args.encoder != NativeCaptureEncoder::ScreenCodec {
+        return spec;
+    }
+    args.window_extra = window_extra;
     capture_spec_with_args(spec, &args)
 }
 
@@ -347,7 +370,7 @@ pub(crate) fn windows_capture_child_specs_for_source(source: &WindowsCaptureSour
     let rung_capture = quality_rung_capture(rung);
     let dxgi = NativeCaptureSource::Dxgi { adapter_index: source.adapter_index, output_index: source.output_index };
     let (width, height) = capture_frame_size(source.width, source.height, rung, viewer_box);
-    let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None };
+    let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 };
     let (width, height) = software_encoder_frame_size(source.width, source.height, rung, viewer_box);
     let software_mf = NativeCaptureArgs { encoder: NativeCaptureEncoder::MfSoftware, width, height, fps: rung_capture.software_fps, ..hardware };
     vec![
@@ -377,7 +400,7 @@ pub(crate) fn macos_capture_child_specs(display_id: u32, pixel_width: u32, pixel
     let rung_capture = quality_rung_capture(rung);
     let (width, height) = software_encoder_frame_size(pixel_width, pixel_height, rung, viewer_box);
     let source = NativeCaptureSource::MacDisplay { display_id };
-    let videotoolbox = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::VideoToolbox, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None };
+    let videotoolbox = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::VideoToolbox, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 };
     vec![CaptureChildSpec { encoder_name: MACOS_VIDEOTOOLBOX_ENCODER_NAME, args: videotoolbox.to_child_args() }]
 }
 
@@ -511,6 +534,23 @@ mod screen_profile_tests {
             for profile in [RemoteScreenProfile::VideoSharp, RemoteScreenProfile::VideoSmooth, RemoteScreenProfile::SlowLink] {
                 assert_eq!(capture_spec_with_screen_profile(spec(args), profile, DESKTOP, 1).args.join(" "), args);
             }
+        }
+    }
+
+    /// 요청 창 보정은 부드럽게 단계의 gsc 후보에만 붙는다 — 다른 단계 · H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로.
+    #[test]
+    fn the_request_window_extra_goes_only_on_the_smooth_screen_codec_candidate() {
+        use RemoteScreenProfile::{SlowLink, TextFirst, Unknown, VideoSharp, VideoSmooth};
+        let gsc = || capture_spec_with_screen_profile(capture_spec_with_video_cursor(screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, 1920, 1080, DEFAULT_BOX), false), VideoSmooth, DESKTOP, 1);
+        assert_eq!(
+            capture_spec_with_screen_window_extra(gsc(), VideoSmooth).args.join(" "),
+            "--capture --source dxgi:0:0 --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 2 --window-extra 1 --no-cursor"
+        );
+        for profile in [TextFirst, VideoSharp, SlowLink, Unknown] {
+            assert_eq!(capture_spec_with_screen_window_extra(gsc(), profile).args, gsc().args, "{profile:?}");
+        }
+        for args in ["--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 4000", "--sleep 5"] {
+            assert_eq!(capture_spec_with_screen_window_extra(spec(args), VideoSmooth).args.join(" "), args);
         }
     }
 }

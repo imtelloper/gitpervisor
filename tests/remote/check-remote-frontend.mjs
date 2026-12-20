@@ -1343,5 +1343,30 @@ console.log("보조 화면 창 — 회복 예산 · 사다리의 끝 · 스칼�
   );
 }
 
+// ── [화면] 단계의 요청 창 보정 — 주인은 도우미의 캡쳐 자식 하나다. 뷰어도 더하면 둘이 단계를 따로 정해 어긋날 때 화질 제어가 왕복을 틀리게 읽는다 ─────
+console.log("요청 창 보정 — 도우미 표 · 뷰어는 모름 · 주 화면만");
+{
+  const read = (path) => readFileSync(join(ROOT, path), "utf8");
+  const captureArgs = read("src-tauri/remote/agent/src/capture_args.rs");
+  const host = {};
+  for (const m of captureArgs.matchAll(/RemoteScreenProfile::(\w+)(?: \| RemoteScreenProfile::Unknown)? => ScreenProfileCapture \{[^}]*window_extra: (\w+) \}/g)) host[m[1]] = m[2];
+  check("도우미 단계 표에 네 단계가 다 있고 글자 우선의 요청 창은 보정하지 않는다", Object.keys(host).length === 4 && host.TextFirst === "0", JSON.stringify(host));
+  const viewerSources = ["src/lib/screen-codec-client.ts", "src/lib/remote-video-decoder.ts", "src/components/remote/RemoteViewerSession.tsx", "src/components/remote/RemoteViewerViewWindow.tsx"];
+  check(
+    "뷰어는 요청 창에 단계의 보정을 더하지 않는다(ledger 의 upTo = drawn + 왕복으로 정한 창)",
+    viewerSources.every((path) => !/windowExtra|WINDOW_EXTRA/.test(read(path))) &&
+      read("src/lib/screen-codec-client.ts").includes("upTo: this.drawn + screenRequestWindow(rttMs), viewerMs"),
+  );
+  const guard = read("src-tauri/remote/agent/src/session_guard.rs");
+  const viewStart = guard.indexOf(".view_capture_child_specs(");
+  const viewMap = viewStart >= 0 ? guard.slice(viewStart, guard.indexOf(".collect()", viewStart)) : "";
+  check(
+    "보정은 주 화면만 — 도우미는 보조 화면 실행에 싣지 않는다",
+    viewMap.length > 0 &&
+      !viewMap.includes("capture_spec_with_screen_window_extra") &&
+      (guard.match(/\.map\(\|spec\| capture_spec_with_screen_window_extra\(spec, screen_codec\.profile\)\)/g) ?? []).length === 1,
+  );
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

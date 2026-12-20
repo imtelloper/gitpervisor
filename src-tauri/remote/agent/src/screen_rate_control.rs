@@ -186,11 +186,16 @@ mod tests {
 
     /// `changing_ms` 동안 화면이 바뀌고 그 뒤 `idle_ms` 동안 멈춘다. 돌려주는 것은 1ms 마다의 눈금.
     fn run(link: &FakeLink, changing_ms: u64, idle_ms: u64) -> Vec<u8> {
+        run_with_window_extra(link, 0, changing_ms, idle_ms)
+    }
+
+    /// `window_extra` = [화면] 단계의 보정 — 캡쳐 자식(`ScreenPullState`)처럼 청한 창보다 그만큼 더 내고, 눈금 제어에는 뷰어가 청한 창을 넘긴다.
+    fn run_with_window_extra(link: &FakeLink, window_extra: u32, changing_ms: u64, idle_ms: u64) -> Vec<u8> {
         const FRAME_INTERVAL_MS: u64 = 33;
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut control = ScreenRateControl::new(start);
-        let (mut sent, mut up_to, mut link_free_ms, mut viewer_free_ms, mut next_capture_ms) = (0u32, 2u32, 0u64, 0u64, 0u64);
+        let (mut sent, mut up_to, mut link_free_ms, mut viewer_free_ms, mut next_capture_ms) = (0u32, 2 + window_extra, 0u64, 0u64, 0u64);
         // 호스트에 닿을 요청: (닿는 시각, drawn, 창, 뷰어 안에서 쓴 ms)
         let mut requests: VecDeque<(u64, u32, u32, u64)> = VecDeque::new();
         let mut drawn_count = 0u32;
@@ -198,7 +203,7 @@ mod tests {
         for now_ms in 0..changing_ms + idle_ms {
             while requests.front().is_some_and(|&(arrives, ..)| arrives <= now_ms) {
                 let (_, drawn, window, in_viewer_ms) = requests.pop_front().unwrap();
-                up_to = up_to.max(drawn + window);
+                up_to = up_to.max(drawn + window + window_extra);
                 control.on_drawn(drawn, window, Duration::from_millis(in_viewer_ms), at(now_ms));
             }
             let changing = now_ms < changing_ms;
@@ -257,6 +262,23 @@ mod tests {
         let slow = *run(&FakeLink { bytes_per_ms: 250.0, one_way_ms: 50, decode_ms: 5, one_way_later: None }, 30_000, 0).last().unwrap();
         assert!(settled > SCREEN_RATE_FINEST_QUALITY && settled < slow, "middle {settled}, slow {slow}");
         assert!(changes(&qualities[15_000..]) <= 1, "middle link kept moving");
+    }
+
+    /// [화면] 단계가 창을 넓힌 실행(부드럽게 +1 — 길에 장이 하나 더 있다)도 눈금은 지금처럼 움직인다 — 빠른 길은 가장 고운 눈금, 느린 길은
+    /// 거칠게 올라가 멈추고, 중간 길은 그 사이.
+    #[test]
+    fn a_viewer_that_widens_the_window_moves_the_quality_like_before() {
+        let fast = run_with_window_extra(&FakeLink { bytes_per_ms: 100_000.0, one_way_ms: 10, decode_ms: 5, one_way_later: None }, 1, 20_000, 0);
+        assert_eq!(*fast.last().unwrap(), SCREEN_RATE_FINEST_QUALITY);
+        assert!(fast.windows(2).all(|pair| pair[1] <= pair[0]));
+        let slow = run_with_window_extra(&FakeLink { bytes_per_ms: 250.0, one_way_ms: 50, decode_ms: 5, one_way_later: None }, 1, 30_000, 0);
+        let slow_settled = *slow.last().unwrap();
+        assert!(slow_settled > SCREEN_RATE_START_QUALITY, "slow settled at {slow_settled}");
+        assert_eq!(changes(&slow[15_000..]), 0);
+        let middle = run_with_window_extra(&FakeLink { bytes_per_ms: 1_000.0, one_way_ms: 30, decode_ms: 5, one_way_later: None }, 1, 30_000, 0);
+        let middle_settled = *middle.last().unwrap();
+        assert!(middle_settled > SCREEN_RATE_FINEST_QUALITY && middle_settled < slow_settled, "middle {middle_settled}, slow {slow_settled}");
+        assert!(changes(&middle[15_000..]) <= 1, "middle link kept moving");
     }
 
     #[test]

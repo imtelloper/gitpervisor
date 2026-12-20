@@ -131,14 +131,23 @@ struct ScreenPullState {
     drawn_at: Option<Instant>,
     /// `drawn` 을 마지막으로 올린 요청의 `viewer_ms` — 그 장이 뷰어에 닿아 그려지기까지.
     in_viewer: Duration,
+    /// 낼 수 있는 장의 끝 — 뷰어가 청한 `upTo` 에 `window_extra` 를 더한 값이다.
     up_to: u32,
+    /// [화면] 단계의 요청 창 보정(`--window-extra`) — 이 자식 혼자 더하고 뺀다. 뷰어가 더하게 하면 단계를 뷰어 · 호스트가 따로 정해
+    /// 어긋날 때(단계를 바꾸는 사이 도우미가 다시 띄움 · 안전망) 화질 제어가 왕복을 틀리게 읽어 눈금이 거친 쪽에 묶였다.
+    window_extra: u32,
     reset: bool,
     input: ScreenPullInput,
 }
 
 impl ScreenPullState {
-    fn new() -> Self {
-        Self { sent: 0, drawn: 0, drawn_at: None, in_viewer: Duration::ZERO, up_to: SCREEN_FRAMES_WITHOUT_REQUEST, reset: false, input: ScreenPullInput::Open }
+    fn new(window_extra: u32) -> Self {
+        Self { sent: 0, drawn: 0, drawn_at: None, in_viewer: Duration::ZERO, up_to: SCREEN_FRAMES_WITHOUT_REQUEST, window_extra, reset: false, input: ScreenPullInput::Open }
+    }
+
+    /// 뷰어가 왕복으로 정한 창 — 화질 눈금 제어는 이것으로 왕복의 범위를 읽는다(`lag_floor_bounds`).
+    fn viewer_window(&self) -> u32 {
+        self.up_to.saturating_sub(self.drawn).saturating_sub(self.window_extra)
     }
 
     /// Err = 모르는 종류. 숫자는 이 자식이 낸 장으로 한 번 더 자른다 — 감독 루프의 자동 재시작으로 새 자식에 옛 실행의 숫자가 닿아도
@@ -155,7 +164,7 @@ impl ScreenPullState {
                     self.drawn_at = Some(now);
                     self.in_viewer = Duration::from_millis(u64::from(viewer_ms));
                 }
-                self.up_to = self.up_to.max(up_to.min(self.sent.saturating_add(SCREEN_FRAMES_IN_FLIGHT_MAX)));
+                self.up_to = self.up_to.max(up_to.saturating_add(self.window_extra).min(self.sent.saturating_add(SCREEN_FRAMES_IN_FLIGHT_MAX)));
                 Ok(())
             }
             SCREEN_PULL_KIND_RESET => {
@@ -288,7 +297,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
     head.extend(gpv_remote_core::flv::flv_screen_config_tag(&encoder.stream_header()));
     let mut writer = ScreenFlvWriter { output, head: Some(head) };
 
-    let shared = Arc::new(ScreenPullShared { state: Mutex::new(ScreenPullState::new()), changed: Condvar::new() });
+    let shared = Arc::new(ScreenPullShared { state: Mutex::new(ScreenPullState::new(request.window_extra)), changed: Condvar::new() });
     let reader_shared = Arc::clone(&shared);
     // 이 스레드는 기다리지 않는다 — stdin 읽기에 막힌 채로 프로세스와 같이 끝난다.
     if let Err(error) = std::thread::Builder::new().name("gpv-screen-pull".into()).spawn(move || read_screen_pull_messages(requests, &reader_shared)) {
@@ -312,7 +321,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
     let mut first_screen = true;
     let mut strips: Option<FirstScreenStrips> = None;
     loop {
-        let (reset, has_quota, drawn, drawn_at, in_viewer, request_window) = {
+        let (reset, has_quota, drawn, drawn_at, in_viewer, viewer_window, request_window) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match &state.input {
@@ -340,13 +349,13 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
                 };
                 let now = Instant::now();
                 if state.reset || now >= wake_at {
-                    break (std::mem::take(&mut state.reset), has_quota, state.drawn, state.drawn_at, state.in_viewer, state.up_to.saturating_sub(state.drawn));
+                    break (std::mem::take(&mut state.reset), has_quota, state.drawn, state.drawn_at, state.in_viewer, state.viewer_window(), state.up_to.saturating_sub(state.drawn));
                 }
                 state = shared.changed.wait_timeout(state, wake_at - now).unwrap_or_else(|e| e.into_inner()).0;
             }
         };
         let now = Instant::now();
-        rate.on_drawn(drawn, request_window, in_viewer, drawn_at.unwrap_or(now));
+        rate.on_drawn(drawn, viewer_window, in_viewer, drawn_at.unwrap_or(now));
         rate.on_idle_tick(now);
         if let Some(line) = stats.report_if_due(now) {
             agent_log!("capture: {line}, quality {}", rate.quality());
@@ -451,7 +460,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
                 stats.on_frame(capture_took, encode_took, Some(out.len()));
                 // 띠는 첫 장의 그림을 나눠 내는 동안 원본이 더 바뀌었을 수 있다 — 바뀐 때를 싣지 않는다
                 let changed = if is_strip { None } else { source.shown_picture_changed_at() };
-                frame_log.on_frame(ts_ms, capture_took, encode_took, out.len(), Some(quality), kind == EncodedScreenFrame::Reset, changed);
+                frame_log.on_frame(ts_ms, capture_took, encode_took, out.len(), Some(quality), kind == EncodedScreenFrame::Reset, changed, Some(request_window));
                 Some((kind == EncodedScreenFrame::Reset, quality))
             }
         };
@@ -595,7 +604,7 @@ mod tests {
 
     fn request(width: u32, height: u32) -> NativeCaptureArgs {
         use crate::native_capture::{NativeCaptureEncoder, NativeCaptureSource};
-        NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 60, max_kbps: 8_000, source_fd: None, no_cursor: false, threads: None, columns: None }
+        NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 60, max_kbps: 8_000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 }
     }
 
     /// 가장 나쁜 그림(4K 무작위 잡음)도 가장 거친 눈금에서는 장 상한 안이다 — 넘으면 자식이 `ENCODE_FAILED` 로 끝나고, 같은 화면이면
@@ -706,6 +715,42 @@ mod tests {
         // 장마다 그때의 최신 그림이다 — 앞으로만 간다. 기다리는 동안 본 그림(들고 있던 것)은 다음 장에 합쳐졌다
         assert!(shown.windows(2).all(|pair| pair[0] < pair[1]), "{shown:?}");
         assert!(source.index >= shown[clamped], "{shown:?}");
+    }
+
+    /// [화면] 단계의 요청 창 보정은 자식 혼자 더한다 — 청한 창보다 그만큼 더 내고(낸 장 + 8 상한은 그대로), 화질 제어에는 뷰어가 청한 창을 그대로 준다.
+    #[test]
+    fn the_window_extra_widens_what_this_child_sends_but_not_the_window_the_rate_control_reads() {
+        let at = Instant::now();
+        let mut state = ScreenPullState::new(1);
+        state.sent = 5;
+        state.apply(screen_pull_request_message(3, 5, 0), at).unwrap();
+        assert_eq!((state.up_to, state.viewer_window()), (6, 2));
+        state.apply(screen_pull_request_message(5, 10, 0), at).unwrap();
+        assert_eq!((state.up_to, state.viewer_window()), (11, 5));
+        state.apply(screen_pull_request_message(5, 1_000, 0), at).unwrap();
+        assert_eq!(state.up_to, 5 + SCREEN_FRAMES_IN_FLIGHT_MAX);
+        // 보정 없는 자식은 청한 그대로다
+        let mut plain = ScreenPullState::new(0);
+        plain.sent = 5;
+        plain.apply(screen_pull_request_message(3, 5, 0), at).unwrap();
+        assert_eq!((plain.up_to, plain.viewer_window()), (5, 2));
+
+        // 실제 당김 루프도 그 몫만큼 낸다
+        let (to_child, incoming) = mpsc::channel();
+        let output = SharedOutput::default();
+        let mut source = RecordingPattern::new(37, 21);
+        let looped = {
+            let output = output.clone();
+            std::thread::spawn(move || run_screen_codec_capture(&mut source, &NativeCaptureArgs { window_extra: 1, ..request(37, 21) }, ChannelReader { incoming, pending: Vec::new() }, output))
+        };
+        let free = SCREEN_FRAMES_WITHOUT_REQUEST as usize;
+        wait_for_frames(&output, free);
+        to_child.send(screen_pull_request_message(free as u32, free as u32 + 2, 0).to_vec()).unwrap();
+        wait_for_frames(&output, free + 3);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(frames(&super::tests::items(&output)).len(), free + 3);
+        drop(to_child);
+        assert_eq!(looped.join().unwrap(), CAPTURE_EXIT_OK);
     }
 
     /// DXGI 의 AcquireNextFrame 처럼 새 그림이 없으면 기한까지 막히는 원본. `change` 에 그림 번호를 넣으면 다음 호출이 그것을 낸다.
@@ -907,7 +952,7 @@ mod tests {
 
     #[test]
     fn requests_are_clamped_to_what_this_child_sent_and_never_go_back() {
-        let mut state = ScreenPullState::new();
+        let mut state = ScreenPullState::new(0);
         let at = Instant::now();
         assert_eq!(state.up_to, SCREEN_FRAMES_WITHOUT_REQUEST);
         // 옛 실행의 큰 숫자가 새 자식에 닿았다

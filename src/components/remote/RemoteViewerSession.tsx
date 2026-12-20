@@ -842,6 +842,9 @@ export function RemoteViewerSession({
             data-codec={videoStats?.codec ?? ""}
             // 지금 받는 영상의 크기(1초 묶음 측정) — e2e 가 훅 없이 "[화면] 단계가 줄여 보냈다"를 읽는다.
             data-video-size={videoStats?.size ? `${videoStats.size.width}x${videoStats.size.height}` : ""}
+            // gsc 요청 창과 그 창을 정한 왕복 바닥(1초 묶음) — 원격 장 수 벤치가 "요청 창이 막는가"를 훅 없이 읽는다.
+            data-screen-window={videoStats?.screenRequestWindow ?? ""}
+            data-rtt-floor={videoStats?.rttFloorMs ?? ""}
             tabIndex={0}
             className={`h-full w-full object-contain outline-none ${connected ? "" : "invisible"}`}
           />

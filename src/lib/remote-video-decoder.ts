@@ -34,6 +34,7 @@ import {
   type RemoteScreenGiveUp,
   type RemoteScreenRectUpload,
   RemoteScreenRttFloor,
+  screenRequestWindow,
   RemoteScreenRunLedger,
 } from "./screen-codec-client.ts";
 
@@ -266,6 +267,9 @@ export interface RemoteVideoStats {
   inputEchoMs: number | null;
   inputEchoMaxMs: number | null;
   inputEchoCount: number;
+  /** gsc 실행이 지금 청하는 요청 창(왕복으로 정한 것 — [화면] 단계의 보정은 호스트 캡쳐 자식이 더한다)과 그 창을 정한 왕복 바닥(RemoteScreenRttFloor) — gsc 가 아니면 null. 벤치가 canvas 에서 읽는다. */
+  screenRequestWindow: number | null;
+  rttFloorMs: number | null;
 }
 
 /** 이만큼 새 장이 없던 화면에 들어간 입력만 잰다 — 프레임이 계속 오는 중이면 다음 장이 그 입력의 반응인지 알 수 없다. */
@@ -360,9 +364,9 @@ export class RemoteVideoStatsWindow {
     painter: "webgl" | "2d" | null,
     inputEcho: { medianMs: number; maxMs: number; count: number } | null,
     codec: RemoteVideoCodecName | null,
-  ): RemoteVideoStats {
+  ): Omit<RemoteVideoStats, "screenRequestWindow" | "rttFloorMs"> {
     const seconds = Math.max(nowMs - this.windowStartMs, 1) / 1000;
-    const stats: RemoteVideoStats = {
+    const stats: Omit<RemoteVideoStats, "screenRequestWindow" | "rttFloorMs"> = {
       fps: this.drawn / seconds,
       kbps: (this.bytes * 8) / seconds / 1000,
       size,
@@ -1464,7 +1468,12 @@ export class RemoteVideoCanvasDecoder {
     const nowMs = performance.now();
     if (nowMs >= this.statsDueAtMs) {
       this.statsDueAtMs = nowMs + REMOTE_VIDEO_STATS_INTERVAL_MS;
-      this.hooks.onStats(this.stats.take(nowMs, this.drawnVideoSize(), this.painter?.kind ?? null, this.inputEcho.take(nowMs), this.drawnCodec));
+      const rttFloorMs = this.screenRun ? this.rttFloor.current(nowMs) : null;
+      this.hooks.onStats({
+        ...this.stats.take(nowMs, this.drawnVideoSize(), this.painter?.kind ?? null, this.inputEcho.take(nowMs), this.drawnCodec),
+        screenRequestWindow: this.screenRun ? screenRequestWindow(rttFloorMs) : null,
+        rttFloorMs,
+      });
     }
     if (this.doneBytes > 0) {
       const bytes = this.doneBytes;
