@@ -1431,10 +1431,10 @@ mod tests {
         // 가짜 화면 1280x720 은 동영상 두 단계의 예산 안이다 — 장 수 · 기둥만 바뀐다. 느린 회선만 432p 예산으로 줄인다(크기 표는 capture_args)
         let test_pattern = "--capture --source test-pattern --encoder gsc --size 1280x720";
         assert_eq!(lines(&mut guard, RemoteScreenProfile::TextFirst)[0], ("gsc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7")));
-        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSharp)[0], ("gsc", format!("{test_pattern} --fps 30 --max-kbps 8000 --threads 7 --columns 2")));
         assert_eq!(lines(&mut guard, RemoteScreenProfile::SlowLink)[0], ("gsc", "--capture --source test-pattern --encoder gsc --size 768x432 --fps 20 --max-kbps 8000 --threads 7 --columns 2".to_string()));
-        // 부드럽게는 주 화면에 요청 창 보정이 붙는다 — 캡쳐 자식이 청한 창보다 한 장 더 낸다
-        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[0], ("gsc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7 --columns 2 --window-extra 1")));
+        // 동영상 두 단계는 주 화면에 요청 창 보정이 붙는다 — 캡쳐 자식이 청한 창보다 한 장 더 낸다
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSharp)[0], ("gsc", format!("{test_pattern} --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1")));
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[0], ("gsc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1")));
         #[cfg(windows)]
         assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[1], ("h264_mf_sw", "--capture --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000".to_string()));
 

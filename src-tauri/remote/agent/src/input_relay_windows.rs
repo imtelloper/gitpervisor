@@ -2004,9 +2004,11 @@ mod tests {
         assert_eq!(relay_capture_args_refusal(&profiled), None);
         let columns_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--columns", "2", "--threads", "3"]);
         assert_eq!(relay_capture_args_refusal(&columns_first).as_deref(), Some("the capture arguments are not in their canonical form"));
-        // [화면] 단계의 요청 창 보정(`--window-extra`)도 — 기둥 수 뒤가 정규형 자리다. 빠지면 부드럽게 단계의 UAC · 잠금 · 로그온 화면 gsc 캡처가 말없이 거절된다
-        let widened = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--columns", "2", "--window-extra", "1", "--no-cursor"]);
+        // [화면] 단계의 요청 창 보정(`--window-extra`)도 — 기둥 수 뒤가 정규형 자리다. 빠지면 동영상 단계의 UAC · 잠금 · 로그온 화면 gsc 캡처가 말없이 거절된다
+        let widened = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--columns", "4", "--window-extra", "1", "--no-cursor"]);
         assert_eq!(relay_capture_args_refusal(&widened), None);
+        let sharp = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--threads", "10", "--columns", "4", "--window-extra", "1", "--no-cursor"]);
+        assert_eq!(relay_capture_args_refusal(&sharp), None);
         let window_extra_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--window-extra", "1", "--columns", "2"]);
         assert_eq!(relay_capture_args_refusal(&window_extra_first).as_deref(), Some("the capture arguments are not in their canonical form"));
         assert!(!crate::native_capture::capture_args_take_screen_requests(&canonical_capture_args()));

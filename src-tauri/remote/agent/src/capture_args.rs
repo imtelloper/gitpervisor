@@ -217,7 +217,7 @@ struct ScreenProfileCapture {
     pixels_max: Option<u64>,
     /// 장 수 상한(`--fps` — 당김 루프의 고정 간격). None = 후보의 값 그대로.
     fps: Option<u32>,
-    /// 기둥 수 하한 — 동영상 단계는 2 이상이다(뷰어가 기둥마다 Worker 하나로 나눠 풀어 720p 60장 · 1080p 30장의 디코드가 장 간격 안에 든다).
+    /// 기둥 수 하한 — 글자 우선 밖의 단계는 2 이상이다(뷰어가 기둥마다 Worker 하나로 나눠 풀어 720p 60장 · 1080p 30장의 디코드가 장 간격 안에 든다).
     columns_min: usize,
     /// 뷰어가 왕복으로 정한 요청 창 위로 캡쳐 자식이 더 내는 장 수(`--window-extra`) — 뷰어는 모른다(자식 혼자 더하고 빼서 단계가 뷰어와
     /// 어긋나도 화질 제어가 왕복을 바로 읽는다). 주 화면 실행에만 싣는다(`capture_spec_with_screen_window_extra`).
@@ -231,13 +231,18 @@ fn screen_profile_capture(profile: RemoteScreenProfile) -> ScreenProfileCapture 
     // 느린 회선: 2Mbps(RTT 40ms)에서 1080p 전체 화면 동영상을 720p 로 보내면 화질 눈금이 가장 거친 값(44)에 붙어 초당 6~8장 · 지연 p50 0.3초대였다.
     // 432p 에서 처음 눈금이 떨어지고 17~18장 · 0.08초다 — 화질(1080p 로 키워 본 PSNR)은 H.264 의 2Mbps 단(720p · 15장)과 같은 수준(2026-12-20 측정).
     const PIXELS_432P: u64 = 768 * 432;
-    // 요청 창 보정: 부드럽게만 +1 — 20Mbps(RTT 20ms, 창 2)에서 창이 장 수를 묶어 1080p 동영상이 8코어 21.4 → 29.8장 · 4코어 17.4 → 25.2장,
-    // 지연 p95 는 줄었다(2026-12-20 측정). 선명은 빠른 회선에서 뷰어 디코드가 막는 칸의 지연 p95 가 +29%, 느린 회선은 장 수가 +3% 라 0 이다.
-    const SMOOTH_WINDOW_EXTRA: u32 = 1;
+    // 동영상 두 단계는 기둥 넷 · 요청 창 +1 — 기둥 둘 · 선명 창 +0 대비 1080p 동영상 선명이 8코어 빠른 회선 22.9 → 24.5장 · 20Mbps 11.4 → 17.7장 ·
+    // 4코어 20Mbps 9.3 → 13.2장, 부드럽게가 4코어 25.8 → 28.2장 · E 코어 4 15.2 → 17.2장, 지연 p95 가 나빠진 칸은 없다(2026-12-21 측정,
+    // 호스트는 SMT 식 스레드 10 · 5 로만 흉내 냈다 — SMT 없는 호스트의 7 · 3스레드 몫은 재지 않았다).
+    // 선명 창 +1 을 기둥 둘에 걸면 뷰어 디코드가 막는 빠른 회선에서 지연 p95 가 +31% 였다 — 기둥 넷이 디코드를 풀어 그 지연이 없어진다.
+    // 크기는 같은 눈금에서 1080p 동영상 +1.4 ~ 3.5% 지만 슬라이드 · 지도 같은 화면은 +11 ~ 73% 다. 느린 회선의 기둥은 이번에 재지 않았고,
+    // 창 +1 은 2Mbps 에서 장 수 +3% 뿐이라(2026-12-20 측정) 0 이다.
+    const VIDEO_COLUMNS_MIN: usize = 4;
+    const VIDEO_WINDOW_EXTRA: u32 = 1;
     match profile {
         RemoteScreenProfile::TextFirst | RemoteScreenProfile::Unknown => ScreenProfileCapture { pixels_max: None, fps: None, columns_min: 1, window_extra: 0 },
-        RemoteScreenProfile::VideoSharp => ScreenProfileCapture { pixels_max: Some(PIXELS_1080P), fps: Some(30), columns_min: 2, window_extra: 0 },
-        RemoteScreenProfile::VideoSmooth => ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(60), columns_min: 2, window_extra: SMOOTH_WINDOW_EXTRA },
+        RemoteScreenProfile::VideoSharp => ScreenProfileCapture { pixels_max: Some(PIXELS_1080P), fps: Some(30), columns_min: VIDEO_COLUMNS_MIN, window_extra: VIDEO_WINDOW_EXTRA },
+        RemoteScreenProfile::VideoSmooth => ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(60), columns_min: VIDEO_COLUMNS_MIN, window_extra: VIDEO_WINDOW_EXTRA },
         RemoteScreenProfile::SlowLink => ScreenProfileCapture { pixels_max: Some(PIXELS_432P), fps: Some(20), columns_min: 2, window_extra: 0 },
     }
 }
@@ -488,16 +493,16 @@ mod screen_profile_tests {
             ((3840, 2160), TextFirst, "3840x2160 --fps 60 --max-kbps 8000 --threads 10"),
             ((3440, 1440), TextFirst, "3440x1440 --fps 60 --max-kbps 8000 --threads 10"),
             ((1080, 1920), TextFirst, "1080x1920 --fps 60 --max-kbps 8000 --threads 8"),
-            ((1920, 1080), VideoSharp, "1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 2"),
-            ((2560, 1440), VideoSharp, "1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 2"),
-            ((3840, 2160), VideoSharp, "1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 2"),
-            ((3440, 1440), VideoSharp, "2224x930 --fps 30 --max-kbps 8000 --threads 10 --columns 2"),
-            ((1080, 1920), VideoSharp, "1080x1920 --fps 30 --max-kbps 8000 --threads 10 --columns 2"),
-            ((1920, 1080), VideoSmooth, "1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 2"),
-            ((2560, 1440), VideoSmooth, "1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 2"),
-            ((3840, 2160), VideoSmooth, "1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 2"),
-            ((3440, 1440), VideoSmooth, "1482x620 --fps 60 --max-kbps 8000 --threads 10 --columns 2"),
-            ((1080, 1920), VideoSmooth, "720x1280 --fps 60 --max-kbps 8000 --threads 10 --columns 2"),
+            ((1920, 1080), VideoSharp, "1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 4"),
+            ((2560, 1440), VideoSharp, "1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 4"),
+            ((3840, 2160), VideoSharp, "1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 4"),
+            ((3440, 1440), VideoSharp, "2224x930 --fps 30 --max-kbps 8000 --threads 10 --columns 4"),
+            ((1080, 1920), VideoSharp, "1080x1920 --fps 30 --max-kbps 8000 --threads 10 --columns 4"),
+            ((1920, 1080), VideoSmooth, "1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4"),
+            ((2560, 1440), VideoSmooth, "1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4"),
+            ((3840, 2160), VideoSmooth, "1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4"),
+            ((3440, 1440), VideoSmooth, "1482x620 --fps 60 --max-kbps 8000 --threads 10 --columns 4"),
+            ((1080, 1920), VideoSmooth, "720x1280 --fps 60 --max-kbps 8000 --threads 10 --columns 4"),
             ((1920, 1080), SlowLink, "768x432 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
             ((2560, 1440), SlowLink, "768x432 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
             ((3840, 2160), SlowLink, "768x432 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
@@ -514,7 +519,7 @@ mod screen_profile_tests {
         // 모르는 단계는 글자 우선이다
         assert_eq!(gsc_line(3840, 2160, RemoteScreenProfile::Unknown, DESKTOP, 1), gsc_line(3840, 2160, TextFirst, DESKTOP, 1));
         // 보조 화면이 함께 돌면 몫을 나눈다(기둥 여럿 식 10 → 5)
-        assert!(gsc_line(1920, 1080, VideoSmooth, DESKTOP, 2).ends_with("--threads 5 --columns 2"));
+        assert!(gsc_line(1920, 1080, VideoSmooth, DESKTOP, 2).ends_with("--threads 5 --columns 4"));
     }
 
     /// 단계는 gsc 후보에만 걸린다 — H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로. 커서 인자는 끝에 남는다.
@@ -523,7 +528,7 @@ mod screen_profile_tests {
         let gsc = capture_spec_with_video_cursor(screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, 3840, 2160, DEFAULT_BOX), false);
         assert_eq!(
             capture_spec_with_screen_profile(gsc, RemoteScreenProfile::VideoSmooth, DESKTOP, 1).args.join(" "),
-            "--capture --source dxgi:0:1 --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 2 --no-cursor"
+            "--capture --source dxgi:0:1 --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4 --no-cursor"
         );
         for args in [
             "--capture --source dxgi:0:0 --encoder mf-hw --size 3840x2160 --fps 60 --max-kbps 8000",
@@ -537,17 +542,22 @@ mod screen_profile_tests {
         }
     }
 
-    /// 요청 창 보정은 부드럽게 단계의 gsc 후보에만 붙는다 — 다른 단계 · H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로.
+    /// 요청 창 보정은 동영상 두 단계의 gsc 후보에만 붙는다 — 다른 단계 · H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로.
+    /// 붙은 인자는 SYSTEM 캡쳐 중계가 받는 정규형이다.
     #[test]
-    fn the_request_window_extra_goes_only_on_the_smooth_screen_codec_candidate() {
+    fn the_request_window_extra_goes_only_on_the_video_screen_codec_candidates() {
         use RemoteScreenProfile::{SlowLink, TextFirst, Unknown, VideoSharp, VideoSmooth};
-        let gsc = || capture_spec_with_screen_profile(capture_spec_with_video_cursor(screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, 1920, 1080, DEFAULT_BOX), false), VideoSmooth, DESKTOP, 1);
-        assert_eq!(
-            capture_spec_with_screen_window_extra(gsc(), VideoSmooth).args.join(" "),
-            "--capture --source dxgi:0:0 --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 2 --window-extra 1 --no-cursor"
-        );
-        for profile in [TextFirst, VideoSharp, SlowLink, Unknown] {
-            assert_eq!(capture_spec_with_screen_window_extra(gsc(), profile).args, gsc().args, "{profile:?}");
+        let gsc = |profile| capture_spec_with_screen_profile(capture_spec_with_video_cursor(screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, 1920, 1080, DEFAULT_BOX), false), profile, DESKTOP, 1);
+        for (profile, line) in [
+            (VideoSharp, "--capture --source dxgi:0:0 --encoder gsc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 4 --window-extra 1 --no-cursor"),
+            (VideoSmooth, "--capture --source dxgi:0:0 --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4 --window-extra 1 --no-cursor"),
+        ] {
+            let args = capture_spec_with_screen_window_extra(gsc(profile), profile).args;
+            assert_eq!(args.join(" "), line, "{profile:?}");
+            assert_eq!(parse_native_capture_args(&args[1..]).unwrap().to_child_args(), args, "{profile:?}");
+        }
+        for profile in [TextFirst, SlowLink, Unknown] {
+            assert_eq!(capture_spec_with_screen_window_extra(gsc(profile), profile).args, gsc(profile).args, "{profile:?}");
         }
         for args in ["--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 4000", "--sleep 5"] {
             assert_eq!(capture_spec_with_screen_window_extra(spec(args), VideoSmooth).args.join(" "), args);

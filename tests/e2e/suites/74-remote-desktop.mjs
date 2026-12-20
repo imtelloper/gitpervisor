@@ -46,13 +46,13 @@ const VIEWER = "remote-viewer";
 const FAKE_HOST_HAS_H264 = process.platform === "win32";
 // 가짜 화면의 크기(remote/agent/src/capture_args.rs fake_capture_size — 회차가 GPV_REMOTE_FAKE_CAPTURE_SIZE 로 키운다).
 const [FAKE_W, FAKE_H] = (process.env.GPV_REMOTE_FAKE_CAPTURE_SIZE || "1280x720").split("x").map(Number);
-// [화면] 단계가 캡쳐 자식에 거는 장 수 상한 · 화소 예산(capture_args.rs screen_profile_capture). 예산을 넘으면 종횡비대로 줄인다 — 가짜 화면이
+// [화면] 단계가 캡쳐 자식에 거는 장 수 상한 · 화소 예산 · 기둥 수 하한(capture_args.rs screen_profile_capture). 예산을 넘으면 종횡비대로 줄인다 — 가짜 화면이
 // 16:9 일 때만 그 결과가 예산 크기 그대로라 크기를 단언한다(다른 비율이면 크기는 보지 않는다).
 const SCREEN_PROFILE_EXPECT = {
-  textFirst: { fps: 60, budget: null },
-  videoSharp: { fps: 30, budget: [1920, 1080] },
-  videoSmooth: { fps: 60, budget: [1280, 720] },
-  slowLink: { fps: 20, budget: [768, 432] },
+  textFirst: { fps: 60, budget: null, columnsMin: 1 },
+  videoSharp: { fps: 30, budget: [1920, 1080], columnsMin: 4 },
+  videoSmooth: { fps: 60, budget: [1280, 720], columnsMin: 4 },
+  slowLink: { fps: 20, budget: [768, 432], columnsMin: 2 },
 };
 function screenProfileSize(profile) {
   const budget = SCREEN_PROFILE_EXPECT[profile].budget;
@@ -357,12 +357,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     }));
   const canvasVideoSize = (c = viewer, sel = '[data-gpv="remote-viewer-canvas"]') => dom(c, sel).then((d) => d?.data.videoSize ?? null);
   /** 단계를 고르고, 주 화면(+ 보조 창들)의 캡쳐 자식이 그 단계의 인자로 다시 떴는지 · 받은 영상의 크기와 코덱이 그대로 gsc1 인지 잰다.
-   *  `sizedColumns` = 원래 크기에서 크기로 고른 기둥 수(글자 우선 실행의 수). 동영상 단계는 2 다 — 줄인 크기(1080p 예산 이하)는 크기로
-   *  고르면 기둥 하나라 하한 2 가 이긴다(screen-codec screen_column_count). */
+   *  `sizedColumns` = 원래 크기에서 크기로 고른 기둥 수(글자 우선 실행의 수). 다른 단계는 그 하한이다 — 줄인 크기(1080p 예산 이하)는 크기로
+   *  고르면 기둥 하나라 하한(동영상 4 · 느린 회선 2)이 이긴다(screen-codec screen_column_count). */
   const checkScreenProfilePick = async (tag, profile, sizedColumns, views = []) => {
     const before = screenCodecRuns().length;
     const picked = await pickProfile(profile);
-    const want = { ...SCREEN_PROFILE_EXPECT[profile], columns: profile === "textFirst" ? sizedColumns : 2, size: screenProfileSize(profile) };
+    const want = { ...SCREEN_PROFILE_EXPECT[profile], columns: profile === "textFirst" ? sizedColumns : SCREEN_PROFILE_EXPECT[profile].columnsMin, size: screenProfileSize(profile) };
     const matches = (run) => run.fps === want.fps && run.columns === want.columns && (want.size === null || run.size === want.size);
     // 주 화면과 보조 창마다 새 실행 하나씩 — 단계는 세션 단위라 같이 다시 뜬다
     const runs = await poll(() => screenCodecRuns().slice(before), (l) => l.length >= 1 + views.length && l.every(matches), 80, 250);
