@@ -366,7 +366,6 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
     let no_display = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None });
     match displays.iter().find(|display| display.primary) {
         Some(primary) => {
-            assert!(cfg!(windows), "only the Windows backend enumerates displays so far");
             assert_eq!(displays.iter().filter(|display| display.primary).count(), 1, "{displays:?}");
             assert!(displays.iter().enumerate().all(|(index, display)| display.id == index as u32 && display.width >= 2 && display.height >= 2), "{displays:?}");
             agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
