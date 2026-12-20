@@ -20,7 +20,8 @@ use gpv_remote_core::local_frame::AgentToNetMessage;
 use gpv_remote_core::wire::{RemoteHostNotice, RemoteHostNoticeKind};
 
 use crate::native_capture::{
-    CAPTURE_EXIT_BAD_ARGS, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_NOT_IN_THIS_BUILD, CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED,
+    CAPTURE_EXIT_BAD_ARGS, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_NOT_IN_THIS_BUILD, CAPTURE_EXIT_OK, CAPTURE_EXIT_SOURCE_ACCESS_DENIED,
+    CAPTURE_EXIT_SOURCE_CHANGED, CAPTURE_EXIT_SOURCE_OPEN_FAILED,
 };
 use crate::NetFrameWriter;
 
@@ -475,7 +476,8 @@ impl CaptureSupervision {
             EncoderFallbackStep::NextCandidate { candidate } => Some(encoder_name(candidate)),
             _ => None,
         };
-        agent_log!("{}", capture_run_failure_line(encoder_name(candidate), code, ended, step, wanted.fallback.consecutive_failures(), next_encoder));
+        agent_log!("{}", capture_run_failure_line(encoder_name(candidate), code, ended, step, (wanted.fallback.consecutive_failures(), wanted.fallback.failures_allowed()), next_encoder));
+        let cause = capture_gave_up_cause(encoder_name(candidate), code, ended);
         match step {
             EncoderFallbackStep::Retry { delay_ms } => self.phase = CapturePhase::WaitingToRetry { until: Instant::now() + Duration::from_millis(delay_ms) },
             EncoderFallbackStep::NextCandidate { candidate } => {
@@ -483,7 +485,7 @@ impl CaptureSupervision {
                 self.net.send_message(&AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail }));
                 self.launch_current_candidate();
             }
-            EncoderFallbackStep::EndSession => self.give_up("the last encoder candidate kept failing"),
+            EncoderFallbackStep::EndSession => self.give_up("the last encoder candidate kept failing", cause),
         }
     }
 
@@ -502,9 +504,13 @@ impl CaptureSupervision {
         *self.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn give_up(&mut self, why: &str) {
+    /// `cause` = 뷰어에 보일 마지막 끝의 원인(`HostNotice { captureGaveUp }.detail`) — 세션이 `captureFailed` 로 끝나기 전에 원인을 알린다.
+    fn give_up(&mut self, why: &str, cause: String) {
         if let Some(wanted) = self.wanted.take() {
             agent_log!("capture gave up: {why}");
+            if self.net.is_main_view() {
+                self.net.send_message(&AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some(cause) }));
+            }
             (self.on_gave_up)(wanted.request_id);
         }
     }
@@ -512,8 +518,9 @@ impl CaptureSupervision {
     fn launch_current_candidate(&mut self) {
         let Some(wanted) = &self.wanted else { return };
         let Some(spec) = wanted.request.candidates.get(wanted.fallback.candidate()) else {
-            return self.give_up("no encoder candidate is left");
+            return self.give_up("no encoder candidate is left", "no encoder candidate".to_owned());
         };
+        let not_started = format!("{} did not start", spec.encoder_name);
         let run = self.next_run;
         self.next_run += 1;
         let spawned = match &wanted.request.program {
@@ -560,7 +567,7 @@ impl CaptureSupervision {
                 // 도우미 자신을 못 띄우는 것은 다시 해도 같고 인코더 탓도 아니다 — 재시도 · 다음 후보 없이 포기한다(세션은 captureFailed).
                 self.net.send_message(&AgentToNetMessage::CaptureExited { code: None });
                 self.phase = CapturePhase::Idle;
-                self.give_up(&problem);
+                self.give_up(&problem, not_started);
             }
         }
     }
@@ -576,7 +583,8 @@ enum CaptureRunEnd {
 
 /// 인코더 탓으로 센 끝 하나와 감독의 다음 걸음 — 로그 한 줄. 화면 코덱 자식이면 `[screen-codec] host` 꼬리표를 붙인다: 뷰어의 사건 줄과
 /// 같이 grep 해 "gsc 가 몇 번 죽었고 H.264 로 몇 번 내려갔나"를 센다(`then=next-candidate encoder=…` 가 내려간 것이다).
-fn capture_run_failure_line(encoder: &str, code: Option<i32>, ended: CaptureRunEnd, step: EncoderFallbackStep, failures_in_a_row: u32, next_encoder: Option<&str>) -> String {
+/// `failures` = (지금 후보의 연속 실패 수, 그 후보가 버틸 수 — `EncoderFallback::failures_allowed`).
+fn capture_run_failure_line(encoder: &str, code: Option<i32>, ended: CaptureRunEnd, step: EncoderFallbackStep, failures: (u32, u32), next_encoder: Option<&str>) -> String {
     let tag = if encoder == crate::native_capture::NativeCaptureEncoder::ScreenCodec.name() { "[screen-codec] host " } else { "" };
     let ended = match ended {
         CaptureRunEnd::Exited => "exited",
@@ -584,11 +592,35 @@ fn capture_run_failure_line(encoder: &str, code: Option<i32>, ended: CaptureRunE
     };
     let code = code.map_or_else(|| "none".to_owned(), |code| code.to_string());
     let then = match step {
-        EncoderFallbackStep::Retry { delay_ms } => format!("retry-same delay-ms={delay_ms} failures-in-a-row={failures_in_a_row}"),
+        EncoderFallbackStep::Retry { delay_ms } => format!("retry-same {}/{} in {delay_ms} ms", failures.0, failures.1),
         EncoderFallbackStep::NextCandidate { .. } => format!("next-candidate encoder={}", next_encoder.unwrap_or("-")),
         EncoderFallbackStep::EndSession => "end-session".to_owned(),
     };
     format!("{tag}capture-failed encoder={encoder} ended={ended} exit={code} then={then}")
+}
+
+/// 감독이 포기할 때 뷰어에 보이는 원인(`"gsc exit 101 (panic)"` 꼴). 상대 PC 가 보내는 진단 낱말이라 영어 고정이다 — 뷰어 문구가 그 둘레를 번역한다.
+fn capture_gave_up_cause(encoder: &str, code: Option<i32>, ended: CaptureRunEnd) -> String {
+    let Some(code) = code else {
+        return match ended {
+            CaptureRunEnd::FirstFrameTimeout => format!("{encoder} sent no first frame within {ENCODER_FIRST_FRAME_TIMEOUT_MS} ms"),
+            CaptureRunEnd::Exited => format!("{encoder} ended without an exit code"),
+        };
+    };
+    let meaning = match code {
+        CAPTURE_EXIT_OK => "ended by itself",
+        CAPTURE_EXIT_BAD_ARGS => "arguments refused",
+        CAPTURE_EXIT_NOT_IN_THIS_BUILD => "not in this build",
+        CAPTURE_EXIT_SOURCE_OPEN_FAILED => "screen source did not open",
+        CAPTURE_EXIT_SOURCE_ACCESS_DENIED => "screen access denied",
+        CAPTURE_EXIT_SOURCE_CHANGED => "screen changed",
+        CAPTURE_EXIT_ENCODER_OPEN_FAILED => "encoder did not open",
+        CAPTURE_EXIT_ENCODE_FAILED => "encoding failed",
+        // Rust 패닉의 종료 코드
+        101 => "panic",
+        _ => "unexpected exit",
+    };
+    format!("{encoder} exit {code} ({meaning})")
 }
 
 /// 캡쳐 자식 하나 — 이 도우미가 띄운 것이거나, 권한 입력 중계가 지금의 입력 데스크톱에 SYSTEM 으로 띄운 것(부록 D-7).
@@ -1021,14 +1053,53 @@ mod tests {
 
         let written = written_net_frames(&written);
         let messages = exited_frames(&written);
-        // 첫 후보는 프레임을 낸 적이 없어 한 번에 넘어가고, 마지막 후보는 연속 5회에서 끝난다
-        assert_eq!(messages.len(), 7, "{messages:?}");
+        // 첫 후보는 프레임을 낸 적이 없어 한 번에 넘어가고, 마지막 후보는 연속 5회에서 끝난다 — 끝내기 전에 원인을 알린다
+        assert_eq!(messages.len(), 8, "{messages:?}");
         assert!(matches!(messages[0], AgentToNetMessage::CaptureExited { code: Some(code) } if *code != 0), "{messages:?}");
         assert_eq!(
             messages[1],
             &AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("second".to_string()) })
         );
-        assert!(messages[2..].iter().all(|message| matches!(message, AgentToNetMessage::CaptureExited { code: Some(_) })), "{messages:?}");
+        assert!(messages[2..7].iter().all(|message| matches!(message, AgentToNetMessage::CaptureExited { code: Some(_) })), "{messages:?}");
+        assert!(matches!(messages[7], AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some(cause) }) if cause.starts_with("second exit ")), "{messages:?}");
+    }
+
+    /// H.264 없는 호스트(후보가 gsc 하나)에서 gsc 자식이 패닉(101)으로 되풀이해 끝난다 — 물러나며 다섯 번 띄운 뒤 원인을 알리고 포기한다.
+    /// 화면이 없어서 끝난 것(22 · 23)은 세지 않는다 — `a_capture_that_ends_because_its_screen_is_unavailable_keeps_its_encoder_and_waits`.
+    #[test]
+    fn a_lone_screen_codec_child_that_keeps_panicking_gives_up_after_five_runs_and_says_why() {
+        let (net, written) = memory_net_writer();
+        let (gave_up, wait_gave_up) = mpsc::channel();
+        let mut supervisor = supervisor_for_stand_ins(net, || false, None, move |request_id| gave_up.send(request_id).expect("the test is still waiting"));
+        let program = Some(std::env::current_exe().unwrap());
+        let request_id = supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("gsc", 101)] });
+        assert_eq!(wait_gave_up.recv_timeout(STAND_IN_WAIT_LIMIT), Ok(request_id));
+        supervisor.stop_and_wait();
+
+        let written = written_net_frames(&written);
+        let messages = exited_frames(&written);
+        let gave_up_notice = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some("gsc exit 101 (panic)".into()) });
+        assert_eq!(messages, [&exited_with(101), &exited_with(101), &exited_with(101), &exited_with(101), &exited_with(101), &gave_up_notice], "{messages:?}");
+    }
+
+    #[test]
+    fn the_cause_of_giving_up_names_the_encoder_and_what_its_exit_code_means() {
+        assert_eq!(capture_gave_up_cause("gsc", Some(101), CaptureRunEnd::Exited), "gsc exit 101 (panic)");
+        assert_eq!(capture_gave_up_cause("gsc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited), "gsc exit 24 (encoder did not open)");
+        assert_eq!(capture_gave_up_cause("mf-sw", Some(-1073741819), CaptureRunEnd::Exited), "mf-sw exit -1073741819 (unexpected exit)");
+        assert_eq!(capture_gave_up_cause("gsc", None, CaptureRunEnd::FirstFrameTimeout), format!("gsc sent no first frame within {ENCODER_FIRST_FRAME_TIMEOUT_MS} ms"));
+    }
+
+    /// 보조 화면의 포기는 그 창만 닫는다 — 세션 끝을 알리는 알림을 보내지 않는다.
+    #[test]
+    fn a_view_supervisor_gives_up_without_the_session_ending_notice() {
+        let (net, written) = memory_net_writer();
+        let (gave_up, wait_gave_up) = mpsc::channel();
+        let mut supervisor = CaptureSupervisor::spawn_view_thread(net.for_view(1), || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
+        let request_id = supervisor.start(CaptureRequest { program: None, candidates: vec![stand_in_exiting_with("gsc", 101)] });
+        assert_eq!(wait_gave_up.recv_timeout(STAND_IN_WAIT_LIMIT), Ok(request_id));
+        supervisor.stop_and_wait();
+        assert_eq!(written_net_frames(&written), [WrittenNetFrame::Message(AgentToNetMessage::ViewCaptureExited { view: 1, code: None })]);
     }
 
     #[test]
@@ -1048,15 +1119,15 @@ mod tests {
     #[test]
     fn a_failed_capture_run_is_one_line_and_only_screen_codec_runs_carry_the_screen_codec_tag() {
         assert_eq!(
-            capture_run_failure_line("gsc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited, EncoderFallbackStep::NextCandidate { candidate: 1 }, 0, Some("mf-hw")),
+            capture_run_failure_line("gsc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited, EncoderFallbackStep::NextCandidate { candidate: 1 }, (0, 2), Some("mf-hw")),
             format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit={CAPTURE_EXIT_ENCODER_OPEN_FAILED} then=next-candidate encoder=mf-hw")
         );
         assert_eq!(
-            capture_run_failure_line("gsc", None, CaptureRunEnd::FirstFrameTimeout, EncoderFallbackStep::Retry { delay_ms: 500 }, 2, None),
-            "[screen-codec] host capture-failed encoder=gsc ended=first-frame-timeout exit=none then=retry-same delay-ms=500 failures-in-a-row=2"
+            capture_run_failure_line("gsc", None, CaptureRunEnd::FirstFrameTimeout, EncoderFallbackStep::Retry { delay_ms: 500 }, (2, 5), None),
+            "[screen-codec] host capture-failed encoder=gsc ended=first-frame-timeout exit=none then=retry-same 2/5 in 500 ms"
         );
         assert_eq!(
-            capture_run_failure_line("mf-sw", Some(101), CaptureRunEnd::Exited, EncoderFallbackStep::EndSession, 5, None),
+            capture_run_failure_line("mf-sw", Some(101), CaptureRunEnd::Exited, EncoderFallbackStep::EndSession, (5, 5), None),
             "capture-failed encoder=mf-sw ended=exited exit=101 then=end-session"
         );
     }
@@ -1368,8 +1439,9 @@ mod tests {
             assert_eq!(wait_gave_up.recv_timeout(Duration::from_secs(5)), Ok(request_id), "{program:?}");
             std::thread::sleep(Duration::from_millis(300));
             supervisor.stop_and_wait();
-            // 뷰어에 알릴 것(옛 captureToolMissing · encoderFallback)은 없다 — 세션이 captureFailed 로 끝나며 그것이 사유다
-            assert_eq!(written_net_frames(&written), [WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None })], "{program:?}");
+            // 내려갈 후보도 다시 띄우기도 없다 — 끝내기 전에 원인만 알린다
+            let gave_up_notice = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some("first did not start".into()) });
+            assert_eq!(written_net_frames(&written), [WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None }), WrittenNetFrame::Message(gave_up_notice)], "{program:?}");
             assert!(wait_gave_up.try_recv().is_err(), "{program:?}: given up twice");
         }
     }

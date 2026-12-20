@@ -10,6 +10,7 @@ import type {
   RemoteViewerDisconnectReason,
   ViewerNetToGuiMessage,
 } from "./ipc";
+import type { RemoteScreenGiveUp } from "./screen-codec-client";
 
 /**
  * 끊긴 사유 — Rust 가 알려 준 것(`RemoteViewerDisconnectReason`)에 이 창이 스스로 끊은 사유를 더한 것.
@@ -19,8 +20,8 @@ export type RemoteViewerEndReason =
   | RemoteViewerDisconnectReason
   /** 이 PC 의 WebView 가 H.264 를 못 푼다 — `detail` 은 브라우저가 준 사유(영문). */
   | { kind: "decoderUnsupported"; detail: string }
-  /** 디코더 오류가 새 캡쳐 run 으로도 거듭 되풀이됐다. */
-  | { kind: "decoderFailed" }
+  /** 디코더 오류가 새 캡쳐 run 으로도 거듭 되풀이됐다. `screen` = 화면 코덱 사다리의 끝(요약 · 적재 실패) — H.264 실행의 실패면 없다. */
+  | { kind: "decoderFailed"; screen?: RemoteScreenGiveUp }
   /** 호스트가 PIN 을 요구한다(무인 접속) — 이 버전에는 PIN 입력이 없다. */
   | { kind: "pinUnsupported" }
   /** `remote_viewer_connect` 자체가 실패했다 — `message` 는 Rust 가 준 문구. */

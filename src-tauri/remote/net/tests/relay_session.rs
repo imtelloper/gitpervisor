@@ -1084,6 +1084,52 @@ async fn a_screen_codec_run_is_pulled_by_the_viewer_and_video_mode_falls_back_to
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
+/// 넘긴 초기화 장을 뷰어가 아직 그리지 않았으면 초기화 요청을 도우미에 넘기지 않는다(4K · 2Mbps 의 5초 재청구가 화면 전체 장을 더 쌓지 않게).
+/// 걸렀는지는 뒤따른 요청이 먼저 닿는 것으로 본다 — 제어 스트림은 순서대로 처리된다.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screen_reset_waits_until_the_reset_frame_on_its_way_is_drawn() {
+    use gpv_remote_core::wire::SCREEN_FRAMES_IN_FLIGHT_MAX;
+    use gpv_remote_net::host::HOST_SCREEN_RESET_MIN_INTERVAL_MS;
+    let mut paired = PairedHost::start("screen-reset-in-flight", false).await;
+    let (mut viewer, mut agent) = paired.screen_codec_session().await;
+    let (output, _, frames) = screen_codec_capture_output(320, 240, 2);
+    agent.send_capture_output(&output).await;
+    assert_eq!(viewer.video_run(2).await.1, frames);
+    let pulled = |drawn| Some(NetToAgentMessage::ScreenRequest { view: 0, drawn, up_to: 2 + SCREEN_FRAMES_IN_FLIGHT_MAX, viewer_ms: 1 });
+
+    // 실행의 첫 장(초기화 장)을 아직 그리지 않았다 — 걸러진다
+    viewer.send(GuiToViewerNetMessage::ScreenReset { view: 0, run_id: 1 }).await;
+    viewer.send(GuiToViewerNetMessage::ScreenRequest { view: 0, run_id: 1, drawn: 1, up_to: 1_000, viewer_ms: 1 }).await;
+    assert_eq!(agent.next().await, pulled(1));
+    // 그린 뒤의 것은 따른다
+    viewer.send(GuiToViewerNetMessage::ScreenReset { view: 0, run_id: 1 }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::ScreenReset { view: 0 }));
+    let followed_at = Instant::now();
+
+    // 도우미가 그 요청에 초기화 장(셋째 장)으로 답했다. 간격이 지난 뒤에도 뷰어가 그 장을 그리기 전의 재청구는 걸러진다
+    agent.send_capture_output(&flv_screen_frame_tag(true, 99, &[7; 40])).await;
+    loop {
+        match viewer.next().await {
+            ViewerOutput::Video { view: 0, keyframe, .. } => break assert!(keyframe),
+            ViewerOutput::Video { view, .. } => panic!("보조 화면 {view} 의 프레임이 왔다"),
+            ViewerOutput::Message(_) => {}
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(HOST_SCREEN_RESET_MIN_INTERVAL_MS + 100).saturating_sub(followed_at.elapsed())).await;
+    viewer.send(GuiToViewerNetMessage::ScreenReset { view: 0, run_id: 1 }).await;
+    viewer.send(GuiToViewerNetMessage::ScreenRequest { view: 0, run_id: 1, drawn: 2, up_to: 1_000, viewer_ms: 1 }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::ScreenRequest { view: 0, drawn: 2, up_to: 3 + SCREEN_FRAMES_IN_FLIGHT_MAX, viewer_ms: 1 }));
+    // 그 장에서 풀기가 실패해도 뷰어는 그 장을 그린 수에 넣은 뒤 다시 청한다 — 막히지 않는다
+    viewer.send(GuiToViewerNetMessage::ScreenRequest { view: 0, run_id: 1, drawn: 3, up_to: 1_000, viewer_ms: 1 }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::ScreenRequest { view: 0, drawn: 3, up_to: 3 + SCREEN_FRAMES_IN_FLIGHT_MAX, viewer_ms: 1 }));
+    viewer.send(GuiToViewerNetMessage::ScreenReset { view: 0, run_id: 1 }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::ScreenReset { view: 0 }));
+
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
+    assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
+}
+
 /// 화면 코덱을 청했는데 도우미가 H.264 로 내려갔다(gsc 캡쳐 자식이 안 뜬다) — 그 세션은 다시 띄울 때 gsc 를 청하지 않고, [동영상 모드]를
 /// 바꿔도 다시 띄우지 않는다.
 #[tokio::test(flavor = "multi_thread")]

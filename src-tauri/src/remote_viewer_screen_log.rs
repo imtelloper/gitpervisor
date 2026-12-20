@@ -38,6 +38,8 @@ pub enum RemoteScreenCodecFailureKind {
     NeedsReset,
     /// 스트림 머리로 디코더를 못 열었다.
     Open,
+    /// 넣은 장이 기한(5초) 안에 Worker 에서 안 나왔다.
+    Stall,
     /// WASM 을 받거나 올리지 못했다.
     Load,
     /// 풀던 중 WASM 이 멈췄다(trap · 메모리).
@@ -56,6 +58,7 @@ impl RemoteScreenCodecFailureKind {
             Self::Corrupt => "corrupt",
             Self::NeedsReset => "needs-reset",
             Self::Open => "open",
+            Self::Stall => "stall",
             Self::Load => "load",
             Self::Trap => "trap",
             Self::Script => "script",
@@ -64,13 +67,16 @@ impl RemoteScreenCodecFailureKind {
     }
 }
 
-/// `src/lib/screen-codec-client.ts` 의 `RemoteScreenFailurePlan`.
+/// `src/lib/screen-codec-client.ts` 의 `RemoteScreenRecoveryStep` — 복구 사다리의 단계(DOCS/remote-screen-codec-design.md §5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RemoteScreenFailureStep {
     Reset,
     ScalarWorker,
-    VideoMode,
+    FreshWorker,
+    NewRun,
+    GiveUp,
+    GiveUpLoad,
 }
 
 impl RemoteScreenFailureStep {
@@ -78,22 +84,23 @@ impl RemoteScreenFailureStep {
         match self {
             Self::Reset => "reset",
             Self::ScalarWorker => "scalar-worker",
-            Self::VideoMode => "video-mode",
+            Self::FreshWorker => "fresh-worker",
+            Self::NewRun => "new-run",
+            Self::GiveUp => "give-up",
+            Self::GiveUpLoad => "give-up-load",
         }
     }
 }
 
-/// 실패 3번째(`VideoMode`) 뒤에 창이 실제로 한 일.
+/// 사다리의 끝(`GiveUp` · `GiveUpLoad`) 뒤에 창이 실제로 한 일.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RemoteScreenGaveUpThen {
-    /// 주 창: 세션을 [동영상 모드](H.264)로 내렸다.
+    /// 주 창: 세션을 H.264 안전망으로 내렸다.
     H264,
-    /// 주 창: H.264 도 못 풀어 접속을 끝냈다.
+    /// 주 창: H.264 로도 못 받아 접속을 끝냈다.
     EndSession,
-    /// 보조 창: 그 창의 디코더만 처음(SIMD 판)부터 다시 띄웠다.
-    FreshWorker,
-    /// 보조 창: 회복 예산을 넘어 "실패" 단계로.
+    /// 보조 창: "실패" 단계로([다시 보기]를 기다린다).
     ViewFailed,
 }
 
@@ -102,7 +109,6 @@ impl RemoteScreenGaveUpThen {
         match self {
             Self::H264 => "h264",
             Self::EndSession => "end-session",
-            Self::FreshWorker => "fresh-worker",
             Self::ViewFailed => "view-failed",
         }
     }
@@ -112,13 +118,12 @@ impl RemoteScreenGaveUpThen {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RemoteViewerScreenEvent {
-    /// 새 사고 하나(같은 사고의 꼬리는 창이 이미 거른다). `count` = 이 접속에서 몇 번째, `simd` = 그때 돌던 WASM 판(열리기 전이면 None).
+    /// 새 사고 하나(같은 사고의 꼬리는 창이 이미 거른다 — Worker 멎음도 하나로 센다). `count` = 사다리의 횟수(깨끗한 60초로 비운다),
+    /// `simd` = 그때 돌던 WASM 판(열리기 전이면 None).
     DecodeFailed { failure: RemoteScreenCodecFailureKind, count: u32, step: RemoteScreenFailureStep, run_id: u32, seq: Option<u32>, simd: Option<bool>, detail: String },
-    /// 넣은 장이 기한 안에 안 나와 Worker 를 다시 띄우고 초기화 장을 청했다(실패 단계로는 세지 않는다).
-    WorkerStalled { count: u32, run_id: u32 },
-    /// 그림을 잃어(WebGL 컨텍스트 복구) 초기화 장을 청했다 — 디코더 탓이 아니다.
+    /// 그림을 잃어(WebGL 컨텍스트 복구) 초기화 장을 청했다 — 디코더 탓이 아니라 세지 않는다.
     PictureLost { run_id: u32 },
-    /// `count` = 이 접속의 실패 누계(`screenFailuresTotal`) — `DecodeFailed` 의 사다리 번호(동영상 모드를 다시 끄면 비운다)와 달라 줄에서는 `total=` 로 가른다.
+    /// `count` = 이 접속의 실패 누계(`screenFailuresTotal`, 멎음 제외) — `DecodeFailed` 의 사다리 횟수와 달라 줄에서는 `total=` 로 가른다.
     GaveUp { count: u32, then: RemoteScreenGaveUpThen },
 }
 
@@ -141,7 +146,6 @@ pub(crate) fn remote_viewer_screen_event_line(window: &str, session_id: u64, vie
             },
             sanitize_peer_text(detail, REMOTE_SCREEN_LOG_DETAIL_MAX_CHARS),
         ),
-        RemoteViewerScreenEvent::WorkerStalled { count, run_id } => format!("[screen-codec] viewer worker-stalled n={count} run={run_id} {at}"),
         RemoteViewerScreenEvent::PictureLost { run_id } => format!("[screen-codec] viewer picture-lost run={run_id} {at}"),
         RemoteViewerScreenEvent::GaveUp { count, then } => format!("[screen-codec] viewer gave-up total={count} then={} {at}", then.log_name()),
     }
@@ -232,10 +236,16 @@ mod tests {
         );
         let open = event(r#"{"kind":"decodeFailed","failure":"needsReset","count":1,"step":"reset","runId":1,"seq":null,"simd":null,"detail":"x"}"#);
         assert!(remote_viewer_screen_event_line("w", 1, RemoteViewerScreenView::Extra, &open).starts_with("[screen-codec] viewer decode-failed kind=needs-reset n=1 step=reset run=1 seq=- wasm=- view=extra "));
+        let stalled = event(r#"{"kind":"decodeFailed","failure":"stall","count":1,"step":"freshWorker","runId":9,"seq":null,"simd":false,"detail":"no frame"}"#);
         assert_eq!(
-            remote_viewer_screen_event_line("w", 1, RemoteViewerScreenView::Main, &event(r#"{"kind":"workerStalled","count":3,"runId":9}"#)),
-            "[screen-codec] viewer worker-stalled n=3 run=9 view=main session=1 window=w"
+            remote_viewer_screen_event_line("w", 1, RemoteViewerScreenView::Main, &stalled),
+            "[screen-codec] viewer decode-failed kind=stall n=1 step=fresh-worker run=9 seq=- wasm=scalar view=main session=1 window=w: no frame"
         );
+        for (step, name) in [("newRun", "new-run"), ("giveUp", "give-up"), ("giveUpLoad", "give-up-load")] {
+            let json = format!(r#"{{"kind":"decodeFailed","failure":"load","count":2,"step":"{step}","runId":1,"seq":null,"simd":null,"detail":"x"}}"#);
+            let line = remote_viewer_screen_event_line("w", 1, RemoteViewerScreenView::Main, &event(&json));
+            assert!(line.contains(&format!(" step={name} ")), "{line}");
+        }
         assert_eq!(
             remote_viewer_screen_event_line("w", 1, RemoteViewerScreenView::Main, &event(r#"{"kind":"pictureLost","runId":9}"#)),
             "[screen-codec] viewer picture-lost run=9 view=main session=1 window=w"
@@ -244,7 +254,7 @@ mod tests {
             remote_viewer_screen_event_line("w", 1, RemoteViewerScreenView::Main, &event(r#"{"kind":"gaveUp","count":3,"then":"h264"}"#)),
             "[screen-codec] viewer gave-up total=3 then=h264 view=main session=1 window=w"
         );
-        for (then, name) in [("endSession", "end-session"), ("freshWorker", "fresh-worker"), ("viewFailed", "view-failed")] {
+        for (then, name) in [("endSession", "end-session"), ("viewFailed", "view-failed")] {
             let line = remote_viewer_screen_event_line("w", 1, RemoteViewerScreenView::Extra, &event(&format!(r#"{{"kind":"gaveUp","count":3,"then":"{then}"}}"#)));
             assert!(line.contains(&format!(" then={name} ")), "{line}");
         }

@@ -4,6 +4,10 @@
 #   · 속도 탐침(speed_probe.rs)은 늘 돈다 — 코덱이 바뀌는 푸시가 드물고 몇 분이면 끝난다. 결과 JSON 의 `hash` 를 러너끼리 견준다
 #     (같은 장면 · 크기 · 눈금이면 아키텍처와 무관하게 같아야 한다). 판정은 같은 러너 안의 비율로 한다 — 러너는 공유 VM 이라 절대값이 흔들린다.
 #   · 코덱은 의존성이 0 이라 깔 것도 캐시할 것도 없다. `-p gpv-screen-codec` 은 작업공간의 다른 패키지를 빌드하지 않는다.
+#   · 네이티브 = WASM(tests/remote/check-screen-codec-native-wasm.mjs): 그 러너의 네이티브 인코더로 낸 고정 벡터 장을 뷰어 WASM(SIMD ·
+#     스칼라)으로 풀어 복원 화소 해시를 크레이트 표와 맞춘다 — 원격 화면에서 지금 H.264 안전망이 덮고 있는 "결정적으로 어긋나는 화면"을 여기서 잡는다.
+#     장을 내는 시험이 도우미 크레이트에 있어 그 크레이트를 빌드한다(네트워크 크레이트가 없어 몇 분이다).
+#   · 뷰어 쪽(복구 사다리 · 단위 시험 · 결함 주입이 릴리스 번들에 없는지)은 remote-viewer.yml 이 따로 돈다 — 뷰어만 바뀐 푸시에 세 러너를 돌리지 않게.
 name: screen-codec-arch
 
 on:
@@ -12,6 +16,12 @@ on:
     branches: [main]
     paths:
       - src-tauri/remote/screen-codec/**
+      - src-tauri/remote/agent/src/screen_codec_vector_export.rs
+      - scripts/build-screen-codec-wasm.mjs
+      # 네이티브 = WASM 검사와 그것이 import 하는 TS
+      - tests/remote/check-screen-codec-native-wasm.mjs
+      - src/lib/screen-codec-client.ts
+      - src/lib/remote-screen-fault.ts
       - .github/workflows/screen-codec-arch.yml
 
 permissions:
@@ -37,6 +47,14 @@ jobs:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          # 네이티브 = WASM 단계가 뷰어 디코더(WASM)를 굽는다
+          targets: wasm32-unknown-unknown
+
+      # node 24: 검사가 TS 원본을 그대로 import 한다(타입 벗기기 — 22.18 이상)
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
 
       - name: Runner info
         run: |
@@ -59,6 +77,11 @@ jobs:
       - name: Codec tests (release — wild-value SIMD checks run only here)
         run: |
           cargo test -p gpv-screen-codec --lib --locked --release
+
+      - name: Native = WASM (fixed vectors, SIMD and scalar builds)
+        if: ${{ !cancelled() }}
+        run: |
+          node ../tests/remote/check-screen-codec-native-wasm.mjs
 
       # 시험이 빨개도 잰다 — 탐침도 장마다 복호 결과를 인코더 복원과 견주므로 어긋남이 시간과 함께 남는다.
       # grep 이 한 줄도 못 찾으면 실패한다: 탐침이 아무것도 못 찍었는데 초록이면 안 된다.

@@ -1265,20 +1265,82 @@ console.log("설정 — 로그아웃 상태에서도 접속");
   );
 }
 
-// ── 보조 화면 창의 회복(review-views 결함 2) — 컴포넌트라 소스로 잰다 ─────
-console.log("보조 화면 창 — 회복 예산 · gsc 포기");
+// ── 보조 화면 창의 회복(review-views 결함 2) · 복구 사다리(U10 · U11) — 컴포넌트라 소스로 잰다 ─────
+console.log("보조 화면 창 — 회복 예산 · 사다리의 끝 · 스칼라 기억");
 {
   const viewWindow = readFileSync(join(ROOT, "src/components/remote/RemoteViewerViewWindow.tsx"), "utf8");
+  const mainSession = readFileSync(join(ROOT, "src/components/remote/RemoteViewerSession.tsx"), "utf8");
+  const videoDecoder = readFileSync(join(ROOT, "src/lib/remote-video-decoder.ts"), "utf8");
   const ledgerAt = viewWindow.indexOf("const recoveryAtMsRef = useRef<number[]>([]);");
   check("회복 예산 장부는 effect 밖 useRef 다(다시 붙어도 비워지지 않는다)", ledgerAt >= 0 && ledgerAt < viewWindow.indexOf("useEffect("));
+  // 사다리는 디코더 하나에 있다 — 주 창 · 보조 창 둘 다 그 디코더를 쓰니 단계를 정하는 함수도 하나다
+  check(
+    "U11 사다리의 단계는 디코더가 planRemoteScreenRecovery 로만 정한다(주 창 · 보조 창 공통)",
+    /const step = planRemoteScreenRecovery\(\{/.test(videoDecoder) &&
+      !/planRemoteScreen(Failure|Recovery)/.test(viewWindow) &&
+      !/planRemoteScreen(Failure|Recovery)/.test(mainSession),
+  );
   const gaveUpStart = viewWindow.indexOf("onScreenCodecGaveUp:");
   const gaveUp = gaveUpStart >= 0 ? viewWindow.slice(gaveUpStart, viewWindow.indexOf("onFatal:", gaveUpStart)) : "";
   check(
-    "gsc 3번째 실패는 다시 붙지 않고 같은 디코더로 회복한다",
-    // 앞의 로그 한 줄(sendRemoteViewerScreenEvent)은 회복 전에 와도 된다
-    /if \(recoveryAllowed\(\)\) \{(\s*sendRemoteViewerScreenEvent\([^;]*\);)?\s*decoder\.retryScreenCodec\(\);/.test(gaveUp) && !gaveUp.includes("setAttempt"),
+    "U11 보조 창의 사다리 끝은 그 창만 실패 단계(요약을 싣는다) — 세션을 H.264 로 내리지 않고, SIMD 부터 다시 띄우지도 않는다",
+    /setPhase\(\{ kind: "failed", error: [^}]*screen: giveUp \}\)/.test(gaveUp) &&
+      !gaveUp.includes("retryScreenCodec") &&
+      !gaveUp.includes("setAttempt") &&
+      !gaveUp.includes("h264"),
   );
   check("예산이 다하면 디코더를 멈춘 뒤 실패를 보인다(호스트에 장을 더 청하지 않는다)", /decoder\.stop\(\);\s*if \(live\) setPhase\(\{ kind: "failed"/.test(gaveUp));
+  // U10 스칼라 선택은 다시 접속 · 다시 붙기를 건너 남는다 — 접속 effect 밖의 ref 를 디코더에 넘기고, 디코더가 SIMD 를 버리면 그 ref 를 켠다
+  for (const [name, source] of [
+    ["주 창", mainSession],
+    ["보조 창", viewWindow],
+  ]) {
+    const refAt = source.indexOf("const screenScalarRef = useRef(false);");
+    check(
+      `U10 ${name}: 스칼라 선택은 접속 effect 밖 useRef 이고, 새 디코더마다 그 값으로 시작하며, onScreenScalarChosen 이 켠다`,
+      refAt >= 0 &&
+        refAt < source.indexOf("new RemoteVideoCanvasDecoder(") &&
+        /\{ screenScalar: screenScalarRef\.current(, screenLadder: screenLadderRef\.current)? \},?\s*\);/.test(source) &&
+        /onScreenScalarChosen: \(\) => \{\s*screenScalarRef\.current = true;\s*\}/.test(source),
+    );
+    check(
+      `${name}: "화면을 다시 받는 중…"은 디코더의 onScreenRecovering 으로 켜고 끄며 role="status" 로 읽힌다`,
+      /onScreenRecovering: \(recovering\) => \{\s*if \(live\) setScreenRecovering\(recovering\);/.test(source) &&
+        /role="status" aria-live="polite"[^>]*>\s*\{t\.screenRecovering\}/.test(source),
+    );
+  }
+  // 보조 창의 새 실행 단계는 다시 붙기(새 디코더)다 — 사다리의 횟수 · 새 실행 시각 · 누계가 디코더를 건너 살아야 끝에 닿는다
+  const ladderAt = viewWindow.indexOf("const screenLadderRef = useRef(new RemoteScreenLadderMemory());");
+  check(
+    "보조 창: 사다리 장부는 effect 밖 useRef 이고 새 디코더마다 넘기며, [다시 보기]만 처음부터로 돌린다",
+    ladderAt >= 0 &&
+      ladderAt < viewWindow.indexOf("useEffect(") &&
+      /screenLadder: screenLadderRef\.current \}/.test(viewWindow) &&
+      (viewWindow.match(/screenLadderRef\.current\.restart\(\)/g) ?? []).length === 1 &&
+      /data-gpv="remote-viewer-view-reopen"\s*onClick=\{\(\) => \{\s*screenLadderRef\.current\.restart\(\);/.test(viewWindow),
+  );
+  const newRunStart = viewWindow.indexOf("onNeedsNewRun:");
+  const newRun = newRunStart >= 0 ? viewWindow.slice(newRunStart, viewWindow.indexOf("onStats:", newRunStart)) : "";
+  check(
+    "보조 창: 회복 예산이 다하면 디코더를 멈춘 뒤 실패를 보인다(아무도 안 보는 화면을 계속 청하지 않는다)",
+    /decoder\.stop\(\);\s*if \(live\) setPhase\(\{ kind: "failed", error: why \}\)/.test(newRun),
+  );
+  // 호스트의 초기화 문은 그린 장 수(장 요청)가 초기화보다 먼저 닿는다고 본다 — 두 커맨드는 앱의 다른 스레드라 창이 순서를 잇는다
+  for (const [name, source] of [
+    ["주 창", mainSession],
+    ["보조 창", viewWindow],
+  ]) {
+    const resetStart = source.indexOf("onScreenReset:");
+    const reset = resetStart >= 0 ? source.slice(resetStart, source.indexOf("onScreenCodecEvent:", resetStart)) : "";
+    check(
+      `${name}: 초기화 요청은 앞서 보낸 장 요청이 끝난 뒤에 보낸다`,
+      /screenRequestSent = ipc\s*\.remoteViewerScreenRequest\(/.test(source) && /\.then\(\(\) => ipc\.remoteViewerScreenReset\(/.test(reset),
+    );
+  }
+  check(
+    "주 창: 사다리 끝 — H.264 를 못 받으면 요약을 실어 decoderFailed 로 끝낸다(그 밖은 H.264 안전망)",
+    /endSession\(\{ kind: "decoderFailed", screen: giveUp \}, true\);/.test(mainSession) && /setH264Fallback\(true\);/.test(mainSession),
+  );
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

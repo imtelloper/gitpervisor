@@ -705,11 +705,13 @@ impl HostVideoRelay {
         send_to_agent(agent, &NetToAgentMessage::ScreenRequest { view: self.view, drawn, up_to, viewer_ms }).await
     }
 
-    /// 뷰어의 `ScreenReset` — 간격 안이면 미루고, 간격이 찼으면 지금 넘긴다.
+    /// 뷰어의 `ScreenReset` — 넘긴 초기화 장이 아직 안 그려졌으면 거르고, 간격 안이면 미루고, 간격이 찼으면 지금 넘긴다. 뷰어의 [새로 고침]도
+    /// 같은 메시지라 같이 걸러진다 — 걸리는 때는 화면 전체를 새로 그릴 초기화 장이 이미 가는 중이다.
     async fn want_screen_reset(&mut self, agent: &mut AgentLinkWriter, run_id: u32) -> std::io::Result<()> {
         let current = self.is_current_screen_run(run_id);
-        if current {
-            self.screen_reset.want();
+        if current && !self.screen_reset.want(self.screen_request_forwarded.0) {
+            self.log_screen_reset(HostScreenResetOutcome::Skipped, run_id);
+            return Ok(());
         }
         if !self.send_due_screen_reset(agent).await? {
             self.log_screen_reset(if current { HostScreenResetOutcome::Deferred } else { HostScreenResetOutcome::Ignored }, run_id);
@@ -719,7 +721,7 @@ impl HostVideoRelay {
 
     /// true = 지금 도우미에 넘겼다.
     async fn send_due_screen_reset(&mut self, agent: &mut AgentLinkWriter) -> std::io::Result<bool> {
-        if !self.screen_reset.take_due(self.session_ms()) {
+        if !self.screen_reset.take_due(self.session_ms(), self.screen_request_forwarded.0) {
             return Ok(false);
         }
         send_to_agent(agent, &NetToAgentMessage::ScreenReset { view: self.view }).await?;
@@ -857,6 +859,9 @@ impl HostVideoRelay {
                     self.last_frame_ms = self.session_ms();
                     if self.run_is_screen {
                         self.screen_frames_forwarded = self.screen_frames_forwarded.saturating_add(1);
+                        if keyframe {
+                            self.screen_reset.reset_frame_forwarded(self.screen_frames_forwarded);
+                        }
                     }
                     let mut frame = Vec::with_capacity(len.len() + 5 + data.len());
                     frame.extend_from_slice(&len);

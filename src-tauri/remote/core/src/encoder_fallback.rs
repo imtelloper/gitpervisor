@@ -45,6 +45,15 @@ impl EncoderFallback {
         self.consecutive_failures
     }
 
+    /// 지금 후보가 이만큼 연속으로 실패하면 다음 후보로(마지막 후보면 세션 끝으로) 간다 — 로그의 "retry n/m" 의 m.
+    pub fn failures_allowed(&self) -> u32 {
+        if self.candidate + 1 >= self.candidate_count {
+            FAILURES_BEFORE_END_ON_LAST_CANDIDATE
+        } else {
+            FAILURES_BEFORE_NEXT_CANDIDATE
+        }
+    }
+
     pub fn on_first_frame(&mut self) {
         self.candidate_proven = true;
         self.consecutive_failures = 0;
@@ -100,8 +109,11 @@ mod tests {
     fn two_consecutive_failures_move_to_the_next_candidate() {
         let mut fallback = EncoderFallback::new(3);
         fallback.on_first_frame();
+        assert_eq!(fallback.failures_allowed(), 2);
         assert_eq!(fallback.on_capture_exited(), Retry { delay_ms: 200 });
         assert_eq!(fallback.on_capture_exited(), NextCandidate { candidate: 1 });
+        assert_eq!(fallback.on_capture_exited(), NextCandidate { candidate: 2 });
+        assert_eq!(fallback.failures_allowed(), 5, "the last candidate");
     }
 
     #[test]

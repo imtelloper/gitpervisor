@@ -85,8 +85,12 @@ fn injected_screen_codec_faults_take_the_supervisors_recovery_paths() {
     });
     let messages: Vec<&AgentToNetMessage> = outputs.iter().filter_map(|output| if let AgentOutput::Message(message) = output { Some(message) } else { None }).collect();
     assert_eq!(messages, [&AgentToNetMessage::CaptureExited { code: Some(101) }; 6], "{outputs:?}");
-    assert!(matches!(outputs.first(), Some(AgentOutput::Video(_))), "the gsc child sent no frame before it exited: {outputs:?}");
-    assert!(count_lines(&log, "[screen-codec] host capture-failed encoder=gsc ended=exited exit=101 then=retry-same delay-ms=200 failures-in-a-row=1") >= 6, "{log:#?}");
+    // 끝날 때마다 새 실행이 FLV 머리(새 스트림 머리 · 초기화 장)부터 다시 오고, 세션은 산다(끝 메시지가 없다)
+    let runs = outputs.split(|output| matches!(output, AgentOutput::Message(_))).take(6).collect::<Vec<_>>();
+    assert!(runs.iter().all(|run| matches!(run, [AgentOutput::Video(chunk)] if chunk.starts_with(b"FLV"))), "a run did not start again from the FLV header: {outputs:?}");
+    // H.264 후보가 뒤에 있으면 gsc 는 연속 2번, 마지막 후보면 5번까지 버틴다
+    let allowed = if FAKE_HOST_HAS_H264 { 2 } else { 5 };
+    assert!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit=101 then=retry-same 1/{allowed} in 200 ms")) >= 6, "{log:#?}");
     assert_eq!(count_lines(&log, "then=next-candidate"), 0, "{log:#?}");
 
     // 인코더를 못 연 gsc 자식: 장을 낸 적이 없어 곧바로 다음 후보로
@@ -96,10 +100,12 @@ fn injected_screen_codec_faults_take_the_supervisors_recovery_paths() {
         let next = fallback_encoder(&outputs);
         assert_eq!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit=24 then=next-candidate encoder={next}")), 1, "{log:#?}");
     } else {
-        // 다음 후보가 없다(H.264 없는 호스트) — 같은 gsc 를 물러나며 다시 띄우다 포기하고 세션을 끝낸다
+        // 다음 후보가 없다(H.264 없는 호스트) — 같은 gsc 를 물러나며 다시 띄우다 원인을 알리고 포기해 세션을 끝낸다
         let (outputs, log) = FaultedScreenCodecSession::run("gsc-open-fail", |message| matches!(message, AgentToNetMessage::SessionEnded { .. }));
         println!("  fault gsc-open-fail without a next candidate: {:?}", outputs.last());
         assert!(matches!(outputs.last(), Some(AgentOutput::Message(AgentToNetMessage::SessionEnded { .. }))), "{outputs:?}");
+        let gave_up = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some("gsc exit 24 (encoder did not open)".into()) });
+        assert!(outputs.iter().any(|output| matches!(output, AgentOutput::Message(message) if *message == gave_up)), "{outputs:?}");
         assert_eq!(count_lines(&log, "then=next-candidate"), 0, "{log:#?}");
         assert_eq!(count_lines(&log, "[screen-codec] host capture-failed encoder=gsc ended=exited exit=24 then=end-session"), 1, "{log:#?}");
     }

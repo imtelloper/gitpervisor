@@ -602,6 +602,7 @@ async function main() {
   }
 
   // ── 샤드별 앱 인스턴스 ──
+  const remoteFaultFile = (dataDir) => join(dataDir, "remote-capture-fault.txt");
   const inst = [];
   for (const i of INSTANCES) {
     const port = PORT_BASE + i;
@@ -622,6 +623,8 @@ async function main() {
         GPV_REMOTE_E2E: "1",
         // 가짜 모니터 둘 — 74 가 둘째 모니터를 보조 화면 창(모니터 고르기 [새 창])으로 연다. 도우미가 물려받는다.
         GPV_REMOTE_FAKE_DISPLAY_COUNT: "2",
+        // 화면 코덱 캡쳐 자식의 결함 주입(dev-tools 빌드의 도우미만 읽는다) — 자식이 뜰 때마다 이 파일을 읽는다. 74 가 실행마다 걸고 푼다.
+        GPV_REMOTE_FAULT: `file:${remoteFaultFile(dataDir)}`,
       },
       `app${i}`,
     );
@@ -656,7 +659,7 @@ async function main() {
   const results = await Promise.all(
     inst.map(async (s) => {
       // 스위트 74 가 디스크로 판정하는 것(가짜 도우미의 입력 기록 · host.pid)과 이 앱만의 로그(stdout — 파일 로그는 샤드·dev 앱이 같이 쓴다).
-      const own = { GPV_E2E_DATA_DIR: s.dataDir, GPV_E2E_APP_LOG: join(tmpdir(), `gpv-shard-app${s.i}.log`) };
+      const own = { GPV_E2E_DATA_DIR: s.dataDir, GPV_E2E_APP_LOG: join(tmpdir(), `gpv-shard-app${s.i}.log`), GPV_E2E_REMOTE_FAULT_FILE: remoteFaultFile(s.dataDir) };
       const r = await runCollect(
         process.execPath,
         [RUNNER],

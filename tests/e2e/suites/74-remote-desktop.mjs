@@ -23,6 +23,7 @@
 // 시나리오 순서에는 이유가 있다 — 호스트 net 의 정책이 메모리에 남는다:
 //   · 승인 거절 뒤 그 기기는 30초(연속 3회면 10분) 동안 요청하지 못한다 → 거절은 맨 뒤쪽에 한 번만.
 //   · 제어 세션이 끝난 뒤 10분은 권한을 올리는 변경(기기 추가 · 켜기)이 Busy 다 → 기기 추가는 맨 앞, 삭제(내리는 변경)는 뒤.
+//   · 화면 코덱 결함 주입(복구 사다리)은 보기 전용 접속 둘로 ① 뒤 · ② 앞에 둔다 — 제어를 먼저 허용하면 ②의 "처음 제어 허용은 10초" 판정이 사라진다.
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import http from "node:http";
@@ -741,6 +742,176 @@ export async function run({ cdp: main, report: r, fix, port }) {
     );
   }
 
+  // ── 화면 코덱 실패 사다리(결함 주입 — DOCS/remote-screen-codec-design.md §5.4 · §5.5) ──
+  // 호스트 주입은 shard.mjs 가 준 파일(GPV_REMOTE_FAULT=file:…)이다 — 캡쳐 자식이 뜰 때마다 읽으므로 실행마다 걸고 푼다. 뷰어 주입은 창의
+  // localStorage 이고 디코더를 만들 때(접속마다) 한 번 읽는다. 판정은 훅 없이: 앱 로그(도우미 · 감독 · 뷰어 사건 줄), canvas 화소 · data-codec.
+  const faultFile = process.env.GPV_E2E_REMOTE_FAULT_FILE ?? null;
+  const setHostFault = (value) => writeFileSync(faultFile, value);
+  const logCount = (re) => (appLog().match(re) || []).length;
+  const viewerFailures = () =>
+    [...appLog().matchAll(/\[screen-codec\] viewer decode-failed kind=(\S+) n=(\d+) step=(\S+) [^\n]*view=main /g)].map((m) => ({ kind: m[1], n: Number(m[2]), step: m[3] }));
+  const viewerGaveUps = () => [...appLog().matchAll(/\[screen-codec\] viewer gave-up total=(\d+) then=(\S+) view=main /g)].map((m) => ({ total: Number(m[1]), then: m[2] }));
+  const HOST_RESET_FOLLOWED = /\[screen-codec\] host reset-followed view=0 /g;
+  /** 호스트가 새 캡쳐 실행을 띄우게 한다(일시정지 → 다시 보기 — 디코더의 "새 실행" 단계와 같은 길). 새 자식이 화면 코덱을 연 줄이 나오면 그
+   *  자식은 주입 파일을 이미 읽었다(screen_codec_capture.rs 가 주입을 읽은 뒤에 그 줄을 찍는다) — 그때 풀어야 다음 자식에 새지 않는다. */
+  const freshCaptureRun = async () => {
+    const before = screenCodecRuns().length;
+    const sessionId = await viewerSessionId();
+    const paused = await callIn(viewer, "remote_viewer_pause", { sessionId });
+    const resumed = await callIn(viewer, "remote_viewer_resume", { sessionId });
+    return paused.ok && resumed.ok && (await poll(() => screenCodecRuns().length, (n) => n > before, 120, 50)) > before;
+  };
+  /** 끊김 화면에서 보기 전용 접속 하나를 다시 건다 — 제어를 허용하지 않으므로 뒤의 "처음 제어 허용은 10초" 판정은 그대로다. 승인 창이 닫힌
+   *  것까지 본다(남아 있으면 다음 접속의 승인 대기가 옛 창을 집는다). */
+  const reconnectViewOnly = async () => {
+    if (!(await click(viewer, '[data-gpv="remote-viewer-reconnect"]'))) return "[다시 접속]이 없다";
+    const pending = await poll(() => callIn(main, "remote_host_status"), (s) => s.ok && !!s.r.pendingApproval, 80, 250);
+    const request = pending.ok ? pending.r.pendingApproval : null;
+    if (!request) return "승인 요청이 오지 않았다";
+    const decided = await callIn(main, "remote_host_session_decide", { requestId: request.requestId, decision: "view", remember: false });
+    if (!decided.ok) return `승인 실패 ${decided.message}`;
+    if ((await poll(() => dom(main, '[data-gpv="remote-approval"]'), (v) => v === null, 40, 250)) !== null) return "승인 창이 닫히지 않았다";
+    if ((await poll(viewerState, (s) => s === "connected", 80, 250)) !== "connected") return `접속 상태 ${await viewerState()} · 끝 사유 ${await endReason()}`;
+    const pic = await waitForPicture();
+    return showsTestPattern(pic) ? null : pictureDetail(pic);
+  };
+  const disconnectViewer = async () => (await click(viewer, '[data-gpv="remote-viewer-disconnect"]')) && (await poll(endReason, (v) => v === "stopped", 40, 250)) === "stopped";
+  /** 사다리가 돈 뒤에도 화면이 산다 — 계속 움직이고 · gsc1 이고 · 접속이 그대로다. */
+  const screenIsBack = async () => {
+    const moving = await pictureKeepsMoving();
+    const codec = await poll(canvasCodec, (c) => c === "gsc1", 40, 250);
+    const state = await viewerState();
+    return { ok: moving.ok && codec === "gsc1" && state === "connected", detail: `${J(moving.hashes)} · data-codec=${J(codec)} · ${state}` };
+  };
+
+  /** 뷰어 주입 stall — Worker 가 300번째 장부터 답하지 않는다. 새 Worker 도 같은 주입을 받아 장 번호를 처음부터 세므로, 한 번 회복을 본 뒤
+   *  (다음 멎음 전 약 5초 안) 접속을 끊는다. */
+  const checkViewerStallRecovers = async () => {
+    const failuresBefore = viewerFailures().length;
+    await viewer.eval(`localStorage.setItem("gpv.remoteFault", "stall@300")`);
+    let why;
+    try {
+      why = await reconnectViewOnly();
+    } finally {
+      // 디코더는 [다시 접속]을 누를 때 이미 읽었다 — 같은 출처의 다른 창 · 다음 접속에 새지 않게 곧바로 뺀다
+      await viewer.eval(`localStorage.removeItem("gpv.remoteFault")`).catch(() => {});
+    }
+    if (!r.check("(뷰어 주입 stall@300) 보기 전용으로 다시 접속하면 화면이 나온다", why === null, why ?? "")) return;
+    const resetsBefore = logCount(HOST_RESET_FOLLOWED);
+    // 300장(60fps 로 5초) + 멎음 기한 5초
+    const stalled = await poll(() => viewerFailures().slice(failuresBefore), (l) => l.length >= 1, 100, 250);
+    const back = await screenIsBack();
+    const resets = await poll(() => logCount(HOST_RESET_FOLLOWED), (n) => n > resetsBefore, 20, 250);
+    r.check(
+      "뷰어 주입 stall: 장이 Worker 에서 안 나오면 5초 뒤 실패로 센다(kind=stall · 1번째 · 단계 fresh-worker) → 호스트가 초기화 장을 보내고(host reset-followed) 새 Worker 가 그려 화면이 돌아온다",
+      stalled[0]?.kind === "stall" && stalled[0].n === 1 && stalled[0].step === "fresh-worker" && resets > resetsBefore && back.ok,
+      `실패 줄 ${J(stalled)} · reset-followed ${resetsBefore}→${resets} · ${back.detail}`,
+    );
+    r.check("멎음 주입 접속을 끊는다", await disconnectViewer(), String(await endReason()));
+    // 새 Worker 도 300번째 장에서 다시 멎는다 — 끊기 전에 두 번째가 세지면 2번째 단계가 SIMD 를 버리고 이 탭이 그것을 기억해, 뒤의 호스트 사다리에
+    // scalar-worker 단계가 안 나온다. 그때는 원인이 여기라고 바로 보이게 한다
+    const stallSteps = viewerFailures().slice(failuresBefore).map((f) => f.step);
+    r.check("멎음 주입 접속은 끊기 전에 실패를 하나만 셌다(SIMD 를 버리지 않았다 — 뒤의 사다리가 scalar-worker 부터 잰다)", !stallSteps.includes("scalar-worker"), J(stallSteps));
+  };
+
+  /** 호스트 주입 셋을 보기 전용 접속 하나에서 — 장 하나 손상(초기화 장으로 회복) → 캡쳐 자식 죽음(새 실행으로 회복) → 매 장 손상(사다리 끝). */
+  const checkHostFaultLadder = async (sizedColumns) => {
+    const why = await reconnectViewOnly();
+    if (!r.check("(호스트 주입) 보기 전용으로 다시 접속하면 화면이 나온다", why === null, why ?? "")) return;
+
+    // ① 장 하나가 깨져 온다 — 뷰어의 진짜 WASM 디코더가 거절하고, 1번째 실패라 초기화 장으로 돌아온다
+    {
+      const failuresBefore = viewerFailures().length;
+      const corruptedBefore = logCount(/fault injection corrupted gsc frame 30\b/g);
+      const resetsBefore = logCount(HOST_RESET_FOLLOWED);
+      setHostFault("gsc-corrupt@30");
+      let started;
+      try {
+        started = await freshCaptureRun();
+      } finally {
+        setHostFault("");
+      }
+      const corrupted = await poll(() => logCount(/fault injection corrupted gsc frame 30\b/g), (n) => n > corruptedBefore, 40, 250);
+      const failed = await poll(() => viewerFailures().slice(failuresBefore), (l) => l.length >= 1, 40, 250);
+      const resets = await poll(() => logCount(HOST_RESET_FOLLOWED), (n) => n > resetsBefore, 20, 250);
+      const back = await screenIsBack();
+      const failures = viewerFailures().slice(failuresBefore);
+      r.check(
+        "호스트 주입 gsc-corrupt@30: 새 캡쳐 실행의 30번째 장이 깨져 오면 뷰어가 실패로 센다(1번째 · 단계 reset) → 호스트가 초기화 장을 보내고 화면이 돌아온다 — 더 세는 실패 없이",
+        started && corrupted > corruptedBefore && failures.length === 1 && /^(corrupt|checksum)$/.test(failures[0].kind) && failures[0].n === 1 && failures[0].step === "reset" &&
+          resets > resetsBefore && back.ok,
+        `새 실행=${started} · 도우미가 깬 장 ${corruptedBefore}→${corrupted} · 실패 줄 ${J(failed)} → ${J(failures)} · reset-followed ${resetsBefore}→${resets} · ${back.detail}`,
+      );
+    }
+
+    // ② 캡쳐 자식이 90번째 장 뒤 패닉 코드로 끝난다 — 감독이 같은 후보를 다시 띄우고(새 실행) 화면이 돌아온다
+    {
+      const exitRe = /fault injection ends the capture with exit code 101/g;
+      const retryRe = /\[screen-codec\] host capture-failed encoder=gsc ended=exited exit=101 then=retry-same 1\/\d+ in \d+ ms/g;
+      const exitsBefore = logCount(exitRe);
+      const retriesBefore = logCount(retryRe);
+      const runsBefore = screenCodecRuns().length;
+      const failuresBefore = viewerFailures().length;
+      setHostFault("gsc-exit@90:101");
+      let started;
+      try {
+        started = await freshCaptureRun();
+      } finally {
+        setHostFault("");
+      }
+      const exited = await poll(() => logCount(exitRe), (n) => n > exitsBefore, 40, 250);
+      const retried = await poll(() => logCount(retryRe), (n) => n > retriesBefore, 40, 250);
+      // 주입한 실행 하나 + 감독이 다시 띄운 실행 하나
+      const runs = await poll(() => screenCodecRuns().length, (n) => n >= runsBefore + 2, 40, 250);
+      const back = await screenIsBack();
+      r.check(
+        "호스트 주입 gsc-exit@90:101: 캡쳐 자식이 중간에 죽으면 감독이 판정 줄(exit=101 · retry-same 1/n)을 남기고 새 자식을 띄워 화면이 돌아온다(접속은 그대로)",
+        started && exited > exitsBefore && retried > retriesBefore && runs >= runsBefore + 2 && back.ok,
+        `새 실행=${started} · 죽음 ${exitsBefore}→${exited} · 판정 줄 ${retriesBefore}→${retried} · 실행 ${runsBefore}→${runs} · 뷰어 실패 줄 ${J(viewerFailures().slice(failuresBefore))} · ${back.detail}`,
+      );
+    }
+
+    // ③ 장마다 깨진다 — 사다리가 끝까지 간다: (①의 1번째에 이어) 스칼라 판 → 새 Worker → … → 새 캡쳐 실행 → 끝. 끝에서 이 PC 의 가짜 호스트
+    //    (Windows — mf-sw)는 H.264 를 내므로 H.264 안전망으로, H.264 가 없는 호스트는 접속을 끝내고 요약을 보인다.
+    {
+      const failuresBefore = viewerFailures().length;
+      const gaveUpsBefore = viewerGaveUps().length;
+      setHostFault("gsc-corrupt@every:1");
+      let started;
+      let gaveUp;
+      try {
+        started = await freshCaptureRun();
+        // 새 실행 단계의 자식도 깨진 장을 내야 끝에 닿는다 — 끝날 때까지 걸어 둔다
+        gaveUp = await poll(() => viewerGaveUps().slice(gaveUpsBefore), (l) => l.length >= 1, 160, 250);
+      } finally {
+        setHostFault("");
+      }
+      const steps = viewerFailures().slice(failuresBefore).map((f) => f.step);
+      const ladder = steps.includes("scalar-worker") && steps.includes("new-run") && steps.at(-1) === "give-up" && steps.indexOf("scalar-worker") < steps.indexOf("new-run");
+      if (FAKE_HOST_HAS_H264) {
+        const codec = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
+        const moving = await pictureKeepsMoving();
+        const select = await dom(viewer, PROFILE_SEL);
+        r.check(
+          "호스트 주입 gsc-corrupt@every:1: 사다리가 스칼라 판 → 새 Worker → 새 캡쳐 실행을 거쳐 끝에 닿고, 원격 PC 가 H.264 를 내므로 H.264 안전망으로 이어진다(gave-up then=h264 · data-codec=H.264 · [화면] 안전망 표시) — 접속은 그대로",
+          started && ladder && gaveUp[0]?.then === "h264" && codec === "H.264" && moving.ok && select?.data.h264Fallback === "true" && (await viewerState()) === "connected",
+          `새 실행=${started} · 단계 ${J(steps)} · ${J(gaveUp)} · data-codec=${J(codec)} · ${J(moving.hashes)} · 안전망=${select?.data.h264Fallback}`,
+        );
+        // 주입을 푼 뒤 단계를 고르면 화면 코덱을 처음부터 다시 쓴다
+        await checkScreenProfilePick("사다리 끝(H.264 안전망) 뒤 ", "textFirst", sizedColumns);
+        r.check("사다리 끝 접속을 끊는다", await disconnectViewer(), String(await endReason()));
+      } else {
+        const ended = await poll(endReason, (v) => v === "decoderFailed", 40, 250);
+        const text = (await dom(viewer, '[data-gpv="remote-viewer-end-reason"]'))?.text ?? "";
+        r.check(
+          "호스트 주입 gsc-corrupt@every:1(H.264 인코더가 없는 호스트): 사다리가 스칼라 판 → 새 Worker → 새 캡쳐 실행을 거쳐 끝에 닿아 접속을 끝내고(gave-up then=end-session · decoderFailed) 끝 화면에 요약을 보인다",
+          started && ladder && gaveUp[0]?.then === "end-session" && ended === "decoderFailed" && text.includes("되풀이해 실패") && text.includes("스칼라 판"),
+          `새 실행=${started} · 단계 ${J(steps)} · ${J(gaveUp)} · 끝 사유=${ended} · ${text.slice(0, 160)}`,
+        );
+      }
+    }
+  };
+
   let myViewerId = null;
   let hostAddress = null;
   let hostId = null;
@@ -931,6 +1102,32 @@ export async function run({ cdp: main, report: r, fix, port }) {
         typeof wasm === "string" && wasm.startsWith("refused"),
         String(wasm).slice(0, 180),
       );
+      // 결함 주입(remote-screen-fault.ts · Worker 의 주입 처리)은 DEV 분기 안이라 릴리스 번들에서 빠져야 한다 — 이 창이 실제로 받은 번들(진입 ·
+      // 미리 읽기 · 화면 코덱 Worker)을 훑는다. 낱말은 tests/remote/check-remote-fault-not-shipped.mjs 의 FAULT_MARKERS 와 같다.
+      const scan = await viewer.eval(`(async () => {
+        const queue = [], seen = new Set();
+        const add = (u) => { const url = new URL(u, location.href); if (url.origin === location.origin && !seen.has(url.href)) { seen.add(url.href); queue.push(url.href); } };
+        for (const s of document.scripts) if (s.src) add(s.src);
+        for (const l of document.querySelectorAll('link[rel="modulepreload"]')) add(l.href);
+        const found = { markers: [], decoder: false, worker: false }, files = [];
+        while (queue.length) {
+          const url = queue.shift();
+          const res = await fetch(url);
+          if (!res.ok) { files.push(url + " " + res.status); continue; }
+          const text = await res.text();
+          files.push(url.slice(location.origin.length));
+          for (const m of text.matchAll(/\\/assets\\/screen-codec\\.worker-[\\w-]+\\.js/g)) add(m[0]);
+          for (const marker of ["gpv.remoteFault", "fault injection", "loadSimd"]) if (text.includes(marker)) found.markers.push(marker + " @ " + url.slice(location.origin.length));
+          found.decoder ||= text.includes("no frame came out of the worker for");
+          found.worker ||= text.includes("gsc_decoder_open");
+        }
+        return { ...found, files };
+      })()`).catch((e) => ({ error: e.message }));
+      r.check(
+        "(prod) 뷰어 창이 받은 번들(진입 · 미리 읽기 · 화면 코덱 Worker)에 결함 주입의 키 · 문구가 없다 — 디코더와 Worker 코드는 실렸다(엉뚱한 파일을 훑지 않았다)",
+        !!scan && !scan.error && scan.markers.length === 0 && scan.decoder === true && scan.worker === true,
+        J(scan).slice(0, 400),
+      );
     }
     const path = await poll(() => dom(viewer, '[data-gpv="remote-viewer-path"]'), (v) => !!v?.data.path, 20, 250);
     r.check("툴바: 연결 경로(직접/중계)가 나온다", path?.data.path === "direct" || path?.data.path === "relayed", J(path?.data));
@@ -1120,6 +1317,11 @@ export async function run({ cdp: main, report: r, fix, port }) {
       book1?.sent > 100_000 && book1.finished > book1.sent * 0.8 && book1.finished <= book1.sent,
       J(book1),
     );
+
+    // ════ 화면 코덱 실패 사다리 — 보기 전용 접속 둘(뷰어 주입 · 호스트 주입). 제어 세션 ②의 "처음 제어 허용" 앞에 둔다 ════
+    await checkViewerStallRecovers();
+    if (faultFile) await checkHostFaultLadder(screenCodecRuns()[0]?.columns ?? 1);
+    else r.skip("호스트 결함 주입(장 손상 · 자식 죽음 · 사다리 끝)", "드라이버가 주입 파일(GPV_E2E_REMOTE_FAULT_FILE)을 주지 않았다 — tests/e2e/shard.mjs 로 돌려라");
 
     // ════ 접속 ② — [제어 허용](처음이라 10초) ════
     await watchApproval();
@@ -1414,10 +1616,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     r.check("거절된 접속은 세션이 아니다(가짜 도우미의 기록에 세션이 늘지 않았다)", fakeSessions().length === sessionsBefore + 1, `세션 ${fakeSessions().length}개`);
     const audit = await callIn(main, "remote_host_audit_tail", { limit: 50 });
     const kinds = audit.ok ? audit.r.map((e) => e.kind) : [];
+    // 보기 전용은 첫 접속 ①과 결함 주입 접속 둘이다 — 주입 접속을 건너뛴 회차(드라이버가 주입 파일을 안 줌)는 하나 적다
+    const viewSessions = faultFile ? 3 : 2;
     r.check(
-      "호스트 접속 기록: 기기 추가 · 세션 시작 3 · 세션 종료 3(보기 1 · 제어 2)이 남았다",
-      kinds.filter((k) => k === "sessionStarted").length === 3 && kinds.filter((k) => k === "sessionEnded").length === 3 && kinds.includes("peerAdded") &&
-        audit.r.filter((e) => e.kind === "sessionStarted").map((e) => e.permission).sort().join() === "control,control,view",
+      `호스트 접속 기록: 기기 추가 · 세션 시작 ${viewSessions + 2} · 세션 종료 ${viewSessions + 2}(보기 ${viewSessions} · 제어 2)이 남았다`,
+      kinds.filter((k) => k === "sessionStarted").length === viewSessions + 2 && kinds.filter((k) => k === "sessionEnded").length === viewSessions + 2 && kinds.includes("peerAdded") &&
+        audit.r.filter((e) => e.kind === "sessionStarted").map((e) => e.permission).sort().join() === ["control", "control", ...Array(viewSessions).fill("view")].join(),
       J(kinds),
     );
     r.skip("승인 거절이 호스트 접속 기록에 한 줄", "접속 기록(RemoteAuditEvent)에 거절 종류가 아직 없다 — 설계 §5.7 의 항목 목록에도 빠져 있다(§12.3 ③ 표와 어긋남)");

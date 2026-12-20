@@ -12,6 +12,9 @@
 //! | `gsc-spawn-fail` | 감독이 gsc 자식을 없는 경로로 띄운다(띄우기 실패) |
 //! | `gsc-hang@N` | N번째 장을 낸 뒤 잠든다(교착 — 지금 감독은 첫 장 뒤의 멎음을 못 잡는다) |
 //!
+//! 값을 `file:<경로>` 로 주면 자식이 뜰 때마다 그 파일의 내용을 위 값으로 읽는다(없거나 비었으면 주입 없음) — e2e 74 가 앱을 다시 띄우지
+//! 않고 캡쳐 실행마다 주입을 걸고 푼다. 환경은 앱을 띄울 때 정해져 세션 중에 못 바꾼다.
+//!
 //! 인코더 참조를 어긋나게 하는 주입(올바른 비트열인데 복원이 어긋남)은 코덱 크레이트 안을 고쳐야 해서 아직 없다.
 
 use std::path::{Path, PathBuf};
@@ -49,7 +52,14 @@ pub(crate) fn parse_capture_fault(text: &str) -> Result<CaptureFault, String> {
 
 /// 환경 변수가 없으면 None. 잘못 쓴 값은 한 줄 남기고 무시한다 — 주입이 걸렸다고 믿고 잰 숫자가 헛것이 되지 않게 걸린 값도 한 줄 남긴다.
 pub(crate) fn capture_fault_from_env() -> Option<CaptureFault> {
-    let text = std::env::var(CAPTURE_FAULT_ENV).ok()?;
+    let value = std::env::var(CAPTURE_FAULT_ENV).ok()?;
+    let text = match capture_fault_text(&value) {
+        Ok(text) => text?,
+        Err(problem) => {
+            agent_log!("capture: {CAPTURE_FAULT_ENV} ignored: {problem}");
+            return None;
+        }
+    };
     match parse_capture_fault(&text) {
         Ok(fault) => {
             agent_log!("capture: fault injection armed: {fault:?}");
@@ -59,6 +69,19 @@ pub(crate) fn capture_fault_from_env() -> Option<CaptureFault> {
             agent_log!("capture: {CAPTURE_FAULT_ENV} ignored: {problem}");
             None
         }
+    }
+}
+
+/// 환경 변수 값 → 주입 값. `file:<경로>` 는 그 파일을 읽는다 — 파일이 없거나 비었으면 None(시험이 주입을 푼 상태)이다.
+fn capture_fault_text(value: &str) -> Result<Option<String>, String> {
+    let Some(path) = value.strip_prefix("file:") else {
+        return Ok(Some(value.to_string()));
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Ok(None),
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{path}: {error}")),
     }
 }
 
@@ -151,6 +174,20 @@ mod tests {
         for bad in ["", "gsc-corrupt@0", "gsc-corrupt@every:0", "gsc-exit@2", "gsc-exit@2:x", "gsc-hang", "corrupt@1", "gsc-open-fail@1"] {
             assert!(parse_capture_fault(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_file_value_is_read_each_time_and_an_empty_or_missing_file_means_no_fault() {
+        let path = std::env::temp_dir().join(format!("gpv-remote-fault-test-{}.txt", std::process::id()));
+        let value = format!("file:{}", path.display());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(capture_fault_text(&value), Ok(None), "missing file");
+        std::fs::write(&path, "gsc-corrupt@30\n").unwrap();
+        assert_eq!(capture_fault_text(&value).unwrap().as_deref().map(parse_capture_fault), Some(Ok(CaptureFault::Corrupt { at: 30, every: None })));
+        std::fs::write(&path, " \n").unwrap();
+        assert_eq!(capture_fault_text(&value), Ok(None), "emptied file");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(capture_fault_text("gsc-open-fail"), Ok(Some("gsc-open-fail".to_string())));
     }
 
     #[test]

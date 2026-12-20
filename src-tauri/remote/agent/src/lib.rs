@@ -381,6 +381,11 @@ impl NetFrameWriter {
         Self { output: Arc::clone(&self.output), view }
     }
 
+    /// 주 화면의 것이다 — 보조 화면의 캡쳐 포기는 그 창만 닫으므로(`ViewEnded`) 세션 끝을 알리는 알림을 보내지 않는다.
+    pub(crate) fn is_main_view(&self) -> bool {
+        self.view == 0
+    }
+
     fn write_frame(&self, frame: Result<Vec<u8>, LocalFrameError>) -> io::Result<()> {
         let frame = frame.map_err(io::Error::other)?;
         let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
@@ -1016,8 +1021,12 @@ mod tests {
                     displays: vec![gpv_remote_core::wire::RemoteDisplay { id: 0, width: 1280, height: 720, primary: true, modes: desktop_backend::FAKE_DISPLAY_MODES.to_vec() }],
                     capture_display_id: None,
                 }),
-                // 띄울 실행 파일(도우미 자신)을 주지 않았다 — 캡쳐 감독이 포기한다(이 시험의 포기 통보는 버린다), 알림은 없다
+                // 띄울 실행 파일(도우미 자신)을 주지 않았다 — 캡쳐 감독이 원인을 알리고 포기한다(이 시험의 포기 통보는 버린다)
                 WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None }),
+                WrittenNetFrame::Message(AgentToNetMessage::Notice(RemoteHostNotice {
+                    kind: RemoteHostNoticeKind::CaptureGaveUp,
+                    detail: Some(format!("{} did not start", if cfg!(windows) { "h264_mf_sw" } else { "gsc" })),
+                })),
                 WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ViewerLeft }),
             ]
         );

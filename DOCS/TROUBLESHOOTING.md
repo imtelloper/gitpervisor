@@ -1080,10 +1080,34 @@ gsc1 캡쳐를 못 띄웠을 때만 쓴다. H.264 가 필요하면 호스트는 
   v0.28 뷰어에는 "원격 PC가 접속을 거절했습니다(이 버전이 모르는 사유)"로 보인다. 뷰어 PC 의 앱을 업데이트한다.
 - **v0.29 뷰어로 Linux 호스트의 모니터를 [새 창]으로 열면 창이 곧바로 닫힌다**: v0.29 뷰어는 보조 화면을 H.264 로만 받는데 Linux
   호스트에는 H.264 인코더가 없다(주 화면은 자체 화면 코덱으로 보인다). 뷰어 PC 의 앱을 업데이트한다.
-- **H.264 인코더가 없는 호스트에서 "원격 화면을 푸는 중 오류가 되풀이돼 접속을 끊었습니다"**: 뷰어의 자체 화면 코덱 디코더가 거듭
-  실패하면 평소에는 H.264 안전망으로 내려가는데, 그 호스트에는 내려갈 곳이 없어 세션을 끝낸다. 뷰어 PC 로그의 `[screen-codec] viewer`
-  줄부터 본다.
+- **H.264 인코더가 없는 호스트에서 "원격 화면을 푸는 데 되풀이해 실패해 접속을 끊었습니다 — … (확인값 불일치 n번 · …)"**: 뷰어의 자체 화면 코덱
+  복구 사다리가 끝에 닿으면 평소에는 H.264 안전망으로 내려가는데, 그 호스트에는 내려갈 곳이 없어 세션을 끝낸다. §23 을 본다.
 - **Windows N · KN 판 호스트**: 그 판에는 Media Foundation 이 없어 H.264 인코더가 하나도 없다. 이 판의 뷰어는 자체 화면 코덱으로 받아
   평소 화면 · 잠금 화면 · UAC 창 · 로그온 화면이 다 보인다. 옛 판 뷰어로 봐야 하면 호스트 PC 에 **Media Feature Pack** 을 깐다
   (설정 › 앱 › 선택적 기능 › 기능 추가 › "미디어 기능 팩", 재부팅).
 - 어느 인코더가 골라졌는지는 호스트 PC 로그(`Gitpervisor.log`)의 `capture child spawned encoder=…` 줄로 본다.
+
+## 23. 원격: 화면이 되풀이해 끊긴다 · "화면을 다시 받는 중…"이 오래 뜬다
+
+자체 화면 코덱(gsc1)이 장을 못 풀면 뷰어는 사다리를 탄다: 초기화 장 → 스칼라 판 Worker → 새 Worker → 새 캡쳐 실행 → 끝(설계
+`DOCS/remote-screen-codec-design.md` §5.4). 횟수는 마지막 실패 뒤 60초 동안 실패 없이 그리면 비워진다. 끝에서 원격 PC 가 H.264 를 내면
+툴바 [화면]에 "H.264 로 받는 중"이 보이고(흐려진다 — [화면] 단계를 다시 고르면 자체 화면 코덱으로 돌아온다), 아니면 접속이 끝나고 끝 화면에 요약이 나온다.
+
+**볼 로그**(뷰어 PC 와 원격 PC 의 `Gitpervisor.log` — 시각은 UTC):
+
+- 뷰어 PC `[screen-codec] viewer decode-failed kind=<종류> n=<몇 번째> step=<단계> run=… seq=… wasm=<simd|scalar> view=<main|extra> …: <사유>` —
+  실패 하나에 한 줄(창마다 1분에 20줄까지). `kind` 가 `checksum` · `corrupt` · `sequence` 면 장이 깨져 왔거나 순서가 어긋났고, `stall` 이면 디코더가
+  5초 넘게 답이 없었고, `load` 면 이 창이 화면 코덱(WebAssembly)을 못 올렸다(다시 설치). 끝에 닿으면 `gave-up total=<누계> then=<h264|end-session|view-failed>`.
+- 뷰어 PC 10초 통계 줄 `video stats … codec gsc1 simd|scalar, screen codec failures N worker stalls M` — 실패가 나기 전후의 해상도 · 밀림.
+- 원격 PC `[screen-codec] host reset-followed|deferred|skipped|ignored view=V run=R after-frames=F` — 뷰어의 초기화 요청을 따랐는지(실행마다 처음 6줄).
+  `skipped` 는 정상이다: 앞서 보낸 초기화 장이 아직 그려지지 않아 그 장이 요청을 채운다.
+- 원격 PC `[screen-codec] host capture-failed encoder=gsc ended=… exit=<코드> then=<retry-same n/m in … ms|next-candidate|end-session>` — 캡쳐 자식이
+  죽어 다시 띄웠다. 마지막 후보가 연속 5번 실패하면 뷰어에 "원격 PC 에서 화면 인코더가 되풀이해 멈춰 접속을 끝냅니다(<원인>)"가 뜨고 접속이 끝난다.
+
+**"화면을 다시 받는 중…"이 오래 뜬다**: 실패 뒤 초기화 장(화면 전체)을 1초 넘게 기다리는 중이다. 느린 회선 · 큰 화면이면 정상이다 — 4K 사진
+화면의 초기화 장은 2Mbps 에서 약 10초 걸린다. 원격 PC 로그에 `reset-followed` 가 있는데 뷰어의 그 시각 `video stats` 의 kbps 가 낮으면 회선이 좁은
+것이다: [화면] 단계를 "느린 회선"으로 고른다. `reset-followed` · `skipped` 가 하나도 없으면 요청이 원격 PC 에 닿지 않은 것이다 — 그 시각의
+`[remote-conn]` 줄(경로 · 끊김)을 본다.
+
+**되풀이해 끊긴다**: 같은 화면에서 늘 `kind=checksum` 이 나면 인코더와 뷰어 디코더가 그 화면에서 어긋나는 결함이다 — 두 PC 의 로그와 그 화면을
+설명해 보고한다. 개발 빌드에서는 결함 주입(설계 §5.5)으로 같은 길을 일부러 탈 수 있다.

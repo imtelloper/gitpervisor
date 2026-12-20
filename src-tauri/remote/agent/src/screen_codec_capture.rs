@@ -598,6 +598,29 @@ mod tests {
         NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 60, max_kbps: 8_000, source_fd: None, no_cursor: false, threads: None, columns: None }
     }
 
+    /// 가장 나쁜 그림(4K 무작위 잡음)도 가장 거친 눈금에서는 장 상한 안이다 — 넘으면 자식이 `ENCODE_FAILED` 로 끝나고, 같은 화면이면
+    /// 다시 띄워도 또 넘쳐 세션이 `captureFailed` 로 끝난다(H.264 안전망 없이는 그 화면을 보낼 길이 없다).
+    #[test]
+    fn a_4k_noise_picture_fits_the_frame_limit_at_the_coarsest_quality() {
+        let (width, height) = (3840u32, 2160u32);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..width * height)
+            .flat_map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let [b, g, r, ..] = state.to_le_bytes();
+                [b, g, r, 0xff]
+            })
+            .collect();
+        let mut encoder = ScreenEncoder::new(width, height, 8).unwrap();
+        encoder.set_quality(SCREEN_QUALITY_COARSEST);
+        let mut out = Vec::new();
+        assert_eq!(encoder.encode_bgra_rows(&noise, height, &mut out).unwrap(), EncodedScreenFrame::Reset);
+        println!("4K noise at quality {SCREEN_QUALITY_COARSEST}: {} bytes (limit {VIDEO_FRAME_MAX_BYTES})", out.len());
+        assert!(out.len() <= VIDEO_FRAME_MAX_BYTES, "4K noise at quality {SCREEN_QUALITY_COARSEST} is {} bytes, over the {VIDEO_FRAME_MAX_BYTES} byte limit", out.len());
+    }
+
     /// [화면] 단계의 기둥 수(`--columns`)로 연다 — 스트림 머리 9번째 바이트가 기둥 수다. 단계가 늘린 기둥이 그 폭에 안 들어가면 크기로 고른
     /// 수로 열어 화면은 이어진다.
     #[test]

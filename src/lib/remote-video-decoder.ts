@@ -20,14 +20,18 @@ import type {
 import { isMac, isWindows } from "./platform.ts";
 import { corruptRemoteScreenFrame, readRemoteScreenFault, remoteScreenFaultFrameAction, remoteScreenWorkerFault, type RemoteScreenFault } from "./remote-screen-fault.ts";
 import {
-  planRemoteScreenFailure,
+  planRemoteScreenRecovery,
   REMOTE_SCREEN_CODEC_NAME,
   remoteScreenDecodeFailureKind,
+  remoteScreenRecoveryKind,
   type RemoteScreenCodecFailureKind,
   type RemoteScreenCodecLogEvent,
   RemoteScreenCodecWorkers,
   type RemoteScreenCodecWorkerEvent,
+  RemoteScreenFailureStreak,
+  type RemoteScreenFailureSummary,
   RemoteScreenFirstScreenGather,
+  type RemoteScreenGiveUp,
   type RemoteScreenRectUpload,
   RemoteScreenRttFloor,
   RemoteScreenRunLedger,
@@ -59,10 +63,12 @@ export const REMOTE_VIDEO_RECOVERY_MAX = 5;
 /** 접속 전에 "이 WebView 가 H.264 를 푸는가"만 묻는 데 쓴다(High 4.0). 실제 설정은 스트림의 avcC 로 한다. */
 const REMOTE_VIDEO_PROBE_CODEC = "avc1.640028";
 /**
- * gsc 는 화면이 안 바뀌면 장이 안 오는 것이 정상이다 — 멎음은 "Worker 에 넣은 장이 이만큼 안 나온다"로만 본다. 그러면 Worker 를 새로
- * 띄우고 초기화 장을 청한다(실패로 세지 않는다). [가정 — 실측 없음]
+ * gsc 는 화면이 안 바뀌면 장이 안 오는 것이 정상이다 — 멎음은 "Worker 에 넣은 장이 이만큼 안 나온다"로만 본다. 멎음도 실패로 센다 — 안
+ * 세면 같은 장에서 늘 멎는 세션이 5초마다 Worker 를 갈며 끝없이 돈다. [가정 — 실측 없음]
  */
 export const REMOTE_SCREEN_WORKER_STALL_MS = 5_000;
+/** 초기화 장을 이만큼 넘게 기다리면 창 위에 "화면을 다시 받는 중…" — 4K · 2Mbps 의 초기화 장 하나는 10초라 멎은 것으로 보이지 않게. */
+export const REMOTE_SCREEN_RECOVERING_NOTICE_MS = 1_000;
 
 /** 통계 줄에 보이는 지금 그리는 코덱. */
 export type RemoteVideoCodecName = "H.264" | "gsc1";
@@ -439,8 +445,12 @@ export interface RemoteVideoCanvasDecoderHooks {
   onScreenRequest(runId: number, drawn: number, upTo: number, viewerMs: number): void;
   /** gsc 실행: 그림을 잃었다(디코드 실패 · Worker 교체 · WebGL 컨텍스트) — 초기화 장을 청한다. */
   onScreenReset(runId: number): void;
-  /** gsc 를 이 세션에서 더 못 쓴다(실패 3번째) — 동영상 모드(H.264)로 내려가야 한다. */
-  onScreenCodecGaveUp(why: string): void;
+  /** gsc 사다리의 끝 — 이 디코더로는 더 못 푼다(planRemoteScreenRecovery 의 giveUp · giveUpLoad). 주 창은 H.264 안전망 · 접속 끝, 보조 창은 실패 단계. */
+  onScreenCodecGaveUp(giveUp: RemoteScreenGiveUp): void;
+  /** SIMD 판을 버렸다 — 부른 쪽이 탭에 기억해 다음 디코더(다시 접속 · 다시 붙기)도 스칼라로 시작하게 한다. */
+  onScreenScalarChosen(): void;
+  /** gsc 실행: 실패 · 그림 잃음 뒤 초기화 장을 1초 넘게 기다린다(true) · 그림이 돌아왔다(false). 바뀔 때만 불린다. */
+  onScreenRecovering(recovering: boolean): void;
   /** gsc 사건(실패 · 멎음 · 그림 잃음) — 앱 로그 한 줄로 보낸다. 장마다가 아니라 사건 때만 불린다. */
   onScreenCodecEvent(event: RemoteScreenCodecLogEvent): void;
 }
@@ -837,6 +847,30 @@ interface RemoteScreenRun {
   firstScreen: RemoteScreenFirstScreenGather<RemoteScreenHeldPaint>;
 }
 
+/**
+ * 사다리(planRemoteScreenRecovery)의 재료와 끝 요약의 누계 — 디코더를 건너 살 수 있게 따로 둔다. 주 창은 접속 하나에 디코더 하나라 디코더가
+ * 만든 것으로 충분하다. 보조 창은 새 실행마다 다시 붙어 디코더를 새로 만든다 — 창이 이것을 쥐고 넘기지 않으면 횟수가 매번 0 으로 돌아가
+ * 사다리의 끝에 닿지 않고, 같은 실패에 캡쳐 자식을 끝없이 새로 띄운다.
+ */
+export class RemoteScreenLadderMemory {
+  streak = new RemoteScreenFailureStreak();
+  /** Worker 회복 예산(planRemoteVideoRecovery)의 장부. */
+  recoveryAtMs: number[] = [];
+  /** 사다리가 새 실행을 청한 시각. */
+  newRunAtMs: number | null = null;
+  failuresTotal = 0;
+  stalls = 0;
+  checksumFailures = 0;
+  sequenceFailures = 0;
+
+  /** 사용자가 다시 골랐다(안전망에서 [화면] · 보조 창 [다시 보기]) — 사다리를 처음부터. 누계는 남긴다(로그 · 통계는 접속 하나 동안 센다). */
+  restart(): void {
+    this.streak = new RemoteScreenFailureStreak();
+    this.recoveryAtMs = [];
+    this.newRunAtMs = null;
+  }
+}
+
 /** 접속 한 번에 하나 만든다. `stop()` 뒤에는 훅을 부르지 않는다. */
 export class RemoteVideoCanvasDecoder {
   private readonly painter: RemoteVideoFramePainter | null;
@@ -865,16 +899,18 @@ export class RemoteVideoCanvasDecoder {
   private screenRun: RemoteScreenRun | null = null;
   /** 첫 화면 모으기의 기한 타이머 — 실행이 바뀌거나 멈추면 지운다. */
   private screenFirstScreenTimer: number | null = null;
-  /** 실행이 바뀌어도 이어 쓴다(WASM 을 다시 올리지 않게). 동영상 모드로 내려가면 null 인 채로 남는다. */
+  /** 실행이 바뀌어도 이어 쓴다(WASM 을 다시 올리지 않게). 사다리가 Worker 를 버렸으면(새 실행을 기다림 · 끝) null 인 채로 남는다. */
   private screenWorker: RemoteScreenCodecWorkers | null = null;
-  /** 이 접속에서 센 gsc 실패와 SIMD 를 버렸는가(planRemoteScreenFailure). */
-  private screenFailures = 0;
-  private screenScalar = false;
-  /** 로그 · 통계용 누계 — retryScreenCodec 이 비우지 않는다(접속 하나 동안 센다). screenSimd = 마지막으로 연 WASM 판. */
-  private screenFailuresTotal = 0;
-  private screenStalls = 0;
+  /** 사다리의 재료 · 누계(RemoteScreenLadderMemory)와 SIMD 를 버렸는가. screenSimd = 마지막으로 연 WASM 판. */
+  private readonly screenLadder: RemoteScreenLadderMemory;
+  private screenScalar: boolean;
   private screenSimd: boolean | null = null;
-  private screenGaveUp = false;
+  /** 사다리의 끝에 닿았다 — 그 뒤로 오는 gsc 장은 버린다(retryScreenCodec 이 비운다). */
+  private screenGaveUp: RemoteScreenGiveUp | null = null;
+  /** 초기화 장을 기다리기 시작한 시각(실패 · 그림 잃음) — 그렸으면 null. */
+  private screenRecoveringSinceMs: number | null = null;
+  private screenRecoveringShown = false;
+  private readonly now: () => number;
   /** 개발 빌드의 결함 주입(remote-screen-fault.ts) — 릴리스에서는 Vite 가 읽는 코드째 지운다. 장 번호는 이 창에서 넘긴 gsc 장(1부터). */
   private readonly screenFault: RemoteScreenFault | null = import.meta.env?.DEV ? readRemoteScreenFault() : null;
   private screenFaultFrames = 0;
@@ -884,20 +920,28 @@ export class RemoteVideoCanvasDecoder {
   private readonly inputEcho = new RemoteInputEchoWindow();
   private statsDueAtMs = performance.now() + REMOTE_VIDEO_STATS_INTERVAL_MS;
 
+  /**
+   * `screenScalar` = 이 탭이 전에 SIMD 판을 버렸다(스칼라로 시작). `screenLadder` = 앞 디코더의 사다리를 잇는다(보조 창의 다시 붙기).
+   * `now` = 사다리의 시계(시험이 가짜 시각을 넣는다).
+   */
   constructor(
     canvas: HTMLCanvasElement,
     limits: { maxWidth: number; maxHeight: number },
     hooks: RemoteVideoCanvasDecoderHooks,
+    options: { screenScalar?: boolean; screenLadder?: RemoteScreenLadderMemory; now?: () => number } = {},
   ) {
     this.maxWidth = limits.maxWidth;
     this.maxHeight = limits.maxHeight;
     this.hooks = hooks;
+    this.screenScalar = options.screenScalar ?? false;
+    this.screenLadder = options.screenLadder ?? new RemoteScreenLadderMemory();
+    this.now = options.now ?? (() => performance.now());
     // 앞 접속의 마지막 화면이 새 접속의 첫 프레임 전까지 살아 있는 화면처럼 남지 않게 비운다.
     canvas.width = 0;
     canvas.height = 0;
     // 같은 canvas 를 접속마다 다시 쓴다 — 한 번 고른 컨텍스트 종류는 그 canvas 에서 바뀌지 않으므로 고르는 규칙이 늘 같아야 한다.
     this.painter =
-      (isMac || isWindows ? createRemoteVideoWebGlPainter(canvas, () => this.onScreenPictureLost("the WebGL context was restored", false)) : null) ??
+      (isMac || isWindows ? createRemoteVideoWebGlPainter(canvas, () => this.onScreenPictureLost("the WebGL context was restored")) : null) ??
       createRemoteVideo2dPainter(canvas);
     this.interval = window.setInterval(() => this.onInterval(), REMOTE_FRAMES_DONE_INTERVAL_MS);
   }
@@ -926,27 +970,27 @@ export class RemoteVideoCanvasDecoder {
     return true;
   }
 
-  /** gsc 를 포기하고 [동영상 모드]로 내려가는 중이다 — 그동안 오는 gsc 실행의 장은 버린다. */
-  screenCodecGaveUp(): boolean {
+  /** gsc 사다리의 끝에 닿았으면 그 요약 — 그동안 오는 gsc 실행의 장은 버린다. 아니면 null. */
+  screenCodecGaveUp(): RemoteScreenGiveUp | null {
     return this.screenGaveUp;
   }
 
   /** 10초 통계 줄에 싣는 이 접속의 gsc 누계. */
   screenCodecTotals(): { simd: boolean | null; failures: number; stalls: number } {
-    return { simd: this.screenSimd, failures: this.screenFailuresTotal, stalls: this.screenStalls };
+    return { simd: this.screenSimd, failures: this.screenLadder.failuresTotal, stalls: this.screenLadder.stalls };
   }
 
-  /** 사용자가 동영상 모드를 다시 껐다 — 실패로 포기했던 gsc 를 처음부터 다시 쓴다(실패 횟수 · 판 선택을 비운다). */
+  /** 사용자가 H.264 안전망에서 [화면] 단계를 다시 골랐다 — 포기했던 gsc 를 사다리 처음부터 다시 쓴다. 스칼라 선택은 남긴다(탭이 기억한다). */
   retryScreenCodec(): void {
-    this.screenGaveUp = false;
-    this.screenFailures = 0;
-    this.screenScalar = false;
-    // 포기한 뒤에도 gsc 실행이 그대로 온다(동영상 모드 요청이 호스트에 닿기 전에 껐다) — 호스트는 이미 gsc 라 새 실행을 열지 않으므로
+    this.screenGaveUp = null;
+    this.screenLadder.restart();
+    // 포기한 뒤에도 gsc 실행이 그대로 온다(안전망 요청이 호스트에 닿기 전에 단계를 골랐다) — 호스트는 이미 gsc 라 새 실행을 열지 않으므로
     // 이 실행을 Worker 부터 다시 띄워 초기화 장으로 잇는다. 안 그러면 장을 버리기만 해 화면이 멎는다.
     const run = this.screenRun;
     if (this.stopped || !run || this.screenWorker) return;
     this.ensureScreenWorker(run);
     run.ledger.needReset();
+    this.screenRecoveringSinceMs ??= this.now();
     this.sendScreenReset(run);
   }
 
@@ -1056,6 +1100,26 @@ export class RemoteVideoCanvasDecoder {
     this.painter?.dispose();
   }
 
+  /** 끝 요약(문구 2a) — 이 접속의 누계. */
+  private screenFailureSummary(): RemoteScreenFailureSummary {
+    const { stalls: stalled, checksumFailures: checksum, sequenceFailures: sequence, failuresTotal } = this.screenLadder;
+    return { checksum, sequence, stalled, error: failuresTotal - checksum - sequence, scalar: this.screenScalar };
+  }
+
+  /** "화면을 다시 받는 중…" — 바뀔 때만 알린다. */
+  private updateScreenRecovering(nowMs: number): void {
+    const since = this.screenRecoveringSinceMs;
+    const recovering = since !== null && nowMs - since >= REMOTE_SCREEN_RECOVERING_NOTICE_MS;
+    if (recovering === this.screenRecoveringShown) return;
+    this.screenRecoveringShown = recovering;
+    this.hooks.onScreenRecovering(recovering);
+  }
+
+  private screenPictureBack(): void {
+    this.screenRecoveringSinceMs = null;
+    this.updateScreenRecovering(this.now());
+  }
+
   // ── gsc 실행 ──────────────────────────────────────────────────────────────
 
   private startScreenRun(runId: number, screen: RemoteScreenStreamConfig): void {
@@ -1070,7 +1134,7 @@ export class RemoteVideoCanvasDecoder {
       return;
     }
     if (this.screenGaveUp) {
-      // 동영상 모드로 내려가는 중에 온 gsc 실행(요청이 닿기 전) — 장은 버리고 센다(submitScreenFrame 에 Worker 가 없다).
+      // H.264 안전망으로 내려가는 중에 온 gsc 실행(요청이 닿기 전) — 장은 버리고 센다(submitScreenFrame 에 Worker 가 없다).
       this.screenRun = { ledger: new RemoteScreenRunLedger(runId), header, firstScreen: new RemoteScreenFirstScreenGather() };
       return;
     }
@@ -1153,7 +1217,8 @@ export class RemoteVideoCanvasDecoder {
     if (!run) return;
     const due = run.ledger.repeatDue(nowMs);
     if (due.request) this.sendScreenRequest(run);
-    if (due.reset && !this.screenGaveUp) this.sendScreenReset(run);
+    // Worker 가 없으면 새 실행을 기다리거나 포기한 것이다 — 그 실행의 초기화 장은 받아도 풀 곳이 없다
+    if (due.reset && this.screenWorker) this.sendScreenReset(run);
   }
 
   private onScreenWorkerEvent(event: RemoteScreenCodecWorkerEvent): void {
@@ -1210,6 +1275,8 @@ export class RemoteVideoCanvasDecoder {
   /** 풀린 장 하나를 그린다. 첫 그림이 나왔다는 신호(크기 · 코덱 이름 · 마지막으로 그린 장 · 통계)는 실제로 그린 때에 맞춘다. */
   private paintScreenFrame(run: RemoteScreenRun, painter: RemoteVideoFramePainter, { event, submittedAtMs }: RemoteScreenHeldPaint): void {
     painter.paintScreenRects(event.uploads, event.width, event.height);
+    this.screenLadder.streak.drew();
+    this.screenPictureBack();
     this.videoSize = { width: event.width, height: event.height };
     this.drawnCodec = "gsc1";
     this.runLastDrawnTsMs = event.tsMs;
@@ -1238,39 +1305,58 @@ export class RemoteVideoCanvasDecoder {
     this.screenFirstScreenTimer = null;
   }
 
-  /** 새 사고 하나 — 이 접속에서 몇 번째냐에 따라 초기화 장 · 스칼라 판 · 동영상 모드. */
+  /** 새 사고 하나 — 단계는 planRemoteScreenRecovery 가 정한다(DOCS/remote-screen-codec-design.md §5.4). */
   private screenFailure(run: RemoteScreenRun, failure: RemoteScreenCodecFailureKind, seq: number | null, why: string): void {
     run.ledger.needReset();
     run.firstScreen.discard();
-    this.screenFailures += 1;
-    this.screenFailuresTotal += 1;
-    const plan = planRemoteScreenFailure(this.screenFailures);
-    console.warn(`[remote-viewer] screen codec failure #${this.screenFailures} in run ${run.ledger.runId} (${plan}): ${why}`);
-    this.hooks.onScreenCodecEvent({
-      kind: "decodeFailed",
-      failure,
-      count: this.screenFailures,
-      step: plan,
-      runId: run.ledger.runId,
-      seq,
-      simd: this.screenSimd,
-      detail: why,
+    const nowMs = this.now();
+    const ladder = this.screenLadder;
+    if (failure === "stall") ladder.stalls += 1;
+    else ladder.failuresTotal += 1;
+    if (failure === "checksum") ladder.checksumFailures += 1;
+    if (failure === "sequence") ladder.sequenceFailures += 1;
+    const streak = ladder.streak.failed(nowMs);
+    const budget = planRemoteVideoRecovery(ladder.recoveryAtMs, nowMs);
+    const step = planRemoteScreenRecovery({
+      kind: remoteScreenRecoveryKind(failure),
+      streak,
+      scalar: this.screenScalar,
+      budgetAllowed: budget.allowed,
+      newRunTriedRecently: ladder.newRunAtMs !== null && nowMs - ladder.newRunAtMs < REMOTE_VIDEO_RECOVERY_WINDOW_MS,
     });
-    switch (plan) {
+    console.warn(`[remote-viewer] screen codec failure #${streak} (${failure}) in run ${run.ledger.runId} (${step}): ${why}`);
+    this.hooks.onScreenCodecEvent({ kind: "decodeFailed", failure, count: streak, step, runId: run.ledger.runId, seq, simd: this.screenSimd, detail: why });
+    this.screenRecoveringSinceMs ??= nowMs;
+    switch (step) {
       case "reset":
         break;
       case "scalarWorker":
         // WebKit 의 SIMD 오컴파일 같은 판 탓일 수 있다 — 같은 장을 스칼라 판으로 다시 받아 본다.
         this.screenScalar = true;
+        this.hooks.onScreenScalarChosen();
         this.dropScreenWorker(run);
         break;
-      case "videoMode":
-        this.screenGaveUp = true;
+      case "freshWorker":
+        ladder.recoveryAtMs = budget.recentAtMs;
         this.dropScreenWorker(run);
-        this.hooks.onScreenCodecGaveUp(why);
+        break;
+      case "newRun":
+        // 호스트의 캡쳐 자식을 새로 띄운다(새 실행 = 새 스트림 머리 · 초기화 장). Worker 는 새 실행이 열 때 다시 띄운다 — 그때까지 오는 장은 버린다
+        ladder.newRunAtMs = nowMs;
+        this.dropScreenWorker(run);
+        this.hooks.onNeedsNewRun(`screen codec failure #${streak} (${failure}): ${why}`);
         return;
+      case "giveUp":
+      case "giveUpLoad": {
+        const giveUp: RemoteScreenGiveUp = { summary: this.screenFailureSummary(), loadDetail: step === "giveUpLoad" ? why : null };
+        this.screenGaveUp = giveUp;
+        this.dropScreenWorker(run);
+        this.screenPictureBack();
+        this.hooks.onScreenCodecGaveUp(giveUp);
+        return;
+      }
       default: {
-        const unreachable: never = plan;
+        const unreachable: never = step;
         return unreachable;
       }
     }
@@ -1297,15 +1383,15 @@ export class RemoteVideoCanvasDecoder {
     this.screenFailure(run, kind, null, why);
   }
 
-  /** 그림을 잃었다(컨텍스트 · 멎은 Worker) — 실패로 세지 않고 초기화 장만 청한다. */
-  private onScreenPictureLost(why: string, workerStalled: boolean): void {
+  /** 그림을 잃었다(WebGL 컨텍스트) — 디코더 탓이 아니라 실패로 세지 않고 초기화 장만 청한다. */
+  private onScreenPictureLost(why: string): void {
     const run = this.screenRun;
-    if (this.stopped || !run || this.screenGaveUp) return;
+    if (this.stopped || !run || !this.screenWorker) return;
     console.warn(`[remote-viewer] screen picture lost in run ${run.ledger.runId}: ${why}`);
-    const runId = run.ledger.runId;
-    this.hooks.onScreenCodecEvent(workerStalled ? { kind: "workerStalled", count: ++this.screenStalls, runId } : { kind: "pictureLost", runId });
+    this.hooks.onScreenCodecEvent({ kind: "pictureLost", runId: run.ledger.runId });
     run.ledger.needReset();
     run.firstScreen.discard();
+    this.screenRecoveringSinceMs ??= this.now();
     this.sendScreenReset(run);
   }
 
@@ -1313,9 +1399,7 @@ export class RemoteVideoCanvasDecoder {
     const run = this.screenRun;
     const oldest = this.pending.oldestSubmittedAtMs();
     if (!run || !this.screenWorker || oldest === null || nowMs - oldest <= REMOTE_SCREEN_WORKER_STALL_MS) return;
-    this.dropScreenWorker(run);
-    this.ensureScreenWorker(run);
-    this.onScreenPictureLost(`no frame came out of the worker for ${REMOTE_SCREEN_WORKER_STALL_MS} ms; restarted it`, true);
+    this.screenFailure(run, "stall", null, `no frame came out of the worker for ${REMOTE_SCREEN_WORKER_STALL_MS} ms`);
   }
 
   private onDecoderOutput(decoder: VideoDecoder, frame: VideoFrame): void {
@@ -1335,6 +1419,7 @@ export class RemoteVideoCanvasDecoder {
       }
       // coded 크기가 아니라 display 크기로 잡는다(소프트웨어 디코드의 codedHeight 는 1440p 에서 1442 다).
       painter.paint(frame, width, height);
+      this.screenPictureBack();
       this.videoSize = { width, height };
       this.drawnCodec = "H.264";
       const tsMs = Math.round(frame.timestamp / 1000);
@@ -1386,6 +1471,7 @@ export class RemoteVideoCanvasDecoder {
       this.doneBytes = 0;
       this.hooks.onFramesDone(bytes, this.lastDrawn, this.decoder?.decodeQueueSize ?? 0);
     }
+    this.updateScreenRecovering(this.now());
     if (this.screenRun) {
       this.restartStalledScreenWorker(nowMs);
       this.repeatScreenMessages(nowMs);

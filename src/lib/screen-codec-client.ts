@@ -1,5 +1,5 @@
 // 자체 화면 코덱(gsc1) 실행 하나를 뷰어 창에서 끌고 가는 쪽 — Worker(screen-codec.worker.ts)를 띄우고, 장마다 다음 장을 청하는 수를
-// 정하고(당김 · pull), 실패하면 초기화 장 → 스칼라 판 → 동영상 모드(H.264) 순으로 물러난다. 계약: 설계서의 "gsc1 통합 계약" §1 · §5.
+// 정하고(당김 · pull), 실패하면 초기화 장 → 스칼라 판 → 새 Worker → 새 캡쳐 실행 → 끝 순으로 물러난다(planRemoteScreenRecovery). 계약: 설계서의 "gsc1 통합 계약" §1 · §5.
 //
 // 순수한 부분(요청 창 · 장 장부 · 사각형 좌표 · 기둥 수 · 기둥 답 모으기 · 실패 단계)은 tests/unit/screen-codec-client.test.ts 가 잰다. Worker 를 만드는 것은
 // 부를 때뿐이라 node 에서 이 파일을 불러도 된다.
@@ -70,20 +70,104 @@ export class RemoteScreenRttFloor {
   }
 }
 
-/** 한 세션(접속 하나)에서 n 번째 디코드 실패에 할 일. 1 = 초기화 장, 2 = SIMD 를 버리고 스칼라 판 Worker + 초기화 장, 그 뒤 = H.264 로. */
-export type RemoteScreenFailurePlan = "reset" | "scalarWorker" | "videoMode";
+/**
+ * 실패 하나에 할 일(DOCS/remote-screen-codec-design.md §5.4). reset = 초기화 장, scalarWorker = SIMD 를 버리고 스칼라 판 Worker + 초기화,
+ * freshWorker = 같은 판으로 Worker 를 새로 + 초기화, newRun = 호스트에 새 캡쳐 실행을 청한다, giveUp · giveUpLoad = 이 디코더로는 끝(부른 쪽이
+ * H.264 안전망 · 접속 끝 · 보조 창 실패를 고른다).
+ */
+export type RemoteScreenRecoveryStep = "reset" | "scalarWorker" | "freshWorker" | "newRun" | "giveUp" | "giveUpLoad";
+/** 사다리가 가르는 실패 종류 — decode = 장 하나를 못 풂, open = 스트림 머리로 못 엶, stall = Worker 멎음, load = WASM 을 못 올림, trap = 풀던 중 Worker 가 멈춤. */
+export type RemoteScreenRecoveryKind = "decode" | "open" | "stall" | "load" | "trap";
 
-export function planRemoteScreenFailure(failuresInSession: number): RemoteScreenFailurePlan {
-  if (failuresInSession <= 1) return "reset";
-  if (failuresInSession === 2) return "scalarWorker";
-  return "videoMode";
+/** 깨끗한 60초 — 마지막 실패 뒤 이만큼 실패가 없고 그 사이 한 장이라도 그렸으면 사다리를 처음부터. 시간 창("60초에 n번")이 아닌 이유는
+ *  4K · 2Mbps 에서 초기화 장 하나가 10초라 그렇게 세면 고장 난 세션이 끝까지 못 가서다. [가정 — 실측 없음] */
+export const REMOTE_SCREEN_CLEAN_RESET_MS = 60_000;
+/** 사다리의 끝 — 이 번째 실패면 그만둔다. */
+const REMOTE_SCREEN_RECOVERY_LAST_STREAK = 6;
+
+/**
+ * 실패 하나의 단계(순수). `streak` = 깨끗한 60초로 비우는 횟수(이번 것 포함), `scalar` = 이미 스칼라 판, `budgetAllowed` = 회복 예산
+ * (planRemoteVideoRecovery — 30초에 5번)이 남았나, `newRunTriedRecently` = 새 실행을 30초 안에 청했나.
+ * 1 → 초기화(멎음 · trap 은 Worker 가 못 쓰게 됐으니 새 Worker 로), 2 → 스칼라, 3 · 4 → 새 Worker(예산이 없으면 새 실행), 5 → 새 실행, 6 → 끝.
+ * 새 실행 뒤 30초 안에 또 실패하면 몇 번째든 끝이다. 적재 실패는 다시 해도 같으니 SIMD 면 곧바로 스칼라, 스칼라면 곧바로 끝.
+ */
+export function planRemoteScreenRecovery(s: {
+  kind: RemoteScreenRecoveryKind;
+  streak: number;
+  scalar: boolean;
+  budgetAllowed: boolean;
+  newRunTriedRecently: boolean;
+}): RemoteScreenRecoveryStep {
+  if (s.kind === "load") return s.scalar ? "giveUpLoad" : "scalarWorker";
+  if (s.streak <= 1) return s.kind === "decode" || s.kind === "open" ? "reset" : "freshWorker";
+  if (s.streak === 2) return s.scalar ? "freshWorker" : "scalarWorker";
+  if (s.newRunTriedRecently || s.streak >= REMOTE_SCREEN_RECOVERY_LAST_STREAK) return "giveUp";
+  return s.streak <= 4 && s.budgetAllowed ? "freshWorker" : "newRun";
+}
+
+/** 깨끗한 60초로 비우는 실패 횟수(순수 — 시각은 부르는 쪽이 넣는다). */
+export class RemoteScreenFailureStreak {
+  private streak = 0;
+  private lastFailureAtMs = 0;
+  private drewSinceFailure = false;
+
+  /** 실패 하나 — 이번 것을 포함한 횟수. */
+  failed(nowMs: number): number {
+    if (this.streak > 0 && this.drewSinceFailure && nowMs - this.lastFailureAtMs >= REMOTE_SCREEN_CLEAN_RESET_MS) this.streak = 0;
+    this.streak += 1;
+    this.lastFailureAtMs = nowMs;
+    this.drewSinceFailure = false;
+    return this.streak;
+  }
+
+  drew(): void {
+    this.drewSinceFailure = true;
+  }
 }
 
 /**
  * 앱 로그에 남기는 실패 종류(src-tauri/src/remote_viewer_screen_log.rs 의 `RemoteScreenCodecFailureKind`). load · trap · script 는 Worker 가
- * 멈춘 갈래(`RemoteScreenWorkerBreak`), 나머지는 장 · 머리 하나를 못 푼 것이다.
+ * 멈춘 갈래(`RemoteScreenWorkerBreak`), stall 은 넣은 장이 기한 안에 안 나온 것, 나머지는 장 · 머리 하나를 못 푼 것이다.
  */
-export type RemoteScreenCodecFailureKind = "checksum" | "sequence" | "corrupt" | "needsReset" | "open" | "load" | "trap" | "script" | "canvas";
+export type RemoteScreenCodecFailureKind = "checksum" | "sequence" | "corrupt" | "needsReset" | "open" | "stall" | "load" | "trap" | "script" | "canvas";
+
+export function remoteScreenRecoveryKind(failure: RemoteScreenCodecFailureKind): RemoteScreenRecoveryKind {
+  switch (failure) {
+    case "checksum":
+    case "sequence":
+    case "corrupt":
+    case "needsReset":
+    case "canvas":
+      return "decode";
+    case "open":
+    case "stall":
+    case "load":
+    case "trap":
+      return failure;
+    // Worker 스크립트 오류도 그 Worker 는 못 쓴다 — trap 과 같이 새 Worker 부터
+    case "script":
+      return "trap";
+    default: {
+      const unreachable: never = failure;
+      return unreachable;
+    }
+  }
+}
+
+/** 끝에 보이는 요약(문구 2a) — 이 접속에서 센 것. `error` = 확인값 · 순서 · 멎음이 아닌 실패 전부. */
+export interface RemoteScreenFailureSummary {
+  checksum: number;
+  sequence: number;
+  stalled: number;
+  error: number;
+  scalar: boolean;
+}
+
+/** 이 디코더로는 더 못 푼다 — `loadDetail` 이 있으면 WASM 적재 실패(다시 설치 안내), 없으면 되풀이한 실패. */
+export interface RemoteScreenGiveUp {
+  summary: RemoteScreenFailureSummary;
+  loadDetail: string | null;
+}
 /** Worker 가 멈춘 갈래 — WASM 을 못 올림 · 풀던 중 멈춤(trap · 메모리) · 스크립트 오류(Worker onerror). */
 export type RemoteScreenWorkerBreak = "load" | "trap" | "script";
 
@@ -100,18 +184,17 @@ export type RemoteScreenCodecLogEvent =
   | {
       kind: "decodeFailed";
       failure: RemoteScreenCodecFailureKind;
-      /** 이 접속에서 몇 번째 실패인가(planRemoteScreenFailure 의 그 수). */
+      /** 깨끗한 60초로 비우는 실패 횟수(planRemoteScreenRecovery 의 streak). */
       count: number;
-      step: RemoteScreenFailurePlan;
+      step: RemoteScreenRecoveryStep;
       runId: number;
       seq: number | null;
       /** 그때 돌던 WASM 판 — 아직 안 열렸으면 null. */
       simd: boolean | null;
       detail: string;
     }
-  | { kind: "workerStalled"; count: number; runId: number }
   | { kind: "pictureLost"; runId: number }
-  | { kind: "gaveUp"; count: number; then: "h264" | "endSession" | "freshWorker" | "viewFailed" };
+  | { kind: "gaveUp"; count: number; then: "h264" | "endSession" | "viewFailed" };
 
 /**
  * gsc 실행 하나의 장부(순수). `drawn` 은 그렸거나 **버린** 장의 누계다 — 호스트는 이 수로 몫을 내주므로 버린 장을 안 세면 요청이

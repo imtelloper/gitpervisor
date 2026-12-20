@@ -1,17 +1,20 @@
-// 자체 화면 코덱 실행의 순수한 부분 — 요청 창 · 장 장부(drawn 누계) · 첫 화면 모으기 · 사각형 올리기 자리 · 실패 단계. `npm run test:unit`.
+// 자체 화면 코덱 실행의 순수한 부분 — 요청 창 · 장 장부(drawn 누계) · 첫 화면 모으기 · 사각형 올리기 자리 · 복구 사다리. `npm run test:unit`.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
-  planRemoteScreenFailure,
+  planRemoteScreenRecovery,
+  REMOTE_SCREEN_CLEAN_RESET_MS,
   REMOTE_SCREEN_FIRST_SCREEN_GATHER_MS,
   REMOTE_SCREEN_FIRST_SCREEN_STRIPS,
   RemoteScreenColumnGather,
+  RemoteScreenFailureStreak,
   RemoteScreenFirstScreenGather,
   remoteScreenColumnCount,
   remoteScreenDecodeFailureKind,
+  remoteScreenRecoveryKind,
   remoteScreenRectUploads,
   RemoteScreenRunLedger,
   RemoteScreenRttFloor,
@@ -198,11 +201,62 @@ test("기둥 답 모으기 — 기둥 하나라도 못 풀면 장 전체가 실�
   assert.equal(gather.add({ kind: "openFailed", runId: 1, column: 2, error: "again" }), null);
 });
 
-test("세션의 n 번째 실패: 초기화 → 스칼라 판 → 동영상 모드", () => {
-  assert.equal(planRemoteScreenFailure(1), "reset");
-  assert.equal(planRemoteScreenFailure(2), "scalarWorker");
-  assert.equal(planRemoteScreenFailure(3), "videoMode");
-  assert.equal(planRemoteScreenFailure(9), "videoMode");
+test("U12 복구 사다리의 전 경우 — 종류 5 × 횟수 1 ~ 7 × 스칼라 × 예산 × 최근 새 실행", () => {
+  // "S2" = 2번째 — SIMD 판이면 스칼라 판으로, 이미 스칼라면 같은 판으로 새 Worker
+  const ladders = {
+    budget: ["S2", "freshWorker", "freshWorker", "newRun", "giveUp", "giveUp"],
+    noBudget: ["S2", "newRun", "newRun", "newRun", "giveUp", "giveUp"],
+    newRunRecent: ["S2", "giveUp", "giveUp", "giveUp", "giveUp", "giveUp"],
+  } as const;
+  // 1번째 — 장 · 머리를 못 푼 것은 초기화 장만, Worker 가 못 쓰게 된 것(멎음 · trap)은 새 Worker 로
+  const first = { decode: "reset", open: "reset", stall: "freshWorker", trap: "freshWorker" } as const;
+  let cases = 0;
+  for (const kind of ["decode", "open", "stall", "load", "trap"] as const) {
+    for (let streak = 1; streak <= 7; streak++) {
+      for (const scalar of [false, true]) {
+        for (const budgetAllowed of [true, false]) {
+          for (const newRunTriedRecently of [false, true]) {
+            const got = planRemoteScreenRecovery({ kind, streak, scalar, budgetAllowed, newRunTriedRecently });
+            let want: string;
+            if (kind === "load") {
+              // 적재 실패는 다시 해도 같다 — 횟수 · 예산과 상관없이 SIMD 면 스칼라, 스칼라면 끝
+              want = scalar ? "giveUpLoad" : "scalarWorker";
+            } else {
+              const ladder = newRunTriedRecently ? ladders.newRunRecent : budgetAllowed ? ladders.budget : ladders.noBudget;
+              const step = streak === 1 ? first[kind] : ladder[streak - 2];
+              want = step === "S2" ? (scalar ? "freshWorker" : "scalarWorker") : step;
+            }
+            assert.equal(got, want, JSON.stringify({ kind, streak, scalar, budgetAllowed, newRunTriedRecently }));
+            cases += 1;
+          }
+        }
+      }
+    }
+  }
+  assert.equal(cases, 280);
+});
+
+test("실패 종류 → 사다리 종류: 장 · 머리 못 풂은 decode, 스크립트 오류는 trap 과 같이", () => {
+  for (const failure of ["checksum", "sequence", "corrupt", "needsReset", "canvas"] as const) assert.equal(remoteScreenRecoveryKind(failure), "decode");
+  for (const failure of ["open", "stall", "load", "trap"] as const) assert.equal(remoteScreenRecoveryKind(failure), failure);
+  assert.equal(remoteScreenRecoveryKind("script"), "trap");
+});
+
+test("U6 실패 횟수는 깨끗한 60초(실패 없이 60초 + 그 사이 그린 장)로만 비운다 — 시간 창으로 세지 않는다", () => {
+  const streak = new RemoteScreenFailureStreak();
+  assert.equal(streak.failed(0), 1);
+  assert.equal(streak.failed(10_000), 2);
+  // 60초가 지났어도 그린 장이 없으면 그대로 쌓인다(4K · 2Mbps 의 초기화 장이 아직 오는 중)
+  assert.equal(streak.failed(10_000 + REMOTE_SCREEN_CLEAN_RESET_MS + 5_000), 3);
+  // 그렸어도 마지막 실패 뒤 60초가 안 됐으면 그대로
+  streak.drew();
+  assert.equal(streak.failed(75_000 + REMOTE_SCREEN_CLEAN_RESET_MS - 1), 4);
+  // 그리고 60초 — 처음부터
+  streak.drew();
+  const t = 140_000 + REMOTE_SCREEN_CLEAN_RESET_MS;
+  assert.equal(streak.failed(t), 1);
+  // 비운 뒤의 실패는 다시 그린 장이 있어야 또 비운다
+  assert.equal(streak.failed(t + 2 * REMOTE_SCREEN_CLEAN_RESET_MS), 2);
 });
 
 test("디코더 사유 → 로그의 실패 종류 — 그 문구는 코덱 크레이트가 실제로 내는 것이다", () => {

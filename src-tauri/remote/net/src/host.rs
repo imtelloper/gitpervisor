@@ -596,28 +596,54 @@ pub const HOST_SCREEN_RESET_MIN_INTERVAL_MS: u64 = 1_000;
 
 /// `ScreenReset` 을 `HOST_SCREEN_RESET_MIN_INTERVAL_MS` 에 한 번으로 줄인다. 간격 안에 온 것은 버리지 않고 간격이 찬 뒤 한 번 따른다 —
 /// 버리면 디코더 복구가 [새로 고침]과 겹쳤을 때 뷰어가 초기화 장을 영영 받지 못하고 모든 장을 버리며 멈춘다.
+///
+/// 넘긴 초기화 장을 뷰어가 아직 그리지 않았으면 그 사이의 요청은 따르지 않는다(걸러도 그 장이 요청을 채운다) — 4K · 2Mbps 에서는 초기화 장
+/// 하나가 10초 걸려 닿는데 뷰어는 5초마다 다시 청해, 따르면 화면 전체 장이 한두 장 더 길을 막는다. 영영 막히지 않는다: 그 장은 QUIC
+/// 스트림으로 빠짐없이 닿고, 뷰어는 풀지 못한 장 · 버린 장도 그린 수에 넣은 **뒤에** 다시 청한다(창이 초기화를 장 요청 커맨드가 끝난 뒤에
+/// 보낸다 — 두 커맨드는 앱의 다른 스레드라 그대로는 순서가 없다). 실행이 끝나면 비운다.
 #[derive(Debug, Default)]
 pub struct HostScreenResetGate {
     wanted: bool,
     last_ms: Option<u64>,
+    /// 이 실행에서 마지막으로 뷰어에 넘긴 초기화 장이 실행의 몇 번째 장인가(1부터).
+    reset_frame_in_flight: Option<u32>,
 }
 
 impl HostScreenResetGate {
-    pub fn want(&mut self) {
+    /// 뷰어의 요청 하나. `drawn` = 뷰어가 이 실행에서 그렸다고(버린 것 포함) 알린 장 수. false = 걸렀다 — 넘긴 초기화 장이 아직 그려지지 않았다.
+    pub fn want(&mut self, drawn: u32) -> bool {
+        if self.reset_frame_waits(drawn) {
+            return false;
+        }
         self.wanted = true;
+        true
     }
 
-    /// 새 실행 — 첫 장이 이미 초기화 장이다.
+    /// 이 실행의 `frame` 번째 장으로 초기화 장(첫 장 · 요청에 답한 장 · 상한을 넘어 다시 부호화한 장)을 뷰어에 넘겼다.
+    pub fn reset_frame_forwarded(&mut self, frame: u32) {
+        self.reset_frame_in_flight = Some(frame);
+    }
+
+    /// 실행이 끝났거나 새 실행 — 새 실행의 첫 장이 초기화 장이다.
     pub fn cancel(&mut self) {
         self.wanted = false;
+        self.reset_frame_in_flight = None;
+    }
+
+    fn reset_frame_waits(&self, drawn: u32) -> bool {
+        self.reset_frame_in_flight.is_some_and(|frame| drawn < frame)
     }
 
     fn due_at(&self) -> Option<u64> {
         self.wanted.then(|| self.last_ms.map_or(0, |last| last + HOST_SCREEN_RESET_MIN_INTERVAL_MS))
     }
 
-    /// true 면 지금 도우미에 `ScreenReset` 을 보낸다.
-    pub fn take_due(&mut self, now_ms: u64) -> bool {
+    /// true 면 지금 도우미에 `ScreenReset` 을 보낸다. 미뤄 둔 사이에 초기화 장이 나갔으면 그 장이 요청을 채운다 — 따르지 않고 거둔다.
+    pub fn take_due(&mut self, now_ms: u64, drawn: u32) -> bool {
+        if self.wanted && self.reset_frame_waits(drawn) {
+            self.wanted = false;
+            return false;
+        }
         let due = self.due_at().is_some_and(|at| now_ms >= at);
         if due {
             self.wanted = false;
@@ -639,6 +665,8 @@ pub enum HostScreenResetOutcome {
     Followed,
     /// 간격(`HOST_SCREEN_RESET_MIN_INTERVAL_MS`) 안이라 미뤘다 — 찬 뒤 한 번 따른다.
     Deferred,
+    /// 걸렀다 — 이 실행에서 넘긴 초기화 장을 뷰어가 아직 그리지 않았다(그 장이 이 요청을 채운다).
+    Skipped,
     /// 지난 실행 · H.264 실행의 것이라 버렸다.
     Ignored,
 }
@@ -654,6 +682,7 @@ pub fn host_screen_reset_log_line(outcome: HostScreenResetOutcome, view: u8, run
     let outcome = match outcome {
         HostScreenResetOutcome::Followed => "followed",
         HostScreenResetOutcome::Deferred => "deferred",
+        HostScreenResetOutcome::Skipped => "skipped",
         HostScreenResetOutcome::Ignored => "ignored",
     };
     let last = if logged + 1 == HOST_SCREEN_RESET_LOG_LINES_PER_RUN { " (no more reset lines for this run)" } else { "" };
@@ -1544,19 +1573,44 @@ mod tests {
     #[test]
     fn screen_resets_are_followed_once_per_interval_and_a_late_one_is_not_lost() {
         let mut gate = HostScreenResetGate::default();
-        assert!(!gate.take_due(T0) && gate.wait_ms(T0).is_none(), "청하지 않은 초기화는 없다");
-        (0..10).for_each(|_| gate.want());
+        assert!(!gate.take_due(T0, 0) && gate.wait_ms(T0).is_none(), "청하지 않은 초기화는 없다");
+        (0..10).for_each(|_| assert!(gate.want(0)));
         assert_eq!(gate.wait_ms(T0), Some(0));
-        assert!(gate.take_due(T0));
-        assert!(!gate.take_due(T0), "요청 열 개가 초기화 하나다");
-        gate.want();
+        assert!(gate.take_due(T0, 0));
+        assert!(!gate.take_due(T0, 0), "요청 열 개가 초기화 하나다");
+        gate.want(0);
         assert_eq!(gate.wait_ms(T0 + 400), Some(HOST_SCREEN_RESET_MIN_INTERVAL_MS - 400));
-        assert!(!gate.take_due(T0 + HOST_SCREEN_RESET_MIN_INTERVAL_MS - 1));
-        assert!(gate.take_due(T0 + HOST_SCREEN_RESET_MIN_INTERVAL_MS));
+        assert!(!gate.take_due(T0 + HOST_SCREEN_RESET_MIN_INTERVAL_MS - 1, 0));
+        assert!(gate.take_due(T0 + HOST_SCREEN_RESET_MIN_INTERVAL_MS, 0));
         // 새 실행은 초기화 장으로 시작한다 — 밀린 요청을 거둔다
-        gate.want();
+        gate.want(0);
         gate.cancel();
-        assert!(!gate.take_due(T0 + 10 * HOST_SCREEN_RESET_MIN_INTERVAL_MS) && gate.wait_ms(T0).is_none());
+        assert!(!gate.take_due(T0 + 10 * HOST_SCREEN_RESET_MIN_INTERVAL_MS, 0) && gate.wait_ms(T0).is_none());
+    }
+
+    #[test]
+    fn a_screen_reset_is_skipped_while_the_reset_frame_already_sent_is_not_drawn() {
+        let later = T0 + 10 * HOST_SCREEN_RESET_MIN_INTERVAL_MS;
+        let mut gate = HostScreenResetGate::default();
+        // 실행의 첫 장(초기화 장)을 넘겼다 — 뷰어가 그 장을 그리기 전의 요청은 걸러지고 밀리지도 않는다
+        gate.reset_frame_forwarded(1);
+        assert!(!gate.want(0));
+        assert!(gate.wait_ms(T0).is_none() && !gate.take_due(later, 0));
+        // 그 장을 그렸다(풀지 못해 버린 것도 그린 수에 든다 — 뷰어가 그 장에서 실패해도 다음 요청은 통한다)
+        assert!(gate.want(1));
+        assert!(gate.take_due(T0, 1));
+        // 요청에 답한 초기화 장이 8번째로 나갔다 — 4K · 2Mbps 의 5초 재청구는 그 장이 닿을 때까지 걸러진다
+        gate.reset_frame_forwarded(8);
+        assert!(!gate.want(5) && !gate.want(7));
+        assert!(gate.want(8) && gate.take_due(later, 8));
+        // 간격에 밀려 있던 요청 사이에 초기화 장이 나갔다 — 그 장이 요청을 채운다(따르지 않고 거둔다)
+        assert!(gate.want(8));
+        gate.reset_frame_forwarded(12);
+        assert!(!gate.take_due(later + HOST_SCREEN_RESET_MIN_INTERVAL_MS, 9));
+        assert!(gate.wait_ms(later).is_none(), "satisfied request stays queued");
+        // 그 장이 뷰어에 닿지 못한 채 실행이 끝났다 — 새 실행에서는 걸러지지 않는다(번호가 1 부터 다시 센다)
+        gate.cancel();
+        assert!(gate.want(0) && gate.take_due(later + 2 * HOST_SCREEN_RESET_MIN_INTERVAL_MS, 0));
     }
 
     #[test]
@@ -1568,6 +1622,10 @@ mod tests {
         assert_eq!(
             host_screen_reset_log_line(HostScreenResetOutcome::Deferred, 2, 4, 0, 1).as_deref(),
             Some("[screen-codec] host reset-deferred view=2 run=4 after-frames=0")
+        );
+        assert_eq!(
+            host_screen_reset_log_line(HostScreenResetOutcome::Skipped, 0, 4, 9, 2).as_deref(),
+            Some("[screen-codec] host reset-skipped view=0 run=4 after-frames=9")
         );
         assert_eq!(
             host_screen_reset_log_line(HostScreenResetOutcome::Ignored, 0, 3, 7, HOST_SCREEN_RESET_LOG_LINES_PER_RUN - 1).as_deref(),

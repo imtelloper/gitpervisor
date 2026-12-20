@@ -4487,6 +4487,8 @@ export type RemoteHostNoticeKind =
   | "hostOutdated"
   /** 원격 PC 의 판이 이 PC 보다 높다 — 이 PC 를 올리라는 알림. `detail` 은 위와 같다. */
   | "viewerOutdated"
+  /** 원격 PC 의 화면 캡쳐가 되풀이해 끝나 그 PC 가 포기했다 — 곧 세션이 `captureFailed` 로 끝난다. `detail` = 원인(`"gsc exit 101 (panic)"` 꼴). */
+  | "captureGaveUp"
   | "unknown";
 
 export interface RemoteHostNotice {

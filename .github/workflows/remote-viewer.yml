@@ -1,0 +1,73 @@
+# 원격 뷰어 쪽 순수 로직(화면 코덱 복구 사다리 · 디코더)과 단위 시험, 결함 주입이 릴리스 번들에 없는지를 본다 — 앱을 띄우지 않는 검사만.
+# 코덱 자체(세 러너의 비트열 · 속도 · 네이티브 = WASM)는 screen-codec-arch.yml 이 따로 돈다. 뷰어만 바뀐 푸시에 그 매트릭스를 돌리지 않게 나눴다.
+name: remote-viewer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      # 단위 시험이 그 소스로 구운 WASM 을 쓴다
+      - src-tauri/remote/screen-codec/**
+      - scripts/build-screen-codec-wasm.mjs
+      - src/lib/screen-codec*
+      - src/lib/remote-*
+      # check-remote-frontend 가 src/lib 의 모듈을 import 한다(타입 · 문구 포함)
+      - src/lib/ipc.ts
+      - src/i18n/text-remote.ts
+      - src/components/remote/**
+      - tests/remote/check-remote-frontend.mjs
+      - tests/remote/check-remote-fault-not-shipped.mjs
+      - tests/unit/**
+      - vite.config.ts
+      - .github/workflows/remote-viewer.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  viewer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      # node 24: 검사가 TS 원본을 그대로 import 한다(타입 벗기기 — 22.18 이상)
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install npm packages
+        run: |
+          npm ci
+
+      # 생성물(src/lib/screen-codec-wasm)은 커밋하지 않는다 — 단위 시험과 번들 굽기가 둘 다 쓴다
+      - name: Build the screen codec WASM
+        run: |
+          node scripts/build-screen-codec-wasm.mjs
+
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          npm run test:unit
+
+      - name: Remote viewer logic (recovery ladder, decoder)
+        if: ${{ !cancelled() }}
+        run: |
+          node tests/remote/check-remote-frontend.mjs
+
+      - name: Fault injection is not in the release bundle
+        if: ${{ !cancelled() }}
+        run: |
+          node tests/remote/check-remote-fault-not-shipped.mjs

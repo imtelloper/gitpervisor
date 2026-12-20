@@ -23,6 +23,7 @@ import type {
 import type { RemoteLogonServiceNotice } from "../lib/remote-logon-access";
 import type { RemoteVideoStats } from "../lib/remote-video-decoder";
 import type { RemoteViewerEndReason, RemoteViewerFilesAvailability } from "../lib/remote-viewer-session";
+import type { RemoteScreenFailureSummary, RemoteScreenGiveUp } from "../lib/screen-codec-client";
 import { defineText } from "./define-text";
 import { fmtInt, plural } from "./format-locale";
 
@@ -418,6 +419,47 @@ function enViewerByeReason(reason: RemoteSessionEndReason): string {
   }
 }
 
+// 화면 코덱 사다리 끝의 요약 — 0 인 칸은 뺀다.
+function koScreenFailureSummary(summary: RemoteScreenFailureSummary): string {
+  const parts = [
+    summary.checksum > 0 ? `확인값 불일치 ${fmtInt(summary.checksum)}번` : null,
+    summary.sequence > 0 ? `장 순서 어긋남 ${fmtInt(summary.sequence)}번` : null,
+    summary.stalled > 0 ? `디코더 멎음 ${fmtInt(summary.stalled)}번` : null,
+    summary.error > 0 ? `디코더 오류 ${fmtInt(summary.error)}번` : null,
+    summary.scalar ? "스칼라 판" : null,
+  ];
+  return parts.filter((part) => part !== null).join(" · ");
+}
+
+function enScreenFailureSummary(summary: RemoteScreenFailureSummary): string {
+  const parts = [
+    summary.checksum > 0 ? `checksum mismatch ×${fmtInt(summary.checksum)}` : null,
+    summary.sequence > 0 ? `frames out of order ×${fmtInt(summary.sequence)}` : null,
+    summary.stalled > 0 ? `decoder stalled ×${fmtInt(summary.stalled)}` : null,
+    summary.error > 0 ? `decoder error ×${fmtInt(summary.error)}` : null,
+    summary.scalar ? "scalar build" : null,
+  ];
+  return parts.filter((part) => part !== null).join(" · ");
+}
+
+function koScreenCodecLoadFailed(detail: string): string {
+  return `이 창에서 화면 코덱(WebAssembly)을 올리지 못했습니다 — 앱 설치가 깨졌을 수 있습니다. Gitpervisor 를 다시 설치하세요. (${detail})`;
+}
+
+function enScreenCodecLoadFailed(detail: string): string {
+  return `This window could not load the screen codec (WebAssembly) — the app installation may be damaged. Reinstall Gitpervisor. (${detail})`;
+}
+
+function koScreenCodecGaveUp(giveUp: RemoteScreenGiveUp): string {
+  if (giveUp.loadDetail !== null) return koScreenCodecLoadFailed(giveUp.loadDetail);
+  return `원격 화면을 푸는 데 되풀이해 실패해 접속을 끊었습니다 — [다시 접속]을 누르세요. 또 그러면 이 PC 의 앱 로그에 남은 원인을 확인하세요. (${koScreenFailureSummary(giveUp.summary)})`;
+}
+
+function enScreenCodecGaveUp(giveUp: RemoteScreenGiveUp): string {
+  if (giveUp.loadDetail !== null) return enScreenCodecLoadFailed(giveUp.loadDetail);
+  return `Decoding the remote screen kept failing, so the connection was closed — press [Reconnect]. If it happens again, check the cause recorded in this PC's app log. (${enScreenFailureSummary(giveUp.summary)})`;
+}
+
 function koViewerEndReason(reason: RemoteViewerEndReason): string {
   switch (reason.kind) {
     case "stopped":
@@ -438,7 +480,7 @@ function koViewerEndReason(reason: RemoteViewerEndReason): string {
     case "decoderUnsupported":
       return `이 PC는 원격 화면을 풀 수 없습니다(H.264). 원격 PC의 앱이 옛 버전이면 업데이트하세요 — 새 판끼리는 H.264 없이 자체 화면 코덱으로 보입니다. Linux 에서는 GStreamer H.264 디코더 패키지를 설치하고 Gitpervisor 를 다시 실행해야 합니다(Ubuntu · Debian: sudo apt install gstreamer1.0-libav). (${reason.detail})`;
     case "decoderFailed":
-      return "원격 화면을 푸는 중 오류가 되풀이돼 접속을 끊었습니다.";
+      return reason.screen ? koScreenCodecGaveUp(reason.screen) : "원격 화면을 푸는 중 오류가 되풀이돼 접속을 끊었습니다.";
     case "pinUnsupported":
       return "원격 PC가 PIN을 요구합니다(무인 접속). 이 버전은 PIN 접속을 지원하지 않습니다.";
     case "commandFailed":
@@ -469,7 +511,7 @@ function enViewerEndReason(reason: RemoteViewerEndReason): string {
     case "decoderUnsupported":
       return `This PC cannot decode the remote screen (H.264). If the remote PC runs an older version of the app, update it — current versions on both ends show the screen without H.264, using the built-in screen codec. On Linux, install a GStreamer H.264 decoder package and restart Gitpervisor (Ubuntu / Debian: sudo apt install gstreamer1.0-libav). (${reason.detail})`;
     case "decoderFailed":
-      return "Decoding the remote screen kept failing, so the connection was closed.";
+      return reason.screen ? enScreenCodecGaveUp(reason.screen) : "Decoding the remote screen kept failing, so the connection was closed.";
     case "pinUnsupported":
       return "The remote PC asks for a PIN (unattended access). This version does not support PIN connections.";
     case "commandFailed":
@@ -529,6 +571,10 @@ function koHostNotice(notice: RemoteHostNotice): string {
       return `원격 PC의 Gitpervisor(${notice.detail ? `v${notice.detail}` : "v0.29.x 이하"})가 이 PC보다 옛 판입니다. 앞으로 나올 판에서는 이 PC로 그 PC에 접속하지 못할 수 있습니다 — 지금 원격 화면에서 그 PC의 설정 › 업데이트 › [지금 업데이트하고 재시작]을 누르세요.`;
     case "viewerOutdated":
       return `이 PC의 Gitpervisor가 원격 PC${notice.detail ? `(v${notice.detail})` : ""}보다 옛 판입니다 — 이 PC를 업데이트하세요. 그때까지 새 기능 일부가 보이지 않습니다.`;
+    case "captureGaveUp":
+      return notice.detail
+        ? `원격 PC에서 화면 인코더가 되풀이해 멈춰 접속을 끝냅니다(${notice.detail}).`
+        : "원격 PC에서 화면 인코더가 되풀이해 멈춰 접속을 끝냅니다.";
     case "unknown":
       return "원격 PC가 이 버전이 모르는 알림을 보냈습니다.";
     default: {
@@ -582,6 +628,10 @@ function enHostNotice(notice: RemoteHostNotice): string {
       return `Gitpervisor on the remote PC (${notice.detail ? `v${notice.detail}` : "v0.29.x or older"}) is older than this PC's. A future version may no longer be able to connect to it from here — update it now: on the remote screen, open Settings › Updates › [Update now and restart].`;
     case "viewerOutdated":
       return `Gitpervisor on this PC is older than the remote PC's${notice.detail ? ` (v${notice.detail})` : ""} — update this PC. Some new features are unavailable until then.`;
+    case "captureGaveUp":
+      return notice.detail
+        ? `The screen encoder on the remote PC kept stopping, so the connection is ending (${notice.detail}).`
+        : "The screen encoder on the remote PC kept stopping, so the connection is ending.";
     case "unknown":
       return "The remote PC sent a notice this version does not know.";
     default: {
@@ -860,6 +910,7 @@ const ko = {
     awaitingApprovalHint: "원격 PC 화면에 승인 창이 떠 있습니다. 그쪽에서 허용해야 화면이 보입니다.",
     requestedPermission: (want: RemotePermission) => `요청한 권한: ${koPermission(want)}`,
     waitingForVideo: "화면을 기다리는 중…",
+    screenRecovering: "화면을 다시 받는 중…",
     permission: koPermission,
     permissionTitle: (permission: RemotePermission) => {
       switch (permission) {
@@ -917,6 +968,10 @@ const ko = {
     viewWindowEnded: "이 모니터 창은 끝났습니다 — 원격 PC 가 이 모니터를 더 보내지 않습니다(주 화면이 이 모니터를 골랐거나, 모니터 구성이 바뀌었거나, 원격 PC가 이 모니터를 보낼 수 없습니다 — 주 창의 알림을 보세요).",
     viewWindowReopen: "다시 보기",
     viewWindowAttachFailed: (error: string) => `이 모니터 창을 열지 못했습니다: ${error}`,
+    viewWindowScreenCodecGaveUp: (giveUp: RemoteScreenGiveUp) =>
+      giveUp.loadDetail !== null
+        ? koScreenCodecLoadFailed(giveUp.loadDetail)
+        : `이 모니터 창을 풀지 못했습니다 — [다시 보기]를 누르세요. (${koScreenFailureSummary(giveUp.summary)})`,
     viewWindowNeedsH264:
       "원격 PC 가 이 모니터를 H.264 로 보내는데, 이 PC 에는 H.264 디코더가 없습니다. 원격 PC 의 Gitpervisor 가 옛 버전이면 업데이트하세요.",
     pause: "일시정지",
@@ -1242,6 +1297,7 @@ export const remoteText = defineText(ko, {
         "An approval dialog is showing on the remote PC. The screen appears once it is allowed there.",
       requestedPermission: (want) => `Requested permission: ${enPermission(want)}`,
       waitingForVideo: "Waiting for the screen…",
+      screenRecovering: "Receiving the screen again…",
       permission: enPermission,
       permissionTitle: (permission) => {
         switch (permission) {
@@ -1298,6 +1354,10 @@ export const remoteText = defineText(ko, {
       viewWindowEnded: "This display window has ended — the remote PC no longer sends this monitor (the main view chose it, the monitors changed, or the remote PC cannot send it — see the notice in the main window).",
       viewWindowReopen: "View again",
       viewWindowAttachFailed: (error) => `Could not open this display window: ${error}`,
+      viewWindowScreenCodecGaveUp: (giveUp) =>
+        giveUp.loadDetail !== null
+          ? enScreenCodecLoadFailed(giveUp.loadDetail)
+          : `This display window could not be decoded — press [View again]. (${enScreenFailureSummary(giveUp.summary)})`,
       viewWindowNeedsH264: "The remote PC sends this monitor as H.264, which this PC cannot decode. If the remote PC runs an older Gitpervisor, update it.",
       pause: "Pause",
       pauseTitle: "Stop receiving the screen — screen capture on the remote PC stops and input is not delivered",

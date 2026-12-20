@@ -190,6 +190,9 @@ pub enum RemoteHostNoticeKind {
     HostOutdated,
     /// 호스트의 `HelloAck.minor` 가 이 뷰어보다 높다 — 이 PC 를 올리라는 알림. `detail` 은 `HostOutdated` 와 같다. 뷰어 net 만 붙인다.
     ViewerOutdated,
+    /// 주 화면의 캡쳐 자식이 되풀이해 끝나 도우미의 감독이 포기한다 — 곧 세션이 `captureFailed` 로 끝난다. `detail` = 마지막 끝의 원인
+    /// (`"gsc exit 101 (panic)"` 꼴). 옛 뷰어는 `Unknown`(모르는 알림 문구)으로 보인다.
+    CaptureGaveUp,
     #[serde(other)]
     Unknown,
 }
@@ -1291,6 +1294,24 @@ mod tests {
             assert_eq!(serde_json::from_str::<ViewerBeforeLogonScreen>(value).unwrap(), ViewerBeforeLogonScreen::Unknown, "{value}");
         }
         assert_eq!(serde_json::from_str::<ViewerBeforeLogonScreen>(r#""hostShutdown""#).unwrap(), ViewerBeforeLogonScreen::HostShutdown);
+    }
+
+    #[test]
+    fn the_capture_gave_up_notice_carries_its_cause_and_old_viewers_read_unknown() {
+        // 뷰어 창(TS)의 `RemoteHostNoticeKind` 가 이 글자로 가른다
+        let notice = HostToViewerMessage::HostNotice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some("gsc exit 101 (panic)".into()) });
+        let frame = encode_control_frame(&notice).unwrap();
+        assert_eq!(std::str::from_utf8(&frame[4..]).unwrap(), r#"{"type":"HostNotice","kind":"captureGaveUp","detail":"gsc exit 101 (panic)"}"#);
+        assert_eq!(decode_control_frame_body::<HostToViewerMessage>(&frame[4..]).unwrap(), notice);
+        // 이 값 전의 뷰어 — 알림 하나로 읽고(모르는 알림 문구), 세션은 그대로다
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum ViewerBeforeCaptureGaveUp {
+            NoDisplay,
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(serde_json::from_str::<ViewerBeforeCaptureGaveUp>(r#""captureGaveUp""#).unwrap(), ViewerBeforeCaptureGaveUp::Unknown);
     }
 
     #[test]

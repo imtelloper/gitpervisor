@@ -109,7 +109,8 @@ export function RemoteViewerSession({
   useEffect(() => {
     hostVideoModeIsScreenCodecRef.current = hostVideoModeIsScreenCodec;
     // 포기하고 H.264 안전망을 청했는데 다시 gsc 가 온다 — 디코더는 그 장을 버리므로 화면이 아무 말 없이 멎는다. 끝내고 까닭을 보인다.
-    if (hostVideoModeIsScreenCodec && decoderRef.current?.screenCodecGaveUp()) endSessionRef.current?.({ kind: "decoderFailed" });
+    const gaveUp = decoderRef.current?.screenCodecGaveUp() ?? null;
+    if (hostVideoModeIsScreenCodec && gaveUp) endSessionRef.current?.({ kind: "decoderFailed", screen: gaveUp });
   }, [hostVideoModeIsScreenCodec]);
   const [userPaused, setUserPaused] = useState(false);
   const [videoStats, setVideoStats] = useState<RemoteVideoStats | null>(null);
@@ -124,6 +125,11 @@ export function RemoteViewerSession({
   const [h264Fallback, setH264Fallback] = useState(tab.h264Fallback);
   const screenProfileRef = useRef(screenProfile);
   const h264FallbackRef = useRef(h264Fallback);
+  // 이 탭에서 화면 코덱이 SIMD 판을 버렸다(사다리 2번째) — 다시 접속(자동 재접속 포함)해도 스칼라 판으로 시작한다. 메모리만이고 이 창에
+  // 사는 동안만이다: 탭을 새 창으로 옮기면 SIMD 부터 다시 해 보고, 또 깨지면 사다리가 다시 스칼라로 내린다.
+  const screenScalarRef = useRef(false);
+  // 실패 뒤 초기화 장을 1초 넘게 기다린다 — 창 위에 "화면을 다시 받는 중…"
+  const [screenRecovering, setScreenRecovering] = useState(false);
   useEffect(() => {
     screenProfileRef.current = screenProfile;
     h264FallbackRef.current = h264Fallback;
@@ -303,6 +309,7 @@ export function RemoteViewerSession({
     setView(REMOTE_VIEWER_SESSION_START);
     setVideoStats(null);
     setUserPaused(false);
+    setScreenRecovering(false);
     // 앱 로그에도 10초마다 한 줄 — 사용자가 "느리다"고 할 때 숫자를 로그로 본다(이 창에는 로그 플러그인 권한이 없어 전용 커맨드로).
     let statsLoggedAtMs = 0;
     pauseSentRef.current = false;
@@ -344,6 +351,10 @@ export function RemoteViewerSession({
       if (tellRust) void enqueueRemoteViewerCommand("disconnect", () => ipc.remoteViewerDisconnect(sessionId));
     };
 
+    // 초기화 요청은 앞서 보낸 장 요청(그린 장 수)이 뷰어 net 에 들어간 뒤에 보낸다 — 두 커맨드는 앱의 다른 스레드에서 돌아 순서가 보장되지 않는다.
+    // 호스트는 보낸 초기화 장을 아직 안 그렸으면 초기화 요청을 거르므로(DOCS/remote-screen-codec-design.md §5.2-3), 그 장 자체를 못 푼 뒤의 초기화가
+    // 그린 수보다 먼저 닿으면 걸러져 5초 재청구까지 화면이 멎는다.
+    let screenRequestSent: Promise<void> = Promise.resolve();
     const decoder = new RemoteVideoCanvasDecoder(
       canvas,
       { maxWidth: bootstrap.maxWidth, maxHeight: bootstrap.maxHeight },
@@ -397,20 +408,28 @@ export function RemoteViewerSession({
           }
         },
         onScreenRequest: (runId, drawn, upTo, viewerMs) => {
-          ipc
+          screenRequestSent = ipc
             .remoteViewerScreenRequest(sessionId, runId, drawn, upTo, viewerMs)
             .catch((e: unknown) => warnRemoteViewerHotPathFailure("screen_request", e));
         },
         onScreenReset: (runId) => {
-          void enqueueRemoteViewerCommand("screen_reset", () => ipc.remoteViewerScreenReset(sessionId, runId));
+          const requestSent = screenRequestSent;
+          void enqueueRemoteViewerCommand("screen_reset", () => requestSent.then(() => ipc.remoteViewerScreenReset(sessionId, runId)));
         },
         onScreenCodecEvent: (event) => sendRemoteViewerScreenEvent(sessionId, "main", event),
-        onScreenCodecGaveUp: (why) => {
-          console.warn(`[remote-viewer] session #${sessionId}: the screen codec gave up, falling back to H.264: ${why}`);
+        onScreenScalarChosen: () => {
+          screenScalarRef.current = true;
+        },
+        onScreenRecovering: (recovering) => {
+          if (live) setScreenRecovering(recovering);
+        },
+        // 사다리의 끝. H.264 안전망은 아직 남긴다 — 원격 PC 가 H.264 를 내고 이 창이 풀 수 있으면 거기로, 아니면 요약을 보이고 끝낸다
+        onScreenCodecGaveUp: (giveUp) => {
+          console.warn(`[remote-viewer] session #${sessionId}: the screen codec gave up: ${JSON.stringify(giveUp)}`);
           const count = decoder.screenCodecTotals().failures;
           if (!h264 || hostVideoModeIsScreenCodecRef.current) {
             sendRemoteViewerScreenEvent(sessionId, "main", { kind: "gaveUp", count, then: "endSession" });
-            endSession({ kind: "decoderFailed" }, true);
+            endSession({ kind: "decoderFailed", screen: giveUp }, true);
             return;
           }
           sendRemoteViewerScreenEvent(sessionId, "main", { kind: "gaveUp", count, then: "h264" });
@@ -426,6 +445,7 @@ export function RemoteViewerSession({
           );
         },
       },
+      { screenScalar: screenScalarRef.current },
     );
     decoderRef.current = decoder;
     endSessionRef.current = (reason) => endSession(reason, true);
@@ -869,6 +889,13 @@ export function RemoteViewerSession({
         {handingOver && (
           <div data-gpv="remote-viewer-handing-over" className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <span className="rounded bg-black/70 px-3 py-1.5 text-[12px] text-white">{t.handingOverOverlay}</span>
+          </div>
+        )}
+        {connected && screenRecovering && !userPaused && !handingOver && (
+          <div data-gpv="remote-viewer-screen-recovering" className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <span role="status" aria-live="polite" className="rounded bg-black/70 px-3 py-1.5 text-[12px] text-white">
+              {t.screenRecovering}
+            </span>
           </div>
         )}
         {link.phase === "connected" && userPaused && !handingOver && (

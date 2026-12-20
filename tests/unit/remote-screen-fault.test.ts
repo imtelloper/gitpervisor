@@ -201,6 +201,8 @@ async function devDecoderFrames(fault: string | null, count: number) {
     onScreenRequest: () => {},
     onScreenReset: () => {},
     onScreenCodecGaveUp: () => {},
+    onScreenScalarChosen: () => {},
+    onScreenRecovering: () => {},
   };
   const decoder = new RemoteVideoCanvasDecoder(canvas, { maxWidth: 3840, maxHeight: 2160 }, hooks);
   console.warn = warned;
@@ -272,54 +274,83 @@ class DevWasmWorker {
   terminate(): void {}
 }
 
-/** 주입 `fault` 로 장 하나를 넣고 앱 로그로 갈 사건을 모은다. */
-async function devLogEvents(fault: string) {
+/**
+ * 주입 `fault` 로 장 `frames` 개(0 이면 열기만)를 넣고 앱 로그로 갈 사건을 모은다. 적재 주입은 0 으로 부른다 — 버린 Worker 모듈이 넣어 둔 장에
+ * 늦게 답하면 그 답이 전역 `self` 를 거쳐 새 Worker 의 답으로 들어온다(이 가짜의 한계 — 진짜 Worker 는 따로 산다).
+ */
+async function devLogEvents(fault: string, frames = 1) {
   storedFault = fault;
   const fakeWorker = g.Worker;
   g.Worker = DevWasmWorker;
   const events: Array<{ kind: string; [field: string]: unknown }> = [];
+  const gaveUp: unknown[] = [];
   const warned = console.warn;
   console.warn = () => {};
   try {
     const { RemoteVideoCanvasDecoder } = await importDevCopy("remote-video-decoder.ts");
     const noop = () => {};
-    const hooks = { onScreenCodecEvent: (e: { kind: string }) => events.push(e), onFramesDone: noop, onNeedsNewRun: noop, onFatal: noop, onStats: noop, onScreenRequest: noop, onScreenReset: noop, onScreenCodecGaveUp: noop };
+    const hooks = {
+      onScreenCodecEvent: (e: { kind: string }) => events.push(e),
+      onFramesDone: noop,
+      onNeedsNewRun: noop,
+      onFatal: noop,
+      onStats: noop,
+      onScreenRequest: noop,
+      onScreenReset: noop,
+      onScreenCodecGaveUp: (giveUp: unknown) => gaveUp.push(giveUp),
+      onScreenScalarChosen: noop,
+      onScreenRecovering: noop,
+    };
     const decoder = new RemoteVideoCanvasDecoder(canvas, { maxWidth: 3840, maxHeight: 2160 }, hooks);
     const streamHeader = Buffer.from(new Uint8Array(header64())).toString("base64");
     decoder.startVideoRun({ runId: 9, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "gsc1", streamHeader } });
-    decoder.submitVideoFrame(true, 1, new Uint8Array([1, 2, 3]), 10);
+    if (frames > 0) decoder.submitVideoFrame(true, 1, new Uint8Array([1, 2, 3]), 10);
     for (let waited = 0; events.length === 0 && waited < 300; waited += 5) await sleep(5);
-    return { decoder, events };
+    return { decoder, events, gaveUp };
   } finally {
     console.warn = warned;
     g.Worker = fakeWorker;
   }
 }
 
-test("trap@1 은 앱 로그의 decode-failed kind=trap 한 줄 — load 는 새 Worker 마다 다시 실패해 kind=load 세 줄로 곧바로 동영상 모드 단계에 닿는다", async () => {
+test("U9 trap@1 은 실패로 센다 — 앱 로그의 decode-failed kind=trap 한 줄, 그 Worker 는 못 쓰니 새 Worker 로", async () => {
   const trap = await devLogEvents("trap@1");
   await sleep(200);
   trap.decoder.stop();
   assert.deepEqual(
     trap.events.map(({ kind, failure, count, step }) => ({ kind, failure, count, step })),
-    [{ kind: "decodeFailed", failure: "trap", count: 1, step: "reset" }],
+    [{ kind: "decodeFailed", failure: "trap", count: 1, step: "freshWorker" }],
   );
   assert.match(String(trap.events[0].detail), /fault injection trap@1/);
+});
 
-  const load = await devLogEvents("load");
+test("U8 load: SIMD 판을 못 올리면 곧바로 스칼라, 스칼라도 못 올리면 다시 하지 않고 곧바로 끝(giveUpLoad) — loadSimd 는 스칼라에서 산다", async () => {
+  const load = await devLogEvents("load", 0);
   await sleep(200);
   load.decoder.stop();
   assert.deepEqual(
     load.events.map(({ kind, failure, count, step }) => ({ kind, failure, count, step })),
     [
-      { kind: "decodeFailed", failure: "load", count: 1, step: "reset" },
-      { kind: "decodeFailed", failure: "load", count: 2, step: "scalarWorker" },
-      { kind: "decodeFailed", failure: "load", count: 3, step: "videoMode" },
+      { kind: "decodeFailed", failure: "load", count: 1, step: "scalarWorker" },
+      { kind: "decodeFailed", failure: "load", count: 2, step: "giveUpLoad" },
     ],
   );
+  assert.equal(load.gaveUp.length, 1);
+  const giveUp = load.gaveUp[0] as { loadDetail: string | null; summary: { error: number; scalar: boolean } };
+  assert.match(String(giveUp.loadDetail), /fault injection load/);
+  assert.deepEqual([giveUp.summary.error, giveUp.summary.scalar], [2, true]);
+
+  const simdOnly = await devLogEvents("loadSimd", 0);
+  await sleep(200);
+  simdOnly.decoder.stop();
+  assert.deepEqual(
+    simdOnly.events.map(({ failure, step }) => ({ failure, step })),
+    [{ failure: "load", step: "scalarWorker" }],
+  );
+  assert.deepEqual(simdOnly.gaveUp, []);
 });
 
-test("stall@1 은 실패로 세지 않고 멎음 검사에서 worker-stalled 한 줄이 된다", async () => {
+test("U7 stall@1 은 멎음 검사에서 실패로 센다 — decode-failed kind=stall, 멎은 Worker 는 새로", async () => {
   const { decoder, events } = await devLogEvents("stall@1");
   assert.deepEqual(events, [], "a stalled worker does not answer, so nothing is logged yet");
   // 1초 주기 검사(가짜 setInterval 은 돌지 않는다)를 직접 부른다 — 넣은 장이 5초 넘게 안 나왔다
@@ -327,5 +358,8 @@ test("stall@1 은 실패로 세지 않고 멎음 검사에서 worker-stalled 한
   stallCheck.pending.oldestSubmittedAtMs = () => 0;
   stallCheck.restartStalledScreenWorker(60_000);
   decoder.stop();
-  assert.deepEqual(events, [{ kind: "workerStalled", count: 1, runId: 9 }]);
+  assert.deepEqual(
+    events.map(({ kind, failure, count, step, runId }) => ({ kind, failure, count, step, runId })),
+    [{ kind: "decodeFailed", failure: "stall", count: 1, step: "freshWorker", runId: 9 }],
+  );
 });
