@@ -81,6 +81,9 @@ struct DecidedMacroblock {
     pick: MacroblockPick,
     /// 이 MB 를 고른 층의 비트 추정(보정 계수용)
     estimated_bits: u32,
+    /// 변환 MB 가 계수를 쓴다(화면내, 또는 0 아닌 수준값이 있는 인터) — 오른쪽 · 아래 MB 의 [잔차 있음?] 문맥이 MB 마다 두 번 읽는다.
+    /// 읽을 때마다 수준값 3KB 를 훑던 것을 정할 때 한 번만 센다
+    residual: bool,
     /// 평면 · 칸(2x2)마다 복원 DC — 오른쪽 · 아래 MB 의 화면내 DC 예측이 읽는다
     dc: [[i32; 4]; 3],
     /// `transform_blocks` 순서의 블록마다 지그재그 순 수준값
@@ -253,6 +256,105 @@ fn reduce_quantized_block<const N: usize>(
     thinned
 }
 
+/// `reduce_quantized_block` 과 같은 값을, 양자화가 덤으로 낸 0 아닌 자리 비트(`nonzero`, 행 우선)로 낸다. 0 아닌 계수만 한 번 훑어 지그재그 순
+/// 비트(0 아님 · ±1)를 만들고 고립 ±1 은 비트 이동으로 찾는다. 다 0 으로 둘 때의 왜곡은 양자화 왜곡(`stats`)에 0 아닌 계수의 몫만 고쳐 센다 —
+/// 0 인 칸은 복원도 0 이라 두 왜곡의 몫이 같다. 블록 전체 제곱합과 지그재그 두 번 훑기가 블록마다(후보 하나에 7 ~ 23번) 들던 것을 없앤다.
+/// 실측(1080p · 눈금 40 · 한 스레드, 번갈아 세 번): 전체 화면 동영상 인코드 −4 ~ −5%.
+#[allow(clippy::too_many_arguments)]
+fn reduce_quantized_block_by_mask<const N: usize>(
+    coefficients: &[i32; N],
+    levels: &mut [i32; N],
+    stats: QuantizedBlockStats,
+    nonzero: &NonzeroMask,
+    zigzag_position: &[u8; N],
+    zigzag: &[usize],
+    quantizer: &DeadzoneQuantizer,
+    step: i32,
+    kind: usize,
+    intra: bool,
+    lambda: f32,
+) -> QuantizedBlockStats {
+    if stats.nonzero == 0 {
+        return stats;
+    }
+    let cost = |s: &QuantizedBlockStats| s.distortion as f32 + lambda * estimated_block_bits(kind, intra, s);
+    let kept_cost = cost(&stats);
+    let magnitude = |i: usize| coefficients[i].unsigned_abs().min(1 << 15) as i64;
+    let (mut coded, mut ones) = ([0u64; 4], [0u64; 4]);
+    let mut zero_distortion = stats.distortion;
+    for (word, &bits) in nonzero.iter().enumerate() {
+        let mut bits = bits;
+        while bits != 0 {
+            let i = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let (k, level) = (zigzag_position[i] as usize, levels[i].unsigned_abs());
+            coded[k >> 6] |= 1 << (k & 63);
+            ones[k >> 6] |= ((level == 1) as u64) << (k & 63);
+            // 양자화 커널과 같은 복원
+            let (m, restored) = (magnitude(i), ((level * quantizer.step as u32 + 8) >> 4).min(32767) as i64);
+            zero_distortion += m * m - (m - restored) * (m - restored);
+        }
+    }
+    let zero = QuantizedBlockStats { distortion: zero_distortion, nonzero: 0, length_sum: 0, end: 0 };
+    // 고립 = ±1 이고 지그재그 앞뒤 자리가 0(블록 밖은 0 으로 본다), DC 는 빼고
+    let isolated: [u64; 4] = std::array::from_fn(|w| {
+        let before = (coded[w] << 1) | if w > 0 { coded[w - 1] >> 63 } else { 0 };
+        let after = (coded[w] >> 1) | if w < 3 { coded[w + 1] << 63 } else { 0 };
+        ones[w] & !before & !after & if w == 0 { !1 } else { !0 }
+    });
+    let isolated_count: u32 = isolated.iter().map(|w| w.count_ones()).sum();
+    let restored_one = ((step as u32 + 8) >> 4).min(32767) as i64;
+    let mut thinned = stats;
+    for (word, &bits) in isolated.iter().enumerate() {
+        let mut bits = bits;
+        while bits != 0 {
+            let m = magnitude(zigzag[word * 64 + bits.trailing_zeros() as usize]);
+            bits &= bits - 1;
+            thinned.distortion += m * m - (m - restored_one).pow(2);
+        }
+    }
+    thinned.nonzero -= isolated_count;
+    thinned.length_sum -= isolated_count;
+    thinned.end = (0..4).rev().find(|&w| coded[w] & !isolated[w] != 0).map_or(0, |w| (w * 64 + 64 - (coded[w] & !isolated[w]).leading_zeros() as usize) as u32);
+    let thinned_cost = if isolated_count > 0 && thinned.nonzero > 0 { cost(&thinned) } else { f32::MAX };
+    let zero_cost = cost(&zero);
+    if kept_cost <= thinned_cost && kept_cost <= zero_cost {
+        return stats;
+    }
+    if zero_cost <= thinned_cost {
+        levels.fill(0);
+        return zero;
+    }
+    for (word, &bits) in isolated.iter().enumerate() {
+        let mut bits = bits;
+        while bits != 0 {
+            levels[zigzag[word * 64 + bits.trailing_zeros() as usize]] = 0;
+            bits &= bits - 1;
+        }
+    }
+    thinned
+}
+
+/// 양자화하고 계수를 줄인다(`reduce_quantized_block`). 양자화가 0 아닌 자리 비트를 덤으로 낸 길(AVX2)은 그 비트로 줄인다 — 값은 같다(시험).
+#[allow(clippy::too_many_arguments)]
+fn quantize_and_reduce_block<const N: usize>(
+    coefficients: &[i32; N],
+    levels: &mut [i32; N],
+    zigzag_position: &[u8; N],
+    zigzag: &[usize],
+    quantizer: &DeadzoneQuantizer,
+    step: i32,
+    kind: usize,
+    intra: bool,
+    lambda: f32,
+) -> QuantizedBlockStats {
+    let mut nonzero = [0; 4];
+    match quantize_block_with_nonzero_mask(coefficients, levels, zigzag_position, quantizer, &mut nonzero) {
+        (stats, true) => reduce_quantized_block_by_mask(coefficients, levels, stats, &nonzero, zigzag_position, zigzag, quantizer, step, kind, intra, lambda),
+        (stats, false) => reduce_quantized_block(coefficients, levels, stats, zigzag, step, kind, intra, lambda),
+    }
+}
+
 /// 블록 밝기 보상 a·p/64 + b(밝기만 b). 색은 a 만 — 복호기의 `apply_weight` 와 같은 식이다.
 fn apply_weight_to_plane(plane: &mut MacroblockPlane, luma: bool, scale: i32, offset: i32) {
     for v in plane.iter_mut() {
@@ -261,7 +363,7 @@ fn apply_weight_to_plane(plane: &mut MacroblockPlane, luma: bool, scale: i32, of
     }
 }
 
-/// 변환 · 양자화 전의 인터 후보: 밝기 예측(밝기 보상 전)과 줄 세우기 비용(SATD + √λ · 벡터 비트).
+/// 변환 · 양자화 전의 인터 후보: 밝기 예측(밝기 보상 전, `MacroblockWorkspace::lumas` 의 번호)과 줄 세우기 비용(SATD + √λ · 벡터 비트).
 #[derive(Clone, Copy)]
 struct InterProposal {
     mv: [i32; 2],
@@ -269,8 +371,42 @@ struct InterProposal {
     weight: Option<(i32, i32)>,
     four_vectors: Option<[[i32; 2]; 4]>,
     vector_cost: f32,
-    luma: MacroblockPlane,
+    luma: usize,
     rank: f32,
+}
+
+/// 밝기 예측 칸: 벡터마다(찾은 · 예측 · 목록 · 0 — 많아야 넷), 칸 벡터 넷 하나, 앞 장 참조 힌트.
+const VECTOR_LUMAS_MAX: usize = 4;
+const FOUR_VECTOR_LUMA: usize = VECTOR_LUMAS_MAX;
+const LUMA_PREDICTIONS_MAX: usize = VECTOR_LUMAS_MAX + 1 + MOTION_HINTS_PER_FRAME;
+
+/// MB 하나를 정하는 동안 쓰는 큰 버퍼 — 스레드마다 하나를 두고 MB 마다 덮어쓴다. 후보 · 색 시험 · 화면내 시험을 값으로 돌려받아 옮기고
+/// 정렬하던 때는 MB 하나에 수십 KB 를 복사해 L1 을 넘겼다. 여기 그 자리에 쓰고 후보는 번호로만 가리킨다 — 이번 MB 가 쓴 칸만 읽는다.
+/// 실측(1080p · 눈금 40 · 한 스레드, 번갈아 세 번): 전체 화면 동영상 인코드 −3 ~ −4%, 지도 끌기 −6 ~ −8%.
+struct MacroblockWorkspace {
+    lumas: [MacroblockPlane; LUMA_PREDICTIONS_MAX],
+    candidates: [InterCandidate; INTER_CANDIDATES_MEASURED],
+    sharp_prediction: [MacroblockPlane; 2],
+    sharp_levels: [[i32; 256]; 2],
+    intra: IntraTrial,
+    history: MacroblockPixels,
+}
+
+impl MacroblockWorkspace {
+    fn new() -> Box<MacroblockWorkspace> {
+        Box::new(MacroblockWorkspace {
+            lumas: [[0; 256]; LUMA_PREDICTIONS_MAX],
+            candidates: [InterCandidate::EMPTY; INTER_CANDIDATES_MEASURED],
+            sharp_prediction: [[0; 256]; 2],
+            sharp_levels: [[0; 256]; 2],
+            intra: IntraTrial { luma8_levels: [[0; 64]; 4], luma8_pixels: [0; 256], luma16_levels: [0; 256], chroma_levels: [[0; 256]; 2] },
+            history: EMPTY_MACROBLOCK,
+        })
+    }
+}
+
+thread_local! {
+    static MACROBLOCK_WORKSPACE: std::cell::RefCell<Option<Box<MacroblockWorkspace>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// 벡터 하나짜리 인터 MB 의 머리 비트 추정: 벡터 + [잔차?] 몫 1, 밝기 보상이면 플래그와 a · b.
@@ -305,10 +441,43 @@ struct InterCandidate {
     chroma_levels: [[i32; 256]; 2],
 }
 
-/// 인터 후보 하나의 색 쪽(필터 하나): Cb · Cr 예측, 수준값(행 우선), 잔차 없음의 오차, 잔차를 보낼 때의 비트 · 왜곡.
+impl InterCandidate {
+    const EMPTY: InterCandidate = InterCandidate {
+        mv: [0, 0],
+        reference: 0,
+        four_vectors: None,
+        sharp_chroma: false,
+        weighted: false,
+        weight_scale: 64,
+        weight_offset: 0,
+        vector_cost: 0.0,
+        prediction: EMPTY_MACROBLOCK,
+        luma_squared_error: 0,
+        luma8: (0.0, 0.0, 0),
+        luma16: (0.0, 0.0, 0),
+        luma8_levels: [[0; 64]; 4],
+        luma8_split: [false; 4],
+        luma16_levels: [0; 256],
+        chroma_levels: [[0; 256]; 2],
+    };
+
+    fn chroma_motion(&self) -> ChromaMotion {
+        ChromaMotion { mv: self.mv, reference: self.reference, four_vectors: self.four_vectors, weight_scale: self.weighted.then_some(self.weight_scale) }
+    }
+}
+
+/// 색 예측에 드는 후보의 움직임(후보에서 떼어 낸 값 — 색 예측 · 수준값을 후보 안에 바로 쓰려고).
+#[derive(Clone, Copy)]
+struct ChromaMotion {
+    mv: [i32; 2],
+    reference: usize,
+    four_vectors: Option<[[i32; 2]; 4]>,
+    /// 밝기 보상이면 배율
+    weight_scale: Option<i32>,
+}
+
+/// 인터 후보 하나의 색 쪽(필터 하나) 비용: 잔차 없음의 오차, 잔차를 보낼 때의 비트 · 왜곡. 예측 · 수준값은 부른 쪽이 준 자리에 쓴다.
 struct ChromaTrial {
-    prediction: [MacroblockPlane; 2],
-    levels: [[i32; 256]; 2],
     error: i64,
     bits: f32,
     distortion: i64,
@@ -661,9 +830,7 @@ impl FrameDecision<'_> {
         let list = self.frame_vectors;
         let top = self.band_top[mby as usize];
         let model = &self.layer.model;
-        let has_residual = |x: i32, y: i32| -> bool {
-            (y >= top).then(|| self.transform_neighbour(x, y)).flatten().is_some_and(|d| !d.pick.skip && (d.pick.intra || d.levels.iter().any(|b| b.iter().any(|&v| v != 0))))
-        };
+        let has_residual = |x: i32, y: i32| -> bool { (y >= top).then(|| self.transform_neighbour(x, y)).flatten().is_some_and(|d| d.residual) };
         let residual_flag = &model.inter_residual[has_residual(mbx - 1, mby) as usize + 2 * has_residual(mbx, mby - 1) as usize];
         let residual = [adaptive_bit_cost(residual_flag, false), adaptive_bit_cost(residual_flag, true)];
         // 참조 번호: 문법(`TransformBandSyntax::code_macroblock`)과 같은 나무 · 문맥(왼쪽 MB 의 참조 번호)
@@ -899,7 +1066,6 @@ impl FrameDecision<'_> {
         let filter_bits = if fraction { adaptive_bit_cost(&l.model.sharp_chroma_prediction, sharp) } else { 0.0 };
         let bits = pricing.reference[0] + inter_vector_cost(&pricing, v, None) + filter_bits + pricing.residual[0];
         out.pick = MacroblockPick { t16: true, weight_scale: 64, mv: v, sharp_chroma: sharp, ..MacroblockPick::default() };
-        out.levels = [[0; 256]; 6];
         out.pixels = prediction;
         Some((bits, squared_error(source, &prediction)))
     }
@@ -914,32 +1080,39 @@ impl FrameDecision<'_> {
         }
         let mut source = EMPTY_MACROBLOCK;
         load_macroblock_pixels(self.picture, l.width, l.height, mbx, mby, &mut source);
+        // 수준값은 여기서 한 번만 비운다 — `choose` 의 복원은 고른 배치의 블록만 채운다
         let mut decided = DecidedMacroblock {
             transform: false,
             pick: MacroblockPick::default(),
             estimated_bits: 0,
+            residual: false,
             dc: [[0; 4]; 3],
             levels: [[0; 256]; 6],
             pixels: EMPTY_MACROBLOCK,
         };
         let (x, y) = (mbx as usize, mby as usize);
         let neighbour_is_transform = if mbx > 0 { self.transform_neighbour(mbx - 1, mby) } else { self.transform_neighbour(mbx, mby - 1) }.is_some();
-        let (quote, transform_bits, distortion) = if neighbour_is_transform {
-            let (bits, distortion) = self.choose(mbx, mby, &source, f32::INFINITY, &mut decided);
-            let transform_bits = bits.round() as u32;
-            // 상한 −1 = 무손실 추정 없이 변환 쪽 단가만 받는다
-            let transform_cost = bundle_quote(x, y, -1.0).transform_cost(transform_bits, distortion);
-            (bundle_quote(x, y, transform_cost), transform_bits, distortion)
-        } else {
-            let quote = bundle_quote(x, y, f64::INFINITY);
-            let (bits, distortion) = self.choose(mbx, mby, &source, quote.transform_ceiling(self.lambda), &mut decided);
-            (quote, bits.round() as u32, distortion)
-        };
+        let (quote, transform_bits, distortion) = MACROBLOCK_WORKSPACE.with_borrow_mut(|work| {
+            let work = work.get_or_insert_with(MacroblockWorkspace::new);
+            if neighbour_is_transform {
+                let (bits, distortion) = self.choose(mbx, mby, &source, f32::INFINITY, &mut decided, work);
+                let transform_bits = bits.round() as u32;
+                // 상한 −1 = 무손실 추정 없이 변환 쪽 단가만 받는다
+                let transform_cost = bundle_quote(x, y, -1.0).transform_cost(transform_bits, distortion);
+                (bundle_quote(x, y, transform_cost), transform_bits, distortion)
+            } else {
+                let quote = bundle_quote(x, y, f64::INFINITY);
+                let (bits, distortion) = self.choose(mbx, mby, &source, quote.transform_ceiling(self.lambda), &mut decided, work);
+                (quote, bits.round() as u32, distortion)
+            }
+        });
         if quote.transform_cost(transform_bits, distortion) >= quote.cost {
             decided.estimated_bits = quote.exact_bits;
         } else {
             decided.transform = true;
             decided.estimated_bits = transform_bits;
+            let p = &decided.pick;
+            decided.residual = !p.skip && (p.intra || decided.levels.as_flattened().iter().fold(0, |any, &v| any | v) != 0);
             for (plane, dc) in decided.dc.iter_mut().enumerate() {
                 for (quadrant, v) in dc.iter_mut().enumerate() {
                     *v = quadrant_dc(&decided.pixels.planes[plane], quadrant);
@@ -952,7 +1125,7 @@ impl FrameDecision<'_> {
 
     /// MB 하나의 결정. `out` 에 결정과(변환으로 보낼 때 쓸) 수준값 · 복원 화소를 남긴다. 반환 = (비트 추정, 왜곡 SSE(x4 영역)).
     /// `ceiling` = 이 값(J) 이상인 변환 결정은 묶음에 지므로 그런 후보는 끝까지 재지 않는다(`BundleQuote::transform_ceiling`).
-    fn choose(&self, mbx: i32, mby: i32, source: &MacroblockPixels, ceiling: f32, out: &mut DecidedMacroblock) -> (f32, i64) {
+    fn choose(&self, mbx: i32, mby: i32, source: &MacroblockPixels, ceiling: f32, out: &mut DecidedMacroblock, work: &mut MacroblockWorkspace) -> (f32, i64) {
         let l = self.layer;
         let (x0, y0) = (mbx * 16, mby * 16);
         let lambda = self.lambda;
@@ -977,14 +1150,13 @@ impl FrameDecision<'_> {
         let mut best = BestSoFar { choice: BestChoice::Skip, cost: f32::MAX, distortion: 0 };
         best.consider(BestChoice::Skip, lambda, 1.0, skip_error);
 
-        let mut candidates = [None::<InterCandidate>; INTER_CANDIDATES_MEASURED];
-        let inter_sad = if self.intra_only { u32::MAX } else { self.choose_inter(mbx, mby, source, ceiling, freed, &mut best, &mut candidates) };
-        let intra = self.intra_trial(mbx, mby, source, inter_sad, ceiling, &mut best);
+        let inter_sad = if self.intra_only { u32::MAX } else { self.choose_inter(mbx, mby, source, ceiling, freed, &mut best, work) };
+        let intra = self.intra_trial(mbx, mby, source, inter_sad, ceiling, &mut best, &mut work.intra);
         let bits = (best.cost - best.distortion as f32) / lambda;
         match best.choice {
             BestChoice::Skip => {}
             BestChoice::Inter(k, layout) => {
-                let c = candidates[k].as_ref().expect("counted");
+                let c = &work.candidates[k];
                 out.pick = MacroblockPick {
                     // 잔차 없음(layout 0)은 문법으로 16x16 플래그 + 빈 블록 셋이다
                     t16: layout != 8,
@@ -1001,8 +1173,9 @@ impl FrameDecision<'_> {
                 self.reconstruct_inter(mbx, mby, c, layout, out);
             }
             BestChoice::Intra { t16 } => {
+                assert!(intra, "intra was tried");
                 out.pick = MacroblockPick { intra: true, t16, ..MacroblockPick::default() };
-                self.reconstruct_intra(mbx, mby, intra.as_ref().expect("intra was tried"), t16, out);
+                self.reconstruct_intra(mbx, mby, &work.intra, t16, out);
             }
         }
         (bits, best.distortion)
@@ -1019,7 +1192,7 @@ impl FrameDecision<'_> {
         ceiling: f32,
         freed: bool,
         best: &mut BestSoFar,
-        candidates: &mut [Option<InterCandidate>; INTER_CANDIDATES_MEASURED],
+        work: &mut MacroblockWorkspace,
     ) -> u32 {
         let l = self.layer;
         let (x0, y0) = (mbx * 16, mby * 16);
@@ -1038,49 +1211,55 @@ impl FrameDecision<'_> {
         };
         // 후보(벡터 · 밝기 보상 · 칸 벡터 넷)마다 밝기 예측을 만들고 SATD + √λ · 벡터 비트로 줄을 세워, 앞의 `INTER_CANDIDATES_MEASURED` 개만
         // 변환 · 양자화까지 한 진짜 J 로 견준다 — 후보 셋 넷의 변환이 MB 결정 시간의 대부분이었다
+        let MacroblockWorkspace { lumas, candidates, sharp_prediction, sharp_levels, history, .. } = work;
         let mut proposals = [None::<InterProposal>; INTER_CANDIDATES_MAX];
         let mut proposed = 0;
         let mut inter_sad = sad16;
-        let mut propose = |mv: [i32; 2], weight: Option<(i32, i32)>, four_vectors: Option<[[i32; 2]; 4]>, luma: MacroblockPlane, reference: usize| {
+        let mut propose = |mv: [i32; 2], weight: Option<(i32, i32)>, four_vectors: Option<[[i32; 2]; 4]>, luma: usize, plane: &MacroblockPlane, reference: usize| {
             let vector_cost = pricing.reference[reference]
                 + match four_vectors {
                     Some(vectors) => 1.0 + four_vector_bits(&pricing, &vectors) + 1.0,
                     None => inter_vector_cost(&pricing, mv, weight),
                 };
-            let mut weighted = luma;
-            if let Some((scale, offset)) = weight {
-                apply_weight_to_plane(&mut weighted, true, scale, offset);
-            }
-            let rank = sum_of_absolute_transformed_differences(&source.planes[0], &weighted) as f32 + lambda_sad * vector_cost;
+            let satd = match weight {
+                Some((scale, offset)) => {
+                    let mut weighted = *plane;
+                    apply_weight_to_plane(&mut weighted, true, scale, offset);
+                    sum_of_absolute_transformed_differences(&source.planes[0], &weighted)
+                }
+                None => sum_of_absolute_transformed_differences(&source.planes[0], plane),
+            };
+            let rank = satd as f32 + lambda_sad * vector_cost;
             proposals[proposed] = Some(InterProposal { mv, reference, weight, four_vectors, vector_cost, luma, rank });
             proposed += 1;
         };
         // 밝기 예측(8탭)은 벡터마다 한 번 — 밝기 보상 후보는 같은 예측에 a · b 만 입힌다
-        let mut luma_predictions: [([i32; 2], MacroblockPlane); 4] = [([0, 0], [0; 256]); 4];
-        let mut predicted_vectors = 0;
-        let mut luma_prediction_for = |v: [i32; 2]| -> MacroblockPlane {
-            if let Some((_, p)) = luma_predictions[..predicted_vectors].iter().find(|(w, _)| *w == v) {
-                return *p;
+        let mut predicted_vectors = [[0i32; 2]; VECTOR_LUMAS_MAX];
+        let mut predicted_count = 0;
+        let mut luma_prediction_for = |lumas: &mut [MacroblockPlane; LUMA_PREDICTIONS_MAX], v: [i32; 2]| -> usize {
+            if let Some(i) = predicted_vectors[..predicted_count].iter().position(|&w| w == v) {
+                return i;
             }
-            let mut p = [0i16; 256];
-            interpolate_luma_quarter_pel(&l.reference[0], x0, y0, v, &mut p);
-            luma_predictions[predicted_vectors] = (v, p);
-            predicted_vectors += 1;
-            p
+            interpolate_luma_quarter_pel(&l.reference[0], x0, y0, v, &mut lumas[predicted_count]);
+            predicted_vectors[predicted_count] = v;
+            predicted_count += 1;
+            predicted_count - 1
         };
-        propose(mv, None, None, luma_prediction_for(mv), 0);
+        let i = luma_prediction_for(lumas, mv);
+        propose(mv, None, None, i, &lumas[i], 0);
         // 예측 벡터 그대로(벡터 차분 0)도 따로 비교한다 — 잡음 속 ±1/4 화소 흔들림이 벡터 비트를 먹는다
         if predicted != mv && l.vector_in_range(x0, y0, 16, predicted) {
-            propose(predicted, None, None, luma_prediction_for(predicted), 0);
+            let i = luma_prediction_for(lumas, predicted);
+            propose(predicted, None, None, i, &lumas[i], 0);
         }
         // 목록 벡터는 번호 비트가 싸다 — 탐색이 1/4 화소 옆을 골랐어도 비용으로 다시 견준다
         if let Some(v) = cheapest_listed.filter(|&v| v != mv && v != predicted) {
-            propose(v, None, None, luma_prediction_for(v), 0);
+            let i = luma_prediction_for(lumas, v);
+            propose(v, None, None, i, &lumas[i], 0);
         }
         if let Some(vectors) = (!freed).then(|| self.four_vector_search(source, mbx, mby, mv, sad16, &pricing, lambda_sad)).flatten() {
-            let mut luma = [0i16; 256];
-            four_vector_plane(&l.reference[0], x0, y0, &vectors, interpolate_luma_quarter_pel, &mut luma);
-            propose(vectors[0], None, Some(vectors), luma, 0);
+            four_vector_plane(&l.reference[0], x0, y0, &vectors, interpolate_luma_quarter_pel, &mut lumas[FOUR_VECTOR_LUMA]);
+            propose(vectors[0], None, Some(vectors), FOUR_VECTOR_LUMA, &lumas[FOUR_VECTOR_LUMA], 0);
         }
         // 밝기 보상은 찾은 벡터 · 0 벡터 · 예측 벡터 셋에 각각 시험한다: 밝기가 바뀌면 보상 없는 SAD 탐색이 엉뚱한 벡터를 고르기 쉽다
         let mut tried: [[i32; 2]; 3] = [[i32::MIN; 2]; 3];
@@ -1089,18 +1268,19 @@ impl FrameDecision<'_> {
                 continue;
             }
             tried[k] = v;
-            let plain = luma_prediction_for(v);
-            if let Some((scale, offset, weighted_sad)) = weighted_prediction_fit(&source.planes[0], &plain, lambda_sad, sad16) {
+            let i = luma_prediction_for(lumas, v);
+            if let Some((scale, offset, weighted_sad)) = weighted_prediction_fit(&source.planes[0], &lumas[i], lambda_sad, sad16) {
                 inter_sad = inter_sad.min(weighted_sad);
-                propose(v, Some((scale, offset)), None, plain, 0);
+                propose(v, Some((scale, offset)), None, i, &lumas[i], 0);
             }
         }
         if l.older_references_in_frame && !freed {
-            for &(age, v) in &l.search.older_hints {
+            for (h, &(age, v)) in l.search.older_hints.iter().enumerate() {
                 if l.vector_in_range(x0, y0, 16, v) {
-                    let mut pixels = EMPTY_MACROBLOCK;
-                    load_history_macroblock(self.history[age], l.width, l.height, x0 + (v[0] >> 2), y0 + (v[1] >> 2), &mut pixels);
-                    propose(v, None, None, pixels.planes[0], age);
+                    load_history_macroblock(self.history[age], l.width, l.height, x0 + (v[0] >> 2), y0 + (v[1] >> 2), history);
+                    let i = FOUR_VECTOR_LUMA + 1 + h;
+                    lumas[i] = history.planes[0];
+                    propose(v, None, None, i, &lumas[i], age);
                 }
             }
         }
@@ -1110,13 +1290,10 @@ impl FrameDecision<'_> {
         let first_rank = proposals.first().and_then(|p| p.as_ref()).map_or(0.0, |p| p.rank);
         let within_reach = |p: &Option<InterProposal>| p.as_ref().is_some_and(|p| p.rank <= first_rank * INTER_RANK_SCALE);
         let count = proposals.iter().take(INTER_CANDIDATES_MEASURED).take_while(|p| within_reach(p)).count();
-        for (slot, p) in candidates.iter_mut().zip(proposals.iter().flatten().take(count)) {
-            let mut c = self.inter_candidate(source, p.mv, p.weight, &pricing, p.luma);
-            c.reference = p.reference;
-            c.four_vectors = p.four_vectors;
-            c.vector_cost = p.vector_cost;
-            *slot = Some(c);
+        for (c, p) in candidates.iter_mut().zip(proposals.iter().flatten().take(count)) {
+            self.inter_candidate(source, p, &lumas[p.luma], c);
         }
+        let candidates = &mut candidates[..count];
         // 밝기 비용(+ 벡터 비트)이 하한이다 — 싼 후보부터 색을 더해 보고, 하한이 지금 최선 이상이면 색을 재지 않는다
         let lower_bound = |c: &InterCandidate| -> f32 {
             let no_residual = c.luma_squared_error as f32 + lambda * pricing.residual[0];
@@ -1124,36 +1301,40 @@ impl FrameDecision<'_> {
         };
         let mut order: [usize; INTER_CANDIDATES_MEASURED] = std::array::from_fn(|i| i);
         let order = &mut order[..count];
-        order.sort_by(|&a, &b| {
-            let (a, b) = (candidates[a].as_ref(), candidates[b].as_ref());
-            lower_bound(a.expect("counted")).total_cmp(&lower_bound(b.expect("counted")))
-        });
+        order.sort_by(|&a, &b| lower_bound(&candidates[a]).total_cmp(&lower_bound(&candidates[b])));
         for &k in order.iter() {
-            let c = candidates[k].as_mut().expect("counted");
+            let c = &mut candidates[k];
             if lower_bound(c) >= best.cost.min(ceiling) {
                 continue;
             }
             let filter_bits = self.chroma_filter_bits(c, false);
-            let chroma = self.chroma_trial(source, c, x0, y0, false);
+            let motion = c.chroma_motion();
+            let [_, cb, cr] = &mut c.prediction.planes;
+            let chroma = self.chroma_trial(source, motion, x0, y0, false, [cb, cr], &mut c.chroma_levels);
             self.consider_chroma(k, c, &chroma, filter_bits, &pricing, best);
-            c.prediction.planes[1..3].copy_from_slice(&chroma.prediction);
-            c.chroma_levels = chroma.levels;
         }
         // 8탭 색은 쌍선형으로 고른 가장 싼 인터 후보에서만 더 잰다(벡터를 먼저 고르고 필터를 고르는 두 단계 — Wedi 2002 의 필터 선택 차례)
         if let BestChoice::Inter(k, _) = best.choice {
-            let c = candidates[k].as_mut().expect("counted");
+            let c = &mut candidates[k];
             if has_fraction(&c.four_vectors.unwrap_or([c.mv; 4])) {
                 let before = best.cost;
-                let sharp = self.chroma_trial(source, c, x0, y0, true);
+                let [sharp_cb, sharp_cr] = &mut *sharp_prediction;
+                let sharp = self.chroma_trial(source, c.chroma_motion(), x0, y0, true, [sharp_cb, sharp_cr], sharp_levels);
                 self.consider_chroma(k, c, &sharp, self.chroma_filter_bits(c, true), &pricing, best);
                 if best.cost < before {
                     c.sharp_chroma = true;
-                    c.prediction.planes[1..3].copy_from_slice(&sharp.prediction);
-                    c.chroma_levels = sharp.levels;
+                    c.prediction.planes[1..3].copy_from_slice(sharp_prediction);
+                    c.chroma_levels = *sharp_levels;
                 }
             }
         }
         inter_sad
+    }
+
+    /// 이 장의 양자화기(화면내 · 인터)와 λ 로 `quantize_and_reduce_block`.
+    fn quantize_and_reduce<const N: usize>(&self, coefficients: &[i32; N], levels: &mut [i32; N], zigzag_position: &[u8; N], zigzag: &[usize], kind: usize, intra: bool) -> QuantizedBlockStats {
+        let quantizer = if intra { &self.intra } else { &self.inter };
+        quantize_and_reduce_block(coefficients, levels, zigzag_position, zigzag, quantizer, self.step, kind, intra, self.lambda)
     }
 
     /// [색 8탭?] 의 비트(장 시작 확률) — 벡터에 부화소 몫이 없으면 문법에 없다.
@@ -1175,10 +1356,11 @@ impl FrameDecision<'_> {
         best.consider(BestChoice::Inter(k, 16), lambda, residual_bits + c.luma16.1, c.luma16.2 + chroma.distortion);
     }
 
-    /// 인터 후보의 색 예측(필터 하나)과 그 잔차의 수준값 · 비용.
-    fn chroma_trial(&self, source: &MacroblockPixels, c: &InterCandidate, x0: i32, y0: i32, sharp: bool) -> ChromaTrial {
-        let mut trial = ChromaTrial { prediction: [[0; 256]; 2], levels: [[0; 256]; 2], error: 0, bits: 0.0, distortion: 0 };
-        for (k, prediction) in trial.prediction.iter_mut().enumerate() {
+    /// 인터 후보의 색 예측(필터 하나)을 `predictions` 에, 그 잔차의 수준값(행 우선)을 `levels` 에 쓰고 비용을 돌려준다.
+    #[allow(clippy::too_many_arguments)]
+    fn chroma_trial(&self, source: &MacroblockPixels, c: ChromaMotion, x0: i32, y0: i32, sharp: bool, predictions: [&mut MacroblockPlane; 2], levels: &mut [[i32; 256]; 2]) -> ChromaTrial {
+        let mut trial = ChromaTrial { error: 0, bits: 0.0, distortion: 0 };
+        for (k, (prediction, levels)) in predictions.into_iter().zip(levels.iter_mut()).enumerate() {
             let plane = k + 1;
             if c.reference > 0 {
                 let mut pixels = EMPTY_MACROBLOCK;
@@ -1191,57 +1373,41 @@ impl FrameDecision<'_> {
                 None => chroma_interpolation(sharp)(reference, x0, y0, c.mv, prediction),
                 Some(vectors) => four_vector_plane(reference, x0, y0, &vectors, chroma_interpolation(sharp), prediction),
             }
-            if c.weighted {
-                apply_weight_to_plane(prediction, false, c.weight_scale, c.weight_offset);
+            if let Some(scale) = c.weight_scale {
+                // 색에는 오프셋이 없다
+                apply_weight_to_plane(prediction, false, scale, 0);
             }
             trial.error += sum_of_squared_differences(&source.planes[plane], prediction);
             let coefficients = forward_dct16_of_residual(&source.planes[plane], Some(prediction));
-            let levels = &mut trial.levels[k];
-            let stats = quantize_block(&coefficients, levels, &ZIGZAG_POSITION16, &self.inter);
-            let stats = reduce_quantized_block(&coefficients, levels, stats, &ZIGZAG16, self.step, 2, false, self.lambda);
+            let stats = self.quantize_and_reduce(&coefficients, levels, &ZIGZAG_POSITION16, &ZIGZAG16, 2, false);
             trial.bits += estimated_block_bits(2, false, &stats);
             trial.distortion += stats.distortion;
         }
         trial
     }
 
-    /// 인터 후보의 밝기 쪽 비용까지. 색 예측 · 색 비용은 하한을 넘긴 뒤에만 채운다.
-    fn inter_candidate(&self, source: &MacroblockPixels, mv: [i32; 2], weight: Option<(i32, i32)>, pricing: &InterMacroblockPricing, luma: MacroblockPlane) -> InterCandidate {
+    /// 인터 후보의 밝기 쪽 비용까지를 `c` 에 쓴다. 색 예측 · 색 비용은 하한을 넘긴 뒤에만 채운다.
+    fn inter_candidate(&self, source: &MacroblockPixels, p: &InterProposal, luma: &MacroblockPlane, c: &mut InterCandidate) {
         let lambda = self.lambda;
-        let mut prediction = EMPTY_MACROBLOCK;
-        prediction.planes[0] = luma;
-        let (weight_scale, weight_offset) = weight.unwrap_or((64, 0));
-        if weight.is_some() {
-            apply_weight_to_plane(&mut prediction.planes[0], true, weight_scale, weight_offset);
+        let (weight_scale, weight_offset) = p.weight.unwrap_or((64, 0));
+        (c.mv, c.reference, c.four_vectors, c.vector_cost) = (p.mv, p.reference, p.four_vectors, p.vector_cost);
+        (c.sharp_chroma, c.weighted, c.weight_scale, c.weight_offset) = (false, p.weight.is_some(), weight_scale, weight_offset);
+        c.luma8_split = [false; 4];
+        let prediction = &mut c.prediction.planes[0];
+        *prediction = *luma;
+        if p.weight.is_some() {
+            apply_weight_to_plane(prediction, true, weight_scale, weight_offset);
         }
-        let vector_cost = inter_vector_cost(pricing, mv, weight);
-        let mut c = InterCandidate {
-            mv,
-            reference: 0,
-            four_vectors: None,
-            sharp_chroma: false,
-            weighted: weight.is_some(),
-            weight_scale,
-            weight_offset,
-            vector_cost,
-            prediction,
-            luma_squared_error: sum_of_squared_differences(&source.planes[0], &prediction.planes[0]),
-            luma8: (0.0, 0.0, 0),
-            luma16: (0.0, 0.0, 0),
-            luma8_levels: [[0; 64]; 4],
-            luma8_split: [false; 4],
-            luma16_levels: [0; 256],
-            chroma_levels: [[0; 256]; 2],
-        };
+        let prediction = &c.prediction.planes[0];
+        c.luma_squared_error = sum_of_squared_differences(&source.planes[0], prediction);
         // 비트에 8x8 은 0.5, 16x16 은 1 비트(배치 플래그 몫)를 더한다
         let (mut bits8, mut distortion8) = (0.5, 0i64);
         for (b, levels) in c.luma8_levels.iter_mut().enumerate() {
             let (ox, oy) = ((b & 1) * 8, (b >> 1) * 8);
-            let coefficients = forward_dct8_of_residual(&source.planes[0], Some(&prediction.planes[0]), ox, oy);
-            let stats = quantize_block(&coefficients, levels, &ZIGZAG_POSITION8, &self.inter);
-            let stats = reduce_quantized_block(&coefficients, levels, stats, &ZIGZAG8, self.step, 0, false, lambda);
+            let coefficients = forward_dct8_of_residual(&source.planes[0], Some(prediction), ox, oy);
+            let stats = self.quantize_and_reduce(&coefficients, levels, &ZIGZAG_POSITION8, &ZIGZAG8, 0, false);
             let (mut bits, mut distortion) = (estimated_block_bits(0, false, &stats), stats.distortion);
-            if let Some((split_levels, split_bits, split_distortion)) = self.split_trial(&source.planes[0], &prediction.planes[0], ox, oy, distortion as f32 + lambda * bits) {
+            if let Some((split_levels, split_bits, split_distortion)) = self.split_trial(&source.planes[0], prediction, ox, oy, distortion as f32 + lambda * bits) {
                 *levels = split_levels;
                 c.luma8_split[b] = true;
                 (bits, distortion) = (split_bits, split_distortion);
@@ -1249,13 +1415,11 @@ impl FrameDecision<'_> {
             bits8 += bits;
             distortion8 += distortion;
         }
-        let coefficients = forward_dct16_of_residual(&source.planes[0], Some(&prediction.planes[0]));
-        let stats = quantize_block(&coefficients, &mut c.luma16_levels, &ZIGZAG_POSITION16, &self.inter);
-        let stats = reduce_quantized_block(&coefficients, &mut c.luma16_levels, stats, &ZIGZAG16, self.step, 2, false, lambda);
+        let coefficients = forward_dct16_of_residual(&source.planes[0], Some(prediction));
+        let stats = self.quantize_and_reduce(&coefficients, &mut c.luma16_levels, &ZIGZAG_POSITION16, &ZIGZAG16, 2, false);
         let bits16 = 1.0 + estimated_block_bits(2, false, &stats);
         c.luma8 = (distortion8 as f32 + lambda * bits8, bits8, distortion8);
         c.luma16 = (stats.distortion as f32 + lambda * bits16, bits16, stats.distortion);
-        c
     }
 
     /// 인터 밝기 8x8 하나를 4x4 넷으로: 나눈 쪽의 J 가 `unsplit_cost` 보다 작을 때만 (4x4 넷의 행 우선 수준값, 비트, 왜곡).
@@ -1267,11 +1431,10 @@ impl FrameDecision<'_> {
             return None;
         }
         let (mut levels, mut bits, mut distortion) = ([0i32; 64], 1.0f32, 0i64);
-        for (s, part) in levels.chunks_exact_mut(16).enumerate() {
-            let coefficients = &forward_dct4_of_residual(source, Some(prediction), ox + (s & 1) * 4, oy + (s >> 1) * 4);
+        let quad = forward_dct4_quad_of_residual(source, Some(prediction), ox, oy);
+        for (coefficients, part) in quad.iter().zip(levels.chunks_exact_mut(16)) {
             let part: &mut [i32; 16] = part.try_into().expect("16 levels");
-            let stats = quantize_block(coefficients, part, &ZIGZAG_POSITION4, &self.inter);
-            let stats = reduce_quantized_block(coefficients, part, stats, &ZIGZAG4, self.step, 0, false, lambda);
+            let stats = self.quantize_and_reduce(coefficients, part, &ZIGZAG_POSITION4, &ZIGZAG4, 0, false);
             bits += estimated_block_bits(0, false, &stats);
             distortion += stats.distortion;
         }
@@ -1279,8 +1442,9 @@ impl FrameDecision<'_> {
     }
 
     /// 화면내 후보: 8x8 평균에서의 SAD 가 인터보다 작을 때만 잰다(화면내 잔차가 인터보다 클 것으로 보이는 MB 를 건너뛰는 근사 가지치기).
-    /// 밝기 두 배치를 먼저 재고, 밝기 비용만으로 지금 최선을 못 이기면 색은 재지 않는다.
-    fn intra_trial(&self, mbx: i32, mby: i32, source: &MacroblockPixels, inter_sad: u32, ceiling: f32, best: &mut BestSoFar) -> Option<IntraTrial> {
+    /// 밝기 두 배치를 먼저 재고, 밝기 비용만으로 지금 최선을 못 이기면 색은 재지 않는다. 견주었으면(`trial` 을 다 채웠으면) true.
+    #[allow(clippy::too_many_arguments)]
+    fn intra_trial(&self, mbx: i32, mby: i32, source: &MacroblockPixels, inter_sad: u32, ceiling: f32, best: &mut BestSoFar, trial: &mut IntraTrial) -> bool {
         let lambda = self.lambda;
         let mut intra_sad = 0u32;
         for b in 0..4 {
@@ -1299,10 +1463,9 @@ impl FrameDecision<'_> {
             }
         }
         if intra_sad >= inter_sad {
-            return None;
+            return false;
         }
         let (cx, cy) = (mbx * 2, mby * 2);
-        let mut trial = IntraTrial { luma8_levels: [[0; 64]; 4], luma8_pixels: [0; 256], luma16_levels: [0; 256], chroma_levels: [[0; 256]; 2] };
         // 8x8: 블록 차례로 양자화 → 복원(다음 블록의 DC 예측이 이 블록의 복원 DC 를 읽는다)
         let (mut bits8, mut distortion8) = (0.5f32, 0i64);
         let mut local = [None; 4];
@@ -1312,8 +1475,7 @@ impl FrameDecision<'_> {
             let mut coefficients = forward_dct8_of_residual(&source.planes[0], None, ox, oy);
             coefficients[0] -= dc;
             let mut raster = [0i32; 64];
-            let stats = quantize_block(&coefficients, &mut raster, &ZIGZAG_POSITION8, &self.intra);
-            let stats = reduce_quantized_block(&coefficients, &mut raster, stats, &ZIGZAG8, self.step, 0, true, lambda);
+            let stats = self.quantize_and_reduce(&coefficients, &mut raster, &ZIGZAG_POSITION8, &ZIGZAG8, 0, true);
             bits8 += estimated_block_bits(0, true, &stats);
             distortion8 += stats.distortion;
             for (k, &at) in ZIGZAG8.iter().enumerate() {
@@ -1326,26 +1488,24 @@ impl FrameDecision<'_> {
         let dc16 = self.predicted_dc(0, cx, cy, mbx, mby, &none);
         let mut coefficients = forward_dct16_of_residual(&source.planes[0], None);
         coefficients[0] -= dc16 * 2;
-        let stats = quantize_block(&coefficients, &mut trial.luma16_levels, &ZIGZAG_POSITION16, &self.intra);
-        let stats = reduce_quantized_block(&coefficients, &mut trial.luma16_levels, stats, &ZIGZAG16, self.step, 2, true, lambda);
+        let stats = self.quantize_and_reduce(&coefficients, &mut trial.luma16_levels, &ZIGZAG_POSITION16, &ZIGZAG16, 2, true);
         let bits16 = 1.0 + estimated_block_bits(2, true, &stats);
         let luma_cost = (distortion8 as f32 + lambda * bits8).min(stats.distortion as f32 + lambda * bits16);
         if luma_cost + lambda * 2.0 >= best.cost.min(ceiling) {
-            return None;
+            return false;
         }
         let (mut chroma_bits, mut chroma_distortion) = (0.0, 0i64);
         for plane in 1..3 {
             let mut coefficients = forward_dct16_of_residual(&source.planes[plane], None);
             coefficients[0] -= self.predicted_dc(plane, cx, cy, mbx, mby, &none) * 2;
             let levels = &mut trial.chroma_levels[plane - 1];
-            let stats = quantize_block(&coefficients, levels, &ZIGZAG_POSITION16, &self.intra);
-            let stats = reduce_quantized_block(&coefficients, levels, stats, &ZIGZAG16, self.step, 2, true, lambda);
+            let stats = self.quantize_and_reduce(&coefficients, levels, &ZIGZAG_POSITION16, &ZIGZAG16, 2, true);
             chroma_bits += estimated_block_bits(2, true, &stats);
             chroma_distortion += stats.distortion;
         }
         best.consider(BestChoice::Intra { t16: false }, lambda, bits8 + chroma_bits + 2.0, distortion8 + chroma_distortion);
         best.consider(BestChoice::Intra { t16: true }, lambda, bits16 + chroma_bits + 2.0, stats.distortion + chroma_distortion);
-        Some(trial)
+        true
     }
 
     /// 행 우선 수준값을 지그재그 순 i16 으로.
@@ -1356,7 +1516,6 @@ impl FrameDecision<'_> {
     }
 
     fn reconstruct_inter(&self, mbx: i32, mby: i32, c: &InterCandidate, layout: usize, out: &mut DecidedMacroblock) {
-        out.levels = [[0; 256]; 6];
         if layout == 0 {
             out.pixels = c.prediction;
             return;
@@ -1389,7 +1548,6 @@ impl FrameDecision<'_> {
     fn reconstruct_intra(&self, mbx: i32, mby: i32, trial: &IntraTrial, t16: bool, out: &mut DecidedMacroblock) {
         let (cx, cy) = (mbx * 2, mby * 2);
         let none = [None; 4];
-        out.levels = [[0; 256]; 6];
         let mut b = 0;
         if t16 {
             Self::store_levels(&trial.luma16_levels, &ZIGZAG16, &mut out.levels[0]);
@@ -1537,6 +1695,70 @@ fn weighted_prediction_fit(source: &MacroblockPlane, prediction: &MacroblockPlan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0 아닌 자리 비트로 줄인 결과(`reduce_quantized_block_by_mask`)와 양자화째 한 커널(`quantize_and_reduce_block`)이 지그재그 훑기
+    /// (`reduce_quantized_block`, 스칼라 참조)와 모든 입력에서 같다 — 수준값과 재료 넷 모두. 그대로 · 고립 ±1 지우기 · 전부 0 세 갈래가 다
+    /// 충분히 나왔는지도 센다(한 갈래만 시험하면 나머지가 틀려도 초록이다).
+    #[test]
+    fn reducing_by_the_nonzero_mask_equals_the_zigzag_scan() {
+        let mut seed = 99u64;
+        let mut next = move |range: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % range.max(1)
+        };
+        let mut outcomes = [0usize; 3];
+        let rounds = if cfg!(debug_assertions) { 3000 } else { 30000 };
+        for round in 0..rounds {
+            let step = crate::transform_layer::TRANSFORM_STEP[round % 64];
+            let intra = round % 2 == 1;
+            let quantizer = DeadzoneQuantizer::new(step, intra);
+            let lambda = [transform_lambda((round % 64) as u8), 0.0, transform_lambda((round % 64) as u8) * 40.0, 1e9][(round / 64) % 4];
+            // 장마다 0 의 비율을 바꿔 성긴 블록(고립 ±1)과 빽빽한 블록을 다 낸다
+            let zeros = next(16);
+            let c: [i32; 256] = std::array::from_fn(|_| {
+                let sign = if next(2) == 0 { -1 } else { 1 };
+                match next(16) {
+                    k if k < zeros => 0,
+                    0..=9 => sign * next(step as u64 / 8 + 2) as i32,
+                    10..=12 => sign * next(step as u64 / 2 + 2) as i32,
+                    13..=14 => sign * next(5000) as i32,
+                    _ => [i32::MIN, i32::MAX, 1 << 20, -(1 << 20), 32768, -32768, 32767, -32767][next(8) as usize],
+                }
+            });
+            let c16: [i32; 16] = c[..16].try_into().expect("16");
+            let c64: [i32; 64] = c[..64].try_into().expect("64");
+            assert_reduce_by_mask_matches(&c16, &ZIGZAG_POSITION4, &ZIGZAG4, &quantizer, 0, intra, lambda, &mut outcomes);
+            assert_reduce_by_mask_matches(&c64, &ZIGZAG_POSITION8, &ZIGZAG8, &quantizer, 0, intra, lambda, &mut outcomes);
+            assert_reduce_by_mask_matches(&c, &ZIGZAG_POSITION16, &ZIGZAG16, &quantizer, 2, intra, lambda, &mut outcomes);
+        }
+        assert!(outcomes.iter().all(|&n| n > rounds / 20), "{outcomes:?}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_reduce_by_mask_matches<const N: usize>(
+        c: &[i32; N],
+        position: &[u8; N],
+        zigzag: &[usize],
+        q: &DeadzoneQuantizer,
+        kind: usize,
+        intra: bool,
+        lambda: f32,
+        outcomes: &mut [usize; 3],
+    ) {
+        let mut levels = [0i32; N];
+        let stats = quantize_block(c, &mut levels, position, q);
+        let mask: NonzeroMask = std::array::from_fn(|w| (0..64).filter(|&j| levels.get(w * 64 + j).is_some_and(|&v| v != 0)).fold(0, |m, j| m | 1 << j));
+        let (mut a, mut b, mut f) = (levels, levels, [0i32; N]);
+        let x = reduce_quantized_block(c, &mut a, stats, zigzag, q.step, kind, intra, lambda);
+        let y = reduce_quantized_block_by_mask(c, &mut b, stats, &mask, position, zigzag, q, q.step, kind, intra, lambda);
+        let z = quantize_and_reduce_block(c, &mut f, position, zigzag, q, q.step, kind, intra, lambda);
+        let wanted = (a, x.distortion, x.nonzero, x.length_sum, x.end);
+        assert_eq!(wanted, (b, y.distortion, y.nonzero, y.length_sum, y.end));
+        assert_eq!(wanted, (f, z.distortion, z.nonzero, z.length_sum, z.end));
+        if stats.nonzero > 0 {
+            outcomes[if x.nonzero == stats.nonzero { 0 } else if x.nonzero == 0 { 2 } else { 1 }] += 1;
+        }
+    }
 
     /// 변환 탐색을 `transform_ceiling` 에서 끊어도 결정이 같으려면, J 가 상한 이상인 변환은 어떤 비트 · 왜곡 조합이든 묶음에 져야 한다.
     #[test]
