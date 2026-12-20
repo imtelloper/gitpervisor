@@ -931,7 +931,7 @@ const ko = {
     screenProfileTextFirst: "글자 우선",
     screenProfileVideoSharp: "동영상 선명 · 1080p",
     screenProfileVideoSmooth: "동영상 부드럽게 · 720p",
-    screenProfileSlowLink: "느린 회선 · 720p",
+    screenProfileSlowLink: "느린 회선 · 432p",
     screenProfileTitle: (profile: RemoteScreenProfile, now: { width: number; height: number } | null) => {
       const what = ((): string => {
         switch (profile) {
@@ -942,7 +942,7 @@ const ko = {
           case "videoSmooth":
             return "동영상 · 게임용 — 720p 만큼으로 줄여 초당 60장까지 보냅니다. 움직임이 가장 매끄럽고 글자는 흐립니다.";
           case "slowLink":
-            return "회선이 느릴 때 — 720p 만큼으로 줄여 초당 20장까지 보냅니다. 글자는 흐립니다.";
+            return "회선이 느릴 때 — 432p 만큼으로 줄여 초당 20장까지 보냅니다. 글자는 흐립니다.";
           default: {
             const unreachable: never = profile;
             return unreachable;
@@ -1311,7 +1311,7 @@ export const remoteText = defineText(ko, {
       screenProfileTextFirst: "Text first",
       screenProfileVideoSharp: "Video, sharp · 1080p",
       screenProfileVideoSmooth: "Video, smooth · 720p",
-      screenProfileSlowLink: "Slow connection · 720p",
+      screenProfileSlowLink: "Slow connection · 432p",
       screenProfileTitle: (profile, now) => {
         const what = ((): string => {
           switch (profile) {
@@ -1322,7 +1322,7 @@ export const remoteText = defineText(ko, {
             case "videoSmooth":
               return "For video and games — scales down to about 720p and sends up to 60 frames a second. Smoothest motion; text is blurry.";
             case "slowLink":
-              return "For slow connections — scales down to about 720p and sends up to 20 frames a second. Text is blurry.";
+              return "For slow connections — scales down to about 432p and sends up to 20 frames a second. Text is blurry.";
             default: {
               const unreachable: never = profile;
               return unreachable;

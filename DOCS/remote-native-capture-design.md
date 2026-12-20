@@ -88,8 +88,8 @@ ffmpeg 를 떼면 따라오는 것:
 | macOS | `h264_videotoolbox` | `vt` |
 | Linux(X11 · Wayland) | 없음 | — |
 
-- H.264 후보는 [동영상 모드] · 옛 판 뷰어 · 자체 화면 코덱(gsc) 자식이 실패했을 때만 쓴다 — 새 판 뷰어의 화면은 gsc 가 먼저다
-  (`DOCS/remote-screen-codec-design.md`). [동영상 모드]여도 뷰어가 gsc 를 알렸으면 H.264 후보 뒤에 gsc 가 마지막 후보로 붙는다
+- H.264 후보는 H.264 안전망(뷰어의 gsc 디코드가 거듭 실패) · 옛 판 뷰어의 [동영상 모드] · 자체 화면 코덱(gsc) 자식이 실패했을 때만 쓴다 — 새 판 뷰어의 화면은 gsc 가 먼저다
+  (`DOCS/remote-screen-codec-design.md` §7). H.264 를 청할 때(`VideoMode.on`)도 뷰어가 gsc 를 알렸으면 H.264 후보 뒤에 gsc 가 마지막 후보로 붙는다
   (`session_guard.rs` 의 `ScreenCodecCandidate::Last`) — H.264 후보가 없는 호스트(Linux · Windows N/KN)도 화면이 이어진다.
 - 두 MFT · VideoToolbox 는 OS 것이라 권한 있는 프로세스(Windows 로그온 화면 · 권한 입력 중계, 맥 로그인 창)에서도 후보에 남는다.
 - 어댑터 벤더로 거르는 표는 없다(하드웨어 MFT 열거가 어댑터 LUID 로 거른다). 소프트웨어 후보(`h264_mf_sw` · macOS VideoToolbox)는

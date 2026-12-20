@@ -51,7 +51,7 @@ const SCREEN_PROFILE_EXPECT = {
   textFirst: { fps: 60, budget: null },
   videoSharp: { fps: 30, budget: [1920, 1080] },
   videoSmooth: { fps: 60, budget: [1280, 720] },
-  slowLink: { fps: 20, budget: [1280, 720] },
+  slowLink: { fps: 20, budget: [768, 432] },
 };
 function screenProfileSize(profile) {
   const budget = SCREEN_PROFILE_EXPECT[profile].budget;

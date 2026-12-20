@@ -263,7 +263,7 @@ fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
     assert!(capture_child.exits_within(Duration::ZERO), "the capture child outlived an agent that exited normally");
 }
 
-/// [화면] 단계(`CaptureStart.screen_profile`)가 실제 캡쳐 자식까지 닿는다: 1920x1080 가짜 화면을 느린 회선으로 청하면 1280x720 · 기둥 둘 ·
+/// [화면] 단계(`CaptureStart.screen_profile`)가 실제 캡쳐 자식까지 닿는다: 1920x1080 가짜 화면을 느린 회선으로 청하면 768x432 · 기둥 둘 ·
 /// 초당 20장 상한의 gsc 실행이 오고 장이 풀린다. 시험 무늬는 요청 크기로 그리므로 축소기(D3D11 · 면적 평균)는 지나지 않는다 — 인자 · 스트림
 /// 머리까지를 잰다(축소 화질은 capture_frame_scale 시험과 실기).
 fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
@@ -297,7 +297,7 @@ fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
     }
     let (decoder, bytes) = header.unwrap();
     // 머리 9번째 바이트가 기둥 수다(screen_columns.rs)
-    assert_eq!((decoder.size().width, decoder.size().height, bytes[8]), (1280, 720, 2), "the slow link run");
+    assert_eq!((decoder.size().width, decoder.size().height, bytes[8]), (768, 432, 2), "the slow link run");
 
     agent.send(&NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft });
     loop {
@@ -311,7 +311,7 @@ fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
     while let Ok(line) = agent.agent_log_lines.recv_timeout(STEP_TIMEOUT) {
         log.push(line);
     }
-    assert!(log.iter().any(|line| line.contains("capture: screen codec 1280x720, at most 20 fps, 2 columns")), "{log:#?}");
+    assert!(log.iter().any(|line| line.contains("capture: screen codec 768x432, at most 20 fps, 2 columns")), "{log:#?}");
 }
 
 /// 제어 세션의 클립보드 스레드가 실제 프로세스에서 양쪽으로 돈다(§7.7). 가짜 클립보드라 이 PC 의 클립보드는 건드리지 않는다 —

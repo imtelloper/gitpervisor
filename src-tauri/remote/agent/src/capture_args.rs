@@ -224,11 +224,14 @@ struct ScreenProfileCapture {
 fn screen_profile_capture(profile: RemoteScreenProfile) -> ScreenProfileCapture {
     const PIXELS_1080P: u64 = 1920 * 1080;
     const PIXELS_720P: u64 = 1280 * 720;
+    // 느린 회선: 2Mbps(RTT 40ms)에서 1080p 전체 화면 동영상을 720p 로 보내면 화질 눈금이 가장 거친 값(44)에 붙어 초당 6~8장 · 지연 p50 0.3초대였다.
+    // 432p 에서 처음 눈금이 떨어지고 17~18장 · 0.08초다 — 화질(1080p 로 키워 본 PSNR)은 H.264 의 2Mbps 단(720p · 15장)과 같은 수준(2026-12-20 측정).
+    const PIXELS_432P: u64 = 768 * 432;
     match profile {
         RemoteScreenProfile::TextFirst | RemoteScreenProfile::Unknown => ScreenProfileCapture { pixels_max: None, fps: None, columns_min: 1 },
         RemoteScreenProfile::VideoSharp => ScreenProfileCapture { pixels_max: Some(PIXELS_1080P), fps: Some(30), columns_min: 2 },
         RemoteScreenProfile::VideoSmooth => ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(60), columns_min: 2 },
-        RemoteScreenProfile::SlowLink => ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(20), columns_min: 2 },
+        RemoteScreenProfile::SlowLink => ScreenProfileCapture { pixels_max: Some(PIXELS_432P), fps: Some(20), columns_min: 2 },
     }
 }
 
@@ -408,6 +411,7 @@ mod screen_profile_tests {
     fn screen_profile_frame_size_keeps_the_pixel_budget() {
         const SHARP: Option<u64> = Some(1920 * 1080);
         const SMOOTH: Option<u64> = Some(1280 * 720);
+        const SLOW: Option<u64> = Some(768 * 432);
         let table = [
             ((3840, 2160), (1920, 1080), (1280, 720)),
             ((2560, 1440), (1920, 1080), (1280, 720)),
@@ -431,7 +435,7 @@ mod screen_profile_tests {
         }
         for width in (16..=8192).step_by(97) {
             for height in (16..=8192).step_by(89) {
-                for budget in [SHARP, SMOOTH] {
+                for budget in [SHARP, SMOOTH, SLOW] {
                     let (w, h) = screen_profile_frame_size(width, height, budget);
                     let max = budget.unwrap();
                     assert!(w <= width && h <= height, "{width}x{height} grew to {w}x{h}");
@@ -471,11 +475,11 @@ mod screen_profile_tests {
             ((3840, 2160), VideoSmooth, "1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 2"),
             ((3440, 1440), VideoSmooth, "1482x620 --fps 60 --max-kbps 8000 --threads 10 --columns 2"),
             ((1080, 1920), VideoSmooth, "720x1280 --fps 60 --max-kbps 8000 --threads 10 --columns 2"),
-            ((1920, 1080), SlowLink, "1280x720 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
-            ((2560, 1440), SlowLink, "1280x720 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
-            ((3840, 2160), SlowLink, "1280x720 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
-            ((3440, 1440), SlowLink, "1482x620 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
-            ((1080, 1920), SlowLink, "720x1280 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
+            ((1920, 1080), SlowLink, "768x432 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
+            ((2560, 1440), SlowLink, "768x432 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
+            ((3840, 2160), SlowLink, "768x432 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
+            ((3440, 1440), SlowLink, "890x372 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
+            ((1080, 1920), SlowLink, "432x768 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
         ];
         for ((width, height), profile, rest) in table {
             let line = gsc_line(width, height, profile, DESKTOP, 1);
