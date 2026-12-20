@@ -21,6 +21,7 @@ on:
       # 네이티브 = WASM 검사와 그것이 import 하는 TS
       - tests/remote/check-screen-codec-native-wasm.mjs
       - src/lib/screen-codec-client.ts
+      - src/lib/screen-codec.worker.ts
       - src/lib/remote-screen-fault.ts
       - .github/workflows/screen-codec-arch.yml
 

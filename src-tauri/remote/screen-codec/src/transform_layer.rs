@@ -208,7 +208,6 @@ pub(crate) const EMPTY_MACROBLOCK: MacroblockPixels = MacroblockPixels { planes:
 /// 8x8 블록 격자(평면마다). 표지(stamp)가 이번 장 번호인 칸만 이번 장에 부호화된 이웃이다.
 pub(crate) struct BlockGrid {
     pub(crate) blocks_wide: i32,
-    pub(crate) blocks_high: i32,
     pub(crate) stamp: Vec<u32>,
     pub(crate) magnitude: Vec<[u8; 64]>,
     pub(crate) coded: Vec<bool>,
@@ -219,22 +218,10 @@ impl BlockGrid {
         let n = (blocks_wide * blocks_high) as usize;
         Ok(BlockGrid {
             blocks_wide,
-            blocks_high,
             stamp: try_filled_vec(n, 0, "transform block grid")?,
             magnitude: try_filled_vec(n, [0; 64], "transform block grid")?,
             coded: try_filled_vec(n, false, "transform block grid")?,
         })
-    }
-
-    #[inline]
-    pub(crate) fn current(&self, x: i32, y: i32, stamp: u32) -> Option<usize> {
-        if x >= 0 && y >= 0 && x < self.blocks_wide && y < self.blocks_high {
-            let i = (y * self.blocks_wide + x) as usize;
-            if self.stamp[i] == stamp {
-                return Some(i);
-            }
-        }
-        None
     }
 }
 
@@ -1255,46 +1242,54 @@ struct DeblockingFrame<'a> {
 }
 
 impl DeblockingFrame<'_> {
-    /// 칸 a · b(8x8 칸 좌표) 사이 경계를 거르는가.
-    fn filters(&self, plane: usize, a: (i32, i32), b: (i32, i32)) -> bool {
-        let mb = |c: (i32, i32)| ((c.1 >> 1) * self.mbs_wide + (c.0 >> 1)) as usize;
-        let (ma, mb_b) = (mb(a), mb(b));
-        if !self.mask[ma] || !self.mask[mb_b] {
-            return false;
-        }
-        let g = &self.grids[plane];
-        let coded = |c: (i32, i32)| g.current(c.0, c.1, self.stamp).is_some_and(|i| g.coded[i]);
-        if !coded(a) && !coded(b) {
-            return false;
-        }
-        let e = self.info[ma];
-        let inside_16x16 = ma == mb_b && e.stamp == self.stamp && (e.t16 || (plane > 0 && !e.skip));
-        !inside_16x16
-    }
-
     /// 거르는 경계는 두 칸이 다 이번 장 변환 MB 일 때뿐이라 변환 MB 안의 칸만 본다(경계의 오른쪽 · 아래 칸이 든 MB 에서 센다).
     /// 같은 방향의 경계끼리는 고치는 화소가 겹치지 않으므로 MB 차례로 돌아도 래스터 차례와 결과가 같다.
+    /// 경계 a · b 를 거르는 때: 두 칸이 든 MB 가 다 변환 MB 이고, 둘 중 하나라도 이번 장에 계수가 있고, 16x16 변환 안쪽 경계가 아니다.
+    /// 판정을 MB 의 경계 종류(왼쪽 · 위 MB 와의 경계 / MB 안)마다 펼쳐 둔다 — 경계마다 칸 좌표에서 MB 를 다시 세던 판정이 1080p 동영상의
+    /// 디블로킹 시간의 절반을 넘었다. 칸은 늘 격자 안이다(변환 MB 의 칸).
     fn filter_plane(&self, plane: usize, p: &mut Plane) {
         let strength = ((self.step * DEBLOCK_STRENGTH_PER_1024) >> 10).max(1);
         let (lo, hi) = if plane == 0 { (0, 1020) } else { (-512, 512) };
         let mbs_wide = self.mbs_wide as usize;
-        let transform_macroblocks = || self.mask.iter().enumerate().filter(|(_, &m)| m).map(|(mb, _)| ((mb % mbs_wide) as i32, (mb / mbs_wide) as i32));
+        let g = &self.grids[plane];
+        let blocks_wide = g.blocks_wide as usize;
+        let coded = |cx: usize, cy: usize| {
+            let i = cy * blocks_wide + cx;
+            g.stamp[i] == self.stamp && g.coded[i]
+        };
+        let inside_16x16 = |mb: usize| {
+            let e = &self.info[mb];
+            e.stamp == self.stamp && (e.t16 || (plane > 0 && !e.skip))
+        };
+        let transform_macroblocks = || self.mask.iter().enumerate().filter(|(_, &m)| m).map(|(mb, _)| (mb, mb % mbs_wide, mb / mbs_wide));
         let stride = p.stride;
         // 세로 경계: 경계를 사이에 둔 네 화소를 8줄에서 모아 거르고 되돌린다
-        for (mbx, mby) in transform_macroblocks() {
-            for (cx, cy) in (mby * 2..mby * 2 + 2).flat_map(|cy| ((mbx * 2).max(1)..mbx * 2 + 2).map(move |cx| (cx, cy))) {
-                if self.filters(plane, (cx - 1, cy), (cx, cy)) {
-                    let i = p.index(cx * 8 - 2, cy * 8);
-                    deblock_vertical_edge(&mut p.data[i..i + 7 * stride + 4], stride, strength, lo, hi);
+        for (mb, mbx, mby) in transform_macroblocks() {
+            let (left_is_transform, inside) = (mbx > 0 && self.mask[mb - 1], inside_16x16(mb));
+            for cy in mby * 2..mby * 2 + 2 {
+                let (left, middle, right) = (left_is_transform && coded(mbx * 2 - 1, cy), coded(mbx * 2, cy), coded(mbx * 2 + 1, cy));
+                for (cx, filters) in [(mbx * 2, left_is_transform && (left || middle)), (mbx * 2 + 1, !inside && (middle || right))] {
+                    if filters {
+                        let i = p.index(cx as i32 * 8 - 2, cy as i32 * 8);
+                        deblock_vertical_edge(&mut p.data[i..i + 7 * stride + 4], stride, strength, lo, hi);
+                    }
                 }
             }
         }
         // 가로 경계: 경계 위아래 네 줄이 각각 이어진 8화소다
-        for (mbx, mby) in transform_macroblocks() {
-            for (cx, cy) in ((mby * 2).max(1)..mby * 2 + 2).flat_map(|cy| (mbx * 2..mbx * 2 + 2).map(move |cx| (cx, cy))) {
-                if self.filters(plane, (cx, cy - 1), (cx, cy)) {
-                    let i = p.index(cx * 8, cy * 8 - 2);
-                    deblock_horizontal_edge(&mut p.data[i..i + 3 * stride + 8], stride, strength, lo, hi);
+        for (mb, mbx, mby) in transform_macroblocks() {
+            let (up_is_transform, inside) = (mby > 0 && self.mask[mb - mbs_wide], inside_16x16(mb));
+            for (cy, edge) in [(mby * 2, 0), (mby * 2 + 1, 1)] {
+                for cx in mbx * 2..mbx * 2 + 2 {
+                    let filters = if edge == 0 {
+                        up_is_transform && (coded(cx, cy - 1) || coded(cx, cy))
+                    } else {
+                        !inside && (coded(cx, cy - 1) || coded(cx, cy))
+                    };
+                    if filters {
+                        let i = p.index(cx as i32 * 8, cy as i32 * 8 - 2);
+                        deblock_horizontal_edge(&mut p.data[i..i + 3 * stride + 8], stride, strength, lo, hi);
+                    }
                 }
             }
         }

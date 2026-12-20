@@ -4,7 +4,7 @@
 // 순수한 부분(요청 창 · 장 장부 · 사각형 좌표 · 기둥 수 · 기둥 답 모으기 · 실패 단계)은 tests/unit/screen-codec-client.test.ts 가 잰다. Worker 를 만드는 것은
 // 부를 때뿐이라 node 에서 이 파일을 불러도 된다.
 import type { RemoteScreenWorkerFault } from "./remote-screen-fault.ts";
-import type { ScreenCodecWorkerRequest, ScreenCodecWorkerResponse } from "./screen-codec.worker";
+import type { RemoteScreenPixelOrder, ScreenCodecWorkerRequest, ScreenCodecWorkerResponse } from "./screen-codec.worker";
 
 /** `Hello.screenCodecs` 에 싣는 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_NAME`. */
 export const REMOTE_SCREEN_CODEC_NAME = "gsc1";
@@ -332,7 +332,7 @@ export class RemoteScreenFirstScreenGather<T> {
   }
 }
 
-/** 사각형 하나를 텍스처 · canvas 에 올리는 자리 — 화소는 `rgba` 의 `byteOffset` 부터(그 사각형의 첫 행). `rgba` 는 기둥 Worker 하나가 보낸 버퍼다. */
+/** 사각형 하나를 텍스처 · canvas 에 올리는 자리 — 화소는 `rgba` 의 `byteOffset` 부터(그 사각형의 첫 행, 바이트 순서는 Worker 를 연 `pixelOrder`). `rgba` 는 기둥 Worker 하나가 보낸 버퍼다. */
 export interface RemoteScreenRectUpload {
   x: number;
   y: number;
@@ -374,7 +374,8 @@ export type RemoteScreenCodecWorkerEvent =
   | { kind: "opened"; runId: number; width: number; height: number; simd: boolean }
   | { kind: "openFailed"; runId: number; error: string }
   | { kind: "failed"; runId: number; seq: number; error: string }
-  | { kind: "decoded"; runId: number; seq: number; tsMs: number; uploads: RemoteScreenRectUpload[]; width: number; height: number };
+  /** `buffers` = 기둥마다 `uploads` 가 가리키는 RGBA 버퍼(기둥 번호 자리) — 다 그린 뒤 `RemoteScreenCodecWorkers.recycle` 로 돌려준다. */
+  | { kind: "decoded"; runId: number; seq: number; tsMs: number; uploads: RemoteScreenRectUpload[]; buffers: ArrayBuffer[]; width: number; height: number };
 
 type RemoteScreenColumnAnswer = Exclude<ScreenCodecWorkerResponse, { kind: "broken" }>;
 
@@ -388,7 +389,7 @@ export class RemoteScreenColumnGather {
   readonly columns: number;
   private opened = 0;
   private openSettled = false;
-  private readonly frames = new Map<number, { answers: number; error: string | null; uploads: RemoteScreenRectUpload[][] }>();
+  private readonly frames = new Map<number, { answers: number; error: string | null; uploads: RemoteScreenRectUpload[][]; buffers: ArrayBuffer[] }>();
 
   constructor(runId: number, columns: number) {
     this.runId = runId;
@@ -429,16 +430,19 @@ export class RemoteScreenColumnGather {
   ): RemoteScreenCodecWorkerEvent | null {
     let frame = this.frames.get(seq);
     if (!frame) {
-      frame = { answers: 0, error: null, uploads: [] };
+      frame = { answers: 0, error: null, uploads: [], buffers: [] };
       this.frames.set(seq, frame);
     }
     frame.answers += 1;
     frame.error ??= error;
-    if (uploads) frame.uploads[column] = uploads;
+    if (uploads && answer.kind === "decoded") {
+      frame.uploads[column] = uploads;
+      frame.buffers[column] = answer.rgba;
+    }
     if (frame.answers < this.columns) return null;
     this.frames.delete(seq);
     if (frame.error !== null || answer.kind === "failed") return { kind: "failed", runId: this.runId, seq, error: frame.error ?? "decode failed without a reason" };
-    return { kind: "decoded", runId: this.runId, seq, tsMs: answer.tsMs, uploads: frame.uploads.flat(), width: answer.width, height: answer.height };
+    return { kind: "decoded", runId: this.runId, seq, tsMs: answer.tsMs, uploads: frame.uploads.flat(), buffers: frame.buffers, width: answer.width, height: answer.height };
   }
 }
 
@@ -453,6 +457,8 @@ export function remoteScreenCodecAvailable(): boolean {
  */
 export class RemoteScreenCodecWorkers {
   readonly scalar: boolean;
+  /** 풀린 화소의 바이트 순서 — 그리는 쪽(화가)이 정하고 묶음이 사는 동안 그대로다. */
+  readonly pixelOrder: RemoteScreenPixelOrder;
   private workers: Worker[] = [];
   private gather: RemoteScreenColumnGather | null = null;
   private readonly onEvent: (event: RemoteScreenCodecWorkerEvent) => void;
@@ -462,11 +468,13 @@ export class RemoteScreenCodecWorkers {
 
   constructor(
     scalar: boolean,
+    pixelOrder: RemoteScreenPixelOrder,
     onEvent: (event: RemoteScreenCodecWorkerEvent) => void,
     onBroken: (why: string, kind: RemoteScreenWorkerBreak) => void,
     fault: RemoteScreenWorkerFault | null = null,
   ) {
     this.scalar = scalar;
+    this.pixelOrder = pixelOrder;
     this.onEvent = onEvent;
     this.onBroken = onBroken;
     this.fault = fault;
@@ -479,7 +487,7 @@ export class RemoteScreenCodecWorkers {
     this.gather = new RemoteScreenColumnGather(runId, columns);
     this.workers.forEach((worker, column) => {
       const copy = streamHeader.slice().buffer;
-      const open: Extract<ScreenCodecWorkerRequest, { kind: "open" }> = { kind: "open", runId, streamHeader: copy, scalar: this.scalar, column };
+      const open: Extract<ScreenCodecWorkerRequest, { kind: "open" }> = { kind: "open", runId, streamHeader: copy, scalar: this.scalar, column, pixelOrder: this.pixelOrder };
       if (import.meta.env?.DEV && this.fault) open.fault = this.fault;
       worker.postMessage(open, [copy]);
     });
@@ -491,6 +499,17 @@ export class RemoteScreenCodecWorkers {
       const bytes = frame.slice().buffer;
       worker.postMessage({ kind: "frame", runId, seq, tsMs, bytes } satisfies ScreenCodecWorkerRequest, [bytes]);
     }
+  }
+
+  /**
+   * 다 그린 장의 RGBA 버퍼를 그 기둥의 Worker 에 넘긴다(transfer — 이 뒤로 그 장의 `uploads` 는 읽을 수 없다). texSubImage2D · putImageData 는
+   * 부를 때 화소를 옮겨 가므로 그린 직후면 된다. 그 사이 Worker 가 바뀌었어도 해가 없다 — Worker 는 길이가 같을 때만 다시 쓴다.
+   */
+  recycle(buffers: readonly ArrayBuffer[]): void {
+    buffers.forEach((rgba, column) => {
+      const worker = this.workers[column];
+      if (worker && rgba.byteLength > 0) worker.postMessage({ kind: "recycle", rgba } satisfies ScreenCodecWorkerRequest, [rgba]);
+    });
   }
 
   terminate(): void {

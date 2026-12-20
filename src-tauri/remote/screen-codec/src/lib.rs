@@ -435,6 +435,15 @@ impl ScreenDecoder {
         }
     }
 
+    /// 기둥 하나만 맡은 복호기(`for_column`)의 캔버스 — (기둥 왼쪽 x, 행 간격 = 기둥 폭, 화소 0x00RRGGBB). `changed_rects()` 의 화소를
+    /// RGBA 로 바꿔 한 번 더 쓰지 않고 그대로 옮겨 가는 쪽(뷰어 Worker)이 읽는다. 기둥이 여럿이면 None. 초기화 장을 아직 못 풀었으면 비었다.
+    pub fn column_canvas(&self) -> Option<(usize, usize, &[u32])> {
+        match self.columns.as_slice() {
+            [column] => Some((column.left, column.width, column.codec.canvas())),
+            _ => None,
+        }
+    }
+
     /// 지금 화면 전체(표시 크기, 0x00RRGGBB, 행 간격 = 폭)를 베낀다 — 시험 · 도구용. 맡지 않은 기둥 자리는 0 이다.
     pub fn picture(&self) -> Vec<u32> {
         let (width, height) = (self.size.width as usize, self.size.height as usize);

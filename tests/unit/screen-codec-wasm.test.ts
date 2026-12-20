@@ -13,12 +13,17 @@ const ABI = [
   "gsc_decoder_open",
   "gsc_decoder_close",
   "gsc_decode",
+  "gsc_decode_rects",
   "gsc_width",
   "gsc_height",
   "gsc_rects_pointer",
   "gsc_rects_count",
   "gsc_rgba_pointer",
   "gsc_rgba_len",
+  "gsc_canvas_pointer",
+  "gsc_canvas_len",
+  "gsc_canvas_left",
+  "gsc_canvas_stride",
   "gsc_error_pointer",
   "gsc_error_len",
   "gsc_kernel_self_check",
@@ -91,6 +96,9 @@ for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
       const handle = openDecoder(wasm, screenStreamHeader(3840, 16, 4), column);
       assert.notEqual(handle, 0, `column ${column}`);
       assert.equal(wasm.gsc_width(handle), 3840);
+      // Worker 가 "bgrx" 로 화소를 옮겨 가는 캔버스 — 기둥 왼쪽 · 폭(3840 을 넷으로)
+      assert.equal(wasm.gsc_canvas_left(handle), column * 960, `column ${column} left`);
+      assert.equal(wasm.gsc_canvas_stride(handle), 960, `column ${column} stride`);
       wasm.gsc_decoder_close(handle);
     }
   });
@@ -110,6 +118,9 @@ for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
       assert.notEqual(errorText(wasm, handle), "");
       assert.equal(wasm.gsc_rects_count(handle), 0);
       assert.equal(wasm.gsc_rgba_len(handle), 0);
+      assert.equal(withBytes(wasm, new Uint8Array(0), (p, n) => wasm.gsc_decode_rects(handle, p, n)), 0, "빈 장(사각형만)");
+      assert.notEqual(errorText(wasm, handle), "");
+      assert.equal(wasm.gsc_rects_count(handle), 0);
     } finally {
       wasm.gsc_decoder_close(handle);
     }

@@ -127,6 +127,30 @@ const SAMPLE_CANVAS = `(() => {
   }
   return { w: cv.width, h: cv.height, colors: colors.size, saturated, hash, invisible: cv.classList.contains("invisible") };
 })()`;
+/**
+ * 색 막대의 차례 — 흰 막대 오른쪽 첫 막대가 노랑이면 "yellow", 청록이면 "cyan"(빨강 · 파랑이 바뀌었다). 시험 무늬는 색 가짓수 · 채도로는
+ * 빨강 · 파랑을 바꿔도 같아 보이므로(막대도 색상환도 그 맞바꿈에 닫혀 있다) 차례로 본다. 막대는 위 2/3, 한 막대가 96 중 12칸이다.
+ */
+const SAMPLE_BAR_ORDER = `(() => {
+  const cv = document.querySelector('[data-gpv="remote-viewer-canvas"]');
+  if (!cv || !cv.width || !cv.height) return null;
+  const s = document.createElement("canvas"); s.width = 96; s.height = 54;
+  const g = s.getContext("2d", { willReadFrequently: true });
+  g.drawImage(cv, 0, 0, s.width, s.height);
+  const d = g.getImageData(0, 10, s.width, 1).data;
+  const at = (x) => { const i = ((x + 96) % 96) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+  const white = ([r, gr, b]) => r > 200 && gr > 200 && b > 200;
+  for (let x = 0; x < 96; x++) {
+    if (!white(at(x)) || !white(at(x - 1))) continue;
+    for (let k = 1; k <= 14; k++) {
+      const [r, gr, b] = at(x + k);
+      if (white([r, gr, b])) continue;
+      if (r > 180 && gr > 180 && b < 80) return "yellow";
+      if (r < 80 && gr > 180 && b > 180) return "cyan";
+    }
+  }
+  return null;
+})()`;
 /** 보조 화면 창의 canvas — 읽는 법은 위와 같다. */
 const SAMPLE_VIEW_CANVAS = SAMPLE_CANVAS.replace("remote-viewer-canvas", "remote-viewer-view-canvas");
 
@@ -1093,6 +1117,9 @@ export async function run({ cdp: main, report: r, fix, port }) {
       codec1 === "gsc1",
       `data-codec=${J(codec1)}`,
     );
+    // gsc 화소는 WebGL 화가에게 디코더 캔버스의 바이트 순서(B G R x)로 가고 셰이더가 바로잡는다 — 빠뜨리면 빨강 · 파랑이 바뀐 채 그려진다
+    const barOrder1 = await poll(() => viewer.eval(SAMPLE_BAR_ORDER).catch(() => null), (o) => o !== null, 20, 250);
+    r.check(`${prod ? "(prod) " : ""}색 막대가 제 색 차례로 그려진다 — 흰 막대 오른쪽이 노랑(빨강 · 파랑이 바뀌면 청록)`, barOrder1 === "yellow", J(barOrder1));
     await shot(viewer, prod ? "04-viewer-test-pattern-prod.png" : "04-viewer-test-pattern.png");
     if (prod) {
       // 빈 모듈(매직+버전 8바이트) 컴파일 — CSP 가 막으면 CompileError. 72 와 같은 대조다.

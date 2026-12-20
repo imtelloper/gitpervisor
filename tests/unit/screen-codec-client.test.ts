@@ -169,7 +169,8 @@ test("기둥 답 모으기 — 장은 모든 기둥이 답해야 한 번에, 사
   assert.deepEqual(gather.add({ kind: "opened", runId: 3, column: 0, width: 64, height: 32, simd: true }), { kind: "opened", runId: 3, width: 64, height: 32, simd: true });
   assert.equal(gather.add(columnDecoded(3, 1, 1, [32, 0, 8, 8])), null, "한 기둥만 답했다");
   assert.equal(gather.add(columnDecoded(3, 1, 2, null)), null);
-  const first = gather.add(columnDecoded(3, 0, 1, [0, 8, 16, 8]));
+  const column0 = columnDecoded(3, 0, 1, [0, 8, 16, 8]);
+  const first = gather.add(column0);
   assert.ok(first?.kind === "decoded");
   assert.deepEqual(
     first.uploads.map(({ x, y }) => [x, y]),
@@ -178,6 +179,11 @@ test("기둥 답 모으기 — 장은 모든 기둥이 답해야 한 번에, 사
       [32, 0],
     ],
   );
+  // 그린 뒤 Worker 에 돌려줄 버퍼는 기둥 번호 자리에 — 기둥 0 은 그 기둥이 보낸 버퍼 그대로, 기둥 1 은 8x8 의 것
+  assert.equal(first.buffers.length, 2);
+  assert.equal(first.buffers[0], column0.rgba);
+  assert.equal(first.buffers[1].byteLength, 8 * 8 * 4);
+  assert.ok(first.uploads.every((upload) => first.buffers.includes(upload.rgba)), "uploads 가 가리키는 버퍼가 모두 돌려줄 목록에 있다");
   // 바뀐 것이 없는 기둥만 모인 장도 그린 장이다
   const second = gather.add(columnDecoded(3, 0, 2, null));
   assert.ok(second?.kind === "decoded" && second.uploads.length === 0 && second.seq === 2);

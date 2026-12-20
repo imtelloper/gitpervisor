@@ -6,7 +6,9 @@
 // 1. 도우미 크레이트의 ignored 시험(screen_codec_vector_export.rs)이 고정 벡터의 장을 파일로 낸다 — 코덱 크레이트에는 비트열을 내보내는
 //    길이 없어서다. 그 장의 비트열 해시가 표와 같은지 먼저 본다(옮겨 둔 그림 함수가 어긋나면 여기서 빨개진다).
 // 2. 뷰어 WASM(scripts/build-screen-codec-wasm.mjs 가 굽는다)으로 장을 풀어 화면 전체를 다시 짜고, 그 화소 해시가 표와 같은지 본다.
-// 3. 뷰어 결함 주입(src/lib/remote-screen-fault.ts)의 corrupt · drop 이 진짜 디코더에서 어느 실패 종류(앱 로그의 kind=)가 되는지 본다.
+// 3. 뷰어 Worker(src/lib/screen-codec.worker.ts)를 그대로 올려 두 바이트 순서("rgba" · "bgrx")로 풀어도 화면이 네이티브와 같은지 본다 —
+//    기둥이 여럿인 경우(도우미 시험이 네이티브 해시를 같이 낸다)를 더해, 캔버스에서 기둥 왼쪽을 빼고 옮기는 길과 돌려받은 버퍼를 다시 쓰는 길까지.
+// 4. 뷰어 결함 주입(src/lib/remote-screen-fault.ts)의 corrupt · drop 이 진짜 디코더에서 어느 실패 종류(앱 로그의 kind=)가 되는지 본다.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -68,11 +70,13 @@ function exportVectors() {
     stdio: ["ignore", "ignore", "inherit"],
     env: { ...process.env, GSC_VECTOR_EXPORT_FILE: EXPORT_FILE },
   });
-  return JSON.parse(readFileSync(EXPORT_FILE, "utf8")).cases.map((c) => ({
+  const exported = JSON.parse(readFileSync(EXPORT_FILE, "utf8"));
+  const parse = (c) => ({
     ...c,
     streamHeader: Buffer.from(c.streamHeader, "hex"),
-    frames: c.frames.map((f) => ({ unchanged: f.unchanged, bytes: Buffer.from(f.hex, "hex") })),
-  }));
+    frames: c.frames.map((f) => ({ unchanged: f.unchanged, bytes: Buffer.from(f.hex, "hex"), pixels: f.pixels === undefined ? undefined : BigInt(f.pixels) })),
+  });
+  return { vectors: exported.cases.map(parse), columnVectors: (exported.columnCases ?? []).map(parse) };
 }
 
 /** FNV-1a 64 — 크레이트 시험의 `fnv1a64` 와 같다. */
@@ -137,7 +141,7 @@ function openWasmScreen(wasm, streamHeader, width, height) {
 // ── 돌리기 ──────────────────────────────────────────────────────────────────
 const table = readFixedVectorTable();
 check("크레이트 표를 읽었다(경우 3 · 장 12)", table.cases.length === 3 && table.expected.flat().length === 12, JSON.stringify(table.cases));
-const vectors = exportVectors();
+const { vectors, columnVectors } = exportVectors();
 check(
   "내보낸 경우가 크레이트의 FIXED_VECTOR_CASES 와 같다",
   JSON.stringify(vectors.map(({ width, height, qualities }) => ({ width, height, qualities }))) === JSON.stringify(table.cases),
@@ -174,6 +178,121 @@ for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
       hashes.length === want.length && hashes.every((hash, i) => hash === want[i]),
       `wasm ${hashes.map((h) => (typeof h === "bigint" ? h.toString(16) : h)).join(" ")} / native ${want.map((h) => h.toString(16)).join(" ")}`,
     );
+  }
+}
+
+// ── 뷰어 Worker 그대로 ──────────────────────────────────────────────────────
+// Worker 모듈을 부를 때마다 새로 올린다(모듈 전역이 디코더 하나다). `self` 는 부를 때 읽으므로 Worker 는 한 번에 하나씩 돌린다.
+// WASM 은 Worker 가 fetch 로 받는다 — node 의 fetch 는 file: 을 받지 않는다.
+globalThis.fetch = async (url) => {
+  const bytes = new Uint8Array(readFileSync(fileURLToPath(url)));
+  return { ok: true, status: 200, arrayBuffer: async () => bytes.buffer };
+};
+const WORKER_URL = pathToFileURL(join(ROOT, "src", "lib", "screen-codec.worker.ts")).href;
+let workerImports = 0;
+
+/**
+ * 기둥 `column` 의 Worker 하나로 장들을 차례로 풀고 장마다 (사각형, 화소 사본)을 돌려준다. 주 스레드처럼 그린(= 베낀) 뒤 버퍼를 돌려주므로
+ * 다음 장은 돌려받은 버퍼에 쓴다 — 옛 화소가 남으면 화면 해시가 어긋난다.
+ */
+async function decodeWithWorker(streamHeader, column, scalar, pixelOrder, frames) {
+  let waiting = null;
+  const replies = [];
+  const workerSelf = {
+    onmessage: null,
+    postMessage(message) {
+      replies.push(message);
+      waiting?.();
+    },
+  };
+  globalThis.self = workerSelf;
+  await import(`${WORKER_URL}?n=${++workerImports}`);
+  const ask = async (data) => {
+    const answered = new Promise((done) => (waiting = done));
+    workerSelf.onmessage({ data });
+    await answered;
+    const reply = replies.shift();
+    if (reply.kind !== "opened" && reply.kind !== "decoded") throw new Error(`${reply.kind}: ${reply.error}`);
+    return reply;
+  };
+  await ask({ kind: "open", runId: 1, streamHeader: streamHeader.buffer.slice(streamHeader.byteOffset, streamHeader.byteOffset + streamHeader.length), scalar, column, pixelOrder });
+  const decoded = [];
+  for (const [seq, bytes] of frames.entries()) {
+    const reply = await ask({ kind: "frame", runId: 1, seq, tsMs: seq, bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) });
+    decoded.push({ rects: [...reply.rects], pixels: new Uint8Array(reply.rgba).slice() });
+    workerSelf.onmessage({ data: { kind: "recycle", rgba: reply.rgba } });
+  }
+  return decoded;
+}
+
+/** 기둥마다 Worker 로 풀어 화면 전체(0x00RRGGBB)를 장마다 다시 짜고 그 해시를 낸다. 사각형 종류도 센다(시험이 헛돌지 않게). */
+async function workerScreenHashes(vector, scalar, pixelOrder) {
+  const changed = vector.frames.filter((frame) => !frame.unchanged);
+  const perColumn = [];
+  for (let column = 0; column < vector.streamHeader[8]; column++) {
+    perColumn.push(await decodeWithWorker(vector.streamHeader, column, scalar, pixelOrder, changed.map((frame) => frame.bytes)));
+  }
+  const [red, blue] = pixelOrder === "bgrx" ? [2, 0] : [0, 2];
+  // 기둥 경계 — 크레이트 screen_columns.rs 의 screen_column_edges(채운 폭 = 8의 배수, 앞 기둥들은 64의 배수로 같은 폭)
+  const padded = Math.ceil(vector.width / 8) * 8;
+  const step = Math.floor(padded / perColumn.length / 64) * 64;
+  const edges = [...perColumn.keys()].map((column) => column * step).concat(padded);
+  const picture = new Uint32Array(vector.width * vector.height);
+  const hashes = [];
+  const seen = { wholeColumn: 0, insideColumn: 0, opaque: true };
+  let next = 0;
+  for (const frame of vector.frames) {
+    if (!frame.unchanged) {
+      for (const [column, columnFrames] of perColumn.entries()) {
+        const { rects, pixels } = columnFrames[next];
+        const [left, stride] = [edges[column], edges[column + 1] - edges[column]];
+        let at = 0;
+        for (let r = 0; r < rects.length; r += 4) {
+          const [x, y, w, h] = rects.slice(r, r + 4);
+          if (left > 0 && x === left && w === stride) seen.wholeColumn++;
+          if (left > 0 && w < stride) seen.insideColumn++;
+          for (let row = y; row < y + h; row++) {
+            for (let col = x; col < x + w; col++, at += 4) {
+              picture[row * vector.width + col] = (pixels[at + red] << 16) | (pixels[at + 1] << 8) | pixels[at + blue];
+              if (pixelOrder === "rgba" && pixels[at + 3] !== 255) seen.opaque = false;
+            }
+          }
+        }
+        if (at !== pixels.length) throw new Error(`rects cover ${at} bytes, pixels hold ${pixels.length}`);
+      }
+      next++;
+    }
+    hashes.push(fnv1a64(new Uint8Array(picture.buffer)));
+  }
+  return { hashes, seen };
+}
+
+const workerCases = [
+  ...vectors.map((vector, index) => ({ vector, want: table.expected[index].map((frame) => frame.pixels) })),
+  ...columnVectors.map((vector) => ({ vector, want: vector.frames.map((frame) => frame.pixels) })),
+];
+check(
+  "도우미 시험이 기둥 여럿인 경우(기둥 4)도 냈다",
+  columnVectors.length === 1 && columnVectors.every((vector) => vector.streamHeader[8] === vector.columns && vector.frames.every((frame) => typeof frame.pixels === "bigint")),
+  JSON.stringify(columnVectors.map(({ width, height, columns }) => ({ width, height, columns }))),
+);
+for (const scalar of [false, true]) {
+  for (const pixelOrder of ["rgba", "bgrx"]) {
+    for (const { vector, want } of workerCases) {
+      const name = `Worker(${scalar ? "스칼라" : "SIMD"}, ${pixelOrder}) ${vector.width}x${vector.height} 기둥 ${vector.streamHeader[8]}`;
+      try {
+        const { hashes, seen } = await workerScreenHashes(vector, scalar, pixelOrder);
+        check(
+          `${name}: 장마다 화면 해시가 네이티브와 같다`,
+          hashes.length === want.length && hashes.every((hash, i) => hash === want[i]) && seen.opaque,
+          `worker ${hashes.map((h) => h.toString(16)).join(" ")} / native ${want.map((h) => h.toString(16)).join(" ")} opaque=${seen.opaque}`,
+        );
+        // 왼쪽이 0 이 아닌 기둥에서 기둥 폭 전체(한 번에 옮기는 길)와 일부 폭(행마다 · 기둥 왼쪽을 빼는 길)이 둘 다 나와야 이 대조가 그 길들을 본다
+        if (vector.streamHeader[8] > 1) check(`${name}: 두 옮기는 길을 다 거쳤다`, seen.wholeColumn > 0 && seen.insideColumn > 0, JSON.stringify(seen));
+      } catch (error) {
+        check(`${name}: 장마다 화면 해시가 네이티브와 같다`, false, error.message);
+      }
+    }
   }
 }
 

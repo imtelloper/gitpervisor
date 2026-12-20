@@ -15,13 +15,22 @@ export type ScreenCodecWorkerRequest =
   /**
    * 새 실행의 디코더(기둥 `column` 만) — 앞 디코더는 닫는다. `scalar` = SIMD 판을 쓰지 않는다(Worker 하나에 한 번만 고른다).
    * `fault` = 개발 빌드의 결함 주입(remote-screen-fault.ts) — 릴리스는 싣지 않고, 이 Worker 의 그 처리도 번들에서 빠진다.
+   * `pixelOrder` = `decoded.rgba` 의 바이트 순서(RemoteScreenPixelOrder).
    */
-  | { kind: "open"; runId: number; streamHeader: ArrayBuffer; scalar: boolean; column: number; fault?: RemoteScreenWorkerFault }
-  | { kind: "frame"; runId: number; seq: number; tsMs: number; bytes: ArrayBuffer };
+  | { kind: "open"; runId: number; streamHeader: ArrayBuffer; scalar: boolean; column: number; pixelOrder: RemoteScreenPixelOrder; fault?: RemoteScreenWorkerFault }
+  | { kind: "frame"; runId: number; seq: number; tsMs: number; bytes: ArrayBuffer }
+  /** 주 스레드가 다 올린 `decoded` 의 RGBA 버퍼를 돌려준다 — 길이가 같은 장이 오면 새로 잡지 않고 거기에 옮긴다. */
+  | { kind: "recycle"; rgba: ArrayBuffer };
+
+/**
+ * 풀린 화소의 바이트 순서. "rgba" = R G B 255(2D 화가의 putImageData 가 그대로 받는다). "bgrx" = 디코더 캔버스의 바이트 그대로(B G R 0) —
+ * WASM 이 RGBA 로 바꿔 한 벌 더 쓰지 않고 Worker 가 캔버스에서 바로 옮긴다. WebGL 화가가 셰이더에서 빨강 · 파랑을 바꿔 읽는다.
+ */
+export type RemoteScreenPixelOrder = "rgba" | "bgrx";
 
 export type ScreenCodecWorkerResponse =
   | { kind: "opened"; runId: number; column: number; width: number; height: number; simd: boolean }
-  /** rects = x, y, width, height 반복(화면 좌표). rgba = 그 사각형들의 RGBA 를 차례로 이어 붙인 것(행 사이 빈틈 없음). 기둥이 그대로면 둘 다 비었다. */
+  /** rects = x, y, width, height 반복(화면 좌표). rgba = 그 사각형들의 화소(open 의 pixelOrder)를 차례로 이어 붙인 것(행 사이 빈틈 없음). 기둥이 그대로면 둘 다 비었다. */
   | { kind: "decoded"; runId: number; column: number; seq: number; tsMs: number; rects: Uint32Array; rgba: ArrayBuffer; width: number; height: number; decodeMs: number }
   /** 이 장을 풀지 못했다(디코더가 없거나 어긋났다) — 초기화 장을 청해야 한다. */
   | { kind: "failed"; runId: number; column: number; seq: number; error: string }
@@ -37,12 +46,17 @@ interface ScreenCodecExports {
   gsc_decoder_open(header: number, len: number, column: number): number;
   gsc_decoder_close(handle: number): void;
   gsc_decode(handle: number, frame: number, len: number): number;
+  gsc_decode_rects(handle: number, frame: number, len: number): number;
   gsc_width(handle: number): number;
   gsc_height(handle: number): number;
   gsc_rects_pointer(handle: number): number;
   gsc_rects_count(handle: number): number;
   gsc_rgba_pointer(handle: number): number;
   gsc_rgba_len(handle: number): number;
+  gsc_canvas_pointer(handle: number): number;
+  gsc_canvas_len(handle: number): number;
+  gsc_canvas_left(handle: number): number;
+  gsc_canvas_stride(handle: number): number;
   gsc_error_pointer(handle: number): number;
   gsc_error_len(handle: number): number;
 }
@@ -53,8 +67,12 @@ const replyToScreenCodecClient = (message: ScreenCodecWorkerResponse, transfer: 
 
 let screenCodec: { exports: ScreenCodecExports; simd: boolean } | null = null;
 let screenCodecLoading: Promise<{ exports: ScreenCodecExports; simd: boolean }> | null = null;
-let screenDecoder: { runId: number; column: number; handle: number } | null = null;
+let screenDecoder: { runId: number; column: number; handle: number; pixelOrder: RemoteScreenPixelOrder } | null = null;
 const screenCodecText = new TextDecoder();
+// 돌려받은 RGBA 버퍼(길이가 다를 수 있다). 장마다 새 버퍼를 잡으면 1080p 전체 화면 8MB 에 약 2ms 가 들었다(0 으로 채우는 몫 · GC) — 같은 길이면 옮기기만 한다.
+// 기둥 둘 · 첫 화면 띠처럼 길이가 번갈아도 맞는 것이 남게 둘을 든다.
+const screenRgbaSpares: ArrayBuffer[] = [];
+const SCREEN_RGBA_SPARES_MAX = 2;
 
 async function fetchScreenCodecWasm(url: URL): Promise<ArrayBuffer> {
   const response = await fetch(url);
@@ -93,6 +111,43 @@ function withScreenCodecBytes<T>(exports: ScreenCodecExports, bytes: ArrayBuffer
   }
 }
 
+/** 돌려받은 버퍼 중 길이가 `byteLength` 인 것, 없으면 새 버퍼. */
+function takeScreenPixelBuffer(byteLength: number): ArrayBuffer {
+  const spareAt = screenRgbaSpares.findIndex((spare) => spare.byteLength === byteLength);
+  return spareAt >= 0 ? screenRgbaSpares.splice(spareAt, 1)[0] : new ArrayBuffer(byteLength);
+}
+
+/**
+ * "bgrx": 사각형들의 화소를 디코더 캔버스(기둥 하나, 행 간격 = 기둥 폭)에서 바이트 그대로 옮긴다. 기둥 폭 전체인 사각형은 캔버스에서 이어져 있어
+ * 한 번에 옮긴다(동영상 장). 사각형이 캔버스 밖이면 null — WASM 의 결함이 남의 메모리를 넘기게 두지 않는다.
+ */
+function copyScreenCanvasPixels(exports: ScreenCodecExports, handle: number, rects: Uint32Array): ArrayBuffer | null {
+  const [left, stride, pixels] = [exports.gsc_canvas_left(handle), exports.gsc_canvas_stride(handle), exports.gsc_canvas_len(handle)];
+  const canvas = new Uint8Array(exports.memory.buffer, exports.gsc_canvas_pointer(handle), pixels * 4);
+  let byteLength = 0;
+  for (let i = 0; i < rects.length; i += 4) {
+    const [x, y, w, h] = [rects[i], rects[i + 1], rects[i + 2], rects[i + 3]];
+    if (x < left || x - left + w > stride || (y + h) * stride > pixels) return null;
+    byteLength += w * h * 4;
+  }
+  const out = new Uint8Array(takeScreenPixelBuffer(byteLength));
+  let at = 0;
+  for (let i = 0; i < rects.length; i += 4) {
+    const [x, y, w, h] = [rects[i], rects[i + 1], rects[i + 2], rects[i + 3]];
+    if (w === stride) {
+      out.set(canvas.subarray(y * stride * 4, (y + h) * stride * 4), at);
+      at += w * h * 4;
+      continue;
+    }
+    for (let row = y; row < y + h; row++) {
+      const start = (row * stride + x - left) * 4;
+      out.set(canvas.subarray(start, start + w * 4), at);
+      at += w * 4;
+    }
+  }
+  return out.buffer;
+}
+
 function closeScreenDecoder(exports: ScreenCodecExports): void {
   if (screenDecoder) exports.gsc_decoder_close(screenDecoder.handle);
   screenDecoder = null;
@@ -106,14 +161,29 @@ function decodeScreenFrame(exports: ScreenCodecExports, request: Extract<ScreenC
     return;
   }
   const started = performance.now();
-  const ok = withScreenCodecBytes(exports, request.bytes, (pointer, len) => exports.gsc_decode(decoder.handle, pointer, len));
+  const bgrx = decoder.pixelOrder === "bgrx";
+  const ok = withScreenCodecBytes(exports, request.bytes, (pointer, len) =>
+    bgrx ? exports.gsc_decode_rects(decoder.handle, pointer, len) : exports.gsc_decode(decoder.handle, pointer, len),
+  );
   if (ok !== 1) {
     replyToScreenCodecClient({ kind: "failed", runId: request.runId, column: decoder.column, seq: request.seq, error: screenCodecError(exports, decoder.handle) });
     return;
   }
   // 복사해서 넘긴다 — WASM 메모리의 뷰는 다음 호출에서 바뀌고, 메모리 자체는 넘길(transfer) 수 없다.
   const rects = new Uint32Array(exports.memory.buffer, exports.gsc_rects_pointer(decoder.handle), exports.gsc_rects_count(decoder.handle) * 4).slice();
-  const rgba = new Uint8Array(exports.memory.buffer, exports.gsc_rgba_pointer(decoder.handle), exports.gsc_rgba_len(decoder.handle)).slice().buffer;
+  let rgba: ArrayBuffer;
+  if (bgrx) {
+    const copied = copyScreenCanvasPixels(exports, decoder.handle, rects);
+    if (!copied) {
+      replyToScreenCodecClient({ kind: "failed", runId: request.runId, column: decoder.column, seq: request.seq, error: `column ${decoder.column}: decoded rects fall outside the decoder canvas` });
+      return;
+    }
+    rgba = copied;
+  } else {
+    const pixels = new Uint8Array(exports.memory.buffer, exports.gsc_rgba_pointer(decoder.handle), exports.gsc_rgba_len(decoder.handle));
+    rgba = takeScreenPixelBuffer(pixels.byteLength);
+    new Uint8Array(rgba).set(pixels);
+  }
   replyToScreenCodecClient(
     {
       kind: "decoded",
@@ -151,6 +221,12 @@ async function applyScreenCodecFrameFault(): Promise<"skip" | null> {
 
 self.onmessage = (e: MessageEvent<ScreenCodecWorkerRequest>) => {
   const request = e.data;
+  // WASM 과 상관없는 일이라 줄을 세우지 않는다. 빈 버퍼(장이 그대로였다)는 쓸모가 없다. 가장 오래된 것을 버린다.
+  if (request.kind === "recycle") {
+    if (request.rgba.byteLength > 0) screenRgbaSpares.push(request.rgba);
+    if (screenRgbaSpares.length > SCREEN_RGBA_SPARES_MAX) screenRgbaSpares.shift();
+    return;
+  }
   screenCodecQueue = screenCodecQueue.then(async () => {
     if (import.meta.env?.DEV && request.kind === "open") {
       screenCodecFault = request.fault ?? null;
@@ -180,7 +256,7 @@ self.onmessage = (e: MessageEvent<ScreenCodecWorkerRequest>) => {
         replyToScreenCodecClient({ kind: "openFailed", runId, column, error: `run ${runId}: the stream header does not open a decoder for column ${column}` });
         return;
       }
-      screenDecoder = { runId, column, handle };
+      screenDecoder = { runId, column, handle, pixelOrder: request.pixelOrder };
       replyToScreenCodecClient({ kind: "opened", runId, column, width: exports.gsc_width(handle), height: exports.gsc_height(handle), simd });
     } catch (err) {
       // 디코더는 어떤 바이트에도 패닉하지 않게 짰다 — 그래도 멈췄으면 할당자 상태를 믿을 수 없으니 Worker 째 버린다.

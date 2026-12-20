@@ -1368,5 +1368,14 @@ console.log("요청 창 보정 — 도우미 표 · 뷰어는 모름 · 주 화�
   );
 }
 
+// ── gsc 화소의 바이트 순서는 화가마다 하나 — 2D 의 putImageData 는 RGBA 만 받는다. 실제 화소 대조는 check-screen-codec-native-wasm.mjs
+//    (Worker 그대로, 두 순서)와 e2e 74 의 막대 차례(WebGL 셰이더)가 본다 ─────────────────────────────────────────────────────────
+console.log("gsc 화소 — 화가마다 바이트 순서");
+{
+  const decoder = readFileSync(join(ROOT, "src/lib/remote-video-decoder.ts"), "utf8");
+  const orders = [...decoder.matchAll(/kind: "(webgl|2d)",[^]*?screenPixelOrder: "(\w+)"/g)].map(([, kind, order]) => `${kind}=${order}`);
+  check("WebGL 화가는 bgrx(셰이더가 바로잡는다), 2D 화가는 rgba 를 받는다", orders.join(" ") === "webgl=bgrx 2d=rgba", orders.join(" "));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

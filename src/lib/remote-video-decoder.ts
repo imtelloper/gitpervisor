@@ -37,6 +37,7 @@ import {
   screenRequestWindow,
   RemoteScreenRunLedger,
 } from "./screen-codec-client.ts";
+import type { RemoteScreenPixelOrder } from "./screen-codec.worker.ts";
 
 /** Channel 메시지 첫 바이트 — Rust `LocalFrameKind`. */
 export const REMOTE_LINK_MESSAGE_JSON = 1;
@@ -462,6 +463,8 @@ export interface RemoteVideoCanvasDecoderHooks {
 /** 디코드된 프레임 한 장을 canvas 에 그리는 쪽 — canvas 의 크기도 이쪽이 정한다(영상 크기는 디코더가 따로 쥔다). */
 interface RemoteVideoFramePainter {
   readonly kind: "webgl" | "2d";
+  /** gsc 화소를 어떤 바이트 순서로 받나 — Worker 를 열 때 넘긴다(screen-codec.worker.ts 의 RemoteScreenPixelOrder). */
+  readonly screenPixelOrder: RemoteScreenPixelOrder;
   paint(frame: VideoFrame, width: number, height: number): void;
   /** gsc: 앞 그림 위에 바뀐 사각형만 올린다(기둥들의 사각형을 한 번에). 크기가 바뀌면 그림을 새로 잡는다(초기화 장). */
   paintScreenRects(uploads: readonly RemoteScreenRectUpload[], width: number, height: number): void;
@@ -492,6 +495,7 @@ uniform sampler2D src;
 uniform int lod;
 uniform ivec2 axis;
 uniform float stretch;
+uniform bool swapRedBlue;
 in vec2 uv;
 out vec4 color;
 float lanczos2(float x) {
@@ -516,7 +520,7 @@ void main() {
     sum += texelFetch(src, at, lod) * w;
     weights += w;
   }
-  color = vec4(sum.rgb / weights, 1.0);
+  color = vec4((swapRedBlue ? sum.bgr : sum.rgb) / weights, 1.0);
 }`;
 
 /** 한 축에서 커널을 넓히는 한도 — 이보다 더 줄일 때는 밉맵 단을 올려 그 단에서 다시 잰다(탭 수가 축마다 9개를 넘지 않는다). */
@@ -588,6 +592,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
     lod: WebGLUniformLocation | null;
     axis: WebGLUniformLocation | null;
     stretch: WebGLUniformLocation | null;
+    swapRedBlue: WebGLUniformLocation | null;
     /** 중간 버퍼를 반정밀도 실수로 — Lanczos 의 음수 · 1 넘는 값이 첫 패스에서 잘리지 않는다. 못 쓰는 GPU 면 8비트로 내려간다. */
     middleIsFloat: boolean;
   }
@@ -636,6 +641,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
       lod: gl.getUniformLocation(program, "lod"),
       axis: gl.getUniformLocation(program, "axis"),
       stretch: gl.getUniformLocation(program, "stretch"),
+      swapRedBlue: gl.getUniformLocation(program, "swapRedBlue"),
       middleIsFloat: gl.getExtension("EXT_color_buffer_float") !== null || gl.getExtension("EXT_color_buffer_half_float") !== null,
     };
   };
@@ -696,6 +702,8 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
     gl.uniform1i(res.lod, layout.lod);
     gl.uniform2i(res.axis, 1, 0);
     gl.uniform1f(res.stretch, Math.max(1, layout.sourceWidth / layout.width));
+    // gsc 의 그림은 디코더 캔버스의 바이트 순서(B G R x)로 올라가 있다 — 첫 패스에서 RGB 로 바로잡는다
+    gl.uniform1i(res.swapRedBlue, screenTexture ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     // 세로: 중간 버퍼 → canvas
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -705,6 +713,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
     gl.uniform1i(res.lod, 0);
     gl.uniform2i(res.axis, 0, 1);
     gl.uniform1f(res.stretch, Math.max(1, layout.sourceHeight / layout.height));
+    gl.uniform1i(res.swapRedBlue, 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   };
 
@@ -734,6 +743,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
 
   return {
     kind: "webgl",
+    screenPixelOrder: "bgrx",
     paint(frame, width, height) {
       video = { width, height };
       screenTexture = null;
@@ -802,6 +812,7 @@ function createRemoteVideo2dPainter(canvas: HTMLCanvasElement): RemoteVideoFrame
   };
   return {
     kind: "2d",
+    screenPixelOrder: "rgba",
     paint(frame, width, height) {
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
@@ -1156,6 +1167,7 @@ export class RemoteVideoCanvasDecoder {
     if (!worker) {
       worker = new RemoteScreenCodecWorkers(
         this.screenScalar,
+        this.painter?.screenPixelOrder ?? "rgba",
         (event) => this.onScreenWorkerEvent(event),
         (why, kind) => this.onScreenWorkerBroken(why, kind),
         import.meta.env?.DEV ? remoteScreenWorkerFault(this.screenFault) : null,
@@ -1279,6 +1291,7 @@ export class RemoteVideoCanvasDecoder {
   /** 풀린 장 하나를 그린다. 첫 그림이 나왔다는 신호(크기 · 코덱 이름 · 마지막으로 그린 장 · 통계)는 실제로 그린 때에 맞춘다. */
   private paintScreenFrame(run: RemoteScreenRun, painter: RemoteVideoFramePainter, { event, submittedAtMs }: RemoteScreenHeldPaint): void {
     painter.paintScreenRects(event.uploads, event.width, event.height);
+    this.screenWorker?.recycle(event.buffers);
     this.screenLadder.streak.drew();
     this.screenPictureBack();
     this.videoSize = { width: event.width, height: event.height };

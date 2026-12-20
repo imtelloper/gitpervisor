@@ -226,6 +226,19 @@ fn columns_round_trip_to_the_encoder_canvas_and_split_decoders_add_up_to_the_who
             }
             assert_eq!(rects, whole.changed_rects(), "{columns} columns frame {index}");
             assert!(rgba == whole_rgba, "{columns} columns frame {index}");
+            // 뷰어 Worker 가 RGBA 대신 캔버스에서 바로 옮기는 화소(gsc_decode_rects) — 바이트 순서만 다르고 같은 화소다
+            let mut from_canvas = Vec::new();
+            for part in &parts {
+                let (left, stride, pixels) = part.column_canvas().expect("one column");
+                for rect in part.changed_rects() {
+                    for row in rect.y as usize..(rect.y + rect.height) as usize {
+                        let start = row * stride + rect.x as usize - left;
+                        from_canvas.extend(pixels[start..start + rect.width as usize].iter().flat_map(|&pixel| (pixel.swap_bytes() >> 8 | 0xFF00_0000).to_le_bytes()));
+                    }
+                }
+            }
+            assert!(from_canvas == whole_rgba, "{columns} columns frame {index}: the column canvas does not hold the exported pixels");
+            assert!(whole.column_canvas().is_none() || columns == 1);
             let pictures: Vec<Vec<u32>> = parts.iter().map(ScreenDecoder::picture).collect();
             let merged: Vec<u32> = (0..canvas.len()).map(|at| pictures.iter().map(|picture| picture[at]).fold(0, |a, b| a | b)).collect();
             assert!(merged == *canvas, "{columns} columns frame {index}: single-column decoders do not add up");
