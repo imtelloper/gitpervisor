@@ -841,7 +841,7 @@ impl HostVideoRelay {
                     };
                     let Some(out) = self.begin_run(header) else { return false };
                     if self.sent_screen_codec_last {
-                        eprintln!("remote-net: video mode is on but every H.264 candidate failed on this host; view {} stays on {SCREEN_CODEC_NAME} for this session", self.view);
+                        eprintln!("remote-net: video mode is on but this host has no working H.264 encoder; view {} stays on {SCREEN_CODEC_NAME} for this session", self.view);
                         // 화면 코덱 실행은 사다리 밖이다(재시작이 코덱의 화면을 버린다)
                         self.sent_screen_codec = true;
                         self.sent_screen_codec_last = false;

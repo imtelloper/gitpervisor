@@ -296,6 +296,8 @@ mod x11 {
         let painter = XvfbPainter::connect(&xvfb.display_name);
         let whole_screen = format!("x11:0,0,{}x{}", SIZE.0, SIZE.1);
         let mut pids = Vec::new();
+        // Xvfb 는 검은 화면으로 뜬다 — 그대로면 첫 화면의 띠 중 검은 것은 부호기의 빈 그림과 같아 "그대로"로 빠져 띠 수만큼 오지 않는다
+        painter.fill(0x0040_4040, 0, 0, SIZE.0 as u16, SIZE.1 as u16);
 
         // ① 멈춘 화면: 첫 화면(띠 `SCREEN_FIRST_SCREEN_STRIPS` 장)은 곧바로, 그 뒤로는 청해도 아무것도 내지 않는다 — 칠하면 다음 장이 온다
         let first_screen = SCREEN_FIRST_SCREEN_STRIPS as usize;

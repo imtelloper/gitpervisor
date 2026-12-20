@@ -90,10 +90,19 @@ fn injected_screen_codec_faults_take_the_supervisors_recovery_paths() {
     assert_eq!(count_lines(&log, "then=next-candidate"), 0, "{log:#?}");
 
     // 인코더를 못 연 gsc 자식: 장을 낸 적이 없어 곧바로 다음 후보로
-    let (outputs, log) = FaultedScreenCodecSession::run("gsc-open-fail", |message| matches!(message, AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, .. })));
-    assert!(matches!(outputs[..], [AgentOutput::Message(AgentToNetMessage::CaptureExited { code: Some(24) }), AgentOutput::Message(_)]), "{outputs:?}");
-    let next = fallback_encoder(&outputs);
-    assert_eq!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit=24 then=next-candidate encoder={next}")), 1, "{log:#?}");
+    if FAKE_HOST_HAS_H264 {
+        let (outputs, log) = FaultedScreenCodecSession::run("gsc-open-fail", |message| matches!(message, AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, .. })));
+        assert!(matches!(outputs[..], [AgentOutput::Message(AgentToNetMessage::CaptureExited { code: Some(24) }), AgentOutput::Message(_)]), "{outputs:?}");
+        let next = fallback_encoder(&outputs);
+        assert_eq!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit=24 then=next-candidate encoder={next}")), 1, "{log:#?}");
+    } else {
+        // 다음 후보가 없다(H.264 없는 호스트) — 같은 gsc 를 물러나며 다시 띄우다 포기하고 세션을 끝낸다
+        let (outputs, log) = FaultedScreenCodecSession::run("gsc-open-fail", |message| matches!(message, AgentToNetMessage::SessionEnded { .. }));
+        println!("  fault gsc-open-fail without a next candidate: {:?}", outputs.last());
+        assert!(matches!(outputs.last(), Some(AgentOutput::Message(AgentToNetMessage::SessionEnded { .. }))), "{outputs:?}");
+        assert_eq!(count_lines(&log, "then=next-candidate"), 0, "{log:#?}");
+        assert_eq!(count_lines(&log, "[screen-codec] host capture-failed encoder=gsc ended=exited exit=24 then=end-session"), 1, "{log:#?}");
+    }
 
     // 띄우지 못한 gsc 자식: 인코더 탓이 아니라 다시 하지 않고 포기한다 — 이 끝에는 `[screen-codec]` 꼬리표가 없다(감독이 인코더 탓으로 세지 않는다)
     let (outputs, log) = FaultedScreenCodecSession::run("gsc-spawn-fail", |message| matches!(message, AgentToNetMessage::CaptureExited { .. }));
