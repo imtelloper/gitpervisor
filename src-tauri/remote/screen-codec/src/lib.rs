@@ -173,8 +173,10 @@ impl EncoderColumn {
 pub struct ScreenEncoder {
     size: ScreenStreamSize,
     columns: Vec<EncoderColumn>,
-    /// 기둥들을 동시에 돌리는 풀(기둥 수만큼). 기둥마다 제 풀이 따로 있어 그 안에서 기둥의 `run` 을 불러도 된다.
+    /// 기둥들을 동시에 띄우는 회차 — 기둥이 여럿이면 기둥들과 같은 풀의 바깥 레인이다. 그 일 안에서 기둥의 `run`(제 레인)을 부른다.
     column_threads: EncoderThreads,
+    /// 기둥을 띄우는 차례(`screen_column_order`)
+    column_order: Vec<usize>,
     has_picture: bool,
 }
 
@@ -190,23 +192,33 @@ impl ScreenEncoder {
         check_screen_edges(width, height)?;
         let (padded_width, padded_height) = (padded(width), padded(height));
         let edges = screen_columns::screen_column_edges(padded_width, columns).ok_or_else(|| ScreenCodecError::BadSize(format!("{width}x{height} in {columns} columns")))?;
-        let (threads, column_count) = (threads.max(1), columns);
+        let widths: Vec<usize> = edges.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        // 기둥들은 풀 하나를 나눠 쓴다: 바깥 레인의 일 하나가 기둥 하나를 끝까지 몰고, 기둥마다 제 레인이 있어 먼저 끝난 기둥의 스레드가 남은
+        // 기둥의 일을 집는다. 스레드를 기둥마다 묶어 두면 몫이 적거나 가장 넓은(마지막) 기둥을 모두가 기다렸다 — 1080p 기둥 넷 7스레드를
+        // 2 · 2 · 1 · 2 로 묶고 장당 47.9ms, 나눠 쓰고 37.4ms(2026-12-21 실측). 동시에 도는 스레드는 `threads` 를 넘지 않는다: 합이 코어를
+        // 넘으면 파면 진행의 기다림이 코어를 다투어 크게 느려진다(4K 기둥 넷, 12코어에 묶고 기둥마다 셋 87ms, 넷 241ms, 여섯 153ms — 2026-12-17 실측).
+        let pool = EncoderThreads::new(threads.max(1));
+        let (column_threads, lanes) = if widths.len() == 1 {
+            (EncoderThreads::new(1), vec![pool])
+        } else {
+            let lanes: Vec<EncoderThreads> = widths.iter().map(|_| pool.lane()).collect();
+            (pool, lanes)
+        };
         let columns: Vec<EncoderColumn> = edges
             .windows(2)
-            .enumerate()
-            .map(|(index, pair)| {
+            .zip(lanes)
+            .map(|(pair, lane)| {
                 let column_width = pair[1] - pair[0];
                 EncoderColumn {
                     left: pair[0],
                     width: column_width,
                     picture: vec![0; column_width * padded_height],
-                    codec: difference::DifferenceEncoder::new(column_width, padded_height, screen_columns::screen_column_threads(threads, column_count, index)),
+                    codec: difference::DifferenceEncoder::with_threads(column_width, padded_height, lane),
                     frame: Vec::new(),
                 }
             })
             .collect();
-        // 기둥이 스레드보다 많으면 기둥들도 그 수만큼만 동시에 돈다 — 코어를 넘겨 띄우면 기다림이 코어를 다툰다(`screen_column_threads`)
-        Ok(Self { size: ScreenStreamSize { width, height }, column_threads: EncoderThreads::new(column_count.min(threads)), columns, has_picture: false })
+        Ok(Self { size: ScreenStreamSize { width, height }, column_threads, column_order: screen_columns::screen_column_order(&widths), columns, has_picture: false })
     }
 
     /// 디코더를 만드는 데 필요한 것 전부. 이 인코더가 사는 동안 바뀌지 않는다.
@@ -260,8 +272,9 @@ impl ScreenEncoder {
     fn encode_columns(&mut self, bgra: Option<(&[u8], usize)>, out: &mut Vec<u8>) -> EncodedScreenFrame {
         let size = self.size;
         let cells: Vec<Mutex<(&mut EncoderColumn, EncodedScreenFrame)>> = self.columns.iter_mut().map(|column| Mutex::new((column, EncodedScreenFrame::Unchanged))).collect();
-        self.column_threads.run(cells.len(), &|index| {
-            let mut cell = cells[index].lock().unwrap_or_else(|e| e.into_inner());
+        let order = &self.column_order;
+        self.column_threads.run(cells.len(), &|job| {
+            let mut cell = cells[order[job]].lock().unwrap_or_else(|e| e.into_inner());
             let (column, kind) = &mut *cell;
             if let Some((bgra, rows)) = bgra {
                 column.store_bgra(bgra, size, rows);

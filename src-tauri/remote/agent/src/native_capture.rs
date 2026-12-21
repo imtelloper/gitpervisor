@@ -690,7 +690,7 @@ const FAKE_FRAME_LOG_ENV: &str = "GPV_REMOTE_FAKE_FRAME_LOG";
 
 /// 인코더 스레드 수를 정하는 곳은 전부 이것을 본다. Windows 의 `available_parallelism` 은 프로세스 선호도를 보지 않는다(GetSystemInfo) —
 /// 벤치가 호스트 프로세스를 코어 4개에 묶어도 이 PC 의 24코어 몫으로 스레드를 띄워 서로 다툰다(코어보다 많으면 파면 진행이 크게
-/// 느려진다 — `gpv_screen_codec` 의 screen_column_threads 주석, 2026-12-17). 그래서 벤치는 흉내 낼 PC 의 수를 따로 준다.
+/// 느려진다 — `gpv_screen_codec` 의 `ScreenEncoder::new_with_columns` 주석, 2026-12-17). 그래서 벤치는 흉내 낼 PC 의 수를 따로 준다.
 pub(crate) fn host_logical_cpus() -> usize {
     #[cfg(feature = "fake-agent")]
     if let Some(cpus) = std::env::var(FAKE_LOGICAL_CPUS_ENV).ok().and_then(|text| text.trim().parse::<usize>().ok()).filter(|cpus| (1..=1024).contains(cpus)) {

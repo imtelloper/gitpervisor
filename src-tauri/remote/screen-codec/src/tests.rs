@@ -264,6 +264,39 @@ fn column_bitstreams_do_not_depend_on_the_thread_count_and_one_column_keeps_the_
 }
 
 #[test]
+fn uneven_columns_keep_their_bytes_whoever_does_the_work() {
+    // 1920 폭 넷 = 448 · 448 · 448 · 576 — 기둥들이 풀 하나를 나눠 써 누가 어느 기둥의 일을 하든, 스레드가 기둥보다 적어 넓은 기둥부터 띄우든 같은 장이다
+    let (width, height) = (1920u32, 120u32);
+    let reference = column_test_stream(&mut ScreenEncoder::new_with_columns(width, height, 1, 4).unwrap(), width, height);
+    for threads in [2, 3, 5, 7, 10] {
+        let other = column_test_stream(&mut ScreenEncoder::new_with_columns(width, height, threads, 4).unwrap(), width, height);
+        assert!(other.iter().map(|f| &f.1).eq(reference.iter().map(|f| &f.1)), "{threads} threads");
+    }
+}
+
+#[test]
+fn four_tall_columns_band_their_exact_layer_alike_at_any_thread_count() {
+    // 1080 줄이면 무손실 초기화 장에서 기둥마다 무손실 블록이 4,500 ~ 6,000개라 무손실 층이 띠(넷 · 다섯)로 나뉜다 — 띠 묶음 수(기둥의 스레드 몫,
+    // 1 · 3스레드 1, 10스레드 3)가 달라도 같은 장이다
+    let (width, height) = (1920u32, 1080u32);
+    let stream = |threads: usize| -> Vec<Vec<u8>> {
+        let mut encoder = ScreenEncoder::new_with_columns(width, height, threads, 4).unwrap();
+        let mut frame = Vec::new();
+        (0..2u32)
+            .map(|shift| {
+                encoder.set_quality(0);
+                encoder.encode_bgra(&text_like_bgra(width, height, shift * 3), &mut frame).unwrap();
+                frame.clone()
+            })
+            .collect()
+    };
+    let reference = stream(1);
+    for threads in [3, 10] {
+        assert!(stream(threads) == reference, "{threads} threads");
+    }
+}
+
+#[test]
 fn a_first_screen_sent_in_top_row_strips_ends_equal_to_the_whole_picture() {
     // 캡쳐 자식이 실행의 첫 화면을 띠로 낸다: 위쪽 줄만 채운 초기화 장 → 채운 줄을 늘린 차이 장들. 눈금 0 이면 끝에 원본 그대로다
     let (width, height) = (520u32, 301u32);

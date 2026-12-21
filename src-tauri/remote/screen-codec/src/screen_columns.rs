@@ -41,11 +41,12 @@ pub(crate) fn screen_column_edges(padded_width: usize, columns: usize) -> Option
     Some((0..columns).map(|column| column * step).chain([padded_width]).collect())
 }
 
-/// 기둥 `column` 의 부호기가 쓰는 스레드 수 — `threads` 를 고르게 나누고 나머지는 왼쪽 기둥부터 하나씩. 합이 `threads` 를 넘지 않는다
-/// (기둥이 스레드보다 많으면 기둥마다 하나). 넉넉히 주어 합이 코어를 넘으면 파면 진행의 기다림이 코어를 다투어 크게 느려진다
-/// (4K 기둥 넷, 12코어에 묶고: 기둥마다 셋 87ms, 넷 241ms, 여섯 153ms — 2026-12-17 실측).
-pub(crate) fn screen_column_threads(threads: usize, columns: usize, column: usize) -> usize {
-    (threads / columns + usize::from(column < threads % columns)).max(1)
+/// 기둥을 띄우는 차례 — 넓은 기둥부터(같으면 왼쪽). 스레드가 기둥보다 적으면 기둥들이 그 수만큼만 동시에 도는데, 번호 순이면 가장 넓은
+/// 마지막 기둥(`screen_column_edges`)이 맨 나중에 혼자 돈다.
+pub(crate) fn screen_column_order(widths: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..widths.len()).collect();
+    order.sort_by_key(|&column| std::cmp::Reverse(widths[column]));
+    order
 }
 
 /// 기둥 장들을 한 장으로 잇는다. 길이 0 = 그 기둥은 바뀌지 않았다.
@@ -121,14 +122,12 @@ mod tests {
     }
 
     #[test]
-    fn column_threads_add_up_to_the_budget() {
-        for threads in 1..=20 {
-            for columns in 1..=SCREEN_COLUMNS_MAX {
-                let each: Vec<usize> = (0..columns).map(|column| screen_column_threads(threads, columns, column)).collect();
-                assert_eq!(each.iter().sum::<usize>(), threads.max(columns), "{threads} threads, {columns} columns: {each:?}");
-                assert!(each.iter().max().unwrap() - each.iter().min().unwrap() <= 1);
-            }
-        }
+    fn the_widest_column_starts_first() {
+        let widths = |padded_width: usize, columns: usize| -> Vec<usize> { screen_column_edges(padded_width, columns).unwrap().windows(2).map(|pair| pair[1] - pair[0]).collect() };
+        assert_eq!(widths(1920, 4), [448, 448, 448, 576]);
+        assert_eq!(screen_column_order(&widths(1920, 4)), [3, 0, 1, 2]);
+        assert_eq!(screen_column_order(&widths(3840, 4)), [0, 1, 2, 3]);
+        assert_eq!(screen_column_order(&widths(1920, 1)), [0]);
     }
 
     #[test]

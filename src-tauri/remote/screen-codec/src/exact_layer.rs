@@ -546,7 +546,7 @@ pub(crate) struct ExactLayer {
     /// 띠가 여럿인 장에서 모든 띠가 출발하는 적응 확률(장 시작 때 값)의 사본. 처음 띠를 나눈 장에서 잡아 두고 다시 쓴다.
     band_start: Option<ExactAdaptiveState>,
     /// 부호기 전용: 띠 묶음마다 쓰는 모델. 장마다 새로 잡고 놓으면 1080p 에서 수 ms 가 할당 · 페이지 부재 · 해제로 간다 —
-    /// 처음 띠를 나눈 장에서 잡아 두고 다시 쓴다(스레드 수만큼, 하나 9MB 남짓). 복호기는 쓰지 않는다.
+    /// 처음 띠를 나눈 장에서 잡아 두고 다시 쓴다(스레드 몫(`EncoderThreads::share`)만큼, 하나 9MB 남짓). 복호기는 쓰지 않는다.
     band_models: Vec<ExactModel>,
     /// 부호기 전용: 초기화 장의 비트 추정에 쓰는 학습 전(반반) 확률. 처음 추정할 때 만든다.
     reset_estimate_state: std::sync::OnceLock<ExactAdaptiveState>,
@@ -587,7 +587,7 @@ impl ExactLayer {
         if bands.len() > 1 {
             self.keep_band_start();
         }
-        let groups = threads.count().min(bands.len());
+        let groups = threads.share().min(bands.len());
         let parts = if groups > 1 {
             self.encode_band_groups(picture, previous, coded_blocks, &bands, groups, threads)
         } else {
@@ -610,7 +610,7 @@ impl ExactLayer {
         }
     }
 
-    /// 띠를 스레드 수만큼의 묶음(이어진 띠들)으로 나눠 동시에 부호화한다. 이 동안 `self.model` 은 장 시작 상태 그대로 읽기만 한다.
+    /// 띠를 스레드 몫만큼의 묶음(이어진 띠들)으로 나눠 동시에 부호화한다. 이 동안 `self.model` 은 장 시작 상태 그대로 읽기만 한다.
     /// 묶음마다 장 시작 상태를 베낀 모델(내용 기억이 비어 있으면 새 표)에서 자기 첫 띠 앞까지 화소를 다시 훑고, 띠마다 장 시작 때
     /// 적응 확률에서 부호화한다. 마지막 묶음이 끝낸 상태가 순차 부호화의 끝 상태와 같으므로 그것과 `self.model` 을 맞바꾼다.
     fn encode_band_groups(

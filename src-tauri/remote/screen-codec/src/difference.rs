@@ -464,11 +464,17 @@ pub(crate) struct DifferenceEncoder {
 }
 
 impl DifferenceEncoder {
+    #[cfg(test)]
     pub(crate) fn new(width: usize, height: usize, threads: usize) -> Self {
+        Self::with_threads(width, height, EncoderThreads::new(threads))
+    }
+
+    /// 풀을 받아 연다 — 기둥들이 풀 하나를 나눠 쓸 때 기둥마다 제 레인(`EncoderThreads::lane`)을 준다.
+    pub(crate) fn with_threads(width: usize, height: usize, threads: EncoderThreads) -> Self {
         Self {
             geometry: FrameGeometry::new(width, height),
             height,
-            threads: EncoderThreads::new(threads),
+            threads,
             quality: 0,
             pending_reset: true,
             core: EncoderCore::new(width, height),
