@@ -269,6 +269,10 @@ pub(crate) struct TransformLayer {
     pub(crate) step: i32,
     /// 부호기 전용 상태(복호기는 비워 둔다)
     pub(crate) search: crate::transform_search::TransformSearchState,
+    /// 스트림 머리의 프로필 — 변환층의 색 표본은 이것으로만 정해진다(MB · 블록마다 고르지 않는다). 동영상 프로필의 4:2:0 이 들어오기 전이라
+    /// 아직 읽는 곳이 없다.
+    #[allow(dead_code)]
+    pub(crate) profile: crate::ScreenCodecProfile,
 }
 
 #[inline]
@@ -456,7 +460,7 @@ pub(crate) fn apply_weight(p: &mut MacroblockPixels, scale: i32, offset: i32) {
 
 impl TransformLayer {
     /// 평면 여섯 장(참조 · 현재)과 격자가 화면 크기만큼이다 — 8192x8192 에서 약 1GiB 라 잡지 못하면 패닉 대신 `Err` 로 알린다.
-    pub(crate) fn new(width: usize, height: usize) -> Result<TransformLayer, String> {
+    pub(crate) fn new(width: usize, height: usize, profile: crate::ScreenCodecProfile) -> Result<TransformLayer, String> {
         let (w, h) = (width as i32, height as i32);
         let (pw, ph) = ((w + 15) & !15, (h + 15) & !15);
         let mbs = (pw / 16 * ph / 16) as usize;
@@ -479,6 +483,7 @@ impl TransformLayer {
             stamp: 0,
             step: 0,
             search: crate::transform_search::TransformSearchState::default(),
+            profile,
         })
     }
 
@@ -1423,11 +1428,11 @@ mod tests {
             assert!(!corrupt);
         };
         let mut encoder = RangeEncoder::new(Vec::new());
-        code(&mut TransformLayer::new(64, 32).unwrap(), &mut |s, x, y, d, c| _ = s.code_macroblock(&mut encoder, x, y, d, c), &mut sent.clone());
+        code(&mut TransformLayer::new(64, 32, crate::ScreenCodecProfile::Screen).unwrap(), &mut |s, x, y, d, c| _ = s.code_macroblock(&mut encoder, x, y, d, c), &mut sent.clone());
         let bytes = encoder.finish();
         let mut decoder = RangeDecoder::new(&bytes);
         let mut received = vec![MacroblockData::default(); sent.len()];
-        code(&mut TransformLayer::new(64, 32).unwrap(), &mut |s, x, y, d, c| _ = s.code_macroblock(&mut decoder, x, y, d, c), &mut received);
+        code(&mut TransformLayer::new(64, 32, crate::ScreenCodecProfile::Screen).unwrap(), &mut |s, x, y, d, c| _ = s.code_macroblock(&mut decoder, x, y, d, c), &mut received);
         for (a, b) in sent.iter().zip(&received) {
             assert_eq!((a.mv, a.t16, a.sharp_chroma, a.reference), (b.mv, b.t16, b.sharp_chroma, b.reference));
             assert_eq!((a.weighted, a.weight_scale, a.weight_offset), (b.weighted, b.weight_scale, b.weight_offset));

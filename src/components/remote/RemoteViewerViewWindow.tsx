@@ -7,7 +7,7 @@ import type { Messages } from "../../i18n/messages";
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, ipc, type RemoteOs, type RemotePermission, type RemoteViewerBootstrap } from "../../lib/ipc";
 import { attachRemoteInputCapture } from "../../lib/remote-input-capture";
-import type { RemoteScreenGiveUp } from "../../lib/screen-codec-client";
+import { isRemoteScreenCodecName, type RemoteScreenGiveUp } from "../../lib/screen-codec-client";
 import {
   parseRemoteViewerLinkMessage,
   planRemoteVideoRecovery,
@@ -260,7 +260,7 @@ export function RemoteViewerViewWindow({ bootstrap }: { bootstrap: RemoteViewerB
         <span data-tauri-drag-region className="min-w-0 flex-1 truncate text-[12px] text-fg-dim">
           {title ?? ""}
         </span>
-        {showing && codec === "gsc1" && (
+        {showing && isRemoteScreenCodecName(codec) && (
           <button
             data-gpv="remote-viewer-view-refresh"
             title={t.screenRefreshTitle}

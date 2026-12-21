@@ -12,6 +12,7 @@ import { parseRemoteScreenProfile, REMOTE_SCREEN_PROFILE_H264_FALLBACK_VALUE } f
 import { parseRemoteViewerCursorShape, REMOTE_VIEWER_CURSOR_SHAPES, type RemoteViewerCursorShape } from "../../lib/remote-viewer-cursor";
 import { REMOTE_VIEWER_SCALE_PERCENTS, type RemoteVideoStats, type RemoteViewerScale } from "../../lib/remote-video-decoder";
 import type { RemoteDisplayThumbnailState } from "../../lib/remote-display-thumbnail";
+import { isRemoteScreenCodecName } from "../../lib/screen-codec-client";
 import {
   remoteViewerDisconnectShown,
   type RemoteViewerDisplayModeChoice,
@@ -348,7 +349,7 @@ export function RemoteViewerSessionControls({
                   `${t.pathTitle(view.path.path)}${typeof view.linkHealth?.rttMs === "number" ? ` ${t.appRttTitle(view.linkHealth.rttMs)}` : ""}`,
                 t.statsToggleTitle,
                 statsShown && t.videoStatsTitle,
-                statsShown && videoStats?.codec !== "gsc1" && t.qualityTitle,
+                statsShown && !isRemoteScreenCodecName(videoStats?.codec) && t.qualityTitle,
                 statsShown &&
                   videoStats &&
                   videoStats.inputEchoMs !== null &&
@@ -372,8 +373,8 @@ export function RemoteViewerSessionControls({
                 className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 flex flex-col gap-0.5 whitespace-nowrap rounded-md border border-edge bg-panel px-2 py-1 font-mono text-[11px] tabular-nums text-fg-muted shadow-lg"
               >
                 {videoStats && <span data-gpv="remote-viewer-video-stats">{t.videoStatsLine(videoStats)}</span>}
-                {/* 화질 단은 H.264 사다리의 것 — gsc1 은 자식이 장마다 눈금을 정해 늘 "단 0" 으로만 보인다 */}
-                {view.quality && videoStats?.codec !== "gsc1" && (
+                {/* 화질 단은 H.264 사다리의 것 — 화면 코덱은 자식이 장마다 눈금을 정해 늘 "단 0" 으로만 보인다 */}
+                {view.quality && !isRemoteScreenCodecName(videoStats?.codec) && (
                   <span data-gpv="remote-viewer-quality" data-rung={view.quality.rung} data-boost={view.quality.boost}>
                     {t.qualityLine(view.quality.rung, view.quality.boost, view.encoderFallback)}
                   </span>

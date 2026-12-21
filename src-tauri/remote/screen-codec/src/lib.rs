@@ -44,6 +44,9 @@ pub fn screen_encoder_last_stages(encoder: &ScreenEncoder) -> ScreenEncoderStage
 
 /// `Hello.screenCodecs` · 영상 스트림 머리에 실리는 이름. 비트열이 바뀌면 이름을 올린다(gsc2 …) — 옛 이름의 뜻은 바꾸지 않는다.
 pub const SCREEN_CODEC_NAME: &str = "gsc1";
+/// 개발 중인 동영상 프로필(`ScreenCodecProfile::Video`)의 이름. 얼리기 전에는 단계마다 뜻이 바뀌므로 개발용 이름으로만 나간다 — 얼릴 때
+/// 이름(gsc2)과 와이어 minor 를 같이 올린다(DOCS/remote-screen-codec-design.md §4.7).
+pub const SCREEN_CODEC_VIDEO_DRAFT_NAME: &str = "gsc2-draft";
 /// 한 변의 상한(화소).
 pub const SCREEN_EDGE_MAX: u32 = 8192;
 /// 화질 눈금 — 작을수록 좋다. 글자 · 단색은 어느 눈금에서도 대개 무손실이고, 사진 · 영상 조각만 거칠어진다.
@@ -53,7 +56,19 @@ pub const SCREEN_QUALITY_COARSEST: u8 = 63;
 /// 안쪽 그림은 이 배수로 채운다(오른쪽 · 아래 가장자리 화소를 되풀이).
 const SCREEN_BLOCK: usize = 8;
 const STREAM_HEADER_MAGIC: &[u8; 4] = b"GSC1";
+/// 프로필 바이트를 싣는 머리. 프로필 0(화면)은 이 머리를 쓰지 않는다 — 그 스트림은 gsc1 머리 · 비트열 그대로다.
+const STREAM_HEADER_MAGIC_PROFILED: &[u8; 4] = b"GSC2";
+const STREAM_PROFILE_VIDEO: u8 = 1;
 const STREAM_HEADER_FIXED_BYTES: usize = 8;
+
+/// 스트림 하나의 부호화 프로필 — 스트림 머리가 정하고 스트림 전체에 하나다(MB · 블록마다 고르지 않는다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenCodecProfile {
+    /// 글자 우선 — gsc1 의 머리 · 비트열 그대로.
+    Screen,
+    /// 동영상 프로필(머리 `GSC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_DRAFT_NAME`). 개발 중이다 — 지금은 장 문법 · 복원이 `Screen` 과 같다.
+    Video,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScreenCodecError {
@@ -90,12 +105,35 @@ pub struct ScreenStreamSize {
 /// 스트림 머리의 표시 크기 — 뷰어 net 이 선언한 상한과 견준다(디코더를 만들지 않는다).
 pub fn screen_stream_size(stream_header: &[u8]) -> Result<ScreenStreamSize, ScreenCodecError> {
     let fixed = stream_header.get(..STREAM_HEADER_FIXED_BYTES).ok_or_else(|| ScreenCodecError::BadStreamHeader(format!("{} bytes is too short", stream_header.len())))?;
-    if &fixed[..4] != STREAM_HEADER_MAGIC {
-        return Err(ScreenCodecError::BadStreamHeader("not a gsc1 stream".into()));
+    if &fixed[..4] != STREAM_HEADER_MAGIC && &fixed[..4] != STREAM_HEADER_MAGIC_PROFILED {
+        return Err(ScreenCodecError::BadStreamHeader("not a gsc stream".into()));
     }
     let (width, height) = (u32::from(u16::from_le_bytes([fixed[4], fixed[5]])), u32::from(u16::from_le_bytes([fixed[6], fixed[7]])));
     check_screen_edges(width, height).map_err(|_| ScreenCodecError::BadStreamHeader(format!("{width}x{height} is out of range")))?;
     Ok(ScreenStreamSize { width, height })
+}
+
+/// 스트림 머리를 끝까지 읽는다 — (표시 크기, 기둥 수, 프로필). `GSC1` 은 코덱 인자가 0바이트, `GSC2` 는 프로필 바이트 하나(1)뿐이다.
+/// 남는 바이트 · 모르는 프로필은 거절한다.
+fn read_stream_header(stream_header: &[u8]) -> Result<(ScreenStreamSize, usize, ScreenCodecProfile), ScreenCodecError> {
+    let size = screen_stream_size(stream_header)?;
+    let (&column_count, parameters) =
+        stream_header[STREAM_HEADER_FIXED_BYTES..].split_first().ok_or_else(|| ScreenCodecError::BadStreamHeader("missing the column count".into()))?;
+    let profile = match (&stream_header[..4] == STREAM_HEADER_MAGIC, parameters) {
+        (true, []) => ScreenCodecProfile::Screen,
+        (true, rest) => return Err(ScreenCodecError::BadStreamHeader(format!("{} unknown parameter bytes", rest.len()))),
+        (false, [STREAM_PROFILE_VIDEO]) => ScreenCodecProfile::Video,
+        (false, rest) => return Err(ScreenCodecError::BadStreamHeader(format!("unknown profile bytes {rest:?}"))),
+    };
+    Ok((size, usize::from(column_count), profile))
+}
+
+/// 스트림 머리가 말하는 코덱 이름 — 실행 머리(`RemoteScreenStreamConfig.codec`)에 싣고, 뷰어는 머리와 이름이 맞는지 본다.
+pub fn screen_stream_codec_name(stream_header: &[u8]) -> Result<&'static str, ScreenCodecError> {
+    Ok(match read_stream_header(stream_header)?.2 {
+        ScreenCodecProfile::Screen => SCREEN_CODEC_NAME,
+        ScreenCodecProfile::Video => SCREEN_CODEC_VIDEO_DRAFT_NAME,
+    })
 }
 
 fn check_screen_edges(width: u32, height: u32) -> Result<(), ScreenCodecError> {
@@ -178,6 +216,7 @@ pub struct ScreenEncoder {
     /// 기둥을 띄우는 차례(`screen_column_order`)
     column_order: Vec<usize>,
     has_picture: bool,
+    profile: ScreenCodecProfile,
 }
 
 impl ScreenEncoder {
@@ -189,6 +228,11 @@ impl ScreenEncoder {
     /// 기둥 수를 정해 연다 — 측정 도구 · 시험, 그리고 도우미가 [화면] 단계의 기둥 수 하한(크기로 고른 수보다 많을 때)으로 쓴다.
     #[doc(hidden)]
     pub fn new_with_columns(width: u32, height: u32, threads: usize, columns: usize) -> Result<Self, ScreenCodecError> {
+        Self::new_with_profile(width, height, threads, columns, ScreenCodecProfile::Screen)
+    }
+
+    /// 프로필을 정해 연다 — 기둥 수는 `new_with_columns` 와 같다(크기로 고른 수는 `screen_codec_columns`).
+    pub fn new_with_profile(width: u32, height: u32, threads: usize, columns: usize, profile: ScreenCodecProfile) -> Result<Self, ScreenCodecError> {
         check_screen_edges(width, height)?;
         let (padded_width, padded_height) = (padded(width), padded(height));
         let edges = screen_columns::screen_column_edges(padded_width, columns).ok_or_else(|| ScreenCodecError::BadSize(format!("{width}x{height} in {columns} columns")))?;
@@ -213,21 +257,27 @@ impl ScreenEncoder {
                     left: pair[0],
                     width: column_width,
                     picture: vec![0; column_width * padded_height],
-                    codec: difference::DifferenceEncoder::with_threads(column_width, padded_height, lane),
+                    codec: difference::DifferenceEncoder::with_threads(column_width, padded_height, lane, profile),
                     frame: Vec::new(),
                 }
             })
             .collect();
-        Ok(Self { size: ScreenStreamSize { width, height }, column_threads, column_order: screen_columns::screen_column_order(&widths), columns, has_picture: false })
+        Ok(Self { size: ScreenStreamSize { width, height }, column_threads, column_order: screen_columns::screen_column_order(&widths), columns, has_picture: false, profile })
     }
 
     /// 디코더를 만드는 데 필요한 것 전부. 이 인코더가 사는 동안 바뀌지 않는다.
     pub fn stream_header(&self) -> Vec<u8> {
-        let mut header = STREAM_HEADER_MAGIC.to_vec();
+        let magic = match self.profile {
+            ScreenCodecProfile::Screen => STREAM_HEADER_MAGIC,
+            ScreenCodecProfile::Video => STREAM_HEADER_MAGIC_PROFILED,
+        };
+        let mut header = magic.to_vec();
         header.extend((self.size.width as u16).to_le_bytes());
         header.extend((self.size.height as u16).to_le_bytes());
         header.push(self.columns.len() as u8);
-        header.extend(self.columns[0].codec.parameters());
+        if self.profile == ScreenCodecProfile::Video {
+            header.push(STREAM_PROFILE_VIDEO);
+        }
         header
     }
 
@@ -365,10 +415,7 @@ impl ScreenDecoder {
     }
 
     fn open(stream_header: &[u8], only: Option<usize>) -> Result<Self, ScreenCodecError> {
-        let size = screen_stream_size(stream_header)?;
-        let (&column_count, codec_parameters) =
-            stream_header[STREAM_HEADER_FIXED_BYTES..].split_first().ok_or_else(|| ScreenCodecError::BadStreamHeader("missing the column count".into()))?;
-        let column_count = usize::from(column_count);
+        let (size, column_count, profile) = read_stream_header(stream_header)?;
         let (padded_width, padded_height) = (padded(size.width), padded(size.height));
         let edges = screen_columns::screen_column_edges(padded_width, column_count)
             .ok_or_else(|| ScreenCodecError::BadStreamHeader(format!("{}x{} cannot be cut into {column_count} columns", size.width, size.height)))?;
@@ -378,7 +425,7 @@ impl ScreenDecoder {
         let mut columns = Vec::new();
         for (index, pair) in edges.windows(2).enumerate().filter(|(index, _)| only.is_none_or(|column| column == *index)) {
             let width = pair[1] - pair[0];
-            columns.push(DecoderColumn { index, left: pair[0], width, codec: difference::DifferenceDecoder::new(width, padded_height, codec_parameters)? });
+            columns.push(DecoderColumn { index, left: pair[0], width, codec: difference::DifferenceDecoder::new(width, padded_height, profile)? });
         }
         Ok(Self { size, column_count, columns, rects: Vec::new(), rect_columns: Vec::new(), column_rects: Vec::new(), needs_reset: true })
     }

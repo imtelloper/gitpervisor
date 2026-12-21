@@ -8,6 +8,7 @@
 // 2. 뷰어 WASM(scripts/build-screen-codec-wasm.mjs 가 굽는다)으로 장을 풀어 화면 전체를 다시 짜고, 그 화소 해시가 표와 같은지 본다.
 // 3. 뷰어 Worker(src/lib/screen-codec.worker.ts)를 그대로 올려 두 바이트 순서("rgba" · "bgrx")로 풀어도 화면이 네이티브와 같은지 본다 —
 //    기둥이 여럿인 경우(도우미 시험이 네이티브 해시를 같이 낸다)를 더해, 캔버스에서 기둥 왼쪽을 빼고 옮기는 길과 돌려받은 버퍼를 다시 쓰는 길까지.
+//    개발 중인 동영상 프로필(머리 `GSC2` · 프로필 바이트 1)의 경우도 같이 — WASM 이 그 머리를 열고 네이티브와 같은 화소를 내는지.
 // 4. 뷰어 결함 주입(src/lib/remote-screen-fault.ts)의 corrupt · drop 이 진짜 디코더에서 어느 실패 종류(앱 로그의 kind=)가 되는지 본다.
 
 import { execFileSync } from "node:child_process";
@@ -76,7 +77,7 @@ function exportVectors() {
     streamHeader: Buffer.from(c.streamHeader, "hex"),
     frames: c.frames.map((f) => ({ unchanged: f.unchanged, bytes: Buffer.from(f.hex, "hex"), pixels: f.pixels === undefined ? undefined : BigInt(f.pixels) })),
   });
-  return { vectors: exported.cases.map(parse), columnVectors: (exported.columnCases ?? []).map(parse) };
+  return { vectors: exported.cases.map(parse), columnVectors: (exported.columnCases ?? []).map(parse), videoProfileVectors: (exported.videoProfileCases ?? []).map(parse) };
 }
 
 /** FNV-1a 64 — 크레이트 시험의 `fnv1a64` 와 같다. */
@@ -141,7 +142,7 @@ function openWasmScreen(wasm, streamHeader, width, height) {
 // ── 돌리기 ──────────────────────────────────────────────────────────────────
 const table = readFixedVectorTable();
 check("크레이트 표를 읽었다(경우 3 · 장 12)", table.cases.length === 3 && table.expected.flat().length === 12, JSON.stringify(table.cases));
-const { vectors, columnVectors } = exportVectors();
+const { vectors, columnVectors, videoProfileVectors } = exportVectors();
 check(
   "내보낸 경우가 크레이트의 FIXED_VECTOR_CASES 와 같다",
   JSON.stringify(vectors.map(({ width, height, qualities }) => ({ width, height, qualities }))) === JSON.stringify(table.cases),
@@ -175,6 +176,37 @@ for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
     const want = table.expected[index].map((frame) => frame.pixels);
     check(
       `${file} ${vector.width}x${vector.height}: 장마다 복원 화소 해시가 네이티브와 같다`,
+      hashes.length === want.length && hashes.every((hash, i) => hash === want[i]),
+      `wasm ${hashes.map((h) => (typeof h === "bigint" ? h.toString(16) : h)).join(" ")} / native ${want.map((h) => h.toString(16)).join(" ")}`,
+    );
+  }
+}
+
+// 동영상 프로필 머리: `GSC2` · 폭 · 높이 · 기둥 수 · 프로필 1 — WASM(두 판)이 열고 장마다 네이티브와 같은 화면을 낸다
+check(
+  "도우미 시험이 동영상 프로필 경우(머리 GSC2 · 프로필 1)를 냈다",
+  videoProfileVectors.length === 1 &&
+    videoProfileVectors.every((v) => v.streamHeader.subarray(0, 4).toString("latin1") === "GSC2" && v.streamHeader.length === 10 && v.streamHeader[9] === 1 && v.frames.every((f) => typeof f.pixels === "bigint")),
+  JSON.stringify(videoProfileVectors.map((v) => v.streamHeader.toString("hex"))),
+);
+for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
+  const wasm = await loadWasm(file);
+  for (const vector of videoProfileVectors) {
+    const screen = openWasmScreen(wasm, vector.streamHeader, vector.width, vector.height);
+    const hashes = [];
+    try {
+      for (const frame of vector.frames) {
+        if (!frame.unchanged) screen.decode(frame.bytes);
+        hashes.push(screen.pictureHash());
+      }
+    } catch (error) {
+      hashes.push(`decode failed: ${error.message}`);
+    } finally {
+      screen.close();
+    }
+    const want = vector.frames.map((frame) => frame.pixels);
+    check(
+      `${file} 동영상 프로필 ${vector.width}x${vector.height} 기둥 ${vector.streamHeader[8]}: 장마다 복원 화소 해시가 네이티브와 같다`,
       hashes.length === want.length && hashes.every((hash, i) => hash === want[i]),
       `wasm ${hashes.map((h) => (typeof h === "bigint" ? h.toString(16) : h)).join(" ")} / native ${want.map((h) => h.toString(16)).join(" ")}`,
     );
@@ -270,6 +302,7 @@ async function workerScreenHashes(vector, scalar, pixelOrder) {
 const workerCases = [
   ...vectors.map((vector, index) => ({ vector, want: table.expected[index].map((frame) => frame.pixels) })),
   ...columnVectors.map((vector) => ({ vector, want: vector.frames.map((frame) => frame.pixels) })),
+  ...videoProfileVectors.map((vector) => ({ vector, want: vector.frames.map((frame) => frame.pixels) })),
 ];
 check(
   "도우미 시험이 기둥 여럿인 경우(기둥 4)도 냈다",
@@ -279,7 +312,8 @@ check(
 for (const scalar of [false, true]) {
   for (const pixelOrder of ["rgba", "bgrx"]) {
     for (const { vector, want } of workerCases) {
-      const name = `Worker(${scalar ? "스칼라" : "SIMD"}, ${pixelOrder}) ${vector.width}x${vector.height} 기둥 ${vector.streamHeader[8]}`;
+      const profile = vector.streamHeader.length === 10 ? " 동영상 프로필" : "";
+      const name = `Worker(${scalar ? "스칼라" : "SIMD"}, ${pixelOrder})${profile} ${vector.width}x${vector.height} 기둥 ${vector.streamHeader[8]}`;
       try {
         const { hashes, seen } = await workerScreenHashes(vector, scalar, pixelOrder);
         check(

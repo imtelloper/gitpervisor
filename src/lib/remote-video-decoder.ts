@@ -20,11 +20,12 @@ import type {
 import { isMac, isWindows } from "./platform.ts";
 import { corruptRemoteScreenFrame, readRemoteScreenFault, remoteScreenFaultFrameAction, remoteScreenWorkerFault, type RemoteScreenFault } from "./remote-screen-fault.ts";
 import {
+  isRemoteScreenCodecName,
   planRemoteScreenRecovery,
-  REMOTE_SCREEN_CODEC_NAME,
   remoteScreenDecodeFailureKind,
   remoteScreenRecoveryKind,
   type RemoteScreenCodecFailureKind,
+  type RemoteScreenCodecName,
   type RemoteScreenCodecLogEvent,
   RemoteScreenCodecWorkers,
   type RemoteScreenCodecWorkerEvent,
@@ -73,7 +74,7 @@ export const REMOTE_SCREEN_WORKER_STALL_MS = 5_000;
 export const REMOTE_SCREEN_RECOVERING_NOTICE_MS = 1_000;
 
 /** 통계 줄에 보이는 지금 그리는 코덱. */
-export type RemoteVideoCodecName = "H.264" | "gsc1";
+export type RemoteVideoCodecName = "H.264" | RemoteScreenCodecName;
 
 export type RemoteViewerLinkMessage =
   | { kind: "json"; message: ViewerNetToGuiMessage }
@@ -859,6 +860,7 @@ interface RemoteScreenHeldPaint {
 interface RemoteScreenRun {
   ledger: RemoteScreenRunLedger;
   header: Uint8Array;
+  codec: RemoteScreenCodecName;
   firstScreen: RemoteScreenFirstScreenGather<RemoteScreenHeldPaint>;
 }
 
@@ -1140,7 +1142,8 @@ export class RemoteVideoCanvasDecoder {
   private startScreenRun(runId: number, screen: RemoteScreenStreamConfig): void {
     // 뷰어 net 이 이미 이름 · 크기를 봤다 — 여기서는 모르는 이름을 받아 엉뚱한 디코더에 넣지 않을 만큼만 본다.
     const header = decodeRemoteAvccBase64(screen.streamHeader);
-    if (screen.codec !== REMOTE_SCREEN_CODEC_NAME || !header) {
+    const codec = screen.codec;
+    if (!isRemoteScreenCodecName(codec) || !header) {
       this.hooks.onFatal("protocolViolation", `run ${runId}: screen codec ${JSON.stringify(screen.codec)} with a ${header ? "" : "non-base64 "}stream header`);
       return;
     }
@@ -1150,10 +1153,10 @@ export class RemoteVideoCanvasDecoder {
     }
     if (this.screenGaveUp) {
       // H.264 안전망으로 내려가는 중에 온 gsc 실행(요청이 닿기 전) — 장은 버리고 센다(submitScreenFrame 에 Worker 가 없다).
-      this.screenRun = { ledger: new RemoteScreenRunLedger(runId), header, firstScreen: new RemoteScreenFirstScreenGather() };
+      this.screenRun = { ledger: new RemoteScreenRunLedger(runId), header, codec, firstScreen: new RemoteScreenFirstScreenGather() };
       return;
     }
-    const run: RemoteScreenRun = { ledger: new RemoteScreenRunLedger(runId), header, firstScreen: new RemoteScreenFirstScreenGather() };
+    const run: RemoteScreenRun = { ledger: new RemoteScreenRunLedger(runId), header, codec, firstScreen: new RemoteScreenFirstScreenGather() };
     this.screenRun = run;
     this.lastOutputAtMs = performance.now();
     this.ensureScreenWorker(run);
@@ -1295,7 +1298,7 @@ export class RemoteVideoCanvasDecoder {
     this.screenLadder.streak.drew();
     this.screenPictureBack();
     this.videoSize = { width: event.width, height: event.height };
-    this.drawnCodec = "gsc1";
+    this.drawnCodec = run.codec;
     this.runLastDrawnTsMs = event.tsMs;
     this.lastDrawn = { runId: run.ledger.runId, tsMs: event.tsMs };
     this.lastOutputAtMs = performance.now();

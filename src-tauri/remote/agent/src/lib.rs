@@ -948,7 +948,7 @@ mod tests {
     fn a_build_without_a_desktop_backend_says_so_instead_of_pretending() {
         let messages = vec![
             NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: true },
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video_draft: false },
             NetToAgentMessage::Inject { events: Redacted::new(vec![key("KeyA", true)]) },
             NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft },
         ];
@@ -1007,7 +1007,7 @@ mod tests {
         let messages = vec![
             NetToAgentMessage::SessionStart { label: "desk\u{202e}\r\n".into(), permission: RemotePermission::Control, unattended: false },
             // 가짜 호스트의 H.264 후보는 Windows 에만 있다 — 그 밖에서 gsc 를 청하지 않으면 띄울 후보가 없어 NoDisplay 가 끼어든다
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !cfg!(windows), screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !cfg!(windows), screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video_draft: false },
             NetToAgentMessage::Inject { events: Redacted::new(events) },
             NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft },
         ];
@@ -1100,7 +1100,7 @@ mod tests {
         let (events, incoming) = mpsc::channel();
         let queued = [
             // 읽기 스레드가 `SessionEnd` 를 봤을 때 아직 줄 서 있던 일 — 하나씩 하면 그만큼 눌린 키 해제가 늦는다
-            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst },
+            NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video_draft: false },
             inject("KeyA"),
             NetToAgentMessage::ReleaseAll,
             NetToAgentMessage::CaptureStop,

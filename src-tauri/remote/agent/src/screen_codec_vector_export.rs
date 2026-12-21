@@ -6,7 +6,7 @@
 //!
 //! `GSC_VECTOR_EXPORT_FILE=<경로> cargo test -p gpv-remote-agent --lib export_screen_codec_fixed_vectors -- --ignored`
 
-use gpv_screen_codec::{EncodedScreenFrame, ScreenDecoder, ScreenEncoder};
+use gpv_screen_codec::{EncodedScreenFrame, ScreenCodecProfile, ScreenDecoder, ScreenEncoder};
 
 /// `bitstream_fixed_vectors.rs` 의 `fixed_vector_picture` 와 같아야 한다.
 fn fixed_vector_picture(width: u32, height: u32, frame: u32) -> Vec<u8> {
@@ -43,6 +43,10 @@ const FIXED_VECTOR_CASES: [(u32, u32, &[u8]); 3] = [(64, 48, &[0, 0, 0]), (200, 
 /// 기둥 넷이면 가운데 두 기둥(왼쪽 64 · 128)이 화면 오른쪽 끝에 닿지 않아 기둥 폭 전체 사각형이 나온다.
 const COLUMN_VECTOR_CASES: [(u32, u32, usize, &[u8]); 1] = [(333, 190, 4, &[0, 20, 8, 63, 16])];
 
+/// 동영상 프로필(개발 중 — 머리 `GSC2`)의 경우 — 뷰어의 WASM · Worker 가 그 머리를 열고 네이티브와 같은 화소를 내는지 본다. 기둥 넷이라 위의
+/// 기둥 경우와 같은 옮기는 길을 지난다.
+const VIDEO_PROFILE_VECTOR_CASES: [(u32, u32, usize, &[u8]); 1] = [(333, 190, 4, &[0, 20, 8, 63, 16])];
+
 /// 크레이트 시험의 `fnv1a64` 와 같다.
 fn fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
     bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
@@ -75,28 +79,33 @@ fn export_screen_codec_fixed_vectors() {
             serde_json::json!({ "width": width, "height": height, "qualities": qualities, "streamHeader": stream_header, "frames": frames })
         })
         .collect();
-    let column_cases: Vec<serde_json::Value> = COLUMN_VECTOR_CASES
-        .iter()
-        .map(|&(width, height, columns, qualities)| {
-            let mut encoder = ScreenEncoder::new_with_columns(width, height, 1, columns).unwrap();
-            let stream_header = encoder.stream_header();
-            let mut decoder = ScreenDecoder::new(&stream_header).unwrap();
-            let mut frame = Vec::new();
-            let frames: Vec<serde_json::Value> = qualities
-                .iter()
-                .enumerate()
-                .map(|(index, &quality)| {
-                    encoder.set_quality(quality);
-                    let kind = encoder.encode_bgra(&fixed_vector_picture(width, height, index as u32), &mut frame).unwrap();
-                    if kind != EncodedScreenFrame::Unchanged {
-                        decoder.decode(&frame).unwrap();
-                    }
-                    let pixels = fnv1a64(decoder.picture().into_iter().flat_map(|pixel| pixel.to_le_bytes()));
-                    serde_json::json!({ "unchanged": kind == EncodedScreenFrame::Unchanged, "hex": hex(&frame), "pixels": format!("{pixels:#018x}") })
-                })
-                .collect();
-            serde_json::json!({ "width": width, "height": height, "columns": columns, "streamHeader": hex(&stream_header), "frames": frames })
-        })
-        .collect();
-    std::fs::write(&path, serde_json::to_string(&serde_json::json!({ "cases": cases, "columnCases": column_cases })).unwrap()).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    let decoded_cases = |table: &[(u32, u32, usize, &[u8])], profile: ScreenCodecProfile| -> Vec<serde_json::Value> {
+        table
+            .iter()
+            .map(|&(width, height, columns, qualities)| {
+                let mut encoder = ScreenEncoder::new_with_profile(width, height, 1, columns, profile).unwrap();
+                let stream_header = encoder.stream_header();
+                let mut decoder = ScreenDecoder::new(&stream_header).unwrap();
+                let mut frame = Vec::new();
+                let frames: Vec<serde_json::Value> = qualities
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &quality)| {
+                        encoder.set_quality(quality);
+                        let kind = encoder.encode_bgra(&fixed_vector_picture(width, height, index as u32), &mut frame).unwrap();
+                        if kind != EncodedScreenFrame::Unchanged {
+                            decoder.decode(&frame).unwrap();
+                        }
+                        let pixels = fnv1a64(decoder.picture().into_iter().flat_map(|pixel| pixel.to_le_bytes()));
+                        serde_json::json!({ "unchanged": kind == EncodedScreenFrame::Unchanged, "hex": hex(&frame), "pixels": format!("{pixels:#018x}") })
+                    })
+                    .collect();
+                serde_json::json!({ "width": width, "height": height, "columns": columns, "streamHeader": hex(&stream_header), "frames": frames })
+            })
+            .collect()
+    };
+    let column_cases = decoded_cases(&COLUMN_VECTOR_CASES, ScreenCodecProfile::Screen);
+    let video_profile_cases = decoded_cases(&VIDEO_PROFILE_VECTOR_CASES, ScreenCodecProfile::Video);
+    let exported = serde_json::json!({ "cases": cases, "columnCases": column_cases, "videoProfileCases": video_profile_cases });
+    std::fs::write(&path, serde_json::to_string(&exported).unwrap()).unwrap_or_else(|error| panic!("{path:?}: {error}"));
 }

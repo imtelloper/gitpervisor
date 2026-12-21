@@ -18,6 +18,7 @@
 //!
 //! ## 비트열 명세(gsc1)
 //! 스트림 머리(`lib.rs`): `GSC1` · 표시 폭 u16 LE · 높이 u16 LE(1 ~ 8192) · 세로 기둥 수 u8(1 ~ 4) · 코덱 인자(지금은 0바이트 — 남으면 열기 거절).
+//! 개발 중인 동영상 프로필은 머리가 `GSC2` 이고 기둥 수 뒤에 프로필 바이트 1 이 붙는다 — 장 문법은 아직 아래 그대로다.
 //! 안쪽 그림은 두 변을 8의 배수(최소 16)로 채운 크기다. 정수는 모두 LE, varint 는 7비트씩 아래부터(최대 5바이트).
 //! 채운 그림은 세로 기둥으로 나뉘고 기둥마다 아래 장이 따로 돈다 — 기둥 경계와 기둥 장을 잇는 모양은 `screen_columns` 머리 주석. 기둥이
 //! 하나면 장은 아래 그대로다. 이 아래의 "캔버스 · 장" 은 기둥 하나의 것이다.
@@ -49,7 +50,7 @@ use crate::structure_layer::{
 use crate::structure_search::{frequent_motion_vectors, BlockProposal, StructureSearch};
 use crate::transform_layer::{TransformLayer, TRANSFORM_STEP};
 use crate::transform_search::BundleQuote;
-use crate::{EncodedScreenFrame, ScreenCodecError, SCREEN_BLOCK};
+use crate::{EncodedScreenFrame, ScreenCodecError, ScreenCodecProfile, SCREEN_BLOCK};
 use std::sync::Mutex;
 
 const FRAME_RESET: u8 = 1;
@@ -423,13 +424,13 @@ struct EncoderCore {
 }
 
 impl EncoderCore {
-    fn new(width: usize, height: usize) -> EncoderCore {
+    fn new(width: usize, height: usize, profile: ScreenCodecProfile) -> EncoderCore {
         const FITS: &str = "screen encoder buffers fit in memory";
         EncoderCore {
             structure: StructureSearch::new(width, height),
             reconstruction: StructureReconstruction::new(width, height).expect(FITS),
             exact: ExactLayer::new(width, height),
-            transform: TransformLayer::new(width, height).expect(FITS),
+            transform: TransformLayer::new(width, height, profile).expect(FITS),
             canvas: vec![0; width * height],
             target: vec![0; width * height],
             hash: ReconstructionHash::new(width, height).expect(FITS),
@@ -444,6 +445,7 @@ pub(crate) struct DifferenceEncoder {
     geometry: FrameGeometry,
     height: usize,
     threads: EncoderThreads,
+    profile: ScreenCodecProfile,
     quality: u8,
     pending_reset: bool,
     core: EncoderCore,
@@ -466,18 +468,19 @@ pub(crate) struct DifferenceEncoder {
 impl DifferenceEncoder {
     #[cfg(test)]
     pub(crate) fn new(width: usize, height: usize, threads: usize) -> Self {
-        Self::with_threads(width, height, EncoderThreads::new(threads))
+        Self::with_threads(width, height, EncoderThreads::new(threads), ScreenCodecProfile::Screen)
     }
 
     /// 풀을 받아 연다 — 기둥들이 풀 하나를 나눠 쓸 때 기둥마다 제 레인(`EncoderThreads::lane`)을 준다.
-    pub(crate) fn with_threads(width: usize, height: usize, threads: EncoderThreads) -> Self {
+    pub(crate) fn with_threads(width: usize, height: usize, threads: EncoderThreads, profile: ScreenCodecProfile) -> Self {
         Self {
             geometry: FrameGeometry::new(width, height),
             height,
             threads,
+            profile,
             quality: 0,
             pending_reset: true,
-            core: EncoderCore::new(width, height),
+            core: EncoderCore::new(width, height, profile),
             core_is_fresh: true,
             changed: Vec::new(),
             bundle: Vec::new(),
@@ -491,11 +494,6 @@ impl DifferenceEncoder {
             recent_motion: [None; 2],
             stages: ScreenEncoderStages::default(),
         }
-    }
-
-    /// 디코더가 알아야 하는 인코더 값 — gsc1 은 모두 고정이라 비어 있다(타일 기억 64MB · 해시 매 장 · 4:4:4 등은 판 이름에 묶였다).
-    pub(crate) fn parameters(&self) -> Vec<u8> {
-        Vec::new()
     }
 
     /// 겉면(BGRA 옮기기)도 같은 스레드들로 나눠 한다.
@@ -520,7 +518,7 @@ impl DifferenceEncoder {
         self.stages = ScreenEncoderStages::default();
         let reset = std::mem::take(&mut self.pending_reset);
         if reset && !std::mem::take(&mut self.core_is_fresh) {
-            self.core = EncoderCore::new(self.geometry.width, self.height);
+            self.core = EncoderCore::new(self.geometry.width, self.height, self.profile);
         }
         let t0 = stage_clock();
         let (geometry, core, threads) = (&self.geometry, &mut self.core, &self.threads);
@@ -821,13 +819,13 @@ struct DecoderCore {
 }
 
 impl DecoderCore {
-    fn new(width: usize, height: usize) -> Result<DecoderCore, String> {
+    fn new(width: usize, height: usize, profile: ScreenCodecProfile) -> Result<DecoderCore, String> {
         // 가장 큰 것부터 잡는다 — 못 잡을 크기면 첫 할당에서 거절된다
         let canvas = crate::try_filled_vec(width * height, 0, "decoder canvas")?;
         Ok(DecoderCore {
             structure: StructureDecoder::new(width, height)?,
             exact: ExactLayer::new(width, height),
-            transform: TransformLayer::new(width, height)?,
+            transform: TransformLayer::new(width, height, profile)?,
             canvas,
             hash: ReconstructionHash::new(width, height)?,
             sequence: 0,
@@ -838,6 +836,7 @@ impl DecoderCore {
 pub(crate) struct DifferenceDecoder {
     geometry: FrameGeometry,
     height: usize,
+    profile: ScreenCodecProfile,
     /// 초기화 장마다 새로 만든다 — 옛 것을 먼저 놓고 만든다(8192x8192 에서 둘이 겹치면 WASM 주소를 넘는다). 만들지 못했으면 비어 있다.
     core: Option<DecoderCore>,
     /// 만든 뒤 아직 한 장도 받지 않은 상태 — 첫 초기화 장은 이것을 그대로 쓴다(1080p WASM 에서 다시 잡고 0 으로 채우는 데 10ms 남짓이다).
@@ -852,16 +851,14 @@ pub(crate) struct DifferenceDecoder {
 }
 
 impl DifferenceDecoder {
-    pub(crate) fn new(width: usize, height: usize, parameters: &[u8]) -> Result<Self, ScreenCodecError> {
-        if !parameters.is_empty() {
-            return Err(ScreenCodecError::BadStreamHeader(format!("{} unknown parameter bytes", parameters.len())));
-        }
+    pub(crate) fn new(width: usize, height: usize, profile: ScreenCodecProfile) -> Result<Self, ScreenCodecError> {
         let refuse = |why: String| ScreenCodecError::BadStreamHeader(format!("{width}x{height}: {why}"));
-        let core = DecoderCore::new(width, height).map_err(refuse)?;
+        let core = DecoderCore::new(width, height, profile).map_err(refuse)?;
         let changed = crate::try_filled_vec(width * height / (SCREEN_BLOCK * SCREEN_BLOCK), false, "changed block flags").map_err(refuse)?;
         Ok(Self {
             geometry: FrameGeometry::new(width, height),
             height,
+            profile,
             core: Some(core),
             core_is_fresh: true,
             coded_blocks: Vec::new(),
@@ -885,7 +882,7 @@ impl DifferenceDecoder {
         let reset = flags & FRAME_RESET != 0;
         if reset && !std::mem::take(&mut self.core_is_fresh) {
             self.core = None;
-            self.core = Some(DecoderCore::new(self.geometry.width, self.height)?);
+            self.core = Some(DecoderCore::new(self.geometry.width, self.height, self.profile)?);
         }
         self.core_is_fresh = false;
         let core = self.core.as_mut().ok_or("no decoder state: the last reset frame could not allocate it")?;
@@ -998,7 +995,7 @@ mod tests {
         // 원본과 통째로 같아야 하는 것은 초기화 뒤 눈금 0 만 이어진 장(0번 · 6번)이다
         let qualities = [0, 22, 22, 34, 0, 63, 0, 22, 0, 1];
         for (width, height) in [(16, 16), (24, 40), (136, 88), (256, 144)] {
-            let mut decoder = DifferenceDecoder::new(width, height, &[]).unwrap();
+            let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Screen).unwrap();
             for (i, (frame, canvas)) in encode_stream(width, height, 2, &qualities).iter().enumerate() {
                 decoder.decode(frame).unwrap_or_else(|e| panic!("{width}x{height} frame {i}: {e}"));
                 assert!(decoder.canvas() == &canvas[..], "{width}x{height} frame {i}");
@@ -1066,7 +1063,7 @@ mod tests {
             let mut streams = Vec::new();
             for threads in [1, 8] {
                 let mut encoder = DifferenceEncoder::new(width, height, threads);
-                let mut decoder = DifferenceDecoder::new(width, height, &[]).unwrap();
+                let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Screen).unwrap();
                 let mut stream = Vec::new();
                 for q in [24, 40] {
                     encoder.set_quality(q);
@@ -1107,7 +1104,7 @@ mod tests {
         let mut streams = Vec::new();
         for threads in [1, 8] {
             let mut encoder = DifferenceEncoder::new(width, height, threads);
-            let mut decoder = DifferenceDecoder::new(width, height, &[]).unwrap();
+            let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Screen).unwrap();
             let (mut stream, mut older_copies) = (Vec::new(), 0);
             for (i, q) in [0u8, 0, 0, 30, 0, 30].into_iter().enumerate() {
                 encoder.set_quality(q);
@@ -1131,7 +1128,7 @@ mod tests {
         let mut streams = Vec::new();
         for threads in [1, 8] {
             let mut encoder = DifferenceEncoder::new(width, height, threads);
-            let mut decoder = DifferenceDecoder::new(width, height, &[]).unwrap();
+            let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Screen).unwrap();
             let (mut stream, mut moved) = (Vec::new(), 0);
             for (i, q) in [0u8, 0, 0, 30, 30, 0].into_iter().enumerate() {
                 encoder.set_quality(q);
@@ -1176,7 +1173,7 @@ mod tests {
         let mut streams = Vec::new();
         for threads in [1, 8] {
             let mut encoder = DifferenceEncoder::new(width, height, threads);
-            let mut decoder = DifferenceDecoder::new(width, height, &[]).unwrap();
+            let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Screen).unwrap();
             encoder.set_quality(40);
             let mut stream = Vec::new();
             let mut listed_macroblocks = 0;
@@ -1215,7 +1212,7 @@ mod tests {
         let mut streams = Vec::new();
         for threads in [1, 8] {
             let mut encoder = DifferenceEncoder::new(width, height, threads);
-            let mut decoder = DifferenceDecoder::new(width, height, &[]).unwrap();
+            let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Screen).unwrap();
             encoder.set_quality(32);
             let mut stream = Vec::new();
             let mut split_macroblocks = 0;
@@ -1337,7 +1334,7 @@ mod tests {
                 for extra in [0x00, 0xA5] {
                     let mut longer = sections.clone();
                     longer[section].push(extra);
-                    let mut decoder = DifferenceDecoder::new(136, 88, &[]).unwrap();
+                    let mut decoder = DifferenceDecoder::new(136, 88, ScreenCodecProfile::Screen).unwrap();
                     for (earlier, _) in &frames[..index] {
                         decoder.decode(earlier).unwrap();
                     }
@@ -1358,7 +1355,7 @@ mod tests {
         for cut in [reset.len() / 3, reset.len() / 2, reset.len() - 5] {
             let mut damaged = reset.clone();
             damaged[cut] ^= 0x5A;
-            let mut decoder = DifferenceDecoder::new(136, 88, &[]).unwrap();
+            let mut decoder = DifferenceDecoder::new(136, 88, ScreenCodecProfile::Screen).unwrap();
             let _ = decoder.decode(&damaged);
             decoder.decode(reset).unwrap_or_else(|e| panic!("byte {cut} damaged first: {e}"));
             assert!(decoder.canvas() == &canvas[..], "byte {cut} damaged first");
@@ -1378,7 +1375,7 @@ mod tests {
             noise
         };
         for round in 0..2000 {
-            let mut decoder = DifferenceDecoder::new(136, 88, &[]).unwrap();
+            let mut decoder = DifferenceDecoder::new(136, 88, ScreenCodecProfile::Screen).unwrap();
             let target = round % 2;
             if target == 1 {
                 decoder.decode(&frames[0].0).unwrap();
@@ -1396,9 +1393,8 @@ mod tests {
                 let _ = decoder.decode(&broken);
             }
         }
-        assert!(DifferenceDecoder::new(16, 16, &[0]).is_err(), "unknown stream parameters");
-        assert!(DifferenceDecoder::new(usize::MAX / 64, 8, &[]).is_err(), "a size that cannot be allocated is refused, not aborted");
-        let mut decoder = DifferenceDecoder::new(136, 88, &[]).unwrap();
+        assert!(DifferenceDecoder::new(usize::MAX / 64, 8, ScreenCodecProfile::Screen).is_err(), "a size that cannot be allocated is refused, not aborted");
+        let mut decoder = DifferenceDecoder::new(136, 88, ScreenCodecProfile::Screen).unwrap();
         let mut unknown_flags = frames[0].0.clone();
         unknown_flags[0] |= 0x80;
         assert!(decoder.decode(&unknown_flags).is_err());

@@ -1417,6 +1417,7 @@ mod tests {
             ("FAKE_LOGICAL_CPUS", "fake-agent"),
             ("FAKE_PHYSICAL_CPUS", "fake-agent"),
             ("FAKE_FRAME_LOG", "fake-agent"),
+            ("FAKE_SCREEN_CODEC_PROFILE", "fake-agent"),
             ("FAULT", "remote-fault-injection"),
             ("DEV_LINK", "local-test-relay"),
             ("BIN_DIR", "remote-dev-tools"),
@@ -1453,9 +1454,9 @@ mod tests {
                 }
             }
         }
-        // 이름을 바꾸거나 지워서 검사가 아무것도 안 보게 되면 빨개진다 — 모듈 안에만 있는 둘(장면 · 회선)은 위의 mod 선언이 지킨다
+        // 이름을 바꾸거나 지워서 검사가 아무것도 안 보게 되면 빨개진다 — 모듈 안에만 있는 것(장면 · 동영상 프로필 스위치 · 회선)은 위의 mod 선언이 지킨다
         for ((name, _), count) in switches.iter().zip(found) {
-            assert!(count > 0 || matches!(*name, "FAKE_CORPUS" | "FAULT" | "DEV_LINK"), "{prefix}{name} was not found — update this test");
+            assert!(count > 0 || matches!(*name, "FAKE_CORPUS" | "FAKE_SCREEN_CODEC_PROFILE" | "FAULT" | "DEV_LINK"), "{prefix}{name} was not found — update this test");
         }
     }
 

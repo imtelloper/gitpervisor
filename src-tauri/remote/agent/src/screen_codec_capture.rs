@@ -277,15 +277,16 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
     let threads = request.threads.unwrap_or_else(|| screen_codec_threads(HostCpus::of_this_host(), columns, 1));
     // 크기로 고른 수면 `ScreenEncoder::new` 와 같은 인코더다. 단계가 늘린 기둥이 그 폭에 안 들어가면(채운 폭 < 128) 크기로 고른 수로 연다 —
     // 화면을 잃느니 기둥 하나로 보낸다
-    let opened = match ScreenEncoder::new_with_columns(request.width, request.height, threads, columns) {
+    let profile = request.codec_profile;
+    let opened = match ScreenEncoder::new_with_profile(request.width, request.height, threads, columns, profile) {
         Err(problem) if columns != sized_columns => {
             agent_log!("capture: {problem}; opening the screen codec with {sized_columns} columns instead");
             columns = sized_columns;
-            ScreenEncoder::new(request.width, request.height, threads)
+            ScreenEncoder::new_with_profile(request.width, request.height, threads, columns, profile)
         }
         opened => opened,
     };
-    agent_log!("capture: screen codec {}x{}, at most {} fps, {columns} columns, {threads} threads", request.width, request.height, request.fps);
+    agent_log!("capture: screen codec {}x{}, at most {} fps, {columns} columns, {threads} threads, {profile:?} profile", request.width, request.height, request.fps);
     let mut encoder = match opened {
         Ok(encoder) => encoder,
         Err(problem) => {
@@ -604,7 +605,7 @@ mod tests {
 
     fn request(width: u32, height: u32) -> NativeCaptureArgs {
         use crate::native_capture::{NativeCaptureEncoder, NativeCaptureSource};
-        NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 60, max_kbps: 8_000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 }
+        NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 60, max_kbps: 8_000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: gpv_screen_codec::ScreenCodecProfile::Screen }
     }
 
     /// 가장 나쁜 그림(4K 무작위 잡음)도 가장 거친 눈금에서는 장 상한 안이다 — 넘으면 자식이 `ENCODE_FAILED` 로 끝나고, 같은 화면이면

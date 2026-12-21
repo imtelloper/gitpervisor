@@ -2011,6 +2011,12 @@ mod tests {
         assert_eq!(relay_capture_args_refusal(&sharp), None);
         let window_extra_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--window-extra", "1", "--columns", "2"]);
         assert_eq!(relay_capture_args_refusal(&window_extra_first).as_deref(), Some("the capture arguments are not in their canonical form"));
+        // 스트림 프로필(`--codec-profile`)도 — 요청 창 보정 뒤가 정규형 자리다. 빠지면 동영상 프로필의 UAC · 잠금 · 로그온 화면 gsc 캡처가 말없이 거절된다
+        let video_profile = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--threads", "10", "--columns", "4", "--window-extra", "1", "--codec-profile", "video", "--no-cursor"]);
+        assert_eq!(relay_capture_args_refusal(&video_profile), None);
+        assert!(crate::native_capture::capture_args_take_screen_requests(&video_profile));
+        let profile_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--codec-profile", "video", "--window-extra", "1"]);
+        assert_eq!(relay_capture_args_refusal(&profile_first).as_deref(), Some("the capture arguments are not in their canonical form"));
         assert!(!crate::native_capture::capture_args_take_screen_requests(&canonical_capture_args()));
         // 같은 인자라도 자리가 정규형과 다르면 받지 않는다
         let mut no_cursor_first = canonical_capture_args();

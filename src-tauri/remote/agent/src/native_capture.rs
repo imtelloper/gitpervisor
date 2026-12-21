@@ -6,6 +6,8 @@
 //! 그리고 어느 원본이든 `gsc`(Linux 의 `x11:` · `pipewire:` 는 `gsc` 뿐 — Wayland 는 포털의 PipeWire 연결을 `--source-fd` 로 물려받는다).
 //! 그 밖(다른 OS 의 원본 · 이 OS 에 없는 인코더)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
 
+use gpv_screen_codec::ScreenCodecProfile;
+
 /// 부모(도우미)가 stdout 을 닫았다 — 거둬 가는 정상 끝이다.
 pub const CAPTURE_EXIT_OK: i32 = 0;
 pub const CAPTURE_EXIT_BAD_ARGS: i32 = 2;
@@ -32,6 +34,8 @@ const NATIVE_CAPTURE_COLUMNS_MAX: usize = 4;
 const NATIVE_CAPTURE_WINDOW_EXTRA_ARG: &str = "--window-extra";
 /// `--window-extra` 의 상한 — 단계 표(`capture_args::screen_profile_capture`)의 값보다 넉넉하지만 SYSTEM 캡쳐 자식에 닿는 인자라 묶는다.
 const NATIVE_CAPTURE_WINDOW_EXTRA_MAX: u32 = 3;
+/// gsc 스트림의 프로필(`NativeCaptureArgs::codec_profile`). 값은 `video` 하나다 — 화면 프로필은 싣지 않는 값이라 받으면 정규형이 둘이 된다.
+const NATIVE_CAPTURE_CODEC_PROFILE_ARG: &str = "--codec-profile";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeCaptureSource {
@@ -100,6 +104,10 @@ pub(crate) struct NativeCaptureArgs {
     /// 정한 그대로다. 0 이면 싣지 않는다(글자 우선의 인자가 이 필드 전과 같다).
     /// `threads` 와 같은 규칙으로 파서 · `to_child_args` 와 같이 고친다.
     pub(crate) window_extra: u32,
+    /// gsc 스트림의 프로필(`--codec-profile video`) — 화면 프로필(gsc1)이면 싣지 않는다(인자가 이 필드 전과 같다). 동영상 프로필은 개발 중이라
+    /// 지금은 가짜 도우미의 측정용 스위치만 싣는다(`capture_corpus::fake_capture_spec_with_codec_profile`). `threads` 와 같은 규칙으로 파서 ·
+    /// `to_child_args` 와 같이 고친다.
+    pub(crate) codec_profile: ScreenCodecProfile,
 }
 
 impl NativeCaptureArgs {
@@ -135,6 +143,9 @@ impl NativeCaptureArgs {
         }
         if self.window_extra > 0 {
             args.extend([NATIVE_CAPTURE_WINDOW_EXTRA_ARG.to_string(), self.window_extra.to_string()]);
+        }
+        if self.codec_profile != ScreenCodecProfile::Screen {
+            args.extend([NATIVE_CAPTURE_CODEC_PROFILE_ARG.to_string(), "video".to_string()]);
         }
         // 그리는 실행은 이 필드 전과 인자가 같다
         if self.no_cursor {
@@ -173,7 +184,7 @@ fn parse_native_capture_source(text: &str) -> Option<NativeCaptureSource> {
 /// `args` 는 `NATIVE_CAPTURE_ARG` 뒤의 인자. 모르는 인자 · 같은 인자 두 번 · 빠진 인자는 전부 거절한다.
 pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCaptureArgs, String> {
     let (mut source, mut encoder, mut size, mut fps, mut max_kbps, mut source_fd, mut threads, mut columns) = (None, None, None, None, None, None, None, None);
-    let mut window_extra = None;
+    let (mut window_extra, mut codec_profile) = (None, None);
     let mut no_cursor = false;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -207,6 +218,7 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
             NATIVE_CAPTURE_COLUMNS_ARG => columns.replace(value.parse::<usize>().ok().filter(|n| (1..=NATIVE_CAPTURE_COLUMNS_MAX).contains(n)).ok_or_else(invalid)?).is_some(),
             // 0 은 싣지 않는 값이다 — 받으면 정규형이 둘이 된다
             NATIVE_CAPTURE_WINDOW_EXTRA_ARG => window_extra.replace(value.parse::<u32>().ok().filter(|n| (1..=NATIVE_CAPTURE_WINDOW_EXTRA_MAX).contains(n)).ok_or_else(invalid)?).is_some(),
+            NATIVE_CAPTURE_CODEC_PROFILE_ARG => codec_profile.replace(if value == "video" { ScreenCodecProfile::Video } else { return Err(invalid()) }).is_some(),
             _ => return Err(format!("unknown argument: {flag}")),
         };
         if already {
@@ -230,6 +242,9 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
         if window_extra.is_some() {
             return Err(format!("{NATIVE_CAPTURE_WINDOW_EXTRA_ARG} is only for the gsc encoder"));
         }
+        if codec_profile.is_some() {
+            return Err(format!("{NATIVE_CAPTURE_CODEC_PROFILE_ARG} is only for the gsc encoder"));
+        }
     }
     Ok(NativeCaptureArgs {
         source: source.ok_or_else(|| missing("--source"))?,
@@ -243,6 +258,7 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
         threads,
         columns,
         window_extra: window_extra.unwrap_or(0),
+        codec_profile: codec_profile.unwrap_or(ScreenCodecProfile::Screen),
     })
 }
 
@@ -886,7 +902,7 @@ mod tests {
     #[test]
     fn arguments_round_trip_through_the_child_command_line() {
         let requests = [
-            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::MfSoftware, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 },
+            NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::MfSoftware, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
             NativeCaptureArgs {
                 source: NativeCaptureSource::Dxgi { adapter_index: 1, output_index: 2 },
                 encoder: NativeCaptureEncoder::MfHardware,
@@ -899,6 +915,7 @@ mod tests {
                 threads: None,
                 columns: None,
                 window_extra: 0,
+                codec_profile: ScreenCodecProfile::Screen,
             },
             NativeCaptureArgs {
                 source: NativeCaptureSource::X11 { left: 1920, top: 0, width: 2560, height: 1440 },
@@ -912,13 +929,14 @@ mod tests {
                 threads: Some(4),
                 columns: Some(2),
                 window_extra: 1,
+                codec_profile: ScreenCodecProfile::Video,
             },
-            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 2560, height: 1662, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 },
-            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1600, height: 900, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 },
-            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, encoder: NativeCaptureEncoder::MfSoftware, width: 2560, height: 1440, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 },
-            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 1 }, encoder: NativeCaptureEncoder::VideoToolbox, width: 2218, height: 1440, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 },
+            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 69734662 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 2560, height: 1662, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
+            NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1600, height: 900, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
+            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, encoder: NativeCaptureEncoder::MfSoftware, width: 2560, height: 1440, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
+            NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 1 }, encoder: NativeCaptureEncoder::VideoToolbox, width: 2218, height: 1440, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
             // gsc 는 홀수 크기를 그대로 받는다
-            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1366, height: 767, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 },
+            NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1366, height: 767, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
         ];
         for request in requests {
             let line = request.to_child_args();
@@ -930,8 +948,8 @@ mod tests {
             "--capture --source dxgi:1:2 --encoder mf-hw --size 2560x1080 --fps 60 --max-kbps 8000"
         );
         assert_eq!(requests[2].to_child_args()[2], "x11:1920,0,2560x1440");
-        // gsc 의 스레드 몫 · 기둥 수 · 요청 창 보정은 상한 뒤 · `--no-cursor` 앞이다 — SYSTEM 캡쳐의 정규형 검사가 이 자리를 본다
-        assert_eq!(requests[2].to_child_args().join(" "), "--capture --source x11:1920,0,2560x1440 --encoder gsc --size 1280x720 --fps 15 --max-kbps 1500 --threads 4 --columns 2 --window-extra 1 --no-cursor");
+        // gsc 의 스레드 몫 · 기둥 수 · 요청 창 보정 · 스트림 프로필은 상한 뒤 · `--no-cursor` 앞이다 — SYSTEM 캡쳐의 정규형 검사가 이 자리를 본다
+        assert_eq!(requests[2].to_child_args().join(" "), "--capture --source x11:1920,0,2560x1440 --encoder gsc --size 1280x720 --fps 15 --max-kbps 1500 --threads 4 --columns 2 --window-extra 1 --codec-profile video --no-cursor");
         // 커서를 그리지 않는 실행(§10-P)만 끝에 값 없는 인자가 붙는다 — 어디에 와도 읽는다
         assert_eq!(requests[2].to_child_args().last().map(String::as_str), Some("--no-cursor"));
         assert_eq!(parse_native_capture_args(&args("--no-cursor --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000")), Ok(NativeCaptureArgs { no_cursor: true, ..requests[0] }));
@@ -986,6 +1004,14 @@ mod tests {
         assert_eq!(refused(&[gsc.clone(), args("--window-extra 1 --window-extra 1")].concat()), "--window-extra was given twice");
         for extra in ["0", "4", "-1", "x"] {
             assert_eq!(refused(&[gsc.clone(), args(&format!("--window-extra {extra}"))].concat()), format!("--window-extra {extra:?} is not valid"));
+        }
+        // 스트림 프로필도 gsc 만 · 값은 video 하나(화면 프로필은 싣지 않는 값) · 한 번
+        assert_eq!(refused(&[line_with("", ""), args("--codec-profile video")].concat()), "--codec-profile is only for the gsc encoder");
+        assert_eq!(parse_native_capture_args(&[gsc.clone(), args("--codec-profile video")].concat()).map(|parsed| parsed.codec_profile), Ok(ScreenCodecProfile::Video));
+        assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.codec_profile), Ok(ScreenCodecProfile::Screen));
+        assert_eq!(refused(&[gsc.clone(), args("--codec-profile video --codec-profile video")].concat()), "--codec-profile was given twice");
+        for profile in ["screen", "Video", "1", "gsc2-draft"] {
+            assert_eq!(refused(&[gsc.clone(), args(&format!("--codec-profile {profile}"))].concat()), format!("--codec-profile {profile:?} is not valid"));
         }
         // 0 · 1 · 2 는 표준 입출력이다 — 그것을 PipeWire 연결로 읽으면 프레임 스트림이 깨진다
         for fd in ["2", "-1", "x"] {
@@ -1094,7 +1120,7 @@ mod tests {
         use gpv_remote_core::flv::{FlvVideoItem, FlvVideoParser};
         const FPS: u32 = 30;
         let (width, height) = (640, 360);
-        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FPS, max_kbps: 1500, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 };
+        let request = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps: FPS, max_kbps: 1500, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen };
         let mut source = crate::capture_test_pattern::TestPatternSource::new(width, height);
         let mut pipe = ClosingPipe { written: Vec::new(), writes_left: 10 };
         let started = Instant::now();
@@ -1200,5 +1226,57 @@ mod tests {
             });
         }
         assert_eq!(kinds, ["avcC", "shape hot 1", "frame", "frame"]);
+    }
+
+    /// 동영상 프로필(개발 중)을 여는 길은 `capture_corpus` 뿐이고 그 모듈은 가짜 도우미 빌드에만 있다 — 진짜 캡쳐 길(fake-agent 가 아닌 빌드)에는
+    /// 그 코드 길이 없다. 도우미 소스(시험 모듈 · 시험 전용 파일 밖)에서 `ScreenCodecProfile::Video` 는 캡쳐 자식이 `--codec-profile video` 를
+    /// 읽는 한 자리뿐이고(SYSTEM 캡쳐 중계가 그 인자를 받아야 하므로 모든 빌드에 있다), 인자 이름 문자열도 이 파일의 상수 하나뿐이며(문자열로
+    /// 인자를 이어 붙이는 길도 막는다), 그 모듈의 함수를 부르는 줄은 바로 윗줄이 fake-agent 의 cfg 다. 기본 피처에서도 돌도록 이 모듈에 둔다.
+    #[test]
+    fn only_the_fake_agent_can_open_a_video_profile_run() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap();
+        let lines: Vec<&str> = lib.lines().map(str::trim).collect();
+        let gate = |module: &str| lines.iter().position(|line| *line == format!("mod {module};")).map(|at| lines[at - 1]);
+        assert_eq!(gate("capture_corpus"), Some("#[cfg(feature = \"fake-agent\")]"));
+        assert_eq!(gate("screen_codec_vector_export"), Some("#[cfg(test)]"));
+        // 조각으로 둔다 — 이 시험 모듈은 세지 않지만 이름이 통째로 검색에 걸리지 않게
+        let video = ["ScreenCodecProfile", "Video"].join("::");
+        let opener = ["fake_capture_spec_with_codec_profile", "("].concat();
+        let argument = ["\"--codec", "-profile\""].concat();
+        let (mut video_sites, mut argument_sites, mut opener_sites) = (Vec::new(), Vec::new(), 0);
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name == "capture_corpus.rs" || name == "screen_codec_vector_export.rs" {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let file_lines: Vec<&str> = source.lines().collect();
+            // 시험 모듈은 파일 끝에 모여 있다 — 첫 최상위 시험 모듈(윗줄이 test 의 cfg)부터는 세지 않는다
+            let production = (1..file_lines.len())
+                .find(|&at| (file_lines[at].starts_with("mod ") || file_lines[at].starts_with("pub(crate) mod ")) && file_lines[at].ends_with('{') && file_lines[at - 1].contains("test"))
+                .unwrap_or(file_lines.len());
+            for (index, line) in file_lines[..production].iter().enumerate() {
+                if line.contains(&video) {
+                    video_sites.push(format!("{name}:{}", index + 1));
+                }
+                if line.contains(&argument) {
+                    argument_sites.push(format!("{name}:{}", index + 1));
+                }
+                if line.contains(&opener) {
+                    opener_sites += 1;
+                    assert_eq!(file_lines[index - 1].trim(), "#[cfg(feature = \"fake-agent\")]", "{name}:{} opens a video profile run outside the fake-agent feature", index + 1);
+                }
+            }
+        }
+        assert_eq!(video_sites.len(), 1, "{video_sites:?}");
+        assert!(video_sites[0].starts_with("native_capture.rs:"), "{video_sites:?}");
+        assert_eq!(argument_sites.len(), 1, "{argument_sites:?}");
+        let (argument_file, argument_line) = argument_sites[0].split_once(':').unwrap();
+        assert_eq!(argument_file, "native_capture.rs", "{argument_sites:?}");
+        let definition = ["const NATIVE_CAPTURE_CODEC_PROFILE_ARG: &str = ", &argument, ";"].concat();
+        assert_eq!(include_str!("native_capture.rs").lines().nth(argument_line.parse::<usize>().unwrap() - 1), Some(definition.as_str()));
+        assert!(opener_sites > 0, "nothing calls the fake switch — update this test");
     }
 }

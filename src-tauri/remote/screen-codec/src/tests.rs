@@ -133,6 +133,7 @@ fn a_decoder_that_lost_a_frame_refuses_until_the_next_reset() {
 fn garbage_never_panics_the_decoder() {
     let mut encoder = ScreenEncoder::new(128, 96, 2).unwrap();
     let header = encoder.stream_header();
+    let video_header = ScreenEncoder::new_with_profile(128, 96, 2, 1, ScreenCodecProfile::Video).unwrap().stream_header();
     let (mut frame, mut noise) = (Vec::new(), Noise(99));
     encoder.encode_bgra(&text_like_bgra(128, 96, 0), &mut frame).unwrap();
     let reset = frame.clone();
@@ -147,13 +148,21 @@ fn garbage_never_panics_the_decoder() {
         }
         // 풀리든 거절하든 좋다 — 패닉만 아니면 된다
         let _ = decoder.decode(&broken);
-        let mut broken_header = header.clone();
+        // 두 머리 모양(`GSC1` · 프로필 바이트가 붙은 `GSC2`)을 번갈아 망가뜨리고, 바이트를 더하거나 잘라 길이도 흔든다
+        let mut broken_header = if round % 2 == 0 { header.clone() } else { video_header.clone() };
         let at = noise.next() as usize % broken_header.len();
         broken_header[at] ^= noise.next() as u8;
+        match noise.next() % 3 {
+            0 => broken_header.push(noise.next() as u8),
+            1 => broken_header.truncate(noise.next() as usize % (broken_header.len() + 1)),
+            _ => {}
+        }
         // 한 변이 크게 바뀐 머리는 큰 할당을 부른다 — 크기 바이트는 여기서 건드리지 않는다
         if !(4..8).contains(&at) {
             let _ = ScreenDecoder::new(&broken_header);
         }
+        let _ = screen_stream_codec_name(&broken_header);
+        let _ = screen_stream_size(&broken_header);
     }
     for wrong in [&b""[..], b"GSC", b"GSC1", b"GSC1\0\0\x10\0", b"AVC1\x10\0\x10\0"] {
         assert!(screen_stream_size(wrong).is_err(), "{wrong:?}");
@@ -401,6 +410,44 @@ fn broken_column_lengths_counts_and_partial_resets_are_refused_without_panicking
     assert!(ScreenDecoder::for_column(&header, 4).is_err());
     assert!(ScreenDecoder::for_column(&header, 3).is_ok());
     assert!(ScreenEncoder::new_with_columns(16, 16, 1, 2).is_err());
+}
+
+/// 프로필은 스트림 머리 하나에만 있다 — 화면 프로필은 gsc1 머리 그대로(`GSC1`, 코덱 인자 0바이트), 동영상 프로필은 `GSC2` + 프로필 바이트 1.
+/// 이 단계의 동영상 프로필은 장 문법 · 복원이 화면 프로필과 같다 — 변환층이 4:2:0 이 되면 아래의 "장 바이트 · 화소가 같다" 단언을 바꾼다.
+#[test]
+fn the_profile_lives_in_the_stream_header_and_video_still_codes_like_screen() {
+    let (width, height) = (520u32, 150u32);
+    let mut screen = ScreenEncoder::new_with_columns(width, height, 2, 4).unwrap();
+    let mut video = ScreenEncoder::new_with_profile(width, height, 2, 4, ScreenCodecProfile::Video).unwrap();
+    let (screen_header, video_header) = (screen.stream_header(), video.stream_header());
+    assert_eq!(screen_header, [&b"GSC1"[..], &(width as u16).to_le_bytes(), &(height as u16).to_le_bytes(), &[4]].concat());
+    assert_eq!(ScreenEncoder::new_with_profile(width, height, 2, 4, ScreenCodecProfile::Screen).unwrap().stream_header(), screen_header);
+    assert_eq!(video_header, [&b"GSC2"[..], &screen_header[4..], &[1]].concat());
+    assert_eq!((screen_stream_codec_name(&screen_header), screen_stream_codec_name(&video_header)), (Ok(SCREEN_CODEC_NAME), Ok(SCREEN_CODEC_VIDEO_DRAFT_NAME)));
+    assert_eq!(screen_stream_size(&video_header), screen_stream_size(&screen_header));
+
+    let (screen_frames, video_frames) = (column_test_stream(&mut screen, width, height), column_test_stream(&mut video, width, height));
+    let mut decoders = [ScreenDecoder::new(&video_header).unwrap(), ScreenDecoder::for_column(&video_header, 3).unwrap()];
+    for (index, (screen_frame, video_frame)) in screen_frames.iter().zip(&video_frames).enumerate() {
+        assert_eq!((screen_frame.0, &screen_frame.1), (video_frame.0, &video_frame.1), "frame {index}: this stage codes both profiles alike");
+        assert_eq!(screen_frame.2, video_frame.2, "frame {index}");
+        if video_frame.0 != EncodedScreenFrame::Unchanged {
+            decoders.iter_mut().for_each(|decoder| decoder.decode(&video_frame.1).unwrap());
+        }
+        assert_eq!(decoders[0].picture(), video_frame.2, "frame {index}");
+    }
+
+    // 프로필 바이트는 정확히 하나 · 값 1 만. GSC1 머리에 붙은 바이트 · 다른 매직도 거절한다
+    let fixed = &screen_header[4..];
+    let mut refused: Vec<Vec<u8>> = [0u8, 2, 255].iter().map(|&profile| [&b"GSC2"[..], fixed, &[profile]].concat()).collect();
+    refused.push([&b"GSC2"[..], fixed].concat());
+    refused.push([&b"GSC2"[..], fixed, &[1, 1]].concat());
+    refused.push([&b"GSC1"[..], fixed, &[1]].concat());
+    refused.push([&b"GSC3"[..], fixed, &[1]].concat());
+    for header in &refused {
+        assert!(ScreenDecoder::new(header).is_err(), "{header:?}");
+        assert!(screen_stream_codec_name(header).is_err(), "{header:?}");
+    }
 }
 
 #[test]

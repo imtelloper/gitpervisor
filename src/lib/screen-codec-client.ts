@@ -8,6 +8,14 @@ import type { RemoteScreenPixelOrder, ScreenCodecWorkerRequest, ScreenCodecWorke
 
 /** `Hello.screenCodecs` 에 싣는 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_NAME`. */
 export const REMOTE_SCREEN_CODEC_NAME = "gsc1";
+/** 개발 중인 동영상 프로필의 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_VIDEO_DRAFT_NAME`. 디코더는 같다(스트림 머리가 프로필을 말한다). */
+export const REMOTE_SCREEN_CODEC_VIDEO_DRAFT_NAME = "gsc2-draft";
+export type RemoteScreenCodecName = typeof REMOTE_SCREEN_CODEC_NAME | typeof REMOTE_SCREEN_CODEC_VIDEO_DRAFT_NAME;
+
+/** 이 창의 디코더가 푸는 화면 코덱 이름인가 — 뷰어 net 이 받은 이름과 같은 둘이다. */
+export function isRemoteScreenCodecName(name: string | null | undefined): name is RemoteScreenCodecName {
+  return name === REMOTE_SCREEN_CODEC_NAME || name === REMOTE_SCREEN_CODEC_VIDEO_DRAFT_NAME;
+}
 
 // 요청 창(아직 그리지 않았는데 청해 둔 장 수) — 왕복이 긴 길에서 장 수가 1/RTT 로 묶이지 않게 한다. [가정 — 실측으로 고친다]
 const REMOTE_SCREEN_WINDOW_MIN = 2;
@@ -359,7 +367,7 @@ export function remoteScreenRectUploads(rects: Uint32Array, rgba: ArrayBuffer, w
   return byteOffset === rgba.byteLength ? uploads : null;
 }
 
-// 크레이트 screen_columns.rs 의 SCREEN_COLUMNS_MAX 와 스트림 머리 모양(`GSC1` · 폭 u16 · 높이 u16 · 기둥 수 u8 …).
+// 크레이트 screen_columns.rs 의 SCREEN_COLUMNS_MAX 와 스트림 머리 모양(`GSC1` · 폭 u16 · 높이 u16 · 기둥 수 u8, `GSC2` 는 그 뒤에 프로필 바이트).
 const REMOTE_SCREEN_COLUMNS_MAX = 4;
 const REMOTE_SCREEN_HEADER_COLUMNS_AT = 8;
 

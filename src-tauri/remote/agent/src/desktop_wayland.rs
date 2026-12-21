@@ -506,7 +506,7 @@ mod tests {
         // 포인터가 그 스트림을 가리키게 한다(캡쳐 자식은 띄우지 않고 아래에서 원본을 직접 연다)
         assert_eq!(desktop.capture_child_specs(primary, viewer_box, true).len(), 1);
         let (width, height) = stream.size;
-        let request = NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: stream.node }, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 };
+        let request = NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: stream.node }, encoder: NativeCaptureEncoder::ScreenCodec, width, height, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: gpv_screen_codec::ScreenCodecProfile::Screen };
         let pipewire = session.open_pipewire_remote().expect("OpenPipeWireRemote");
         let mut source = PipeWireCaptureSource::open(stream.node, pipewire, &request).unwrap_or_else(|code| panic!("the PipeWire source did not open: exit code {code}"));
         let (mut frames, mut step) = (0, 0u32);

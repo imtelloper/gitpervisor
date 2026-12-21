@@ -1856,7 +1856,7 @@ mod tests {
         let primary = displays.iter().find(|display| display.primary).unwrap_or_else(|| panic!("no primary display among {displays:?}"));
         let _flashing = FlashingTestWindow::show_at(40, 40);
         let started = Instant::now();
-        send(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: gpv_remote_core::wire::RemoteScreenProfile::TextFirst }).unwrap());
+        send(encode_local_json_frame(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: gpv_remote_core::wire::RemoteScreenProfile::TextFirst, screen_codec_video_draft: false }).unwrap());
         let mut parser = FlvVideoParser::new();
         let mut frames = 0;
         while frames < 30 {

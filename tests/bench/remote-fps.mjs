@@ -29,6 +29,8 @@
 //                         Windows 소프트웨어 후보와 같은 크기 · fps · 상한 · 단, 시험 무늬면 단 없이 — 하드웨어 MFT 는 못 잰다(가짜 원본은 GPU 텍스처가
 //                         아니다). H.264 길은 H.264 를 걷어낼 때(M7)까지 남는다.
 //   --mode gsc|h264|both  옛 이름: gsc = textFirst, h264 = h264, both = textFirst,h264(기본). --profile 을 주면 무시한다.
+//   --codec-profile video  동영상 단계(videoSharp · videoSmooth)의 gsc 실행을 개발 중인 동영상 프로필(gsc2-draft)로 띄운다 — 가짜 도우미의 측정용
+//                         스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE, remote/agent/src/capture_corpus.rs). 표 · 결과 줄의 codec 이 실제로 그린 실행의 이름이다.
 //   --seconds 20 --warmup 5
 //
 // 요청 창 열: win = 호스트 캡쳐 자식이 장을 낼 때 본 창(up_to − drawn, 장 기록의 win — 자식이 더한 [화면] 단계의 보정 포함)의 값별 장 수와 중앙값,
@@ -77,7 +79,7 @@ const HOST_PRESETS = {
 };
 
 function parseArgs(argv) {
-  const a = { scene: null, size: "1920x1080", tile: 1, sceneFps: 30, host: "p8", logical: null, physical: null, viewer: null, hostLoad: 0, link: "fast", mode: "both", profile: null, seconds: 20, warmup: 5, build: false, check: false };
+  const a = { scene: null, size: "1920x1080", tile: 1, sceneFps: 30, host: "p8", logical: null, physical: null, viewer: null, hostLoad: 0, link: "fast", mode: "both", profile: null, codecProfile: null, seconds: 20, warmup: 5, build: false, check: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     const v = () => argv[++i];
@@ -93,12 +95,14 @@ function parseArgs(argv) {
     else if (k === "--link") a.link = v();
     else if (k === "--mode") a.mode = v();
     else if (k === "--profile") a.profile = v();
+    else if (k === "--codec-profile") a.codecProfile = v();
     else if (k === "--seconds") a.seconds = Number(v());
     else if (k === "--warmup") a.warmup = Number(v());
     else if (k === "--build") a.build = true;
     else if (k === "--check") a.check = true;
     else throw new Error(`모르는 인자 ${k}`);
   }
+  if (a.codecProfile !== null && a.codecProfile !== "video") throw new Error(`모르는 --codec-profile ${a.codecProfile}`);
   return a;
 }
 
@@ -435,6 +439,7 @@ async function runCell(a) {
     GPV_REMOTE_FAKE_LOGICAL_CPUS: String(logical),
     GPV_REMOTE_FAKE_PHYSICAL_CPUS: String(physical),
     ...(a.link !== "fast" ? { GPV_REMOTE_DEV_LINK: a.link } : {}),
+    ...(a.codecProfile ? { GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE: a.codecProfile } : {}),
     ...(corpus
       ? {
           GPV_REMOTE_FAKE_CORPUS: corpus,
@@ -504,7 +509,9 @@ async function runCell(a) {
           Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(e, ${J(profile)});
           e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
       }
-      const codec = wantH264 ? "H.264" : "gsc1";
+      // 동영상 프로필은 동영상 단계에만 걸린다(capture_corpus.rs fake_screen_codec_profile)
+      const videoStep = profile === "videoSharp" || profile === "videoSmooth";
+      const codec = wantH264 ? "H.264" : a.codecProfile === "video" && videoStep ? "gsc2-draft" : "gsc1";
       await poll(() => drain().then((d) => d.canvas?.codec), (c) => c === codec, 120);
       // 단계를 바꿨으면 그 단계의 새 실행이 떠야 한다(호스트의 다시 띄우기 관문 1초) — 옛 실행을 재지 않게 기록의 머리(뜬 시각 · fps)로 기다린다.
       // 바꾼 뒤에 떴어도 옛 단계일 수 있다(단계 동기화가 BUSY 로 다시 보내는 사이 도우미가 스스로 다시 띄움). 머리에 fps 가 없는 옛 도우미만 시각으로 본다
@@ -528,6 +535,8 @@ async function runCell(a) {
       }
       const toAbs = Date.now();
       const after = processTree(appPid);
+      // 잰 동안 그린 실행의 코덱 — 끝에서 canvas 가 말하는 이름(CPU 를 잰 뒤에 묻는다)
+      const drawnCodec = (await drain()).canvas?.codec ?? null;
       // 가짜의 H.264 후보는 장면이든 시험 무늬든 소프트웨어 MFT 다(capture_args.rs `fake_capture_child_spec`)
       const encoder = wantH264 ? "mf-sw" : "gsc";
       const s = summarize({ logs: readFrameLogs(frameLogDir), viewer: viewerLog, fromAbs, toAbs, encoder, oneWayMs, linkKbps, fallbackFps: PROFILE_FPS[profile] });
@@ -535,7 +544,7 @@ async function runCell(a) {
       // 부하가 정말 호스트 코어에 묶여 돌았는지 — 코어 몫(loadCores)과 선호도를 표에 남긴다
       const loadAffinity = hostLoad ? ps(`[int64](Get-Process -Id ${hostLoad.load.pid}).ProcessorAffinity | ConvertTo-Json`) : null;
       // mode 는 옛 결과 줄과 견주려고 남긴다(gsc · h264)
-      rows.push({ ...s, ...cpuDelta(before, after, (toAbs - fromAbs) / 1000, hostLoad?.load.pid), hostAffinities, loadAffinity, profile, mode: wantH264 ? "h264" : "gsc" });
+      rows.push({ ...s, ...cpuDelta(before, after, (toAbs - fromAbs) / 1000, hostLoad?.load.pid), hostAffinities, loadAffinity, profile, codec: drawnCodec, mode: wantH264 ? "h264" : "gsc" });
     }
   } finally {
     hostLoad?.load.kill();
@@ -547,7 +556,7 @@ async function runCell(a) {
     await sleep(1000);
     rmSync(dataDir, { recursive: true, force: true });
   }
-  return { cell: { scene: a.scene ?? "test-pattern", size: a.size, tile: a.tile, sceneFps: a.sceneFps, host: a.host, hostMask: `0x${hostMask.toString(16)}`, viewer: a.viewer ?? "rest", viewerMask: `0x${viewerMask.toString(16)}`, logical, physical, hostLoad: a.hostLoad, link: a.link }, rows };
+  return { cell: { scene: a.scene ?? "test-pattern", size: a.size, tile: a.tile, sceneFps: a.sceneFps, host: a.host, hostMask: `0x${hostMask.toString(16)}`, viewer: a.viewer ?? "rest", viewerMask: `0x${viewerMask.toString(16)}`, logical, physical, hostLoad: a.hostLoad, link: a.link, codecProfile: a.codecProfile }, rows };
 }
 
 function printCell({ cell, rows }) {
@@ -557,7 +566,7 @@ function printCell({ cell, rows }) {
       continue;
     }
     console.log(
-      `${cell.scene}×${cell.tile} @${cell.sceneFps} | host ${cell.host}(${cell.logical}/${cell.physical})${cell.hostLoad ? ` +load ${cell.hostLoad}` : ""} · viewer ${cell.viewer} | ${cell.link} | ${r.profile} ${r.size} cap ${r.fpsCap ?? "-"} col ${r.columns ?? "-"} thr ${r.threads ?? "-"} | ` +
+      `${cell.scene}×${cell.tile} @${cell.sceneFps} | host ${cell.host}(${cell.logical}/${cell.physical})${cell.hostLoad ? ` +load ${cell.hostLoad}` : ""} · viewer ${cell.viewer} | ${cell.link} | ${r.profile} ${r.codec ?? "-"} ${r.size} cap ${r.fpsCap ?? "-"} col ${r.columns ?? "-"} thr ${r.threads ?? "-"} | ` +
         `painted ${r1(r.paintedFps)} fps (host ${r1(r.hostFps)} · decoded ${r1(r.decodedFps)}) | enc p50 ${r1(r.encP50)} p95 ${r1(r.encP95)} | ` +
         `dec p50 ${r1(r.decP50)} p95 ${r1(r.decP95)} | lat p50 ${r1(r.latP50)} p95 ${r1(r.latP95)}${r.latNegative ? ` (음수 ${r.latNegative}!)` : ""}` +
         `${r.latDropped ? ` (뺀 장 ${r.latDropped})` : ""}${r.latFromGrab ? ` (긁기 기준 ${r.latFromGrab})` : ""} | grab p50 ${r1(r.grabP50)} | ` +

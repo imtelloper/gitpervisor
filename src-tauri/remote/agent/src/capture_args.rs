@@ -85,6 +85,7 @@ pub(crate) fn screen_codec_capture_child_spec(
         threads: None,
         columns: None,
         window_extra: 0,
+        codec_profile: gpv_screen_codec::ScreenCodecProfile::Screen,
     };
     crate::capture_supervisor::CaptureChildSpec {
         encoder_name: encoder.name(),
@@ -132,7 +133,7 @@ fn fake_capture_child_spec_for(viewer_box: ViewerCaptureBox, rung: u8, corpus_sc
         let (width, height) = fit_inside_viewer_box(u64::from(display_width), u64::from(display_height), viewer_box);
         (width, height, FAKE_CAPTURE_FPS, FAKE_CAPTURE_MAX_KBPS)
     };
-    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps, max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 };
+    let args = NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder, width, height, fps, max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: gpv_screen_codec::ScreenCodecProfile::Screen };
     crate::capture_supervisor::CaptureChildSpec { encoder_name: WINDOWS_SOFTWARE_MF_ENCODER_NAME, args: args.to_child_args() }
 }
 
@@ -307,6 +308,22 @@ pub(crate) fn capture_spec_with_screen_window_extra(spec: crate::capture_supervi
     capture_spec_with_args(spec, &args)
 }
 
+/// gsc 후보에 스트림 프로필(`--codec-profile`)을 싣는다. 동영상 프로필은 개발 중이라 가짜 도우미의 측정용 스위치(`capture_corpus`)만 부른다.
+/// H.264 후보 · 읽히지 않는 인자는 그대로 둔다.
+#[cfg(feature = "fake-agent")]
+pub(crate) fn capture_spec_with_codec_profile(spec: crate::capture_supervisor::CaptureChildSpec, codec_profile: gpv_screen_codec::ScreenCodecProfile) -> crate::capture_supervisor::CaptureChildSpec {
+    use crate::native_capture::{parse_native_capture_args, NativeCaptureEncoder, NATIVE_CAPTURE_ARG};
+    if spec.args.first().map(String::as_str) != Some(NATIVE_CAPTURE_ARG) {
+        return spec;
+    }
+    let Ok(mut args) = parse_native_capture_args(&spec.args[1..]) else { return spec };
+    if args.encoder != NativeCaptureEncoder::ScreenCodec {
+        return spec;
+    }
+    args.codec_profile = codec_profile;
+    capture_spec_with_args(spec, &args)
+}
+
 /// 감싸는 함수들이 고친 인자로 후보를 다시 만든다. 물려줄 원본 연결(Wayland)은 그대로 넘긴다 — 잃으면 자식이 `--source-fd` 없이 떠서 곧바로 끝난다.
 fn capture_spec_with_args(spec: crate::capture_supervisor::CaptureChildSpec, args: &crate::native_capture::NativeCaptureArgs) -> crate::capture_supervisor::CaptureChildSpec {
     crate::capture_supervisor::CaptureChildSpec {
@@ -376,7 +393,7 @@ pub(crate) fn windows_capture_child_specs_for_source(source: &WindowsCaptureSour
     let rung_capture = quality_rung_capture(rung);
     let dxgi = NativeCaptureSource::Dxgi { adapter_index: source.adapter_index, output_index: source.output_index };
     let (width, height) = capture_frame_size(source.width, source.height, rung, viewer_box);
-    let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 };
+    let hardware = NativeCaptureArgs { source: dxgi, encoder: NativeCaptureEncoder::MfHardware, width, height, fps: rung_capture.hardware_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: gpv_screen_codec::ScreenCodecProfile::Screen };
     let (width, height) = software_encoder_frame_size(source.width, source.height, rung, viewer_box);
     let software_mf = NativeCaptureArgs { encoder: NativeCaptureEncoder::MfSoftware, width, height, fps: rung_capture.software_fps, ..hardware };
     vec![
@@ -406,7 +423,7 @@ pub(crate) fn macos_capture_child_specs(display_id: u32, pixel_width: u32, pixel
     let rung_capture = quality_rung_capture(rung);
     let (width, height) = software_encoder_frame_size(pixel_width, pixel_height, rung, viewer_box);
     let source = NativeCaptureSource::MacDisplay { display_id };
-    let videotoolbox = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::VideoToolbox, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0 };
+    let videotoolbox = NativeCaptureArgs { source, encoder: NativeCaptureEncoder::VideoToolbox, width, height, fps: rung_capture.software_fps, max_kbps: rung_capture.max_kbps, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: gpv_screen_codec::ScreenCodecProfile::Screen };
     vec![CaptureChildSpec { encoder_name: MACOS_VIDEOTOOLBOX_ENCODER_NAME, args: videotoolbox.to_child_args() }]
 }
 

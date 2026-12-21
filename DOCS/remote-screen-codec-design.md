@@ -137,6 +137,29 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
 배포 전에는 옛 `gsc1` 을 가진 상대가 없어서 2026-12-17 의 문법 변경(스트림 머리의 기둥 수 바이트 · 색 16×16 계수 문맥 · 복사와 문맥 벡터의 나이 · 변환층의 앞 장 참조[장 머리 1바이트 · 인터 MB 의 참조 번호])과
 2026-12-18 의 문법 변경(밝기 보상 값의 단위 · 부호 문맥, 계수 자리 문법 — §10.6)은 이름을 올리지 않고 넣었다. 그 예외는 끝났다.
 
+### 4.7 gsc2 초안 — 동영상 프로필(개발 중)
+
+다음 형식 gsc2 는 gsc1 위에 **프로필**을 더한다. 프로필은 스트림 머리 하나에만 있고 스트림 전체에 하나다 — MB · 블록마다 고르거나 그 신호를 싣지 않는다.
+
+```
+프로필 0(화면)   "GSC1" | 폭 u16 LE | 높이 u16 LE | 기둥 수 u8                     — gsc1 머리 · 비트열 그대로
+프로필 1(동영상) "GSC2" | 폭 u16 LE | 높이 u16 LE | 기둥 수 u8 | 프로필 u8(= 1)     — 개발 중
+```
+
+- **프로필 0 은 gsc1 과 비트까지 같다**(글자 우선). 그래서 gsc1 디코더를 따로 얼려 싣지 않아도 된다 — 같은 코드 길이 `GSC1` 머리를 프로필 0 으로 연다.
+  `GSC2` 머리는 프로필 바이트가 정확히 하나이고 값이 1 일 때만 연다(0 · 2 이상 · 길이가 다르면 거절). `GSC1` 머리에 바이트가 남아도 거절한다(`lib.rs read_stream_header`).
+- 지금은 뼈대뿐이다: 프로필 1 의 장 문법 · 복원은 프로필 0 과 같다(머리만 다르다). 다음 단계가 프로필 1 의 변환층 색을 4:2:0 으로 바꾼다 — 무손실층 · 구조층은 4:4:4 그대로다.
+  프로필은 변환층까지 넘겨 두었다(`TransformLayer::profile`).
+- 이름: 개발 중에는 **`gsc2-draft`**(`SCREEN_CODEC_VIDEO_DRAFT_NAME`, 머리 → 이름은 `screen_stream_codec_name`). 단계 사이에 뜻이 바뀌므로 `gsc2` 를 쓰지 않는다.
+  뷰어는 `Hello.screenCodecs` 에 `gsc1` · `gsc2-draft` 를 알리고 둘 다 받는다 — 실행 머리의 이름과 스트림 머리가 말하는 이름이 다르면 끊는다(`viewer.rs viewer_video_run_shape`).
+  호스트는 그 이름을 알린 뷰어에게만 `CaptureStart.screenCodecVideoDraft` 를 싣고(주 화면 · 화면 코덱을 먼저 청하는 실행), 그 이름을 모르는 뷰어에게 온 실행은 버린다(`host_session.rs`).
+  옛 호스트는 모르는 이름을 지나친다(`host_viewer_screen_codecs` 는 이름 하나를 찾을 뿐이다). 와이어 minor 는 그대로 2 다.
+- **프로필 1 은 가짜 도우미 빌드(fake-agent 피처 — 측정 틀 · e2e)의 측정용 스위치로만 뜬다**: `GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE=video` + 뷰어가 개발용 이름을 알림 +
+  [화면] 단계가 동영상(선명 · 부드럽게)일 때 주 화면 gsc 후보에 `--codec-profile video` 가 실린다(`capture_corpus.rs fake_capture_spec_with_codec_profile`).
+  진짜 캡쳐 길(fake-agent 가 아닌 빌드)에는 그 코드 길이 없다 — 소스를 읽는 시험(`only_the_fake_agent_can_open_a_video_profile_run`)이 지킨다. 인자 자체는 모든 빌드의 캡쳐 자식이 읽는다:
+  정규형 자리는 `--window-extra` 뒤 · `--no-cursor` 앞이고, SYSTEM 캡쳐 중계(`relay_capture_args_refusal`)가 받는다 — 단계를 이어 붙일 때 UAC · 잠금 · 로그온 화면이 말없이 빠지지 않게.
+- **얼릴 때**: 이름 `gsc2` · `REMOTE_WIRE_MINOR` 3 을 같이 올리고, 고정 벡터에 프로필 1 칸을 더하고, §4.4 · §4.6 과 이 절을 고친다. 그 전에는 프로필 1 을 진짜 캡쳐 길에 잇지 않는다.
+
 ## 5. 보내기
 
 ### 5.1 와이어
@@ -306,9 +329,10 @@ Cisco 라이브러리를 SYSTEM 에 올리지 않으니 Media Foundation 이 없
 | 머리 검사 · `Hello` | `net/src/viewer.rs` |
 | 창 ↔ 앱 커맨드 | `src-tauri/src/commands/remote.rs`(`remote_viewer_screen_request` · `_screen_reset` · `_screen_profile`, `remote_viewer_connect` 의 `screenCodec` · `h264Fallback` · `screenProfile`), 창 허용 목록 `remote_viewer_link.rs`. 보조 창도 같은 요청 · 초기화 커맨드를 부르고 화면 번호는 앱이 그 창의 라벨로 정한다(`viewer_net_send_for_window_view` — 창이 남의 화면 번호를 고르지 못한다) |
 | TS | `src/lib/ipc.ts`(요청은 초당 수십 번이고 누계라 `invoke` 그대로, 초기화 · 토글은 `callMutating`), `screen-codec.worker.ts`, `screen-codec-client.ts`, `remote-video-decoder.ts`, `remote-screen-profile.ts`, `components/remote/RemoteViewerSession.tsx` · `RemoteViewerToolbar.tsx`, 보조 창 `RemoteViewerViewWindow.tsx`, 문구 `i18n/text-remote.ts` |
+| 동영상 프로필(gsc2 초안 — 개발 중, §4.7) | 머리 · 이름 `screen-codec/src/lib.rs`(`ScreenCodecProfile` · `ScreenEncoder::new_with_profile` · `screen_stream_codec_name`), 캡쳐 인자 `--codec-profile video`(`native_capture.rs`), 측정용 스위치 `agent/src/capture_corpus.rs`(fake-agent 빌드만) · `session_guard.rs`(주 화면만), 뷰어 알림 · 이름 대조 `net/src/viewer.rs`, 청하기 · 버리기 `net/src/host_session.rs`(`CaptureStart.screenCodecVideoDraft`), 창 `screen-codec-client.ts`(`isRemoteScreenCodecName`) · `remote-video-decoder.ts`, 측정 틀 `tests/bench/remote-fps.mjs --codec-profile video` |
 | WASM 굽기 | `scripts/build-screen-codec-wasm.mjs` — predev · prebuild · predev:app · pretest:unit · e2e 드라이버가 부른다. CI 는 `wasm32-unknown-unknown` 타깃을 더했다 |
 
-뷰어는 `Worker` 와 `WebAssembly` 가 있으면 `Hello` 에 gsc1 을 싣는다. H.264 디코더가 없는 PC(Windows N 등)도 gsc 가 되면 접속한다 — 둘 다 없을 때만 "풀 수 없음"이다. 그런 PC 에서 보조 화면(다른 모니터 새 창)은 호스트도 새 판이어야 열린다(§6.3).
+뷰어는 `Worker` 와 `WebAssembly` 가 있으면 `Hello` 에 `gsc1` · `gsc2-draft`(§4.7 — 릴리스 뷰어도 늘 싣는다. 호스트는 그것을 도우미에 전할 뿐이고(`CaptureStart.screenCodecVideoDraft`), 동영상 프로필 실행은 가짜 도우미의 측정용 스위치가 켜졌을 때만 뜬다)를 싣는다. H.264 디코더가 없는 PC(Windows N 등)도 gsc 가 되면 접속한다 — 둘 다 없을 때만 "풀 수 없음"이다. 그런 PC 에서 보조 화면(다른 모니터 새 창)은 호스트도 새 판이어야 열린다(§6.3).
 호스트 설정의 OpenH264 [파일에서 가져오기]는 지웠다. 2026-12-20 에 자동 받기 · 끄기 · Cisco 표시까지 지웠다 — 앱은 OpenH264 를 받지 않는다(`DOCS/remote-native-capture-design.md` §3.1).
 
 ### 6.2 OS · 권한 · 뷰어 창
@@ -1279,6 +1303,7 @@ v0.29.0(2026-12-19)으로 배포했다(주 화면). 그 뒤 main 에 보조 화�
 
 | 무엇 | 조건 |
 |---|---|
+| gsc2(동영상 프로필, §4.7) | 뼈대(머리 · 이름 · 배선 · 측정용 스위치)는 넣었다. 남은 단계: 프로필 1 변환층 4:2:0(커널 세 벌 · WASM · 네이티브 = WASM · 퍼징) → 프로필 1 의 고른 기둥 경계 → [화면] 동영상 단계에 잇기(앱 측정으로 장 수 · 지연이 나빠진 칸이 없을 때) → 얼리기(이름 `gsc2` · minor 3 · 고정 벡터 · e2e 74 dev · prod). 단계마다 프로필 0 의 비트열이 gsc1 과 같아야 한다 |
 | 다음 릴리스(보조 화면 gsc 포함) | 사용자 결정. 릴리스 전 `node tests/e2e/shard.mjs prod`, 긴 퍼징(`GSC_FUZZ_CASES=40000`)과 4K e2e 한 번(§11). 비트열을 바꿨으면 판 이름부터(§4.6) |
 | 보조 화면 gsc 의 e2e · 실기 | e2e(가짜 모니터 둘 — 보조 창의 Worker · WASM 이 CSP 아래 실제 창에서 도는지, prod 포함)는 아직 없다. 실물 다중 모니터 · H.264 디코더가 없는 실제 뷰어 · Linux · macOS 호스트의 보조 화면은 **실기 필수**(§6.3) |
 | 보조 화면의 자원 천장 | 조건부 — 잰 값이 문제를 보일 때: 보조 창 Worker 수 상한(지금은 창마다 기둥 수만큼), 보조 창에 왕복 넘기기(지금은 요청 창 2 고정), 보조 화면끼리 스레드 몫 다시 나누기(§13) |

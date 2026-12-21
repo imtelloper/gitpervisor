@@ -44,7 +44,7 @@ import {
   type RemoteViewerScale,
 } from "../../lib/remote-video-decoder";
 import { planRemoteViewerHandoverReconnect, type RemoteViewerHandoverReconnectPlan } from "../../lib/remote-viewer-handover-reconnect";
-import { remoteScreenCodecAvailable } from "../../lib/screen-codec-client";
+import { isRemoteScreenCodecName, remoteScreenCodecAvailable } from "../../lib/screen-codec-client";
 import { planRemoteViewerReconnect, type RemoteViewerReconnectPlan } from "../../lib/remote-viewer-reconnect";
 import {
   applyRemoteViewerLinkMessage,
@@ -687,7 +687,7 @@ export function RemoteViewerSession({
                   }
                 : undefined
             }
-            onScreenRefresh={connected && videoStats?.codec === "gsc1" ? () => decoderRef.current?.requestScreenRefresh() : undefined}
+            onScreenRefresh={connected && isRemoteScreenCodecName(videoStats?.codec) ? () => decoderRef.current?.requestScreenRefresh() : undefined}
             onSecureAttention={
               controlActive && link.hostOs === "windows"
                 ? () =>
