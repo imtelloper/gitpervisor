@@ -1411,14 +1411,15 @@ impl FrameDecision<'_> {
         trial
     }
 
-    /// 동영상 프로필의 색 블록 하나(인터 · 화면내 공용): 잔차를 2x2 평균으로 내려(`downsample_chroma_residual`) 8x8 변환 · 양자화하고,
-    /// 수준값(행 우선 8x8)을 `levels` 앞 64칸에 쓴다. 반환 = (비트 추정, 왜곡). 왜곡은 복호기와 같은 복원(`reconstruct_half_resolution_chroma`)
-    /// 대 원본의 SSD 다(`error` = 예측 그대로의 SSD — 계수가 없으면 그 값). 계수를 줄일 때의 λ 는 1/4 이다: 반 해상도 잔차 한 칸이 화소 넷에
-    /// 그대로 되풀이돼, 계수 영역 왜곡 하나가 전 해상도에서 네 배(+ 잔차와 무관한 2x2 안 편차)다.
+    /// 동영상 프로필의 색 블록 하나(인터 · 화면내 공용): 잔차를 2x2 평균으로 내려 8x8 변환하고(`forward_dct8_of_downsampled_chroma_residual`)
+    /// 양자화해, 수준값(행 우선 8x8)을 `levels` 앞 64칸에 쓴다. 반환 = (비트 추정, 왜곡). 왜곡은 복호기와 같은 복원(역양자화 · 역DCT · 올려
+    /// 더하기 — `half_resolution_chroma_distortion`) 대 원본의 SSD 다(`error` = 예측 그대로의 SSD — 계수가 없으면 그 값). 계수를 줄일 때의
+    /// λ 는 1/4 이다: 반 해상도 잔차 한 칸이 화소 넷에 그대로 되풀이돼, 계수 영역 왜곡 하나가 전 해상도에서 네 배(+ 잔차와 무관한 2x2 안
+    /// 편차)다.
+    /// 화면 프로필도 지나는 `chroma_trial` 에 펼쳐지지 않게 따로 둔다(복호기의 `reconstruct_half_resolution_chroma_block` 과 같은 까닭).
+    #[inline(never)]
     fn half_resolution_chroma_trial(&self, source: &MacroblockPlane, prediction: &MacroblockPlane, error: i64, intra: bool, levels: &mut [i32; 256]) -> (f32, i64) {
-        let mut half = [0i16; 256];
-        downsample_chroma_residual(source, prediction, &mut half);
-        let coefficients = forward_dct8_of_residual(&half, None, 0, 0);
+        let coefficients = forward_dct8_of_downsampled_chroma_residual(source, prediction);
         let levels: &mut [i32; 64] = (&mut levels[..64]).try_into().expect("64 levels");
         let quantizer = if intra { &self.intra } else { &self.inter };
         let stats = quantize_and_reduce_block(&coefficients, levels, &ZIGZAG_POSITION8, &ZIGZAG8, quantizer, self.step, 0, intra, self.lambda / 4.0);
@@ -1426,10 +1427,7 @@ impl FrameDecision<'_> {
         if stats.end == 0 {
             return (bits, error);
         }
-        let zigzag: [i32; 64] = std::array::from_fn(|k| levels[ZIGZAG8[k]]);
-        let mut restored = [0i16; 256];
-        reconstruct_half_resolution_chroma(&zigzag, stats.end as usize, self.step, prediction, &mut restored);
-        (bits, sum_of_squared_differences(source, &restored))
+        (bits, half_resolution_chroma_distortion(levels, self.step, prediction, source))
     }
 
     /// 인터 후보의 밝기 쪽 비용까지를 `c` 에 쓴다. 색 예측 · 색 비용은 하한을 넘긴 뒤에만 채운다.
@@ -1638,8 +1636,13 @@ impl FrameDecision<'_> {
     /// 동영상 프로필의 색 블록: 행 우선 수준값(앞 64칸)을 지그재그 순으로 `levels` 에 적고 복호기와 같은 복원을 `pixels` 에 쓴다.
     fn store_half_resolution_chroma(raster: &[i32; 256], step: i32, prediction: &MacroblockPlane, levels: &mut [i16; 256], pixels: &mut MacroblockPlane) {
         Self::store_levels(raster, &ZIGZAG8, levels);
-        let zigzag: [i32; 64] = std::array::from_fn(|k| levels[k] as i32);
-        reconstruct_half_resolution_chroma(&zigzag, 64, step, prediction, pixels);
+        let raster: &[i32; 64] = raster[..64].try_into().expect("64 levels");
+        // 정해진 색 블록은 대개 수준값이 모두 0 이다 — 복원 = 예측(복호기도 끝이 0 이면 예측을 그대로 쓴다)
+        if raster.iter().all(|&v| v == 0) {
+            *pixels = *prediction;
+            return;
+        }
+        reconstruct_half_resolution_chroma_of_levels(raster, step, prediction, pixels);
     }
 
     /// 인터 탐색 비용: 쌍선형 1/4 화소 근사 SAD + √λ · 벡터 비트.

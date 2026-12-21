@@ -3,8 +3,8 @@
 //! DCT 는 짝/홀 재귀 분해(W. Chen 외, 1977 의 나비 구조)이고 같은 정수 행렬 곱과 비트까지 같다(시험). 전부 i32 wrapping 이라 어떤 입력에도
 //! 패닉하지 않고 x86_64 · aarch64 · wasm32 가 같은 값을 낸다. SIMD 는 자동 벡터화에 맡긴다: x86_64 는 같은 본문을 AVX2 로 한 번 더 컴파일해
 //! 실행 중에 고르고, wasm32 는 `-C target-feature=+simd128` 로 같은 본문이 벡터화된다. 자동 벡터화가 못 따라간 것만 손으로 옮겼다
-//! (x86_64 `dct_avx2` · `interpolation_avx2`, wasm32 `interpolation_simd128` · `deblock_simd128` · `ycbcr_simd128`). unsafe 는 그 고르는
-//! 자리와 손 커널의 읽기 · 쓰기뿐이다. wasm32 손 커널은 네이티브 시험이 보지 못해 `kernel_self_check` 가 본문과 견준다.
+//! (x86_64 `dct_avx2` · `interpolation_avx2` · `avx2` 의 양자화 · 색 잔차 줄, wasm32 `interpolation_simd128` · `deblock_simd128` · `ycbcr_simd128`).
+//! unsafe 는 그 고르는 자리와 손 커널의 읽기 · 쓰기뿐이다. wasm32 손 커널은 네이티브 시험이 보지 못해 `kernel_self_check` 가 본문과 견준다.
 
 /// 정규 직교 DCT 기저 x 4096(세 크기 공통 눈금 — 두 번 곱한 뒤 2^24 로 나눈다).
 pub(crate) const DCT4: [[i32; 4]; 4] = [[2048, 2048, 2048, 2048], [2676, 1108, -1108, -2676], [2048, -2048, -2048, 2048], [1108, -2676, 2676, -1108]];
@@ -420,6 +420,83 @@ mod dct_avx2 {
         out
     }
 
+    /// `forward8_of_residual` 의 입력(반 해상도 색 잔차 8x8)을 내리기 줄(`avx2::downsampled_chroma_row`)에서 바로 받는다 — 잔차를 256칸
+    /// 배열에 썼다가 다시 읽지 않는다. 줄 값을 i16 로 줄였다 늘리는 것(위 16비트 버리기 · 부호 늘리기)이 내리기 본문의 `as i16` 과
+    /// `load_residual` 의 늘리기와 같아 값이 내리기 → `forward8_of_residual` 과 같다.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn forward8_of_downsampled_residual(source: &[i16; 256], prediction: &[i16; 256]) -> [i32; 64] {
+        let mut rows: Rows<8, 1> = [[_mm256_setzero_si256()]; 8];
+        for (y, row) in rows.iter_mut().enumerate() {
+            row[0] = _mm256_srai_epi32(_mm256_slli_epi32(super::avx2::downsampled_chroma_row(source, prediction, y), 16), 16);
+        }
+        let a = forward_pass::<8, 1>(&rows, &super::DCT8, 256, 9);
+        let y = transpose(&forward_pass::<8, 1>(&transpose(&a), &super::DCT8, 1 << 14, 15));
+        let mut out = [0i32; 64];
+        for (r, row) in y.iter().enumerate() {
+            _mm256_storeu_si256(out[r * 8..r * 8 + 8].as_mut_ptr() as *mut __m256i, row[0]);
+        }
+        out
+    }
+
+    /// 동영상 프로필 색 블록의 반 해상도 잔차 d(8x8 줄 여덟): 역양자화(`dequantize_level` 을 8칸씩) → `inverse_dct(c, 8)`(계수가 DC 하나면
+    /// 그 값 하나, 아니면 `inverse8` 과 같은 두 패스). 역양자화의 곱은 i32 칸에서 센다: |수준값| ≤ `LEVEL_MAX` · 간격 < 2^13 이라 곱이 2^31
+    /// 안이다(본문은 i64).
+    #[inline(always)]
+    unsafe fn half_resolution_chroma_residual(levels: &[i32; 64], step: i32) -> Rows<8, 1> {
+        let (step, eight, cap) = (_mm256_set1_epi32(step), _mm256_set1_epi32(8), _mm256_set1_epi32(32767));
+        let mut c: Rows<8, 1> = [[_mm256_setzero_si256()]; 8];
+        let (mut rows, mut any_column) = (0, _mm256_setzero_si256());
+        for (r, row) in c.iter_mut().enumerate() {
+            // SAFETY: 줄 r(< 8)의 여덟 칸 = 64 칸 배열 안
+            let level = _mm256_loadu_si256(levels.as_ptr().add(r * 8) as *const __m256i);
+            let magnitude = _mm256_min_epi32(_mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(level), step), eight), 4), cap);
+            row[0] = _mm256_sign_epi32(magnitude, level);
+            if _mm256_testz_si256(row[0], row[0]) == 0 {
+                rows = r + 1;
+            }
+            any_column = _mm256_or_si256(any_column, row[0]);
+        }
+        // 0 아닌 열의 끝(`used_rows_and_columns` 와 같은 값)
+        let nonzero_columns = !(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(any_column, _mm256_setzero_si256()))) as u32) & 0xFF;
+        let columns = 32 - nonzero_columns.leading_zeros() as usize;
+        if rows <= 1 && columns <= 1 {
+            return [[_mm256_set1_epi32(super::inverse_dct_of_dc(_mm256_cvtsi256_si32(c[0][0]), 8))]; 8];
+        }
+        let a = inverse_pass::<8, 1>(&c, &super::DCT8, 256, 9, rows);
+        transpose(&inverse_pass::<8, 1>(&transpose(&a), &super::DCT8, 1 << 14, 15, columns))
+    }
+
+    /// 동영상 프로필 색 시험의 왜곡: 잔차(`half_resolution_chroma_residual`) → 올려 더하기(`avx2::upsampled_chroma_rows`) → 원본과의 SSD 를
+    /// 레지스터에서 잇는다 — 계수 · 복원을 배열에 쓰지 않는다. 차는 i16 칸에서 센다: 원본 · 복원이 색 범위(±512) 안이라 차는 ±1024, 제곱 짝의
+    /// 합(madd)과 블록 합은 i32 안이다.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn half_resolution_chroma_distortion(levels: &[i32; 64], step: i32, prediction: &[i16; 256], source: &[i16; 256]) -> i64 {
+        let d = half_resolution_chroma_residual(levels, step);
+        let mut sum = _mm256_setzero_si256();
+        for (half_y, row) in d.iter().enumerate() {
+            for (k, restored) in super::avx2::upsampled_chroma_rows(prediction, row[0], half_y).into_iter().enumerate() {
+                // SAFETY: 줄 2 · half_y + k(< 16)의 16칸 = 256 칸 배열 안
+                let s = _mm256_loadu_si256(source.as_ptr().add((2 * half_y + k) * 16) as *const __m256i);
+                let e = _mm256_sub_epi16(s, restored);
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(e, e));
+            }
+        }
+        let lanes: [i32; 8] = std::mem::transmute(sum);
+        lanes.iter().sum::<i32>() as i64
+    }
+
+    /// 같은 복원을 `out` 에 쓴다(부호기의 정해진 색 블록).
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn reconstruct_half_resolution_chroma_of_levels(levels: &[i32; 64], step: i32, prediction: &[i16; 256], out: &mut [i16; 256]) {
+        let d = half_resolution_chroma_residual(levels, step);
+        for (half_y, row) in d.iter().enumerate() {
+            for (k, restored) in super::avx2::upsampled_chroma_rows(prediction, row[0], half_y).into_iter().enumerate() {
+                // SAFETY: 줄 2 · half_y + k(< 16)의 16칸에 쓴다
+                _mm256_storeu_si256(out.as_mut_ptr().add((2 * half_y + k) * 16) as *mut __m256i, restored);
+            }
+        }
+    }
+
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn forward16_of_residual(source: &[i16; 256], prediction: Option<&[i16; 256]>) -> [i32; 256] {
         let a = forward_pass::<16, 2>(&load_residual::<16, 2>(source, prediction, 0, 0), &super::DCT16, 256, 9);
@@ -795,6 +872,45 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn sum_of_squared_differences(a: &MacroblockPlane, b: &MacroblockPlane) -> i64 {
         super::sum_of_squared_differences_body(a, b)
+    }
+
+    /// 반 해상도 색 잔차의 줄 y(0..8): 2x2 합을 i32 칸에서 센 (합 + 2) >> 2 여덟 칸(madd 로 이웃 둘의 합) — 어느 i16 입력에도 본문의 i32 셈과
+    /// 같다. 본문의 `as i16` 으로 줄이는 것은 부르는 쪽이 한다.
+    #[inline(always)]
+    pub(super) unsafe fn downsampled_chroma_row(source: &MacroblockPlane, prediction: &MacroblockPlane, y: usize) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        #[inline(always)]
+        unsafe fn two_row_sums(plane: &MacroblockPlane, y: usize) -> __m256i {
+            let ones = _mm256_set1_epi16(1);
+            // SAFETY: 줄 2y · 2y+1(< 16)의 16칸 = 256 칸 배열 안
+            let upper = _mm256_madd_epi16(_mm256_loadu_si256(plane.as_ptr().add(2 * y * 16) as *const __m256i), ones);
+            let lower = _mm256_madd_epi16(_mm256_loadu_si256(plane.as_ptr().add((2 * y + 1) * 16) as *const __m256i), ones);
+            _mm256_add_epi32(upper, lower)
+        }
+        let sum = _mm256_sub_epi32(two_row_sums(source, y), two_row_sums(prediction, y));
+        _mm256_srai_epi32(_mm256_add_epi32(sum, _mm256_set1_epi32(2)), 2)
+    }
+
+    /// 올려 더하기(`add_upsampled_chroma_residual`)의 반 해상도 줄 하나를 i16 칸에서: d 줄(i32 여덟 칸)을 ±1024 로 잘라 두 칸씩 되풀이하고 예측 줄
+    /// 2y · 2y+1 에 더해 색 범위로 자른 복원 두 줄. 예측이 색 범위(±512) 안일 때만 본문과 같다(범위 논증은
+    /// `reconstruct_half_resolution_chroma_of_levels` 위 주석).
+    #[inline(always)]
+    pub(super) unsafe fn upsampled_chroma_rows(prediction: &MacroblockPlane, d: std::arch::x86_64::__m256i, half_y: usize) -> [std::arch::x86_64::__m256i; 2] {
+        use std::arch::x86_64::*;
+        let d = _mm256_min_epi32(_mm256_max_epi32(d, _mm256_set1_epi32(-1024)), _mm256_set1_epi32(1024));
+        // 칸마다 묶기: (d0..d3, d0..d3 | d4..d7, d4..d7), 아래 넷끼리 엮으면 (d0 d0 .. d3 d3 | d4 d4 .. d7 d7) = 올린 한 줄 16칸.
+        // ±1024 로 자른 뒤라 포화 묶기가 값을 바꾸지 않는다
+        let packed = _mm256_packs_epi32(d, d);
+        let repeated = _mm256_unpacklo_epi16(packed, packed);
+        let (low, high) = (_mm256_set1_epi16(CHROMA_RANGE.low as i16), _mm256_set1_epi16(CHROMA_RANGE.high as i16));
+        // 클로저로 두 줄을 돌리면 그 안의 AVX2 내장 함수가 이 함수 안으로 펼쳐지지 않았다 — 두 줄을 그대로 적는다
+        // SAFETY: 줄 2 · half_y · 2 · half_y + 1(< 16)의 16칸 = 256 칸 배열 안
+        let upper = _mm256_loadu_si256(prediction.as_ptr().add(2 * half_y * 16) as *const __m256i);
+        let lower = _mm256_loadu_si256(prediction.as_ptr().add((2 * half_y + 1) * 16) as *const __m256i);
+        [
+            _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(upper, repeated), low), high),
+            _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(lower, repeated), low), high),
+        ]
     }
 
     /// `quantize_block_body` 를 8칸씩 손으로 옮긴 것: 자동 벡터화는 u64 곱 · f32 지수 · 최대값을 칸마다 따로 풀어 16칸 블록에도 수백 사이클을 썼다.
@@ -1375,6 +1491,49 @@ fn downsample_chroma_residual_body(source: &MacroblockPlane, prediction: &Macrob
             out[y * 16 + x] = ((sum + 2) >> 2) as i16;
         }
     }
+}
+
+/// 동영상 프로필의 색 시험(부호기)의 내리기 + 8x8 정변환 = `forward_dct8_of_residual(내리기(원본, 예측))`. x86_64 AVX2 는 반 해상도 잔차를
+/// 배열에 쓰지 않고 레지스터에서 바로 변환한다(색 시험은 후보마다 평면 둘씩 불린다).
+pub(crate) fn forward_dct8_of_downsampled_chroma_residual(source: &MacroblockPlane, prediction: &MacroblockPlane) -> [i32; 64] {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { dct_avx2::forward8_of_downsampled_residual(source, prediction) };
+    }
+    let mut half = [0i16; 256];
+    downsample_chroma_residual(source, prediction, &mut half);
+    forward_dct8_of_residual(&half, None, 0, 0)
+}
+
+/// 동영상 프로필 색 블록의 복원(부호기): `add_upsampled_chroma_residual(예측, inverse_dct(역양자화, 8))` — 복호기의
+/// `reconstruct_half_resolution_chroma` 와 같은 화소다. `levels` 는 행 우선 8x8 수준값(양자화가 낸 것 — |값| ≤ `LEVEL_MAX`, 끝 뒤 자리는 0 이라
+/// 칸마다 역양자화해도 지그재그 순으로 끝까지 한 것과 같다). x86_64 AVX2 는 계수 · 잔차를 배열에 쓰지 않고 올려 더하기를 i16 칸에서 센다
+/// (`avx2::upsampled_chroma_rows`): 예측이 색 범위(±512) 안이면 clamp(p + d, ±512) = clamp(p + clamp(d, ±1024), ±512) 이고(|d| > 1024 면 두 쪽 다
+/// 같은 끝으로 잘린다) |p + clamp(d)| ≤ 1536 이라 i16 덧셈이 넘치지 않는다. 예측은 늘 색 범위 안이다 — 8탭 보간 · 밝기 보상은 색 범위로
+/// 자르고, 쌍선형 · 정수 복사는 평면 값의 가중 평균 · 그대로이며 평면 값은 복원(자름) · 디블로킹(자름) · RGB → YCbCr(±510)에서만 오고, 화면내
+/// 평평한 예측은 (±4096 + 4) >> 3 이다. 그 밖의 예측에서는 AVX2 길이 본문과 다를 수 있다.
+pub(crate) fn reconstruct_half_resolution_chroma_of_levels(levels: &[i32; 64], step: i32, prediction: &MacroblockPlane, out: &mut MacroblockPlane) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { dct_avx2::reconstruct_half_resolution_chroma_of_levels(levels, step, prediction, out) };
+    }
+    let mut c = [0i32; 256];
+    for (c, &level) in c.iter_mut().zip(levels) {
+        *c = dequantize_level(level, step);
+    }
+    add_upsampled_chroma_residual(prediction, &inverse_dct(&c, 8), out);
+}
+
+/// 동영상 프로필 색 시험의 왜곡: SSD(원본, `reconstruct_half_resolution_chroma_of_levels` 의 복원). 원본 · 예측은 색 범위 안이다(예측은
+/// 그 함수 위 주석, 원본은 RGB → YCbCr). x86_64 AVX2 는 복원을 배열에 쓰지 않고 레지스터에서 바로 잰다.
+pub(crate) fn half_resolution_chroma_distortion(levels: &[i32; 64], step: i32, prediction: &MacroblockPlane, source: &MacroblockPlane) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return unsafe { dct_avx2::half_resolution_chroma_distortion(levels, step, prediction, source) };
+    }
+    let mut restored = [0i16; 256];
+    reconstruct_half_resolution_chroma_of_levels(levels, step, prediction, &mut restored);
+    sum_of_squared_differences(source, &restored)
 }
 
 /// 동영상 프로필의 색 복원: 반 해상도 잔차 d(8x8, 줄 간격 8 — `inverse_dct` 의 앞 64칸)를 최근접(2x2 되풀이)으로 올려 전 해상도 예측에
@@ -2174,6 +2333,83 @@ mod tests {
         let mut out = [0i16; 256];
         add_upsampled_chroma_residual(&prediction, &[0; 256], &mut out);
         assert_eq!(out, prediction);
+    }
+
+    /// 부호기 색 시험의 합친 길(x86_64 AVX2 — 이 기계에 있으면)이 따로 부른 길(내리기 → 정변환, 복호기처럼 역양자화 → 역변환 → 올려 더하기 → SSD)과
+    /// 같은 값을 낸다. 내리기 입력은 i16 전 범위, 복원 쪽 예측 · 원본은 색 범위다(AVX2 올려 더하기의 전제 — `reconstruct_half_resolution_chroma_of_levels`).
+    #[test]
+    fn half_resolution_chroma_merged_paths_match_the_separate_calls() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let any = |r: u32| -> i16 {
+            match r % 9 {
+                0 => i16::MIN,
+                1 => i16::MAX,
+                2 => -512,
+                3 => 512,
+                4 => -1,
+                5 => (r >> 16) as i16,
+                _ => ((r >> 8) % 1025) as i16 - 512,
+            }
+        };
+        let chroma = |r: u32| -> i16 {
+            match r % 5 {
+                0 => -512,
+                1 => 512,
+                _ => ((r >> 8) % 1025) as i16 - 512,
+            }
+        };
+        for round in 0..4000 {
+            let source: [i16; 256] = std::array::from_fn(|_| any(next()));
+            let prediction: [i16; 256] = std::array::from_fn(|_| any(next()));
+            let mut half = [0i16; 256];
+            downsample_chroma_residual(&source, &prediction, &mut half);
+            assert_eq!(forward_dct8_of_downsampled_chroma_residual(&source, &prediction), forward_dct8_of_residual(&half, None, 0, 0), "downsample + forward DCT 8x8, round {round}");
+
+            // 수준값(행 우선): 모두 0 · DC 하나 · 왼쪽 위 작은 모서리(1 ~ 3줄 · 열 — DC 하나 길의 경계) · 아무 데나 · 끝값(±LEVEL_MAX), 간격은
+            // 변환층 간격 표의 범위(32 ..= 7680)와 그 끝
+            let (shape, rows, columns) = (next() % 4, 1 + next() as usize % 3, 1 + next() as usize % 3);
+            let levels: [i32; 64] = std::array::from_fn(|i| {
+                let r = next();
+                let inside = match shape {
+                    0 => false,
+                    1 => i == 0,
+                    2 => i / 8 < rows && i % 8 < columns,
+                    _ => r % 3 == 0,
+                };
+                match (inside, r % 7) {
+                    (false, _) => 0,
+                    (true, 0) => LEVEL_MAX as i32,
+                    (true, 1) => -(LEVEL_MAX as i32),
+                    _ => (r >> 12) as i32 % 61 - 30,
+                }
+            });
+            let step = match next() % 4 {
+                0 => 32,
+                1 => 7680,
+                _ => 32 + (next() % 7649) as i32,
+            };
+            let prediction: [i16; 256] = std::array::from_fn(|_| chroma(next()));
+            let source: [i16; 256] = std::array::from_fn(|_| chroma(next()));
+            // 복호기처럼 지그재그 순으로 끝까지 역양자화한 계수
+            let zigzag = &crate::transform_coefficients::ZIGZAG8;
+            let end = (0..64).rev().find(|&k| levels[zigzag[k]] != 0).map_or(0, |k| k + 1);
+            let mut coefficients = [0i32; 256];
+            for &at in &zigzag[..end] {
+                coefficients[at] = dequantize_level(levels[at], step);
+            }
+            let mut restored = [0i16; 256];
+            add_upsampled_chroma_residual(&prediction, &inverse_dct(&coefficients, 8), &mut restored);
+            assert_eq!(half_resolution_chroma_distortion(&levels, step, &prediction, &source), sum_of_squared_differences_body(&source, &restored), "dequantize + inverse DCT 8x8 + add upsampled + SSD, round {round}");
+            let mut merged = [0i16; 256];
+            reconstruct_half_resolution_chroma_of_levels(&levels, step, &prediction, &mut merged);
+            assert_eq!(merged, restored, "reconstruction of levels, round {round}");
+        }
     }
 
     fn matrix_forward<const N: usize>(x: &[i32], c: &Square<N>) -> [i32; 256] {
