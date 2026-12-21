@@ -66,8 +66,19 @@ const STREAM_HEADER_FIXED_BYTES: usize = 8;
 pub enum ScreenCodecProfile {
     /// 글자 우선 — gsc1 의 머리 · 비트열 그대로.
     Screen,
-    /// 동영상 프로필(머리 `GSC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_DRAFT_NAME`). 개발 중이다 — 지금은 장 문법 · 복원이 `Screen` 과 같다.
+    /// 동영상 프로필(머리 `GSC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_DRAFT_NAME`). 개발 중이다 — 변환층의 색이 4:2:0 이다
+    /// (`transform_layer` 머리 주석). 무손실층 · 구조층은 `Screen` 과 같다.
     Video,
+}
+
+impl ScreenCodecProfile {
+    /// 변환층 색 블록의 한 변: 화면 프로필은 4:4:4(16x16), 동영상 프로필은 4:2:0(8x8). 색 표본은 층마다 고정이다 — MB · 블록마다 고르지 않는다.
+    pub(crate) fn chroma_block(self) -> usize {
+        match self {
+            ScreenCodecProfile::Screen => 16,
+            ScreenCodecProfile::Video => transform_kernels::SUBSAMPLED_BLOCK,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

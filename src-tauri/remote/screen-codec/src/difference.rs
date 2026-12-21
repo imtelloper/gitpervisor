@@ -18,7 +18,8 @@
 //!
 //! ## 비트열 명세(gsc1)
 //! 스트림 머리(`lib.rs`): `GSC1` · 표시 폭 u16 LE · 높이 u16 LE(1 ~ 8192) · 세로 기둥 수 u8(1 ~ 4) · 코덱 인자(지금은 0바이트 — 남으면 열기 거절).
-//! 개발 중인 동영상 프로필은 머리가 `GSC2` 이고 기둥 수 뒤에 프로필 바이트 1 이 붙는다 — 장 문법은 아직 아래 그대로다.
+//! 개발 중인 동영상 프로필은 머리가 `GSC2` 이고 기둥 수 뒤에 프로필 바이트 1 이 붙는다 — 장 문법은 아래 그대로이고 변환층 안만 다르다(4:2:0 색,
+//! `transform_layer` 머리 주석).
 //! 안쪽 그림은 두 변을 8의 배수(최소 16)로 채운 크기다. 정수는 모두 LE, varint 는 7비트씩 아래부터(최대 5바이트).
 //! 채운 그림은 세로 기둥으로 나뉘고 기둥마다 아래 장이 따로 돈다 — 기둥 경계와 기둥 장을 잇는 모양은 `screen_columns` 머리 주석. 기둥이
 //! 하나면 장은 아래 그대로다. 이 아래의 "캔버스 · 장" 은 기둥 하나의 것이다.
@@ -626,7 +627,7 @@ impl DifferenceEncoder {
                 }
             };
             let history = core.reconstruction.references();
-            let (decided_transform, decided_exact) = core.transform.decide_frame(target, candidates, reset, quality, threads, &bundle_quote, transform, history);
+            let (decided_transform, decided_exact) = core.transform.decide_frame(target, candidates, reset, quality, threads, &bundle_quote, transform, history, changed);
             estimated_transform = decided_transform;
             estimated_exact = Some(decided_exact + converted_exact.div_ceil(256));
         }
@@ -1231,6 +1232,70 @@ mod tests {
         assert!(streams[0] == streams[1], "1 and 8 threads");
     }
 
+    /// 무늬 바탕의 밝기가 장마다 줄어든다 — 밝기 보상(a · p + b)이 맞는 장면.
+    fn fading_picture(width: usize, height: usize, frame: usize) -> Vec<u32> {
+        let scale = 100 - 9 * frame as u32;
+        panning_picture(width, height, 0, 0).iter().map(|&p| [16, 8, 0].iter().fold(0, |out, &shift| out | (((p >> shift) & 255) * scale / 100) << shift)).collect()
+    }
+
+    /// 두 무늬가 번갈아 나오고 같은 무늬는 나올 때마다 (4, 2) 화소 흐른다. 왼쪽 반은 그대로라 구조층이 두 장 전 화면(나이 1)에서 옮겨 복사하고,
+    /// 오른쪽 반은 장마다 잡음이 얹혀 복사가 안 된다 — 변환층이 앞 장 참조(번호 1)로 예측해야 싼 곳이다.
+    fn alternating_noisy_picture(width: usize, height: usize, frame: usize) -> Vec<u32> {
+        let (base, step) = ((frame % 2) as i32 * 40_000, (frame / 2) as i32);
+        let mut out = panning_picture(width, height, base + 16 * step, base + 8 * step);
+        for y in 0..height {
+            for x in width / 2..width {
+                let n = ((x as u32).wrapping_mul(374761393) ^ (y as u32).wrapping_mul(668265263) ^ (frame as u32).wrapping_mul(2246822519)).wrapping_mul(3266489917) >> 29;
+                out[y * width + x] = out[y * width + x].wrapping_add(n * 0x01_01_01) & 0x00ff_ffff;
+            }
+        }
+        out
+    }
+
+    /// 동영상 프로필(변환층 색 4:2:0): 화면내 · 칸 벡터 넷 · 밝기 보상 · 앞 장 참조가 실제로 나오는 장면들이 인코더가 쥔 캔버스 그대로 풀리고(복원 해시도
+    /// 맞는다), 스레드 수(1 · 3 · 8 · 16)와 무관하게 같은 바이트다. 초기화 장 · 무손실 장 뒤의 변환 장, MB 격자가 16 의 배수가 아닌 크기도 지난다.
+    #[test]
+    fn video_profile_streams_use_every_transform_tool_and_decode_to_the_encoder_canvas() {
+        type Scene = fn(usize, usize, usize) -> Vec<u32>;
+        let scenes: [(&str, usize, usize, Scene, &[u8], Option<usize>); 4] = [
+            ("video", 200, 120, |w, h, i| video_like_picture(w, h, i as u32, 24), &[0, 24, 40, 40, 0, 24, 24], Some(4)),
+            ("dragged window", 320, 192, |w, h, i| dragged_window_picture(w, h, i as i32), &[32; 6], None),
+            ("fade", 320, 192, fading_picture, &[32; 6], None),
+            ("alternating", 256, 144, alternating_noisy_picture, &[0, 30, 30, 30, 30, 30, 30, 30], None),
+        ];
+        // 화면내 · 칸 벡터 넷 · 밝기 보상 · 앞 장 참조를 고른 MB 수(스레드 하나에서)
+        let mut tools = [0usize; 4];
+        for (name, width, height, picture, qualities, reset_at) in scenes {
+            let mut streams = Vec::new();
+            for threads in [1, 3, 8, 16] {
+                let mut encoder = DifferenceEncoder::with_threads(width, height, EncoderThreads::new(threads), ScreenCodecProfile::Video);
+                let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Video).unwrap();
+                let mut stream = Vec::new();
+                for (i, &q) in qualities.iter().enumerate() {
+                    encoder.set_quality(q);
+                    if reset_at == Some(i) {
+                        encoder.request_reset();
+                    }
+                    let mut out = Vec::new();
+                    encoder.encode(&picture(width, height, i), &mut out);
+                    decoder.decode(&out).unwrap_or_else(|e| panic!("{name} {threads} threads frame {i}: {e}"));
+                    assert!(decoder.canvas() == encoder.canvas(), "{name} {threads} threads frame {i}");
+                    if threads == 1 && q > 0 {
+                        for (intra, weighted, four_vectors, reference) in encoder.core.transform.decided_tools() {
+                            for (count, used) in tools.iter_mut().zip([intra, four_vectors, weighted, reference > 0]) {
+                                *count += used as usize;
+                            }
+                        }
+                    }
+                    stream.push(out);
+                }
+                streams.push(stream);
+            }
+            assert!(streams[1..].iter().all(|s| *s == streams[0]), "{name}: the thread count changed the bitstream");
+        }
+        assert!(tools.iter().all(|&n| n > 0), "intra, four vectors, weighted prediction, older reference: {tools:?}");
+    }
+
     #[test]
     fn the_bitstream_is_the_same_for_one_two_and_eight_threads() {
         let qualities = [22, 22, 0, 34, 22];
@@ -1273,6 +1338,18 @@ mod tests {
     #[test]
     #[ignore]
     fn train_transform_initial_probabilities() {
+        train_transform_initial_probabilities_for(ScreenCodecProfile::Screen);
+    }
+
+    /// 동영상 프로필(4:2:0)의 표(`transform_initial_probabilities_video.bin`) — 같은 방법으로 그 프로필의 부호기가 센다. 개발용 장면만 넣는다
+    /// (처음 보는 장면은 학습에 쓰지 않는다).
+    #[test]
+    #[ignore]
+    fn train_video_transform_initial_probabilities() {
+        train_transform_initial_probabilities_for(ScreenCodecProfile::Video);
+    }
+
+    fn train_transform_initial_probabilities_for(profile: ScreenCodecProfile) {
         let (width, height) = (1920, 1080);
         let scenes = std::env::var("GSC_TRAINING_SCENES").expect("GSC_TRAINING_SCENES");
         let out = std::env::var("GSC_TRAINING_OUT").expect("GSC_TRAINING_OUT");
@@ -1282,7 +1359,7 @@ mod tests {
             std::io::Read::read_exact(&mut std::fs::File::open(path).expect(path), &mut bgr).expect(path);
             let picture: Vec<u32> = bgr.chunks_exact(3).map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0])).collect();
             for quality in [24, 32, 40, 48] {
-                let mut encoder = DifferenceEncoder::new(width, height, 8);
+                let mut encoder = DifferenceEncoder::with_threads(width, height, EncoderThreads::new(8), profile);
                 encoder.set_quality(quality);
                 encoder.encode(&picture, &mut Vec::new());
                 let counts = crate::transform_search::count_initial_transform_events(&mut encoder.core.transform, &encoder.transform);

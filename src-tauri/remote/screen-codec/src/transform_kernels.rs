@@ -1181,25 +1181,45 @@ mod interpolation_simd128 {
 }
 
 /// 참조 평면: 둘레에 `PLANE_MARGIN` 화소 여백(가장자리 복제)을 둔 i16 평면. 화면 밖을 가리키는 벡터도 여백 안이면 그대로 읽는다.
+/// `macroblock` = MB 하나가 이 평면에서 차지하는 한 변(밝기 · 4:4:4 색은 16, 4:2:0 색은 8).
 #[derive(Clone)]
 pub(crate) struct Plane {
     pub(crate) width: i32,
     pub(crate) height: i32,
     pub(crate) stride: usize,
+    pub(crate) macroblock: i32,
     pub(crate) data: Vec<i16>,
 }
 
+/// 여백은 평면 종류와 무관하게 상수 하나다. 4:2:0 색 평면은 밝기 벡터 검사(`vector_in_range`: MB 가 채운 화면 ± 32 안)를 지난 어떤 벡터로도
+/// 색 화면 −16 ..= 색 폭 + 16 만 읽는다(밝기 왼쪽 끝 −32 의 반, 오른쪽은 밝기 끝 + 16 의 반 + 8칸 + 쌍선형 한 칸) — 17 이면 되지만 여백을
+/// 평면마다 두면 화면 프로필의 평면 주소 셈에 필드 읽기가 들어가 WASM 디코드가 1.5% 느려졌다(1080p 동영상, 장 단위 번갈아 세 번).
 pub(crate) const PLANE_MARGIN: i32 = 40;
 
 impl Plane {
     pub(crate) fn new(width: i32, height: i32) -> Result<Plane, String> {
+        Self::with_layout(width, height, 16)
+    }
+
+    /// 4:2:0 색 평면(밝기 평면의 가로 · 세로 반).
+    pub(crate) fn new_subsampled(width: i32, height: i32) -> Result<Plane, String> {
+        Self::with_layout(width, height, 8)
+    }
+
+    fn with_layout(width: i32, height: i32, macroblock: i32) -> Result<Plane, String> {
         let stride = (width + 2 * PLANE_MARGIN) as usize;
-        Ok(Plane { width, height, stride, data: crate::try_filled_vec(stride * (height + 2 * PLANE_MARGIN) as usize, 0, "transform plane")? })
+        Ok(Plane { width, height, stride, macroblock, data: crate::try_filled_vec(stride * (height + 2 * PLANE_MARGIN) as usize, 0, "transform plane")? })
     }
 
     #[inline]
     pub(crate) fn index(&self, x: i32, y: i32) -> usize {
         (y + PLANE_MARGIN) as usize * self.stride + (x + PLANE_MARGIN) as usize
+    }
+
+    /// 여백을 뺀 평면을 MB 줄마다 하나씩 빌려 준다 — 줄마다 다른 스레드가 쓴다. 조각 하나 = 이 평면의 MB 한 변만큼의 줄(여백 열 포함).
+    pub(crate) fn macroblock_rows(&mut self, mbs_high: usize) -> Vec<&mut [i16]> {
+        let (start, rows) = (PLANE_MARGIN as usize * self.stride, self.macroblock as usize * self.stride);
+        self.data[start..].chunks_mut(rows).take(mbs_high).collect()
     }
 
     /// (x, y) 에서 오른쪽으로 N 화소. 범위는 호출자가 벡터 한계로 묶었다 — 넘으면 패닉이지 잘못된 값이 아니다.
@@ -1212,32 +1232,32 @@ impl Plane {
     /// `extend_edges` 를 MB(16x16) 하나의 몫만: 그 MB 가 가장자리에 닿은 쪽의 여백(모서리 포함)을 다시 채운다. 여백은 가장자리 화소만으로
     /// 정해지므로, 바뀐 MB 마다 이것을 부르면 평면 전체를 다시 채운 것과 같다 — 글자 몇 자 바뀐 장에 평면 여섯 장의 여백을 다 쓰지 않는다.
     pub(crate) fn extend_edges_of_macroblock(&mut self, mbx: i32, mby: i32) {
-        let (w, h, margin) = (self.width, self.height, PLANE_MARGIN as usize);
-        let (x0, y0, x1, y1) = (mbx * 16, mby * 16, mbx * 16 + 16, mby * 16 + 16);
+        let (w, h, margin, size) = (self.width, self.height, PLANE_MARGIN, self.macroblock);
+        let (x0, y0, x1, y1) = (mbx * size, mby * size, mbx * size + size, mby * size + size);
         for y in y0..y1 {
             if x0 == 0 {
-                let (left, a) = (self.data[self.index(0, y)], self.index(-PLANE_MARGIN, y));
-                self.data[a..a + margin].fill(left);
+                let (left, a) = (self.data[self.index(0, y)], self.index(-margin, y));
+                self.data[a..a + margin as usize].fill(left);
             }
             if x1 == w {
                 let (right, b) = (self.data[self.index(w - 1, y)], self.index(w, y));
-                self.data[b..b + margin].fill(right);
+                self.data[b..b + margin as usize].fill(right);
             }
         }
         // 위 · 아래 여백은 왼쪽 · 오른쪽 여백까지 포함한 열을 옮긴다(모서리)
-        let column_start = if x0 == 0 { -PLANE_MARGIN } else { x0 };
-        let column_end = if x1 == w { w + PLANE_MARGIN } else { x1 };
+        let column_start = if x0 == 0 { -margin } else { x0 };
+        let column_end = if x1 == w { w + margin } else { x1 };
         let columns = (column_end - column_start) as usize;
         if y0 == 0 {
             let from = self.index(column_start, 0);
-            for y in -PLANE_MARGIN..0 {
+            for y in -margin..0 {
                 let to = self.index(column_start, y);
                 self.data.copy_within(from..from + columns, to);
             }
         }
         if y1 == h {
             let from = self.index(column_start, h - 1);
-            for y in h..h + PLANE_MARGIN {
+            for y in h..h + margin {
                 let to = self.index(column_start, y);
                 self.data.copy_within(from..from + columns, to);
             }
@@ -1246,22 +1266,22 @@ impl Plane {
 
     #[cfg(test)]
     fn extend_edges(&mut self) {
-        let (w, h) = (self.width, self.height);
+        let (w, h, margin) = (self.width, self.height, PLANE_MARGIN);
         for y in 0..h {
             let left = self.data[self.index(0, y)];
             let right = self.data[self.index(w - 1, y)];
-            let a = self.index(-PLANE_MARGIN, y);
-            self.data[a..a + PLANE_MARGIN as usize].fill(left);
+            let a = self.index(-margin, y);
+            self.data[a..a + margin as usize].fill(left);
             let b = self.index(w, y);
-            self.data[b..b + PLANE_MARGIN as usize].fill(right);
+            self.data[b..b + margin as usize].fill(right);
         }
         let stride = self.stride;
-        for y in -PLANE_MARGIN..0 {
-            let (from, to) = (self.index(-PLANE_MARGIN, 0), self.index(-PLANE_MARGIN, y));
+        for y in -margin..0 {
+            let (from, to) = (self.index(-margin, 0), self.index(-margin, y));
             self.data.copy_within(from..from + stride, to);
         }
-        for y in h..h + PLANE_MARGIN {
-            let (from, to) = (self.index(-PLANE_MARGIN, h - 1), self.index(-PLANE_MARGIN, y));
+        for y in h..h + margin {
+            let (from, to) = (self.index(-margin, h - 1), self.index(-margin, y));
             self.data.copy_within(from..from + stride, to);
         }
     }
@@ -1547,6 +1567,78 @@ fn bilinear_sum_of_absolute_differences_body(p: &Plane, x0: i32, y0: i32, mv: [i
         let v = bilinear_row(p.row::<17>(ix, y), p.row::<17>(ix, y + 1), w);
         for (a, b) in v.iter().zip(s) {
             sum += (*a as i32 - *b as i32).unsigned_abs();
+        }
+    }
+    sum
+}
+
+/// 4:2:0 색 블록(8x8)은 MB 평면 배열(16x16, 행 우선)의 왼쪽 위 칸(0 ..8 줄 · 0 ..8 열)에 든다 — 밝기 8x8 블록과 같은 자리라
+/// 역DCT · 복원 · DC 셈을 그대로 쓴다. 나머지 칸은 읽지 않는다.
+pub(crate) const SUBSAMPLED_BLOCK: usize = 8;
+
+/// 4:2:0 색의 쌍선형 1/4 화소 예측 8x8(색 평면 좌표 · 색 격자의 1/4 화소 벡터 `mv`): H.263(1996)의 색 쌍선형을 1/4 격자로 — 가중치는
+/// (4 − fx) · (4 − fy) 꼴(합 16), (Σ + 8) >> 4. 값이 −512 ..= 512 라 합은 ±8192 다. 벡터가 둘 다 정수면 그 자리를 그대로 옮긴다.
+/// 범위는 호출자가 밝기 벡터 검사로 묶었다(`PLANE_MARGIN` 의 주석).
+pub(crate) fn interpolate_bilinear8(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
+    interpolate_bilinear8_body(p, x0, y0, mv, out)
+}
+
+#[inline(always)]
+fn interpolate_bilinear8_body(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
+    let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
+    if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
+        for (y, o) in out.chunks_exact_mut(16).take(8).enumerate() {
+            o[..8].copy_from_slice(p.row::<8>(ix, iy + y as i32));
+        }
+        return;
+    }
+    let w = bilinear_weights(mv).map(i32::from);
+    for (y, o) in out.chunks_exact_mut(16).take(8).enumerate() {
+        let (a, b) = (p.row::<9>(ix, iy + y as i32), p.row::<9>(ix, iy + y as i32 + 1));
+        for x in 0..8 {
+            o[x] = ((w[0] * a[x] as i32 + w[1] * a[x + 1] as i32 + w[2] * b[x] as i32 + w[3] * b[x + 1] as i32 + 8) >> 4) as i16;
+        }
+    }
+}
+
+/// 내리기(규범): MB 의 16x16 색을 2x2 칸마다 (c00 + c01 + c10 + c11 + 2) >> 2 로 8x8 에 — 같은 배열 안에서(왼쪽 위 칸에 쓴다).
+/// 표본 자리는 2x2 의 가운데(MPEG-1(1993)의 4:2:0). `>>` 는 산술 시프트라 음수 색도 같은 식이다. MB 밖을 읽지 않는다.
+pub(crate) fn subsample_chroma(plane: &mut MacroblockPlane) {
+    subsample_chroma_body(plane)
+}
+
+#[inline(always)]
+fn subsample_chroma_body(plane: &mut MacroblockPlane) {
+    // 쓰는 자리 y · 16 + x 는 읽는 자리 2y · 16 + 2x 보다 앞이라 같은 배열 안에서 차례로 해도 된다
+    for y in 0..8 {
+        for x in 0..8 {
+            let (a, b) = (&plane[2 * y * 16 + 2 * x..], &plane[(2 * y + 1) * 16 + 2 * x..]);
+            plane[y * 16 + x] = ((a[0] as i32 + a[1] as i32 + b[0] as i32 + b[1] as i32 + 2) >> 2) as i16;
+        }
+    }
+}
+
+/// 올리기(규범): MB 안의 색 8x8(왼쪽 위 칸) → 16x16 을 최근접(2x2 되풀이)으로. MB 밖을 읽지 않는다. MB 안 쌍선형(가운데 표본 자리의
+/// 9 · 3 · 3 · 1 / 16)과 견주면 2x2 평균 내리기 뒤에 한 번 더 흐려져 RGB BD 가 전체 화면 동영상 +10.8%, ui_anim +70% 였다(개발용 장면, 2026-12-21).
+pub(crate) fn upsample_chroma(half: &MacroblockPlane, out: &mut MacroblockPlane) {
+    upsample_chroma_body(half, out)
+}
+
+#[inline(always)]
+fn upsample_chroma_body(half: &MacroblockPlane, out: &mut MacroblockPlane) {
+    for y in 0..16 {
+        for x in 0..16 {
+            out[y * 16 + x] = half[(y >> 1) * 16 + (x >> 1)];
+        }
+    }
+}
+
+/// 왼쪽 위 8x8 칸끼리의 SAD(4:2:0 색 블록 — 부호기의 조기 skip).
+pub(crate) fn sum_of_absolute_differences8(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
+    let mut sum = 0u32;
+    for y in 0..8 {
+        for (x, z) in a[y * 16..y * 16 + 8].iter().zip(&b[y * 16..y * 16 + 8]) {
+            sum += (*x as i32 - *z as i32).unsigned_abs();
         }
     }
     sum
@@ -2086,6 +2178,66 @@ mod tests {
             partial.extend_edges_of_macroblock(mbx, mby);
             whole.extend_edges();
             assert!(partial.data == whole.data, "round {round}: macroblock ({mbx},{mby})");
+        }
+    }
+
+    /// 4:2:0 커널(내리기 · 올리기 · 색 쌍선형)을 식 그대로 센 값과 견준다 — 범위 끝(±512) · 음수 반올림(산술 시프트 = 내림)을 자주 섞는다.
+    /// 쌍선형 8x8 은 같은 식의 16x16 쌍선형(`interpolate_bilinear`, AVX2 길 포함)의 왼쪽 위 칸과도 같아야 한다.
+    #[test]
+    fn subsampled_chroma_kernels_match_their_formulas_at_the_range_ends() {
+        let mut seed = 0x1357_9BDFu32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let sample = move |r: u32| -> i16 {
+            match r % 6 {
+                0 => -512,
+                1 => 512,
+                2 => -1,
+                _ => ((r >> 8) % 1025) as i16 - 512,
+            }
+        };
+        for _ in 0..2000 {
+            let full: [i16; 256] = std::array::from_fn(|_| sample(next()));
+            let mut half = full;
+            subsample_chroma(&mut half);
+            for y in 0..8 {
+                for x in 0..8 {
+                    let sum: i32 = [(0, 0), (0, 1), (1, 0), (1, 1)].iter().map(|&(dy, dx)| full[(2 * y + dy) * 16 + 2 * x + dx] as i32).sum();
+                    assert_eq!(half[y * 16 + x] as i32, (sum + 2).div_euclid(4), "subsample ({x},{y})");
+                }
+            }
+            let mut up = [0i16; 256];
+            upsample_chroma(&half, &mut up);
+            for (i, &v) in up.iter().enumerate() {
+                assert_eq!(v, half[((i / 16) >> 1) * 16 + ((i % 16) >> 1)], "upsample is the nearest 2x2 repeat at ({},{})", i % 16, i / 16);
+            }
+            let (low, high) = half.chunks_exact(16).take(8).flat_map(|r| &r[..8]).fold((i16::MAX, i16::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+            assert!(up.iter().all(|&v| (low..=high).contains(&v)), "upsampled values stay inside the block's range");
+        }
+        // 한 값 블록은 올려도 그 값이다
+        for value in [-512i16, -1, 0, 7, 512] {
+            let mut up = [0i16; 256];
+            upsample_chroma(&[value; 256], &mut up);
+            assert!(up.iter().all(|&v| v == value), "{value}");
+        }
+        let mut p = Plane::new_subsampled(64, 48).unwrap();
+        for v in p.data.iter_mut() {
+            *v = sample(next());
+        }
+        for round in 0..2000 {
+            let r = next();
+            let mv = [(r % 41) as i32 - 20, ((r >> 8) % 41) as i32 - 20];
+            let (x0, y0) = ((round % 7) * 8, (round / 7 % 5) * 8);
+            let (mut eight, mut sixteen) = ([0i16; 256], [0i16; 256]);
+            interpolate_bilinear8(&p, x0, y0, mv, &mut eight);
+            interpolate_bilinear(&p, x0, y0, mv, &mut sixteen);
+            for y in 0..8 {
+                assert_eq!(eight[y * 16..y * 16 + 8], sixteen[y * 16..y * 16 + 8], "mv {mv:?} row {y}");
+            }
         }
     }
 

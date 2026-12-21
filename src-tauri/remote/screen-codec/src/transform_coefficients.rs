@@ -45,7 +45,7 @@ pub(crate) const ESTIMATED_BLOCK_BITS: [[f32; 5]; 6] = [
     [1.87, 3.35, 2.16, 1.58, 0.24],
 ];
 
-/// 자리 문맥 칸의 종류(0 밝기 8x8 · 1 밝기 4x4 · 2 밝기 16x16 · 3 색 16x16)마다 시작 — 칸 = 8x8 지그재그 자리(4x4 는 제 자리 16, 16x16 은
+/// 자리 문맥 칸의 종류(0 밝기 8x8 · 1 밝기 4x4 · 2 밝기 16x16 · 3 색 — 화면 프로필은 16x16, 동영상 프로필은 4:2:0 의 8x8)마다 시작 — 칸 = 8x8 지그재그 자리(4x4 는 제 자리 16, 16x16 은
 /// 같은 주파수의 8x8 자리). 화면내 여부는 가르지 않는다. 블록 자체의 자리(16x16 은 256칸) x 화면내로 가른 표는 85KB 라 모델을 값으로
 /// 옮기지 못하고 L1 캐시를 넘어 복호가 느려졌다 — 그보다 조금 덜 줄지만 표를 15KB 로 둔다.
 const POSITION_CONTEXT_START: [usize; 4] = [0, 64, 64 + 16, 64 + 16 + 64];
@@ -177,6 +177,9 @@ const RICE_TAIL_BASE: u32 = 3;
 
 /// 초기화 장의 적응 확률 시작값(`initial_probability_table` 형식). 적응 비트의 차례는 `TransformModel::tables_mut`.
 static TRANSFORM_INITIAL_PROBABILITIES: &[u8] = include_bytes!("transform_initial_probabilities.bin");
+/// 동영상 프로필(4:2:0)의 표 — 같은 차례 · 같은 비트 수를 그 프로필의 부호기로 개발용 장면 첫 장에서 센 것
+/// (`train_video_transform_initial_probabilities`). 동영상 프로필의 문법이 바뀌는 동안은 얼릴 때 다시 만든다.
+static TRANSFORM_INITIAL_PROBABILITIES_VIDEO: &[u8] = include_bytes!("transform_initial_probabilities_video.bin");
 
 /// 변환층 문법의 적응 상태. 장이 넘어가도 이어진다(가로 띠는 모두 장 시작 상태에서 출발한다).
 #[derive(Clone, Copy)]
@@ -223,10 +226,10 @@ pub(crate) struct TransformModel {
 }
 
 impl TransformModel {
-    /// 초기화 장의 시작값: 코드에 박은 고정 초기 표.
-    pub(crate) fn new() -> TransformModel {
+    /// 초기화 장의 시작값: 코드에 박은 고정 초기 표(프로필마다 하나).
+    pub(crate) fn new(profile: crate::ScreenCodecProfile) -> TransformModel {
         let mut model = TransformModel::untrained();
-        crate::initial_probability_table::load_initial_probabilities(TRANSFORM_INITIAL_PROBABILITIES, &mut model.tables_mut());
+        crate::initial_probability_table::load_initial_probabilities(initial_probabilities(profile), &mut model.tables_mut());
         model
     }
 
@@ -285,6 +288,13 @@ impl TransformModel {
             &mut self.magnitude_above_two,
             self.reference_index.as_flattened_mut(),
         ]
+    }
+}
+
+fn initial_probabilities(profile: crate::ScreenCodecProfile) -> &'static [u8] {
+    match profile {
+        crate::ScreenCodecProfile::Screen => TRANSFORM_INITIAL_PROBABILITIES,
+        crate::ScreenCodecProfile::Video => TRANSFORM_INITIAL_PROBABILITIES_VIDEO,
     }
 }
 
@@ -353,7 +363,7 @@ fn code_magnitude_and_sign<C: BinaryCoder>(coder: &mut C, m: &mut TransformModel
 
 /// 계수 블록 하나(지그재그 순 수준값 `levels`). 반환 = (0 아닌 계수 수, 마지막 0 아닌 계수 자리 + 1).
 /// 부호기는 `levels` 를 읽기만 하고, 복호기는 0 으로 비워 둔 `levels` 에 읽은 계수만 적는다.
-/// kind: 0 밝기 8x8, 1 밝기 4x4, 2 밝기 16x16, 3 색 16x16. component: 0 밝기, 1 색. neighbours: 왼쪽 · 위 블록의 같은 주파수 크기(min 2) 합. coded_neighbours: 왼쪽이 부호화됐나 + 2 · 위가 부호화됐나.
+/// kind: 0 밝기 8x8, 1 밝기 4x4, 2 밝기 16x16, 3 색(16x16 또는 4:2:0 의 8x8). component: 0 밝기, 1 색. neighbours: 왼쪽 · 위 블록의 같은 주파수 크기(min 2) 합. coded_neighbours: 왼쪽이 부호화됐나 + 2 · 위가 부호화됐나.
 /// to_zigzag8: 이 블록의 지그재그 위치 → 8x8 지그재그 위치.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn code_coefficient_block<C: BinaryCoder>(
@@ -527,11 +537,13 @@ mod tests {
         assert!(size <= 20 * 1024, "{size}");
     }
 
-    /// 표가 모자라면 남은 비트는 반반으로, 넘치면 남는 바이트는 말없이 버려진다 — 둘 다 압축만 조용히 나빠진다.
+    /// 표가 모자라면 남은 비트는 반반으로, 넘치면 남는 바이트는 말없이 버려진다 — 둘 다 압축만 조용히 나빠진다. 두 프로필의 표가 같은 비트를 덮는다.
     #[test]
     fn initial_probability_table_covers_exactly_the_adaptive_bits() {
         let bits: usize = TransformModel::untrained().tables_mut().iter().map(|table| table.len()).sum();
-        assert_eq!(crate::initial_probability_table::training::table_bit_count(TRANSFORM_INITIAL_PROBABILITIES), bits);
+        for profile in [crate::ScreenCodecProfile::Screen, crate::ScreenCodecProfile::Video] {
+            assert_eq!(crate::initial_probability_table::training::table_bit_count(initial_probabilities(profile)), bits, "{profile:?}");
+        }
     }
 
     /// 배율 0..=128 과 오프셋 ±1020(단위의 배수)의 쌍 전부 — 배율 부호, 배율 − 64 가 0 · 양 · 음일 때의 오프셋 부호, 끝값을 다 지난다.
@@ -539,7 +551,7 @@ mod tests {
     fn every_weight_scale_and_offset_pair_round_trips() {
         let pairs: Vec<(i32, i32)> = (0..=128).flat_map(|scale| (-1020..=1020).step_by(WEIGHT_OFFSET_UNIT as usize).map(move |offset| (scale, offset))).collect();
         let mut encoder = RangeEncoder::new(Vec::new());
-        let mut model = TransformModel::new();
+        let mut model = TransformModel::new(crate::ScreenCodecProfile::Screen);
         let mut corrupt = false;
         for &(scale, offset) in &pairs {
             let (mut s, mut o) = (scale, offset);
@@ -549,7 +561,7 @@ mod tests {
         assert!(!corrupt);
         let bytes = encoder.finish();
         let mut decoder = RangeDecoder::new(&bytes);
-        let mut model = TransformModel::new();
+        let mut model = TransformModel::new(crate::ScreenCodecProfile::Screen);
         for &(scale, offset) in &pairs {
             let (mut s, mut o) = (0, 0);
             code_weight_values(&mut decoder, &mut model, &mut s, &mut o, &mut corrupt);
@@ -564,7 +576,7 @@ mod tests {
         let blocks = random_blocks(&mut seed, 600);
         let neighbours = [1u8; 64];
         let mut encoder = RangeEncoder::new(Vec::new());
-        let mut model = TransformModel::new();
+        let mut model = TransformModel::new(crate::ScreenCodecProfile::Screen);
         let mut corrupt = false;
         let mut written = Vec::new();
         for (b, (_, levels)) in blocks.iter().enumerate() {
@@ -574,7 +586,7 @@ mod tests {
         assert!(!corrupt);
         let bytes = encoder.finish();
         let mut decoder = RangeDecoder::new(&bytes);
-        let mut model = TransformModel::new();
+        let mut model = TransformModel::new(crate::ScreenCodecProfile::Screen);
         for (b, (n, levels)) in blocks.iter().enumerate() {
             let mut read = vec![0i32; *n];
             let result = code_coefficient_block(&mut decoder, &mut model, b % 4, b % 2, b % 2, &mut read, &neighbours, b % 3, block_shape(b % 4).1, &mut corrupt);
@@ -586,7 +598,7 @@ mod tests {
         for trial in 0..300 {
             let garbage: Vec<u8> = (0..64 + trial).map(|i| ((i as u32).wrapping_mul(2654435761) ^ (trial as u32 * 40503)) as u8).collect();
             let mut decoder = RangeDecoder::new(&garbage);
-            let mut model = TransformModel::new();
+            let mut model = TransformModel::new(crate::ScreenCodecProfile::Screen);
             let mut corrupt = false;
             for b in 0..40 {
                 let (n, to_zigzag8) = block_shape(b % 4);

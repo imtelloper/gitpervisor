@@ -14,6 +14,13 @@
 //! 벡터 · [목록에서?] · 목록 번호 · [잔차 있음?] 의 비트는 장 시작 확률로 센다(`InterMacroblockPricing`).
 //! 후보마다 밝기 비용을 먼저 재고, 색 비용은 0 이상이라 "밝기 비용 ≥ 지금 최선"인 후보는 색을 재지 않고 버린다(비용 하한).
 //! 부동소수는 결정에만 쓴다 — 복원은 `transform_layer` 의 정수 경로뿐이다.
+//!
+//! 4:2:0(동영상 프로필): 색 왜곡은 "디코더가 올린 뒤의 4:4:4 화소 대 원본" 그대로 센다 — 후보(skip · 인터 · 화면내)마다 반 해상도 복원을
+//! MB 안에서 올려(`upsample_chroma`) 내리기 전 원본 색과 견준다(`OriginalChroma`). 반 해상도 안의 오차만 세면 내리며 잃은 높은 대역을 못 봐
+//! 글자 · 색 경계 MB 에서 변환이 무손실 묶음을 잘못 이긴다. 이 장에 바뀐(= 캔버스에 쓰일) 8x8 칸에서만 센다 — 바뀌지 않은 칸은 캔버스가
+//! 그대로라 디코더 화면에 그 오차가 없다. 다 세면 창 테두리처럼 MB 의 바뀌지 않은 쪽에 날카로운 색 경계가 있는 MB 가 잘못 무손실로 가서
+//! 영상 조각을 무손실로 보냈다(실측 video_window 눈금 40 무손실 블록 0.13% 가 장 바이트의 45%). 근사식(4 · 반 해상도 SSD + MB 마다 한 번 센
+//! 내림 손실)과 견주면 BD 가 개발용 장면 대부분에서 ±0.2% 안이지만 ui_anim 에서 BD-Y −2.6 · BD-RGB −1.1% 라 정확한 값을 둔다.
 
 use crate::binary_range_coder::{bit_cost_in_256ths, AdaptiveBit, BinaryCoder, RangeEncoder};
 use crate::encoder_threads::EncoderThreads;
@@ -390,6 +397,40 @@ struct MacroblockWorkspace {
     sharp_levels: [[i32; 256]; 2],
     intra: IntraTrial,
     history: MacroblockPixels,
+    /// 4:2:0 이면 이 MB 의 내리기 전 색(`decide_macroblock` 이 채운다)
+    original: OriginalChroma,
+}
+
+/// 4:2:0 의 색 왜곡을 셀 원본: 내리기 전 4:4:4 색 둘과, 이 장에 바뀐(캔버스에 쓰일) 8x8 칸(행 우선 2x2).
+#[derive(Clone, Copy)]
+struct OriginalChroma {
+    planes: [MacroblockPlane; 2],
+    counted: [bool; 4],
+}
+
+impl OriginalChroma {
+    /// 반 해상도 색 블록(왼쪽 위 8x8)을 MB 안에서 올려 원본과 견준 SSD(x4 영역) — 바뀐 칸에서만. `plane` = 1 · 2.
+    fn error(&self, plane: usize, half: &MacroblockPlane) -> i64 {
+        let mut restored = [0i16; 256];
+        upsample_chroma(half, &mut restored);
+        let original = &self.planes[plane - 1];
+        let mut sum = 0;
+        for (quadrant, _) in self.counted.iter().enumerate().filter(|(_, &c)| c) {
+            let (ox, oy) = ((quadrant & 1) * 8, (quadrant >> 1) * 8);
+            for y in oy..oy + 8 {
+                sum += original[y * 16 + ox..y * 16 + ox + 8].iter().zip(&restored[y * 16 + ox..y * 16 + ox + 8]).map(|(&a, &b)| (a as i64 - b as i64).pow(2)).sum::<i64>();
+            }
+        }
+        sum
+    }
+
+    /// 수준값(행 우선 8x8)을 예측 위에 복원해 `error` 를 센다.
+    fn reconstruction_error(&self, plane: usize, raster: &[i32; 64], step: i32, prediction: BlockPrediction) -> i64 {
+        let zigzag: [i32; 64] = std::array::from_fn(|k| raster[ZIGZAG8[k]]);
+        let mut reconstruction = [0i16; 256];
+        reconstruct_transform_block(plane, &zigzag, 64, 8, &ZIGZAG8, step, prediction, 0, 0, &mut reconstruction);
+        self.error(plane, &reconstruction)
+    }
 }
 
 impl MacroblockWorkspace {
@@ -401,6 +442,7 @@ impl MacroblockWorkspace {
             sharp_levels: [[0; 256]; 2],
             intra: IntraTrial { luma8_levels: [[0; 64]; 4], luma8_pixels: [0; 256], luma16_levels: [0; 256], chroma_levels: [[0; 256]; 2] },
             history: EMPTY_MACROBLOCK,
+            original: OriginalChroma { planes: [[0; 256]; 2], counted: [false; 4] },
         })
     }
 }
@@ -561,6 +603,8 @@ struct FrameDecision<'a> {
     intra_only: bool,
     /// 구조층의 복원 화면(나이 0..) — 참조 k 의 예측을 읽는다
     history: [&'a [u32]; TRANSFORM_REFERENCES_MAX],
+    /// 8x8 블록마다 이 장에 바뀌었나(변환 MB 면 캔버스에 쓰이는 칸)
+    changed_blocks: &'a [bool],
     step: i32,
     lambda: f32,
     inter: DeadzoneQuantizer,
@@ -606,6 +650,7 @@ impl TransformLayer {
         bundle_quote: &(dyn Fn(usize, usize, f64) -> BundleQuote + Sync),
         transform: &mut [bool],
         history: [&[u32]; TRANSFORM_REFERENCES_MAX],
+        changed_blocks: &[bool],
     ) -> (u64, u64) {
         self.older_references_in_frame = !intra_only && !self.search.older_hints.is_empty();
         let mbs = (self.mbs_wide * self.mbs_high) as usize;
@@ -632,6 +677,7 @@ impl TransformLayer {
             band_top: &band_top,
             intra_only,
             history,
+            changed_blocks,
             step,
             lambda: transform_lambda(q),
             inter: DeadzoneQuantizer::new(step, false),
@@ -681,9 +727,11 @@ impl TransformLayer {
         self.begin_frame(q);
         let decided = std::mem::take(&mut self.search.decided);
         let bands = std::mem::take(&mut self.search.bands);
-        let (mbs_wide, stamp, references) = (self.mbs_wide, self.stamp, self.references_available());
-        let syntaxes: Vec<Mutex<TransformBandSyntax>> =
-            band_syntaxes(&mut self.mb_info, &mut self.vectors, &mut self.grids, mbs_wide, stamp, &bands, &self.model, self.frame_vectors, references).into_iter().map(Mutex::new).collect();
+        let (mbs_wide, stamp, references, chroma_block) = (self.mbs_wide, self.stamp, self.references_available(), self.profile.chroma_block());
+        let syntaxes: Vec<Mutex<TransformBandSyntax>> = band_syntaxes(&mut self.mb_info, &mut self.vectors, &mut self.grids, mbs_wide, stamp, &bands, &self.model, self.frame_vectors, references, chroma_block)
+            .into_iter()
+            .map(Mutex::new)
+            .collect();
         let parts: Vec<Mutex<Vec<u8>>> = bands.iter().map(|_| Mutex::new(Vec::new())).collect();
         let decided_transform = |mb: usize| decided.get(mb).and_then(|slot| slot.get()).filter(|m| m.transform).expect("decide_frame chose this macroblock for the transform layer");
         threads.run(bands.len(), &|band| {
@@ -720,15 +768,12 @@ impl TransformLayer {
 
     /// 변환 MB 의 결정 단계 복원 화소를 현재 평면에 옮긴다(디블로킹 전 모습 — 복호기가 MB 마다 쓰는 것과 같다). MB 줄마다 나눠 한다.
     fn store_decided_pixels(&mut self, decided: &[OnceLock<DecidedMacroblock>], mask: &[bool], threads: &EncoderThreads) {
-        let mbs_wide = self.mbs_wide as usize;
-        let (stride, mbs_high) = (self.current[0].stride, self.mbs_high as usize);
+        let (mbs_wide, mbs_high) = (self.mbs_wide as usize, self.mbs_high as usize);
+        // 평면마다 (줄 간격, 여백, MB 한 변)
+        let layout = self.current.each_ref().map(|p| (p.stride, PLANE_MARGIN as usize, p.macroblock as usize));
         let [a, b, c] = &mut self.current;
-        let rows: Vec<Mutex<[&mut [i16]; 3]>> = plane_macroblock_rows(&mut a.data, stride, mbs_high)
-            .into_iter()
-            .zip(plane_macroblock_rows(&mut b.data, stride, mbs_high))
-            .zip(plane_macroblock_rows(&mut c.data, stride, mbs_high))
-            .map(|((a, b), c)| Mutex::new([a, b, c]))
-            .collect();
+        let rows: Vec<Mutex<[&mut [i16]; 3]>> =
+            a.macroblock_rows(mbs_high).into_iter().zip(b.macroblock_rows(mbs_high)).zip(c.macroblock_rows(mbs_high)).map(|((a, b), c)| Mutex::new([a, b, c])).collect();
         threads.run(rows.len(), &|mby| {
             let mut planes = rows[mby].lock().unwrap_or_else(|e| e.into_inner());
             for mbx in 0..mbs_wide {
@@ -736,11 +781,8 @@ impl TransformLayer {
                 let Some(m) = mask[mb].then(|| decided[mb].get()).flatten() else {
                     continue;
                 };
-                for (plane, from) in planes.iter_mut().zip(&m.pixels.planes) {
-                    for (y, row) in from.chunks_exact(16).enumerate() {
-                        let i = y * stride + PLANE_MARGIN as usize + mbx * 16;
-                        plane[i..i + 16].copy_from_slice(row);
-                    }
+                for ((plane, from), &(stride, margin, size)) in planes.iter_mut().zip(&m.pixels.planes).zip(&layout) {
+                    put_macroblock_rows(plane, stride, margin + mbx * size, size, from);
                 }
             }
         });
@@ -752,7 +794,7 @@ fn code_decided_macroblock<C: BinaryCoder>(syntax: &mut TransformBandSyntax, enc
     (d.skip, d.intra, d.t16, d.weighted, d.weight_scale, d.weight_offset, d.mv, d.four_vectors) =
         (p.skip, p.intra, p.t16, p.weighted, p.weight_scale, p.weight_offset, p.mv, p.four_vectors);
     (d.sharp_chroma, d.split4, d.reference) = (p.sharp_chroma, p.split4, p.reference);
-    let (blocks, count) = transform_blocks(mbx, mby, p.t16);
+    let (blocks, count) = transform_blocks(mbx, mby, p.t16, syntax.chroma_block);
     for (b, block) in blocks[..count].iter().enumerate() {
         let n = block.5;
         for (to, &from) in d.levels[b][..n * n].iter_mut().zip(&m.levels[b][..n * n]) {
@@ -762,6 +804,15 @@ fn code_decided_macroblock<C: BinaryCoder>(syntax: &mut TransformBandSyntax, enc
     syntax.code_macroblock(encoder, mbx, mby, d, corrupt);
 }
 
+/// 시험용: 지난 장에 변환으로 정한 MB 마다 (화면내?, 밝기 보상?, 칸 벡터 넷?, 참조 번호).
+#[cfg(test)]
+impl TransformLayer {
+    pub(crate) fn decided_tools(&self) -> Vec<(bool, bool, bool, usize)> {
+        let decided = self.search.decided_last_frame.iter().filter_map(|&mb| self.search.decided.get(mb).and_then(|slot| slot.get()));
+        decided.filter(|d| d.transform && !d.pick.skip).map(|d| (d.pick.intra, d.pick.weighted, d.pick.four_vectors.is_some(), d.pick.reference)).collect()
+    }
+}
+
 /// 시작 확률 표 학습용: 방금 부호화한 장의 변환 MB(`mask`)를 새 모델 · 띠 하나로 다시 부호화하며 적응 비트마다 (0 의 수, 1 의 수)를 센다
 /// (차례는 `TransformModel::tables_mut`).
 #[cfg(test)]
@@ -769,8 +820,9 @@ pub(crate) fn count_initial_transform_events(layer: &mut TransformLayer, mask: &
     let model = crate::transform_coefficients::TransformModel::untrained();
     let (mbs_wide, mbs_high, stamp, frame_vectors) = (layer.mbs_wide, layer.mbs_high, layer.stamp, layer.frame_vectors);
     let decided = std::mem::take(&mut layer.search.decided);
-    let references = layer.references_available();
-    let mut syntax = band_syntaxes(&mut layer.mb_info, &mut layer.vectors, &mut layer.grids, mbs_wide, stamp, std::slice::from_ref(&(0..mbs_high)), &model, frame_vectors, references).pop().expect("one band");
+    let (references, chroma_block) = (layer.references_available(), layer.profile.chroma_block());
+    let mut syntax =
+        band_syntaxes(&mut layer.mb_info, &mut layer.vectors, &mut layer.grids, mbs_wide, stamp, std::slice::from_ref(&(0..mbs_high)), &model, frame_vectors, references, chroma_block).pop().expect("one band");
     let mut encoder = crate::initial_probability_table::training::CountingEncoder::new();
     let (mut d, mut corrupt) = (MacroblockData::default(), false);
     for (mb, _) in mask.iter().enumerate().filter(|(_, &m)| m) {
@@ -792,6 +844,48 @@ impl FrameDecision<'_> {
         }
         let mb = (mby * l.mbs_wide + mbx) as usize;
         self.candidates[mb].then(|| self.decided[mb].get()).flatten().filter(|d| d.transform)
+    }
+
+    /// 동영상 프로필: 변환층의 색이 4:2:0 이다.
+    fn subsampled(&self) -> bool {
+        self.layer.profile.chroma_block() == SUBSAMPLED_BLOCK
+    }
+
+    /// 원본 MB 와 복원(예측) MB 의 왜곡(x4 영역 SSE, 세 평면). 4:2:0 색은 올린 4:4:4 화소를 내리기 전 원본과 견준다(`OriginalChroma`).
+    fn macroblock_error(&self, original: &OriginalChroma, source: &MacroblockPixels, reconstruction: &MacroblockPixels) -> i64 {
+        if !self.subsampled() {
+            return squared_error(source, reconstruction);
+        }
+        sum_of_squared_differences(&source.planes[0], &reconstruction.planes[0]) + (1..3).map(|p| original.error(p, &reconstruction.planes[p])).sum::<i64>()
+    }
+
+    /// `is_nearly_unchanged` 를 평면 하나에: 4:2:0 색은 8x8 의 SAD 를 x4 해 같은 평균 오차 문턱에 견준다.
+    fn plane_is_nearly_unchanged(&self, plane: usize, source: &MacroblockPlane, previous: &MacroblockPlane) -> bool {
+        if plane == 0 || !self.subsampled() {
+            return self.is_nearly_unchanged(source, previous);
+        }
+        sum_of_absolute_differences8(source, previous) as i64 * 4 * 64 <= 256 * (self.step as i64 / 16) * EARLY_SKIP_SCALE
+    }
+
+    /// 평면 하나에서 어느 화소의 오차도 `max_error` 를 넘지 않는다(4:2:0 색은 8x8 칸만 본다).
+    fn plane_within(&self, plane: usize, a: &MacroblockPlane, b: &MacroblockPlane, max_error: i32) -> bool {
+        let side = if plane > 0 && self.subsampled() { SUBSAMPLED_BLOCK } else { 16 };
+        a.chunks_exact(16).zip(b.chunks_exact(16)).take(side).all(|(x, y)| x[..side].iter().zip(&y[..side]).all(|(&p, &q)| (p as i32 - q as i32).abs() <= max_error))
+    }
+
+    /// MB 의 8x8 칸(행 우선 2x2)마다 이 장에 바뀌었나(화면 밖 칸은 false).
+    fn changed_quadrants(&self, mbx: i32, mby: i32) -> [bool; 4] {
+        let (blocks_wide, blocks_high) = ((self.layer.width / 8) as usize, (self.layer.height / 8) as usize);
+        std::array::from_fn(|q| {
+            let (bx, by) = (mbx as usize * 2 + (q & 1), mby as usize * 2 + (q >> 1));
+            bx < blocks_wide && by < blocks_high && self.changed_blocks[by * blocks_wide + bx]
+        })
+    }
+
+    /// 4:2:0 색 8x8 의 화면내 DC 예측: 이웃 = 왼쪽 · 왼위 · 위 MB 의 색 블록(이번 장 변환 MB 의 것) — 복호기의 `subsampled_chroma_dc` 와 같은 규칙.
+    fn predicted_subsampled_dc(&self, plane: usize, mbx: i32, mby: i32) -> i32 {
+        let dc = |x: i32, y: i32| self.transform_neighbour(x, y).map(|d| d.dc[plane][0]);
+        dc_prediction(plane, dc(mbx - 1, mby), dc(mbx - 1, mby - 1), dc(mbx, mby - 1))
     }
 
     /// 문법의 벡터 예측(`TransformBandSyntax::predicted_vector`)과 같은 값: 같은 띠의 왼쪽 MB 오른쪽 위 칸 · 위 MB 왼쪽 아래 칸 ·
@@ -1020,7 +1114,11 @@ impl FrameDecision<'_> {
     fn early_skip_survives(&self, x0: i32, y0: i32, source: &MacroblockPixels, skip_prediction: &MacroblockPixels) -> bool {
         let l = self.layer;
         let max_error = self.step / 16;
-        let within = source.planes.iter().zip(&skip_prediction.planes).all(|(a, b)| a.iter().zip(b).all(|(&x, &y)| (x as i32 - y as i32).abs() <= max_error));
+        let within = if self.subsampled() {
+            (0..3).all(|p| self.plane_within(p, &source.planes[p], &skip_prediction.planes[p], max_error))
+        } else {
+            source.planes.iter().zip(&skip_prediction.planes).all(|(a, b)| a.iter().zip(b).all(|(&x, &y)| (x as i32 - y as i32).abs() <= max_error))
+        };
         if !within || self.intra_only {
             return within;
         }
@@ -1040,7 +1138,7 @@ impl FrameDecision<'_> {
     /// 보상과 같은 생각이고, 비트열은 그대로다. 색은 쌍선형부터 시험한다: 8탭부터 시험하면 장마다 다시 보간한 색이 날카로워지며 어긋나
     /// map_pan 이득의 2/3 를 잃었다. 풀려나지 않은 MB(0 벡터로 문턱을 못 넘은 MB)까지 이렇게 정하면 잔차로 고쳤어야 할 MB 가 잔차 없이 나가
     /// 지도 장면 이득의 대부분을 잃었다.
-    fn early_list_vector(&self, mbx: i32, mby: i32, source: &MacroblockPixels, out: &mut DecidedMacroblock) -> Option<(f32, i64)> {
+    fn early_list_vector(&self, mbx: i32, mby: i32, source: &MacroblockPixels, original: &OriginalChroma, out: &mut DecidedMacroblock) -> Option<(f32, i64)> {
         let l = self.layer;
         let (x0, y0) = (mbx * 16, mby * 16);
         let v = *self.frame_vectors.as_slice().first()?;
@@ -1048,18 +1146,23 @@ impl FrameDecision<'_> {
             return None;
         }
         let max_error = self.step / 16;
-        let close = |a: &MacroblockPlane, b: &MacroblockPlane| self.is_nearly_unchanged(a, b) && a.iter().zip(b).all(|(&x, &y)| (x as i32 - y as i32).abs() <= max_error);
+        let close = |plane: usize, a: &MacroblockPlane, b: &MacroblockPlane| self.plane_is_nearly_unchanged(plane, a, b) && self.plane_within(plane, a, b, max_error);
         let mut prediction = EMPTY_MACROBLOCK;
         interpolate_luma_quarter_pel(&l.reference[0], x0, y0, v, &mut prediction.planes[0]);
-        if !close(&source.planes[0], &prediction.planes[0]) {
+        if !close(0, &source.planes[0], &prediction.planes[0]) {
             return None;
         }
-        let fraction = has_fraction(&[v]);
+        // 4:2:0 의 색은 쌍선형 하나뿐이고 [색 8탭?] 비트가 없다
+        let fraction = has_fraction(&[v]) && !self.subsampled();
         let sharp = [false, true].into_iter().take(1 + fraction as usize).find(|&sharp| {
-            for plane in 1..3 {
-                chroma_interpolation(sharp)(&l.reference[plane], x0, y0, v, &mut prediction.planes[plane]);
+            if self.subsampled() {
+                predict_subsampled_chroma(&l.reference, x0, y0, chroma_vector(v, None), &mut prediction);
+            } else {
+                for plane in 1..3 {
+                    chroma_interpolation(sharp)(&l.reference[plane], x0, y0, v, &mut prediction.planes[plane]);
+                }
             }
-            (1..3).all(|p| close(&source.planes[p], &prediction.planes[p]))
+            (1..3).all(|p| close(p, &source.planes[p], &prediction.planes[p]))
         })?;
         // 비트 추정은 끝까지 잰 결정의 잔차 없는 인터(`consider_chroma` 의 배치 0)와 같은 셈이다 — 무손실 묶음과 같은 저울로 견주게
         let pricing = self.inter_macroblock_pricing(mbx, mby, self.predicted_vector(mbx, mby));
@@ -1067,7 +1170,7 @@ impl FrameDecision<'_> {
         let bits = pricing.reference[0] + inter_vector_cost(&pricing, v, None) + filter_bits + pricing.residual[0];
         out.pick = MacroblockPick { t16: true, weight_scale: 64, mv: v, sharp_chroma: sharp, ..MacroblockPick::default() };
         out.pixels = prediction;
-        Some((bits, squared_error(source, &prediction)))
+        Some((bits, self.macroblock_error(original, source, &prediction)))
     }
 
     /// 이웃(왼쪽, 줄 첫 MB 는 위)이 변환이면 변환부터 재고 그 비용을 묶음 추정의 상한으로, 아니면 묶음부터 세고 그 비용을 변환 탐색의
@@ -1094,6 +1197,11 @@ impl FrameDecision<'_> {
         let neighbour_is_transform = if mbx > 0 { self.transform_neighbour(mbx - 1, mby) } else { self.transform_neighbour(mbx, mby - 1) }.is_some();
         let (quote, transform_bits, distortion) = MACROBLOCK_WORKSPACE.with_borrow_mut(|work| {
             let work = work.get_or_insert_with(MacroblockWorkspace::new);
+            if self.subsampled() {
+                // 내리기 전 색을 왜곡 셈에 남기고 원본을 디코더가 참조로 내리는 것과 같은 식으로 내린다
+                work.original = OriginalChroma { planes: [source.planes[1], source.planes[2]], counted: self.changed_quadrants(mbx, mby) };
+                subsample_macroblock_chroma(&mut source);
+            }
             if neighbour_is_transform {
                 let (bits, distortion) = self.choose(mbx, mby, &source, f32::INFINITY, &mut decided, work);
                 let transform_bits = bits.round() as u32;
@@ -1130,12 +1238,16 @@ impl FrameDecision<'_> {
         let (x0, y0) = (mbx * 16, mby * 16);
         let lambda = self.lambda;
         let mut skip_prediction = EMPTY_MACROBLOCK;
-        for (plane, p) in skip_prediction.planes.iter_mut().enumerate() {
-            copy_macroblock_plane(&l.reference[plane], x0, y0, p);
+        if self.subsampled() {
+            predict_unweighted(&l.reference, x0, y0, [0, 0], false, &mut skip_prediction);
+        } else {
+            for (plane, p) in skip_prediction.planes.iter_mut().enumerate() {
+                copy_macroblock_plane(&l.reference[plane], x0, y0, p);
+            }
         }
-        let skip_error = squared_error(source, &skip_prediction);
+        let skip_error = self.macroblock_error(&work.original, source, &skip_prediction);
         // 조기 skip 은 세 평면을 다 본다 — 밝기만 보면 밝기가 같고 색만 바뀐 화면이 영영 안 나간다
-        let nearly_unchanged = source.planes.iter().zip(&skip_prediction.planes).all(|(a, b)| self.is_nearly_unchanged(a, b));
+        let nearly_unchanged = (0..3).all(|p| self.plane_is_nearly_unchanged(p, &source.planes[p], &skip_prediction.planes[p]));
         let freed = nearly_unchanged && !self.early_skip_survives(x0, y0, source, &skip_prediction);
         out.pick = MacroblockPick { skip: true, ..MacroblockPick::default() };
         out.pixels = skip_prediction;
@@ -1143,7 +1255,7 @@ impl FrameDecision<'_> {
             return (1.0, skip_error);
         }
         if freed {
-            if let Some(decided) = self.early_list_vector(mbx, mby, source, out) {
+            if let Some(decided) = self.early_list_vector(mbx, mby, source, &work.original, out) {
                 return decided;
             }
         }
@@ -1151,7 +1263,7 @@ impl FrameDecision<'_> {
         best.consider(BestChoice::Skip, lambda, 1.0, skip_error);
 
         let inter_sad = if self.intra_only { u32::MAX } else { self.choose_inter(mbx, mby, source, ceiling, freed, &mut best, work) };
-        let intra = self.intra_trial(mbx, mby, source, inter_sad, ceiling, &mut best, &mut work.intra);
+        let intra = self.intra_trial(mbx, mby, source, &work.original, inter_sad, ceiling, &mut best, &mut work.intra);
         let bits = (best.cost - best.distortion as f32) / lambda;
         match best.choice {
             BestChoice::Skip => {}
@@ -1211,7 +1323,7 @@ impl FrameDecision<'_> {
         };
         // 후보(벡터 · 밝기 보상 · 칸 벡터 넷)마다 밝기 예측을 만들고 SATD + √λ · 벡터 비트로 줄을 세워, 앞의 `INTER_CANDIDATES_MEASURED` 개만
         // 변환 · 양자화까지 한 진짜 J 로 견준다 — 후보 셋 넷의 변환이 MB 결정 시간의 대부분이었다
-        let MacroblockWorkspace { lumas, candidates, sharp_prediction, sharp_levels, history, .. } = work;
+        let MacroblockWorkspace { lumas, candidates, sharp_prediction, sharp_levels, history, original, .. } = work;
         let mut proposals = [None::<InterProposal>; INTER_CANDIDATES_MAX];
         let mut proposed = 0;
         let mut inter_sad = sad16;
@@ -1310,16 +1422,17 @@ impl FrameDecision<'_> {
             let filter_bits = self.chroma_filter_bits(c, false);
             let motion = c.chroma_motion();
             let [_, cb, cr] = &mut c.prediction.planes;
-            let chroma = self.chroma_trial(source, motion, x0, y0, false, [cb, cr], &mut c.chroma_levels);
+            let chroma = self.chroma_trial(source, original, motion, x0, y0, false, [cb, cr], &mut c.chroma_levels);
             self.consider_chroma(k, c, &chroma, filter_bits, &pricing, best);
         }
-        // 8탭 색은 쌍선형으로 고른 가장 싼 인터 후보에서만 더 잰다(벡터를 먼저 고르고 필터를 고르는 두 단계 — Wedi 2002 의 필터 선택 차례)
-        if let BestChoice::Inter(k, _) = best.choice {
+        // 8탭 색은 쌍선형으로 고른 가장 싼 인터 후보에서만 더 잰다(벡터를 먼저 고르고 필터를 고르는 두 단계 — Wedi 2002 의 필터 선택 차례).
+        // 4:2:0 에는 8탭 색이 없다
+        if let (BestChoice::Inter(k, _), false) = (best.choice, self.subsampled()) {
             let c = &mut candidates[k];
             if has_fraction(&c.four_vectors.unwrap_or([c.mv; 4])) {
                 let before = best.cost;
                 let [sharp_cb, sharp_cr] = &mut *sharp_prediction;
-                let sharp = self.chroma_trial(source, c.chroma_motion(), x0, y0, true, [sharp_cb, sharp_cr], sharp_levels);
+                let sharp = self.chroma_trial(source, original, c.chroma_motion(), x0, y0, true, [sharp_cb, sharp_cr], sharp_levels);
                 self.consider_chroma(k, c, &sharp, self.chroma_filter_bits(c, true), &pricing, best);
                 if best.cost < before {
                     c.sharp_chroma = true;
@@ -1337,9 +1450,9 @@ impl FrameDecision<'_> {
         quantize_and_reduce_block(coefficients, levels, zigzag_position, zigzag, quantizer, self.step, kind, intra, self.lambda)
     }
 
-    /// [색 8탭?] 의 비트(장 시작 확률) — 벡터에 부화소 몫이 없으면 문법에 없다.
+    /// [색 8탭?] 의 비트(장 시작 확률) — 벡터에 부화소 몫이 없거나 4:2:0 이면 문법에 없다.
     fn chroma_filter_bits(&self, c: &InterCandidate, sharp: bool) -> f32 {
-        if has_fraction(&c.four_vectors.unwrap_or([c.mv; 4])) {
+        if !self.subsampled() && has_fraction(&c.four_vectors.unwrap_or([c.mv; 4])) {
             adaptive_bit_cost(&self.layer.model.sharp_chroma_prediction, sharp)
         } else {
             0.0
@@ -1358,7 +1471,20 @@ impl FrameDecision<'_> {
 
     /// 인터 후보의 색 예측(필터 하나)을 `predictions` 에, 그 잔차의 수준값(행 우선)을 `levels` 에 쓰고 비용을 돌려준다.
     #[allow(clippy::too_many_arguments)]
-    fn chroma_trial(&self, source: &MacroblockPixels, c: ChromaMotion, x0: i32, y0: i32, sharp: bool, predictions: [&mut MacroblockPlane; 2], levels: &mut [[i32; 256]; 2]) -> ChromaTrial {
+    fn chroma_trial(
+        &self,
+        source: &MacroblockPixels,
+        original: &OriginalChroma,
+        c: ChromaMotion,
+        x0: i32,
+        y0: i32,
+        sharp: bool,
+        predictions: [&mut MacroblockPlane; 2],
+        levels: &mut [[i32; 256]; 2],
+    ) -> ChromaTrial {
+        if self.subsampled() {
+            return self.subsampled_chroma_trial(source, original, c, x0, y0, predictions, levels);
+        }
         let mut trial = ChromaTrial { error: 0, bits: 0.0, distortion: 0 };
         for (k, (prediction, levels)) in predictions.into_iter().zip(levels.iter_mut()).enumerate() {
             let plane = k + 1;
@@ -1382,6 +1508,43 @@ impl FrameDecision<'_> {
             let stats = self.quantize_and_reduce(&coefficients, levels, &ZIGZAG_POSITION16, &ZIGZAG16, 2, false);
             trial.bits += estimated_block_bits(2, false, &stats);
             trial.distortion += stats.distortion;
+        }
+        trial
+    }
+
+    /// `chroma_trial` 의 4:2:0 판: 색 8x8 둘(쌍선형 하나, 앞 장 참조는 내린 화면), 왜곡은 올린 4:4:4 화소 대 원본(`OriginalChroma`).
+    #[allow(clippy::too_many_arguments)]
+    fn subsampled_chroma_trial(
+        &self,
+        source: &MacroblockPixels,
+        original: &OriginalChroma,
+        c: ChromaMotion,
+        x0: i32,
+        y0: i32,
+        predictions: [&mut MacroblockPlane; 2],
+        levels: &mut [[i32; 256]; 2],
+    ) -> ChromaTrial {
+        let mut pixels = EMPTY_MACROBLOCK;
+        if c.reference > 0 {
+            load_history_macroblock(self.history[c.reference], self.layer.width, self.layer.height, x0 + (c.mv[0] >> 2), y0 + (c.mv[1] >> 2), &mut pixels);
+            subsample_macroblock_chroma(&mut pixels);
+        } else {
+            predict_subsampled_chroma(&self.layer.reference, x0, y0, chroma_vector(c.mv, c.four_vectors.as_ref()), &mut pixels);
+        }
+        let mut trial = ChromaTrial { error: 0, bits: 0.0, distortion: 0 };
+        for (k, (prediction, levels)) in predictions.into_iter().zip(levels.iter_mut()).enumerate() {
+            let plane = k + 1;
+            *prediction = pixels.planes[plane];
+            if let Some(scale) = c.weight_scale {
+                // 색에는 오프셋이 없다
+                apply_weight_to_plane(prediction, false, scale, 0);
+            }
+            trial.error += original.error(plane, prediction);
+            let coefficients = forward_dct8_of_residual(&source.planes[plane], Some(prediction), 0, 0);
+            let levels: &mut [i32; 64] = (&mut levels[..64]).try_into().expect("64 levels");
+            let stats = self.quantize_and_reduce(&coefficients, levels, &ZIGZAG_POSITION8, &ZIGZAG8, 0, false);
+            trial.bits += estimated_block_bits(0, false, &stats);
+            trial.distortion += original.reconstruction_error(plane, levels, self.step, BlockPrediction::Inter(prediction));
         }
         trial
     }
@@ -1444,7 +1607,7 @@ impl FrameDecision<'_> {
     /// 화면내 후보: 8x8 평균에서의 SAD 가 인터보다 작을 때만 잰다(화면내 잔차가 인터보다 클 것으로 보이는 MB 를 건너뛰는 근사 가지치기).
     /// 밝기 두 배치를 먼저 재고, 밝기 비용만으로 지금 최선을 못 이기면 색은 재지 않는다. 견주었으면(`trial` 을 다 채웠으면) true.
     #[allow(clippy::too_many_arguments)]
-    fn intra_trial(&self, mbx: i32, mby: i32, source: &MacroblockPixels, inter_sad: u32, ceiling: f32, best: &mut BestSoFar, trial: &mut IntraTrial) -> bool {
+    fn intra_trial(&self, mbx: i32, mby: i32, source: &MacroblockPixels, original: &OriginalChroma, inter_sad: u32, ceiling: f32, best: &mut BestSoFar, trial: &mut IntraTrial) -> bool {
         let lambda = self.lambda;
         let mut intra_sad = 0u32;
         for b in 0..4 {
@@ -1495,7 +1658,16 @@ impl FrameDecision<'_> {
             return false;
         }
         let (mut chroma_bits, mut chroma_distortion) = (0.0, 0i64);
-        for plane in 1..3 {
+        for plane in (1..3).filter(|_| self.subsampled()) {
+            let dc = self.predicted_subsampled_dc(plane, mbx, mby);
+            let mut coefficients = forward_dct8_of_residual(&source.planes[plane], None, 0, 0);
+            coefficients[0] -= dc;
+            let levels: &mut [i32; 64] = (&mut trial.chroma_levels[plane - 1][..64]).try_into().expect("64 levels");
+            let stats = self.quantize_and_reduce(&coefficients, levels, &ZIGZAG_POSITION8, &ZIGZAG8, 0, true);
+            chroma_bits += estimated_block_bits(0, true, &stats);
+            chroma_distortion += original.reconstruction_error(plane, levels, self.step, BlockPrediction::Intra(dc));
+        }
+        for plane in (1..3).filter(|_| !self.subsampled()) {
             let mut coefficients = forward_dct16_of_residual(&source.planes[plane], None);
             coefficients[0] -= self.predicted_dc(plane, cx, cy, mbx, mby, &none) * 2;
             let levels = &mut trial.chroma_levels[plane - 1];
@@ -1520,7 +1692,7 @@ impl FrameDecision<'_> {
             out.pixels = c.prediction;
             return;
         }
-        let (blocks, count) = transform_blocks(mbx, mby, layout == 16);
+        let (blocks, count) = transform_blocks(mbx, mby, layout == 16, self.layer.profile.chroma_block());
         for (b, &(plane, ox, oy, _, _, n)) in blocks[..count].iter().enumerate() {
             let prediction = BlockPrediction::Inter(&c.prediction.planes[plane]);
             if plane == 0 && n == 8 && c.luma8_split[b] {
@@ -1565,10 +1737,11 @@ impl FrameDecision<'_> {
             b += 4;
         }
         for plane in 1..3 {
-            Self::store_levels(&trial.chroma_levels[plane - 1], &ZIGZAG16, &mut out.levels[b]);
+            let (n, zigzag, dc): (usize, &[usize], i32) =
+                if self.subsampled() { (8, &ZIGZAG8, self.predicted_subsampled_dc(plane, mbx, mby)) } else { (16, &ZIGZAG16, self.predicted_dc(plane, cx, cy, mbx, mby, &none)) };
+            Self::store_levels(&trial.chroma_levels[plane - 1], zigzag, &mut out.levels[b]);
             let levels: [i32; 256] = std::array::from_fn(|k| out.levels[b][k] as i32);
-            let dc = self.predicted_dc(plane, cx, cy, mbx, mby, &none);
-            reconstruct_transform_block(plane, &levels, 256, 16, &ZIGZAG16, self.step, BlockPrediction::Intra(dc), 0, 0, &mut out.pixels.planes[plane]);
+            reconstruct_transform_block(plane, &levels, n * n, n, zigzag, self.step, BlockPrediction::Intra(dc), 0, 0, &mut out.pixels.planes[plane]);
             b += 1;
         }
     }
