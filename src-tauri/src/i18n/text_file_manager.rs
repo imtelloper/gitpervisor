@@ -242,6 +242,14 @@ pub fn fm_rd_transfer_failed(path: &str, err: &dyn Display) -> String {
     }
 }
 
+/// 원격 데스크톱 호스트(또는 뷰어 net)가 권한 거부로 끝냈을 때 사유 뒤에 붙인다 — OS 문구("액세스가 거부되었습니다")만으로는 왜 막혔는지 모른다.
+pub fn fm_permission_denied_hint() -> &'static str {
+    match lang() {
+        Lang::Ko => "관리자 권한이 필요한 위치일 수 있습니다 — 내 사용자 폴더(바탕 화면 · 다운로드 등)를 쓰세요",
+        Lang::En => "This location may need administrator rights — use a folder in your user profile (Desktop, Downloads, …)",
+    }
+}
+
 pub fn fm_zip_ssh_unsupported() -> &'static str {
     match lang() {
         Lang::Ko => "zip 으로 압축은 원격 데스크톱 원격에서만 됩니다 — SSH 원격은 지원하지 않습니다",

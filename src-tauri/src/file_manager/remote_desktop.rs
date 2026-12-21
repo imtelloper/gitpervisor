@@ -40,7 +40,7 @@ impl FmRdFailure {
     /// 호스트의 문구는 텍스트 그대로 `describe` 의 사유 자리에 넣는다(뷰어 net 이 제어 문자를 지우고 잘랐다). 이쪽 길의 오류는 이미 문구다.
     fn into_ipc(self, describe: impl FnOnce(&str) -> String) -> IpcError {
         match self {
-            Self::Host(e) => IpcError::new(fm_rd_error_code(e.code), describe(&e.message)),
+            Self::Host(e) => IpcError::new(fm_rd_error_code(e.code), describe(&fm_rd_reason(e))),
             Self::Link(e) => e,
         }
     }
@@ -56,6 +56,14 @@ impl fmt::Display for FmRdFailure {
             Self::Host(e) => f.write_str(&e.message),
             Self::Link(e) => f.write_str(&e.message),
         }
+    }
+}
+
+/// 화면에 넣을 사유 — 권한 거부면 무엇을 하면 되는지 덧붙인다(2026-12-21: `C:\Users` 로 보내기가 "액세스가 거부되었습니다"만 보였다).
+fn fm_rd_reason(e: FileWireError) -> String {
+    match e.code {
+        FileWireErrorCode::PermissionDenied => format!("{} — {}", e.message, text_file_manager::fm_permission_denied_hint()),
+        _ => e.message,
     }
 }
 
@@ -165,7 +173,7 @@ pub(crate) fn fm_rd_transfer_end(ended: Option<FileTransferResult>, cancel_sent:
         Some(FileTransferResult::Ok) => FmRdTransferEnd::Done,
         Some(FileTransferResult::Cancelled) => FmRdTransferEnd::Cancelled,
         Some(FileTransferResult::Err(_)) | None if cancel_sent => FmRdTransferEnd::Cancelled,
-        Some(FileTransferResult::Err(e)) => FmRdTransferEnd::Failed(e.message),
+        Some(FileTransferResult::Err(e)) => FmRdTransferEnd::Failed(fm_rd_reason(e)),
         None => FmRdTransferEnd::Disconnected,
     }
 }
@@ -440,6 +448,10 @@ mod tests {
         assert_eq!(fm_rd_transfer_end(Some(FileTransferResult::Cancelled), false), FmRdTransferEnd::Cancelled);
         assert_eq!(fm_rd_transfer_end(failed(), false), FmRdTransferEnd::Failed("reset".into()));
         assert_eq!(fm_rd_transfer_end(failed(), true), FmRdTransferEnd::Cancelled);
+        // 권한 거부는 무엇을 하면 되는지 덧붙인다
+        let denied = Some(FileTransferResult::Err(FileWireError::new(FileWireErrorCode::PermissionDenied, "denied (os error 5)")));
+        let want = format!("denied (os error 5) — {}", text_file_manager::fm_permission_denied_hint());
+        assert_eq!(fm_rd_transfer_end(denied, false), FmRdTransferEnd::Failed(want));
         assert_eq!(fm_rd_transfer_end(None, true), FmRdTransferEnd::Cancelled);
         // 끝 소식 없이 닫혔다 = 접속이 끝났다 — 실패가 아니라 멈춤(재접속 뒤 이어 간다)
         assert_eq!(fm_rd_transfer_end(None, false), FmRdTransferEnd::Disconnected);
