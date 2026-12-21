@@ -77,22 +77,22 @@ fn fixed_vectors_keep_their_bitstream_and_pixels_on_every_architecture() {
     assert_fixed_vectors(ScreenCodecProfile::Screen, &FIXED_VECTOR_EXPECTED);
 }
 
-/// 동영상 프로필(4:2:0 변환층)의 같은 세 경우(첫 경우는 무손실 장뿐이라 화면 프로필과 같은 장이다) — 아직 얼리지 않았다(이름 `gsc2-draft`): 동영상 프로필의 문법 · 복원 · 인코더 판단이나 그 초기 표를
+/// 동영상 프로필(색 잔차 반 해상도)의 같은 세 경우(첫 경우는 무손실 장뿐이라 화면 프로필과 같은 장이다) — 아직 얼리지 않았다(이름 `gsc2-draft`): 동영상 프로필의 문법 · 복원 · 인코더 판단이나 그 초기 표를
 /// 바꾸면 값이 바뀌고, 그때는 왕복 시험을 본 뒤 값만 고친다. 쓸모는 다음 단계의 커널 벌(AVX2 · wasm simd128)이 스칼라와 같은 화소를 내는지 보는 닻이다.
 const VIDEO_FIXED_VECTOR_EXPECTED: [&[(usize, u64, u64)]; 3] = [
     &[(727, 0x2c758cb9bc11fad3, 0x3fb08d658e56fbf5), (253, 0x57d91ef24449aa9d, 0x02aebe0a68e68923), (131, 0x76ab1fc53c8d2050, 0x2d784b9160ecddff)],
     &[
         (5988, 0xfee6fac35ec0447d, 0x50bda6f9f056dedb),
-        (816, 0x7140fc0329c403ce, 0x38e599ebd2ecb5cd),
-        (530, 0xd6b39dc97888f9ce, 0xba041c2db6417ea9),
-        (417, 0x48c8e120ab627089, 0xeb0b25b0e7c04179),
+        (781, 0xd67e029a405fc66c, 0x38e599ebd2ecb5cd),
+        (545, 0x87bb17d90eb17512, 0x16fd2e9d6e169ce4),
+        (441, 0x8ab289a00677dbef, 0xfec1968edf413624),
     ],
     &[
         (17240, 0x6656d81b26ef5598, 0x73042989788f578f),
         (1021, 0x7d9f84c8ea4d05b0, 0xf90f1a0f231dc73c),
         (748, 0x50db0bff446c5b18, 0x3835186d054d1a19),
-        (558, 0x3132eb5f0d72c1bf, 0xf099ce99a22f2f53),
-        (921, 0x5953d12645f7b335, 0xf287c9a51ea41c3d),
+        (451, 0x380574767cf42f40, 0xb2c48a70deb15b4a),
+        (1048, 0xd9ec4a453e35a27a, 0x88365b8e6182691a),
     ],
 ];
 

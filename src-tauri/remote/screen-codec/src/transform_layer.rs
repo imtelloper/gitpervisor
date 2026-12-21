@@ -21,15 +21,15 @@
 //! 정수 화소 벡터 하나만 쓴다(밝기 보상 · 칸 벡터 넷 플래그가 없고, 1/4 화소 몫이 있으면 손상이다). 예측 = 그 화면의 (x0 + dx, y0 + dy)
 //! 16x16 을 화면 안으로 잘라 읽어 YCbCr 로 바꾼 것. skip 은 늘 참조 0 의 0 벡터다. 두 참조를 섞지 않는다.
 //!
-//! 동영상 프로필(스트림 머리가 정한다 — `ScreenCodecProfile::Video`)의 변환층은 색이 4:2:0 이다(H.261(1990) · MPEG-1(1993)의 표본).
-//! 캔버스 · 무손실층 · 구조층 · 복원 해시는 그대로 4:4:4 RGB 이고, 변환층만 밝기 전 해상도 + 색 가로 · 세로 반의 평면을 든다(MB 하나 =
-//! 밝기 16x16 + 색 8x8 둘). 화면 프로필과 다른 것은 아래뿐이다.
-//! - 색은 평면마다 8x8 변환 하나. 계수 문법은 밝기 8x8 과 같은 꼴이고 문맥 종류는 색(3)의 칸을 쓴다(이 프로필에는 색 16x16 이 없다).
-//! - [색 8탭?] 비트가 없다. 색 예측은 늘 색 격자 1/4 화소 쌍선형(`interpolate_bilinear8`, 가중 합 16)이다.
-//! - 색 벡터 = 밝기 벡터 ÷ 2(H.263(1996)), 칸 벡터 넷인 MB 는 네 벡터 합 ÷ 8 의 색 벡터 하나(H.263 부속 F(1996)의 꼴) — `chroma_vector`.
-//! - 캔버스(RGB)에서 참조로 오는 MB(다른 층이 바꾼 MB, 앞 장 참조 k ≥ 1 의 예측)는 화소마다 YCbCr 로 바꾼 뒤 색을 2x2 평균으로 내린다
-//!   (`subsample_chroma`). 변환 MB 를 캔버스에 쓸 때는 MB 안에서 색을 올린 뒤(`upsample_chroma`) RGB 로 바꾼다.
-//! - 디블로킹: 색은 MB 경계(= 색 8x8 경계)만, 세기 · 식은 같다. 화면내 DC 예측: 색 8x8 의 이웃 = 왼쪽 · 왼위 · 위 MB 의 색 블록.
+//! 동영상 프로필(스트림 머리가 정한다 — `ScreenCodecProfile::Video`)은 색 **잔차만** 가로 · 세로 반 해상도로 보낸다(H.263 부속 Q(1998)의
+//! 줄인 해상도 갱신, 내리기 · 올리기는 VCEG-W04 · VCEG-X06(2004)의 2x2 평균 · 0차 유지). 평면 · 참조 · 예측(밝기 · 색 모두, [색 8탭?] 포함) ·
+//! 디블로킹 · 화면내 DC 의 이웃 · 문맥은 화면 프로필 그대로이고, 다른 것은 색 블록뿐이다(`HALF_RESOLUTION_CHROMA_BLOCK`).
+//! - 색은 평면마다 8x8 변환 하나(계수 64개, 밝기 8x8 과 같은 변환 · 지그재그 · 역양자화, 문맥 종류는 색(3)의 칸).
+//! - 복원: 역변환한 8x8 잔차 d 를 최근접으로 올려 전 해상도 예측에 더하고 자른다 — 복원(x, y) = clamp(예측(x, y) + d(x >> 1, y >> 1), −512, 512)
+//!   (`reconstruct_half_resolution_chroma`). 계수가 모두 0 이면 복원 = 예측이라 건너뛰기 · 잔차 없는 인터는 화면 프로필과 같은 화소다.
+//! - 화면내도 같은 식이다: 예측 = 평평한 16x16, 그 값 = (화면 프로필의 색 DC 예측값 + 4) >> 3(`flat_intra_chroma_prediction`).
+//!   DC 예측의 이웃은 화면 프로필처럼 전 해상도 복원 칸에서 센다.
+//! - 부호기의 잔차 내리기: r = 원본 − 예측(16x16) 을 2x2 칸마다 (r00 + r01 + r10 + r11 + 2) >> 2(`downsample_chroma_residual`).
 //! - 초기화 장의 시작 확률 표가 따로다(`transform_initial_probabilities_video.bin`).
 //!
 //! 변환층 바이트: [앞 장 참조? u8 0 · 1][목록 수 u8][목록마다 x i16 LE, y i16 LE(1/4 화소)][띠 머리(`put_transform_band_header`)][띠마다 범위 부호].
@@ -87,29 +87,6 @@ pub(crate) fn load_history_macroblock(rgb: &[u32], w: i32, h: i32, x: i32, y: i3
         let pixels: [u32; 16] = if inside { line[x as usize..x as usize + 16].try_into().expect("16 pixels") } else { std::array::from_fn(|k| line[(x + k as i32).clamp(0, w - 1) as usize]) };
         let planes = [luma, cb, cr].map(|p| <&mut [i16; 16]>::try_from(p).expect("16 samples"));
         rgb_row_to_ycbcr(&pixels, planes);
-    }
-}
-
-/// 4:2:0 이면 MB 의 색 둘을 2x2 평균으로 내린다(왼쪽 위 8x8 칸에).
-pub(crate) fn subsample_macroblock_chroma(px: &mut MacroblockPixels) {
-    for plane in &mut px.planes[1..] {
-        subsample_chroma(plane);
-    }
-}
-
-/// 4:2:0 색 벡터(색 격자의 1/4 화소): 벡터 하나면 밝기 벡터 ÷ 2, 칸 벡터 넷이면 네 벡터의 합 ÷ 8. 나눗셈은 표 없이 산술 시프트(내림)다.
-/// 성분 ≤ 2^14 라 합도 넘치지 않는다.
-pub(crate) fn chroma_vector(mv: [i32; 2], four_vectors: Option<&[[i32; 2]; 4]>) -> [i32; 2] {
-    match four_vectors {
-        None => mv.map(|v| v >> 1),
-        Some(v) => [0, 1].map(|c| (v[0][c] + v[1][c] + v[2][c] + v[3][c]) >> 3),
-    }
-}
-
-/// 4:2:0 색 예측 8x8 둘(MB (x0, y0) 의 색 자리, 가중 전).
-pub(crate) fn predict_subsampled_chroma(reference: &[Plane; 3], x0: i32, y0: i32, chroma_mv: [i32; 2], out: &mut MacroblockPixels) {
-    for plane in 1..3 {
-        interpolate_bilinear8(&reference[plane], x0 / 2, y0 / 2, chroma_mv, &mut out.planes[plane]);
     }
 }
 
@@ -200,7 +177,7 @@ pub(crate) struct MacroblockData {
     pub(crate) mv: [i32; 2],
     /// 8x8 칸(행 우선 2x2)마다 벡터를 따로 쓸 때의 넷 — 쓰면 `mv` 는 첫 칸 것이다
     pub(crate) four_vectors: Option<[[i32; 2]; 4]>,
-    /// 색 예측을 8탭으로(4:4:4 이고 벡터에 부화소 몫이 있을 때만 문법에 있다)
+    /// 색 예측을 8탭으로(벡터에 부화소 몫이 있을 때만 문법에 있다)
     pub(crate) sharp_chroma: bool,
     /// 인터 예측의 참조 번호(0 = 참조 평면, k = 구조층의 나이 k 화면)
     pub(crate) reference: usize,
@@ -303,7 +280,7 @@ pub(crate) struct TransformLayer {
     pub(crate) step: i32,
     /// 부호기 전용 상태(복호기는 비워 둔다)
     pub(crate) search: crate::transform_search::TransformSearchState,
-    /// 스트림 머리의 프로필 — 변환층의 색 표본은 이것으로만 정해진다(MB · 블록마다 고르지 않는다)
+    /// 스트림 머리의 프로필 — 색 잔차의 해상도는 이것으로만 정해진다(MB · 블록마다 고르지 않는다)
     pub(crate) profile: crate::ScreenCodecProfile,
 }
 
@@ -452,6 +429,32 @@ pub(crate) fn reconstruct_split_block(levels: &[i32], step: i32, prediction: Blo
     }
 }
 
+/// 동영상 프로필의 색 블록 한 변(반 해상도 잔차 8x8). 화면 프로필의 색 블록은 16 이다(`ScreenCodecProfile::chroma_block`).
+pub(crate) const HALF_RESOLUTION_CHROMA_BLOCK: usize = 8;
+
+/// 동영상 프로필의 색 블록 복원(부호기 · 복호기 공용): 8x8 수준값(지그재그 순, `end` 뒤는 0) → 역양자화 → 역DCT = 반 해상도 잔차 d →
+/// 복원(x, y) = clamp(예측(x, y) + d(x >> 1, y >> 1), −512, 512). 반 해상도로 복원한 블록을 따로 만들지 않는다 — 잔차만 올려 더한다.
+/// 범위: 역양자화 계수는 |c| ≤ 32767 이고 역DCT 둘째 패스의 32비트 넘침은 지금 커널대로 감긴 뒤 >> 15 라 d ∈ [−65536, 65535],
+/// 예측(±512)을 더해도 i32 안이다.
+pub(crate) fn reconstruct_half_resolution_chroma(levels: &[i32], end: usize, step: i32, prediction: &MacroblockPlane, out: &mut MacroblockPlane) {
+    let end = end.min(64);
+    if end == 0 {
+        *out = *prediction;
+        return;
+    }
+    let mut c = [0i32; 256];
+    for (&level, &at) in levels[..end].iter().zip(&ZIGZAG8) {
+        c[at] = dequantize_level(level, step);
+    }
+    add_upsampled_chroma_residual(prediction, &inverse_dct(&c, 8), out);
+}
+
+/// 동영상 프로필의 화면내 색 예측: 평평한 16x16, 값 = (DC 예측값 + 4) >> 3. DC 예측값(`dc_prediction`)은 이웃 8x8 칸의
+/// (화소 합 + 4) >> 3 = 평균의 8배라 화소 값으로 돌린다. 칸 값이 −512 ..= 512 라 DC 는 ±4096 안이고 예측도 색 범위 안이다.
+pub(crate) fn flat_intra_chroma_prediction(dc: i32) -> MacroblockPlane {
+    [((dc + 4) >> 3) as i16; 256]
+}
+
 /// 8x8 칸의 DC = (칸 화소 합 + 4) >> 3 — 이웃 블록의 화면내 DC 예측이 읽는다. `quadrant` 는 MB 안 칸 번호(행 우선 2x2).
 #[inline]
 pub(crate) fn quadrant_dc(pixels: &MacroblockPlane, quadrant: usize) -> i32 {
@@ -466,6 +469,11 @@ pub(crate) fn quadrant_dc(pixels: &MacroblockPlane, quadrant: usize) -> i32 {
 }
 
 /// 일을 스레드 묶음이 있으면 나눠, 없으면(복호기) 차례로 한다.
+/// 여백을 뺀 평면을 MB 줄(16 화소 줄)마다 하나씩 빌려 준다 — 줄마다 다른 스레드가 쓴다.
+pub(crate) fn plane_macroblock_rows(data: &mut [i16], stride: usize, mbs_high: usize) -> Vec<&mut [i16]> {
+    data[PLANE_MARGIN as usize * stride..].chunks_mut(16 * stride).take(mbs_high).collect()
+}
+
 fn run_jobs(threads: Option<&EncoderThreads>, jobs: usize, work: &(dyn Fn(usize) + Sync)) {
     match threads {
         Some(threads) => threads.run(jobs, work),
@@ -491,7 +499,6 @@ impl TransformLayer {
         let (w, h) = (width as i32, height as i32);
         let (pw, ph) = ((w + 15) & !15, (h + 15) & !15);
         let mbs = (pw / 16 * ph / 16) as usize;
-        let chroma_plane = || if profile.chroma_block() == SUBSAMPLED_BLOCK { Plane::new_subsampled(pw / 2, ph / 2) } else { Plane::new(pw, ph) };
         Ok(TransformLayer {
             width: w,
             height: h,
@@ -504,9 +511,9 @@ impl TransformLayer {
             grids: [BlockGrid::new(pw / 8, ph / 8)?, BlockGrid::new(pw / 8, ph / 8)?, BlockGrid::new(pw / 8, ph / 8)?],
             mb_info: try_filled_vec(mbs, MacroblockInfo::default(), "transform macroblock info")?,
             vectors: try_filled_vec((pw / 8 * ph / 8) as usize, [0; 2], "transform vectors")?,
-            reference: [Plane::new(pw, ph)?, chroma_plane()?, chroma_plane()?],
+            reference: [Plane::new(pw, ph)?, Plane::new(pw, ph)?, Plane::new(pw, ph)?],
             older_references_in_frame: false,
-            current: [Plane::new(pw, ph)?, chroma_plane()?, chroma_plane()?],
+            current: [Plane::new(pw, ph)?, Plane::new(pw, ph)?, Plane::new(pw, ph)?],
             stale: try_filled_vec(mbs, false, "transform stale flags")?,
             stamp: 0,
             step: 0,
@@ -532,13 +539,16 @@ impl TransformLayer {
             return;
         }
         let (w, h, mbs_wide, mbs_high) = (self.width, self.height, self.mbs_wide as usize, self.mbs_high as usize);
-        // 여백 조건은 평면 크기(16 의 배수로 채운 것)로 본다 — `extend_edges_of_macroblock` 과 같다. 평면마다 (줄 간격, 여백, MB 한 변, 폭)
-        let layout = self.reference.each_ref().map(|p| (p.stride, PLANE_MARGIN as usize, p.macroblock as usize, p.width as usize));
-        let (plane_height, subsampled) = (self.reference[0].height, self.profile.chroma_block() == SUBSAMPLED_BLOCK);
+        // 여백 조건은 평면 크기(16 의 배수로 채운 것)로 본다 — `extend_edges_of_macroblock` 과 같다
+        let (stride, margin, plane_width, plane_height) = (self.reference[0].stride, PLANE_MARGIN as usize, self.reference[0].width, self.reference[0].height);
         let stale = &self.stale;
         let [a, b, c] = &mut self.reference;
-        let rows: Vec<Mutex<[&mut [i16]; 3]>> =
-            a.macroblock_rows(mbs_high).into_iter().zip(b.macroblock_rows(mbs_high)).zip(c.macroblock_rows(mbs_high)).map(|((a, b), c)| Mutex::new([a, b, c])).collect();
+        let rows: Vec<Mutex<[&mut [i16]; 3]>> = plane_macroblock_rows(&mut a.data, stride, mbs_high)
+            .into_iter()
+            .zip(plane_macroblock_rows(&mut b.data, stride, mbs_high))
+            .zip(plane_macroblock_rows(&mut c.data, stride, mbs_high))
+            .map(|((a, b), c)| Mutex::new([a, b, c]))
+            .collect();
         run_jobs(threads, mbs_high, &|mby| {
             let stale_row = &stale[mby * mbs_wide..(mby + 1) * mbs_wide];
             if !stale_row.contains(&true) {
@@ -548,23 +558,17 @@ impl TransformLayer {
             let mut pixels = EMPTY_MACROBLOCK;
             for mbx in (0..mbs_wide).filter(|&mbx| stale_row[mbx]) {
                 load_macroblock_pixels(rgb, w, h, mbx as i32, mby as i32, &mut pixels);
-                if subsampled {
-                    subsample_macroblock_chroma(&mut pixels);
-                }
-                for ((plane, from), &(stride, margin, size, plane_width)) in planes.iter_mut().zip(&pixels.planes).zip(&layout) {
-                    let at_right = mbx * size + size == plane_width;
-                    put_macroblock_rows(plane, stride, margin + mbx * size, size, from);
-                    if mbx > 0 && !at_right {
-                        continue;
-                    }
-                    for line in plane.chunks_mut(stride).take(size) {
+                let (x0, at_right) = (margin + mbx * 16, mbx as i32 * 16 + 16 == plane_width);
+                for (plane, from) in planes.iter_mut().zip(&pixels.planes) {
+                    for (line, samples) in plane.chunks_mut(stride).zip(from.chunks_exact(16)) {
+                        line[x0..x0 + 16].copy_from_slice(samples);
                         if mbx == 0 {
                             let edge = line[margin];
                             line[..margin].fill(edge);
                         }
                         if at_right {
-                            let edge = line[margin + plane_width - 1];
-                            line[margin + plane_width..2 * margin + plane_width].fill(edge);
+                            let edge = line[margin + plane_width as usize - 1];
+                            line[margin + plane_width as usize..2 * margin + plane_width as usize].fill(edge);
                         }
                     }
                 }
@@ -591,9 +595,6 @@ impl TransformLayer {
     /// 변환 MB 의 참조 평면(YCbCr)을 캔버스(RGB)로 — MB 줄마다 나눠 한다. MB 안에서 `coded_blocks`(8x8, 행 우선)인 블록만 쓴다:
     /// 나머지는 구조층이 이미 정한 화소라 그대로 둔다(변환 복원으로 덮었다가 되돌리면 MB 마다 사본을 들어야 한다).
     fn store_rgb(&self, rgb: &mut [u32], mask: &[bool], coded_blocks: &[bool], threads: Option<&EncoderThreads>) {
-        if self.profile.chroma_block() == SUBSAMPLED_BLOCK {
-            return self.store_subsampled_rgb(rgb, mask, coded_blocks, threads);
-        }
         let (w, h, r) = (self.width as usize, self.height as usize, &self.reference);
         let (blocks_wide, mbs_wide) = (w / 8, self.mbs_wide as usize);
         let rows: Vec<Mutex<&mut [u32]>> = rgb.chunks_mut(w * 16).map(Mutex::new).collect();
@@ -620,44 +621,6 @@ impl TransformLayer {
                     let i = r[0].index(x0 as i32, (mby * 16 + y) as i32);
                     let n = x1 - x0;
                     ycbcr_row_to_rgb(&r[0].data[i..i + n], &r[1].data[i..i + n], &r[2].data[i..i + n], &mut out[y * w + x0..y * w + x1]);
-                }
-            }
-        });
-    }
-
-    /// `store_rgb` 의 4:2:0 판: 변환 MB 마다 색 8x8 을 MB 안에서 16x16 으로 올리고(`upsample_chroma`), 부호화 8x8 블록만 RGB 로 쓴다.
-    fn store_subsampled_rgb(&self, rgb: &mut [u32], mask: &[bool], coded_blocks: &[bool], threads: Option<&EncoderThreads>) {
-        let (w, h, r) = (self.width as usize, self.height as usize, &self.reference);
-        let (blocks_wide, blocks_high, mbs_wide) = (w / 8, h / 8, self.mbs_wide as usize);
-        let rows: Vec<Mutex<&mut [u32]>> = rgb.chunks_mut(w * 16).map(Mutex::new).collect();
-        run_jobs(threads, rows.len(), &|mby| {
-            if !mask[mby * mbs_wide..(mby + 1) * mbs_wide].contains(&true) {
-                return;
-            }
-            let mut out = rows[mby].lock().unwrap_or_else(|e| e.into_inner());
-            let (mut half, mut chroma) = ([0i16; 256], [[0i16; 256]; 2]);
-            for mbx in (0..mbs_wide).filter(|&mbx| mask[mby * mbs_wide + mbx]) {
-                // MB 안의 8x8 칸(행 우선 2x2) 중 화면 안이고 부호화된 것
-                let coded: [bool; 4] = std::array::from_fn(|q| {
-                    let (bx, by) = (mbx * 2 + (q & 1), mby * 2 + (q >> 1));
-                    bx < blocks_wide && by < blocks_high && coded_blocks[by * blocks_wide + bx]
-                });
-                if !coded.contains(&true) {
-                    continue;
-                }
-                for (plane, up) in chroma.iter_mut().enumerate() {
-                    interpolate_bilinear8(&r[plane + 1], mbx as i32 * 8, mby as i32 * 8, [0, 0], &mut half);
-                    upsample_chroma(&half, up);
-                }
-                for y in 0..16.min(h - mby * 16) {
-                    for side in 0..2 {
-                        if !coded[(y / 8) * 2 + side] {
-                            continue;
-                        }
-                        let (x0, k) = (mbx * 16 + side * 8, y * 16 + side * 8);
-                        let i = r[0].index(x0 as i32, (mby * 16 + y) as i32);
-                        ycbcr_row_to_rgb(&r[0].data[i..i + 8], &chroma[0][k..k + 8], &chroma[1][k..k + 8], &mut out[y * w + x0..y * w + x0 + 8]);
-                    }
                 }
             }
         });
@@ -695,9 +658,10 @@ impl TransformLayer {
                     if !mask[(mby * mbs_wide + mbx) as usize] {
                         continue;
                     }
-                    let (size, stride) = (current.macroblock, current.stride);
-                    let i = current.index(mbx * size, mby * size);
-                    copy_macroblock_rows(&current.data[i..], &mut reference.data[i..], stride, size as usize);
+                    for y in 0..16 {
+                        let i = current.index(mbx * 16, mby * 16 + y);
+                        reference.data[i..i + 16].copy_from_slice(&current.data[i..i + 16]);
+                    }
                     reference.extend_edges_of_macroblock(mbx, mby);
                 }
             }
@@ -755,16 +719,13 @@ impl TransformLayer {
                         } else {
                             vector_in_range(padded_width, padded_height, mbx * 16, mby * 16, 16, d.mv) && {
                                 load_history_macroblock(history[d.reference], width, height, mbx * 16 + (d.mv[0] >> 2), mby * 16 + (d.mv[1] >> 2), &mut prediction);
-                                if chroma_block == SUBSAMPLED_BLOCK {
-                                    subsample_macroblock_chroma(&mut prediction);
-                                }
                                 true
                             }
                         };
                     if !predicted {
                         return Err(format!("transform: vector out of range at macroblock ({mbx},{mby})"));
                     }
-                    let frame = DecodedFrameNeighbours { current: &self.current, mask, mbs_wide };
+                    let frame = DecodedFrameNeighbours { current: &self.current, mask, mbs_wide, chroma_block };
                     frame.reconstruct_macroblock(mbx, mby, &d, count, step, &prediction, &mut out);
                     put_macroblock(&mut self.current, mbx, mby, &out);
                     for b in 0..count {
@@ -864,23 +825,17 @@ fn predict_macroblock(reference: &[Plane; 3], padded_width: i32, padded_height: 
     true
 }
 
-/// 벡터 하나의 예측(가중 전): 밝기 8탭 1/4 화소, 색은 `chroma_interpolation`(4:2:0 이면 색 벡터 하나의 쌍선형).
+/// 벡터 하나의 예측(가중 전): 밝기 8탭 1/4 화소, 색은 `chroma_interpolation`.
 pub(crate) fn predict_unweighted(reference: &[Plane; 3], x0: i32, y0: i32, mv: [i32; 2], sharp_chroma: bool, out: &mut MacroblockPixels) {
     interpolate_luma_quarter_pel(&reference[0], x0, y0, mv, &mut out.planes[0]);
-    if reference[1].macroblock == SUBSAMPLED_BLOCK as i32 {
-        return predict_subsampled_chroma(reference, x0, y0, chroma_vector(mv, None), out);
-    }
     for plane in 1..3 {
         chroma_interpolation(sharp_chroma)(&reference[plane], x0, y0, mv, &mut out.planes[plane]);
     }
 }
 
-/// 칸마다 벡터인 예측(가중 전): 밝기 8탭, 색은 `chroma_interpolation`(4:2:0 이면 네 벡터에서 낸 색 벡터 하나의 쌍선형).
+/// 칸마다 벡터인 예측(가중 전): 밝기 8탭, 색은 `chroma_interpolation`.
 pub(crate) fn predict_four_vectors(reference: &[Plane; 3], x0: i32, y0: i32, vectors: &[[i32; 2]; 4], sharp_chroma: bool, out: &mut MacroblockPixels) {
     four_vector_plane(&reference[0], x0, y0, vectors, interpolate_luma_quarter_pel, &mut out.planes[0]);
-    if reference[1].macroblock == SUBSAMPLED_BLOCK as i32 {
-        return predict_subsampled_chroma(reference, x0, y0, chroma_vector(vectors[0], Some(vectors)), out);
-    }
     for plane in 1..3 {
         four_vector_plane(&reference[plane], x0, y0, vectors, chroma_interpolation(sharp_chroma), &mut out.planes[plane]);
     }
@@ -921,37 +876,10 @@ pub(crate) fn four_vector_plane(p: &Plane, x0: i32, y0: i32, vectors: &[[i32; 2]
 
 pub(crate) fn put_macroblock(current: &mut [Plane; 3], mbx: i32, mby: i32, px: &MacroblockPixels) {
     for (plane, from) in current.iter_mut().zip(&px.planes) {
-        let (size, stride) = (plane.macroblock, plane.stride);
-        let i = plane.index(mbx * size, mby * size);
-        put_macroblock_rows(&mut plane.data[i..], stride, 0, size as usize, from);
-    }
-}
-
-/// MB 평면 배열(16x16 행 우선)의 왼쪽 위 `size` x `size`(16 또는 4:2:0 색의 8)를 평면 줄들(줄 간격 `stride`, 열 `x0` 부터)에 옮긴다. 한 변을
-/// 상수로 펼친다 — 화면 프로필(16)의 복사가 고정 길이 복사로 남는다(스크롤 장은 참조 다시 읽기가 화면 전체라 인코더 시간에 보인다).
-#[inline(always)]
-pub(crate) fn put_macroblock_rows(rows: &mut [i16], stride: usize, x0: usize, size: usize, from: &MacroblockPlane) {
-    fn put<const SIZE: usize>(rows: &mut [i16], stride: usize, x0: usize, from: &MacroblockPlane) {
-        for (y, samples) in from.chunks_exact(16).take(SIZE).enumerate() {
-            rows[y * stride + x0..y * stride + x0 + SIZE].copy_from_slice(&samples[..SIZE]);
+        for (y, row) in from.chunks_exact(16).enumerate() {
+            let i = plane.index(mbx * 16, mby * 16 + y as i32);
+            plane.data[i..i + 16].copy_from_slice(row);
         }
-    }
-    match size {
-        16 => put::<16>(rows, stride, x0, from),
-        _ => put::<SUBSAMPLED_BLOCK>(rows, stride, x0, from),
-    }
-}
-
-/// 평면 하나의 MB 몫(`size` x `size`)을 같은 자리의 다른 평면으로(`put_macroblock_rows` 처럼 한 변을 상수로 펼친다).
-fn copy_macroblock_rows(from: &[i16], to: &mut [i16], stride: usize, size: usize) {
-    fn copy<const SIZE: usize>(from: &[i16], to: &mut [i16], stride: usize) {
-        for y in 0..SIZE {
-            to[y * stride..y * stride + SIZE].copy_from_slice(&from[y * stride..y * stride + SIZE]);
-        }
-    }
-    match size {
-        16 => copy::<16>(from, to, stride),
-        _ => copy::<SUBSAMPLED_BLOCK>(from, to, stride),
     }
 }
 
@@ -961,6 +889,8 @@ struct DecodedFrameNeighbours<'a> {
     current: &'a [Plane; 3],
     mask: &'a [bool],
     mbs_wide: i32,
+    /// 색 블록의 한 변(`ScreenCodecProfile::chroma_block`)
+    chroma_block: usize,
 }
 
 impl DecodedFrameNeighbours<'_> {
@@ -983,20 +913,6 @@ impl DecodedFrameNeighbours<'_> {
         Some((sum + 4) >> 3)
     }
 
-    /// 4:2:0 색 블록의 DC(`cell_dc` 의 색 8x8 판): MB (mx, my) 가 이번 장 변환 MB 면 그 색 8x8 의 (합 + 4) >> 3.
-    fn subsampled_chroma_dc(&self, plane: usize, mx: i32, my: i32) -> Option<i32> {
-        if mx < 0 || my < 0 || !self.mask[(my * self.mbs_wide + mx) as usize] {
-            return None;
-        }
-        let p = &self.current[plane];
-        let mut sum = 0i32;
-        for y in 0..8 {
-            let i = p.index(mx * 8, my * 8 + y);
-            sum += p.data[i..i + 8].iter().map(|&v| v as i32).sum::<i32>();
-        }
-        Some((sum + 4) >> 3)
-    }
-
     /// 블록 순서대로 복원한다(8x8 배치에서 뒤 블록의 DC 예측이 같은 MB 의 앞 블록을 읽는다).
     #[allow(clippy::too_many_arguments)]
     fn reconstruct_macroblock(&self, mbx: i32, mby: i32, d: &MacroblockData, count: usize, step: i32, prediction: &MacroblockPixels, out: &mut MacroblockPixels) {
@@ -1004,12 +920,13 @@ impl DecodedFrameNeighbours<'_> {
             *out = *prediction;
             return;
         }
-        let (blocks, _) = transform_blocks(mbx, mby, d.t16, if self.current[1].macroblock == 16 { 16 } else { SUBSAMPLED_BLOCK });
+        let (blocks, _) = transform_blocks(mbx, mby, d.t16, self.chroma_block);
         for (b, &(plane, ox, oy, gx, gy, n)) in blocks[..count].iter().enumerate() {
-            let p = if d.intra && plane > 0 && n == SUBSAMPLED_BLOCK {
-                let dc = |x, y| self.subsampled_chroma_dc(plane, x, y);
-                BlockPrediction::Intra(dc_prediction(plane, dc(mbx - 1, mby), dc(mbx - 1, mby - 1), dc(mbx, mby - 1)))
-            } else if d.intra {
+            if plane > 0 && n == HALF_RESOLUTION_CHROMA_BLOCK {
+                self.reconstruct_half_resolution_chroma_block(plane, mbx, mby, d, b, step, prediction, out);
+                continue;
+            }
+            let p = if d.intra {
                 let dc = |x, y| self.cell_dc(plane, x, y, mbx, mby, out);
                 BlockPrediction::Intra(dc_prediction(plane, dc(gx - 1, gy), dc(gx - 1, gy - 1), dc(gx, gy - 1)))
             } else {
@@ -1023,9 +940,28 @@ impl DecodedFrameNeighbours<'_> {
             reconstruct_transform_block(plane, &d.levels[b], d.level_end[b], n, zigzag, step, p, ox as usize, oy as usize, &mut out.planes[plane]);
         }
     }
+
+    /// 동영상 프로필의 색 블록 `b`(평면 `plane`) — 화면내면 평평한 DC 예측(이웃은 화면 프로필의 색 16x16 과 같은 칸), 인터면 MB 예측 위에
+    /// 반 해상도 잔차를 올려 더한다. 화면 프로필의 블록 고리를 그대로 두려고 따로 뺐다(안에 펼치면 그 고리가 커져 1080p 화면 프로필 복호가
+    /// 2 ~ 3% 느려졌다).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct_half_resolution_chroma_block(&self, plane: usize, mbx: i32, mby: i32, d: &MacroblockData, b: usize, step: i32, prediction: &MacroblockPixels, out: &mut MacroblockPixels) {
+        let (gx, gy) = (mbx * 2, mby * 2);
+        let flat;
+        let p = if d.intra {
+            let dc = |x, y| self.cell_dc(plane, x, y, mbx, mby, out);
+            flat = flat_intra_chroma_prediction(dc_prediction(plane, dc(gx - 1, gy), dc(gx - 1, gy - 1), dc(gx, gy - 1)));
+            &flat
+        } else {
+            &prediction.planes[plane]
+        };
+        reconstruct_half_resolution_chroma(&d.levels[b], d.level_end[b], step, p, &mut out.planes[plane]);
+    }
 }
 
-/// 밝기는 16x16 하나 또는 8x8 넷, 색은 평면마다 `chroma` x `chroma` 하나(4:4:4 는 16, 4:2:0 은 8 — 격자 칸은 둘 다 MB 의 왼쪽 위 칸).
+/// 밝기는 16x16 하나 또는 8x8 넷, 색은 평면마다 `chroma` x `chroma` 하나(화면 프로필 16, 동영상 프로필의 반 해상도 잔차 8 — 격자 칸은
+/// 둘 다 MB 의 왼쪽 위 칸).
 pub(crate) fn transform_blocks(mbx: i32, mby: i32, t16: bool, chroma: usize) -> ([TransformBlock; 6], usize) {
     let mut blocks = [(0, 0, 0, 0, 0, 0); 6];
     let mut count = 0;
@@ -1296,8 +1232,7 @@ impl TransformBandSyntax<'_> {
                 }
             }
             let vectors = d.four_vectors.unwrap_or([d.mv; 4]);
-            // 4:2:0 의 색은 늘 쌍선형이라 이 비트가 없다
-            d.sharp_chroma = self.chroma_block == 16 && has_fraction(&vectors) && coder.code_adaptive(&mut self.model.sharp_chroma_prediction, d.sharp_chroma);
+            d.sharp_chroma = has_fraction(&vectors) && coder.code_adaptive(&mut self.model.sharp_chroma_prediction, d.sharp_chroma);
             // 부호기: 고른 배치의 수준값이 모두 0 이면 잔차 없음이다(배치와 무관하게 복원이 예측 그대로라 같은 뜻이다)
             let has_residual = C::ENCODES && {
                 let (blocks, count) = transform_blocks(mbx, mby, d.t16, self.chroma_block);
@@ -1337,7 +1272,7 @@ impl TransformBandSyntax<'_> {
                 // 색 16x16 은 밝기 16x16 과 문맥을 따로 쓴다 — 색 잔차는 낮은 주파수에 몰리고 블록이 더 자주 빈다
                 (1, 256, if plane == 0 { 2 } else { 3 }, &ZIGZAG16_TO_ZIGZAG8)
             } else {
-                // 4:2:0 의 색 8x8 은 색 종류(3)의 칸을 쓴다 — 그 프로필에는 색 16x16 이 없어 칸이 겹치지 않는다
+                // 동영상 프로필의 색 8x8 은 색 종류(3)의 칸을 쓴다 — 그 프로필에는 색 16x16 이 없어 칸이 겹치지 않는다
                 (1, 64, if plane == 0 { 0 } else { 3 }, &IDENTITY8)
             };
             let (neighbours, coded) = if residual { self.neighbour_magnitudes(plane, bx, by) } else { ([0; 64], 0) };
@@ -1385,9 +1320,6 @@ impl DeblockingFrame<'_> {
     /// 판정을 MB 의 경계 종류(왼쪽 · 위 MB 와의 경계 / MB 안)마다 펼쳐 둔다 — 경계마다 칸 좌표에서 MB 를 다시 세던 판정이 1080p 동영상의
     /// 디블로킹 시간의 절반을 넘었다. 칸은 늘 격자 안이다(변환 MB 의 칸).
     fn filter_plane(&self, plane: usize, p: &mut Plane) {
-        if p.macroblock == SUBSAMPLED_BLOCK as i32 {
-            return self.filter_subsampled_chroma(plane, p);
-        }
         let strength = ((self.step * DEBLOCK_STRENGTH_PER_1024) >> 10).max(1);
         let (lo, hi) = if plane == 0 { (0, 1020) } else { (-512, 512) };
         let mbs_wide = self.mbs_wide as usize;
@@ -1434,34 +1366,6 @@ impl DeblockingFrame<'_> {
             }
         }
     }
-
-    /// 4:2:0 색 평면: MB 하나가 색 8x8 하나라 거르는 경계는 MB 경계뿐이다(경계 자리는 H.263 부속 J 처럼 4:2:0 색 8x8 경계, 식 · 세기는
-    /// 밝기와 같은 이 코덱의 것).
-    /// 두 MB 가 다 변환 MB 이고 둘 중 하나라도 이번 장에 그 색 블록의 계수가 있을 때 — 세로 경계를 모두 거른 뒤 가로 경계.
-    fn filter_subsampled_chroma(&self, plane: usize, p: &mut Plane) {
-        let strength = ((self.step * DEBLOCK_STRENGTH_PER_1024) >> 10).max(1);
-        let (mbs_wide, stride) = (self.mbs_wide as usize, p.stride);
-        let g = &self.grids[plane];
-        let blocks_wide = g.blocks_wide as usize;
-        // 색 블록은 MB 의 칸 넷에 같은 값으로 적혀 있다 — 왼쪽 위 칸을 본다
-        let coded = |mb: usize| {
-            let i = (mb / mbs_wide) * 2 * blocks_wide + (mb % mbs_wide) * 2;
-            g.stamp[i] == self.stamp && g.coded[i]
-        };
-        let transform_macroblocks = || self.mask.iter().enumerate().filter(|(_, &m)| m).map(|(mb, _)| (mb, mb % mbs_wide, mb / mbs_wide));
-        for (mb, mbx, mby) in transform_macroblocks() {
-            if mbx > 0 && self.mask[mb - 1] && (coded(mb - 1) || coded(mb)) {
-                let i = p.index(mbx as i32 * 8 - 2, mby as i32 * 8);
-                deblock_vertical_edge(&mut p.data[i..i + 7 * stride + 4], stride, strength, -512, 512);
-            }
-        }
-        for (mb, mbx, mby) in transform_macroblocks() {
-            if mby > 0 && self.mask[mb - mbs_wide] && (coded(mb - mbs_wide) || coded(mb)) {
-                let i = p.index(mbx as i32 * 8, mby as i32 * 8 - 2);
-                deblock_horizontal_edge(&mut p.data[i..i + 3 * stride + 8], stride, strength, -512, 512);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1488,49 +1392,75 @@ mod tests {
         assert!(clamped.planes == corner.planes, "far outside reads the nearest corner");
     }
 
-    /// 밝기 벡터 검사(`vector_in_range`)를 지난 어떤 벡터도(칸 벡터 넷의 합에서 낸 것 포함) 4:2:0 색 쌍선형이 색 평면 여백 밖을 읽지 않는다.
-    /// 최악값: 밝기 MB 왼쪽 끝 −32 → 색 −16, 오른쪽 끝 채운 폭 + 16 → 색 채운 폭/2 + 8 에서 8칸 + 쌍선형 한 칸 = 색 채운 폭/2 + 17 (끝 제외).
-    /// 쌍선형 커널은 두 몫 중 하나라도 0 이 아니면 두 축 모두 9칸을 읽으므로 모델도 그렇게 센다.
+    /// 동영상 프로필은 색 잔차만 반 해상도다 — 잔차가 없는 변환 MB(건너뛰기, 잔차 없는 인터: 벡터 하나 · 넷, 8탭 색, 밝기 보상, 앞 장 참조)는
+    /// 같은 참조에서 두 프로필이 같은 화소를 낸다(복원 = 예측). 같은 MB 문법을 각 프로필로 써서 복호기(`decode` — 디블로킹 · 캔버스 쓰기 포함)로
+    /// 푼 캔버스를 견준다. 색 잔차가 하나라도 있으면 다른 화소를 내는 것도 본다(이 시험이 반 해상도 길을 지나는지).
     #[test]
-    fn subsampled_chroma_reads_stay_inside_the_chroma_margin_for_every_vector_that_passes_the_luma_check() {
-        let (pw, ph) = (48, 32);
-        let plane = Plane::new_subsampled(pw / 2, ph / 2).unwrap();
-        let (mut lowest, mut highest_end) = (i32::MAX, i32::MIN);
-        let mut seed = 77u32;
-        let mut next = move |m: i32| {
+    fn macroblocks_without_residual_decode_to_the_same_pixels_in_both_profiles() {
+        use crate::binary_range_coder::RangeEncoder;
+        let (w, h) = (64usize, 48usize);
+        let noise = |salt: u32| -> Vec<u32> { (0..w * h).map(|i| ((i as u32 ^ salt).wrapping_mul(2654435761) >> 7) & 0x00ff_ffff).collect() };
+        let (previous, older) = (noise(0), noise(0x5a5a));
+        let mut seed = 11u32;
+        let mut next = |m: u32| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed >> 8) as i32 % m
+            (seed >> 8) % m
         };
-        let mut out = EMPTY_MACROBLOCK;
-        let mut check = |x0: i32, y0: i32, c: [i32; 2]| {
-            for axis in 0..2 {
-                let start = [x0, y0][axis] / 2 + (c[axis] >> 2);
-                let end = start + 8 + ((c[0] | c[1]) & 3 != 0) as i32;
-                let side = [pw, ph][axis] / 2;
-                assert!(start >= -PLANE_MARGIN && end <= side + PLANE_MARGIN, "origin ({x0},{y0}) chroma vector {c:?}");
-                lowest = lowest.min(start);
-                highest_end = highest_end.max(end - side);
+        let mbs = (w / 16) * (h / 16);
+        let sent: Vec<MacroblockData> = (0..mbs)
+            .map(|mb| {
+                let mut d = MacroblockData { skip: mb % 6 == 0, ..MacroblockData::default() };
+                if d.skip {
+                    return d;
+                }
+                d.reference = if mb % 6 == 1 { 1 } else { 0 };
+                let mut vector = || [next(41) as i32 - 20, next(41) as i32 - 20];
+                if d.reference > 0 {
+                    d.mv = vector().map(|v| v & !3);
+                    return d;
+                }
+                d.mv = vector();
+                if mb % 6 == 2 {
+                    d.four_vectors = Some([d.mv, vector(), vector(), vector()]);
+                }
+                d.sharp_chroma = has_fraction(&d.four_vectors.unwrap_or([d.mv; 4])) && mb % 2 == 0;
+                if mb % 6 == 3 {
+                    (d.weighted, d.weight_scale, d.weight_offset) = (true, 52, 3 * WEIGHT_OFFSET_UNIT);
+                }
+                d
+            })
+            .collect();
+        let decode = |profile: crate::ScreenCodecProfile, chroma_level: bool| -> Vec<u32> {
+            let mut writer = TransformLayer::new(w, h, profile).unwrap();
+            writer.stamp += 1;
+            let (mbs_wide, mbs_high, model, chroma_block) = (writer.mbs_wide, writer.mbs_high, writer.model, profile.chroma_block());
+            let mut syntax = band_syntaxes(&mut writer.mb_info, &mut writer.vectors, &mut writer.grids, mbs_wide, 1, &[0..mbs_high], &model, FrameVectorList::default(), TRANSFORM_REFERENCES_MAX, chroma_block).pop().unwrap();
+            let mut encoder = RangeEncoder::new(Vec::new());
+            let mut corrupt = false;
+            for (mb, d) in sent.iter().enumerate() {
+                let mut d = d.clone();
+                if chroma_level && mb == 4 {
+                    // 색 블록(밝기 16x16 다음 첫 블록)의 DC 하나
+                    (d.t16, d.levels[1][0]) = (true, 3);
+                }
+                syntax.code_macroblock(&mut encoder, mb as i32 % mbs_wide, mb as i32 / mbs_wide, &mut d, &mut corrupt);
             }
-            out = EMPTY_MACROBLOCK;
-            predict_subsampled_chroma(&[plane.clone(), plane.clone(), plane.clone()], x0, y0, c, &mut out);
+            assert!(!corrupt);
+            let part = encoder.finish();
+            let mut bytes = vec![1, 0];
+            put_transform_band_header(&mut bytes, &[0..mbs_high], std::slice::from_ref(&part));
+            bytes.extend_from_slice(&part);
+            let mut layer = TransformLayer::new(w, h, profile).unwrap();
+            layer.mark_stale_reference(&vec![true; mbs]);
+            layer.sync_stale_reference(&previous, None);
+            let mut canvas = previous.clone();
+            layer.decode(&bytes, 30, &mut canvas, &vec![true; mbs], &vec![true; (w / 8) * (h / 8)], [&previous, &older, &older, &older]).unwrap();
+            canvas
         };
-        let limit = (VECTOR_OUTSIDE_LIMIT + pw) * 4 + 8;
-        for mby in 0..ph / 16 {
-            for mbx in 0..pw / 16 {
-                let (x0, y0) = (mbx * 16, mby * 16);
-                let inside: Vec<i32> = (-limit..=limit).filter(|&v| vector_in_range(pw, ph, x0, y0, 16, [v, 0]) && vector_in_range(pw, ph, x0, y0, 16, [0, v])).collect();
-                for &v in &inside {
-                    check(x0, y0, chroma_vector([v, v], None));
-                }
-                for _ in 0..4000 {
-                    let pick = |n: &mut dyn FnMut(i32) -> i32| if n(4) == 0 { inside[if n(2) == 0 { 0 } else { inside.len() - 1 }] } else { inside[n(inside.len() as i32) as usize] };
-                    let four: [[i32; 2]; 4] = std::array::from_fn(|_| [pick(&mut next), pick(&mut next)]);
-                    check(x0, y0, chroma_vector(four[0], Some(&four)));
-                }
-            }
-        }
-        // 위 최악값이 실제로 닿는다 — 검사가 빈 것이 아니다
-        assert_eq!((lowest, highest_end), (-16, 17));
+        let screen = decode(crate::ScreenCodecProfile::Screen, false);
+        assert!(screen != previous, "the macroblocks moved something");
+        assert!(screen == decode(crate::ScreenCodecProfile::Video, false), "no residual: the same pixels in both profiles");
+        assert!(decode(crate::ScreenCodecProfile::Screen, true) != decode(crate::ScreenCodecProfile::Video, true), "a chroma residual takes the half-resolution path");
     }
 
     #[test]
@@ -1592,7 +1522,6 @@ mod tests {
     }
 
     /// MB 문법이 4x4 나눔(블록마다) · 색 필터 고르기 · 수준값을 그대로 되돌려 준다 — 부호기와 복호기가 같은 함수를 돌므로 한쪽만 바뀐 실수를 잡는다.
-    /// 동영상 프로필(4:2:0)은 색 블록이 8x8 이고 [색 8탭?] 비트가 없다 — 같은 MB 들이 그 문법으로도 돌아온다.
     #[test]
     fn macroblock_syntax_round_trips_split_blocks_weights_references_and_the_chroma_filter_choice() {
         for profile in [crate::ScreenCodecProfile::Screen, crate::ScreenCodecProfile::Video] {
@@ -1600,6 +1529,7 @@ mod tests {
         }
     }
 
+    /// 동영상 프로필은 색 블록이 8x8(반 해상도 잔차)이고 나머지 문법([색 8탭?] 포함)은 화면 프로필과 같다.
     fn macroblock_syntax_round_trip(profile: crate::ScreenCodecProfile) {
         use crate::binary_range_coder::{RangeDecoder, RangeEncoder};
         let chroma = profile.chroma_block();
@@ -1612,7 +1542,7 @@ mod tests {
         for _ in 0..8 {
             let mut d = MacroblockData { mv: [next(9) as i32 - 4, next(9) as i32 - 4], t16: next(3) == 0, ..MacroblockData::default() };
             d.split4 = std::array::from_fn(|_| !d.t16 && next(2) == 1);
-            d.sharp_chroma = chroma == 16 && has_fraction(&[d.mv]) && next(2) == 1;
+            d.sharp_chroma = has_fraction(&[d.mv]) && next(2) == 1;
             // 밝기 보상 값도 그대로 돌아와야 한다 — 같은 값 · 다른 값 · 보상 없음이 섞이게
             d.weighted = next(3) > 0;
             (d.weight_scale, d.weight_offset) = if d.weighted && next(2) == 0 { (70, -12) } else if d.weighted { (40 + next(60) as i32, (next(50) as i32 - 25) * WEIGHT_OFFSET_UNIT) } else { (64, 0) };

@@ -189,9 +189,9 @@ check(
     videoProfileVectors.every((v) => v.streamHeader.subarray(0, 4).toString("latin1") === "GSC2" && v.streamHeader.length === 10 && v.streamHeader[9] === 1 && v.frames.every((f) => typeof f.pixels === "bigint")),
   JSON.stringify(videoProfileVectors.map((v) => v.streamHeader.toString("hex"))),
 );
-// 동영상 프로필은 변환층 색이 4:2:0 이다 — 같은 그림 · 기둥 · 눈금의 화면 프로필 경우(COLUMN_VECTOR_CASES)와 화소가 다른 장이 있어야 4:2:0 길을 지난 것이다
+// 동영상 프로필은 변환층 색 잔차가 반 해상도다 — 같은 그림 · 기둥 · 눈금의 화면 프로필 경우(COLUMN_VECTOR_CASES)와 화소가 다른 장이 있어야 그 길을 지난 것이다
 check(
-  "동영상 프로필 경우가 같은 조건의 화면 프로필 경우와 손실 장에서 다른 화소를 낸다(4:2:0 변환층을 지난다)",
+  "동영상 프로필 경우가 같은 조건의 화면 프로필 경우와 손실 장에서 다른 화소를 낸다(반 해상도 색 잔차를 지난다)",
   videoProfileVectors.every((video) => {
     const screen = columnVectors.find((c) => c.width === video.width && c.height === video.height && c.columns === video.columns && c.frames.length === video.frames.length);
     return screen !== undefined && video.frames.some((frame, i) => frame.pixels !== screen.frames[i].pixels);

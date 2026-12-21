@@ -45,7 +45,7 @@ pub(crate) const ESTIMATED_BLOCK_BITS: [[f32; 5]; 6] = [
     [1.87, 3.35, 2.16, 1.58, 0.24],
 ];
 
-/// 자리 문맥 칸의 종류(0 밝기 8x8 · 1 밝기 4x4 · 2 밝기 16x16 · 3 색 — 화면 프로필은 16x16, 동영상 프로필은 4:2:0 의 8x8)마다 시작 — 칸 = 8x8 지그재그 자리(4x4 는 제 자리 16, 16x16 은
+/// 자리 문맥 칸의 종류(0 밝기 8x8 · 1 밝기 4x4 · 2 밝기 16x16 · 3 색 — 화면 프로필은 16x16, 동영상 프로필은 반 해상도 잔차 8x8)마다 시작 — 칸 = 8x8 지그재그 자리(4x4 는 제 자리 16, 16x16 은
 /// 같은 주파수의 8x8 자리). 화면내 여부는 가르지 않는다. 블록 자체의 자리(16x16 은 256칸) x 화면내로 가른 표는 85KB 라 모델을 값으로
 /// 옮기지 못하고 L1 캐시를 넘어 복호가 느려졌다 — 그보다 조금 덜 줄지만 표를 15KB 로 둔다.
 const POSITION_CONTEXT_START: [usize; 4] = [0, 64, 64 + 16, 64 + 16 + 64];
@@ -177,7 +177,7 @@ const RICE_TAIL_BASE: u32 = 3;
 
 /// 초기화 장의 적응 확률 시작값(`initial_probability_table` 형식). 적응 비트의 차례는 `TransformModel::tables_mut`.
 static TRANSFORM_INITIAL_PROBABILITIES: &[u8] = include_bytes!("transform_initial_probabilities.bin");
-/// 동영상 프로필(4:2:0)의 표 — 같은 차례 · 같은 비트 수를 그 프로필의 부호기로 개발용 장면 첫 장에서 센 것
+/// 동영상 프로필(색 잔차 반 해상도)의 표 — 같은 차례 · 같은 비트 수를 그 프로필의 부호기로 개발용 장면 첫 장에서 센 것
 /// (`train_video_transform_initial_probabilities`). 동영상 프로필의 문법이 바뀌는 동안은 얼릴 때 다시 만든다.
 static TRANSFORM_INITIAL_PROBABILITIES_VIDEO: &[u8] = include_bytes!("transform_initial_probabilities_video.bin");
 
@@ -363,7 +363,7 @@ fn code_magnitude_and_sign<C: BinaryCoder>(coder: &mut C, m: &mut TransformModel
 
 /// 계수 블록 하나(지그재그 순 수준값 `levels`). 반환 = (0 아닌 계수 수, 마지막 0 아닌 계수 자리 + 1).
 /// 부호기는 `levels` 를 읽기만 하고, 복호기는 0 으로 비워 둔 `levels` 에 읽은 계수만 적는다.
-/// kind: 0 밝기 8x8, 1 밝기 4x4, 2 밝기 16x16, 3 색(16x16 또는 4:2:0 의 8x8). component: 0 밝기, 1 색. neighbours: 왼쪽 · 위 블록의 같은 주파수 크기(min 2) 합. coded_neighbours: 왼쪽이 부호화됐나 + 2 · 위가 부호화됐나.
+/// kind: 0 밝기 8x8, 1 밝기 4x4, 2 밝기 16x16, 3 색(16x16 또는 동영상 프로필의 반 해상도 잔차 8x8). component: 0 밝기, 1 색. neighbours: 왼쪽 · 위 블록의 같은 주파수 크기(min 2) 합. coded_neighbours: 왼쪽이 부호화됐나 + 2 · 위가 부호화됐나.
 /// to_zigzag8: 이 블록의 지그재그 위치 → 8x8 지그재그 위치.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn code_coefficient_block<C: BinaryCoder>(

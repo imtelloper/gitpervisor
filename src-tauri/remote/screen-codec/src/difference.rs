@@ -18,8 +18,8 @@
 //!
 //! ## 비트열 명세(gsc1)
 //! 스트림 머리(`lib.rs`): `GSC1` · 표시 폭 u16 LE · 높이 u16 LE(1 ~ 8192) · 세로 기둥 수 u8(1 ~ 4) · 코덱 인자(지금은 0바이트 — 남으면 열기 거절).
-//! 개발 중인 동영상 프로필은 머리가 `GSC2` 이고 기둥 수 뒤에 프로필 바이트 1 이 붙는다 — 장 문법은 아래 그대로이고 변환층 안만 다르다(4:2:0 색,
-//! `transform_layer` 머리 주석).
+//! 개발 중인 동영상 프로필은 머리가 `GSC2` 이고 기둥 수 뒤에 프로필 바이트 1 이 붙는다 — 장 문법은 아래 그대로이고 변환층 안만 다르다(색 잔차가
+//! 반 해상도, `transform_layer` 머리 주석).
 //! 안쪽 그림은 두 변을 8의 배수(최소 16)로 채운 크기다. 정수는 모두 LE, varint 는 7비트씩 아래부터(최대 5바이트).
 //! 채운 그림은 세로 기둥으로 나뉘고 기둥마다 아래 장이 따로 돈다 — 기둥 경계와 기둥 장을 잇는 모양은 `screen_columns` 머리 주석. 기둥이
 //! 하나면 장은 아래 그대로다. 이 아래의 "캔버스 · 장" 은 기둥 하나의 것이다.
@@ -627,7 +627,7 @@ impl DifferenceEncoder {
                 }
             };
             let history = core.reconstruction.references();
-            let (decided_transform, decided_exact) = core.transform.decide_frame(target, candidates, reset, quality, threads, &bundle_quote, transform, history, changed);
+            let (decided_transform, decided_exact) = core.transform.decide_frame(target, candidates, reset, quality, threads, &bundle_quote, transform, history);
             estimated_transform = decided_transform;
             estimated_exact = Some(decided_exact + converted_exact.div_ceil(256));
         }
@@ -1252,7 +1252,7 @@ mod tests {
         out
     }
 
-    /// 동영상 프로필(변환층 색 4:2:0): 화면내 · 칸 벡터 넷 · 밝기 보상 · 앞 장 참조가 실제로 나오는 장면들이 인코더가 쥔 캔버스 그대로 풀리고(복원 해시도
+    /// 동영상 프로필(변환층 색 잔차 반 해상도): 화면내 · 칸 벡터 넷 · 밝기 보상 · 앞 장 참조가 실제로 나오는 장면들이 인코더가 쥔 캔버스 그대로 풀리고(복원 해시도
     /// 맞는다), 스레드 수(1 · 3 · 8 · 16)와 무관하게 같은 바이트다. 초기화 장 · 무손실 장 뒤의 변환 장, MB 격자가 16 의 배수가 아닌 크기도 지난다.
     #[test]
     fn video_profile_streams_use_every_transform_tool_and_decode_to_the_encoder_canvas() {
@@ -1341,7 +1341,7 @@ mod tests {
         train_transform_initial_probabilities_for(ScreenCodecProfile::Screen);
     }
 
-    /// 동영상 프로필(4:2:0)의 표(`transform_initial_probabilities_video.bin`) — 같은 방법으로 그 프로필의 부호기가 센다. 개발용 장면만 넣는다
+    /// 동영상 프로필(색 잔차 반 해상도)의 표(`transform_initial_probabilities_video.bin`) — 같은 방법으로 그 프로필의 부호기가 센다. 개발용 장면만 넣는다
     /// (처음 보는 장면은 학습에 쓰지 않는다).
     #[test]
     #[ignore]

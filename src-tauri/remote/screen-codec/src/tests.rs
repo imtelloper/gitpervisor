@@ -189,9 +189,14 @@ fn column_test_bgra(width: u32, height: u32, frame: u32) -> Vec<u8> {
 
 /// 장마다 (종류, 바이트) — 손실 눈금 · 초기화 · 그대로인 장이 섞인다.
 fn column_test_stream(encoder: &mut ScreenEncoder, width: u32, height: u32) -> Vec<(EncodedScreenFrame, Vec<u8>, Vec<u32>)> {
+    test_stream(encoder, width, height, &[0, 24, 24, 40, 0, 8])
+}
+
+/// `column_test_stream` 의 그림을 주어진 눈금으로(3번째 장은 2번째와 같은 그림, 4번째 장은 초기화).
+fn test_stream(encoder: &mut ScreenEncoder, width: u32, height: u32, qualities: &[u8]) -> Vec<(EncodedScreenFrame, Vec<u8>, Vec<u32>)> {
     let mut frames = Vec::new();
     let mut frame = Vec::new();
-    for (index, quality) in [0u8, 24, 24, 40, 0, 8].into_iter().enumerate() {
+    for (index, &quality) in qualities.iter().enumerate() {
         encoder.set_quality(quality);
         // 3번째 장은 2번째와 같은 그림이다 — 바뀐 기둥이 없다
         let picture = column_test_bgra(width, height, if index == 3 { 2 } else { index as u32 });
@@ -413,31 +418,32 @@ fn broken_column_lengths_counts_and_partial_resets_are_refused_without_panicking
 }
 
 /// 프로필은 스트림 머리 하나에만 있다 — 화면 프로필은 gsc1 머리 그대로(`GSC1`, 코덱 인자 0바이트), 동영상 프로필은 `GSC2` + 프로필 바이트 1.
-/// 동영상 프로필은 변환층의 색이 4:2:0 이라 손실 장의 바이트 · 화소가 화면 프로필과 다르다 — 그 장들이 홀수 크기 · 기둥 하나 · 넷에서 인코더가
-/// 쥔 화면 그대로 풀리고, 스레드 수(1 · 3 · 8 · 16)와 무관하게 같은 바이트다.
+/// 동영상 프로필은 변환층의 색 잔차가 반 해상도라 변환 MB 가 있는 장의 바이트 · 화소가 화면 프로필과 다르다 — 그 장들이 홀수 크기 · 기둥
+/// 하나 · 넷에서 인코더가 쥔 화면 그대로 풀리고, 스레드 수(1 · 3 · 8 · 16)와 무관하게 같은 바이트다.
 #[test]
 fn the_profile_lives_in_the_stream_header_and_video_frames_decode_to_the_encoder_picture() {
     let (width, height) = (520u32, 150u32);
-    let mut screen = ScreenEncoder::new_with_columns(width, height, 2, 4).unwrap();
-    let mut video = ScreenEncoder::new_with_profile(width, height, 2, 4, ScreenCodecProfile::Video).unwrap();
+    let screen = ScreenEncoder::new_with_columns(width, height, 2, 4).unwrap();
+    let video = ScreenEncoder::new_with_profile(width, height, 2, 4, ScreenCodecProfile::Video).unwrap();
     let (screen_header, video_header) = (screen.stream_header(), video.stream_header());
     assert_eq!(screen_header, [&b"GSC1"[..], &(width as u16).to_le_bytes(), &(height as u16).to_le_bytes(), &[4]].concat());
     assert_eq!(ScreenEncoder::new_with_profile(width, height, 2, 4, ScreenCodecProfile::Screen).unwrap().stream_header(), screen_header);
     assert_eq!(video_header, [&b"GSC2"[..], &screen_header[4..], &[1]].concat());
     assert_eq!((screen_stream_codec_name(&screen_header), screen_stream_codec_name(&video_header)), (Ok(SCREEN_CODEC_NAME), Ok(SCREEN_CODEC_VIDEO_DRAFT_NAME)));
     assert_eq!(screen_stream_size(&video_header), screen_stream_size(&screen_header));
-    let screen_frames = column_test_stream(&mut screen, width, height);
-    let video_frames = column_test_stream(&mut video, width, height);
-    assert!(screen_frames.iter().zip(&video_frames).any(|(s, v)| s.1 != v.1), "the video profile codes its lossy frames differently");
-
+    // 눈금 40 · 48 · 36 의 장에는 변환 MB 가 있다(눈금 24 · 8 인 `column_test_stream` 에는 없어 두 프로필이 같은 바이트다)
+    let qualities = [0u8, 40, 48, 40, 0, 36];
+    let mut differs = false;
     for (width, height, columns) in [(520u32, 150u32, 4usize), (333, 190, 1), (333, 190, 4), (97, 61, 1)] {
+        let screen = test_stream(&mut ScreenEncoder::new_with_columns(width, height, 1, columns).unwrap(), width, height, &qualities);
         let streams: Vec<_> = [1, 3, 8, 16]
             .iter()
-            .map(|&threads| column_test_stream(&mut ScreenEncoder::new_with_profile(width, height, threads, columns, ScreenCodecProfile::Video).unwrap(), width, height))
+            .map(|&threads| test_stream(&mut ScreenEncoder::new_with_profile(width, height, threads, columns, ScreenCodecProfile::Video).unwrap(), width, height, &qualities))
             .collect();
         for (threads, stream) in [3, 8, 16].iter().zip(&streams[1..]) {
             assert!(stream.iter().map(|f| &f.1).eq(streams[0].iter().map(|f| &f.1)), "{width}x{height} {columns} columns: {threads} threads");
         }
+        differs |= screen.iter().zip(&streams[0]).any(|(s, v)| s.1 != v.1);
         let header = ScreenEncoder::new_with_profile(width, height, 1, columns, ScreenCodecProfile::Video).unwrap().stream_header();
         let mut decoders: Vec<ScreenDecoder> = std::iter::once(ScreenDecoder::new(&header).unwrap()).chain((0..columns).map(|c| ScreenDecoder::for_column(&header, c).unwrap())).collect();
         for (index, (kind, frame, picture)) in streams[0].iter().enumerate() {
@@ -449,6 +455,7 @@ fn the_profile_lives_in_the_stream_header_and_video_frames_decode_to_the_encoder
             assert_eq!(&decoders[0].picture(), picture, "{width}x{height} {columns} columns frame {index}");
         }
     }
+    assert!(differs, "the video profile codes some transform frame differently");
 
     // 프로필 바이트는 정확히 하나 · 값 1 만. GSC1 머리에 붙은 바이트 · 다른 매직도 거절한다
     let fixed = &screen_header[4..];
