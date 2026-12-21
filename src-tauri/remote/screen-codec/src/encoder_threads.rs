@@ -407,6 +407,12 @@ mod tests {
     /// 기둥 넷을 흉내 낸다: 바깥 레인의 일 하나가 안쪽 레인 하나를 끝까지 몬다(파면 + 보통 회차). 일마다 한 번, 동시에 일하는 스레드는 풀의 수 이하.
     /// 돌려주는 것: 안쪽 레인 가운데 그 레인의 일을 가장 많은 스레드가 한 레인의 스레드 수.
     fn run_nested_lanes(outer: &EncoderThreads, inner: &[EncoderThreads], active: &AtomicUsize, most: &AtomicUsize) -> usize {
+        run_nested_lanes_held(outer, inner, active, most, None)
+    }
+
+    /// `held_until` 이 있으면 안쪽 레인의 일은 그 레인에 두 번째 스레드가 올 때까지(늦어도 그 시각까지) 붙든다 — 일이 짧으면(release) 돕는 스레드가
+    /// 깨기 전에 회차가 끝나, 돕기를 보는 단언이 스케줄 운에 달린다(다른 시험과 함께 돌 때 8번에 4번 빨갰다, 2026-12-21).
+    fn run_nested_lanes_held(outer: &EncoderThreads, inner: &[EncoderThreads], active: &AtomicUsize, most: &AtomicUsize, held_until: Option<Instant>) -> usize {
         let hits: Vec<Vec<AtomicUsize>> = inner.iter().map(|_| (0..64).map(|_| AtomicUsize::new(0)).collect()).collect();
         let workers: Vec<Mutex<Vec<std::thread::ThreadId>>> = inner.iter().map(|_| Mutex::new(Vec::new())).collect();
         let leaf = |lane: usize, job: usize| {
@@ -419,6 +425,9 @@ mod tests {
                 seen.push(me);
             }
             drop(seen);
+            while held_until.is_some_and(|until| Instant::now() < until) && workers[lane].lock().unwrap_or_else(|e| e.into_inner()).len() < 2 {
+                std::thread::yield_now();
+            }
             std::hint::black_box((0..200 * (lane + 1)).sum::<usize>());
             active.fetch_sub(1, Ordering::AcqRel);
         };
@@ -444,10 +453,12 @@ mod tests {
             let inner: Vec<EncoderThreads> = (0..4).map(|_| outer.lane()).collect();
             assert!(inner.iter().all(|lane| lane.count() == threads));
             let (active, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            let mut helped = 0;
             for _ in 0..200 {
-                helped = helped.max(run_nested_lanes(&outer, &inner, &active, &most));
+                run_nested_lanes(&outer, &inner, &active, &most);
             }
+            // 도울 스레드가 남을 때만 붙든다 — 남지 않으면 올 스레드가 없어 시각까지 기다리기만 한다
+            let held_until = (threads > inner.len()).then(|| Instant::now() + Duration::from_secs(10));
+            let helped = run_nested_lanes_held(&outer, &inner, &active, &most, held_until);
             assert!(most.load(Ordering::Relaxed) <= threads, "{threads} threads: {} jobs ran at once", most.load(Ordering::Relaxed));
             // 스레드가 기둥보다 많으면 남는 스레드가 기둥의 회차를 돕는다 — 레인마다 그 레인을 연 스레드 하나만 일하면 묶어 둔 것과 같다
             if threads > inner.len() {
