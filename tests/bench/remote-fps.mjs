@@ -581,7 +581,8 @@ function printCell({ cell, rows }) {
 // ① 시험 무늬 · H.264 안전망: 가짜 H.264 는 30fps 고정 · 가벼움 → 그린 장 30.0±0.5, 세 셈(host · decoded · painted)이 1% 안.
 // ② 장면 10fps · 호스트 전체: 장면이 1초에 10번만 바뀐다 → gsc 도 10.0±0.3 를 넘지 못하고, 세 셈이 맞는다. 15fps 로 두면 1080p 동영상
 //    장면의 gsc 인코드 p95(바쁜 PC 에서 80ms 안팎 — 2026-12-20)가 눈금 66.7ms 를 넘어 장면이 아니라 코덱이 상한이 된다 — 틀이 아니라 코덱을 잰다.
-// ③ 회선 kbps:2000: 잰 kbps ≤ 2040(병목을 넘지 못한다).
+// ③ 회선 kbps:2000: 잰 kbps ≤ 2040 + 한 장(병목을 넘지 못한다). 잰 kbps 는 창 안에서 호스트가 낸 장의 바이트 합이라, 2fps 안팎인 이 칸은
+//    창 끝에 걸린 한 장이 20초 평균의 2% 를 넘는다(같은 코드로 2038 · 2045 · 2067 — 2026-12-21).
 // 어긋나면 틀이 틀린 것이다 — 그 칸의 수를 믿지 마라.
 async function selfCheck() {
   const checks = [];
@@ -595,7 +596,9 @@ async function selfCheck() {
   checks.push(["② 장면 10fps → gsc 10fps", near(scene.rows[0]?.paintedFps, 10, 0.3) && agree(scene.rows[0]) && scene.rows[0].latNegative === 0]);
   const link = await runCell(parseArgs(["--scene", "video_full", "--mode", "gsc", "--host", "all", "--link", "kbps:2000,rtt:40", "--seconds", "20"]));
   printCell(link);
-  checks.push(["③ 2000kbps 를 넘지 않는다", link.rows[0]?.kbps <= 2040]);
+  const linkRow = link.rows[0];
+  const oneFrameKbps = linkRow ? linkRow.kbps / Math.max(1, linkRow.hostFps * 20) : 0;
+  checks.push(["③ 2000kbps 를 넘지 않는다", linkRow?.kbps <= 2040 + oneFrameKbps]);
   // ④ 코어 흉내: P 코어 넷(논리 0 1 10 11 = 0xc03)에 묶였고, SMT 없는 4코어 · 1080p 기둥 하나라 인코더 스레드 = 물리 4 − 1 = 3
   const p4 = await runCell(parseArgs(["--scene", "video_full", "--mode", "gsc", "--host", "p4", "--seconds", "10"]));
   printCell(p4);
