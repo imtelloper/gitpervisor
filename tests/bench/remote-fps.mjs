@@ -11,6 +11,8 @@
 //     node tests/bench/remote-fps.mjs --scene video_full --host p4 --link kbps:2000,rtt:40 --profile textFirst,videoSmooth,h264
 //   틀 검증(알려진 속도의 장면 — 아래 "틀 검증"):
 //     node tests/bench/remote-fps.mjs --check
+//   이 PC 로 일하는 중이면(칸마다 뷰어 앱 창 둘이 뜨고 포커스를 가져간다) 화면 밖 데스크톱에서 — 잰 값은 같다(그 파일의 머리 주석):
+//     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-on-hidden-desktop.ps1 -CommandLine "node tests/bench/remote-fps.mjs …"
 //
 // 인자:
 //   --scene <이름|경로>   장면 묶음(GPV_BENCH_CORPUS 폴더)의 <이름>.bgr, 또는 BGR24 파일 경로. 없으면 시험 무늬.
@@ -177,8 +179,9 @@ function setAffinity(pid, mask) {
 /** `start /affinity` 로 띄워 앱과 그 자손(WebView2 · 뷰어 net · 호스트 net)이 태어날 때부터 그 마스크다 — 선호도는 자식에게 물려간다
  *  (2026-12-20 이 PC: cmd 에서 /affinity 3 으로 띄운 cmd → powershell 손자가 3 을 읽었다). 호스트 net 은 뒤에 따로 옮긴다. */
 async function launchApp(env, viewerMask) {
-  // `start "" …` 의 빈 제목은 node 의 인자 따옴표 처리를 거치면 깨진다 — 명령줄을 통째로 넘긴다
-  const line = `/d /c start "" /wait /affinity ${viewerMask.toString(16)} "${APP_EXE}"`;
+  // `start "" …` 의 빈 제목은 node 의 인자 따옴표 처리를 거치면 깨진다 — 명령줄을 통째로 넘긴다.
+  // /b: 앱(디버그 빌드 = 콘솔 프로그램)에 새 콘솔 창을 만들어 주지 않는다 — 그 창은 측정을 숨은 데스크톱에서 돌려도 사용자 화면에 떴다
+  const line = `/d /c start "" /b /wait /affinity ${viewerMask.toString(16)} "${APP_EXE}"`;
   const cmd = spawn("cmd.exe", [line], { env: { ...process.env, ...env }, stdio: "ignore", windowsVerbatimArguments: true });
   for (let i = 0; i < 40; i++) {
     await sleep(250);
