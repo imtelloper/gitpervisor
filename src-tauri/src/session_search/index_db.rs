@@ -9,18 +9,22 @@ use sqlx::Row;
 
 use super::search_tokens::search_tokens;
 use super::turns::SessionTurn;
-use super::SessionSearchHit;
+use super::analysis::{SessionFact, SessionTurnAnalysis};
+use super::{SessionFactRow, SessionSearchHit};
 use crate::claude_resume::SessionAgent;
 
 /// 바꾸면 다음 실행에서 색인을 버리고 다시 만든다(`PRAGMA user_version`). 스키마뿐 아니라 턴 추출 규칙(`turns.rs`)이 바뀔 때도 올린다 —
 /// 안 바뀐 파일은 다시 읽지 않으므로 옛 규칙으로 만든 행이 남는다.
-const SESSION_INDEX_SCHEMA_VERSION: i64 = 5;
+const SESSION_INDEX_SCHEMA_VERSION: i64 = 6;
+/// 이 판에서 6 으로는 버리지 않고 열만 더한다(`migrate_session_index_v5_to_v6`) — 버리면 원본이 지워진 턴(§12-4)이 영영 사라진다.
+const SESSION_INDEX_SCHEMA_V5: i64 = 5;
 
 /// `turn_fts` 의 두 열에는 `search_tokens` 로 이미 자른 토큰을 공백으로 이어 넣는다 — `answer_tokens` 는 `answer_text`(자연어
 /// 질의), `keyword_tokens` 는 `keyword_text`(식별자 질의, §5). 한 열에 다 넣으면 자연어 순위가 묽어진다(§2.1).
 /// unicode61 은 `_` 를 구분자로 보므로 tokenchars 로 붙여 둔다 — 안 그러면 `try_clone` 이 try · clone 구절 검색이 돼 통째 토큰의 정확 일치가 사라진다.
 const SESSION_INDEX_SCHEMA: &[&str] = &[
     "DROP TABLE IF EXISTS turn_fts",
+    "DROP TABLE IF EXISTS turn_fact",
     "DROP TABLE IF EXISTS turn",
     "DROP TABLE IF EXISTS indexed_file",
     // source_missing = 원본 jsonl 이 디스크에서 사라졌다(Claude Code 가 한 달쯤 지난 기록을 스스로 지운다 — 행은 남긴다, §12-4).
@@ -30,10 +34,18 @@ const SESSION_INDEX_SCHEMA: &[&str] = &[
        cwd TEXT, source_missing INTEGER NOT NULL DEFAULT 0)",
     // ponytail: 원문 그대로 저장(2026-12-14 이 기계 133개 파일·1,876턴에 20MB, DB 전체 39MB) — 커지면 압축하거나 원본 jsonl 에서 다시 뽑는다
     "CREATE TABLE turn (id INTEGER PRIMARY KEY, path TEXT NOT NULL, turn_no INTEGER NOT NULL, ts_ms INTEGER,
-       answer_text TEXT NOT NULL, keyword_text TEXT NOT NULL, embedding BLOB, embed_model TEXT, UNIQUE(path, turn_no))",
+       answer_text TEXT NOT NULL, keyword_text TEXT NOT NULL, embedding BLOB, embed_model TEXT,
+       importance REAL, analysis_version INTEGER, UNIQUE(path, turn_no))",
+    SESSION_TURN_FACT_TABLE,
+    SESSION_TURN_FACT_INDEX,
     "CREATE VIRTUAL TABLE turn_fts USING fts5(answer_tokens, keyword_tokens, content='', contentless_delete=1,
        tokenize=\"unicode61 remove_diacritics 0 tokenchars '_'\")",
 ];
+
+// 세션 분석(§13) — `importance` 0~10, `analysis_version` = 이 판의 분석 규칙(`analysis::SESSION_ANALYSIS_VERSION`)으로 처리했다(NULL = 아직).
+// 분석이 돌았는데 importance 가 NULL 이면 모델 답을 못 읽어 건너뛴 턴이다. 사실은 턴마다 여럿이라 따로 둔다.
+const SESSION_TURN_FACT_TABLE: &str = "CREATE TABLE turn_fact (turn_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL)";
+const SESSION_TURN_FACT_INDEX: &str = "CREATE INDEX turn_fact_turn ON turn_fact(turn_id)";
 
 pub(crate) async fn open_session_index_db(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let opts = SqliteConnectOptions::new()
@@ -43,7 +55,9 @@ pub(crate) async fn open_session_index_db(path: &Path) -> Result<SqlitePool, sql
         .synchronous(SqliteSynchronous::Normal);
     let pool = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await?;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
-    if version != SESSION_INDEX_SCHEMA_VERSION {
+    if version == SESSION_INDEX_SCHEMA_V5 {
+        migrate_session_index_v5_to_v6(&pool).await?;
+    } else if version != SESSION_INDEX_SCHEMA_VERSION {
         recreate_session_index_schema(&pool).await?;
     }
     Ok(pool)
@@ -53,6 +67,20 @@ pub(crate) async fn open_session_index_db(path: &Path) -> Result<SqlitePool, sql
 async fn recreate_session_index_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     for stmt in SESSION_INDEX_SCHEMA {
+        sqlx::query(stmt).execute(&mut *tx).await?;
+    }
+    sqlx::query(&format!("PRAGMA user_version = {SESSION_INDEX_SCHEMA_VERSION}")).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+async fn migrate_session_index_v5_to_v6(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for stmt in [
+        "ALTER TABLE turn ADD COLUMN importance REAL",
+        "ALTER TABLE turn ADD COLUMN analysis_version INTEGER",
+        SESSION_TURN_FACT_TABLE,
+        SESSION_TURN_FACT_INDEX,
+    ] {
         sqlx::query(stmt).execute(&mut *tx).await?;
     }
     sqlx::query(&format!("PRAGMA user_version = {SESSION_INDEX_SCHEMA_VERSION}")).execute(&mut *tx).await?;
@@ -142,6 +170,11 @@ pub(crate) async fn replace_session_turns(
     turns: &[SessionTurn],
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM turn_fact WHERE turn_id IN (SELECT id FROM turn WHERE path = ?1 AND turn_no >= ?2)")
+        .bind(&file.path)
+        .bind(i64::from(from_turn_no))
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM turn_fts WHERE rowid IN (SELECT id FROM turn WHERE path = ?1 AND turn_no >= ?2)")
         .bind(&file.path)
         .bind(i64::from(from_turn_no))
@@ -199,13 +232,17 @@ pub(crate) async fn set_session_file_missing(pool: &SqlitePool, path: &str, miss
 }
 
 const SESSION_HIT_COLUMNS: &str =
-    "f.agent, f.session_id, f.project_dir, t.turn_no, t.ts_ms, t.answer_text, f.cwd, f.source_missing";
+    "f.agent, f.session_id, f.project_dir, t.turn_no, t.ts_ms, t.answer_text, f.cwd, f.source_missing, t.importance, t.id";
+/// `SESSION_HIT_COLUMNS` 뒤에 붙는 열의 위치.
+const SESSION_HIT_NEXT_COLUMN: usize = 10;
 
-/// `SESSION_HIT_COLUMNS` 순서의 행 → hit. 모르는 agent 는 None(이 판이 쓴 줄이 아니다).
-fn session_hit_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Option<SessionSearchHit>, sqlx::Error> {
+/// `SESSION_HIT_COLUMNS` 순서의 행 → (턴 id, hit). 사실은 비어 있다 — `attach_session_turn_facts` 가 채운다. 모르는 agent 는 None
+/// (이 판이 쓴 줄이 아니다).
+fn session_hit_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Option<(i64, SessionSearchHit)>, sqlx::Error> {
     let agent: String = r.try_get(0)?;
     let Some(agent) = session_agent_from_key(&agent) else { return Ok(None) };
-    Ok(Some(SessionSearchHit {
+    let id: i64 = r.try_get(9)?;
+    Ok(Some((id, SessionSearchHit {
         agent,
         session_id: r.try_get(1)?,
         project_dir: r.try_get(2)?,
@@ -215,7 +252,30 @@ fn session_hit_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Option<SessionSea
         cwd: r.try_get(6)?,
         source_missing: r.try_get::<i64, _>(7)? != 0,
         match_snippet: None,
-    }))
+        importance: r.try_get::<Option<f64>, _>(8)?.map(|v| v as f32),
+        facts: Vec::new(),
+    })))
+}
+
+/// 턴들의 사실을 붙인다 — 한 번의 질의로(턴마다 묻지 않는다). 순서는 넣은 순서(rowid).
+async fn attach_session_turn_facts(pool: &SqlitePool, hits: &mut [(i64, SessionSearchHit)]) -> Result<(), sqlx::Error> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let ids_json = format!("[{}]", hits.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(","));
+    let rows: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT turn_id, key, value FROM turn_fact WHERE turn_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid")
+            .bind(ids_json)
+            .fetch_all(pool)
+            .await?;
+    let mut by_id: HashMap<i64, Vec<SessionFact>> = HashMap::new();
+    for (id, key, value) in rows {
+        by_id.entry(id).or_default().push(SessionFact { key, value });
+    }
+    for (id, hit) in hits.iter_mut() {
+        hit.facts = by_id.remove(id).unwrap_or_default();
+    }
+    Ok(())
 }
 
 /// `fts_query` 는 열 필터까지 붙은 MATCH 식(`session_fts_match`). 순위는 bm25(작을수록 잘 맞는다). 둘째 값은 그 턴의
@@ -234,31 +294,35 @@ pub(crate) async fn query_session_turns(
     .bind(i64::from(limit))
     .fetch_all(pool)
     .await?;
-    let mut hits = Vec::with_capacity(rows.len());
+    let (mut hits, mut keyword_texts) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
     for r in rows {
         if let Some(hit) = session_hit_from_row(&r)? {
-            hits.push((hit, r.try_get(8)?));
+            hits.push(hit);
+            keyword_texts.push(r.try_get::<String, _>(SESSION_HIT_NEXT_COLUMN)?);
         }
     }
-    Ok(hits)
+    attach_session_turn_facts(pool, &mut hits).await?;
+    Ok(hits.into_iter().map(|(_, h)| h).zip(keyword_texts).collect())
 }
 
 /// 턴 id 들 → hit, 준 순서 그대로(뜻 검색의 내적 순위).
 pub(crate) async fn session_turn_hits(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<SessionSearchHit>, sqlx::Error> {
     let ids_json = format!("[{}]", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
     let rows = sqlx::query(&format!(
-        "SELECT {SESSION_HIT_COLUMNS}, t.id FROM turn t JOIN indexed_file f ON f.path = t.path
+        "SELECT {SESSION_HIT_COLUMNS} FROM turn t JOIN indexed_file f ON f.path = t.path
          WHERE t.id IN (SELECT value FROM json_each(?1))"
     ))
     .bind(ids_json)
     .fetch_all(pool)
     .await?;
-    let mut by_id = HashMap::with_capacity(rows.len());
+    let mut hits = Vec::with_capacity(rows.len());
     for r in rows {
         if let Some(hit) = session_hit_from_row(&r)? {
-            by_id.insert(r.try_get::<i64, _>(8)?, hit);
+            hits.push(hit);
         }
     }
+    attach_session_turn_facts(pool, &mut hits).await?;
+    let mut by_id: HashMap<i64, SessionSearchHit> = hits.into_iter().collect();
     Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
 }
 
@@ -326,6 +390,100 @@ pub(crate) async fn session_embed_counts(pool: &SqlitePool, model_id: &str) -> R
     Ok((embedded as u32, processed as u32, total as u32))
 }
 
+// ── 세션 분석(§13) ──
+
+/// 아직 이 판의 규칙으로 분석 안 한 턴 하나 — 최신부터(`ts_ms` 없는 턴은 맨 뒤).
+pub(crate) async fn session_analysis_target(pool: &SqlitePool, version: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, answer_text FROM turn WHERE analysis_version IS NOT ?1 ORDER BY ts_ms DESC NULLS LAST, id DESC LIMIT 1",
+    )
+    .bind(version)
+    .fetch_optional(pool)
+    .await
+}
+
+/// 턴 하나의 분석 결과를 한 트랜잭션으로 넣는다. None = 모델 답을 못 읽어 건너뛴다(중요도 없이 처리 표시만). 그사이 증분 갱신이 턴을
+/// 다시 만들었으면 옛 id 가 없어 아무것도 쓰지 않는다 — 새 행은 다음 차례의 대상이 된다.
+pub(crate) async fn store_session_analysis(
+    pool: &SqlitePool,
+    turn_id: i64,
+    version: i64,
+    analysis: Option<&SessionTurnAnalysis>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query("UPDATE turn SET importance = ?2, analysis_version = ?3 WHERE id = ?1")
+        .bind(turn_id)
+        .bind(analysis.map(|a| f64::from(a.importance)))
+        .bind(version)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::query("DELETE FROM turn_fact WHERE turn_id = ?1").bind(turn_id).execute(&mut *tx).await?;
+    if updated > 0 {
+        for f in analysis.map_or(&[][..], |a| &a.facts[..]) {
+            sqlx::query("INSERT INTO turn_fact (turn_id, key, value) VALUES (?1, ?2, ?3)")
+                .bind(turn_id)
+                .bind(&f.key)
+                .bind(&f.value)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await
+}
+
+/// (이 판으로 분석한 턴(건너뜀 포함), 전체 턴).
+pub(crate) async fn session_analysis_counts(pool: &SqlitePool, version: i64) -> Result<(u32, u32), sqlx::Error> {
+    let (done, total): (i64, i64) =
+        sqlx::query_as("SELECT count(*) FILTER (WHERE analysis_version = ?1), count(*) FROM turn").bind(version).fetch_one(pool).await?;
+    Ok((done as u32, total as u32))
+}
+
+/// 사실 목록 — 작업 경로(cwd) 안에서 같은 키는 가장 나중 턴의 값이 지금 값이고 앞의 것은 `superseded` 다. `needle` 은 키 · 값의
+/// 부분 문자열(대소문자 무시, ASCII 만). 최신 순.
+// ponytail: 키가 글자 그대로 같을 때만 대체로 본다 — 모델이 같은 것을 다른 키로 부르면 둘 다 "지금 값"으로 남는다. 문제 되면 키를
+// 임베딩해 가까운 키끼리 묶는다.
+pub(crate) async fn query_session_facts(
+    pool: &SqlitePool,
+    needle: Option<&str>,
+    include_superseded: bool,
+    limit: u32,
+) -> Result<Vec<SessionFactRow>, sqlx::Error> {
+    let pattern = needle.map(|n| format!("%{}%", n.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+    let rows = sqlx::query(
+        "SELECT * FROM (
+           SELECT fa.key, fa.value, t.ts_ms, f.cwd, f.agent, f.session_id, t.turn_no, t.importance, f.source_missing,
+                  ROW_NUMBER() OVER (PARTITION BY COALESCE(f.cwd, ''), lower(fa.key) ORDER BY t.ts_ms DESC NULLS LAST, t.id DESC) AS rank
+           FROM turn_fact fa JOIN turn t ON t.id = fa.turn_id JOIN indexed_file f ON f.path = t.path
+         )
+         WHERE (?1 OR rank = 1) AND (?2 IS NULL OR key LIKE ?2 ESCAPE '\\' OR value LIKE ?2 ESCAPE '\\')
+         ORDER BY ts_ms DESC NULLS LAST LIMIT ?3",
+    )
+    .bind(include_superseded)
+    .bind(pattern)
+    .bind(i64::from(limit))
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let agent: String = r.try_get(4)?;
+        let Some(agent) = session_agent_from_key(&agent) else { continue };
+        out.push(SessionFactRow {
+            key: r.try_get(0)?,
+            value: r.try_get(1)?,
+            ts_ms: r.try_get(2)?,
+            cwd: r.try_get(3)?,
+            agent,
+            session_id: r.try_get(5)?,
+            turn_no: r.try_get::<i64, _>(6)? as u32,
+            importance: r.try_get::<Option<f64>, _>(7)?.map(|v| v as f32),
+            source_missing: r.try_get::<i64, _>(8)? != 0,
+            superseded: r.try_get::<i64, _>(9)? != 1,
+        });
+    }
+    Ok(out)
+}
+
 /// (턴 수, 파일 수, DB 바이트). 바이트는 페이지 수 × 페이지 크기 — WAL 에 아직 남은 몫은 빠진다.
 pub(crate) async fn session_index_counts(pool: &SqlitePool) -> Result<(u32, u32, u64), sqlx::Error> {
     let turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM turn").fetch_one(pool).await?;
@@ -370,6 +528,34 @@ mod tests {
         assert!(hit(r#""clone""#).await.is_empty());
         let version_now: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await.unwrap();
         assert_eq!(version_now, SESSION_INDEX_SCHEMA_VERSION);
+    }
+
+    /// 5 판 DB 는 버리지 않고 열만 더한다 — 원본이 지워진 턴이 남아 있어야 한다.
+    #[tokio::test]
+    async fn session_search_schema_v5_migrates_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let opts = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+            let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+            sqlx::query(
+                "CREATE TABLE turn (id INTEGER PRIMARY KEY, path TEXT NOT NULL, turn_no INTEGER NOT NULL, ts_ms INTEGER,
+                   answer_text TEXT NOT NULL, keyword_text TEXT NOT NULL, embedding BLOB, embed_model TEXT, UNIQUE(path, turn_no))",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO turn (path, turn_no, answer_text, keyword_text) VALUES ('gone', 0, 'kept', 'kept')").execute(&pool).await.unwrap();
+            sqlx::query("PRAGMA user_version = 5").execute(&pool).await.unwrap();
+            pool.close().await;
+        }
+        let pool = open_session_index_db(&path).await.unwrap();
+        let kept: Vec<(String, Option<f64>, Option<i64>)> =
+            sqlx::query_as("SELECT answer_text, importance, analysis_version FROM turn").fetch_all(&pool).await.unwrap();
+        assert_eq!(kept, [("kept".to_string(), None, None)]);
+        sqlx::query("INSERT INTO turn_fact (turn_id, key, value) VALUES (1, 'k', 'v')").execute(&pool).await.unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await.unwrap();
+        assert_eq!(version, SESSION_INDEX_SCHEMA_VERSION);
     }
 
     #[tokio::test]

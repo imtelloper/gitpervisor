@@ -134,8 +134,11 @@ pub async fn llm_chat(
     let (abort_handle, abort_reg) = AbortHandle::new_pair();
     {
         let mut g = state.llm_inflight.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_some() {
-            return Err(IpcError::new(ErrorCode::Busy, crate::i18n::text_db::llm_chat_busy()));
+        match g.as_ref() {
+            // 백그라운드 분석은 사람이 기다리는 요청에 자리를 내준다 — 끊긴 쪽은 그 턴을 나중에 다시 한다.
+            Some((id, bg)) if id == LLM_BACKGROUND_REQUEST_ID => bg.abort(),
+            Some(_) => return Err(IpcError::new(ErrorCode::Busy, crate::i18n::text_db::llm_chat_busy())),
+            None => {}
         }
         *g = Some((req.request_id.clone(), abort_handle));
     }
@@ -218,6 +221,95 @@ async fn run_chat(
         }
     }
     Ok(acc.out)
+}
+
+/// 백그라운드 작업(세션 분석 — `session_search/analysis.rs`)이 `llm_inflight` 에 거는 요청 id. `llm_chat` 이 오면 이 자리를 뺏는다.
+pub(crate) const LLM_BACKGROUND_REQUEST_ID: &str = "background:session-analysis";
+/// 턴 하나(입력 2,400자 안팎 + JSON 출력)에 4B 모델 GPU 로 수 초, CPU 로 수십 초다 — 멈춘 서버에 매달리지 않을 만큼.
+const BACKGROUND_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BackgroundLlmError {
+    /// 사람이 보낸 요청이 자리를 쓰고 있거나 방금 뺏어 갔다 — 잠시 뒤 다시 한다.
+    Busy,
+    /// 서버를 못 띄우거나 닿지 않는다(모델 없음 · 메모리 부족 · 외부 서버 거절 등) — 사유.
+    Unavailable(String),
+}
+
+/// 백그라운드용 한 번 묻기 — 스트리밍 없이 JSON 스키마로 묶은 답 본문(`message.content`)을 돌려준다. 설정의 대화 상대를 그대로 쓴다:
+/// 관리형이면 로컬 llama-server, 외부 모드면 그 서버(사용자가 LAN 에 둔 vLLM 등 — 2026-12-21 사용자 지시로 허용, 대화 턴이 그 서버로
+/// 간다는 것은 설정 안내에 적었다). `llm_inflight` 를 백그라운드 id 로 잡아 사람 요청과 겹치지 않는다(로컬 서버는 `-np 1`).
+// ponytail: 코딩 에이전트 중계(`relay.rs`)는 `llm_inflight` 를 쓰지 않아 그 요청과는 서버 대기열에서 줄을 선다 — 분석 한 턴(수 초)만큼
+// 에이전트 응답이 늦을 수 있다. 문제 되면 중계 요청이 도는 동안 분석을 쉬게 한다.
+pub(crate) async fn llm_background_json(
+    app: &AppHandle,
+    state: &AppState,
+    messages: Vec<ChatMsg>,
+    schema: serde_json::Value,
+    max_tokens: u32,
+) -> Result<String, BackgroundLlmError> {
+    let (abort_handle, abort_reg) = AbortHandle::new_pair();
+    {
+        let mut g = state.llm_inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() {
+            return Err(BackgroundLlmError::Busy);
+        }
+        *g = Some((LLM_BACKGROUND_REQUEST_ID.to_string(), abort_handle));
+    }
+    let _guard = InflightGuard { state, request_id: LLM_BACKGROUND_REQUEST_ID.to_string() };
+    let work = async {
+        let silent = Channel::new(|_| Ok(()));
+        let ep = server::ensure_server(app, state, &silent, None).await.map_err(|e| BackgroundLlmError::Unavailable(e.to_string()))?;
+        server::touch_activity(state);
+        let reply = background_json_request(&ep.base, ep.key.as_deref(), &ep.model, &messages, &schema, max_tokens).await;
+        server::touch_activity(state);
+        reply.map_err(BackgroundLlmError::Unavailable)
+    };
+    match tokio::time::timeout(BACKGROUND_REQUEST_TIMEOUT, Abortable::new(work, abort_reg)).await {
+        Err(_) => Err(BackgroundLlmError::Unavailable(crate::i18n::text_db::llm_chat_timeout().into())),
+        // 사람 요청이 자리를 뺏었다.
+        Ok(Err(_aborted)) => Err(BackgroundLlmError::Busy),
+        Ok(Ok(r)) => r,
+    }
+}
+
+/// 백그라운드 요청 한 번(스트리밍 없음, JSON 스키마로 묶음) — 실패는 사유 문자열. 실기 시험(`session_analysis_real_machine`)도 이 함수를 쓴다.
+pub(crate) async fn background_json_request(
+    base: &str,
+    key: Option<&str>,
+    model: &str,
+    messages: &[ChatMsg],
+    schema: &serde_json::Value,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        // Qwen3 사고 모드 차단 — 분류에 불필요하고 JSON 앞에 생각이 붙는다. 다른 모델은 이 키를 무시한다.
+        "chat_template_kwargs": { "enable_thinking": false },
+        "response_format": { "type": "json_schema", "json_schema": { "name": "result", "schema": schema } },
+    });
+    let mut r = server::http().post(format!("{base}/v1/chat/completions"));
+    if let Some(key) = key {
+        r = r.bearer_auth(key);
+    }
+    let failed = |e: &dyn std::fmt::Display| crate::i18n::text_tools::session_analysis_request_failed(e);
+    let resp = r.json(&body).send().await.map_err(|e| failed(&e))?;
+    let code = resp.status();
+    let text = resp.text().await.map_err(|e| failed(&e))?;
+    if !code.is_success() {
+        return Err(crate::i18n::text_db::llm_chat_server_error(code, &text.chars().take(300).collect::<String>()));
+    }
+    background_reply_content(&text).ok_or_else(|| failed(&text.chars().take(300).collect::<String>()))
+}
+
+/// 스트리밍 아닌 응답 본문 → 첫 선택지의 `message.content`.
+fn background_reply_content(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    v.get("choices")?.get(0)?.get("message")?.get("content")?.as_str().map(str::to_string)
 }
 
 /// 진행 중인 요청 취소 — id가 다르면 아무 일도 하지 않는다(이미 끝난 요청의 늦은 취소가 다음
@@ -303,6 +395,14 @@ mod tests {
         assert_eq!(acc.out.text, "안녕하세요");
         assert!(!acc.out.text.contains('\u{FFFD}'), "대체 문자가 섞였다");
         assert!(buf.is_empty(), "완결된 줄만 잘라야 한다");
+    }
+
+    #[test]
+    fn background_reply_content_reads_first_message() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"{\"importance\":3}"}}]}"#;
+        assert_eq!(background_reply_content(body).as_deref(), Some(r#"{"importance":3}"#));
+        assert_eq!(background_reply_content(r#"{"error":"x"}"#), None);
+        assert_eq!(background_reply_content("not json"), None);
     }
 
     /// `finish_reason: "stop"`은 잘림이 아니다 — 여기서 true가 되면 정상 응답마다 "잘렸습니다"가 뜬다.

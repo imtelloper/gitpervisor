@@ -123,6 +123,8 @@ const ko = {
   modelPreparing: "준비 중…",
   modelDownloadFailed: "모델을 받지 못했습니다",
   modelCancel: "취소",
+  importanceTitle: (n: number) => `중요도 ${n}/10 — LLM 이 매긴 값입니다`,
+  factsHeading: "뽑은 사실",
   sourceMissing: "원본 없음",
   sourceMissingTitle:
     "기록 파일이 지워졌습니다(Claude Code 는 오래된 기록을 스스로 지웁니다) — 내용만 남아 있고 이어서 열 수 없습니다",
@@ -233,6 +235,8 @@ export const sessionsText = defineText(ko, {
     modelPreparing: "Preparing…",
     modelDownloadFailed: "Couldn't download the model",
     modelCancel: "Cancel",
+    importanceTitle: (n) => `Importance ${n}/10 — scored by the LLM`,
+    factsHeading: "Extracted facts",
     sourceMissing: "Source gone",
     sourceMissingTitle:
       "The transcript file was deleted (Claude Code removes old transcripts on its own) — only the text is left, so it can't be resumed",

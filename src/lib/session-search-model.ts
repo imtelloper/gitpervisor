@@ -12,7 +12,7 @@ import { errorMessage, ipc, isIpcError, type LlmProgress } from "./ipc";
 export const SESSION_SEARCH_MODEL_BYTES = 634_553_760;
 /** Rust `SESSION_EMBED_PROGRESS_NAME` — 이 이름이 아닌 진행은 먼저 받는 llama.cpp 런타임이다. */
 const SESSION_SEARCH_MODEL_PROGRESS_NAME = "session-search-model";
-// 색인 · 임베딩이 도는 동안 숫자가 움직이게 — 세션 기록 창의 주기 조회와 같은 간격.
+// 색인 · 임베딩 · 분석이 도는 동안 숫자가 움직이게 — 세션 기록 창의 주기 조회와 같은 간격.
 const SESSION_SEARCH_STATUS_POLL_MS = 2_000;
 
 export const SESSION_SEARCH_STATUS_KEY = ["session-search-status"] as const;
@@ -25,7 +25,9 @@ export function useSessionSearchStatus(enabled = true) {
     enabled,
     staleTime: 5_000,
     refetchInterval: (q) =>
-      q.state.data?.indexing || q.state.data?.embedding ? SESSION_SEARCH_STATUS_POLL_MS : false,
+      q.state.data?.indexing || q.state.data?.embedding || q.state.data?.analyzing
+        ? SESSION_SEARCH_STATUS_POLL_MS
+        : false,
     refetchIntervalInBackground: true,
   });
 }

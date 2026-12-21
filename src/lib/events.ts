@@ -13,6 +13,7 @@ import type { SyncOp } from "../stores/ops";
 import type { RepoStatus, SttFinishedEvent, VideoExportFinished, VideoExportProgress } from "./ipc";
 import type { PmChangedEvent } from "./pm-types";
 import { ipc } from "./ipc";
+import { SESSION_SEARCH_STATUS_KEY } from "./session-search-model";
 
 interface RepoChanged {
   projectId: string;
@@ -357,6 +358,8 @@ export function attachRepoEvents(qc: QueryClient, onlyProjectId?: string) {
   // 메인 창만 구독한다 — 설정 편집은 여기서만 한다.
   void listen("settings://changed", () => {
     void qc.invalidateQueries({ queryKey: ["settings"] });
+    // 세션 분석(sessionAnalysis)을 켜고 끈 것이 상태 줄(analysisEnabled · 진행)에 바로 보이게.
+    void qc.invalidateQueries({ queryKey: SESSION_SEARCH_STATUS_KEY });
   });
 
   void listen<OpProgress>("repo://op-progress", (e) => {

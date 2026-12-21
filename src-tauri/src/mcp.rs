@@ -197,7 +197,9 @@ struct McpToggles {
 /// 토글에 막힌 도구면 거절 사유, 쓸 수 있으면 None. 막힌 도구는 목록에서도 뺀다.
 fn tool_refusal(def: &Value, toggles: McpToggles) -> Option<String> {
     let name = def["name"].as_str().unwrap_or("");
-    if name == crate::mcp_session_search_tool::SEARCH_SESSIONS_TOOL && !toggles.session_search {
+    let session_tool =
+        [crate::mcp_session_search_tool::SEARCH_SESSIONS_TOOL, crate::mcp_session_search_tool::SESSION_FACTS_TOOL].contains(&name);
+    if session_tool && !toggles.session_search {
         return Some(format!(
             "`{name}` is turned off — the user can enable it in Gitpervisor Settings › AI › MCP server"
         ));
@@ -432,6 +434,7 @@ Returns `project:path:line: text`, at most 200 lines.",
     defs.extend(crate::mcp_terminal_tools::mcp_terminal_tool_defs());
     defs.extend(crate::mcp_pm_tools::mcp_pm_tool_defs());
     defs.push(crate::mcp_session_search_tool::mcp_session_search_tool_def());
+    defs.push(crate::mcp_session_search_tool::mcp_session_facts_tool_def());
     defs
 }
 
@@ -591,6 +594,9 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Result<String, 
         }
         crate::mcp_session_search_tool::SEARCH_SESSIONS_TOOL => {
             crate::mcp_session_search_tool::call_mcp_search_sessions(app, &state, args).await
+        }
+        crate::mcp_session_search_tool::SESSION_FACTS_TOOL => {
+            crate::mcp_session_search_tool::call_mcp_session_facts(app, &state, args).await
         }
         n if n.starts_with("pm_") => crate::mcp_pm_tools::call_mcp_pm_tool(app, n, args),
         _ => crate::mcp_terminal_tools::call_mcp_terminal_tool(app, &state, name, args).await,
@@ -817,13 +823,19 @@ mod tests {
     /// 실제 호출까지 가지 않는다.
     #[test]
     fn mcp_session_search_toggle_hides_and_refuses_independently_of_writes() {
-        let tool = crate::mcp_session_search_tool::SEARCH_SESSIONS_TOOL;
+        // `session_facts` 도 같은 대화 기록에서 나오므로 같은 토글이다.
+        for tool in [crate::mcp_session_search_tool::SEARCH_SESSIONS_TOOL, crate::mcp_session_search_tool::SESSION_FACTS_TOOL] {
+            mcp_session_tool_toggle_case(tool);
+        }
+    }
+
+    fn mcp_session_tool_toggle_case(tool: &str) {
         let called = std::cell::RefCell::new(Vec::<String>::new());
         let call = |name: &str, _: &Value| {
             called.borrow_mut().push(name.to_string());
             Ok("ok".to_string())
         };
-        let def = tool_defs().into_iter().find(|t| t["name"] == tool).expect("search_sessions 정의");
+        let def = tool_defs().into_iter().find(|t| t["name"] == tool).expect("세션 도구 정의");
         assert!(!is_write_tool(&def), "읽기 도구다 — 쓰기 토글에 묶이면 안 된다");
         let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{"query":"x"}}});
         for writes in [false, true] {

@@ -3,8 +3,9 @@
 지난 Claude Code·Codex 세션에서 "그때 어떻게 정했지"를 찾는다. 세션 기록 창의 검색을 제목·프롬프트에서
 **턴 내용 전체**로 넓히고, 같은 검색을 MCP 도구로도 연다. 2026-12-14.
 
-출발점은 ChatSorter(대화 기억 API) 검토다. 그쪽의 중요도 채점·사실 추출·감쇠는 들이지 않는다 — 메시지마다
-LLM 을 불러야 하고(`-np 1` 인 내장 서버와 부딪힌다), 검색만으로 원하는 것을 대부분 얻는다.
+출발점은 ChatSorter(대화 기억 API) 검토다. 처음(M0~M3)에는 중요도 채점·사실 추출을 들이지 않았다 — 메시지마다 LLM 을
+불러야 하고(`-np 1` 인 내장 서버와 부딪힌다), 검색만으로 원하는 것을 대부분 얻는다. 2026-12-21 사용자 요청으로 둘을 **켜는 기능**으로
+더했다(§13 — 기본 꺼짐, 사람 요청에 양보). ChatSorter 서비스 자체는 쓰지 않는다 — 전부 로컬(또는 사용자가 LAN 에 둔 서버)에서 돈다.
 
 ## 1. 목표와 비목표
 
@@ -16,7 +17,7 @@ LLM 을 불러야 하고(`-np 1` 인 내장 서버와 부딪힌다), 검색만�
 - 세 OS 같은 코드. Claude 와 Codex 를 같은 색인에 넣는다.
 
 **비목표**
-- 사실(key/value) 추출, 중요도 채점, 자동 요약, 감쇠·삭제 정책.
+- 자동 요약, 감쇠·삭제 정책. (사실 추출 · 중요도 채점은 §13 에서 켜는 기능으로 더했다.)
 - 도구 출력 원문(파일 내용·빌드 로그) 색인.
 - 서브에이전트 기록 파일(`<세션>/subagents/*.jsonl`)의 개별 색인 — 그 최종 보고는 부모 세션에 들어 있다.
 - 벡터 DB(FAISS 등) — §4.3 규모에서 전수 비교로 충분하다.
@@ -334,3 +335,62 @@ type SessionSemanticResult = { hits: SessionSearchHit[]; embedding: { done: numb
 **실측 못 한 것**: 임베딩 서버는 Windows(Vulkan, 외장 GPU)와 Linux(CPU 빌드, 우분투 VM — §10)에서 띄워 봤다.
 macOS(Metal) · GPU 없는 Windows 는 실기 필수다. 화면은 격리 앱에서 실제 기록으로 눌러 확인했고(모델 받기 · 취소 · 삭제,
 뜻 결과가 붙는 과정, 색인 지우기, 원본을 지운 턴의 표시), 회귀는 e2e 80 이 본다(§10).
+
+## 13. 중요도 채점 · 사실 추출 (2026-12-21)
+
+ChatSorter 의 중요도 채점 · 사실 추출을 로컬로 옮겼다. 감쇠 · 삭제는 넣지 않았다(색인은 지우지 않는 것이 이 설계의 전제다, §4.2).
+
+**켜는 법**: 설정 › AI › 세션 내용 검색 › "턴마다 중요도 · 사실 뽑기"(`session_analysis`, 기본 꺼짐). 수 GB 모델을 백그라운드로 띄우거나
+대화 턴을 외부 서버로 보내는 일이라 따로 켠다.
+
+**누가 묻나**: 설정의 대화 상대 그대로(`ensure_server`) — 관리형이면 `llm_model` 의 로컬 llama-server, 외부 모드면 그 OpenAI 호환 서버.
+처음엔 외부 모드를 막았는데, 사용자가 LAN 에 둔 vLLM 서버를 쓰라고 해서 열었다(설정 안내에 "대화 턴이 그 서버로 전송된다"를 적었다).
+
+**사람 요청과의 순서**(`llm/chat.rs`): 분석은 `llm_inflight` 를 백그라운드 id(`LLM_BACKGROUND_REQUEST_ID`)로 잡는다. 사람의 `llm_chat`
+(요약 · 번역 · 리포트)이 오면 그 자리를 뺏고(분석 요청을 abort), 분석은 15초 쉬고 같은 턴을 다시 한다. 반대로 사람 요청이 쓰는 중이면
+분석이 기다린다. `// ponytail:` 코딩 에이전트 중계(`relay.rs`)는 `llm_inflight` 를 쓰지 않아 서버 대기열에서 줄을 선다.
+
+**언제 도나**: 색인 회차가 끝날 때(임베딩 채우기 옆), 설정 저장 때(`set_settings` → `session_analysis_wake`), 상태 조회 때. 최신 턴부터
+하나씩, 이미 돌면 그 회차가 끝까지 한다. LLM 을 못 쓰면(모델 없음 · 메모리 부족 · 서버 거절) 사유를 상태에 남기고 5분 쉰다. 설정을 끄면
+다음 턴 앞에서 멈춘다.
+
+**묻는 것**(`session_search/analysis.rs`): 입력은 `answer_text`(프롬프트 600자 + 마지막 답 1,800자). 응답은 JSON 스키마
+(`response_format: json_schema`)로 묶는다 — `{importance: 0~10 정수, facts: [{key, value}] 최대 3}`. 프롬프트의 기준:
+- 중요도: 9~10 사용자가 앞으로 지킬 규칙 · 결정 · 선호, 확인된 사고 원인 / 6~8 이유 있는 설계 선택, 드러나지 않던 버그 수정, 결정을 가른
+  측정값 / 3~5 일상 구현 · UI 손질 / 0~2 잡담 · 상태 확인. "대부분은 3~5" 를 명시했다(없으면 일상 UI 수정에도 7~8 이 붙었다).
+- 사실: 몇 달 뒤 찾을 것만, 보통 0~1개. 바꾼 파일 목록 · 테스트 수 · dev 서버 주소 · 그때의 메모리 수치는 사실이 아니다. 키는 나중에 같은
+  것이 바뀌면 다시 쓸 수 있는 snake_case 영어, 값은 **사용자 프롬프트의 언어**로 한 문장(없으면 한국어 대화에도 영어 값이 나왔다).
+- 파싱(`parse_session_turn_analysis`)은 첫 `{` ~ 마지막 `}` 만 읽고, 중요도를 0~10 으로 자르고, 키를 소문자 · `_` 로 맞추고 빈 값 · 같은 키를
+  버린다. 못 읽은 답은 그 턴만 건너뛴다(중요도 없이 처리 표시 — 영원히 다시 묻지 않는다).
+- 프롬프트 · 스키마 · 파싱을 바꾸면 `SESSION_ANALYSIS_VERSION` 을 올린다 — 옛 규칙으로 처리한 턴이 다시 대상이 된다.
+
+**저장**(스키마 6 — 5 에서는 버리지 않고 열만 더한다. 버리면 원본이 지워진 턴이 사라진다):
+```sql
+ALTER TABLE turn ADD COLUMN importance REAL;          -- NULL = 아직 · 못 읽음
+ALTER TABLE turn ADD COLUMN analysis_version INTEGER; -- NULL = 아직
+CREATE TABLE turn_fact (turn_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
+```
+증분 갱신이 마지막 턴을 다시 만들면 그 턴의 사실도 지우고 다시 분석한다.
+
+**대체(supersede)**: 같은 작업 경로(cwd) 안에서 같은 키가 나중 턴에 다시 나오면 그 값이 지금 값이고 앞의 것은 `superseded` 다(창 함수
+`ROW_NUMBER() OVER (PARTITION BY cwd, lower(key))`). `// ponytail:` 키가 글자 그대로 같을 때만 — 모델이 같은 것을 다른 키로 부르면 둘 다
+남는다. 문제 되면 키를 임베딩해 가까운 키끼리 묶는다.
+
+**쓰는 곳**:
+- 검색 결과(`SessionSearchHit.importance` · `facts`) — 세션 기록 창 행에 ★중요도 배지(7 이상 강조), 펼치면 "뽑은 사실".
+- MCP `search_sessions` 에 `min_importance` 인자, 결과 머리줄에 `importance N`, 본문 앞에 `fact key: value`.
+- MCP `session_facts { query?, project?, include_superseded?, limit? }` — 지금 값 사실 목록(최신 순). `search_sessions` 와 같은 토글
+  (`mcp_session_search`) 뒤에 있다.
+- 순위에는 섞지 않는다(§5 — 섞은 순위가 가른 순위보다 나빴다). 필요하면 거르기(`min_importance`)로 쓴다.
+
+**상태**(`session_search_status`): `analysisEnabled` · `analyzing` · `analyzedTurns` · `analysisError`.
+
+**실측**(2026-12-21, `session_analysis_real_machine` — 사용자의 LAN vLLM 서버 `qwen3.6-35b-heretic` FP8, 이 PC 의 최신 턴):
+- 1차 프롬프트 12턴: 읽기 실패 0, 턴당 p50 4.6초. 사실이 영어로 나왔고, 일상 UI 수정이 7~8점이었고, `available_memory` · `modified_file`
+  같은 잡음이 섞였다.
+- 보정 뒤 14턴: 읽기 실패 0, 턴당 p50 2.3초 · 최대 3.5초. 사실은 한국어, 일상 수정 3점 · 기준이 담긴 턴 7점.
+- 남은 것: 사소한 턴에서도 사실이 하나씩 나온다.
+
+로컬 llama-server(Qwen3-8B · Gemma 4 12B)로는 재지 않았다 — 실기 당시 커밋 여유가 14GB 라 미뤘다. 이 PC 한 달치(약 1,900턴)는 LAN 서버로
+약 1시간 10분이다.
+

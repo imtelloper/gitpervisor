@@ -1,4 +1,5 @@
-// AI › 세션 내용 검색 소제목(DOCS/session-search-design.md) — 색인 상태 · 뜻 검색 모델 받기/삭제 · 색인 지우기.
+// AI › 세션 내용 검색 소제목(DOCS/session-search-design.md) — 색인 상태 · 뜻 검색 모델 받기/삭제 · 턴 분석(중요도 · 사실, §13) ·
+// 색인 지우기.
 //
 // 모델 내려받기 상태는 세션 기록 창의 안내 줄과 같은 스토어(lib/session-search-model)를 쓴다 — 한쪽에서 받는 중이면
 // 다른 쪽에서도 진행률이 보이고 두 번 누를 수 없다.
@@ -16,9 +17,9 @@ import {
 } from "../../../lib/session-search-model";
 import { useUi } from "../../../stores/ui";
 import { subHeading } from "./AiSection";
-import { Hl } from "./shared";
+import { Hl, type SectionProps } from "./shared";
 
-export function SessionSearchSection({ hl }: { hl: Set<string> }) {
+export function SessionSearchSection({ form, update, hl }: SectionProps) {
   const msg = useMessages();
   const t = msg.settings.sessionSearch;
   const qc = useQueryClient();
@@ -74,6 +75,13 @@ export function SessionSearchSection({ hl }: { hl: Set<string> }) {
           <>
             <span>{t.statusLine(st.turns, formatBytes(st.dbBytes))}</span>
             {st.modelInstalled && <span>{t.embedded(st.embeddedTurns, st.turns)}</span>}
+            {st.analysisEnabled && <span>{t.analyzed(st.analyzedTurns, st.turns)}</span>}
+            {st.analyzing && (
+              <span className="flex items-center gap-1 text-fg-dim">
+                <Loader2 size={11} className="animate-spin" />
+                {t.analyzing}
+              </span>
+            )}
             {(st.indexing || st.embedding) && (
               <span className="flex items-center gap-1 text-fg-dim">
                 <Loader2 size={11} className="animate-spin" />
@@ -124,6 +132,26 @@ export function SessionSearchSection({ hl }: { hl: Set<string> }) {
           )}
         </div>
       </Hl>
+
+      <Hl id="sessionAnalysis" hl={hl}>
+        <label className="flex items-start gap-2">
+          <input
+            type="checkbox"
+            checked={form.sessionAnalysis}
+            onChange={(e) => update("sessionAnalysis", e.target.checked)}
+            className="mt-0.5 accent-accent"
+          />
+          <span>
+            {t.analysisToggle}
+            <span className="block text-[11px] text-fg-dim">{t.analysisHint}</span>
+          </span>
+        </label>
+      </Hl>
+      {st?.analysisEnabled && st.analysisError && (
+        <div className="truncate text-[11px] text-warn" title={st.analysisError}>
+          {t.analysisError(st.analysisError)}
+        </div>
+      )}
 
       <Hl id="sessionSearchIndexReset" hl={hl}>
         <div className="flex items-center gap-2">

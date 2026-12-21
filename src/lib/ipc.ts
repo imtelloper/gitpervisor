@@ -391,6 +391,7 @@ export interface Settings {
   mcpToken: string; // Bearer 토큰 — 켤 때 McpSection 이 만든다, 비면 서버가 안 뜬다
   mcpAllowWrites: boolean; // 기본 false — 쓰기 도구(터미널 열기·입력)를 연다(DOCS/agent-worktree-orchestration-design.md §4.1)
   mcpSessionSearch: boolean; // 기본 false — 읽기 도구 search_sessions(지난 대화 검색)를 연다. 쓰기 토글과 독립(DOCS/session-search-design.md §9)
+  sessionAnalysis: boolean; // 기본 false — 세션 검색 색인의 턴마다 설정의 LLM 이 중요도 · 사실을 뽑는다(DOCS/session-search-design.md §13)
 }
 
 /** 저장된 설정 기준의 MCP 서버 상태 — 폼의 미저장 값과 다를 수 있다. */
@@ -1815,6 +1816,14 @@ export interface SessionSearchHit {
   sourceMissing: boolean;
   /** 식별자 길에서 왜 걸렸는지 — 넓은 본문(도구 입력·중간 답) 속 질의 식별자 앞뒤 100자. answerText 에 없는 일치를 보여 준다. */
   matchSnippet?: string;
+  /** 세션 분석(§13)의 중요도 0~10. 아직 분석 안 했거나 건너뛴 턴은 null. */
+  importance: number | null;
+  /** 세션 분석이 뽑은 사실(최대 3개). 분석 전이면 빈 배열. */
+  facts: SessionFact[];
+}
+export interface SessionFact {
+  key: string;
+  value: string;
 }
 /** 어느 길로 찾았나 — 식별자 질의는 넓은 본문, 그 밖은 좁은 본문 BM25(설계 §5). 뜻 검색은 별도 커맨드(sessionSearchSemanticQuery)다. */
 export type SessionSearchRoute = "identifier" | "keyword";
@@ -1845,6 +1854,14 @@ export interface SessionSearchStatus {
   embedding: boolean;
   /** 마지막 채우기가 서버를 못 써서 멈춘 사유(메모리 부족 · 런타임 없음 등). */
   embedError: string | null;
+  /** 설정 sessionAnalysis(저장된 값). */
+  analysisEnabled: boolean;
+  /** 세션 분석이 도는 중인가. */
+  analyzing: boolean;
+  /** 지금 분석 규칙으로 처리한 턴 수(건너뜀 포함). */
+  analyzedTurns: number;
+  /** 마지막 분석이 LLM 을 못 써서 멈춘 사유(모델 없음 · 메모리 부족 · 서버 거절 등). */
+  analysisError: string | null;
 }
 
 // ---- 재시작 뒤 Claude·Codex 세션 이어서 열기(claude_resume.rs · DOCS/task/78) ----

@@ -6,7 +6,9 @@
 //! 진행률을 같이 돌려준다. 세션 파일은 뒤에 붙기만 하므로 파일마다 마지막 턴의 시작 위치부터 다시 읽는다 — 마지막 턴은
 //! 진행 중일 수 있어 매번 다시 만든다. 원본이 사라진 파일(Claude Code 가 한 달쯤 지난 기록을 지운다)의 턴은 남긴다.
 //! 임베딩은 키워드 색인 뒤에 최신 턴부터 백그라운드로 채운다 — 임베딩이 없는 턴도 키워드로는 바로 찾힌다.
+//! 설정 `session_analysis` 를 켜면 같은 자리에서 턴마다 중요도 · 사실을 뽑는 분석(§13, `analysis.rs`)도 깨운다.
 
+mod analysis;
 mod embed_server;
 mod index_db;
 mod search_tokens;
@@ -34,11 +36,13 @@ use crate::error::{ErrorCode, IpcError};
 use crate::i18n::{text_db, text_tools};
 use crate::llm::acquire;
 use crate::state::AppState;
+use analysis::{SessionAnalysisError, SESSION_ANALYSIS_VERSION};
 use embed_server::{SessionEmbedError, SESSION_EMBED_MODEL, SESSION_EMBED_PROGRESS_NAME};
 use index_db::IndexedSessionFile;
 use search_tokens::search_fts_query;
 use turns::SessionTurn;
 
+pub use analysis::SessionFact;
 pub(crate) use embed_server::session_embed_server_kill;
 
 const SESSION_SEARCH_DEFAULT_LIMIT: u32 = 50;
@@ -60,6 +64,26 @@ pub struct SessionSearchHit {
     /// 식별자 길에서 왜 걸렸는지 — `keyword_text` 안 질의 식별자 앞뒤 100자. `answer_text` 에 없는 일치를 보여 준다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_snippet: Option<String>,
+    /// 세션 분석(§13)의 중요도 0~10. 아직 분석 안 했거나 건너뛴 턴은 None.
+    pub importance: Option<f32>,
+    /// 세션 분석이 뽑은 사실(최대 3개). 분석 전이면 비어 있다.
+    pub facts: Vec<SessionFact>,
+}
+
+/// 사실 하나와 그 출처 턴 — MCP `session_facts` 가 쓴다. `superseded` = 같은 작업 경로에서 같은 키가 나중 턴에 다시 나왔다.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFactRow {
+    pub key: String,
+    pub value: String,
+    pub ts_ms: Option<i64>,
+    pub cwd: Option<String>,
+    pub agent: SessionAgent,
+    pub session_id: String,
+    pub turn_no: u32,
+    pub importance: Option<f32>,
+    pub source_missing: bool,
+    pub superseded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -123,6 +147,14 @@ pub struct SessionSearchStatus {
     pub embedding: bool,
     /// 마지막 채우기가 서버를 못 써서 멈춘 사유(메모리 부족 · 런타임 없음 등). 다음 채우기가 성공하면 지워진다.
     pub embed_error: Option<String>,
+    /// 설정 `session_analysis`.
+    pub analysis_enabled: bool,
+    /// 세션 분석(§13)이 도는 중인가.
+    pub analyzing: bool,
+    /// 지금 분석 규칙으로 처리한 턴 수(건너뜀 포함).
+    pub analyzed_turns: u32,
+    /// 마지막 분석이 LLM 을 못 써서 멈춘 사유. 다음 분석이 끝까지 돌면 지워진다.
+    pub analysis_error: Option<String>,
 }
 
 /// 회차가 끝난 뒤 이 안에 온 질의는 파일을 다시 나열하지 않는다. 살아 있는 세션 파일은 계속 자라므로, 없으면 화면이 열려 있는
@@ -130,6 +162,10 @@ pub struct SessionSearchStatus {
 const SESSION_SYNC_MIN_INTERVAL: Duration = Duration::from_secs(15);
 /// 채우기가 서버를 못 써서 멈추면 이만큼 다시 깨우지 않는다 — 질의마다 메모리 부족인 서버 기동을 되풀이하지 않게.
 const SESSION_EMBED_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// 분석이 LLM 을 못 써서 멈추면 이만큼 다시 깨우지 않는다 — 모델이 없거나 메모리가 모자란 서버 기동을 질의마다 되풀이하지 않게.
+const SESSION_ANALYSIS_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+/// 사람 요청이 LLM 을 쓰는 동안 분석이 쉬는 간격.
+const SESSION_ANALYSIS_BUSY_WAIT: Duration = Duration::from_secs(15);
 
 pub(crate) struct SessionIndex {
     pool: SqlitePool,
@@ -150,6 +186,19 @@ pub(crate) struct SessionIndex {
     embed_error: Mutex<Option<String>>,
     embed_failed_at: Mutex<Option<Instant>>,
     embed_retry_interval: Duration,
+    analyzing: AtomicBool,
+    analysis_error: Mutex<Option<String>>,
+    analysis_failed_at: Mutex<Option<Instant>>,
+    analysis_retry_interval: Duration,
+}
+
+/// 세션 분석이 도는 동안 쥐는 표 — 동시에 하나만 돈다.
+struct SessionAnalysisRunning<'a>(&'a SessionIndex);
+
+impl Drop for SessionAnalysisRunning<'_> {
+    fn drop(&mut self) {
+        self.0.analyzing.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 갱신이 도는 동안 쥐는 표 — 놓으면(패닉 포함) 다음 갱신이 시작할 수 있고, 끝난 시각이 남는다.
@@ -195,7 +244,26 @@ impl SessionIndex {
             embed_error: Mutex::new(None),
             embed_failed_at: Mutex::new(None),
             embed_retry_interval: SESSION_EMBED_RETRY_INTERVAL,
+            analyzing: AtomicBool::new(false),
+            analysis_error: Mutex::new(None),
+            analysis_failed_at: Mutex::new(None),
+            analysis_retry_interval: SESSION_ANALYSIS_RETRY_INTERVAL,
         }
+    }
+
+    /// 이미 돌고 있거나 직전 분석이 LLM 을 못 써서 멈춘 지 얼마 안 됐으면 None.
+    fn try_begin_analysis_fill(&self) -> Option<SessionAnalysisRunning<'_>> {
+        let failed = *self.analysis_failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        if failed.is_some_and(|t| t.elapsed() < self.analysis_retry_interval) {
+            return None;
+        }
+        self.analyzing.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok()?;
+        Some(SessionAnalysisRunning(self))
+    }
+
+    fn set_analysis_error(&self, reason: Option<String>) {
+        *self.analysis_failed_at.lock().unwrap_or_else(|e| e.into_inner()) = reason.as_ref().map(|_| Instant::now());
+        *self.analysis_error.lock().unwrap_or_else(|e| e.into_inner()) = reason;
     }
 
     fn generation(&self) -> u64 {
@@ -450,6 +518,7 @@ async fn refresh_session_index(app: &AppHandle, index: &'static SessionIndex) {
                     log::warn!("[session-search] 색인 갱신 실패: {e}");
                 }
                 wake_session_embed_fill(&app, index);
+                wake_session_analysis_fill(&app, index);
             });
         }
         Ok(None) => {}
@@ -486,6 +555,95 @@ fn wake_session_embed_fill(app: &AppHandle, index: &'static SessionIndex) {
         })
         .await;
     });
+}
+
+/// 분석을 하나만 돌리고 결과(사유)를 상태에 남긴다. 모델 호출은 주입 — 테스트가 llama 없이 돌린다.
+async fn fill_session_analysis<E, F, Fut>(index: &SessionIndex, enabled: E, busy_wait: Duration, analyze: F)
+where
+    E: Fn() -> bool,
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<analysis::SessionTurnAnalysis, SessionAnalysisError>>,
+{
+    let Some(_running) = index.try_begin_analysis_fill() else { return };
+    match analysis::run_session_analysis_fill(index, enabled, busy_wait, analyze).await {
+        Ok(()) => index.set_analysis_error(None),
+        Err(reason) => {
+            log::warn!("[session-analysis] 분석 멈춤: {reason}");
+            index.set_analysis_error(Some(reason));
+        }
+    }
+}
+
+fn session_analysis_enabled(app: &AppHandle) -> bool {
+    app.state::<AppState>().settings.read().unwrap_or_else(|e| e.into_inner()).session_analysis
+}
+
+/// 설정이 켜져 있으면 백그라운드 분석을 깨운다(이미 돌면 그 회차가 끝까지 한다). 설정의 대화 상대(관리형 채팅 서버 또는 외부 서버)에
+/// 턴을 하나씩 묻는다.
+fn wake_session_analysis_fill(app: &AppHandle, index: &'static SessionIndex) {
+    if !session_analysis_enabled(app) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let enabled_app = app.clone();
+        fill_session_analysis(index, || session_analysis_enabled(&enabled_app), SESSION_ANALYSIS_BUSY_WAIT, |text| {
+            let app = app.clone();
+            async move {
+                let state = app.state::<AppState>();
+                let reply = crate::llm::chat::llm_background_json(
+                    &app,
+                    state.inner(),
+                    analysis::session_analysis_messages(&text),
+                    analysis::session_analysis_schema(),
+                    analysis::SESSION_ANALYSIS_MAX_TOKENS,
+                )
+                .await
+                .map_err(|e| match e {
+                    crate::llm::chat::BackgroundLlmError::Busy => SessionAnalysisError::Busy,
+                    crate::llm::chat::BackgroundLlmError::Unavailable(m) => SessionAnalysisError::Unavailable(m),
+                })?;
+                analysis::parse_session_turn_analysis(&reply).map_err(SessionAnalysisError::Unreadable)
+            }
+        })
+        .await;
+    });
+}
+
+/// 설정 저장(`set_settings`) 뒤 — 분석을 막 켰으면 질의를 기다리지 않고 시작한다. 색인이 비어 있으면 갱신부터 깨운다(회차 끝에 분석도 깨운다).
+pub(crate) fn session_analysis_wake(app: &AppHandle) {
+    if !session_analysis_enabled(app) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        match session_index(&app).await {
+            Ok(index) => {
+                // 실패 쉼을 풀어 준다 — 사용자가 모델을 받고 다시 켠 경우.
+                index.set_analysis_error(None);
+                refresh_session_index(&app, index).await;
+                wake_session_analysis_fill(&app, index);
+            }
+            Err(e) => log::warn!("[session-analysis] 색인 열기 실패: {e}"),
+        }
+    });
+}
+
+const SESSION_FACTS_MAX_LIMIT: u32 = 200;
+
+/// 사실 목록(MCP `session_facts`) — 색인 갱신 · 분석을 깨우고 기다리지 않는다.
+pub(crate) async fn session_search_facts(
+    app: &AppHandle,
+    needle: Option<&str>,
+    include_superseded: bool,
+    limit: u32,
+) -> Result<Vec<SessionFactRow>, IpcError> {
+    let index = session_index(app).await?;
+    refresh_session_index(app, index).await;
+    wake_session_analysis_fill(app, index);
+    index_db::query_session_facts(&index.pool, needle, include_superseded, limit.clamp(1, SESSION_FACTS_MAX_LIMIT))
+        .await
+        .map_err(|e| index.db_error(e))
 }
 
 #[tauri::command(async)]
@@ -576,6 +734,7 @@ async fn reset_session_index_now(index: &SessionIndex) -> Result<(), IpcError> {
     index_db::reset_session_index(&index.pool).await.map_err(|e| index.db_error(e))?;
     *index.last_sync_end.lock().unwrap_or_else(|e| e.into_inner()) = None;
     index.set_embed_error(None);
+    index.set_analysis_error(None);
     Ok(())
 }
 
@@ -637,19 +796,24 @@ async fn query_session_index(index: &SessionIndex, query: &str, limit: u32) -> R
 #[tauri::command(async)]
 pub async fn session_search_status(app: AppHandle) -> Result<SessionSearchStatus, IpcError> {
     let index = session_index(&app).await?;
+    // 설정 화면이 분석 진행을 보는 동안 멈춘 분석(사람 요청에 양보 뒤 끝남 등)을 다시 깨운다 — 돌고 있으면 아무 일도 없다.
+    wake_session_analysis_fill(&app, index);
     session_search_status_of(&app, index).await
 }
 
 async fn session_search_status_of(app: &AppHandle, index: &SessionIndex) -> Result<SessionSearchStatus, IpcError> {
     let model = embed_server::installed_session_embed_model(app);
     // 방금 is_file 로 확인한 파일이라 stat 실패는 그사이 지워진 경합뿐 — 카탈로그 크기로 둔다.
-    session_index_status(index, model.map(|p| std::fs::metadata(p).map_or(SESSION_EMBED_MODEL.size, |m| m.len()))).await
+    let mut st = session_index_status(index, model.map(|p| std::fs::metadata(p).map_or(SESSION_EMBED_MODEL.size, |m| m.len()))).await?;
+    st.analysis_enabled = session_analysis_enabled(app);
+    Ok(st)
 }
 
 /// `model_bytes` 가 Some 이면 모델이 설치돼 있다(뜻 검색 스위치 = 모델 파일).
 async fn session_index_status(index: &SessionIndex, model_bytes: Option<u64>) -> Result<SessionSearchStatus, IpcError> {
     let (turns, files, db_bytes) = index_db::session_index_counts(&index.pool).await.map_err(|e| index.db_error(e))?;
     let (embedded_turns, _, _) = index_db::session_embed_counts(&index.pool, SESSION_EMBED_MODEL.id).await.map_err(|e| index.db_error(e))?;
+    let (analyzed_turns, _) = index_db::session_analysis_counts(&index.pool, SESSION_ANALYSIS_VERSION).await.map_err(|e| index.db_error(e))?;
     Ok(SessionSearchStatus {
         turns,
         files,
@@ -661,6 +825,11 @@ async fn session_index_status(index: &SessionIndex, model_bytes: Option<u64>) ->
         model_bytes,
         embedding: index.embedding.load(Ordering::SeqCst),
         embed_error: index.embed_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        // 설정은 앱 핸들이 있는 쪽(`session_search_status_of`)이 채운다.
+        analysis_enabled: false,
+        analyzing: index.analyzing.load(Ordering::SeqCst),
+        analyzed_turns,
+        analysis_error: index.analysis_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     })
 }
 
@@ -1327,6 +1496,238 @@ mod tests {
             let exe = dir.join(art.exe_rel);
             (dir.join(".ok").is_file() && exe.is_file()).then_some(exe)
         })
+    }
+
+    /// 질문 번호 = 중요도(10 넘으면 10), 사실은 모든 턴이 같은 키(`favorite_fruit`)에 그 턴의 과일 — 같은 작업 경로라 가장 나중 턴만
+    /// 지금 값이다. "rotten" 이 든 턴은 읽지 못한 답, "busy" 는 사람 요청이 쓰는 중(한 번만), "down" 은 서버 없음.
+    fn fake_analyze<'a>(
+        calls: &'a RefCell<Vec<String>>,
+        busy_once: &'a std::cell::Cell<bool>,
+    ) -> impl FnMut(String) -> std::future::Ready<Result<analysis::SessionTurnAnalysis, SessionAnalysisError>> + 'a {
+        move |text: String| {
+            calls.borrow_mut().push(text.clone());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            let out = if first.contains("down") {
+                Err(SessionAnalysisError::Unavailable("server down".into()))
+            } else if first.contains("busy") && busy_once.replace(false) {
+                Err(SessionAnalysisError::Busy)
+            } else if first.contains("rotten") {
+                Err(SessionAnalysisError::Unreadable("not json".into()))
+            } else {
+                let no: f32 = first.trim_start_matches("질문").split(' ').next().unwrap().parse().unwrap();
+                let word = first.split(' ').nth(1).unwrap_or_default().to_string();
+                Ok(analysis::SessionTurnAnalysis {
+                    importance: no.min(10.0),
+                    facts: vec![SessionFact { key: "favorite_fruit".into(), value: word }],
+                })
+            };
+            std::future::ready(out)
+        }
+    }
+
+    async fn analysis_rows(index: &SessionIndex) -> Vec<(i64, Option<f64>, Option<i64>)> {
+        sqlx::query_as("SELECT turn_no, importance, analysis_version FROM turn ORDER BY turn_no").fetch_all(&index.pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_analysis_fill_newest_first_and_hits_carry_importance_and_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let index = test_index(dir.path()).await;
+        let file = root.join("F--repo").join(format!("{A}.jsonl"));
+        let mut lines = fruit_session(4);
+        lines.extend([prompt_at("질문4 rotten", "2026-12-01T00:04:30.000Z"), reply("답")]);
+        lines.extend([prompt_at("질문5 busy", "2026-12-01T00:05:00.000Z"), reply("답")]);
+        write_lines(&file, &lines, false);
+        sync(&index, &root).await;
+
+        let (calls, busy) = (RefCell::new(Vec::new()), std::cell::Cell::new(true));
+        fill_session_analysis(&index, || true, Duration::ZERO, fake_analyze(&calls, &busy)).await;
+        let asked: Vec<String> = calls.borrow().iter().map(|t| t.lines().next().unwrap().to_string()).collect();
+        assert_eq!(asked[..2], ["질문5 busy", "질문5 busy"], "사람 요청이 쓰는 중이면 쉬고 같은 턴을 다시 묻는다");
+        assert_eq!(asked[2], "질문4 rotten", "최신 턴부터");
+        assert_eq!(asked.len(), 7);
+        let rows = analysis_rows(&index).await;
+        assert!(rows.iter().all(|(_, _, v)| *v == Some(SESSION_ANALYSIS_VERSION)), "{rows:?}");
+        assert_eq!(rows[4].1, None, "읽지 못한 답은 중요도 없이 처리 표시만");
+        assert_eq!(rows[3].1, Some(3.0));
+        assert_eq!(index.analysis_error.lock().unwrap_or_else(|e| e.into_inner()).clone(), None);
+        let st = session_index_status(&index, None).await.unwrap();
+        assert_eq!((st.analyzed_turns, st.turns, st.analyzing), (6, 6, false));
+
+        // 다 했으면 부르지 않는다.
+        calls.borrow_mut().clear();
+        fill_session_analysis(&index, || true, Duration::ZERO, fake_analyze(&calls, &busy)).await;
+        assert!(calls.borrow().is_empty());
+
+        // 검색 결과(키워드 · 뜻 둘 다)에 중요도와 사실이 붙는다.
+        let hits = search(&index, "질문3").await;
+        let hit = hits.iter().find(|h| h.turn_no == 3).expect("질문3 턴");
+        assert_eq!(hit.importance, Some(3.0));
+        assert_eq!(hit.facts, [SessionFact { key: "favorite_fruit".into(), value: FAKE_WORDS[3].into() }]);
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM turn WHERE turn_no IN (1, 4) ORDER BY turn_no DESC").fetch_all(&index.pool).await.unwrap();
+        let by_id = index_db::session_turn_hits(&index.pool, &ids).await.unwrap();
+        assert_eq!(by_id.iter().map(|h| (h.turn_no, h.importance, h.facts.len())).collect::<Vec<_>>(), [(4, None, 0), (1, Some(1.0), 1)]);
+
+        // 사실: 같은 작업 경로 · 같은 키면 가장 나중 턴(질문3 — 4·5 는 사실이 없거나 busy 뒤 값)만 지금 값이다.
+        let current = index_db::query_session_facts(&index.pool, None, false, 50).await.unwrap();
+        assert_eq!(current.len(), 1, "{current:?}");
+        assert_eq!((current[0].turn_no, current[0].superseded, current[0].cwd.as_deref()), (5, false, Some("F:\\repo")));
+        let all = index_db::query_session_facts(&index.pool, None, true, 50).await.unwrap();
+        assert_eq!(all.iter().map(|r| (r.turn_no, r.superseded)).collect::<Vec<_>>(), [(5, false), (3, true), (2, true), (1, true), (0, true)]);
+        let needle = FAKE_WORDS[2];
+        let found = index_db::query_session_facts(&index.pool, Some(needle), true, 50).await.unwrap();
+        assert_eq!(found.iter().map(|r| r.turn_no).collect::<Vec<_>>(), [2], "키 · 값의 부분 문자열");
+        assert!(index_db::query_session_facts(&index.pool, Some("%"), true, 50).await.unwrap().is_empty(), "LIKE 와일드카드는 글자 그대로");
+
+        // 증분 갱신이 마지막 턴을 다시 만들면 그 턴의 분석 · 사실도 같이 지워지고 다시 대상이 된다.
+        write_lines(&file, &[reply("덧붙인 답")], true);
+        sync(&index, &root).await;
+        let fact_turns: Vec<i64> =
+            sqlx::query_scalar("SELECT t.turn_no FROM turn_fact fa JOIN turn t ON t.id = fa.turn_id ORDER BY t.turn_no").fetch_all(&index.pool).await.unwrap();
+        assert_eq!(fact_turns, [0, 1, 2, 3], "다시 만든 턴의 사실은 남지 않는다");
+        let orphans: i64 = sqlx::query_scalar("SELECT count(*) FROM turn_fact WHERE turn_id NOT IN (SELECT id FROM turn)").fetch_one(&index.pool).await.unwrap();
+        assert_eq!(orphans, 0);
+        calls.borrow_mut().clear();
+        fill_session_analysis(&index, || true, Duration::ZERO, fake_analyze(&calls, &busy)).await;
+        assert_eq!(calls.borrow().len(), 1);
+
+        // 색인 지우기는 사실까지 비운다.
+        reset_session_index_now(&index).await.unwrap();
+        let facts: i64 = sqlx::query_scalar("SELECT count(*) FROM turn_fact").fetch_one(&index.pool).await.unwrap();
+        assert_eq!(facts, 0);
+    }
+
+    /// 서버를 못 쓰면 멈추고 사유를 남기며 재시도 간격 안에는 다시 돌지 않는다. 설정을 끄면 다음 턴 앞에서 멈춘다.
+    #[tokio::test]
+    async fn session_analysis_fill_stops_on_unavailable_server_and_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let mut index = test_index(dir.path()).await;
+        let file = root.join("F--repo").join(format!("{A}.jsonl"));
+        let mut lines = fruit_session(3);
+        lines.extend([prompt_at("질문3 down", "2026-12-01T00:03:00.000Z"), reply("답")]);
+        write_lines(&file, &lines, false);
+        sync(&index, &root).await;
+        let (calls, busy) = (RefCell::new(Vec::new()), std::cell::Cell::new(false));
+
+        fill_session_analysis(&index, || true, Duration::ZERO, fake_analyze(&calls, &busy)).await;
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(index.analysis_error.lock().unwrap_or_else(|e| e.into_inner()).as_deref(), Some("server down"));
+        assert!(analysis_rows(&index).await.iter().all(|(_, _, v)| v.is_none()), "서버 탓이면 아무 턴도 처리 표시하지 않는다");
+        calls.borrow_mut().clear();
+        fill_session_analysis(&index, || true, Duration::ZERO, fake_analyze(&calls, &busy)).await;
+        assert!(calls.borrow().is_empty(), "재시도 간격 안");
+
+        // 문제의 턴을 처리된 것으로 치우고, 첫 턴 뒤에 꺼지는 설정으로 돌린다.
+        index.analysis_retry_interval = Duration::ZERO;
+        sqlx::query("UPDATE turn SET analysis_version = ?1 WHERE turn_no = 3").bind(SESSION_ANALYSIS_VERSION).execute(&index.pool).await.unwrap();
+        let asked = std::cell::Cell::new(0);
+        let enabled = || asked.get() == 0;
+        let mut inner = fake_analyze(&calls, &busy);
+        fill_session_analysis(&index, enabled, Duration::ZERO, |t| {
+            asked.set(asked.get() + 1);
+            inner(t)
+        })
+        .await;
+        assert_eq!(asked.get(), 1, "끈 뒤에는 묻지 않는다");
+        assert_eq!(index.analysis_error.lock().unwrap_or_else(|e| e.into_inner()).clone(), None, "끝까지 못 돌아도 끈 것은 실패가 아니다");
+    }
+
+    /// 세션 분석 실기 — 이 PC 의 실제 세션을 **임시 폴더의 DB** 에 색인하고 최신 턴 N 개(기본 12)를 앱과 같은 요청(`background_json_request`)
+    /// · 파싱으로 분석해 중요도 · 사실 · 턴당 시간을 찍는다. 대상은 둘 중 하나:
+    /// - 외부 서버: `GPV_SESSION_ANALYSIS_URL=http://host:port/v1 GPV_SESSION_ANALYSIS_EXT_MODEL=<모델 이름> GPV_SESSION_ANALYSIS_KEY=<키>`
+    /// - 로컬: `GPV_SESSION_ANALYSIS_MODEL=<채팅 모델.gguf>` — llama-server 를 띄운다. 여유 메모리 12GB 미만이면 돌지 않는다.
+    /// `[GPV_SESSION_ANALYSIS_TURNS=12] cargo test --lib session_analysis_real_machine -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn session_analysis_real_machine() {
+        let want: u32 = std::env::var("GPV_SESSION_ANALYSIS_TURNS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+        let dir = tempfile::tempdir().unwrap();
+        let index = test_index(dir.path()).await;
+        let claude_root = claude_config_dir().map(|d| d.join("projects"));
+        if let Some(job) = begin_session_sync(&index, claude_root.as_deref(), codex_sessions::codex_home().as_deref()).await.unwrap() {
+            run_session_sync(&index, job).await.unwrap();
+        }
+
+        let (base, key, model_name, _session) = if let Ok(url) = std::env::var("GPV_SESSION_ANALYSIS_URL") {
+            let base = url.trim_end_matches('/').trim_end_matches("/v1").to_string();
+            let model = std::env::var("GPV_SESSION_ANALYSIS_EXT_MODEL").expect("GPV_SESSION_ANALYSIS_EXT_MODEL");
+            println!("외부 서버 {base} · 모델 {model}");
+            (base, std::env::var("GPV_SESSION_ANALYSIS_KEY").ok(), model, None)
+        } else {
+            let model = PathBuf::from(std::env::var_os("GPV_SESSION_ANALYSIS_MODEL").expect("GPV_SESSION_ANALYSIS_MODEL 또는 _URL"));
+            let exe = real_machine_llama_server().expect("llama-server 런타임을 못 찾음 — GPV_LLAMA_SERVER 로 지정");
+            let mut sys = sysinfo::System::new();
+            sys.refresh_memory();
+            let free_gb = sys.available_memory() as f64 / (1u64 << 30) as f64;
+            assert!(free_gb >= 12.0, "여유 메모리 {free_gb:.1}GB < 12GB — 돌리지 않는다");
+            let size = std::fs::metadata(&model).unwrap().len();
+            let silent = Channel::new(|_| Ok(()));
+            let t = Instant::now();
+            let session = crate::llm::server::launch_session(
+                &exe, &model, "analysis-test", 99, 8192, crate::llm::server::llama_threads(), size, &[], &silent,
+            )
+            .await
+            .map_err(|(e, log, _, _)| format!("{e}\n{log}"))
+            .unwrap();
+            println!("모델 {} 기동 {:?} (free {free_gb:.1}GB)", model.display(), t.elapsed());
+            let base = format!("http://127.0.0.1:{}", session.port());
+            let key = Some(session.api_key().to_string());
+            (base, key, "analysis-test".to_string(), Some(session))
+        };
+
+        let asked = std::cell::Cell::new(0u32);
+        let (times, unreadable) = (RefCell::new(Vec::new()), std::cell::Cell::new(0u32));
+        let t = Instant::now();
+        let filled = analysis::run_session_analysis_fill(&index, || asked.get() < want, Duration::from_secs(1), |text: String| {
+            asked.set(asked.get() + 1);
+            let (base, key, model_name) = (base.clone(), key.clone(), model_name.clone());
+            let (times, unreadable) = (&times, &unreadable);
+            async move {
+                let t = Instant::now();
+                let reply = crate::llm::chat::background_json_request(
+                    &base,
+                    key.as_deref(),
+                    &model_name,
+                    &analysis::session_analysis_messages(&text),
+                    &analysis::session_analysis_schema(),
+                    analysis::SESSION_ANALYSIS_MAX_TOKENS,
+                )
+                .await
+                .map_err(SessionAnalysisError::Unavailable)?;
+                times.borrow_mut().push(t.elapsed());
+                let parsed = analysis::parse_session_turn_analysis(&reply);
+                let prompt: String = text.lines().next().unwrap_or_default().chars().take(70).collect();
+                match &parsed {
+                    Ok(a) => {
+                        println!("\n[{:>4.1}] {prompt}  ({:?})", a.importance, t.elapsed());
+                        for f in &a.facts {
+                            println!("       {} = {}", f.key, f.value);
+                        }
+                    }
+                    Err(e) => {
+                        unreadable.set(unreadable.get() + 1);
+                        println!("\n[읽기 실패] {prompt}: {e}\n  답: {}", reply.chars().take(300).collect::<String>());
+                    }
+                }
+                parsed.map_err(SessionAnalysisError::Unreadable)
+            }
+        })
+        .await;
+        let mut times = times.into_inner();
+        times.sort();
+        println!(
+            "\n결과 {filled:?}: {} 턴, 읽기 실패 {} · 턴당 p50 {:?} · 최대 {:?} · 전체 {:?}",
+            asked.get(),
+            unreadable.get(),
+            times.get(times.len() / 2),
+            times.last(),
+            t.elapsed()
+        );
+        let current = index_db::query_session_facts(&index.pool, None, false, 200).await.unwrap();
+        println!("지금 값 사실 {}개", current.len());
+        index.pool.close().await;
     }
 
     /// 뜻 검색 실기 측정 — 이 PC 의 실제 세션을 **임시 폴더의 DB** 에 색인하고, 설치된 llama-server 로 bge-m3 를 띄워 ① 기동~첫 응답

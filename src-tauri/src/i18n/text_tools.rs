@@ -633,6 +633,13 @@ pub fn session_search_embed_dim_mismatch(got: usize, want: usize) -> String {
     }
 }
 
+pub fn session_analysis_request_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("세션 분석 LLM 요청 실패: {err}"),
+        Lang::En => format!("Session analysis LLM request failed: {err}"),
+    }
+}
+
 // ── commands/hyperv.rs — 기능 모음 [Hyper-V] ─────────────────────────────────
 
 pub fn hyperv_bad_vm_id(id: &str) -> String {

@@ -578,7 +578,7 @@ export function SettingsDialog() {
                   onModelDelete={deleteSttModel}
                   onCancel={(name) => void ipc.llmDownloadCancel(name)}
                 />
-                <SessionSearchSection hl={hl} />
+                <SessionSearchSection form={form} update={update} hl={hl} />
                 <McpSection form={form} update={update} hl={hl} />
               </>
             )}

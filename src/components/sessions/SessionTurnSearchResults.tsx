@@ -147,6 +147,8 @@ export function useSessionTurnSearch(
 }
 
 const ROW_SNIPPET_LEAD_CHARS = 40;
+/** 이 이상이면 배지를 강조한다 — 분석 프롬프트(§13)의 "설계 선택 · 눈에 띄는 수정 · 잰 값" 구간의 시작. */
+const IMPORTANCE_HIGHLIGHT_MIN = 7;
 
 /** 행은 한 줄 말줄임이라 스니펫 앞 문맥(최대 100자)에 일치가 밀려 안 보일 수 있다 — 가장 긴 질의 낱말 40자 앞부터 보인다. */
 function rowSnippet(snippet: string, query: string): string {
@@ -310,6 +312,16 @@ export function SessionTurnSearchResults({
                     {t.sourceMissing}
                   </span>
                 )}
+                {hit.importance != null && (
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-px text-[10px] tabular-nums leading-4 ${
+                      hit.importance >= IMPORTANCE_HIGHLIGHT_MIN ? "bg-accent/15 text-accent" : "bg-raised text-fg-dim"
+                    }`}
+                    title={t.importanceTitle(Math.round(hit.importance))}
+                  >
+                    ★{Math.round(hit.importance)}
+                  </span>
+                )}
                 <span className="min-w-0 flex-1 truncate text-fg">{hl(promptLine)}</span>
               </div>
               {hit.matchSnippet && (
@@ -325,6 +337,19 @@ export function SessionTurnSearchResults({
                   <div className="break-words rounded-md border border-edge/60 bg-base/60 px-2.5 py-1 text-[11px] leading-4 text-fg-muted">
                     <span className="mr-1 font-medium">{t.matchedIn}</span>
                     {hl(hit.matchSnippet)}
+                  </div>
+                )}
+                {hit.facts.length > 0 && (
+                  <div className="rounded-md border border-edge/60 bg-base/60 px-2.5 py-1 text-[11px] leading-4">
+                    <div className="mb-0.5 font-medium text-fg-muted">{t.factsHeading}</div>
+                    <ul className="flex flex-col gap-0.5">
+                      {hit.facts.map((f) => (
+                        <li key={f.key} className="break-words text-fg">
+                          <span className="mr-1.5 font-mono text-[10px] text-fg-dim">{f.key}</span>
+                          {hl(f.value)}
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 )}
                 <div className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-edge bg-base px-2.5 py-1.5 text-[12px] leading-[18px] text-fg">

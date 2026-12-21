@@ -375,6 +375,12 @@ const ko = {
       "색인을 모두 지웁니다. 다음 검색 때 남아 있는 기록 파일로 다시 만들지만, 원본 기록이 지워진 대화의 턴은 다시 만들 수 없습니다.",
     indexResetDone: "세션 내용 색인을 지웠습니다",
     embedError: (reason: string) => `뜻 색인이 멈췄습니다 — ${reason}`,
+    analysisToggle: "턴마다 중요도 · 사실 뽑기",
+    analysisHint:
+      "위에서 고른 LLM 이 대화 턴마다 중요도(0~10)와 오래 쓸 사실(결정 · 원인 · 선호 · 위치 · 수치)을 뽑아 검색 결과와 MCP 에 붙입니다. 로컬 모델이면 백그라운드로 띄워 GPU · 메모리를 쓰고, 외부 서버 모드면 대화 턴이 그 서버로 전송됩니다. 요약 · 번역을 요청하면 그동안 쉽니다.",
+    analyzed: (done: number, total: number) => `분석 ${fmtInt(done)}/${fmtInt(total)}`,
+    analyzing: "분석 중…",
+    analysisError: (reason: string) => `분석이 멈췄습니다 — ${reason}`,
   },
   capture: {
     hotkeys: "단축키 — Ctrl+Shift+X 캡쳐 · Ctrl+Shift+Alt+X 녹화(다시 누르면 정지)",
@@ -408,7 +414,7 @@ const ko = {
     allowWrites: "쓰기 도구 허용",
     allowWritesHint:
       "에이전트가 이 PC 에서 터미널을 열고 명령을 입력할 수 있고, 프로젝트(작업 관리)의 작업을 만들고 고치고 댓글을 달 수 있습니다. 입력·닫기는 MCP 로 연 터미널에만 됩니다.",
-    sessionSearch: "지난 세션 검색 허용",
+    sessionSearch: "지난 세션 검색 허용 (search_sessions · session_facts)",
     sessionSearchHint:
       "에이전트가 지난 Claude Code·Codex 대화 기록 전체를 검색해 읽습니다. 찾은 내용은 그 에이전트의 사업자에게 전송됩니다 — Claude 대화가 Codex 로, 또는 그 반대로 넘어갈 수 있습니다. 대화에 붙여 넣은 토큰·비밀번호가 섞여 있을 수 있습니다.",
     portLabel: "포트",
@@ -532,6 +538,10 @@ const ko = {
     sessionSearchModel: {
       label: "세션 내용 검색 모델",
       keywords: ["세션", "기록", "검색", "뜻", "의미", "임베딩", "모델", "bge"],
+    },
+    sessionAnalysis: {
+      label: "세션 중요도 · 사실 뽑기",
+      keywords: ["세션", "기록", "중요도", "사실", "추출", "분석", "기억", "chatsorter"],
     },
     sessionSearchIndexReset: {
       label: "세션 내용 색인 지우기",
@@ -913,6 +923,12 @@ export const settingsText = defineText(ko, {
         "Clears the whole index. The next search rebuilds it from the transcript files still on disk, but turns from conversations whose transcripts were deleted can't be rebuilt.",
       indexResetDone: "Session content index cleared",
       embedError: (reason) => `Meaning index stopped — ${reason}`,
+      analysisToggle: "Score importance and extract facts per turn",
+      analysisHint:
+        "The LLM chosen above gives each conversation turn an importance score (0–10) and pulls out lasting facts (decisions, root causes, preferences, locations, numbers), shown in search results and MCP. A local model runs in the background and uses GPU and memory; in external server mode, conversation turns are sent to that server. It pauses while you ask for a summary or translation.",
+      analyzed: (done, total) => `Analyzed ${fmtInt(done)}/${fmtInt(total)}`,
+      analyzing: "Analyzing…",
+      analysisError: (reason) => `Analysis stopped — ${reason}`,
     },
     capture: {
       hotkeys: "Shortcuts — Ctrl+Shift+X capture · Ctrl+Shift+Alt+X record (press again to stop)",
@@ -946,7 +962,7 @@ export const settingsText = defineText(ko, {
       allowWrites: "Allow write tools",
       allowWritesHint:
         "Agents can open terminals on this PC and type commands into them, and create, edit and comment on tasks in Projects (task management). Typing and closing only work on terminals opened through MCP.",
-      sessionSearch: "Allow searching past sessions",
+      sessionSearch: "Allow searching past sessions (search_sessions · session_facts)",
       sessionSearchHint:
         "Agents can search and read your entire past Claude Code and Codex conversation history. What they find is sent to that agent's provider — Claude conversations can reach Codex, and the other way round. Conversations may contain tokens or passwords you pasted in.",
       portLabel: "Port",
@@ -1082,6 +1098,10 @@ export const settingsText = defineText(ko, {
       sessionSearchModel: {
         label: "Session content search model",
         keywords: ["session", "history", "search", "meaning", "semantic", "embedding", "model", "bge"],
+      },
+      sessionAnalysis: {
+        label: "Session importance & facts",
+        keywords: ["session", "history", "importance", "facts", "extract", "analysis", "memory", "chatsorter"],
       },
       sessionSearchIndexReset: {
         label: "Clear session content index",
