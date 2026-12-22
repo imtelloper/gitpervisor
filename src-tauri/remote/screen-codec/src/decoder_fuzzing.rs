@@ -115,7 +115,8 @@ fn fuzz_stream(header: &[u8], frames: &[Vec<u8>], cases: usize, seed: u64) -> (u
 #[ignore]
 fn decoder_fuzzing_never_panics_and_reports_the_slowest_frame() {
     let cases: usize = std::env::var("GSC_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
-    let small = [(160, 1, ScreenCodecProfile::Screen, 0x5eed_0001), (320, 4, ScreenCodecProfile::Screen, 0x5eed_0003), (320, 4, ScreenCodecProfile::Video, 0x5eed_0004)];
+    // 동영상 프로필은 368 폭 — 기둥 경계(64 · 64 · 128 · 112)가 화면 프로필(64 · 64 · 64 · 176)과 다르다
+    let small = [(160, 1, ScreenCodecProfile::Screen, 0x5eed_0001), (320, 4, ScreenCodecProfile::Screen, 0x5eed_0003), (368, 4, ScreenCodecProfile::Video, 0x5eed_0004)];
     for (width, columns, profile, seed) in small {
         let (header, frames) = fuzz_seed_stream(width, 96, &[0, 0, 24, 24, 48, 8, 63, 0], Some(columns), profile);
         let (refused, broken, intact) = fuzz_stream(&header, &frames, cases, seed);

@@ -56,7 +56,17 @@ function readFixedVectorTable() {
     .split("&[")
     .slice(1)
     .map((part) => [...part.matchAll(/\((\d+), (0x[0-9a-f]+), (0x[0-9a-f]+)\)/g)].map(([, len, bits, pixels]) => ({ len: Number(len), bits: BigInt(bits), pixels: BigInt(pixels) })));
-  return { cases, expected };
+  // 동영상 프로필 · 기둥 넷 닻 — 도우미 내보내기의 둘째 동영상 경우가 이것과 같아야 WASM 대조가 크레이트가 고정한 경계를 지난다
+  const anchor = source.match(/const VIDEO_COLUMNS_FIXED_VECTOR_CASE: [^=]+= \((\d+), (\d+), (\d+), &\[[\d, ]*\]\);/);
+  if (!anchor) throw new Error(`${VECTORS_SOURCE}: no VIDEO_COLUMNS_FIXED_VECTOR_CASE — update this check`);
+  const anchorExpected = block("VIDEO_COLUMNS_FIXED_VECTOR_EXPECTED");
+  const videoColumns = {
+    width: Number(anchor[1]),
+    height: Number(anchor[2]),
+    columns: Number(anchor[3]),
+    expected: [...anchorExpected.slice(anchorExpected.indexOf("= &[")).matchAll(/\((\d+), (0x[0-9a-f]+), (0x[0-9a-f]+)\)/g)].map(([, len, bits, pixels]) => ({ len: Number(len), bits: BigInt(bits), pixels: BigInt(pixels) })),
+  };
+  return { cases, expected, videoColumns };
 }
 
 // ── 장 내보내기 ─────────────────────────────────────────────────────────────
@@ -185,17 +195,36 @@ for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
 // 동영상 프로필 머리: `GSC2` · 폭 · 높이 · 기둥 수 · 프로필 1 — WASM(두 판)이 열고 장마다 네이티브와 같은 화면을 낸다
 check(
   "도우미 시험이 동영상 프로필 경우(머리 GSC2 · 프로필 1)를 냈다",
-  videoProfileVectors.length === 1 &&
+  videoProfileVectors.length === 2 &&
     videoProfileVectors.every((v) => v.streamHeader.subarray(0, 4).toString("latin1") === "GSC2" && v.streamHeader.length === 10 && v.streamHeader[9] === 1 && v.frames.every((f) => typeof f.pixels === "bigint")),
   JSON.stringify(videoProfileVectors.map((v) => v.streamHeader.toString("hex"))),
 );
+{
+  const { width, height, columns, expected } = table.videoColumns;
+  const video = videoProfileVectors.find((v) => v.width === width && v.height === height && v.columns === columns);
+  check(
+    `동영상 프로필 기둥 ${columns} 경우(${width}x${height})가 크레이트 VIDEO_COLUMNS_FIXED_VECTOR_CASE 의 비트열 · 화소와 같다`,
+    expected.length === 4 &&
+      video !== undefined &&
+      video.frames.length === expected.length &&
+      video.frames.every((frame, i) => frame.bytes.length === expected[i].len && fnv1a64(frame.bytes) === expected[i].bits && frame.pixels === expected[i].pixels),
+    video ? video.frames.map((f) => `${f.bytes.length}:${fnv1a64(f.bytes).toString(16)}:${f.pixels.toString(16)}`).join(" ") : "no such exported case",
+  );
+}
 // 동영상 프로필은 변환층 색 잔차가 반 해상도다 — 같은 그림 · 기둥 · 눈금의 화면 프로필 경우(COLUMN_VECTOR_CASES)와 화소가 다른 장이 있어야 그 길을 지난 것이다
+const pairedVideoVectors = videoProfileVectors.flatMap((video) => {
+  const screen = columnVectors.find((c) => c.width === video.width && c.height === video.height && c.columns === video.columns && c.frames.length === video.frames.length);
+  return screen ? [{ video, screen }] : [];
+});
 check(
   "동영상 프로필 경우가 같은 조건의 화면 프로필 경우와 손실 장에서 다른 화소를 낸다(반 해상도 색 잔차를 지난다)",
-  videoProfileVectors.every((video) => {
-    const screen = columnVectors.find((c) => c.width === video.width && c.height === video.height && c.columns === video.columns && c.frames.length === video.frames.length);
-    return screen !== undefined && video.frames.some((frame, i) => frame.pixels !== screen.frames[i].pixels);
-  }),
+  pairedVideoVectors.length > 0 && pairedVideoVectors.every(({ video, screen }) => video.frames.some((frame, i) => frame.pixels !== screen.frames[i].pixels)),
+);
+// 동영상 프로필은 기둥 경계를 고르게 나눈다 — 화면 프로필과 경계가 다른 경우가 있어야 Worker 대조가 그 식을 본다
+check(
+  "동영상 프로필 경우 중 기둥 경계가 화면 프로필과 다른 것이 있다(고르게 나눈 경계를 지난다)",
+  videoProfileVectors.some((v) => screenColumnEdges(v.width, v.columns, true).join() !== screenColumnEdges(v.width, v.columns, false).join()),
+  JSON.stringify(videoProfileVectors.map((v) => screenColumnEdges(v.width, v.columns, true))),
 );
 for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
   const wasm = await loadWasm(file);
@@ -265,6 +294,16 @@ async function decodeWithWorker(streamHeader, column, scalar, pixelOrder, frames
   return decoded;
 }
 
+/**
+ * 기둥 경계 — 크레이트 screen_columns.rs 의 screen_column_edges(채운 폭 = 8의 배수, 안쪽 경계는 64의 배수). 화면 프로필은 앞 기둥들이 같은 폭이고
+ * 마지막이 나머지, 동영상 프로필(`video`)은 경계 k = ⌊k·W/(K·64)⌋·64.
+ */
+function screenColumnEdges(width, columns, video) {
+  const padded = Math.max(Math.ceil(width / 8) * 8, 16);
+  const step = Math.floor(padded / columns / 64) * 64;
+  return [...Array(columns).keys()].map((column) => (video ? Math.floor((column * padded) / (columns * 64)) * 64 : column * step)).concat(padded);
+}
+
 /** 기둥마다 Worker 로 풀어 화면 전체(0x00RRGGBB)를 장마다 다시 짜고 그 해시를 낸다. 사각형 종류도 센다(시험이 헛돌지 않게). */
 async function workerScreenHashes(vector, scalar, pixelOrder) {
   const changed = vector.frames.filter((frame) => !frame.unchanged);
@@ -273,10 +312,7 @@ async function workerScreenHashes(vector, scalar, pixelOrder) {
     perColumn.push(await decodeWithWorker(vector.streamHeader, column, scalar, pixelOrder, changed.map((frame) => frame.bytes)));
   }
   const [red, blue] = pixelOrder === "bgrx" ? [2, 0] : [0, 2];
-  // 기둥 경계 — 크레이트 screen_columns.rs 의 screen_column_edges(채운 폭 = 8의 배수, 앞 기둥들은 64의 배수로 같은 폭)
-  const padded = Math.ceil(vector.width / 8) * 8;
-  const step = Math.floor(padded / perColumn.length / 64) * 64;
-  const edges = [...perColumn.keys()].map((column) => column * step).concat(padded);
+  const edges = screenColumnEdges(vector.width, perColumn.length, vector.streamHeader.length === 10);
   const picture = new Uint32Array(vector.width * vector.height);
   const hashes = [];
   const seen = { wholeColumn: 0, insideColumn: 0, opaque: true };

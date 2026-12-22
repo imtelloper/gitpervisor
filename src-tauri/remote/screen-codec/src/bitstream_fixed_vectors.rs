@@ -34,9 +34,9 @@ fn fixed_vector_picture(width: u32, height: u32, frame: u32) -> Vec<u8> {
     out
 }
 
-/// (폭, 높이, 장마다 눈금) → 장마다 (바이트 수, 비트열 해시, 복원 화소 해시)
-fn fixed_vector_run(width: u32, height: u32, qualities: &[u8], threads: usize, profile: ScreenCodecProfile) -> Vec<(usize, u64, u64)> {
-    let mut encoder = ScreenEncoder::new_with_profile(width, height, threads, screen_codec_columns(width, height), profile).unwrap();
+/// (폭, 높이, 장마다 눈금, 기둥 수) → 장마다 (바이트 수, 비트열 해시, 복원 화소 해시)
+fn fixed_vector_run(width: u32, height: u32, qualities: &[u8], threads: usize, profile: ScreenCodecProfile, columns: usize) -> Vec<(usize, u64, u64)> {
+    let mut encoder = ScreenEncoder::new_with_profile(width, height, threads, columns, profile).unwrap();
     let mut decoder = ScreenDecoder::new(&encoder.stream_header()).unwrap();
     let mut frame = Vec::new();
     let mut results = Vec::new();
@@ -101,14 +101,35 @@ fn video_profile_fixed_vectors_keep_their_bitstream_and_pixels_on_every_architec
     assert_fixed_vectors(ScreenCodecProfile::Video, &VIDEO_FIXED_VECTOR_EXPECTED);
 }
 
+/// 동영상 프로필 · 기둥 넷 · 고르지 않은 폭 — 위 표는 모두 기둥 하나라 동영상 프로필의 기둥 경계 식을 보지 못한다. 720 폭이면 경계가
+/// 128 · 192 · 192 · 208 이다(화면 프로필은 128 · 128 · 128 · 336). 경계 식을 바꾸면 값이 바뀐다 — 2026-12-22 고르게 나눈 경계로 정했다.
+const VIDEO_COLUMNS_FIXED_VECTOR_CASE: (u32, u32, usize, &[u8]) = (720, 64, 4, &[0, 20, 40, 8]);
+const VIDEO_COLUMNS_FIXED_VECTOR_EXPECTED: &[(usize, u64, u64)] = &[
+    (10245, 0x59f3a09e97bb7239, 0x4a87f5fdd513294f),
+    (1346, 0x36adda3e04ed9f8d, 0xb005e7543cfef573),
+    (843, 0xb9e32007c7f59c5a, 0xee7e2178a899c375),
+    (791, 0x50cc2798e709359c, 0x99641a231a353dad),
+];
+
+#[test]
+fn video_profile_uneven_columns_keep_their_bitstream_and_pixels() {
+    let (width, height, columns, qualities) = VIDEO_COLUMNS_FIXED_VECTOR_CASE;
+    let frames = fixed_vector_run(width, height, qualities, 1, ScreenCodecProfile::Video, columns);
+    let line: Vec<String> = frames.iter().map(|(len, bits, pixels)| format!("({len}, {bits:#018x}, {pixels:#018x})")).collect();
+    println!("Video {width}x{height} in {columns} columns: &[{}],", line.join(", "));
+    assert_eq!(fixed_vector_run(width, height, qualities, 8, ScreenCodecProfile::Video, columns), frames, "thread count changed the bitstream");
+    assert_eq!(frames.as_slice(), VIDEO_COLUMNS_FIXED_VECTOR_EXPECTED, "bitstream or pixels changed — see the module comment before updating");
+}
+
 fn assert_fixed_vectors(profile: ScreenCodecProfile, expected: &[&[(usize, u64, u64)]; 3]) {
-    let actual: Vec<Vec<(usize, u64, u64)>> = FIXED_VECTOR_CASES.iter().map(|&(width, height, qualities)| fixed_vector_run(width, height, qualities, 1, profile)).collect();
+    let run = |width: u32, height: u32, qualities: &[u8], threads: usize| fixed_vector_run(width, height, qualities, threads, profile, screen_codec_columns(width, height));
+    let actual: Vec<Vec<(usize, u64, u64)>> = FIXED_VECTOR_CASES.iter().map(|&(width, height, qualities)| run(width, height, qualities, 1)).collect();
     for (case, frames) in actual.iter().enumerate() {
         let line: Vec<String> = frames.iter().map(|(len, bits, pixels)| format!("({len}, {bits:#018x}, {pixels:#018x})")).collect();
         println!("{profile:?} case {case}: &[{}],", line.join(", "));
     }
     for (&(width, height, qualities), (frames, expected)) in FIXED_VECTOR_CASES.iter().zip(actual.iter().zip(expected)) {
-        assert_eq!(&fixed_vector_run(width, height, qualities, 8, profile), frames, "{profile:?} {width}x{height}: thread count changed the bitstream");
+        assert_eq!(&run(width, height, qualities, 8), frames, "{profile:?} {width}x{height}: thread count changed the bitstream");
         assert_eq!(frames.as_slice(), *expected, "{profile:?} {width}x{height}: bitstream or pixels changed — see the module comment before updating");
     }
 }

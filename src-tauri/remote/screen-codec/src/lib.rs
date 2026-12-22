@@ -67,7 +67,7 @@ pub enum ScreenCodecProfile {
     /// 글자 우선 — gsc1 의 머리 · 비트열 그대로.
     Screen,
     /// 동영상 프로필(머리 `GSC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_DRAFT_NAME`). 개발 중이다 — 변환층이 색 잔차만 반 해상도로
-    /// 보낸다(`transform_layer` 머리 주석). 평면 · 예측 · 무손실층 · 구조층은 `Screen` 과 같다.
+    /// 보낸다(`transform_layer` 머리 주석). 평면 · 예측 · 무손실층 · 구조층은 `Screen` 과 같다. 기둥 경계는 고르게 나눈다(`screen_column_edges`).
     Video,
 }
 
@@ -247,7 +247,7 @@ impl ScreenEncoder {
     pub fn new_with_profile(width: u32, height: u32, threads: usize, columns: usize, profile: ScreenCodecProfile) -> Result<Self, ScreenCodecError> {
         check_screen_edges(width, height)?;
         let (padded_width, padded_height) = (padded(width), padded(height));
-        let edges = screen_columns::screen_column_edges(padded_width, columns).ok_or_else(|| ScreenCodecError::BadSize(format!("{width}x{height} in {columns} columns")))?;
+        let edges = screen_columns::screen_column_edges(padded_width, columns, profile).ok_or_else(|| ScreenCodecError::BadSize(format!("{width}x{height} in {columns} columns")))?;
         let widths: Vec<usize> = edges.windows(2).map(|pair| pair[1] - pair[0]).collect();
         // 기둥들은 풀 하나를 나눠 쓴다: 바깥 레인의 일 하나가 기둥 하나를 끝까지 몰고, 기둥마다 제 레인이 있어 먼저 끝난 기둥의 스레드가 남은
         // 기둥의 일을 집는다. 스레드를 기둥마다 묶어 두면 몫이 적거나 가장 넓은(마지막) 기둥을 모두가 기다렸다 — 1080p 기둥 넷 7스레드를
@@ -429,7 +429,7 @@ impl ScreenDecoder {
     fn open(stream_header: &[u8], only: Option<usize>) -> Result<Self, ScreenCodecError> {
         let (size, column_count, profile) = read_stream_header(stream_header)?;
         let (padded_width, padded_height) = (padded(size.width), padded(size.height));
-        let edges = screen_columns::screen_column_edges(padded_width, column_count)
+        let edges = screen_columns::screen_column_edges(padded_width, column_count, profile)
             .ok_or_else(|| ScreenCodecError::BadStreamHeader(format!("{}x{} cannot be cut into {column_count} columns", size.width, size.height)))?;
         if let Some(column) = only.filter(|&column| column >= column_count) {
             return Err(ScreenCodecError::BadStreamHeader(format!("column {column} of {column_count}")));

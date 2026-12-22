@@ -419,7 +419,8 @@ fn broken_column_lengths_counts_and_partial_resets_are_refused_without_panicking
 
 /// 프로필은 스트림 머리 하나에만 있다 — 화면 프로필은 gsc1 머리 그대로(`GSC1`, 코덱 인자 0바이트), 동영상 프로필은 `GSC2` + 프로필 바이트 1.
 /// 동영상 프로필은 변환층의 색 잔차가 반 해상도라 변환 MB 가 있는 장의 바이트 · 화소가 화면 프로필과 다르다 — 그 장들이 홀수 크기 · 기둥
-/// 하나 · 넷에서 인코더가 쥔 화면 그대로 풀리고, 스레드 수(1 · 3 · 8 · 16)와 무관하게 같은 바이트다.
+/// 하나 · 넷에서 인코더가 쥔 화면 그대로 풀리고, 스레드 수(1 · 3 · 8 · 16)와 무관하게 같은 바이트다. 720 폭 넷은 동영상 프로필의 경계가 화면 프로필과
+/// 다른 폭이다(128 · 192 · 192 · 208 — `screen_column_edges`).
 #[test]
 fn the_profile_lives_in_the_stream_header_and_video_frames_decode_to_the_encoder_picture() {
     let (width, height) = (520u32, 150u32);
@@ -434,7 +435,7 @@ fn the_profile_lives_in_the_stream_header_and_video_frames_decode_to_the_encoder
     // 눈금 40 · 48 · 36 의 장에는 변환 MB 가 있다(눈금 24 · 8 인 `column_test_stream` 에는 없어 두 프로필이 같은 바이트다)
     let qualities = [0u8, 40, 48, 40, 0, 36];
     let mut differs = false;
-    for (width, height, columns) in [(520u32, 150u32, 4usize), (333, 190, 1), (333, 190, 4), (97, 61, 1)] {
+    for (width, height, columns) in [(520u32, 150u32, 4usize), (333, 190, 1), (333, 190, 4), (97, 61, 1), (720, 70, 4)] {
         let screen = test_stream(&mut ScreenEncoder::new_with_columns(width, height, 1, columns).unwrap(), width, height, &qualities);
         let streams: Vec<_> = [1, 3, 8, 16]
             .iter()
