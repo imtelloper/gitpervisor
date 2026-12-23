@@ -20,7 +20,10 @@ use gpv_remote_core::wire::{
     RemoteScreenProfile, RemoteSessionEndReason,
 };
 
-use crate::capture_args::{capture_spec_with_peak_boost, capture_spec_with_screen_profile, capture_spec_with_screen_window_extra, capture_spec_with_video_cursor};
+use crate::capture_args::{
+    capture_spec_with_codec_profile, capture_spec_with_peak_boost, capture_spec_with_screen_profile, capture_spec_with_screen_window_extra, capture_spec_with_video_cursor,
+    screen_codec_profile_for_step,
+};
 use crate::capture_supervisor::{CaptureRequest, CaptureSupervisor};
 use crate::control_reach::{ControlReachNotices, DesktopControlReach, CONTROL_REACH_PROBE_INTERVAL_MS};
 use crate::desktop_backend::{DesktopBackend, DisplayChange, ViewerCaptureBox};
@@ -216,8 +219,8 @@ impl SessionGuard {
     pub(crate) fn on_net_message(&mut self, message: NetToAgentMessage) {
         match message {
             NetToAgentMessage::SessionStart { label, permission, unattended } => self.start_session(&label, permission, unattended),
-            NetToAgentMessage::CaptureStart { display_id, rung, max_width, max_height, boost, cursor, screen_codec, screen_codec_last, screen_profile, screen_codec_video_draft } => {
-                let screen = ScreenCodecPlan { candidate: ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last), profile: screen_profile, video_draft: screen_codec_video_draft };
+            NetToAgentMessage::CaptureStart { display_id, rung, max_width, max_height, boost, cursor, screen_codec, screen_codec_last, screen_profile, screen_codec_video } => {
+                let screen = ScreenCodecPlan { candidate: ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last), profile: screen_profile, viewer_accepts_video: screen_codec_video };
                 self.start_capture(display_id, rung, boost, cursor, ViewerCaptureBox { max_width, max_height }, screen)
             }
             // 지금 자식이 gsc 가 아니면(H.264 로 내려갔으면) 쓸 곳이 없어 버려진다 — net 은 실행 머리로 그것을 안다.
@@ -250,7 +253,7 @@ impl SessionGuard {
             NetToAgentMessage::SetDisplayMode { display_id, width, height } => self.set_display_mode(display_id, RemoteDisplayMode { width, height }),
             NetToAgentMessage::DisplayThumbnails => self.send_display_thumbnails(),
             NetToAgentMessage::ViewCaptureStart { view, display_id, rung, max_width, max_height, screen_codec, screen_codec_last, screen_profile } => {
-                let screen = ScreenCodecPlan { candidate: ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last), profile: screen_profile, video_draft: false };
+                let screen = ScreenCodecPlan { candidate: ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last), profile: screen_profile, viewer_accepts_video: false };
                 self.start_view_capture(view, display_id, rung, ViewerCaptureBox { max_width, max_height }, screen)
             }
             NetToAgentMessage::ViewCaptureStop { view } => self.stop_view_capture(view, false),
@@ -597,17 +600,19 @@ impl SessionGuard {
             agent_log!("CaptureStart without a session was refused");
             return Err(None);
         }
+        let codec_profile = screen_codec_profile_for_step(screen_codec.profile, screen_codec.viewer_accepts_video);
+        // 측정용 프로필 강제는 가짜 도우미 빌드에만 있다 — 진짜 캡쳐 길의 프로필은 바로 윗줄의 단계 함수 하나다
+        #[cfg(feature = "fake-agent")]
+        let codec_profile = crate::capture_corpus::fake_forced_screen_codec_profile(codec_profile, screen_codec.profile, screen_codec.viewer_accepts_video);
         let candidates: Vec<_> = self
             .backend
             .capture_child_specs(display_id, rung, viewer_box, screen_codec.candidate != ScreenCodecCandidate::Absent)
             .into_iter()
             .map(|spec| capture_spec_with_screen_profile(capture_spec_with_video_cursor(capture_spec_with_peak_boost(spec, rung, boost), cursor), screen_codec.profile, self.host_cpus, screens))
-            // 요청 창 보정은 주 화면만 — 보조 화면 실행에는 싣지 않는다(capture_spec_with_screen_window_extra)
+            // 요청 창 보정 · 스트림 프로필은 주 화면만 — 보조 화면 실행에는 싣지 않는다(늘 gsc1)
             .map(|spec| capture_spec_with_screen_window_extra(spec, screen_codec.profile))
+            .map(|spec| capture_spec_with_codec_profile(spec, codec_profile))
             .collect();
-        // 동영상 프로필(개발 중)은 가짜 도우미의 측정용 스위치로만 연다 — 진짜 캡쳐 길에는 이 줄이 없다
-        #[cfg(feature = "fake-agent")]
-        let candidates: Vec<_> = candidates.into_iter().map(|spec| crate::capture_corpus::fake_capture_spec_with_codec_profile(spec, screen_codec.profile, screen_codec.video_draft)).collect();
         let candidates = screen_codec.candidate.place(candidates);
         // ponytail: H.264 후보가 없는 호스트(Linux)에서 gsc 를 청하지 않은 캡쳐도 여기로 와 "디스플레이 없음"으로 보인다. gsc1 을 모르는
         // 뷰어는 net 이 `Hello` 에서 거절한다(`host_can_serve_viewer`) — 남는 것은 세션 도중 화면 코덱을 버린 세션(`screen_codec_unavailable`)뿐이다.
@@ -785,9 +790,8 @@ impl SessionGuard {
 struct ScreenCodecPlan {
     candidate: ScreenCodecCandidate,
     profile: RemoteScreenProfile,
-    /// `CaptureStart.screen_codec_video_draft` — 주 화면만. 읽는 것은 가짜 도우미의 측정용 스위치뿐이다.
-    #[cfg_attr(not(feature = "fake-agent"), allow(dead_code))]
-    video_draft: bool,
+    /// `CaptureStart.screen_codec_video` — 뷰어가 gsc2 를 알렸다. 주 화면만(`screen_codec_profile_for_step`).
+    viewer_accepts_video: bool,
 }
 
 /// gsc 후보의 자리. 백엔드는 gsc 를 맨 앞에 둔다(`capture_child_specs`) — `Last` 는 그것을 H.264 후보들 뒤로 옮긴다.
@@ -1155,7 +1159,7 @@ mod tests {
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
         // gsc 후보는 어느 OS 의 가짜 백엔드에도 있다(H.264 후보는 Windows 에만)
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video_draft: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false });
         guard.on_capture_gave_up(41);
         assert_eq!(markers(&input_log), ["sessionStart"]);
         guard.on_capture_gave_up(0);
@@ -1171,7 +1175,7 @@ mod tests {
         let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false, cursor: false, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video_draft: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 3, rung: 2, max_width: 1280, max_height: 720, boost: false, cursor: false, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false });
         let one_display = vec![RemoteDisplay { id: 0, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
         let mut due = guard.desktop_probe_due_at().expect("a session schedules a probe");
         let mut probe_with = |guard: &mut SessionGuard, capture| {
@@ -1346,13 +1350,13 @@ mod tests {
         let main = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screens));
         // 그 몫으로 다시 띄우면 gsc 후보에 실릴 스레드
         let threads_for = |guard: &mut SessionGuard, screens| {
-            let request = guard.capture_request_for_session(0, 0, false, true, box_, ScreenCodecPlan { candidate: ScreenCodecCandidate::First, profile: RemoteScreenProfile::TextFirst, video_draft: false }, screens).unwrap();
+            let request = guard.capture_request_for_session(0, 0, false, true, box_, ScreenCodecPlan { candidate: ScreenCodecCandidate::First, profile: RemoteScreenProfile::TextFirst, viewer_accepts_video: false }, screens).unwrap();
             let gsc = request.candidates.iter().find(|spec| spec.encoder_name == "gsc").unwrap();
             crate::native_capture::parse_native_capture_args(&gsc.args[1..]).unwrap().threads
         };
 
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video_draft: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false });
         assert_eq!(main(&guard), Some((0, Some(1))));
         assert_eq!(threads_for(&mut guard, 1), Some(7));
         // 처음 여는 보조 화면 → 주 화면이 한 번 다시 떠 몫이 절반
@@ -1396,7 +1400,7 @@ mod tests {
         let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
         fake_backend(&mut guard).display_count = 2;
         guard.host_cpus = HostCpus { logical: 8, physical: 8 };
-        let main_start = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSmooth, screen_codec_video_draft: false };
+        let main_start = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSmooth, screen_codec_video: false };
         let view_start = NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSmooth };
         let main = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screens));
 
@@ -1428,7 +1432,7 @@ mod tests {
         guard.host_cpus = HostCpus { logical: 8, physical: 8 };
         let box_ = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
         let lines = |guard: &mut SessionGuard, profile| {
-            let request = guard.capture_request_for_session(0, 0, false, true, box_, ScreenCodecPlan { candidate: ScreenCodecCandidate::First, profile, video_draft: false }, 1).unwrap();
+            let request = guard.capture_request_for_session(0, 0, false, true, box_, ScreenCodecPlan { candidate: ScreenCodecCandidate::First, profile, viewer_accepts_video: false }, 1).unwrap();
             request.candidates.iter().map(|spec| (spec.encoder_name, spec.args.join(" "))).collect::<Vec<_>>()
         };
         let main = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screen_codec.profile));
@@ -1444,7 +1448,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[1], ("h264_mf_sw", "--capture --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000".to_string()));
 
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSharp, screen_codec_video_draft: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSharp, screen_codec_video: false });
         assert_eq!(main(&guard), Some((0, RemoteScreenProfile::VideoSharp)));
         // 보조 화면이 열려 몫을 나눠 다시 뜬다 — 단계는 그대로
         guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSharp });
@@ -1467,7 +1471,7 @@ mod tests {
         let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
         fake_backend(&mut guard).display_count = 2;
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: true, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video_draft: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: true, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false });
         guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
         assert_eq!(guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screens)), Some((0, None)));
     }
@@ -1483,7 +1487,7 @@ mod tests {
         let mut guard = guard.with_view_captures(Box::new(move |view| CaptureSupervisor::spawn_view_thread(view_net.for_view(view), || false, |_| {})));
         fake_backend(&mut guard).display_count = 2;
         guard.on_net_message(session_start(RemotePermission::View, false));
-        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video_draft: false });
+        guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false });
         guard.on_net_message(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 1, rung: 0, max_width: 3840, max_height: 2160, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst });
         let session = guard.active.as_ref().unwrap();
         assert_eq!(session.views.iter().map(|running| (running.view, running.leads_with_screen_codec)).collect::<Vec<_>>(), [(1, false)]);

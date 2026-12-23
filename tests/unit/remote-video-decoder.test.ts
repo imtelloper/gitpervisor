@@ -434,14 +434,14 @@ test("첫 화면의 띠가 다 풀리면 기한 전에 한 번에 그리고, 그
   decoder.stop();
 });
 
-test("동영상 프로필의 개발용 이름(gsc2-draft) 실행도 같은 Worker 로 풀어 그리고 통계에 그 이름을 싣는다 — 모르는 이름은 끊는다", async () => {
+test("동영상 프로필(gsc2) 실행도 같은 Worker 로 풀어 그리고 통계에 그 이름을 싣는다 — 모르는 이름은 끊는다", async () => {
   const log: string[] = [];
   const codecs: (string | null)[] = [];
   failFrames = false;
   const decoder = new RemoteVideoCanvasDecoder(canvas as unknown as HTMLCanvasElement, { maxWidth: 3840, maxHeight: 2160 }, { ...hooks(log), onStats: (stats) => codecs.push(stats.codec) }, {});
   const made = workersMade;
   // 머리 `GSC2` · 64x64 · 기둥 둘 · 프로필 1 — 기둥 수는 프로필 머리에서도 아홉째 바이트다
-  decoder.startVideoRun({ runId: 3, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "gsc2-draft", streamHeader: b64([0x47, 0x53, 0x43, 0x32, 64, 0, 64, 0, 2, 1]) } });
+  decoder.startVideoRun({ runId: 3, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "gsc2", streamHeader: b64([0x47, 0x53, 0x43, 0x32, 64, 0, 64, 0, 2, 1]) } });
   assert.equal(workersMade, made + 2);
   const before = painted;
   decoder.submitVideoFrame(true, 0, new Uint8Array([1]), 10);
@@ -451,7 +451,7 @@ test("동영상 프로필의 개발용 이름(gsc2-draft) 실행도 같은 Worke
   const statsTick = decoder as unknown as { statsDueAtMs: number; onInterval(): void };
   statsTick.statsDueAtMs = 0;
   statsTick.onInterval();
-  assert.deepEqual(codecs, ["gsc2-draft"]);
+  assert.deepEqual(codecs, ["gsc2"]);
   decoder.stop();
   assert.deepEqual(log.filter((line) => line.startsWith("fatal")), []);
 

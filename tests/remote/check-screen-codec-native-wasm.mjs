@@ -1,4 +1,4 @@
-// 화면 코덱(gsc1)의 네이티브 = WASM 대조 — 호스트(네이티브 인코더 · 디코더)와 뷰어 창(WASM 디코더, SIMD · 스칼라 두 판)이 같은 장에서 같은
+// 화면 코덱(gsc1 · gsc2)의 네이티브 = WASM 대조 — 호스트(네이티브 인코더 · 디코더)와 뷰어 창(WASM 디코더, SIMD · 스칼라 두 판)이 같은 장에서 같은
 // 화소를 내는지 고정 벡터로 본다. 네이티브 쪽 값은 코덱 크레이트의 bitstream_fixed_vectors.rs 표(비트열 해시 · 복원 화소 해시)다.
 //
 //   node tests/remote/check-screen-codec-native-wasm.mjs        (실패하면 비 0 종료 · cargo 와 wasm32 타깃이 있어야 한다)
@@ -8,7 +8,7 @@
 // 2. 뷰어 WASM(scripts/build-screen-codec-wasm.mjs 가 굽는다)으로 장을 풀어 화면 전체를 다시 짜고, 그 화소 해시가 표와 같은지 본다.
 // 3. 뷰어 Worker(src/lib/screen-codec.worker.ts)를 그대로 올려 두 바이트 순서("rgba" · "bgrx")로 풀어도 화면이 네이티브와 같은지 본다 —
 //    기둥이 여럿인 경우(도우미 시험이 네이티브 해시를 같이 낸다)를 더해, 캔버스에서 기둥 왼쪽을 빼고 옮기는 길과 돌려받은 버퍼를 다시 쓰는 길까지.
-//    개발 중인 동영상 프로필(머리 `GSC2` · 프로필 바이트 1)의 경우도 같이 — WASM 이 그 머리를 열고 네이티브와 같은 화소를 내는지.
+//    동영상 프로필 gsc2(머리 `GSC2` · 프로필 바이트 1)의 경우도 같이 — WASM 이 그 머리를 열고 네이티브와 같은 화소를 내는지.
 // 4. 뷰어 결함 주입(src/lib/remote-screen-fault.ts)의 corrupt · drop 이 진짜 디코더에서 어느 실패 종류(앱 로그의 kind=)가 되는지 본다.
 
 import { execFileSync } from "node:child_process";
@@ -49,13 +49,17 @@ function readFixedVectorTable() {
     height: Number(height),
     qualities: qualities.split(",").map((q) => Number(q.trim())),
   }));
-  const expectedBlock = block("FIXED_VECTOR_EXPECTED");
   // 타입 `[&[(usize, u64, u64)]; 3]` 에도 `&[` 가 있다 — 값은 `= [` 뒤부터
-  const expected = expectedBlock
-    .slice(expectedBlock.indexOf("= ["))
-    .split("&[")
-    .slice(1)
-    .map((part) => [...part.matchAll(/\((\d+), (0x[0-9a-f]+), (0x[0-9a-f]+)\)/g)].map(([, len, bits, pixels]) => ({ len: Number(len), bits: BigInt(bits), pixels: BigInt(pixels) })));
+  const expectedOf = (name) => {
+    const expectedBlock = block(name);
+    return expectedBlock
+      .slice(expectedBlock.indexOf("= ["))
+      .split("&[")
+      .slice(1)
+      .map((part) => [...part.matchAll(/\((\d+), (0x[0-9a-f]+), (0x[0-9a-f]+)\)/g)].map(([, len, bits, pixels]) => ({ len: Number(len), bits: BigInt(bits), pixels: BigInt(pixels) })));
+  };
+  const expected = expectedOf("FIXED_VECTOR_EXPECTED");
+  const videoExpected = expectedOf("VIDEO_FIXED_VECTOR_EXPECTED");
   // 동영상 프로필 · 기둥 넷 닻 — 도우미 내보내기의 둘째 동영상 경우가 이것과 같아야 WASM 대조가 크레이트가 고정한 경계를 지난다
   const anchor = source.match(/const VIDEO_COLUMNS_FIXED_VECTOR_CASE: [^=]+= \((\d+), (\d+), (\d+), &\[[\d, ]*\]\);/);
   if (!anchor) throw new Error(`${VECTORS_SOURCE}: no VIDEO_COLUMNS_FIXED_VECTOR_CASE — update this check`);
@@ -66,7 +70,7 @@ function readFixedVectorTable() {
     columns: Number(anchor[3]),
     expected: [...anchorExpected.slice(anchorExpected.indexOf("= &[")).matchAll(/\((\d+), (0x[0-9a-f]+), (0x[0-9a-f]+)\)/g)].map(([, len, bits, pixels]) => ({ len: Number(len), bits: BigInt(bits), pixels: BigInt(pixels) })),
   };
-  return { cases, expected, videoColumns };
+  return { cases, expected, videoExpected, videoColumns };
 }
 
 // ── 장 내보내기 ─────────────────────────────────────────────────────────────
@@ -87,7 +91,7 @@ function exportVectors() {
     streamHeader: Buffer.from(c.streamHeader, "hex"),
     frames: c.frames.map((f) => ({ unchanged: f.unchanged, bytes: Buffer.from(f.hex, "hex"), pixels: f.pixels === undefined ? undefined : BigInt(f.pixels) })),
   });
-  return { vectors: exported.cases.map(parse), columnVectors: (exported.columnCases ?? []).map(parse), videoProfileVectors: (exported.videoProfileCases ?? []).map(parse) };
+  return { vectors: exported.cases.map(parse), videoVectors: (exported.videoCases ?? []).map(parse), columnVectors: (exported.columnCases ?? []).map(parse), videoProfileVectors: (exported.videoProfileCases ?? []).map(parse) };
 }
 
 /** FNV-1a 64 — 크레이트 시험의 `fnv1a64` 와 같다. */
@@ -152,43 +156,53 @@ function openWasmScreen(wasm, streamHeader, width, height) {
 // ── 돌리기 ──────────────────────────────────────────────────────────────────
 const table = readFixedVectorTable();
 check("크레이트 표를 읽었다(경우 3 · 장 12)", table.cases.length === 3 && table.expected.flat().length === 12, JSON.stringify(table.cases));
-const { vectors, columnVectors, videoProfileVectors } = exportVectors();
-check(
-  "내보낸 경우가 크레이트의 FIXED_VECTOR_CASES 와 같다",
-  JSON.stringify(vectors.map(({ width, height, qualities }) => ({ width, height, qualities }))) === JSON.stringify(table.cases),
-);
-for (const [index, vector] of vectors.entries()) {
-  const expected = table.expected[index];
-  const actual = vector.frames.map(({ bytes }) => ({ len: bytes.length, bits: fnv1a64(bytes) }));
+check("크레이트 동영상 프로필 표를 읽었다(VIDEO_FIXED_VECTOR_EXPECTED — 경우 3 · 장 12)", table.videoExpected.length === 3 && table.videoExpected.flat().length === 12);
+const { vectors, videoVectors, columnVectors, videoProfileVectors } = exportVectors();
+// 같은 세 경우를 두 프로필로 — 화면 프로필은 FIXED_VECTOR_EXPECTED, 동영상 프로필(gsc2)은 VIDEO_FIXED_VECTOR_EXPECTED 에 맞춘다
+const fixedSets = [
+  { label: "", vectors, expected: table.expected },
+  { label: "gsc2 ", vectors: videoVectors, expected: table.videoExpected },
+];
+for (const { label, vectors: set, expected: expectedTable } of fixedSets) {
   check(
-    `${vector.width}x${vector.height}: 내보낸 장의 비트열이 표와 같다(어긋나면 screen_codec_vector_export.rs 를 크레이트에 맞춘다)`,
-    actual.length === expected.length && actual.every((frame, i) => frame.len === expected[i].len && frame.bits === expected[i].bits),
-    actual.map((f) => `${f.len}:${f.bits.toString(16)}`).join(" "),
+    `${label}내보낸 경우가 크레이트의 FIXED_VECTOR_CASES 와 같다`,
+    JSON.stringify(set.map(({ width, height, qualities }) => ({ width, height, qualities }))) === JSON.stringify(table.cases),
   );
+  for (const [index, vector] of set.entries()) {
+    const expected = expectedTable[index];
+    const actual = vector.frames.map(({ bytes }) => ({ len: bytes.length, bits: fnv1a64(bytes) }));
+    check(
+      `${label}${vector.width}x${vector.height}: 내보낸 장의 비트열이 표와 같다(어긋나면 screen_codec_vector_export.rs 를 크레이트에 맞춘다)`,
+      actual.length === expected.length && actual.every((frame, i) => frame.len === expected[i].len && frame.bits === expected[i].bits),
+      actual.map((f) => `${f.len}:${f.bits.toString(16)}`).join(" "),
+    );
+  }
 }
 
 execFileSync(process.execPath, [join(ROOT, "scripts", "build-screen-codec-wasm.mjs")], { stdio: "inherit" });
 for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
   const wasm = await loadWasm(file);
-  for (const [index, vector] of vectors.entries()) {
-    const screen = openWasmScreen(wasm, vector.streamHeader, vector.width, vector.height);
-    const hashes = [];
-    try {
-      for (const frame of vector.frames) {
-        if (!frame.unchanged) screen.decode(frame.bytes);
-        hashes.push(screen.pictureHash());
+  for (const { label, vectors: set, expected: expectedTable } of fixedSets) {
+    for (const [index, vector] of set.entries()) {
+      const screen = openWasmScreen(wasm, vector.streamHeader, vector.width, vector.height);
+      const hashes = [];
+      try {
+        for (const frame of vector.frames) {
+          if (!frame.unchanged) screen.decode(frame.bytes);
+          hashes.push(screen.pictureHash());
+        }
+      } catch (error) {
+        hashes.push(`decode failed: ${error.message}`);
+      } finally {
+        screen.close();
       }
-    } catch (error) {
-      hashes.push(`decode failed: ${error.message}`);
-    } finally {
-      screen.close();
+      const want = expectedTable[index].map((frame) => frame.pixels);
+      check(
+        `${file} ${label}${vector.width}x${vector.height}: 장마다 복원 화소 해시가 네이티브와 같다`,
+        hashes.length === want.length && hashes.every((hash, i) => hash === want[i]),
+        `wasm ${hashes.map((h) => (typeof h === "bigint" ? h.toString(16) : h)).join(" ")} / native ${want.map((h) => h.toString(16)).join(" ")}`,
+      );
     }
-    const want = table.expected[index].map((frame) => frame.pixels);
-    check(
-      `${file} ${vector.width}x${vector.height}: 장마다 복원 화소 해시가 네이티브와 같다`,
-      hashes.length === want.length && hashes.every((hash, i) => hash === want[i]),
-      `wasm ${hashes.map((h) => (typeof h === "bigint" ? h.toString(16) : h)).join(" ")} / native ${want.map((h) => h.toString(16)).join(" ")}`,
-    );
   }
 }
 

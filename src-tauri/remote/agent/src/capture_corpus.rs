@@ -8,8 +8,9 @@
 //!   GPV_REMOTE_FAKE_CORPUS_FPS   장면의 장 속도(기본 30) — 화면이 1초에 몇 번 바뀌는가. 캡쳐가 더 자주 보면 그 사이는 "안 바뀜"이다.
 //!   GPV_REMOTE_FAKE_CORPUS_TILE  2 면 2×2 로 붙여 네 배 크기(1080p → 4K). 칸마다 장 번호를 1/4 바퀴씩 어긋내 네 칸이 서로 다르다.
 //!
-//!   GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE  `video` 면 동영상 단계(선명 · 부드럽게)의 주 화면 gsc 실행을 개발 중인 동영상 프로필(gsc2-draft)로
-//!                                연다 — 뷰어가 그 이름을 알렸을 때만(`fake_capture_spec_with_codec_profile`). 장면 파일과 따로 쓴다.
+//!   GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE  주 화면 gsc 실행의 프로필 강제(`fake_forced_screen_codec_profile`). 없으면 [화면] 단계가 정한
+//!                                그대로, `screen` 이면 모든 단계를 gsc1 로, `video` 면 뷰어가 gsc2 를 알렸을 때 선명 · 부드럽게 · 느린 회선을
+//!                                gsc2 로 연다(얼리지 않은 단계를 다시 재려고). 그 밖의 값은 없는 것과 같다. 장면 파일과 따로 쓴다.
 //!
 //! 화면 크기(`GPV_REMOTE_FAKE_CAPTURE_SIZE`)는 벤치가 파일 크기 × TILE 로 맞춘다. 캡쳐 자식이 받은 `--size` 가 그보다 작으면
 //! (H.264 소프트웨어 상자 · 품질 단) X11 · macOS 원본과 같은 CPU 축소를 거친다 — 그 시간은 grab 에 들어간다.
@@ -28,29 +29,19 @@ const FAKE_CORPUS_FPS_ENV: &str = "GPV_REMOTE_FAKE_CORPUS_FPS";
 const FAKE_CORPUS_TILE_ENV: &str = "GPV_REMOTE_FAKE_CORPUS_TILE";
 const FAKE_SCREEN_CODEC_PROFILE_ENV: &str = "GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE";
 
-/// 주 화면 gsc 실행의 스트림 프로필. 동영상 프로필은 개발 중이라(얼리기 전에는 단계마다 뜻이 바뀐다) 셋이 다 맞을 때만이다: 측정용 스위치가
-/// `video`, 뷰어가 개발용 이름을 알렸다(`CaptureStart.screen_codec_video_draft`), [화면] 단계가 글자 우선이 아니다(선명 · 부드럽게 · 느린 회선 — 느린 회선은 잇기 전에 재 보려고 연다). 이 모듈은 가짜 도우미
-/// 빌드에만 있다 — 진짜 캡쳐 길은 늘 화면 프로필이다(`native_capture` 의 `only_the_fake_agent_can_open_a_video_profile_run`).
-fn fake_screen_codec_profile(switch: Option<&str>, viewer_accepts_video_draft: bool, profile: RemoteScreenProfile) -> ScreenCodecProfile {
+/// 측정용 프로필 강제 — `chosen` 은 진짜 길이 [화면] 단계로 고른 프로필(`capture_args::screen_codec_profile_for_step`)이다. `video` 도 gsc2 를
+/// 모르는 뷰어 · 글자 우선에는 열지 않는다. 이 모듈은 가짜 도우미 빌드에만 있다(`native_capture` 의 `the_real_capture_path_takes_its_profile_from_the_screen_step_alone`).
+fn forced_screen_codec_profile(switch: Option<&str>, chosen: ScreenCodecProfile, profile: RemoteScreenProfile, viewer_accepts_video: bool) -> ScreenCodecProfile {
     let video_step = matches!(profile, RemoteScreenProfile::VideoSharp | RemoteScreenProfile::VideoSmooth | RemoteScreenProfile::SlowLink);
-    if switch == Some("video") && viewer_accepts_video_draft && video_step {
-        ScreenCodecProfile::Video
-    } else {
-        ScreenCodecProfile::Screen
+    match switch {
+        Some("screen") => ScreenCodecProfile::Screen,
+        Some("video") if viewer_accepts_video && video_step => ScreenCodecProfile::Video,
+        _ => chosen,
     }
 }
 
-/// 주 화면 후보에 `fake_screen_codec_profile` 을 건다. 화면 프로필이면 후보를 건드리지 않는다 — 스위치가 꺼진 실행의 인자는 이 길 전과 같다.
-pub(crate) fn fake_capture_spec_with_codec_profile(
-    spec: crate::capture_supervisor::CaptureChildSpec,
-    profile: RemoteScreenProfile,
-    viewer_accepts_video_draft: bool,
-) -> crate::capture_supervisor::CaptureChildSpec {
-    let switch = std::env::var(FAKE_SCREEN_CODEC_PROFILE_ENV).ok();
-    match fake_screen_codec_profile(switch.as_deref(), viewer_accepts_video_draft, profile) {
-        ScreenCodecProfile::Screen => spec,
-        codec_profile => crate::capture_args::capture_spec_with_codec_profile(spec, codec_profile),
-    }
+pub(crate) fn fake_forced_screen_codec_profile(chosen: ScreenCodecProfile, profile: RemoteScreenProfile, viewer_accepts_video: bool) -> ScreenCodecProfile {
+    forced_screen_codec_profile(std::env::var(FAKE_SCREEN_CODEC_PROFILE_ENV).ok().as_deref(), chosen, profile, viewer_accepts_video)
 }
 
 pub(crate) struct CorpusSource {
@@ -214,35 +205,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_video_profile_needs_the_switch_the_viewer_and_a_video_step() {
+    fn the_switch_forces_a_profile_and_otherwise_keeps_the_steps_choice() {
         use RemoteScreenProfile as P;
-        for profile in [P::VideoSharp, P::VideoSmooth, P::SlowLink] {
-            assert_eq!(fake_screen_codec_profile(Some("video"), true, profile), ScreenCodecProfile::Video, "{profile:?}");
-            assert_eq!(fake_screen_codec_profile(Some("video"), false, profile), ScreenCodecProfile::Screen, "{profile:?}: a viewer that does not know the draft name");
-            for switch in [None, Some(""), Some("screen"), Some("Video"), Some("video ")] {
-                assert_eq!(fake_screen_codec_profile(switch, true, profile), ScreenCodecProfile::Screen, "{profile:?} {switch:?}");
+        use ScreenCodecProfile::{Screen, Video};
+        let steps = [P::TextFirst, P::VideoSharp, P::VideoSmooth, P::SlowLink, P::Unknown];
+        for profile in steps {
+            for viewer in [true, false] {
+                let chosen = crate::capture_args::screen_codec_profile_for_step(profile, viewer);
+                // 없거나 모르는 값이면 단계가 고른 그대로
+                for switch in [None, Some(""), Some("Video"), Some("video "), Some("gsc2")] {
+                    assert_eq!(forced_screen_codec_profile(switch, chosen, profile, viewer), chosen, "{profile:?} {viewer} {switch:?}");
+                }
+                assert_eq!(forced_screen_codec_profile(Some("screen"), chosen, profile, viewer), Screen, "{profile:?} {viewer}");
+                let video_step = profile != P::TextFirst && profile != P::Unknown;
+                let want = if viewer && video_step { Video } else { chosen };
+                assert_eq!(forced_screen_codec_profile(Some("video"), chosen, profile, viewer), want, "{profile:?} {viewer}: a viewer that did not announce gsc2 never gets it");
             }
         }
-        for profile in [P::TextFirst, P::Unknown] {
-            assert_eq!(fake_screen_codec_profile(Some("video"), true, profile), ScreenCodecProfile::Screen, "{profile:?}");
-        }
-        // 스위치를 켜면 gsc 후보에만 정규형 자리(`--window-extra` 뒤 · `--no-cursor` 앞)로 실린다
-        let gsc = crate::capture_supervisor::CaptureChildSpec {
-            encoder_name: "gsc",
-            args: "--capture --source test-pattern --encoder gsc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1 --no-cursor".split(' ').map(str::to_string).collect(),
-            #[cfg(target_os = "linux")]
-            source_fd: None,
-        };
-        let line = crate::capture_args::capture_spec_with_codec_profile(gsc, ScreenCodecProfile::Video).args.join(" ");
-        assert_eq!(line, "--capture --source test-pattern --encoder gsc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1 --codec-profile video --no-cursor");
-        let h264_line = "--capture --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000";
-        let h264 = crate::capture_supervisor::CaptureChildSpec {
-            encoder_name: "h264_mf_sw",
-            args: h264_line.split(' ').map(str::to_string).collect(),
-            #[cfg(target_os = "linux")]
-            source_fd: None,
-        };
-        assert_eq!(crate::capture_args::capture_spec_with_codec_profile(h264, ScreenCodecProfile::Video).args.join(" "), h264_line);
     }
 
     fn corpus_file(width: usize, height: usize, frames: usize) -> std::path::PathBuf {

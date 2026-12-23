@@ -948,7 +948,7 @@ const ko = {
     inputEchoTitle: (medianMs: number, maxMs: number, count: number) =>
       `입력한 뒤 화면이 바뀌어 그려지기까지 — 최근 10초의 중앙값 / 최댓값: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (표본 ${fmtInt(count)}개)`,
     videoStatsTitle:
-      "코덱: gsc1(자체 화면 코덱) 또는 H.264(옛 버전 원격 PC · 화면 코덱이 실패했을 때) · fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리거나 [화면] 단계가 줄여 보내면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
+      "코덱: gsc1(자체 화면 코덱) · gsc2(자체 화면 코덱의 동영상 프로필 — [화면] 단계에 따라 씁니다) 또는 H.264(옛 버전 원격 PC · 화면 코덱이 실패했을 때) · fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리거나 [화면] 단계가 줄여 보내면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
     qualityLine: (rung: number, boost: boolean, encoderFallback: string | null) =>
       `단 ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
     qualityTitle:
@@ -1335,7 +1335,7 @@ export const remoteText = defineText(ko, {
       inputEchoTitle: (medianMs, maxMs, count) =>
         `From input to the changed screen being drawn — median / maximum over the last 10 s: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (${fmtInt(count)} ${plural(count, "sample", "samples")})`,
       videoStatsTitle:
-        "codec: gsc1 (our screen codec) or H.264 (older remote PC, or after the screen codec failed) · fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · picture size (smaller when the remote PC lowers its quality step or the [Screen] setting scales it down) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
+        "codec: gsc1 (our screen codec), gsc2 (our screen codec's video profile — used depending on the [Screen] setting) or H.264 (older remote PC, or after the screen codec failed) · fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · picture size (smaller when the remote PC lowers its quality step or the [Screen] setting scales it down) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
       qualityLine: (rung, boost, encoderFallback) => `step ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
       qualityTitle:
         "step: the quality step the remote PC chose (0 is the highest; the number grows when the network backs up) · +: direct connection, using double the top bitrate · the encoder name shows only when the remote PC fell back to another encoder",

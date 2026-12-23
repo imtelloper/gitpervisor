@@ -24,6 +24,7 @@
 //   · 승인 거절 뒤 그 기기는 30초(연속 3회면 10분) 동안 요청하지 못한다 → 거절은 맨 뒤쪽에 한 번만.
 //   · 제어 세션이 끝난 뒤 10분은 권한을 올리는 변경(기기 추가 · 켜기)이 Busy 다 → 기기 추가는 맨 앞, 삭제(내리는 변경)는 뒤.
 //   · 화면 코덱 결함 주입(복구 사다리)은 보기 전용 접속 둘로 ① 뒤 · ② 앞에 둔다 — 제어를 먼저 허용하면 ②의 "처음 제어 허용은 10초" 판정이 사라진다.
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import http from "node:http";
@@ -54,6 +55,18 @@ const SCREEN_PROFILE_EXPECT = {
   videoSmooth: { fps: 60, budget: [1280, 720], columnsMin: 4 },
   slowLink: { fps: 20, budget: [768, 432], columnsMin: 2 },
 };
+// gsc2(동영상 프로필)로 보내는 [화면] 단계 — 도우미의 표 한 줄(capture_args.rs SCREEN_CODEC_VIDEO_STEPS)을 읽는다. 그 표를 바꿔도 이 스위트는
+// 고치지 않는다. 주 화면만이다 — 보조 화면 창은 어느 단계든 gsc1 이다.
+const GSC2_STEPS = (() => {
+  const src = readFileSync(new URL("../../../src-tauri/remote/agent/src/capture_args.rs", import.meta.url), "utf8");
+  const table = src.match(/const SCREEN_CODEC_VIDEO_STEPS: &\[RemoteScreenProfile\] = &\[([^\]]*)\];/);
+  if (!table) throw new Error("capture_args.rs SCREEN_CODEC_VIDEO_STEPS not found — update this suite");
+  const steps = [...table[1].matchAll(/RemoteScreenProfile::(\w+)/g)].map((m) => m[1][0].toLowerCase() + m[1].slice(1));
+  // 표가 비면 prod 블록이 고를 단계가 없다 — undefined 로 엉뚱한 곳에서 깨지기 전에 까닭을 말한다
+  if (!steps.length) throw new Error("capture_args.rs SCREEN_CODEC_VIDEO_STEPS is empty — the prod block needs a gsc2 step, update this suite");
+  return steps;
+})();
+const mainScreenCodecOf = (profile) => (GSC2_STEPS.includes(profile) ? "gsc2" : "gsc1");
 function screenProfileSize(profile) {
   const budget = SCREEN_PROFILE_EXPECT[profile].budget;
   if (!budget || FAKE_W * FAKE_H <= budget[0] * budget[1]) return `${FAKE_W}x${FAKE_H}`;
@@ -92,6 +105,15 @@ function pidAlive(pid) {
   } catch (e) {
     return e.code === "EPERM";
   }
+}
+
+/** 로그에 찍힌 캡쳐 자식 번호가 아직 그 캡쳐 자식(도우미 실행 파일)인가. Windows 는 끝난 프로세스 번호를 곧바로 다시 쓴다 — 다른 일로
+ *  PC 가 바쁘면 몇 분 전에 끝난 캡쳐 자식의 번호가 남의 셸에 붙어 "살아 있다"로 읽혔다(2026-12-23, 번호 하나가 2분 뒤 bash.exe). */
+function captureChildAlive(pid) {
+  if (!pidAlive(pid)) return false;
+  if (process.platform !== "win32") return true;
+  const row = execFileSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true });
+  return /remote-agent/i.test(row);
 }
 
 /** 대표 스크린샷 — `GPV_E2E_SHOTS=<폴더>` 를 줬을 때만 남긴다(평소 회차는 파일을 만들지 않는다). */
@@ -356,7 +378,8 @@ export async function run({ cdp: main, report: r, fix, port }) {
       threads: Number(m[5]),
     }));
   const canvasVideoSize = (c = viewer, sel = '[data-gpv="remote-viewer-canvas"]') => dom(c, sel).then((d) => d?.data.videoSize ?? null);
-  /** 단계를 고르고, 주 화면(+ 보조 창들)의 캡쳐 자식이 그 단계의 인자로 다시 떴는지 · 받은 영상의 크기와 코덱이 그대로 gsc1 인지 잰다.
+  /** 단계를 고르고, 주 화면(+ 보조 창들)의 캡쳐 자식이 그 단계의 인자로 다시 떴는지 · 받은 영상의 크기와 코덱을 잰다 — 주 화면은 그 단계의
+   *  코덱(`mainScreenCodecOf` — gsc2 로 얼린 단계면 gsc2, 아니면 gsc1), 보조 창은 늘 gsc1. 그린 장이 있어야 data-codec 이 서고 화면이 계속 움직인다.
    *  `sizedColumns` = 원래 크기에서 크기로 고른 기둥 수(글자 우선 실행의 수). 다른 단계는 그 하한이다 — 줄인 크기(1080p 예산 이하)는 크기로
    *  고르면 기둥 하나라 하한(동영상 4 · 느린 회선 2)이 이긴다(screen-codec screen_column_count). */
   const checkScreenProfilePick = async (tag, profile, sizedColumns, views = []) => {
@@ -367,15 +390,16 @@ export async function run({ cdp: main, report: r, fix, port }) {
     // 주 화면과 보조 창마다 새 실행 하나씩 — 단계는 세션 단위라 같이 다시 뜬다
     const runs = await poll(() => screenCodecRuns().slice(before), (l) => l.length >= 1 + views.length && l.every(matches), 80, 250);
     const size = await poll(() => canvasVideoSize(), (v) => want.size === null || v === want.size, 40, 250);
-    const codec = await poll(canvasCodec, (c) => c === "gsc1", 40, 250);
+    const wantCodec = mainScreenCodecOf(profile);
+    const codec = await poll(canvasCodec, (c) => c === wantCodec, 40, 250);
     const moving = await pictureKeepsMoving();
     const viewSizes = [];
     for (const v of views) viewSizes.push([await poll(() => canvasVideoSize(v, VIEW_CANVAS), (x) => want.size === null || x === want.size, 40, 250), await viewCodec(v)]);
     const value = (await dom(viewer, PROFILE_SEL))?.value ?? null;
     const accented = await profileAccented();
     return r.check(
-      `${tag}[화면] ${profile} 고르기 → 캡쳐 자식이 ${want.size ?? "(크기는 안 봄)"} · 초당 ${want.fps}장 상한 · 기둥 ${want.columns}로 다시 뜨고${views.length ? ` (보조 창 ${views.length}개도)` : ""}, 받은 영상이 그 크기의 gsc1 로 이어진다 · 상자 강조색은 글자 우선이 아닐 때만`,
-      picked && value === profile && runs.length >= 1 + views.length && runs.every(matches) && (want.size === null || size === want.size) && codec === "gsc1" && moving.ok &&
+      `${tag}[화면] ${profile} 고르기 → 캡쳐 자식이 ${want.size ?? "(크기는 안 봄)"} · 초당 ${want.fps}장 상한 · 기둥 ${want.columns}로 다시 뜨고${views.length ? ` (보조 창 ${views.length}개도)` : ""}, 받은 영상이 그 크기의 ${wantCodec} 로 그려지며 이어진다${views.length ? "(보조 창은 gsc1)" : ""} · 상자 강조색은 글자 우선이 아닐 때만`,
+      picked && value === profile && runs.length >= 1 + views.length && runs.every(matches) && (want.size === null || size === want.size) && codec === wantCodec && moving.ok &&
         viewSizes.every(([s, c]) => (want.size === null || s === want.size) && c === "gsc1") && accented === (profile !== "textFirst"),
       `골랐음=${picked} · 값=${value} · 새 실행 ${J(runs)} · data-video-size=${J(size)} · data-codec=${J(codec)} · ${J(moving.hashes)} · 보조 ${J(viewSizes)} · 강조=${accented}`,
     );
@@ -493,7 +517,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     const viewLabel = view.label;
     r.check(`${tag}다시 연 보조 창도 닫으면 사라진다`, await closeViewWindow(view), viewLabel);
     // 보조 화면의 캡쳐 자식도 끝난다 — 살아 있는 캡쳐 자식은 주 화면 것 하나뿐이다
-    const aliveCaptures = await poll(async () => capturePids().filter(pidAlive), (pids) => pids.length === 1, 60, 250);
+    const aliveCaptures = await poll(async () => capturePids().filter(captureChildAlive), (pids) => pids.length === 1, 60, 250);
     r.check(`${tag}보조 창을 닫으면 그 화면의 캡쳐 자식도 끝나 주 화면 것 하나만 남는다`, aliveCaptures.length === 1, `살아 있는 캡쳐 자식 ${J(aliveCaptures)}`);
     const mainAfter = await pictureKeepsMoving();
     r.check(`${tag}보조 창을 닫은 뒤에도 주 창 영상은 계속 움직인다(접속은 그대로)`, mainAfter.ok && (await viewerState()) === "connected", `${J(mainAfter.hashes)} · ${await viewerState()}`);
@@ -1175,9 +1199,10 @@ export async function run({ cdp: main, report: r, fix, port }) {
     await checkViewerWindowBoundary(prod ? "(prod) 뷰어 창 경계 " : "뷰어 창 경계 ");
 
     if (prod) {
-      // [화면] 고르기 — 훅 없이(DOM · 앱 로그) 한 번 고르고 되돌린다. 동영상 단계도 gsc1 실행이다(H.264 로 가지 않는다)
+      // [화면] 고르기 — 훅 없이(DOM · 앱 로그) gsc2 로 얼린 단계를 고르고 글자 우선으로 되돌린다: 같은 Worker · WASM 이 CSP 아래에서 gsc2 를
+      // 그리고, 되돌리면 gsc1 이다(H.264 로 가지 않는다)
       const sizedProd = screenCodecRuns()[0]?.columns ?? 1;
-      await checkScreenProfilePick("(prod · CSP 아래) ", "videoSmooth", sizedProd);
+      await checkScreenProfilePick("(prod · CSP 아래) ", GSC2_STEPS[0], sizedProd);
       await checkScreenProfilePick("(prod) ", "textFirst", sizedProd);
       // 보조 화면 창도 CSP 아래에서 gsc1 로 그린다 — 창 종류는 같아도 페이지(?remoteView=1)가 달라 Worker · WASM 을 따로 띄운다
       await checkExtraViewWindow("(prod · CSP 아래) ", { screenProfiles: false });
@@ -1419,7 +1444,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
       `버튼=${!!refreshShown} · 눌림=${refreshClicked} · ${J(afterRefresh.hashes)} · data-codec=${J(await canvasCodec())}`,
     );
     // [화면] 고르기 — 처음은 글자 우선이고 원래 크기다. 단계를 고르면 같은 세션의 캡쳐가 그 단계의 인자로 다시 뜨고(호스트가 캡쳐를 다시
-    // 띄운다), 네 단계 모두 gsc1 이다. 접속은 끊기지 않는다.
+    // 띄운다), 주 화면은 그 단계의 자체 화면 코덱(gsc1 · gsc2)이다. 접속은 끊기지 않는다.
     const profileStart = await poll(() => dom(viewer, PROFILE_SEL), (v) => !!v, 20, 250);
     const sizeStart = await poll(() => canvasVideoSize(), (v) => !!v, 20, 250);
     const sized = screenCodecRuns()[0]?.columns ?? null;
@@ -1428,9 +1453,11 @@ export async function run({ cdp: main, report: r, fix, port }) {
       profileStart?.value === "textFirst" && profileStart.data.h264Fallback === "false" && sizeStart === `${FAKE_W}x${FAKE_H}` && (await canvasCodec()) === "gsc1" && (await profileAccented()) === false && sized !== null,
       `${J(profileStart && { value: profileStart.value, ...profileStart.data })} · data-video-size=${J(sizeStart)} · 첫 실행 ${J(screenCodecRuns()[0])}`,
     );
-    for (const profile of ["videoSmooth", "videoSharp", "slowLink", "textFirst"]) await checkScreenProfilePick("", profile, sized ?? 1);
+    // gsc2 로 얼린 단계로 시작해 글자 우선으로 끝난다 — 단계마다 주 화면이 그 단계의 코덱(gsc2 · gsc1)으로 그려진다
+    const profileOrder = [...GSC2_STEPS, ...["videoSmooth", "videoSharp", "slowLink"].filter((p) => !GSC2_STEPS.includes(p)), "textFirst"];
+    for (const profile of profileOrder) await checkScreenProfilePick("", profile, sized ?? 1);
     const refreshInVideo = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !!v, 20, 250);
-    r.check("동영상 단계를 지나도 [새로 고침]은 남는다(네 단계 모두 gsc1 실행이다)", !!refreshInVideo, `[새로 고침]=${!!refreshInVideo}`);
+    r.check("동영상 단계를 지나도 [새로 고침]은 남는다(네 단계 모두 자체 화면 코덱 실행이다 — gsc1 · gsc2)", !!refreshInVideo, `[새로 고침]=${!!refreshInVideo}`);
 
     // H.264 안전망 — 화면 코덱이 거듭 실패했을 때 창이 보내는 커맨드를 직접 부른다(고르기에는 H.264 자리가 없다). 단계를 다시 고르면 gsc1 로 돌아온다.
     const fallbackSent = await callIn(viewer, "remote_viewer_screen_profile", { sessionId: await viewerSessionId(), profile: "textFirst", h264Fallback: true });
@@ -1457,7 +1484,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     r.check("[화면] 단계를 오가도 접속은 그대로다", (await viewerState()) === "connected", String(await viewerState()));
     await checkExtraViewWindow("", { screenProfiles: true });
     // 모드를 바꿀 때마다 캡쳐 자식이 새로 뜬다 — 세션 뒤 정리 판정은 지금 살아 있는 자식으로 한다(앞 자식 · 보조 화면 자식은 이미 끝났다).
-    sessionPids.capture = capturePids().filter(pidAlive).at(-1) ?? capturePids().at(-1);
+    sessionPids.capture = capturePids().filter(captureChildAlive).at(-1) ?? capturePids().at(-1);
 
     // 툴바 [한/영] — 키 위치가 아니라 hangulToggle 하나로 간다. 누를 때 포커스를 가져가면 canvas blur 가 키를 떼고 타자가 끊긴다.
     const hangulMouseDownKeepsFocus = await viewer.eval(`(() => { const b = document.querySelector('[data-gpv="remote-viewer-hangul"]'); if (!b) return null;

@@ -158,9 +158,9 @@ pub enum RemoteViewerStatsCodec {
     H264,
     #[serde(rename = "gsc1")]
     Gsc1,
-    /// 개발 중인 동영상 프로필(`gpv_screen_codec::SCREEN_CODEC_VIDEO_DRAFT_NAME`).
-    #[serde(rename = "gsc2-draft")]
-    Gsc2Draft,
+    /// 동영상 프로필(`gpv_screen_codec::SCREEN_CODEC_VIDEO_NAME`).
+    #[serde(rename = "gsc2")]
+    Gsc2,
 }
 
 /// 통계 줄의 코덱 칸 — 실패 · 멎음은 그 접속의 누계라 마지막 통계 줄 하나로 세션 전체를 센다(사건 줄이 상한에 걸려 버려져도).
@@ -171,9 +171,9 @@ pub(crate) fn remote_viewer_stats_codec_text(codec: Option<RemoteViewerStatsCode
         (Some(RemoteViewerStatsCodec::Gsc1), Some(true)) => "gsc1 simd",
         (Some(RemoteViewerStatsCodec::Gsc1), Some(false)) => "gsc1 scalar",
         (Some(RemoteViewerStatsCodec::Gsc1), None) => "gsc1",
-        (Some(RemoteViewerStatsCodec::Gsc2Draft), Some(true)) => "gsc2-draft simd",
-        (Some(RemoteViewerStatsCodec::Gsc2Draft), Some(false)) => "gsc2-draft scalar",
-        (Some(RemoteViewerStatsCodec::Gsc2Draft), None) => "gsc2-draft",
+        (Some(RemoteViewerStatsCodec::Gsc2), Some(true)) => "gsc2 simd",
+        (Some(RemoteViewerStatsCodec::Gsc2), Some(false)) => "gsc2 scalar",
+        (Some(RemoteViewerStatsCodec::Gsc2), None) => "gsc2",
     };
     format!("codec {codec}, screen codec failures {screen_failures} worker stalls {screen_stalls}")
 }
@@ -290,7 +290,7 @@ mod tests {
         let codec = |json: &str| serde_json::from_str::<Option<RemoteViewerStatsCodec>>(json).unwrap_or_else(|e| panic!("{json}: {e}"));
         assert_eq!(remote_viewer_stats_codec_text(codec(r#""gsc1""#), Some(true), 2, 1), "codec gsc1 simd, screen codec failures 2 worker stalls 1");
         assert_eq!(remote_viewer_stats_codec_text(codec(r#""gsc1""#), Some(false), 0, 0), "codec gsc1 scalar, screen codec failures 0 worker stalls 0");
-        assert_eq!(remote_viewer_stats_codec_text(codec(r#""gsc2-draft""#), Some(true), 0, 0), "codec gsc2-draft simd, screen codec failures 0 worker stalls 0");
+        assert_eq!(remote_viewer_stats_codec_text(codec(r#""gsc2""#), Some(true), 0, 0), "codec gsc2 simd, screen codec failures 0 worker stalls 0");
         assert_eq!(remote_viewer_stats_codec_text(codec(r#""H.264""#), None, 3, 0), "codec H.264, screen codec failures 3 worker stalls 0");
         assert_eq!(remote_viewer_stats_codec_text(codec("null"), None, 0, 0), "codec -, screen codec failures 0 worker stalls 0");
     }

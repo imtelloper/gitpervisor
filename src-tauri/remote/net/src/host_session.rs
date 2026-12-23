@@ -18,7 +18,7 @@ use gpv_remote_core::wire::{
     RemoteHostNoticeKind, RemoteOs, RemotePermission, RemoteScreenProfile, RemoteScreenStreamConfig, RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, remote_peer_app_version, HELLO_TIMEOUT_MS, REMOTE_EXTRA_VIEWS_MAX, REMOTE_WIRE_MINOR,
     SCREEN_STREAM_HEADER_MAX_BYTES, VIDEO_HEIGHT_HARD_MAX, VIDEO_WIDTH_HARD_MAX,
 };
-use gpv_screen_codec::{screen_stream_codec_name, screen_stream_size, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_DRAFT_NAME};
+use gpv_screen_codec::{screen_stream_codec_name, screen_stream_size, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME};
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -84,9 +84,9 @@ fn host_viewer_screen_codecs(screen_codecs: &[String], screen_codec_views: bool)
     (main, main && screen_codec_views)
 }
 
-/// `Hello.screen_codecs` 에 개발 중인 동영상 프로필의 이름도 있다 — 그 이름을 모르는 뷰어(옛 판)에게는 그 실행을 보내지 않는다.
-fn host_viewer_accepts_video_draft(screen_codecs: &[String]) -> bool {
-    screen_codecs.iter().any(|name| name == SCREEN_CODEC_VIDEO_DRAFT_NAME)
+/// `Hello.screen_codecs` 에 동영상 프로필의 이름(gsc2)도 있다 — 그 이름을 모르는 뷰어(v0.29.0 까지)에게는 그 실행을 청하지도 넘기지도 않는다.
+fn host_viewer_accepts_video(screen_codecs: &[String]) -> bool {
+    screen_codecs.iter().any(|name| name == SCREEN_CODEC_VIDEO_NAME)
 }
 
 /// 이 PC 에 H.264 인코더 후보가 있다 — Windows 는 Media Foundation, macOS 는 VideoToolbox, Linux 는 없다. `Hello` 를 받을 때는 도우미가
@@ -111,8 +111,8 @@ struct HostViewerHello {
     screen_codec: bool,
     /// 보조 화면에도 화면 코덱을 청해도 된다(`host_viewer_screen_codecs`).
     screen_codec_views: bool,
-    /// `host_viewer_accepts_video_draft`.
-    screen_codec_video_draft: bool,
+    /// `host_viewer_accepts_video`.
+    screen_codec_video: bool,
     /// `Hello.video_mode` — 세션 도중에는 `VideoMode` 가 바꾼다.
     video_mode: bool,
     /// `Hello.screen_profile`(없으면 글자 우선, 모르는 이름도 글자 우선) — 세션 도중에는 `VideoMode.screen_profile` 이 바꾼다.
@@ -213,7 +213,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     };
     let (screen_codec, screen_codec_on_views) = host_viewer_screen_codecs(&screen_codecs, screen_codec_views);
-    let screen_codec_video_draft = screen_codec && host_viewer_accepts_video_draft(&screen_codecs);
+    let screen_codec_video = screen_codec && host_viewer_accepts_video(&screen_codecs);
     let screen_profile = screen_profile.unwrap_or_default().known();
     conn_log.stage(
         "hello",
@@ -230,7 +230,7 @@ pub(crate) async fn serve_host_connection(ctx: HostConnectionContext, incoming: 
         return;
     }
     let viewer_messages = spawn_viewer_message_reader(control_rx);
-    let viewer_hello = HostViewerHello { capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, screen_codec, screen_codec_views: screen_codec_on_views, screen_codec_video_draft, video_mode, screen_profile, conn_log };
+    let viewer_hello = HostViewerHello { capture_box: (max_width.min(VIDEO_WIDTH_HARD_MAX), max_height.min(VIDEO_HEIGHT_HARD_MAX)), want_files, hide_video_cursor, screen_codec, screen_codec_views: screen_codec_on_views, screen_codec_video, video_mode, screen_profile, conn_log };
     let (reason, path, locked, denied) = host_connection_after_hello(&ctx, &conn, control_tx, viewer_messages, commands, viewer_hello).await;
     // 거절한 접속(이미 세션이 있음 등)은 거절 사유를 적는다 — 끝 사유(hostStopped)를 적으면 뷰어가 받은 `denied busy` 와 어긋나 보였다(0.95.7 VM 실기)
     let ended = denied.map_or_else(|| format!("reason={}", conn_log_value(&reason)), |denied| format!("denied={}", conn_log_value(&denied)));
@@ -440,8 +440,8 @@ struct HostVideoRelay {
     view_rung: Option<u8>,
     /// 뷰어가 `Hello.screen_codecs` 로 자체 화면 코덱을 알렸다.
     viewer_screen_codec: bool,
-    /// 뷰어가 동영상 프로필의 개발용 이름도 알렸다(`host_viewer_accepts_video_draft`) — 주 화면만 켠다. 꺼져 있으면 그 이름의 실행은 버린다.
-    viewer_screen_codec_video_draft: bool,
+    /// 뷰어가 동영상 프로필의 이름(gsc2)도 알렸다(`host_viewer_accepts_video`) — 주 화면만 켠다. 꺼져 있으면 그 이름의 실행은 버린다.
+    viewer_screen_codec_video: bool,
     /// 지금 화면 코덱 실행의 이름 — 그 실행의 스트림 머리에서 읽었다(`screen_stream_codec_name`).
     screen_codec_name: &'static str,
     /// 뷰어의 [동영상 모드] — 켜져 있으면 알렸어도 H.264 를 먼저 청하고, 화면 코덱은 H.264 후보가 다 실패했을 때의 마지막 후보다.
@@ -544,7 +544,7 @@ impl HostVideoRelay {
             view_rung: None,
             // 주 화면은 세션이, 보조 화면은 `HostExtraViews::open` 이 Hello 를 보고 켠다
             viewer_screen_codec: false,
-            viewer_screen_codec_video_draft: false,
+            viewer_screen_codec_video: false,
             screen_codec_name: SCREEN_CODEC_NAME,
             video_mode: false,
             screen_profile: RemoteScreenProfile::TextFirst,
@@ -631,7 +631,7 @@ impl HostVideoRelay {
                 None => (self.ladder.rung(), self.ladder.peak_boost()),
             };
             let start = if self.view == 0 {
-                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor, screen_codec, screen_codec_last, screen_profile, screen_codec_video_draft: screen_codec && self.viewer_screen_codec_video_draft }
+                NetToAgentMessage::CaptureStart { display_id: self.display_id, rung: quality.0, max_width, max_height, boost: quality.1, cursor: self.video_cursor, screen_codec, screen_codec_last, screen_profile, screen_codec_video: screen_codec && self.viewer_screen_codec_video }
             } else {
                 NetToAgentMessage::ViewCaptureStart { view: self.view, display_id: self.display_id, rung: quality.0, max_width, max_height, screen_codec, screen_codec_last, screen_profile }
             };
@@ -831,7 +831,7 @@ impl HostVideoRelay {
                 }
                 CaptureRunItem::ScreenRunStarted { stream_header } => {
                     let size = match screen_stream_size(&stream_header).and_then(|size| Ok((size, screen_stream_codec_name(&stream_header)?))) {
-                        Ok((_, name)) if name == SCREEN_CODEC_VIDEO_DRAFT_NAME && !self.viewer_screen_codec_video_draft => {
+                        Ok((_, name)) if name == SCREEN_CODEC_VIDEO_NAME && !self.viewer_screen_codec_video => {
                             eprintln!("remote-net: the agent started a {name} run for a viewer that did not announce it, dropping it");
                             self.abandon_run();
                             return false;
@@ -1184,7 +1184,7 @@ async fn run_host_session(
     let known_display_ids = displays.iter().map(|display| display.id).collect();
     let (mut video, video_writer) = HostVideoRelay::start(conn, 0, primary_display_id(&displays), known_display_ids, viewer.capture_box, viewer.conn_log, video_cursor);
     video.viewer_screen_codec = viewer.screen_codec;
-    video.viewer_screen_codec_video_draft = viewer.screen_codec_video_draft;
+    video.viewer_screen_codec_video = viewer.screen_codec_video;
     video.video_mode = viewer.video_mode;
     video.screen_profile = viewer.screen_profile;
     let mut extra_views = HostExtraViews { screen_codec: viewer.screen_codec_views, ..HostExtraViews::default() };
@@ -1658,12 +1658,12 @@ mod tests {
         assert_eq!(host_viewer_screen_codecs(&[], true), (false, false));
         assert_eq!(host_viewer_screen_codecs(&["gsc9".to_string()], true), (false, false));
         assert_eq!(host_viewer_screen_codecs(&gsc, true), (true, true));
-        // 개발용 이름은 따로 본다 — 옛 뷰어(gsc1 만)에게는 그 실행을 보내지 않고, 옛 호스트는 모르는 이름을 지나친다(위의 any)
-        use super::{host_viewer_accepts_video_draft, SCREEN_CODEC_VIDEO_DRAFT_NAME};
-        let both = [SCREEN_CODEC_NAME.to_string(), SCREEN_CODEC_VIDEO_DRAFT_NAME.to_string()];
+        // gsc2 는 따로 본다 — 옛 뷰어(gsc1 만)에게는 그 실행을 보내지 않고, 옛 호스트는 모르는 이름을 지나친다(위의 any)
+        use super::{host_viewer_accepts_video, SCREEN_CODEC_VIDEO_NAME};
+        let both = [SCREEN_CODEC_NAME.to_string(), SCREEN_CODEC_VIDEO_NAME.to_string()];
         assert_eq!(host_viewer_screen_codecs(&both, true), (true, true));
-        assert!(host_viewer_accepts_video_draft(&both));
-        assert!(!host_viewer_accepts_video_draft(&gsc));
+        assert!(host_viewer_accepts_video(&both));
+        assert!(!host_viewer_accepts_video(&gsc));
     }
 
     #[test]

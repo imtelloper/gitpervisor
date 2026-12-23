@@ -308,12 +308,26 @@ pub(crate) fn capture_spec_with_screen_window_extra(spec: crate::capture_supervi
     capture_spec_with_args(spec, &args)
 }
 
-/// gsc 후보에 스트림 프로필(`--codec-profile`)을 싣는다. 동영상 프로필은 개발 중이라 가짜 도우미의 측정용 스위치(`capture_corpus`)만 부른다.
-/// H.264 후보 · 읽히지 않는 인자는 그대로 둔다.
-#[cfg(feature = "fake-agent")]
+/// 동영상 프로필(gsc2)로 보내는 [화면] 단계 — 얼린 단계 집합은 이 표 하나다. 바꾸면 `screen_codec_profile_for_step` 의 여덟 경우 시험과
+/// 설계서 §7 의 표를 같이 고친다. 부드럽게만 2026-12-22 · 23 앱 측정의 동영상 칸에서 내리거나 나빠진 칸 없이 나아졌다(UI · 글자 장면은
+/// 부하가 낮을 때 다시 잰다 — 설계서 §4.7) — 선명 · 느린 회선은 판정 대기다.
+const SCREEN_CODEC_VIDEO_STEPS: &[RemoteScreenProfile] = &[RemoteScreenProfile::VideoSmooth];
+
+/// 주 화면 gsc 실행의 스트림 프로필 — 사용자가 고른 [화면] 단계와 뷰어가 gsc2 를 알렸는가(`CaptureStart.screen_codec_video`)의 함수 하나다.
+/// 망 상태 · 처리 시간 · 화면 내용 · 해상도로 고르지 않는다(단계가 바뀌지 않으면 프로필도 그대로다). gsc2 를 모르는 뷰어(v0.29.0 까지)에게는 늘 gsc1 이다.
+pub(crate) fn screen_codec_profile_for_step(profile: RemoteScreenProfile, viewer_accepts_video: bool) -> gpv_screen_codec::ScreenCodecProfile {
+    if viewer_accepts_video && SCREEN_CODEC_VIDEO_STEPS.contains(&profile) {
+        gpv_screen_codec::ScreenCodecProfile::Video
+    } else {
+        gpv_screen_codec::ScreenCodecProfile::Screen
+    }
+}
+
+/// gsc 후보에 스트림 프로필(`--codec-profile`)을 싣는다. 화면 프로필이면 후보를 건드리지 않는다 — 글자 우선 · 판정 대기 단계의 인자는 이 길 전과 같다.
+/// H.264 후보 · 읽히지 않는 인자도 그대로 둔다.
 pub(crate) fn capture_spec_with_codec_profile(spec: crate::capture_supervisor::CaptureChildSpec, codec_profile: gpv_screen_codec::ScreenCodecProfile) -> crate::capture_supervisor::CaptureChildSpec {
     use crate::native_capture::{parse_native_capture_args, NativeCaptureEncoder, NATIVE_CAPTURE_ARG};
-    if spec.args.first().map(String::as_str) != Some(NATIVE_CAPTURE_ARG) {
+    if codec_profile == gpv_screen_codec::ScreenCodecProfile::Screen || spec.args.first().map(String::as_str) != Some(NATIVE_CAPTURE_ARG) {
         return spec;
     }
     let Ok(mut args) = parse_native_capture_args(&spec.args[1..]) else { return spec };
@@ -579,6 +593,41 @@ mod screen_profile_tests {
         }
         for args in ["--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 4000", "--sleep 5"] {
             assert_eq!(capture_spec_with_screen_window_extra(spec(args), VideoSmooth).args.join(" "), args);
+        }
+    }
+
+    /// 얼린 계약: 단계 넷 × 뷰어가 gsc2 를 알렸는가 둘. `SCREEN_CODEC_VIDEO_STEPS` 를 바꾸면 이 표가 빨개진다 — 표와 설계서 §7 을 같이 고친다.
+    #[test]
+    fn the_stream_profile_is_a_function_of_the_screen_step_and_the_viewers_announcement() {
+        use gpv_screen_codec::ScreenCodecProfile::{Screen, Video};
+        use RemoteScreenProfile::{SlowLink, TextFirst, Unknown, VideoSharp, VideoSmooth};
+        for (profile, announced, want) in [
+            (TextFirst, true, Screen),
+            (TextFirst, false, Screen),
+            (VideoSharp, true, Screen),
+            (VideoSharp, false, Screen),
+            (VideoSmooth, true, Video),
+            (VideoSmooth, false, Screen),
+            (SlowLink, true, Screen),
+            (SlowLink, false, Screen),
+            (Unknown, true, Screen),
+            (Unknown, false, Screen),
+        ] {
+            assert_eq!(screen_codec_profile_for_step(profile, announced), want, "{profile:?}, viewer announced gsc2: {announced}");
+        }
+    }
+
+    /// 동영상 프로필은 gsc 후보에만 정규형 자리(`--window-extra` 뒤 · `--no-cursor` 앞)로 실린다. 화면 프로필 · H.264 후보 · 읽히지 않는 인자는 그대로.
+    #[test]
+    fn the_codec_profile_goes_only_on_the_screen_codec_candidate() {
+        use gpv_screen_codec::ScreenCodecProfile::{Screen, Video};
+        let gsc_line = "--capture --source test-pattern --encoder gsc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1 --no-cursor";
+        let args = capture_spec_with_codec_profile(spec(gsc_line), Video).args;
+        assert_eq!(args.join(" "), "--capture --source test-pattern --encoder gsc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1 --codec-profile video --no-cursor");
+        assert_eq!(parse_native_capture_args(&args[1..]).unwrap().to_child_args(), args);
+        assert_eq!(capture_spec_with_codec_profile(spec(gsc_line), Screen).args.join(" "), gsc_line);
+        for line in ["--capture --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000", "--sleep 5"] {
+            assert_eq!(capture_spec_with_codec_profile(spec(line), Video).args.join(" "), line);
         }
     }
 }

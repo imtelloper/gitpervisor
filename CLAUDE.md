@@ -152,7 +152,7 @@ New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\com.greathoon.gitpervisor.d
 - **특허는 저작권 고지로 해결되지 않는다.** H.264 · HEVC · AAC 같은 코덱을 소스에서 빌드해 배포하면 특허 사용료 문제가 따로 생긴다.
   코덱은 OS 것(Media Foundation · VideoToolbox)만 쓴다 — 순서는 macOS VideoToolbox 하나, Windows 하드웨어 MFT → 소프트웨어 MFT,
   Linux 는 H.264 인코더가 없다(설계 `DOCS/remote-native-capture-design.md` §3.1). 원격의 최종 목표는 H.264 의존을 없애는 것이다.
-  - 예외는 자체 화면 코덱 gsc1(`src-tauri/remote/screen-codec`) 하나다 — 의존성 없이 새로 썼고 원격 화면의 기본이다.
+  - 예외는 자체 화면 코덱(gsc1 · 동영상 프로필 gsc2 — `src-tauri/remote/screen-codec`) 하나다 — 의존성 없이 새로 썼고 원격 화면의 기본이다.
     고치기 전에 `DOCS/remote-screen-codec-design.md` §8(지키는 규칙)과 §4.6(비트열을 바꿀 때)을 읽어라. 남의 코덱 소스에서 표 · 상수를 옮기지 않는다.
   - 원격은 Cisco OpenH264 를 싣지도 실행 중에 받지도 않는다(2026-12-20 걷어냄, 사용자 결정). 되살리지 마라 — 도우미 Cargo.toml 에 openh264 줄이 생기거나
     Cargo.lock 에 openh264 · openh264-sys2 · nasm-rs 가 나타나면 `remote_agent_openh264_is_never_built_from_source` 테스트가 빨갛다.

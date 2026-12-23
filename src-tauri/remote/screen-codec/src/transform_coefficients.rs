@@ -178,7 +178,7 @@ const RICE_TAIL_BASE: u32 = 3;
 /// 초기화 장의 적응 확률 시작값(`initial_probability_table` 형식). 적응 비트의 차례는 `TransformModel::tables_mut`.
 static TRANSFORM_INITIAL_PROBABILITIES: &[u8] = include_bytes!("transform_initial_probabilities.bin");
 /// 동영상 프로필(색 잔차 반 해상도)의 표 — 같은 차례 · 같은 비트 수를 그 프로필의 부호기로 개발용 장면 첫 장에서 센 것
-/// (`train_video_transform_initial_probabilities`). 동영상 프로필의 문법이 바뀌는 동안은 얼릴 때 다시 만든다.
+/// (`train_video_transform_initial_probabilities`). gsc2 비트열의 일부다(2026-12-23 얼림 — 얼릴 때 다시 만든 표가 이것과 바이트까지 같았다). 바꾸면 비트열이 바뀐다(§4.6).
 static TRANSFORM_INITIAL_PROBABILITIES_VIDEO: &[u8] = include_bytes!("transform_initial_probabilities_video.bin");
 
 /// 변환층 문법의 적응 상태. 장이 넘어가도 이어진다(가로 띠는 모두 장 시작 상태에서 출발한다).

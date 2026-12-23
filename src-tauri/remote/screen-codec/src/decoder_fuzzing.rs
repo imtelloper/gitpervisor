@@ -122,8 +122,10 @@ fn decoder_fuzzing_never_panics_and_reports_the_slowest_frame() {
         let (refused, broken, intact) = fuzz_stream(&header, &frames, cases, seed);
         println!("{width}x96 in {columns} columns, {profile:?}: {cases} cases, {refused} frames refused, slowest broken frame {broken:.2} ms, slowest intact frame {intact:.2} ms");
     }
-    for (width, height, label) in [(1920, 1080, "1080p"), (2560, 1600, "2560x1600"), (3840, 2160, "4K")] {
-        let (header, frames) = fuzz_seed_stream(width, height, &[0, 0, 32, 48], None, ScreenCodecProfile::Screen);
+    // 동영상 프로필(gsc2)은 [화면] 동영상 단계의 크기(1080p 기둥 넷)에서도 — 반 해상도 색 잔차 · 고른 기둥 경계가 큰 화면의 가장자리를 지난다
+    let big = [(1920, 1080, None, ScreenCodecProfile::Screen, "1080p"), (1920, 1080, Some(4), ScreenCodecProfile::Video, "1080p gsc2"), (2560, 1600, None, ScreenCodecProfile::Screen, "2560x1600"), (3840, 2160, None, ScreenCodecProfile::Screen, "4K")];
+    for (width, height, columns, profile, label) in big {
+        let (header, frames) = fuzz_seed_stream(width, height, &[0, 0, 32, 48], columns, profile);
         let big_cases = (cases / if width > 2000 { 200 } else { 50 }).max(1);
         let (refused, broken, intact) = fuzz_stream(&header, &frames, big_cases, 0x5eed_0002);
         println!("{label}: {big_cases} cases, {refused} frames refused, slowest broken frame {broken:.2} ms, slowest intact frame {intact:.2} ms");

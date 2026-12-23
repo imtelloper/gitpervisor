@@ -430,7 +430,7 @@ fn the_profile_lives_in_the_stream_header_and_video_frames_decode_to_the_encoder
     assert_eq!(screen_header, [&b"GSC1"[..], &(width as u16).to_le_bytes(), &(height as u16).to_le_bytes(), &[4]].concat());
     assert_eq!(ScreenEncoder::new_with_profile(width, height, 2, 4, ScreenCodecProfile::Screen).unwrap().stream_header(), screen_header);
     assert_eq!(video_header, [&b"GSC2"[..], &screen_header[4..], &[1]].concat());
-    assert_eq!((screen_stream_codec_name(&screen_header), screen_stream_codec_name(&video_header)), (Ok(SCREEN_CODEC_NAME), Ok(SCREEN_CODEC_VIDEO_DRAFT_NAME)));
+    assert_eq!((screen_stream_codec_name(&screen_header), screen_stream_codec_name(&video_header)), (Ok(SCREEN_CODEC_NAME), Ok(SCREEN_CODEC_VIDEO_NAME)));
     assert_eq!(screen_stream_size(&video_header), screen_stream_size(&screen_header));
     // 눈금 40 · 48 · 36 의 장에는 변환 MB 가 있다(눈금 24 · 8 인 `column_test_stream` 에는 없어 두 프로필이 같은 바이트다)
     let qualities = [0u8, 40, 48, 40, 0, 36];

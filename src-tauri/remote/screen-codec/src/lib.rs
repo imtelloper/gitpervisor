@@ -42,11 +42,11 @@ pub fn screen_encoder_last_stages(encoder: &ScreenEncoder) -> ScreenEncoderStage
     total
 }
 
-/// `Hello.screenCodecs` · 영상 스트림 머리에 실리는 이름. 비트열이 바뀌면 이름을 올린다(gsc2 …) — 옛 이름의 뜻은 바꾸지 않는다.
+/// `Hello.screenCodecs` · 영상 스트림 머리에 실리는 이름. 비트열이 바뀌면 새 이름을 쓴다(gsc2 는 동영상 프로필이 쓴다) — 옛 이름의 뜻은 바꾸지 않는다.
 pub const SCREEN_CODEC_NAME: &str = "gsc1";
-/// 개발 중인 동영상 프로필(`ScreenCodecProfile::Video`)의 이름. 얼리기 전에는 단계마다 뜻이 바뀌므로 개발용 이름으로만 나간다 — 얼릴 때
-/// 이름(gsc2)과 와이어 minor 를 같이 올린다(DOCS/remote-screen-codec-design.md §4.7).
-pub const SCREEN_CODEC_VIDEO_DRAFT_NAME: &str = "gsc2-draft";
+/// 동영상 프로필(`ScreenCodecProfile::Video`)의 이름 — 2026-12-23 얼렸다. 뜻을 바꾸려면 이름을 올린다(DOCS/remote-screen-codec-design.md §4.6).
+/// 와이어 minor 는 그대로다 — 호환은 `Hello.screenCodecs` 의 이름 목록이 정한다(§5.1).
+pub const SCREEN_CODEC_VIDEO_NAME: &str = "gsc2";
 /// 한 변의 상한(화소).
 pub const SCREEN_EDGE_MAX: u32 = 8192;
 /// 화질 눈금 — 작을수록 좋다. 글자 · 단색은 어느 눈금에서도 대개 무손실이고, 사진 · 영상 조각만 거칠어진다.
@@ -66,7 +66,7 @@ const STREAM_HEADER_FIXED_BYTES: usize = 8;
 pub enum ScreenCodecProfile {
     /// 글자 우선 — gsc1 의 머리 · 비트열 그대로.
     Screen,
-    /// 동영상 프로필(머리 `GSC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_DRAFT_NAME`). 개발 중이다 — 변환층이 색 잔차만 반 해상도로
+    /// 동영상 프로필(머리 `GSC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_NAME`) — 변환층이 색 잔차만 반 해상도로
     /// 보낸다(`transform_layer` 머리 주석). 평면 · 예측 · 무손실층 · 구조층은 `Screen` 과 같다. 기둥 경계는 고르게 나눈다(`screen_column_edges`).
     Video,
 }
@@ -144,7 +144,7 @@ fn read_stream_header(stream_header: &[u8]) -> Result<(ScreenStreamSize, usize, 
 pub fn screen_stream_codec_name(stream_header: &[u8]) -> Result<&'static str, ScreenCodecError> {
     Ok(match read_stream_header(stream_header)?.2 {
         ScreenCodecProfile::Screen => SCREEN_CODEC_NAME,
-        ScreenCodecProfile::Video => SCREEN_CODEC_VIDEO_DRAFT_NAME,
+        ScreenCodecProfile::Video => SCREEN_CODEC_VIDEO_NAME,
     })
 }
 

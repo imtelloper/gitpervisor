@@ -8,13 +8,13 @@ import type { RemoteScreenPixelOrder, ScreenCodecWorkerRequest, ScreenCodecWorke
 
 /** `Hello.screenCodecs` 에 싣는 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_NAME`. */
 export const REMOTE_SCREEN_CODEC_NAME = "gsc1";
-/** 개발 중인 동영상 프로필의 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_VIDEO_DRAFT_NAME`. 디코더는 같다(스트림 머리가 프로필을 말한다). */
-export const REMOTE_SCREEN_CODEC_VIDEO_DRAFT_NAME = "gsc2-draft";
-export type RemoteScreenCodecName = typeof REMOTE_SCREEN_CODEC_NAME | typeof REMOTE_SCREEN_CODEC_VIDEO_DRAFT_NAME;
+/** 동영상 프로필의 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_VIDEO_NAME`. 디코더는 같다(스트림 머리가 프로필을 말한다). */
+export const REMOTE_SCREEN_CODEC_VIDEO_NAME = "gsc2";
+export type RemoteScreenCodecName = typeof REMOTE_SCREEN_CODEC_NAME | typeof REMOTE_SCREEN_CODEC_VIDEO_NAME;
 
 /** 이 창의 디코더가 푸는 화면 코덱 이름인가 — 뷰어 net 이 받은 이름과 같은 둘이다. */
 export function isRemoteScreenCodecName(name: string | null | undefined): name is RemoteScreenCodecName {
-  return name === REMOTE_SCREEN_CODEC_NAME || name === REMOTE_SCREEN_CODEC_VIDEO_DRAFT_NAME;
+  return name === REMOTE_SCREEN_CODEC_NAME || name === REMOTE_SCREEN_CODEC_VIDEO_NAME;
 }
 
 // 요청 창(아직 그리지 않았는데 청해 둔 장 수) — 왕복이 긴 길에서 장 수가 1/RTT 로 묶이지 않게 한다. [가정 — 실측으로 고친다]

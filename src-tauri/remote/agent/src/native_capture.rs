@@ -104,8 +104,8 @@ pub(crate) struct NativeCaptureArgs {
     /// 정한 그대로다. 0 이면 싣지 않는다(글자 우선의 인자가 이 필드 전과 같다).
     /// `threads` 와 같은 규칙으로 파서 · `to_child_args` 와 같이 고친다.
     pub(crate) window_extra: u32,
-    /// gsc 스트림의 프로필(`--codec-profile video`) — 화면 프로필(gsc1)이면 싣지 않는다(인자가 이 필드 전과 같다). 동영상 프로필은 개발 중이라
-    /// 지금은 가짜 도우미의 측정용 스위치만 싣는다(`capture_corpus::fake_capture_spec_with_codec_profile`). `threads` 와 같은 규칙으로 파서 ·
+    /// gsc 스트림의 프로필(`--codec-profile video`) — 화면 프로필(gsc1)이면 싣지 않는다(인자가 이 필드 전과 같다). 동영상 프로필은 [화면] 단계가
+    /// 정한다(`capture_args::screen_codec_profile_for_step`). `threads` 와 같은 규칙으로 파서 ·
     /// `to_child_args` 와 같이 고친다.
     pub(crate) codec_profile: ScreenCodecProfile,
 }
@@ -1010,7 +1010,7 @@ mod tests {
         assert_eq!(parse_native_capture_args(&[gsc.clone(), args("--codec-profile video")].concat()).map(|parsed| parsed.codec_profile), Ok(ScreenCodecProfile::Video));
         assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.codec_profile), Ok(ScreenCodecProfile::Screen));
         assert_eq!(refused(&[gsc.clone(), args("--codec-profile video --codec-profile video")].concat()), "--codec-profile was given twice");
-        for profile in ["screen", "Video", "1", "gsc2-draft"] {
+        for profile in ["screen", "Video", "1", "gsc2"] {
             assert_eq!(refused(&[gsc.clone(), args(&format!("--codec-profile {profile}"))].concat()), format!("--codec-profile {profile:?} is not valid"));
         }
         // 0 · 1 · 2 는 표준 입출력이다 — 그것을 PipeWire 연결로 읽으면 프레임 스트림이 깨진다
@@ -1228,12 +1228,13 @@ mod tests {
         assert_eq!(kinds, ["avcC", "shape hot 1", "frame", "frame"]);
     }
 
-    /// 동영상 프로필(개발 중)을 여는 길은 `capture_corpus` 뿐이고 그 모듈은 가짜 도우미 빌드에만 있다 — 진짜 캡쳐 길(fake-agent 가 아닌 빌드)에는
-    /// 그 코드 길이 없다. 도우미 소스(시험 모듈 · 시험 전용 파일 밖)에서 `ScreenCodecProfile::Video` 는 캡쳐 자식이 `--codec-profile video` 를
-    /// 읽는 한 자리뿐이고(SYSTEM 캡쳐 중계가 그 인자를 받아야 하므로 모든 빌드에 있다), 인자 이름 문자열도 이 파일의 상수 하나뿐이며(문자열로
-    /// 인자를 이어 붙이는 길도 막는다), 그 모듈의 함수를 부르는 줄은 바로 윗줄이 fake-agent 의 cfg 다. 기본 피처에서도 돌도록 이 모듈에 둔다.
+    /// 얼린 계약: 진짜 캡쳐 길은 스트림 프로필을 [화면] 단계 함수(`capture_args::screen_codec_profile_for_step`) 하나로만 정하고, 측정용 프로필
+    /// 강제(환경 변수)는 가짜 도우미 빌드에만 있다. 도우미 소스(시험 모듈 · 시험 전용 파일 밖)에서 `ScreenCodecProfile::Video` 는 그 함수와 캡쳐 자식이
+    /// `--codec-profile video` 를 읽는 자리(SYSTEM 캡쳐 중계가 그 인자를 받아야 하므로 모든 빌드에 있다) 둘뿐이고, 인자 이름 문자열도 이 파일의
+    /// 상수 하나뿐이며(문자열로 인자를 이어 붙이는 길도 막는다), 환경 변수 이름은 가짜 도우미 전용 모듈 밖에 없고, 그 모듈의 강제 함수를 부르는 줄은
+    /// 바로 윗줄이 fake-agent 의 cfg 다. 기본 피처에서도 돌도록 이 모듈에 둔다.
     #[test]
-    fn only_the_fake_agent_can_open_a_video_profile_run() {
+    fn the_real_capture_path_takes_its_profile_from_the_screen_step_alone() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap();
         let lines: Vec<&str> = lib.lines().map(str::trim).collect();
@@ -1242,9 +1243,23 @@ mod tests {
         assert_eq!(gate("screen_codec_vector_export"), Some("#[cfg(test)]"));
         // 조각으로 둔다 — 이 시험 모듈은 세지 않지만 이름이 통째로 검색에 걸리지 않게
         let video = ["ScreenCodecProfile", "Video"].join("::");
-        let opener = ["fake_capture_spec_with_codec_profile", "("].concat();
+        let forcer = ["fake_forced_screen_codec_profile", "("].concat();
+        let step_function = ["screen_codec_profile_for_step", "("].concat();
+        let switch = ["GPV_REMOTE_FAKE_", "SCREEN_CODEC_PROFILE"].concat();
         let argument = ["\"--codec", "-profile\""].concat();
-        let (mut video_sites, mut argument_sites, mut opener_sites) = (Vec::new(), Vec::new(), 0);
+        // 단계 함수의 둘째 입력(뷰어가 gsc2 를 알렸는가)은 `CaptureStart.screen_codec_video` 그대로만 흐른다 — 다른 이름의 환경 변수 · 값이
+        // 섞이면(`|| …` · 덮어쓰기 · 지역 변수로 갈아 끼우기) 아래 모양 밖이라 빨개진다
+        let field = ["viewer_accepts", "_video"].concat();
+        let field_shapes = [
+            format!("{field}: bool"),
+            format!("{field}: screen_codec_video }}"),
+            format!("{field}: false }}"),
+            format!("{field});"),
+            format!("{field} && SCREEN_CODEC_VIDEO_STEPS.contains(&profile)"),
+        ];
+        let step_call = format!("let codec_profile = {step_function}screen_codec.profile, screen_codec.{field});");
+        let mut field_sites = Vec::new();
+        let (mut video_sites, mut argument_sites, mut switch_sites, mut step_calls, mut forcer_sites) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
         for entry in std::fs::read_dir(&src).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -1258,25 +1273,41 @@ mod tests {
                 .find(|&at| (file_lines[at].starts_with("mod ") || file_lines[at].starts_with("pub(crate) mod ")) && file_lines[at].ends_with('{') && file_lines[at - 1].contains("test"))
                 .unwrap_or(file_lines.len());
             for (index, line) in file_lines[..production].iter().enumerate() {
+                let site = format!("{name}:{}", index + 1);
                 if line.contains(&video) {
-                    video_sites.push(format!("{name}:{}", index + 1));
+                    video_sites.push(site.clone());
                 }
                 if line.contains(&argument) {
-                    argument_sites.push(format!("{name}:{}", index + 1));
+                    argument_sites.push(site.clone());
                 }
-                if line.contains(&opener) {
-                    opener_sites += 1;
-                    assert_eq!(file_lines[index - 1].trim(), "#[cfg(feature = \"fake-agent\")]", "{name}:{} opens a video profile run outside the fake-agent feature", index + 1);
+                if line.contains(&switch) {
+                    switch_sites.push(site.clone());
+                }
+                if line.contains(&step_function) && !line.contains("fn ") {
+                    assert_eq!(line.trim(), step_call, "{site} feeds the step function something other than the stored plan");
+                    step_calls.push(site.clone());
+                }
+                for (at, _) in line.match_indices(&field) {
+                    assert!(field_shapes.iter().any(|shape| line[at..].starts_with(shape.as_str())), "{site} uses the viewer's gsc2 announcement in an unexpected way: {}", line.trim());
+                    field_sites.push(site.clone());
+                }
+                if line.contains(&forcer) {
+                    forcer_sites += 1;
+                    assert_eq!(file_lines[index - 1].trim(), "#[cfg(feature = \"fake-agent\")]", "{site} forces a stream profile outside the fake-agent feature");
                 }
             }
         }
-        assert_eq!(video_sites.len(), 1, "{video_sites:?}");
-        assert!(video_sites[0].starts_with("native_capture.rs:"), "{video_sites:?}");
+        video_sites.sort();
+        assert_eq!(video_sites.iter().map(|site| site.split(':').next().unwrap()).collect::<Vec<_>>(), ["capture_args.rs", "native_capture.rs"], "{video_sites:?}");
+        assert!(switch_sites.is_empty(), "the measurement switch leaked out of the fake-agent module: {switch_sites:?}");
+        assert!(include_str!("capture_corpus.rs").contains(&switch), "the switch moved — update this test");
+        assert_eq!(step_calls.iter().map(|site| site.split(':').next().unwrap()).collect::<Vec<_>>(), ["session_guard.rs"], "{step_calls:?}");
         assert_eq!(argument_sites.len(), 1, "{argument_sites:?}");
         let (argument_file, argument_line) = argument_sites[0].split_once(':').unwrap();
         assert_eq!(argument_file, "native_capture.rs", "{argument_sites:?}");
         let definition = ["const NATIVE_CAPTURE_CODEC_PROFILE_ARG: &str = ", &argument, ";"].concat();
         assert_eq!(include_str!("native_capture.rs").lines().nth(argument_line.parse::<usize>().unwrap() - 1), Some(definition.as_str()));
-        assert!(opener_sites > 0, "nothing calls the fake switch — update this test");
+        assert!(forcer_sites > 0, "nothing calls the measurement switch — update this test");
+        assert!(field_sites.len() >= 5, "the viewer's gsc2 announcement moved — update this test: {field_sites:?}");
     }
 }

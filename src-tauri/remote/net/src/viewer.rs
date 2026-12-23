@@ -21,7 +21,7 @@ use gpv_remote_core::wire::{
     RemoteSessionEndReason, RemoteVideoStreamHeader, ViewerToHostMessage, REMOTE_ALPN, REMOTE_WIRE_MINOR, SCREEN_STREAM_HEADER_MAX_BYTES, VIDEO_ACK_INTERVAL_MS, VIDEO_FRAME_META_BYTES,
     WIRE_LEN_PREFIX_BYTES,
 };
-use gpv_screen_codec::{screen_stream_codec_name, screen_stream_size, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_DRAFT_NAME};
+use gpv_screen_codec::{screen_stream_codec_name, screen_stream_size, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME};
 use iroh::endpoint::{ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, TransportErrorCode};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, Watcher as _};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -472,7 +472,7 @@ fn viewer_video_run_shape(header: &RemoteVideoStreamHeader, max_width: u32, max_
     let (size, nal_length_bytes) = match &header.screen {
         Some(_) if !screen_codec_announced => return Err("a screen codec run this viewer never announced".into()),
         Some(_) if !header.avcc.is_empty() => return Err("a screen codec run that also carries an avcC".into()),
-        Some(screen) if screen.codec != SCREEN_CODEC_NAME && screen.codec != SCREEN_CODEC_VIDEO_DRAFT_NAME => {
+        Some(screen) if screen.codec != SCREEN_CODEC_NAME && screen.codec != SCREEN_CODEC_VIDEO_NAME => {
             return Err(format!("a screen codec run of {:?}", sanitize_peer_text(&screen.codec, PEER_TEXT_MAX_CHARS)))
         }
         Some(screen) => {
@@ -713,7 +713,7 @@ fn viewer_hello(start: &ViewerStart) -> ViewerToHostMessage {
     // 파일 기능은 늘 청한다 — 되는지는 호스트가 권한으로 정한다(HelloAck.files). 영상 커서 숨김은 제어를 청할 때만 싣는다(§10-P —
     // 보기 전용은 뷰어 포인터를 쓰지 않는다. 호스트도 제어 권한이 난 세션에서만 따른다)
     let hide_video_cursor = start.hide_video_cursor && start.want == RemotePermission::Control;
-    let screen_codecs = if start.screen_codec { vec![SCREEN_CODEC_NAME.to_string(), SCREEN_CODEC_VIDEO_DRAFT_NAME.to_string()] } else { Vec::new() };
+    let screen_codecs = if start.screen_codec { vec![SCREEN_CODEC_NAME.to_string(), SCREEN_CODEC_VIDEO_NAME.to_string()] } else { Vec::new() };
     ViewerToHostMessage::Hello { minor: REMOTE_WIRE_MINOR, app: Some(start.app_version.clone()), want: start.want, max_width: start.max_width, max_height: start.max_height, want_files: true, hide_video_cursor, screen_codecs, video_mode: start.h264_fallback, screen_codec_views: start.screen_codec, screen_profile: Some(start.screen_profile) }
 }
 
@@ -1354,7 +1354,7 @@ mod tests {
         };
         match viewer_hello(&start) {
             ViewerToHostMessage::Hello { minor, app, hide_video_cursor, screen_codecs, video_mode, screen_profile, .. } => {
-                assert_eq!((minor, app.as_deref(), hide_video_cursor, screen_codecs), (REMOTE_WIRE_MINOR, Some("0.30.0"), false, vec![SCREEN_CODEC_NAME.to_string(), SCREEN_CODEC_VIDEO_DRAFT_NAME.to_string()]));
+                assert_eq!((minor, app.as_deref(), hide_video_cursor, screen_codecs), (REMOTE_WIRE_MINOR, Some("0.30.0"), false, vec![SCREEN_CODEC_NAME.to_string(), SCREEN_CODEC_VIDEO_NAME.to_string()]));
                 // 단계는 늘 싣는다(옛 호스트는 버린다) — 안전망은 `video_mode` 로 간다
                 assert_eq!((video_mode, screen_profile), (false, Some(RemoteScreenProfile::VideoSharp)));
             }
@@ -1644,16 +1644,16 @@ mod tests {
         assert!(violates(RemoteVideoStreamHeader { view: 1, ..header.clone() }, false, (3840, 2160)).await);
         // 모르는 코덱 이름 · avcC 를 같이 실은 머리 · 길이를 넘는 머리 · 읽을 수 없는 머리
         let with_screen = |config: RemoteScreenStreamConfig| RemoteVideoStreamHeader { screen: Some(config), ..header.clone() };
-        assert!(violates(with_screen(RemoteScreenStreamConfig::new("gsc2", &stream_header)), true, (3840, 2160)).await);
+        assert!(violates(with_screen(RemoteScreenStreamConfig::new("gsc3", &stream_header)), true, (3840, 2160)).await);
         assert!(violates(RemoteVideoStreamHeader { avcc: RemoteVideoStreamHeader::encode_avcc(&AVCC_1080P), ..header.clone() }, true, (3840, 2160)).await);
         let mut long = stream_header.clone();
         long.resize(SCREEN_STREAM_HEADER_MAX_BYTES + 1, 0);
         assert!(violates(with_screen(RemoteScreenStreamConfig::new(SCREEN_CODEC_NAME, &long)), true, (3840, 2160)).await);
         assert!(violates(with_screen(RemoteScreenStreamConfig::new(SCREEN_CODEC_NAME, b"GSC1")), true, (3840, 2160)).await);
         assert!(violates(with_screen(RemoteScreenStreamConfig { codec: SCREEN_CODEC_NAME.into(), stream_header: "%%".into() }), true, (3840, 2160)).await);
-        // 이름과 머리가 다른 실행 — 개발용 이름에 gsc1 머리, gsc1 이름에 동영상 프로필 머리
+        // 이름과 머리가 다른 실행 — gsc2 이름에 gsc1 머리, gsc1 이름에 동영상 프로필 머리
         let video_header = gpv_screen_codec::ScreenEncoder::new_with_profile(1920, 1080, 1, 1, gpv_screen_codec::ScreenCodecProfile::Video).unwrap().stream_header();
-        assert!(violates(with_screen(RemoteScreenStreamConfig::new(SCREEN_CODEC_VIDEO_DRAFT_NAME, &stream_header)), true, (3840, 2160)).await);
+        assert!(violates(with_screen(RemoteScreenStreamConfig::new(SCREEN_CODEC_VIDEO_NAME, &stream_header)), true, (3840, 2160)).await);
         assert!(violates(with_screen(RemoteScreenStreamConfig::new(SCREEN_CODEC_NAME, &video_header)), true, (3840, 2160)).await);
         assert!(sent_to_gui(&mut frames).is_empty(), "끊긴 실행은 머리도 GUI 로 가지 않는다");
 
@@ -1667,11 +1667,11 @@ mod tests {
         assert!(matches!(forward_test_run(&mut h264.as_slice(), &sink, 3840, 2160, true, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
         assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(sent)), SentToGui::Video(11)] if sent.screen.is_none() && sent.width == 1920));
 
-        // 동영상 프로필의 개발용 이름 — 이 뷰어는 그 이름도 알리므로 받는다
-        let draft = RemoteVideoStreamHeader { run_id: 12, screen: Some(RemoteScreenStreamConfig::new(SCREEN_CODEC_VIDEO_DRAFT_NAME, &video_header)), ..header.clone() };
-        let draft_run = screen_stream_bytes(draft, &[&[3]]);
-        assert!(matches!(forward_test_run(&mut draft_run.as_slice(), &sink, 3840, 2160, true, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
-        assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(sent)), SentToGui::Video(_)] if sent.screen.as_ref().is_some_and(|screen| screen.codec == SCREEN_CODEC_VIDEO_DRAFT_NAME)));
+        // 동영상 프로필(gsc2) — 이 뷰어는 그 이름도 알리므로 받는다
+        let video_run_header = RemoteVideoStreamHeader { run_id: 12, screen: Some(RemoteScreenStreamConfig::new(SCREEN_CODEC_VIDEO_NAME, &video_header)), ..header.clone() };
+        let video_run = screen_stream_bytes(video_run_header, &[&[3]]);
+        assert!(matches!(forward_test_run(&mut video_run.as_slice(), &sink, 3840, 2160, true, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
+        assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(sent)), SentToGui::Video(_)] if sent.screen.as_ref().is_some_and(|screen| screen.codec == SCREEN_CODEC_VIDEO_NAME)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 고정 벡터 — 작은 그림 몇 장의 비트열과 복원 화소를 해시로 박아 둔다. 비트열(또는 복원 화소)이 바뀌면 이 시험이 빨개진다.
 //!
-//! **값을 고치기 전에**: 비트열이 바뀌는 변경이면 `SCREEN_CODEC_NAME` 을 올려야 한다(gsc1 → gsc2). 배포된 뷰어는 이름으로 디코더를 고르므로,
+//! **값을 고치기 전에**: 비트열이 바뀌는 변경이면 그 프로필의 이름(`SCREEN_CODEC_NAME` · `SCREEN_CODEC_VIDEO_NAME`)을 새 이름으로 올려야 한다(gsc2 는 이미 동영상 프로필의 것이다). 배포된 뷰어는 이름으로 디코더를 고르므로,
 //! 이름은 그대로 두고 값만 고치면 옛 뷰어가 새 스트림을 틀리게 푼다. 같은 벡터가 x86_64(AVX2 · 스칼라) · aarch64 · wasm32 에서
 //! 같은 해시를 내야 한다 — 세 아키텍처가 같은 화소를 낸다는 근거가 이 표다.
 
@@ -77,8 +77,8 @@ fn fixed_vectors_keep_their_bitstream_and_pixels_on_every_architecture() {
     assert_fixed_vectors(ScreenCodecProfile::Screen, &FIXED_VECTOR_EXPECTED);
 }
 
-/// 동영상 프로필(색 잔차 반 해상도)의 같은 세 경우(첫 경우는 무손실 장뿐이라 화면 프로필과 같은 장이다) — 아직 얼리지 않았다(이름 `gsc2-draft`): 동영상 프로필의 문법 · 복원 · 인코더 판단이나 그 초기 표를
-/// 바꾸면 값이 바뀌고, 그때는 왕복 시험을 본 뒤 값만 고친다. 쓸모는 다음 단계의 커널 벌(AVX2 · wasm simd128)이 스칼라와 같은 화소를 내는지 보는 닻이다.
+/// 동영상 프로필(색 잔차 반 해상도)의 같은 세 경우(첫 경우는 무손실 장뿐이라 화면 프로필과 같은 장이다) — gsc2 비트열의 닻이다(2026-12-23 얼림). 이 값이
+/// 바뀌면 gsc2 비트열이 바뀐 것이다 — 값을 고치지 말고 DOCS/remote-screen-codec-design.md §4.6 대로 이름을 올린다. 커널 벌(AVX2 · wasm simd128)이 스칼라와 같은 화소를 내는지도 이것으로 본다.
 const VIDEO_FIXED_VECTOR_EXPECTED: [&[(usize, u64, u64)]; 3] = [
     &[(727, 0x2c758cb9bc11fad3, 0x3fb08d658e56fbf5), (253, 0x57d91ef24449aa9d, 0x02aebe0a68e68923), (131, 0x76ab1fc53c8d2050, 0x2d784b9160ecddff)],
     &[
@@ -102,7 +102,7 @@ fn video_profile_fixed_vectors_keep_their_bitstream_and_pixels_on_every_architec
 }
 
 /// 동영상 프로필 · 기둥 넷 · 고르지 않은 폭 — 위 표는 모두 기둥 하나라 동영상 프로필의 기둥 경계 식을 보지 못한다. 720 폭이면 경계가
-/// 128 · 192 · 192 · 208 이다(화면 프로필은 128 · 128 · 128 · 336). 경계 식을 바꾸면 값이 바뀐다 — 2026-12-22 고르게 나눈 경계로 정했다.
+/// 128 · 192 · 192 · 208 이다(화면 프로필은 128 · 128 · 128 · 336). 경계 식을 바꾸면 값이 바뀐다 — gsc2 비트열의 일부라(2026-12-23 얼림) 값이 바뀌면 §4.6 대로 이름을 올린다.
 const VIDEO_COLUMNS_FIXED_VECTOR_CASE: (u32, u32, usize, &[u8]) = (720, 64, 4, &[0, 20, 40, 8]);
 const VIDEO_COLUMNS_FIXED_VECTOR_EXPECTED: &[(usize, u64, u64)] = &[
     (10245, 0x59f3a09e97bb7239, 0x4a87f5fdd513294f),

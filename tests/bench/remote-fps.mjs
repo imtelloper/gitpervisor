@@ -29,8 +29,10 @@
 //                         Windows 소프트웨어 후보와 같은 크기 · fps · 상한 · 단, 시험 무늬면 단 없이 — 하드웨어 MFT 는 못 잰다(가짜 원본은 GPU 텍스처가
 //                         아니다). H.264 길은 H.264 를 걷어낼 때(M7)까지 남는다.
 //   --mode gsc|h264|both  옛 이름: gsc = textFirst, h264 = h264, both = textFirst,h264(기본). --profile 을 주면 무시한다.
-//   --codec-profile video  글자 우선이 아닌 단계(videoSharp · videoSmooth · slowLink)의 gsc 실행을 개발 중인 동영상 프로필(gsc2-draft)로 띄운다 — 가짜 도우미의 측정용
-//                         스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE, remote/agent/src/capture_corpus.rs). 표 · 결과 줄의 codec 이 실제로 그린 실행의 이름이다.
+//   --codec-profile screen|video  주 화면 gsc 실행의 프로필 강제 — 가짜 도우미의 측정용 스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE,
+//                         remote/agent/src/capture_corpus.rs). 안 주면 [화면] 단계가 정한 그대로(capture_args.rs screen_codec_profile_for_step), screen = 모든
+//                         단계를 gsc1, video = 글자 우선이 아닌 단계(videoSharp · videoSmooth · slowLink)를 동영상 프로필(gsc2)로 — gsc2 로 얼리지 않은 단계를
+//                         다시 재려고. 표 · 결과 줄의 codec 이 실제로 그린 실행의 이름이다.
 //   --seconds 20 --warmup 5
 //
 // 요청 창 열: win = 호스트 캡쳐 자식이 장을 낼 때 본 창(up_to − drawn, 장 기록의 win — 자식이 더한 [화면] 단계의 보정 포함)의 값별 장 수와 중앙값,
@@ -103,7 +105,7 @@ function parseArgs(argv) {
     else if (k === "--check") a.check = true;
     else throw new Error(`모르는 인자 ${k}`);
   }
-  if (a.codecProfile !== null && a.codecProfile !== "video") throw new Error(`모르는 --codec-profile ${a.codecProfile}`);
+  if (a.codecProfile !== null && a.codecProfile !== "screen" && a.codecProfile !== "video") throw new Error(`모르는 --codec-profile ${a.codecProfile}`);
   return a;
 }
 
@@ -513,10 +515,11 @@ async function runCell(a) {
           Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(e, ${J(profile)});
           e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
       }
-      // 동영상 프로필은 글자 우선이 아닌 단계에만 걸린다(capture_corpus.rs fake_screen_codec_profile)
+      // 강제하면 그 이름을 기다린다(capture_corpus.rs forced_screen_codec_profile — video 도 글자 우선에는 걸리지 않는다). 강제하지 않으면 어느 단계가
+      // gsc2 인지는 도우미의 표 한 줄이라 여기서 되풀이하지 않는다 — 화면 코덱이면 기다림을 끝내고, 그린 이름은 결과 줄의 codec 이 말한다
       const videoStep = profile === "videoSharp" || profile === "videoSmooth" || profile === "slowLink";
-      const codec = wantH264 ? "H.264" : a.codecProfile === "video" && videoStep ? "gsc2-draft" : "gsc1";
-      await poll(() => drain().then((d) => d.canvas?.codec), (c) => c === codec, 120);
+      const codec = wantH264 ? "H.264" : a.codecProfile === "video" && videoStep ? "gsc2" : a.codecProfile !== null ? "gsc1" : null;
+      await poll(() => drain().then((d) => d.canvas?.codec), (c) => (codec === null ? c === "gsc1" || c === "gsc2" : c === codec), 120);
       // 단계를 바꿨으면 그 단계의 새 실행이 떠야 한다(호스트의 다시 띄우기 관문 1초) — 옛 실행을 재지 않게 기록의 머리(뜬 시각 · fps)로 기다린다.
       // 바꾼 뒤에 떴어도 옛 단계일 수 있다(단계 동기화가 BUSY 로 다시 보내는 사이 도우미가 스스로 다시 띄움). 머리에 fps 가 없는 옛 도우미만 시각으로 본다
       if (profile !== applied) {
