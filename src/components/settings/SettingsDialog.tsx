@@ -26,9 +26,11 @@ import { SessionSearchSection } from "./sections/SessionSearchSection";
 import { SttSection } from "./sections/SttSection";
 import { TerminalSection } from "./sections/TerminalSection";
 import {
+  AI_SETTINGS_TABS,
   CATEGORIES,
   matchesEntry,
   SETTINGS_INDEX,
+  type AiSettingsTab,
   type SettingsCategory,
 } from "./settings-index";
 
@@ -86,6 +88,7 @@ export function SettingsDialog() {
   const setOpen = useUi((s) => s.setSettingsOpen);
   // openSettings("update") 같은 딥링크가 남긴 1회성 요청 — 아래 효과에서 소비한다.
   const requestedCategory = useUi((s) => s.settingsCategory);
+  const requestedAiTab = useUi((s) => s.settingsAiTab);
   const { data: settings } = useSettings();
   const { data: projects } = useProjects();
   const save = useSetSettings();
@@ -94,6 +97,7 @@ export function SettingsDialog() {
 
   const [form, setForm] = useState<Settings | null>(null);
   const [category, setCategory] = useState<SettingsCategory>("general");
+  const [aiTab, setAiTab] = useState<AiSettingsTab>("llm");
   const [query, setQuery] = useState("");
   const [lspBusy, setLspBusy] = useState(false);
   const [lspStatus, setLspStatus] = useState("");
@@ -135,8 +139,10 @@ export function SettingsDialog() {
   useEffect(() => {
     if (!open || !requestedCategory) return;
     setCategory(requestedCategory);
-    useUi.setState({ settingsCategory: null });
-  }, [open, requestedCategory]);
+    // AI 딥링크는 대부분 "모델을 준비하세요" 안내(번역 · 요약 · 리포트)라 하위 탭을 안 주면 로컬 LLM 이다.
+    if (requestedCategory === "ai") setAiTab(requestedAiTab ?? "llm");
+    useUi.setState({ settingsCategory: null, settingsAiTab: null });
+  }, [open, requestedCategory, requestedAiTab]);
 
   useEffect(() => {
     if (category === "maintenance") setMaintVisited(true);
@@ -152,13 +158,22 @@ export function SettingsDialog() {
     () => (matched ? new Set(matched.map((m) => m.category)) : null),
     [matched],
   );
+  const matchedAiTabs = useMemo(
+    () => (matched ? new Set(matched.filter((m) => m.category === "ai").map((m) => m.aiTab ?? "llm")) : null),
+    [matched],
+  );
 
   // 검색 시 현재 카테고리가 매칭 밖이면 첫 매칭 카테고리로 자동 전환(I3). deps는 query만 —
   // 검색 중 사용자가 카테고리를 눌러도(setCategory) query 불변이라 그 선택이 유지된다.
   useEffect(() => {
     if (!matched || matched.length === 0) return;
     const cats = new Set(matched.map((m) => m.category));
-    if (!cats.has(category)) setCategory(matched[0].category);
+    const nextCategory = cats.has(category) ? category : matched[0].category;
+    if (nextCategory !== category) setCategory(nextCategory);
+    // AI 안에서도 같은 규칙 — 지금 하위 탭에 맞는 항목이 없으면 첫 매칭 탭으로.
+    const aiEntries = matched.filter((m) => m.category === "ai");
+    if (nextCategory === "ai" && aiEntries.length > 0 && !aiEntries.some((m) => (m.aiTab ?? "llm") === aiTab))
+      setAiTab(aiEntries[0].aiTab ?? "llm");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
 
@@ -503,6 +518,30 @@ export function SettingsDialog() {
             </div>
           </div>
 
+          {category === "ai" && (
+            <div className="flex w-[150px] shrink-0 flex-col overflow-y-auto border-r border-edge py-1">
+              {AI_SETTINGS_TABS.map((tab) => {
+                const active = aiTab === tab.id;
+                const dimmed = matchedAiTabs != null && !matchedAiTabs.has(tab.id);
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setAiTab(tab.id)}
+                    className={`flex w-full items-center gap-2 border-l-2 px-3 py-1.5 text-left text-[13px] ${
+                      active
+                        ? "border-accent bg-selection text-fg"
+                        : "border-transparent text-fg-muted hover:bg-raised"
+                    } ${dimmed ? "opacity-40" : ""}`}
+                  >
+                    <Icon size={14} className="shrink-0" />
+                    <span className="truncate">{msg.settings.aiTabLabel[tab.id]}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="min-w-0 flex-1 space-y-4 overflow-y-auto p-5 text-[13px]">
             {noResults && (
               <div className="text-[12px] text-fg-dim">{msg.settings.dialog.noResults(query)}</div>
@@ -547,40 +586,45 @@ export function SettingsDialog() {
                 <MaintenanceSection hl={hl} />
               </div>
             )}
+            {/* 하위 탭마다 한 섹션 — 각 섹션 맨 위의 구분선 소제목은 탭 첫머리라 선을 뺀다. */}
             {category === "ai" && (
-              <>
-                <AiSection
-                  form={form}
-                  update={update}
-                  hl={hl}
-                  runtimeBusy={llmRuntimeBusy}
-                  runtimeStatus={llmRuntimeStatus}
-                  onRuntimeDownload={() => void downloadLlmRuntime()}
-                  modelBusy={llmModelBusy}
-                  modelStatus={llmModelStatus}
-                  onModelDownload={(id) => void downloadLlmModel(id)}
-                  onModelDelete={deleteLlmModel}
-                  onCancel={(name) => void ipc.llmDownloadCancel(name)}
-                  testBusy={llmTestBusy}
-                  testOutput={llmTestOutput}
-                  onTest={testLlm}
-                />
-                <SttSection
-                  form={form}
-                  update={update}
-                  hl={hl}
-                  runtimeBusy={sttRuntimeBusy}
-                  runtimeStatus={sttRuntimeStatus}
-                  onRuntimeDownload={() => void downloadSttRuntime()}
-                  modelBusy={sttModelBusy}
-                  modelStatus={sttModelStatus}
-                  onModelDownload={(id) => void downloadSttModel(id)}
-                  onModelDelete={deleteSttModel}
-                  onCancel={(name) => void ipc.llmDownloadCancel(name)}
-                />
-                <SessionSearchSection form={form} update={update} hl={hl} />
-                <McpSection form={form} update={update} hl={hl} />
-              </>
+              <div className="space-y-4 [&>:first-child]:border-t-0 [&>:first-child]:pt-0">
+                {aiTab === "llm" && (
+                  <AiSection
+                    form={form}
+                    update={update}
+                    hl={hl}
+                    runtimeBusy={llmRuntimeBusy}
+                    runtimeStatus={llmRuntimeStatus}
+                    onRuntimeDownload={() => void downloadLlmRuntime()}
+                    modelBusy={llmModelBusy}
+                    modelStatus={llmModelStatus}
+                    onModelDownload={(id) => void downloadLlmModel(id)}
+                    onModelDelete={deleteLlmModel}
+                    onCancel={(name) => void ipc.llmDownloadCancel(name)}
+                    testBusy={llmTestBusy}
+                    testOutput={llmTestOutput}
+                    onTest={testLlm}
+                  />
+                )}
+                {aiTab === "stt" && (
+                  <SttSection
+                    form={form}
+                    update={update}
+                    hl={hl}
+                    runtimeBusy={sttRuntimeBusy}
+                    runtimeStatus={sttRuntimeStatus}
+                    onRuntimeDownload={() => void downloadSttRuntime()}
+                    modelBusy={sttModelBusy}
+                    modelStatus={sttModelStatus}
+                    onModelDownload={(id) => void downloadSttModel(id)}
+                    onModelDelete={deleteSttModel}
+                    onCancel={(name) => void ipc.llmDownloadCancel(name)}
+                  />
+                )}
+                {aiTab === "sessionSearch" && <SessionSearchSection form={form} update={update} hl={hl} />}
+                {aiTab === "mcp" && <McpSection form={form} update={update} hl={hl} />}
+              </div>
             )}
             {category === "update" && <UpdateSection hl={hl} />}
             {/* 범주 버튼은 remote-availability 가 숨긴다 — 여기까지 오는 길(사이드바·패널의 [원격 설정])이 그 뒤에 있다. */}

@@ -5,13 +5,17 @@ import type { LucideIcon } from "lucide-react";
 import {
   ArrowUpCircle,
   Bell,
+  Bot,
   Camera,
   Code2,
+  Mic,
   Palette,
+  Plug,
   ScreenShare,
   SlidersHorizontal,
   Sparkles,
   TerminalSquare,
+  TextSearch,
   Wrench,
 } from "lucide-react";
 
@@ -49,12 +53,23 @@ export const CATEGORIES: { id: SettingsCategory; icon: LucideIcon }[] = [
 ];
 
 /** 카탈로그 `settings.search`의 키 — 항목의 label·keywords가 사는 곳. */
+/** AI 카테고리의 하위 탭 — 한 화면에 다 그리면 스크롤이 너무 길어 나눴다. 라벨은 카탈로그 `settings.aiTabLabel[id]`. */
+export type AiSettingsTab = "llm" | "stt" | "sessionSearch" | "mcp";
+export const AI_SETTINGS_TABS: { id: AiSettingsTab; icon: LucideIcon }[] = [
+  { id: "llm", icon: Bot },
+  { id: "stt", icon: Mic },
+  { id: "sessionSearch", icon: TextSearch },
+  { id: "mcp", icon: Plug },
+];
+
 export type SettingsSearchId = keyof Messages["settings"]["search"];
 
 export type SettingIndexEntry = {
   category: SettingsCategory;
   /** 조건 렌더로 숨을 수 있는 필드의 부모 토글 — 그 토글이 꺼져 있으면 토글을 대신 하이라이트. */
   parentToggle?: keyof Settings;
+  /** AI 카테고리에서 이 항목이 있는 하위 탭 — 검색이 그 탭으로 옮긴다. 생략 = "llm". */
+  aiTab?: AiSettingsTab;
 } & (
   | {
       /** 대응 Settings 필드. 완전성 가드(E2E)가 이 키 집합을 쓴다. */
@@ -135,9 +150,9 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { category: "ai", key: null, id: "llmModelDownload" },
   { category: "ai", key: null, id: "llmTest" },
   { category: "ai", key: null, id: "llmDeleteModels" },
-  { category: "ai", key: null, id: "sessionSearchModel" },
-  { category: "ai", key: "sessionAnalysis" },
-  { category: "ai", key: null, id: "sessionSearchIndexReset" },
+  { category: "ai", key: null, id: "sessionSearchModel", aiTab: "sessionSearch" },
+  { category: "ai", key: "sessionAnalysis", aiTab: "sessionSearch" },
+  { category: "ai", key: null, id: "sessionSearchIndexReset", aiTab: "sessionSearch" },
   { category: "ai", key: "llmProvider" },
   { category: "ai", key: "llmCustomModelPath" },
   { category: "ai", key: "llmExternalUrl" },
@@ -148,15 +163,15 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { category: "ai", key: "llmLanguage" },
   { category: "ai", key: "llmBackend" },
   // 음성 인식(자막) — 태스크 72. AI 섹션의 소제목(새 카테고리 없음).
-  { category: "ai", key: "sttModel" },
-  { category: "ai", key: "sttLanguage" },
-  { category: "ai", key: null, id: "sttRuntimeDownload" },
+  { category: "ai", key: "sttModel", aiTab: "stt" },
+  { category: "ai", key: "sttLanguage", aiTab: "stt" },
+  { category: "ai", key: null, id: "sttRuntimeDownload", aiTab: "stt" },
   // 로컬 MCP 서버 — AI 섹션의 소제목.
-  { category: "ai", key: "mcpEnabled" },
-  { category: "ai", key: "mcpAllowWrites", parentToggle: "mcpEnabled" },
-  { category: "ai", key: "mcpSessionSearch", parentToggle: "mcpEnabled" },
-  { category: "ai", key: "mcpPort", parentToggle: "mcpEnabled" },
-  { category: "ai", key: "mcpToken", parentToggle: "mcpEnabled" },
+  { category: "ai", key: "mcpEnabled", aiTab: "mcp" },
+  { category: "ai", key: "mcpAllowWrites", parentToggle: "mcpEnabled", aiTab: "mcp" },
+  { category: "ai", key: "mcpSessionSearch", parentToggle: "mcpEnabled", aiTab: "mcp" },
+  { category: "ai", key: "mcpPort", parentToggle: "mcpEnabled", aiTab: "mcp" },
+  { category: "ai", key: "mcpToken", parentToggle: "mcpEnabled", aiTab: "mcp" },
   // 업데이트 (즉시 액션 — key null)
   { category: "update", key: null, id: "appUpdate" },
   { category: "update", key: null, id: "autoUpdateCheck" },

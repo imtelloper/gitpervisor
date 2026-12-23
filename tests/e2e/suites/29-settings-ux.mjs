@@ -46,6 +46,28 @@ export async function run({ cdp, report: r }) {
   }))()`);
   r.check("② 검색 필터(비매칭 dim) + 하이라이트", s2.dimmed >= 1 && s2.hl >= 1, JSON.stringify(s2));
 
+  // ②-AI: AI 는 하위 탭으로 나뉜다 — 검색어가 다른 하위 탭에만 맞으면 그 탭으로 옮기고, 맞지 않는 하위 탭은 흐려진다.
+  const aiTabState = () => cdp.eval(`(() => {
+    const btn = (t) => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === t);
+    const on = (t) => !!btn(t)?.className.includes('border-accent');
+    return {
+      ai: on('AI'), mcp: on('MCP 서버'), stt: on('음성 인식'),
+      llmDim: !!btn('로컬 LLM')?.className.includes('opacity-40'),
+      hl: [...document.querySelectorAll('[data-setting-key]')].filter(e => e.className.includes('ring-accent')).map(e => e.dataset.settingKey),
+    };
+  })()`);
+  await setSearch("mcp");
+  await sleep(400);
+  const sMcp = await aiTabState();
+  r.check("②-AI 'mcp' 검색 → AI › MCP 서버 탭 + 강조", sMcp.ai && sMcp.mcp && sMcp.llmDim && sMcp.hl.includes("mcpEnabled"), JSON.stringify(sMcp));
+  await setSearch("음성");
+  await sleep(400);
+  const sStt = await aiTabState();
+  r.check("②-AI '음성' 검색 → 음성 인식 탭으로 옮긴다", sStt.ai && sStt.stt && !sStt.mcp, JSON.stringify(sStt));
+  // 뒤 단계(③ 테마)는 '폰트' 검색이 옮겨 준 카테고리에 기댄다 — 같은 검색어로 되돌린다.
+  await setSearch("폰트");
+  await sleep(400);
+
   // Esc 1단계 = 검색 클리어(모달 유지)
   await cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`);
   await sleep(250);

@@ -2,7 +2,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { create } from "zustand";
 
 // 타입만 가져온다(import type) — 런타임 import가 아니라서 settings-index ↔ ui 순환이 생기지 않는다.
-import type { SettingsCategory } from "../components/settings/settings-index";
+import type { AiSettingsTab, SettingsCategory } from "../components/settings/settings-index";
 import type { DiffTarget } from "../lib/ipc";
 import {
   collectPanes,
@@ -190,6 +190,8 @@ export interface UiState {
   settingsOpen: boolean;
   /** 설정 모달이 다음에 열릴 때 처음 보여줄 카테고리(1회성 — SettingsDialog가 소비 후 null). */
   settingsCategory: SettingsCategory | null;
+  /** 카테고리가 "ai" 일 때 처음 보여줄 하위 탭(1회성). null = 로컬 LLM. */
+  settingsAiTab: AiSettingsTab | null;
   /** Quick Open(파일 퍼지 검색 모달) 열림 여부 — 세션 상태, 영속 없음 */
   quickOpenOpen: boolean;
   /** Go to Symbol(전역 심볼 검색 모달) 열림 여부 */
@@ -271,8 +273,8 @@ export interface UiState {
   ) => void;
   selectCommit: (sha: string | null) => void;
   setSettingsOpen: (open: boolean) => void;
-  /** 설정 열기 + 선택적 카테고리 딥링크. setSettingsOpen(true)의 상위 호환. */
-  openSettings: (category?: SettingsCategory) => void;
+  /** 설정 열기 + 선택적 카테고리 딥링크(AI 는 하위 탭까지). setSettingsOpen(true)의 상위 호환. */
+  openSettings: (category?: SettingsCategory, aiTab?: AiSettingsTab) => void;
   setQuickOpenOpen: (open: boolean) => void;
   setSymbolSearchOpen: (open: boolean) => void;
   setMemoOpen: (open: boolean) => void;
@@ -617,6 +619,7 @@ export const useUi = create<UiState>((set) => ({
   selectedCommitSha: null,
   settingsOpen: false,
   settingsCategory: null,
+  settingsAiTab: null,
   quickOpenOpen: false,
   symbolSearchOpen: false,
   memoOpen: false,
@@ -949,8 +952,8 @@ export const useUi = create<UiState>((set) => ({
   },
   selectCommit: (sha) => set({ selectedCommitSha: sha }),
   setSettingsOpen: (open) => set({ settingsOpen: open }),
-  openSettings: (category) =>
-    set({ settingsOpen: true, settingsCategory: category ?? null }),
+  openSettings: (category, aiTab) =>
+    set({ settingsOpen: true, settingsCategory: category ?? null, settingsAiTab: aiTab ?? null }),
   setQuickOpenOpen: (open) => set({ quickOpenOpen: open }),
   setSymbolSearchOpen: (open) => set({ symbolSearchOpen: open }),
   setMemoOpen: (open) => set({ memoOpen: open }),

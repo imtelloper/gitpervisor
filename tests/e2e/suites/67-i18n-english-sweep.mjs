@@ -122,10 +122,15 @@ export async function run({ cdp, report: r }) {
         },
         leave: () => ui(`(s.setAggregateOpen(false), true)`),
       },
-      ...["general", "appearance", "codetools", "terminal", "notify", "ai", "maintenance", "update"].map((cat) => ({
-        name: `설정 › ${cat}`,
+      // AI 는 하위 탭마다 따로 — 한 탭만 보이므로 넷을 다 돈다.
+      ...[
+        ["general"], ["appearance"], ["codetools"], ["terminal"], ["notify"],
+        ["ai", "llm"], ["ai", "stt"], ["ai", "sessionSearch"], ["ai", "mcp"],
+        ["maintenance"], ["update"],
+      ].map(([cat, aiTab]) => ({
+        name: `설정 › ${cat}${aiTab ? ` › ${aiTab}` : ""}`,
         enter: async () => {
-          await ui(`(s.openSettings(${J(cat)}), true)`);
+          await ui(`(s.openSettings(${J(cat)}, ${J(aiTab ?? null)} ?? undefined), true)`);
           await sleep(800);
         },
         leave: () => ui(`(s.setSettingsOpen(false), true)`),

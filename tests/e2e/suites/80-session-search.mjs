@@ -337,7 +337,8 @@ async function mcpBlock({ cdp, r, io, needle, sessionId, fakeCwd, onTouch }) {
       8000,
       200,
     );
-    await cdp.eval(`(window.__gpv.ui.getState().openSettings("ai"), true)`);
+    // AI 는 하위 탭으로 나뉜다 — MCP 서버 탭으로 바로 연다.
+    await cdp.eval(`(window.__gpv.ui.getState().openSettings("ai", "mcp"), true)`);
     const ready = await until(() => cdp.eval(`(()=>{ const b=(${BOX}); return !!b && !b.disabled; })()`), 10000, 200);
     if (!ready) return { ok: false, why: "체크박스가 없거나 꺼져 있다" };
     if ((await cdp.eval(`(${BOX}).checked`)) !== want) await io.clickEl(BOX);

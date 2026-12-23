@@ -443,6 +443,13 @@ const ko = {
     update: "업데이트",
     remote: "원격",
   },
+  // AI 카테고리의 하위 탭(settings-index.ts AI_SETTINGS_TABS).
+  aiTabLabel: {
+    llm: "로컬 LLM",
+    stt: "음성 인식",
+    sessionSearch: "세션 검색",
+    mcp: "MCP 서버",
+  },
   // 설정 검색 색인(settings-index.ts) — 키는 Settings 필드 이름이거나 즉시 액션 id.
   // 검색은 **모든 언어**의 label·keywords를 합쳐 본다(설계 §4.2) — 영어 UI에서도 "프롬프트"로 찾힌다.
   // 그래서 keywords는 번역이 아니라 그 언어로 칠 법한 낱말을 나눠 담는다(겹쳐 적을 필요 없음).
@@ -990,6 +997,12 @@ export const settingsText = defineText(ko, {
       ai: "AI",
       update: "Updates",
       remote: "Remote desktop",
+    },
+    aiTabLabel: {
+      llm: "Local LLM",
+      stt: "Speech recognition",
+      sessionSearch: "Session search",
+      mcp: "MCP server",
     },
     search: {
       uiLanguage: { label: "Language", keywords: ["language", "english", "korean", "locale", "i18n"] },
