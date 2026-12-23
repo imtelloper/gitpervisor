@@ -3,7 +3,8 @@
 //!
 //! 돌리기: `cargo test -p gpv-screen-codec --lib --release screen_codec_speed_probe -- --ignored --nocapture`
 //! 환경 변수(기본값): `GSC_PROBE_SIZE=1920x1080` · `GSC_PROBE_FRAMES=60` · `GSC_PROBE_THREADS=1,<코어 수>` · `GSC_PROBE_REPEAT=3` ·
-//! `GSC_PROBE_QUALITY=40` · `GSC_PROBE_SCENES=video,text_scroll,typing`.
+//! `GSC_PROBE_QUALITY=40` · `GSC_PROBE_SCENES=video,text_scroll,typing` · `GSC_PROBE_PROFILE=screen`(`video` 면 동영상 프로필 — 줄에
+//! `"profile":"video"` 가 붙는다. 반 해상도 색 잔차 커널은 그 프로필에서만 돈다).
 //! 스레드 기본값이 4 가 아니라 코어 수인 것은 macOS 러너가 3 vCPU 라서다 — 코어보다 많이 띄우면 스레드끼리 코어를 다투어 값이 흔들린다.
 //!
 //! 출력: 장면 × 스레드마다 `{` 로 시작하는 JSON 한 줄. 시간은 장마다 회차(`GSC_PROBE_REPEAT`) 가운데 가장 짧은 값을 남긴 뒤 장들에 걸쳐
@@ -51,6 +52,7 @@ struct ProbeSettings {
     repeat: usize,
     quality: u8,
     scenes: Vec<ProbeScene>,
+    profile: ScreenCodecProfile,
 }
 
 fn probe_env(name: &str, default: &str) -> String {
@@ -87,6 +89,11 @@ fn probe_settings_from_env() -> ProbeSettings {
         repeat: probe_number("GSC_PROBE_REPEAT", &probe_env("GSC_PROBE_REPEAT", "3")),
         quality: probe_number("GSC_PROBE_QUALITY", &probe_env("GSC_PROBE_QUALITY", "40")),
         scenes: scenes.split(',').map(|name| ProbeScene::parse(name.trim())).collect(),
+        profile: match probe_env("GSC_PROBE_PROFILE", "screen").as_str() {
+            "screen" => ScreenCodecProfile::Screen,
+            "video" => ScreenCodecProfile::Video,
+            other => panic!("GSC_PROBE_PROFILE={other:?}: expected screen or video"),
+        },
     }
 }
 
@@ -173,7 +180,7 @@ fn run_speed_probe(settings: &ProbeSettings) -> Vec<String> {
             let mut stages_ms = vec![[0.0; 5]; pictures.len()];
             let mut stream_hash: Option<(usize, u64)> = None;
             for round in 0..settings.repeat.max(1) {
-                let mut encoder = ScreenEncoder::new(width, height, threads).unwrap();
+                let mut encoder = ScreenEncoder::new_with_profile(width, height, threads, screen_codec_columns(width, height), settings.profile).unwrap();
                 encoder.set_quality(settings.quality);
                 let header = encoder.stream_header();
                 let mut decoder = ScreenDecoder::new(&header).unwrap();
@@ -217,11 +224,13 @@ fn run_speed_probe(settings: &ProbeSettings) -> Vec<String> {
                 .map(|(stage, name)| format!("\"{name}\":{:.2}", stages_ms.iter().map(|frame| frame[stage]).sum::<f64>()))
                 .collect();
             let line = format!(
-                "{{\"arch\":\"{}\",\"cores\":{},\"scene\":\"{}\",\"size\":\"{width}x{height}\",\"columns\":{},\"threads\":{threads},\"frames\":{},\"repeat\":{},\"quality\":{},\
+                "{{\"arch\":\"{}\",\"cores\":{},\"scene\":\"{}\"{},\"size\":\"{width}x{height}\",\"columns\":{},\"threads\":{threads},\"frames\":{},\"repeat\":{},\"quality\":{},\
                  \"encode_ms\":{{\"min\":{:.2},\"p50\":{:.2},\"p95\":{:.2}}},\"stages_ms\":{{{}}},\"decode_ms_p50\":{:.2},\"bytes\":{frame_bytes},\"hash\":\"{hash:016x}\"}}",
                 std::env::consts::ARCH,
                 probe_cores(),
                 scene.name(),
+                // 화면 프로필 줄은 이 칸이 생기기 전과 글자까지 같게 둔다(앞 실행들의 줄과 나란히 본다)
+                if settings.profile == ScreenCodecProfile::Video { ",\"profile\":\"video\"" } else { "" },
                 screen_codec_columns(width, height),
                 pictures.len(),
                 settings.repeat.max(1),
@@ -250,7 +259,7 @@ fn screen_codec_speed_probe() {
 
 #[test]
 fn speed_probe_runs_on_a_tiny_picture_and_prints_one_line_per_scene_and_thread_count() {
-    let settings = ProbeSettings { width: 72, height: 40, frames: 4, threads: vec![1, 2], repeat: 2, quality: 40, scenes: ProbeScene::ALL.to_vec() };
+    let settings = ProbeSettings { width: 72, height: 40, frames: 4, threads: vec![1, 2], repeat: 2, quality: 40, scenes: ProbeScene::ALL.to_vec(), profile: ScreenCodecProfile::Screen };
     let lines = run_speed_probe(&settings);
     assert_eq!(lines.len(), 6);
     for (line, scene) in lines.iter().zip(ProbeScene::ALL.into_iter().flat_map(|scene| [scene, scene])) {

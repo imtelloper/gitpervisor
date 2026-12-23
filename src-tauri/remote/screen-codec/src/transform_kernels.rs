@@ -3,7 +3,8 @@
 //! DCT 는 짝/홀 재귀 분해(W. Chen 외, 1977 의 나비 구조)이고 같은 정수 행렬 곱과 비트까지 같다(시험). 전부 i32 wrapping 이라 어떤 입력에도
 //! 패닉하지 않고 x86_64 · aarch64 · wasm32 가 같은 값을 낸다. SIMD 는 자동 벡터화에 맡긴다: x86_64 는 같은 본문을 AVX2 로 한 번 더 컴파일해
 //! 실행 중에 고르고, wasm32 는 `-C target-feature=+simd128` 로 같은 본문이 벡터화된다. 자동 벡터화가 못 따라간 것만 손으로 옮겼다
-//! (x86_64 `dct_avx2` · `interpolation_avx2` · `avx2` 의 양자화 · 색 잔차 줄, wasm32 `interpolation_simd128` · `deblock_simd128` · `ycbcr_simd128`).
+//! (x86_64 `dct_avx2` · `interpolation_avx2` · `avx2` 의 양자화 · 색 잔차 줄, wasm32 `interpolation_simd128` · `deblock_simd128` · `ycbcr_simd128`,
+//! aarch64 `transform_kernels_neon.rs` 의 보간 · SAD · SATD · SSD · DCT · 양자화 · 색 잔차 줄).
 //! unsafe 는 그 고르는 자리와 손 커널의 읽기 · 쓰기뿐이다. wasm32 손 커널은 네이티브 시험이 보지 못해 `kernel_self_check` 가 본문과 견준다.
 
 /// 정규 직교 DCT 기저 x 4096(세 크기 공통 눈금 — 두 번 곱한 뒤 2^24 로 나눈다).
@@ -728,6 +729,16 @@ pub(crate) fn forward_dct(x: &[i32; 256], n: usize) -> [i32; 256] {
             }
         };
     }
+    #[cfg(target_arch = "aarch64")]
+    if n != 4 {
+        return unsafe {
+            if n == 8 {
+                neon::forward8(x)
+            } else {
+                neon::forward16(x)
+            }
+        };
+    }
     forward_dct_scalar(x, n)
 }
 
@@ -743,6 +754,7 @@ fn residual_square<const N: usize>(source: &[i16; 256], prediction: Option<&[i16
 
 /// 원본 − 예측(None 이면 원본 그대로)의 4x4 블록(MB 평면의 (ox, oy))의 DCT 계수(행 우선). `forward_dct` 와 같은 값이다 — 256칸 배열을
 /// 거치지 않을 뿐이다(인터 밝기 4x4 나눔 시험이 MB 마다 수십 번 부른다).
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 pub(crate) fn forward_dct4_of_residual(source: &[i16; 256], prediction: Option<&[i16; 256]>, ox: usize, oy: usize) -> [i32; 16] {
     let y = forward_dct_square(&residual_square::<4>(source, prediction, ox, oy), &DCT4);
     std::array::from_fn(|k| y[k / 4][k % 4])
@@ -754,6 +766,9 @@ pub(crate) fn forward_dct4_quad_of_residual(source: &[i16; 256], prediction: Opt
     if avx2_available() {
         return unsafe { dct_avx2::forward4_quad_of_residual(source, prediction, ox, oy) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::forward4_quad_of_residual(source, prediction, ox, oy) };
+    #[cfg(not(target_arch = "aarch64"))]
     std::array::from_fn(|s| forward_dct4_of_residual(source, prediction, ox + (s & 1) * 4, oy + (s >> 1) * 4))
 }
 
@@ -762,6 +777,9 @@ pub(crate) fn forward_dct8_of_residual(source: &[i16; 256], prediction: Option<&
     if avx2_available() {
         return unsafe { dct_avx2::forward8_of_residual(source, prediction, ox, oy) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::forward8_of_residual(source, prediction, ox, oy) };
+    #[allow(unreachable_code)]
     let y = forward_dct_square(&residual_square::<8>(source, prediction, ox, oy), &DCT8);
     std::array::from_fn(|k| y[k / 8][k % 8])
 }
@@ -776,6 +794,9 @@ pub(crate) fn forward_dct16_of_residual(source: &[i16; 256], prediction: Option<
         }
         return unsafe { dct_avx2::forward16_of_residual(source, prediction) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::forward16_of_residual(source, prediction) };
+    #[allow(unreachable_code)]
     let y = forward_dct_square(&residual_square::<16>(source, prediction, 0, 0), &DCT16);
     std::array::from_fn(|k| y[k / 16][k % 16])
 }
@@ -809,6 +830,16 @@ pub(crate) fn inverse_dct(y: &[i32; 256], n: usize) -> [i32; 256] {
             }
         };
     }
+    #[cfg(target_arch = "aarch64")]
+    if n != 4 {
+        return unsafe {
+            if n == 8 {
+                neon::inverse8(y, used)
+            } else {
+                neon::inverse16(y, used)
+            }
+        };
+    }
     match n {
         4 => inverse_dct_n(y, &DCT4, used),
         8 => inverse_dct_n(y, &DCT8, used),
@@ -817,7 +848,8 @@ pub(crate) fn inverse_dct(y: &[i32; 256], n: usize) -> [i32; 256] {
 }
 
 /// 아래 커널들은 본문(`*_body`, `#[inline(always)]`) 하나를 두 번 컴파일한다: x86_64 에서 AVX2 가 있으면 AVX2 로 컴파일한 사본을, 없으면
-/// 기본 사본을 부른다. 정수 연산뿐이라 두 사본의 값이 같다(시험). aarch64 · wasm32(`+simd128`)는 기본 사본을 컴파일러가 벡터화한다.
+/// 기본 사본을 부른다. 정수 연산뿐이라 두 사본의 값이 같다(시험). aarch64 · wasm32(`+simd128`)는 기본 사본을 컴파일러가 벡터화한다
+/// (aarch64 는 보간 · SAD · SATD · SSD · 양자화 · 색 잔차 줄이 `neon` 손 커널이다).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn avx2_available() -> bool {
@@ -1296,6 +1328,11 @@ mod interpolation_simd128 {
     }
 }
 
+// 고르는 자리의 `unsafe { neon::… }` 는 target_feature 함수를 부르는 것뿐이다 — aarch64 타깃은 NEON 이 늘 있다.
+#[cfg(target_arch = "aarch64")]
+#[path = "transform_kernels_neon.rs"]
+mod neon;
+
 /// 참조 평면: 둘레에 `PLANE_MARGIN` 화소 여백(가장자리 복제)을 둔 i16 평면. 화면 밖을 가리키는 벡터도 여백 안이면 그대로 읽는다.
 #[derive(Clone)]
 pub(crate) struct Plane {
@@ -1398,9 +1435,13 @@ pub(crate) fn sum_of_absolute_differences(a: &MacroblockPlane, b: &MacroblockPla
     if avx2_available() {
         return unsafe { avx2::sum_of_absolute_differences(a, b) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::sad(a, b) };
+    #[cfg(not(target_arch = "aarch64"))]
     sum_of_absolute_differences_body(a, b)
 }
 
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 #[inline(always)]
 fn sum_of_absolute_differences_body(a: &MacroblockPlane, b: &MacroblockPlane) -> u32 {
     let mut sum = 0u32;
@@ -1419,6 +1460,10 @@ pub(crate) fn sum_of_absolute_transformed_differences(a: &MacroblockPlane, b: &M
             return sum;
         }
         return unsafe { avx2::sum_of_absolute_transformed_differences(a, b) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(sum) = unsafe { neon::satd_narrow(a, b) } {
+        return sum;
     }
     sum_of_absolute_transformed_differences_body(a, b)
 }
@@ -1459,9 +1504,13 @@ pub(crate) fn sum_of_squared_differences(a: &MacroblockPlane, b: &MacroblockPlan
     if avx2_available() {
         return unsafe { avx2::sum_of_squared_differences(a, b) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::ssd(a, b) };
+    #[cfg(not(target_arch = "aarch64"))]
     sum_of_squared_differences_body(a, b)
 }
 
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 #[inline(always)]
 fn sum_of_squared_differences_body(a: &MacroblockPlane, b: &MacroblockPlane) -> i64 {
     // 한 평면의 합은 256 · 2040² 이라 i32 에 들어간다
@@ -1500,6 +1549,9 @@ pub(crate) fn forward_dct8_of_downsampled_chroma_residual(source: &MacroblockPla
     if avx2_available() {
         return unsafe { dct_avx2::forward8_of_downsampled_residual(source, prediction) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::forward8_of_downsampled_residual(source, prediction) };
+    #[allow(unreachable_code)]
     let mut half = [0i16; 256];
     downsample_chroma_residual(source, prediction, &mut half);
     forward_dct8_of_residual(&half, None, 0, 0)
@@ -1517,6 +1569,9 @@ pub(crate) fn reconstruct_half_resolution_chroma_of_levels(levels: &[i32; 64], s
     if avx2_available() {
         return unsafe { dct_avx2::reconstruct_half_resolution_chroma_of_levels(levels, step, prediction, out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::reconstruct_half_resolution_chroma_of_levels(levels, step, prediction, out) };
+    #[allow(unreachable_code)]
     let mut c = [0i32; 256];
     for (c, &level) in c.iter_mut().zip(levels) {
         *c = dequantize_level(level, step);
@@ -1531,6 +1586,9 @@ pub(crate) fn half_resolution_chroma_distortion(levels: &[i32; 64], step: i32, p
     if avx2_available() {
         return unsafe { dct_avx2::half_resolution_chroma_distortion(levels, step, prediction, source) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::half_resolution_chroma_distortion(levels, step, prediction, source) };
+    #[allow(unreachable_code)]
     let mut restored = [0i16; 256];
     reconstruct_half_resolution_chroma_of_levels(levels, step, prediction, &mut restored);
     sum_of_squared_differences(source, &restored)
@@ -1553,6 +1611,7 @@ fn add_upsampled_chroma_residual_body(prediction: &MacroblockPlane, residual: &[
 }
 
 /// 정수 화소 자리(벡터 0)의 SAD — 예측을 만들지 않고 참조 평면에서 바로 잰다.
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn sum_of_absolute_differences_at(p: &Plane, x: i32, y: i32, source: &MacroblockPlane) -> u32 {
     let mut sum = 0u32;
@@ -1594,6 +1653,7 @@ pub(crate) const LUMA_RANGE: SampleRange = SampleRange { low: 0, high: 1020 };
 pub(crate) const CHROMA_RANGE: SampleRange = SampleRange { low: -512, high: 512 };
 
 /// 8탭 반화소 한 줄: out[c] = clamp((16 + Σ_t 탭[t] · rows[t][c]) >> 5, 범위).
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 #[inline(always)]
 fn half_pel_row<const N: usize>(rows: [&[i16]; 8], range: SampleRange, out: &mut [i16; N]) {
     let mut acc = [16i32; N];
@@ -1617,9 +1677,11 @@ pub(crate) fn interpolate_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i32; 2],
     if avx2_available() {
         return unsafe { avx2::interpolate_quarter_pel(p, x0, y0, mv, range, out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe { neon::quarter_pel(p, x0, y0, mv, range, out) };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     interpolation_simd128::quarter_pel(p, x0, y0, mv, range, out);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     interpolate_quarter_pel_body(p, x0, y0, mv, range, out);
 }
 
@@ -1631,6 +1693,7 @@ pub(crate) fn interpolate_chroma_quarter_pel(p: &Plane, x0: i32, y0: i32, mv: [i
     interpolate_quarter_pel(p, x0, y0, mv, CHROMA_RANGE, out)
 }
 
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 #[inline(always)]
 fn interpolate_quarter_pel_body(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], range: SampleRange, out: &mut MacroblockPlane) {
     let (fx, fy) = (mv[0] & 3, mv[1] & 3);
@@ -1689,6 +1752,7 @@ fn bilinear_weights(mv: [i32; 2]) -> [i16; 4] {
     [(4 - fx) * (4 - fy), fx * (4 - fy), (4 - fx) * fy, fx * fy]
 }
 
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 #[inline(always)]
 fn bilinear_row(a: &[i16; 17], b: &[i16; 17], w: [i16; 4]) -> [i16; 16] {
     let mut v = [0i16; 16];
@@ -1704,9 +1768,13 @@ pub(crate) fn interpolate_bilinear(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], ou
     if avx2_available() {
         return unsafe { avx2::interpolate_bilinear(p, x0, y0, mv, out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::bilinear(p, x0, y0, mv, out) };
+    #[cfg(not(target_arch = "aarch64"))]
     interpolate_bilinear_body(p, x0, y0, mv, out)
 }
 
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 #[inline(always)]
 fn interpolate_bilinear_body(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], out: &mut MacroblockPlane) {
     let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
@@ -1726,9 +1794,13 @@ pub(crate) fn bilinear_sum_of_absolute_differences(p: &Plane, x0: i32, y0: i32, 
     if avx2_available() {
         return unsafe { avx2::bilinear_sum_of_absolute_differences(p, x0, y0, mv, source) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { neon::bilinear_sad(p, x0, y0, mv, source) };
+    #[cfg(not(target_arch = "aarch64"))]
     bilinear_sum_of_absolute_differences_body(p, x0, y0, mv, source)
 }
 
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 #[inline(always)]
 fn bilinear_sum_of_absolute_differences_body(p: &Plane, x0: i32, y0: i32, mv: [i32; 2], source: &MacroblockPlane) -> u32 {
     let (ix, iy) = (x0 + (mv[0] >> 2), y0 + (mv[1] >> 2));
@@ -1819,7 +1891,7 @@ pub(crate) fn quantize_block<const N: usize>(coefficients: &[i32; N], levels: &m
 /// 0 아닌 수준값의 행 우선 자리: 자리 i = 낱말 i / 64 의 비트 i % 64(256칸까지).
 pub(crate) type NonzeroMask = [u64; 4];
 
-/// `quantize_block` 에 더해, AVX2 길이면 0 아닌 수준값 자리를 `nonzero` 에 덤으로 내고 true 다. 스칼라 길은 false — 거기서 칸마다 비트를
+/// `quantize_block` 에 더해, AVX2 · NEON 길이면 0 아닌 수준값 자리를 `nonzero` 에 덤으로 내고 true 다. 스칼라 길은 false — 거기서 칸마다 비트를
 /// 모으면 그 비트로 아끼는 계수 줄이기의 훑기보다 비싸다.
 pub(crate) fn quantize_block_with_nonzero_mask<const N: usize>(
     coefficients: &[i32; N],
@@ -1832,6 +1904,9 @@ pub(crate) fn quantize_block_with_nonzero_mask<const N: usize>(
     if avx2_available() {
         return (unsafe { avx2::quantize_block(coefficients, levels, zigzag_position, quantizer, nonzero) }, true);
     }
+    #[cfg(target_arch = "aarch64")]
+    return (unsafe { neon::quantize_block(coefficients, levels, zigzag_position, quantizer, nonzero) }, true);
+    #[allow(unreachable_code)]
     let _ = nonzero;
     (quantize_block_body(coefficients, levels, zigzag_position, quantizer), false)
 }
@@ -2790,7 +2865,7 @@ mod tests {
     fn transform_kernels_satd_equals_the_hadamard_matrix_definition() {
         let h = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
         let mut seed = 9u32;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let (mut narrow, mut wide) = (0, 0);
         for round in 0..if cfg!(debug_assertions) { 600 } else { 6_000 } {
             // 화소 범위 · 좁은 갈래의 경계(|차이| 2047 · 2048) · i16 끝값
@@ -2802,7 +2877,13 @@ mod tests {
                     _ => [i16::MIN, i16::MAX, 0, -1, (seed >> 3) as i16][(seed >> 29) as usize % 5],
                 }
             };
-            let (a, b): (MacroblockPlane, MacroblockPlane) = (std::array::from_fn(|_| next()), std::array::from_fn(|_| next()));
+            let (mut a, b): (MacroblockPlane, MacroblockPlane) = (std::array::from_fn(|_| next()), std::array::from_fn(|_| next()));
+            // 문턱 바로 안 · 밖(차 ±2047 은 좁은 갈래, ±2048 은 물러남)은 무작위로는 거의 안 나와서 칸 하나를 맞춘다 — 문턱을 2048 로 옮겨도
+            // 합은 같게 나와(±32768 이 u16 로 맞게 읽힌다) 이 칸이 없으면 아래 `within` 단언이 문턱을 보지 못했다
+            if round % 8 == 6 {
+                let at = round / 8 % 256;
+                a[at] = (b[at] as i32 + [2047, -2047, 2048, -2048][round / 8 % 4]) as i16;
+            }
             let mut wanted = 0u32;
             for block in 0..16 {
                 let (bx, by) = (block % 4 * 4, block / 4 * 4);
@@ -2831,11 +2912,28 @@ mod tests {
                     }
                 }
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let within = a.iter().zip(&b).all(|(&x, &y)| (x as i32 - y as i32).abs() <= 2047);
+                match unsafe { neon::satd_narrow(&a, &b) } {
+                    Some(sum) => {
+                        assert!(within);
+                        assert_eq!(sum, wanted);
+                        narrow += 1;
+                    }
+                    None => {
+                        assert!(!within);
+                        wide += 1;
+                    }
+                }
+            }
         }
         #[cfg(target_arch = "x86_64")]
         if avx2_available() {
             assert!(narrow > 0 && wide > 0, "narrow {narrow} wide {wide}");
         }
+        #[cfg(target_arch = "aarch64")]
+        assert!(narrow > 0 && wide > 0, "narrow {narrow} wide {wide}");
     }
 
     #[test]
@@ -2908,7 +3006,9 @@ mod tests {
         assert_eq!((a, x.distortion, x.nonzero, x.length_sum, x.end), (b, y.distortion, y.nonzero, y.length_sum, y.end));
         #[cfg(target_arch = "x86_64")]
         assert_eq!(masked, avx2_available());
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        assert!(masked);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         assert!(!masked);
         if masked {
             let wanted: NonzeroMask = std::array::from_fn(|w| (0..64).filter(|&j| a.get(w * 64 + j).is_some_and(|&v| v != 0)).fold(0, |m, j| m | 1 << j));
