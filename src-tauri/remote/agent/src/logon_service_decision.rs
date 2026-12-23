@@ -331,9 +331,18 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
         return LogonServicePhase::Receiving { console_session: current_console, remote_logon_until_ms: remote_logon_mark };
     }
     if current_console != console_session {
-        // 로그오프 → 새 로그온 화면 · 빠른 사용자 전환(§4.3). 받을 수 있으면 net 은 그대로 두고 세션만 끝낸 뒤 새 번호로 다시 판정한다
+        // 로그오프 → 새 로그온 화면 · 빠른 사용자 전환(§4.3). 받을 수 있으면 net 은 그대로 두고 세션만 끝낸 뒤 새 번호로 다시 판정한다.
+        // 새 콘솔이 사용자 없는 로그온 화면이면 hostHandover 로 끝내 뷰어가 스스로 다시 걸게 한다 — 0.96.4 실기: 로그오프 Bye 를 받고
+        // 1초 안에 다시 건 뷰어가 끝나는 옛 세션(서비스가 잠깐 받는다)에 붙었다가 consoleUserChanged 로 끝나 자동 재접속이 멈췄다.
+        // 사유만 다르다 — 도우미 잠금은 "인계됨" 이벤트 없이는 사유와 무관하고(`logon_child_locks_at_session_end`, 이 갈래는 켜지 않는다),
+        // 다시 건 접속은 받기 판정을 처음부터 거친다. 다른 사용자 · 인계 대기 중의 바뀜은 그대로 consoleUserChanged
+        let reason = if !in_handover && obs.console_user == LogonConsoleUser::NoUser {
+            LogonServiceByeReason::HostHandover
+        } else {
+            LogonServiceByeReason::ConsoleUserChanged
+        };
         if session_active {
-            actions.push(A::EndViewerSession(LogonServiceByeReason::ConsoleUserChanged));
+            actions.push(A::EndViewerSession(reason));
         }
         if lock_needed(true) {
             actions.push(A::LockConsoleIfUnlocked { console_session: current_console });
@@ -798,7 +807,13 @@ mod tests {
                     }
                     let mut expected = Vec::new();
                     if viewer {
-                        expected.push(A::EndViewerSession(R::ConsoleUserChanged));
+                        // 사용자 없는 새 로그온 화면(인계 대기 아님)만 hostHandover — 뷰어가 다시 걸어 새 세션에 닿는다(0.96.4 실기 나2)
+                        let reason = match (in_handover, user) {
+                            (false, NO_USER) => R::HostHandover,
+                            (false, OTHER_UNLOCKED) | (true, _) => R::ConsoleUserChanged,
+                            other => unreachable!("{other:?}"),
+                        };
+                        expected.push(A::EndViewerSession(reason));
                     }
                     if (viewer || in_handover) && console_has_unlocked_user(user) {
                         expected.push(A::LockConsoleIfUnlocked { console_session: NEW });
