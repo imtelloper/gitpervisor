@@ -34,8 +34,12 @@ function remoteViewerHandoverGapReason(reason: RemoteViewerEndReason): boolean {
     // 서비스가 인계 대기 중에 다시 선 세션을 또 인계로 끝냈다
     case "bye":
       return reason.reason === "hostHandover";
-    case "stopped":
+    // 원격 PC 를 다시 시작하면 멈추는 서비스 net 이 막 붙은 연결을 말없이 닫는다. 뷰어 net 은 그것을 "이 기기를 모름"으로 읽는다
+    // (닫는 코드가 같다) — 방금까지 세션을 주던 호스트라 인계를 따라가는 중에는 공백으로 본다(0.96.4 VM: 여기서 멈췄다).
+    // 정말 페어가 지워졌으면 기한(`REMOTE_VIEWER_HANDOVER_LIMIT_MS`)에서 멈춘다
     case "unknownToHost":
+      return true;
+    case "stopped":
     case "relayRefused":
     case "protocolViolation":
     case "decoderUnsupported":

@@ -1035,7 +1035,9 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     [bye("consoleUserChanged"), 1, 1_000, "giveUp"],
     [bye("hostStopped"), 1, 1_000, "giveUp"],
     [bye("connectionLost"), 1, 1_000, "giveUp"],
-    [{ kind: "unknownToHost" }, 1, 1_000, "giveUp"],
+    // 멈추는 서비스 net 은 말없이 닫는다 — 뷰어 net 은 그것을 "이 기기를 모름"과 가르지 못한다(0.96.4 VM: 다시 시작)
+    [{ kind: "unknownToHost" }, 1, 1_000, "retry 1000"],
+    [{ kind: "unknownToHost" }, 0, 0, "none"],
     [{ kind: "relayRefused" }, 1, 1_000, "giveUp"],
     [{ kind: "stopped" }, 1, 1_000, "giveUp"],
     [{ kind: "commandFailed", message: "x" }, 1, 1_000, "giveUp"],
